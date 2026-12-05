@@ -1,0 +1,34 @@
+PegasusVI
+Copyright (C) 2026 PegasusVI Contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See the LICENSE file for the complete license text.
+
+================================================================================
+Upstream & Open-Source Attributions
+================================================================================
+
+1. VIctory & Community Contributors (GPL-3.0-or-later)
+   PegasusVI is derived from open-source Xbox Series compatibility layer work
+   originally licensed under GPL-3.0-or-later, substantially refactored,
+   re-architected, and extended with new shader translation rules, audio/input
+   subsystems, TrueType UI rendering, and performance telemetry.
+
+2. D3D12 Memory Allocator (MIT License)
+   Copyright (c) 2019-2025 Advanced Micro Devices, Inc.
+   Located in crates/pegasus-gpu/d3d12ma/ (see d3d12ma/LICENSE.txt).
+
+3. NVIDIA Image Scaling SDK Shader (MIT License)
+   Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES.
+   Located in crates/pegasus-gpu/src/nis/ (see nis/LICENSE.txt).
+
+4. Rust Crate Dependencies
+   Built with open-source crates listed in Cargo.lock under their respective
+   permissive licenses (MIT, Apache-2.0, BSD-3-Clause, Zlib).
+
+5. Optional Runtime Redistributables (not included in source repository)
+   - Microsoft DirectX 12 Agility SDK (D3D12Core.dll)
+   - Simple DirectMedia Layer 3 (SDL3.dll, Zlib License)
+   - Optional user-supplied upscaler libraries (NVIDIA DLSS / AMD FSR)

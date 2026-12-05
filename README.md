@@ -1,0 +1,86 @@
+# PegasusVI
+
+A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series title on PC.
+
+**This repository contains no game files, code, or copyrighted assets.** You must supply your own legal copy of the game. PegasusVI is an independent open-source project and is not affiliated with or endorsed by any game developer, publisher, or console manufacturer.
+
+---
+
+## Highlights
+
+- **Interactive Mouse-Driven Settings Menu (`F1`)** — Modern Obsidian & Gold modal UI with crisp anti-aliased TrueType typography (`Bahnschrift` + `Cascadia Mono`), four category tabs (`Display`, `Overlay`, `Graphics`, `Advanced`), interactive floating dropdown popups, single-click toggles, mouse-wheel scrolling, and full keyboard/gamepad navigation.
+- **Performance Telemetry HUD (`F2` / `Shift+F2`)** — Three live modes (`Simple` horizontal telemetry pill, `Medium` compact card, `Extended` VRAM pool breakdown + rolling sparklines + host hardware summary) with zero overhead when hidden.
+- **Modern Upscaling & Frame Generation** — Drop-in support for NVIDIA DLSS, AMD FSR, NVIDIA Reflex, post-upscale sharpening (NIS / RCAS), and live EV exposure adjustment.
+- **Flexible Input** — Full Raw Input mouse & keyboard camera control (`controls.ini` remappable), native DualSense / DualShock 4 HID (USB & Bluetooth) with adaptive triggers, and XInput / SDL3 gamepads.
+- **7-Language UI Localization** — English, Deutsch, Français, Polski, Türkçe, 简体中文, and 繁體中文 with automatic OS language detection.
+- **Built-in Utilities** — `pegasus.exe nv-profile` (configures NVIDIA's driver shader heap via NVAPI), `pegasus.exe zip-logs` (sanitized bug-report archive), and `pegasus.exe config`.
+
+---
+
+## Quick Start
+
+1. Download or build the PegasusVI release bundle (`pegasus-public\`).
+2. Run **`configure.cmd`** and point it to your unpacked game directory (the folder containing `game_scarlett_master.exe` and the game's `.rpf` archives).
+3. *(Optional, NVIDIA GPUs)* Configure the driver shader heap once from an **Administrator PowerShell** prompt to avoid `0x887A0005` Device Removed errors:
+   ```powershell
+   .\bin\pegasus.exe nv-profile --mb 2048
+   ```
+   *(Use `--mb 1024` on 8 GB VRAM GPUs.)*
+4. *(Optional, Upscalers)* Place optional third-party upscaler/frame-generation DLLs in `bin\dlss\` (`nvngx_dlss.dll`, `nvngx_dlssg.dll`) or `bin\fsr\` (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`).
+5. Launch **`play.cmd`**. Wait for the top pipeline compilation bar to reach 100% before pressing input.
+
+---
+
+## Hotkeys
+
+| Key | Action |
+|---|---|
+| **`F1`** | Open / close the **PegasusVI Settings Menu** (unlocks mouse cursor automatically) |
+| **`F2`** | Show / hide the **Performance HUD** |
+| **`Shift + F2`** | Cycle Performance HUD mode (`Simple` → `Medium` → `Extended`) |
+| **`Alt + Enter`** | Toggle borderless fullscreen / windowed mode |
+| **`View + Menu`** *(Gamepad)* | Open / close the **PegasusVI Settings Menu** (`LB + RB + View` also works) |
+
+---
+
+## Documentation
+
+| Guide | Topics |
+|---|---|
+| **[Quick Start](docs/quickstart.md)** | Folder layout, initial setup, Series S vs Series X profiles, save locations |
+| **[Configuration](docs/configuration.md)** | `settings.ini`, `PEGASUS_*` environment variables, recommended GPU settings, optional DLSS/FSR DLLs |
+| **[Controls & Input](docs/controls.md)** | Hotkeys, Raw Input Mouse & Keyboard, `controls.ini`, DualSense & XInput controllers |
+| **[Troubleshooting](docs/troubleshooting.md)** | Common exit codes, NVIDIA shader heap, VRAM budgeting, `zip-logs` diagnostics |
+
+---
+
+## Building from Source
+
+### Prerequisites
+
+- Windows 10 / 11 (x64)
+- Rust toolchain (`1.88+`, MSVC target `x86_64-pc-windows-msvc`)
+- Visual Studio C++ Build Tools (MSVC linker & Windows SDK with `dxc.exe` and `rc.exe`)
+
+### Build Commands
+
+```powershell
+# Portable x86-64 release build + compiled replacement shaders (runs on any x64 CPU)
+.\build.ps1
+
+# Local CPU-tuned build (enables instructions specific to the build machine)
+.\build.ps1 -Native
+
+# Build and run the full workspace test suite
+.\build.ps1 -Test
+```
+
+The build script compiles `pegasus.exe` with path-prefix remapping and stripped local PDB paths, compiles all HLSL replacement shaders in `shaders/replace/` with `dxc.exe`, and stages the binary and shaders into `..\pegasus-public\bin\` (configurable with `-OutDir`).
+
+---
+
+## License & Open-Source Attribution
+
+PegasusVI is free software released under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for full terms and [NOTICE](NOTICE) for upstream and third-party component attributions.
+
+PegasusVI builds upon open-source Xbox Series compatibility research and community GPL-3.0 work (including VIctory and upstream contributors), together with permissive third-party libraries including D3D12 Memory Allocator (MIT), NVIDIA Image Scaling (MIT), `opus-pure` (BSD-3-Clause), `zlib-rs` (Zlib), `iced-x86` (MIT), and SDL3 (Zlib).

@@ -1,0 +1,46 @@
+[package]
+name = "pegasus"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pegasus-core.workspace = true
+pegasus-pe.workspace = true
+pegasus-loader.workspace = true
+pegasus-hle.workspace = true
+pegasus-shader = { workspace = true, features = ["host"] }
+pegasus-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+pegasus-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "pegasus-core/diagnostics",
+    "pegasus-hle/diagnostics",
+    "pegasus-loader/diagnostics",
+    "pegasus-shader/diagnostics",
+]
+# A Tracy profiler client (`pegasus-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["pegasus-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`pegasus-gpu` `aftermath.rs`, `PEGASUS_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["pegasus-hle/aftermath"]
+# LLVM instrumentation PGO flush support (`__llvm_profile_write_file` on timed exit).
+pgo-gen = []
+
+[lints]
+workspace = true
