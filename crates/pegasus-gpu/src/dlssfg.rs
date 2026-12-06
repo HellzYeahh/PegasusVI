@@ -677,6 +677,12 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::with(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// As [`View::of`], from the dispatch's own words: its two planes, its field of
+    /// view and whether its depth is inverted.
+    fn with(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -699,9 +705,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -720,7 +726,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -741,6 +747,35 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+}
+
+/// The title's camera for an upscaler dispatch, as an upscaler that takes matrices wants it
+/// (`crate::rr`): world to view and view to clip without jitter, each sixteen floats row by
+/// row for row vectors (translation in the fourth row); the camera's right, up and back
+/// axes in the world; and the tangents of half its horizontal and vertical field of view.
+pub(crate) struct ViewMatrices {
+    pub(crate) world_to_view: [f32; 16],
+    pub(crate) view_to_clip: [f32; 16],
+    pub(crate) axes: [[f32; 3]; 3],
+    pub(crate) tangents: [f32; 2],
+}
+
+/// The matrices of the camera the title draws with now, read on the thread that records
+/// its upscaler dispatch, for a dispatch with these planes, field of view and depth
+/// direction. None without a camera source or where the camera is not the dispatch's
+/// ([`View::of`]).
+pub(crate) fn view_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<ViewMatrices> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::with(&camera, planes, fov, depth_inverted)?;
+    let flat = |m: &M4| std::array::from_fn(|i| m[i / 4][i % 4] as f32);
+    let axis = |i: usize| [0, 1, 2].map(|j| view.to_world[i][j] as f32);
+    let half = (f64::from(view.fov) / 2.0).tan();
+    Some(ViewMatrices {
+        world_to_view: flat(&view.from_world),
+        view_to_clip: flat(&view.to_clip),
+        axes: [axis(0), axis(1), axis(2)],
+        tangents: [(half * f64::from(view.aspect)) as f32, half as f32],
+    })
 }
 
 /// A list of ours and its allocator, and our fence's value behind its

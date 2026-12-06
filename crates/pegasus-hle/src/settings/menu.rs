@@ -115,7 +115,7 @@ fn is_toggle_setting(def: &Setting) -> bool {
     }
     matches!(
         def.target,
-        Target::PerfOverlay | Target::Field { kind: Kind::Bool, .. } | Target::FrameGenerationEnabled
+        Target::PerfOverlay | Target::Field { kind: Kind::Bool, .. } | Target::FrameGenerationEnabled | Target::RayReconstruction
     )
 }
 
@@ -125,7 +125,9 @@ fn toggle_is_on(opt: &super::Opt) -> bool {
     }
     match opt.def.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
-        Target::FrameGenerationEnabled => opt.wanted.is_some_and(|i| opt.def.choices[i].value >= 0.5),
+        Target::FrameGenerationEnabled | Target::RayReconstruction => {
+            opt.wanted.is_some_and(|i| opt.def.choices[i].value >= 0.5)
+        }
         _ => match opt.wanted {
             Some(i) => opt.def.choices[i].value != 0.0,
             None => opt.title.is_some_and(|v| v != 0.0),
@@ -1097,12 +1099,13 @@ mod tests {
         let s = test_state();
         let display: Vec<&str> = on_tab(&s, 0).iter().map(|&i| s.opts[i].def.key).collect();
         assert_eq!(
-            &display[..9],
+            &display[..10],
             &[
                 "render_resolution",
                 "upscaler",
                 "upscaler_model",
                 "upscaler_mode",
+                "ray_reconstruction",
                 "frame_generation_enabled",
                 "frame_generation",
                 "resolution",

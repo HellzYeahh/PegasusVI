@@ -78,6 +78,7 @@ impl Opt {
                         | Target::UpscalerScale
                         | Target::RenderResolution
                         | Target::UpscalerModel
+                        | Target::RayReconstruction
                 ) && !pegasus_gpu::dlss::live() =>
             {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
@@ -341,7 +342,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::FrameGenerationEnabled => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FrameGenerationEnabled | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "false" | "no" | "off" => Some(0.0),
             "1" | "true" | "yes" | "on" => Some(1.0),
             _ => None,
@@ -422,6 +423,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationEnabled | Target::FrameGeneration | Target::ConsoleProfile => {}
         Target::Upscaler => pegasus_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerModel => pegasus_gpu::dlss::ask_model(value.map(|v| v as u32)),
+        Target::RayReconstruction => pegasus_gpu::dlss::ask_ray_reconstruction(value.is_some_and(|v| v >= 0.5)),
         Target::UpscalerScale => pegasus_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => pegasus_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => pegasus_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -533,6 +535,7 @@ fn ours_status(target: Target) -> String {
         Target::RenderResolution | Target::Upscaler | Target::UpscalerModel | Target::UpscalerScale => {
             pegasus_gpu::dlss::status()
         }
+        Target::RayReconstruction => pegasus_gpu::dlss::ray_reconstruction_status(),
         Target::Sharpening => pegasus_gpu::sharpen::status(),
         Target::Exposure => pegasus_gpu::planes::exposure_status(),
         Target::TextureDetail => pegasus_gpu::cardmem::texture_drop_status(),
@@ -579,6 +582,7 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_UPSCALER",
     "PEGASUS_UPSCALER_MODEL",
     "PEGASUS_UPSCALER_SCALE",
+    "PEGASUS_RAY_RECONSTRUCTION",
     "PEGASUS_FRAME_GENERATION",
     "PEGASUS_FRAME_GENERATOR",
     "PEGASUS_CONSOLE_PROFILE",
@@ -1115,6 +1119,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::UpscalerModel
+            | Target::RayReconstruction
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGenerationEnabled
@@ -1157,6 +1162,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::UpscalerModel
+            | Target::RayReconstruction
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGenerationEnabled
@@ -1429,6 +1435,7 @@ mod tests {
             "PEGASUS_UPSCALER",
             "PEGASUS_UPSCALER_MODEL",
             "PEGASUS_UPSCALER_SCALE",
+            "PEGASUS_RAY_RECONSTRUCTION",
             "PEGASUS_FRAME_GENERATION",
             "PEGASUS_FRAME_GENERATOR",
             "PEGASUS_CONSOLE_PROFILE",

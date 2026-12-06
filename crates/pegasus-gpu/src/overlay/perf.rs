@@ -692,10 +692,13 @@ mod sampler {
         };
         match snap.upscaler {
             crate::dlss::DLSS => {
+                // Ray Reconstruction where it made the last frames, by what ran, not by
+                // what is asked.
+                let name = if crate::dlss::ray_reconstruction_active() { "DLSS-RR" } else { "DLSS" };
                 let text = if compact {
-                    format!("DLSS {}", upscaler_mode_short(ratio))
+                    format!("{name} {}", upscaler_mode_short(ratio))
                 } else {
-                    format!("DLSS {} ({ratio:.2}X)", upscaler_mode_full(ratio))
+                    format!("{name} {} ({ratio:.2}X)", upscaler_mode_full(ratio))
                 };
                 (text, Tone::Now)
             }

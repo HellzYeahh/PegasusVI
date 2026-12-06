@@ -82,6 +82,9 @@ struct Config {
     /// Packed `(width << 16) | height` in pixels, or `0` for Auto (follow `scale_bits`).
     render_size: u32,
     model: u32,
+    /// DLSS Ray Reconstruction in place of DLSS Super Resolution (where DLSS answers and the
+    /// host has it: [`ray_reconstruction_available`]).
+    rr: bool,
 }
 
 /// What is asked for: upscaler, scale ratio, optional explicit render size, and model preset.
@@ -89,6 +92,7 @@ static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static ASKED_RENDER_SIZE: AtomicU32 = AtomicU32::new(0);
 static ASKED_MODEL: AtomicU32 = AtomicU32::new(MODEL_AUTO);
+static ASKED_RR: AtomicBool = AtomicBool::new(false);
 
 /// What the title was last answered with (written once at first query, then only in [`resetting`]).
 static TAKEN_INIT: AtomicBool = AtomicBool::new(false);
@@ -97,6 +101,14 @@ static TAKEN_UPSCALER: AtomicU32 = AtomicU32::new(OWN);
 static TAKEN_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static TAKEN_RENDER_SIZE: AtomicU32 = AtomicU32::new(0);
 static TAKEN_MODEL: AtomicU32 = AtomicU32::new(MODEL_AUTO);
+static TAKEN_RR: AtomicBool = AtomicBool::new(false);
+
+/// DLSS Ray Reconstruction: NGX has the feature on this host ([`prepare`]); a creation of
+/// it failed in this run (it is not tried again, and DLSS Super Resolution answers); the
+/// frame its last evaluation was recorded in (0: none yet).
+static RR_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static RR_REFUSED: AtomicBool = AtomicBool::new(false);
+static RR_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Lock-free reset dirty flag set whenever asked config diverges from taken config.
 static NEEDS_RESET: AtomicBool = AtomicBool::new(false);
 
@@ -168,11 +180,13 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_config() -> Config {
+    let upscaler = asked_upscaler();
     Config {
-        upscaler: asked_upscaler(),
+        upscaler,
         scale_bits: ASKED_SCALE.load(Relaxed),
         render_size: ASKED_RENDER_SIZE.load(Relaxed),
         model: ASKED_MODEL.load(Relaxed),
+        rr: upscaler == DLSS && ASKED_RR.load(Relaxed) && RR_AVAILABLE.load(Relaxed) && !RR_REFUSED.load(Relaxed),
     }
 }
 
@@ -182,6 +196,7 @@ fn taken_snapshot() -> Config {
         scale_bits: TAKEN_SCALE.load(Relaxed),
         render_size: TAKEN_RENDER_SIZE.load(Relaxed),
         model: TAKEN_MODEL.load(Relaxed),
+        rr: TAKEN_RR.load(Relaxed),
     }
 }
 
@@ -190,6 +205,9 @@ fn store_taken(cfg: Config) {
     TAKEN_SCALE.store(cfg.scale_bits, Relaxed);
     TAKEN_RENDER_SIZE.store(cfg.render_size, Relaxed);
     TAKEN_MODEL.store(cfg.model, Relaxed);
+    TAKEN_RR.store(cfg.rr, Relaxed);
+    // The G-buffer is followed only while Ray Reconstruction is taken (`crate::rr`).
+    crate::rr::follow(cfg.rr);
     TAKEN_INIT.store(true, Release);
 }
 
@@ -243,6 +261,51 @@ pub fn ask_model(which: Option<u32>) {
         .unwrap_or(MODEL_AUTO);
     ASKED_MODEL.store(which, Relaxed);
     refresh_reset_flag();
+}
+
+/// Asks for DLSS Ray Reconstruction (the denoising upscaler, `nvngx_dlssd.dll`) in place of
+/// DLSS Super Resolution. Taken at the title's frame reset like the rest, and only where
+/// DLSS answers and NGX has the feature ([`ray_reconstruction_available`]); else, and when
+/// off, nothing of it runs.
+pub fn ask_ray_reconstruction(on: bool) {
+    ASKED_RR.store(on, Relaxed);
+    refresh_reset_flag();
+}
+
+/// NGX has DLSS Ray Reconstruction on this host (its model beside DLSS's, an RTX card and a
+/// driver that runs it), and no creation of it has failed in this run.
+pub fn ray_reconstruction_available() -> bool {
+    RR_AVAILABLE.load(Relaxed) && !RR_REFUSED.load(Relaxed)
+}
+
+/// For the settings menu: how Ray Reconstruction stands: why it is not there, what it
+/// needs, that it waits for the title's frame reset, or that it answers; empty when off.
+pub fn ray_reconstruction_status() -> String {
+    use pegasus_core::i18n::text;
+    if !RR_AVAILABLE.load(Relaxed) {
+        return text("status.rr_missing").to_owned();
+    }
+    if RR_REFUSED.load(Relaxed) {
+        return text("status.rr_refused").to_owned();
+    }
+    if !ASKED_RR.load(Relaxed) {
+        return String::new();
+    }
+    if asked_upscaler() != DLSS {
+        return text("status.rr_needs_dlss").to_owned();
+    }
+    if TAKEN_INIT.load(Acquire) && taken_snapshot() != asked_config() {
+        let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
+        return text(key).to_owned();
+    }
+    let key = if ray_reconstruction_active() { "status.rr_answers" } else { "status.rr_fallback" };
+    text(key).to_owned()
+}
+
+/// DLSS Ray Reconstruction made the picture of one of the last frames (for the overlay).
+pub fn ray_reconstruction_active() -> bool {
+    let last = RR_FRAME.load(Relaxed);
+    last != 0 && crate::frame::current() <= last + 8
 }
 
 /// Maps `upscaler_model` (`0` = Auto, `1` = CNN, `2` = Transformer) to its NGX render preset ID.
@@ -335,6 +398,8 @@ fn taken() -> Config {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    #[cfg(feature = "diagnostics")]
+    toggle_by_schedule();
     let request = RESET_REQUEST.load(Relaxed);
     if request != 0 && NEEDS_RESET.load(Acquire) {
         // SAFETY: the title's global in its mapped image, a byte its own
@@ -342,6 +407,53 @@ pub fn render_frame_begins() {
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
+}
+
+/// `PEGASUS_RR_TOGGLE_AT` (diagnostics builds): seconds since the first frame, in order,
+/// at each of which Ray Reconstruction is asked the other way, as the settings menu asks
+/// it: the live change checked in a run nobody sits at.
+#[cfg(feature = "diagnostics")]
+fn toggle_by_schedule() {
+    static AT: OnceLock<(std::time::Instant, Vec<f32>)> = OnceLock::new();
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    let (since, at) = AT.get_or_init(|| {
+        let text = pegasus_core::env::var("PEGASUS_RR_TOGGLE_AT").unwrap_or_default();
+        (std::time::Instant::now(), text.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+    });
+    let done = DONE.load(Relaxed) as usize;
+    if at.get(done).is_some_and(|t| since.elapsed().as_secs_f32() >= *t) {
+        DONE.store(done as u32 + 1, Relaxed);
+        let on = !ASKED_RR.load(Relaxed);
+        tracing::info!(on, frame = crate::frame::current(), "DLSS: Ray Reconstruction asked the other way by PEGASUS_RR_TOGGLE_AT");
+        ask_ray_reconstruction(on);
+    }
+}
+
+/// `PEGASUS_RR_FAIL` (diagnostics builds): `create` has Ray Reconstruction's creation fail
+/// and `evaluate` its evaluations from the 300th on, NGX not asked: the ways back to DLSS
+/// Super Resolution checked in a run. The result NGX gives for a feature it does not
+/// support stands for its answer.
+#[cfg(feature = "diagnostics")]
+fn forced_failure(evaluation: bool) -> Option<u32> {
+    static WHICH: OnceLock<u32> = OnceLock::new();
+    static EVALUATIONS: AtomicU64 = AtomicU64::new(0);
+    let which = *WHICH.get_or_init(|| match pegasus_core::env::var("PEGASUS_RR_FAIL").as_deref().map(str::trim) {
+        Ok("create") => 1,
+        Ok("evaluate") => 2,
+        _ => 0,
+    });
+    let fails = match (which, evaluation) {
+        (1, false) => true,
+        (2, true) => EVALUATIONS.fetch_add(1, Relaxed) >= 300,
+        _ => false,
+    };
+    fails.then_some(0xBAD0_0001)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn forced_failure(_evaluation: bool) -> Option<u32> {
+    None
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -380,6 +492,8 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    // The title makes its targets again: the G-buffer noted is the old one.
+    crate::rr::forget();
     let _held = TAKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let was = TAKEN_INIT.load(Acquire).then(taken_snapshot);
     let asked = asked_config();
@@ -393,6 +507,7 @@ pub fn resetting() {
             scale = f32::from_bits(asked.scale_bits),
             render_size = size_note,
             model = model_name(asked.model),
+            ray_reconstruction = asked.rr,
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
@@ -456,6 +571,13 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 const NGX_VERSION_API: u32 = 0x15;
 const NGX_ENGINE_CUSTOM: i32 = 0;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
+/// `NVSDK_NGX_Feature_RayReconstruction`, and its creation parameters' values
+/// (`nvsdk_ngx_defs_dlssd.h`): the unified denoiser and upscaler, roughness packed into the
+/// normals' fourth component, a hardware depth buffer.
+const NGX_FEATURE_RAY_RECONSTRUCTION: i32 = 13;
+const RR_DENOISE_UNIFIED: i32 = 1;
+const RR_ROUGHNESS_PACKED: i32 = 1;
+const RR_DEPTH_HARDWARE: i32 = 1;
 const DLSS_IS_HDR: i32 = 1 << 0;
 const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
@@ -870,6 +992,11 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    // Ray Reconstruction, the denoising upscaler: there where NGX finds its model
+    // (`nvngx_dlssd.dll`) and the card and driver run it. Without it DLSS answers as before.
+    let rr_available = map.get_i32(c"SuperSamplingDenoising.Available");
+    let rr_old_driver = map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
+    let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -884,6 +1011,16 @@ pub fn prepare() -> Result<String, String> {
     }
     let preset = preset();
     let negate_jitter = pegasus_core::env::var("PEGASUS_DLSS_JITTER").as_deref() == Ok("negate");
+    let rr = rr_available == Some(1) && !rr_old_driver.is_some_and(|v| v != 0);
+    RR_AVAILABLE.store(rr, Relaxed);
+    let rr_note = if rr {
+        "Ray Reconstruction available".to_owned()
+    } else {
+        format!(
+            "Ray Reconstruction not available (SuperSamplingDenoising.Available {rr_available:?}, NeedsUpdatedDriver \
+             {rr_old_driver:?}, FeatureInitResult {rr_init_result:?})"
+        )
+    };
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -896,7 +1033,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}; {rr_note}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -928,6 +1065,11 @@ struct Feature {
     auto_exposure: bool,
     /// Render preset used to create this feature (`PRESET_E` CNN vs `PRESET_M` Transformer).
     preset: u32,
+    /// A Ray Reconstruction feature (evaluated with the guides of `crate::rr`), not a
+    /// Super Resolution one.
+    rr: bool,
+    /// The frame it was evaluated in last.
+    used: AtomicU64,
 }
 
 impl Drop for Feature {
@@ -947,16 +1089,22 @@ impl Drop for Feature {
     }
 }
 
+/// Frames a context keeps a feature it does not evaluate (the other kind answers).
+const FEATURE_IDLE: u64 = 600;
+
 /// A context the title made.
 struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<Option<Arc<Feature>>>,
+    /// Its features: Super Resolution's and (second) Ray Reconstruction's. A frame without
+    /// Ray Reconstruction's guides is Super Resolution's, so both are kept while frames of
+    /// both kinds come; the one not evaluated for [`FEATURE_IDLE`] frames is let go.
+    features: Mutex<[Option<Arc<Feature>>; 2]>,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure, preset): not tried again as long as the
+    /// and output size, auto exposure, preset, kind): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32, bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1083,7 +1231,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::new(None),
+        features: Mutex::new([None, None]),
         refused: Mutex::new(None),
         fsr,
     };
@@ -1251,6 +1399,7 @@ fn make_feature(
     output: [u32; 2],
     auto_exposure: bool,
     preset: u32,
+    rr: bool,
 ) -> Option<Feature> {
     let _zone = pegasus_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1288,15 +1437,25 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, preset);
+    if rr {
+        // Ray Reconstruction (`nvsdk_ngx_helpers_dlssd.h`, NGX_D3D12_CREATE_DLSSD_EXT): the
+        // unified denoiser and upscaler, roughness in the normals' fourth component (it is
+        // given alone too, `crate::rr`), the title's depth buffer as it is. Its render
+        // presets are its own and left at NGX's default.
+        map.set_i32(c"DLSS.Denoise.Mode", RR_DENOISE_UNIFIED);
+        map.set_i32(c"DLSS.Roughness.Mode", RR_ROUGHNESS_PACKED);
+        map.set_i32(c"DLSS.Use.HW.Depth", RR_DEPTH_HARDWARE);
+    } else {
+        for hint in [
+            c"DLSS.Hint.Render.Preset.DLAA",
+            c"DLSS.Hint.Render.Preset.Quality",
+            c"DLSS.Hint.Render.Preset.Balanced",
+            c"DLSS.Hint.Render.Preset.Performance",
+            c"DLSS.Hint.Render.Preset.UltraPerformance",
+            c"DLSS.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, preset);
+        }
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1307,13 +1466,27 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
-    // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    let kind = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
+    let result = match rr.then(|| forced_failure(false)).flatten() {
+        Some(failure) => failure,
+        // SAFETY: an open host list, a map of the core's and its out pointer.
+        None => unsafe { (ngx.create)(list, kind, params, &mut handle) },
+    };
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        once_failed("creating the feature", result);
+        if rr {
+            // Not tried again in this run: Super Resolution answers from here on.
+            RR_REFUSED.store(true, Relaxed);
+            refresh_reset_flag();
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                "DLSS: Ray Reconstruction could not be created; DLSS Super Resolution answers instead (said once)"
+            );
+        } else {
+            once_failed("creating the feature", result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1321,11 +1494,21 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(preset),
+        preset = if rr { "its own".to_owned() } else { preset_name(preset) },
         flags = format_args!("{flags:#x}"),
+        kind = if rr { "Ray Reconstruction" } else { "Super Resolution" },
         "DLSS: feature made"
     );
-    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, preset })
+    Some(Feature {
+        handle: handle as usize,
+        params: params as usize,
+        render,
+        output,
+        auto_exposure,
+        preset,
+        rr,
+        used: AtomicU64::new(crate::frame::current()),
+    })
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1479,42 +1662,71 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let config = taken();
+        // Ray Reconstruction's guides, where it is taken: made from the frame's G-buffer by a
+        // pass of ours ahead of the evaluation (`crate::rr`). Without them (no G-buffer seen,
+        // no camera) this frame is Super Resolution's.
+        let guides = if config.rr && !RR_REFUSED.load(Relaxed) {
+            let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
+            crate::rr::record(list, state, color, render, planes, read(desc, 0x1A4), ctx.flags & FFX_DEPTH_INVERTED != 0)
+        } else {
+            None
+        };
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
-        let (feature, old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rr = guides.is_some();
+        let frame = crate::frame::current();
+        let (feature, old) = loop {
+            let mut slots = ctx.features.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = &mut slots[usize::from(rr)];
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let preset = effective_preset_for(taken().model, ngx.preset);
+            // Ray Reconstruction has render presets of its own: the Super Resolution model
+            // asked does not make its feature another.
+            let preset = if rr { 0 } else { effective_preset_for(config.model, ngx.preset) };
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
                     && f.preset == preset
+                    && f.rr == rr
             });
-            let asked = (wanted_render, upscale, auto_exposure, preset);
+            let asked = (wanted_render, upscale, auto_exposure, preset, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
-                (slot.clone(), None)
+                break (slot.clone(), None);
             } else if *refused == Some(asked) {
-                (None, slot.take())
-            } else {
-                made_here = true;
-                let made = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset)
-                };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                break (None, slot.take());
             }
+            made_here = true;
+            let made = {
+                let _held = lock();
+                make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset, rr)
+            };
+            if made.is_none() && rr {
+                // Ray Reconstruction could not be made: the frame is Super Resolution's.
+                rr = false;
+                continue;
+            }
+            *refused = made.is_none().then_some(asked);
+            let feature = made.map(Arc::new);
+            let old = std::mem::replace(slot, feature.clone());
+            break (feature, old);
         };
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
+        // The other kind's feature: let go when Ray Reconstruction is not taken any more, or
+        // when it was not evaluated for a while (every frame is this kind's).
+        let idle = {
+            let mut slots = ctx.features.lock().unwrap_or_else(|e| e.into_inner());
+            let other = &mut slots[usize::from(!rr)];
+            let unused = |f: &Arc<Feature>| (f.rr && !config.rr) || f.used.load(Relaxed) + FEATURE_IDLE < frame;
+            if other.as_ref().is_some_and(unused) { other.take() } else { None }
+        };
+        drop(idle);
         let Some(feature) = feature else {
             if made_here {
                 // A failed creation may have set heaps, a root signature or
@@ -1523,6 +1735,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        feature.used.store(frame, Relaxed);
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();
@@ -1542,9 +1755,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
-            // SAFETY: an open host list, a live feature and its map.
-            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            if let (true, Some(guides)) = (feature.rr, guides.as_ref()) {
+                // Ray Reconstruction's own inputs (NGX_D3D12_EVALUATE_DLSSD_EXT): the guides
+                // and the camera's two matrices, read during the evaluation.
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.diffuse);
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular);
+                map.set_resource(c"GBuffer.Normals", guides.normals);
+                map.set_resource(c"GBuffer.Roughness", guides.roughness);
+                map.set_pointer(c"WorldToViewMatrix", guides.world_to_view.as_ptr().cast());
+                map.set_pointer(c"ViewToClipMatrix", guides.view_to_clip.as_ptr().cast());
+            }
+            let result = match feature.rr.then(|| forced_failure(true)).flatten() {
+                Some(failure) => failure,
+                // SAFETY: an open host list, a live feature and its map.
+                None => unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) },
+            };
+            if feature.rr {
+                // The matrices are gone with this call: the map names none after it.
+                map.set_pointer(c"WorldToViewMatrix", std::ptr::null());
+                map.set_pointer(c"ViewToClipMatrix", std::ptr::null());
+            }
+            result
         };
+        let was_rr = feature.rr;
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1553,6 +1786,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            if was_rr {
+                RR_FRAME.store(crate::frame::current().max(1), Relaxed);
+                crate::rr::show(list, state, out, render, upscale);
+            }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -1574,6 +1811,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
             );
+        } else if was_rr {
+            // Not tried again in this run: the next frame is Super Resolution's.
+            if !RR_REFUSED.swap(true, Relaxed) {
+                refresh_reset_flag();
+                tracing::warn!(
+                    result = format_args!("{result:#x}"),
+                    "DLSS: Ray Reconstruction's evaluation failed; DLSS Super Resolution answers from the next frame on"
+                );
+            }
+            FAILED.fetch_add(1, Relaxed);
         } else {
             once_failed("evaluating", result);
         }

@@ -9,7 +9,7 @@ PegasusVI can be configured through:
 
 ## Recommended GPU Guidelines
 
-- **Global Illumination (`global_illumination_quality`):** On NVIDIA GPUs, **`high`** is the recommended maximum ceiling over `ultra` for optimal stability and visual consistency.
+- **Global Illumination (`global_illumination_quality`):** **`high`** is the recommended maximum; it traces at half resolution. **`ultra`** traces at full resolution, which the title's own passes were not finished for, on any GPU: PegasusVI corrects the two filters that drew stripes every 8 pixels and coloured speckles on glass, but water still loses its traced reflections there (the title's water resolve is never dispatched at that level).
 - **8–12 GB VRAM GPUs:** Select `Xbox Series S` under `F1` → `Graphics` → `Profile Type` (and click **Save & Restart** / `F5`), set `texture_detail = 1 level down` (or `full` with `--stream-budget 2500`), and monitor VRAM usage with the `F2` Performance HUD.
 - **High-Refresh Displays:** Set `FPS Cap` (`frame_rate`) to `unlocked` (or `120`) and `FPS Target` (`desired_fps`) to `unlocked` in `Display`, and pair with DLSS/FSR upscaling and optional Frame Generation (`2x`–`6x` on supported GPUs).
 

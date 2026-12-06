@@ -2376,6 +2376,11 @@ impl State {
             }
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
+        // Ray Reconstruction's guides come from the G-buffer (`crate::rr`):
+        // while it is taken, a set of six targets is looked at.
+        if handles.len() == 6 && crate::rr::following() {
+            crate::rr::note(&self.target_views);
+        }
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }

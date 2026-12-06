@@ -91,6 +91,7 @@ pub mod regions;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+pub mod rr;
 mod rt;
 mod sampler;
 pub mod shader_cache;

@@ -30,6 +30,8 @@ pub enum Target {
     Upscaler,
     /// DLSS upscaler model preset (`pegasus_gpu::dlss`): 0 Auto, 1 CNN (E), 2 Transformer (M).
     UpscalerModel,
+    /// DLSS Ray Reconstruction in place of DLSS Super Resolution (`pegasus_gpu::dlss`): 0 off, 1 on.
+    RayReconstruction,
     /// Post-upscale sharpening strength (`pegasus_gpu::sharpen`): 0.0 to 1.0.
     Sharpening,
     /// Live exposure brightness offset in EV (`pegasus_gpu::planes`): -2.0 to +2.0.
@@ -62,6 +64,7 @@ impl Target {
             Target::RenderResolution => Some("auto"),
             Target::Upscaler => Some("DLSS where available, else FSR"),
             Target::UpscalerModel => Some("auto"),
+            Target::RayReconstruction => Some("off"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -86,6 +89,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::UpscalerModel
+            | Target::RayReconstruction
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGenerationEnabled
@@ -268,6 +272,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("PEGASUS_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Display,
+        label: "DLSS Ray Reconstruction",
+        about: "Replaces DLSS Super Resolution with DLSS Ray Reconstruction, NVIDIA's AI denoiser and upscaler in one, guided by the game's own surface data (albedo, normals, roughness). Needs DLSS as the upscaler, an RTX GPU and nvngx_dlssd.dll beside the DLSS model; applies live. Off leaves DLSS exactly as before.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Reset,
+        env: Some("PEGASUS_RAY_RECONSTRUCTION"),
     },
     Setting {
         key: "frame_generation_enabled",
@@ -543,7 +557,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("PEGASUS_TEXTURE_DETAIL"),
     },
-    gfx("global_illumination_quality", "Global illumination quality", "Quality of global illumination. High is the recommended maximum on NVIDIA GPUs.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    gfx("global_illumination_quality", "Global illumination quality", "Quality of global illumination. High is the recommended maximum: at Ultra, water loses its traced reflections.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     gfx("lighting_quality", "Lighting quality", "Quality of direct and indirect lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     gfx("directional_shadow_quality", "Sun shadow quality", "Quality of directional sunlight shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     gfx("local_shadow_quality", "Local shadow quality", "Quality of shadows cast by local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),

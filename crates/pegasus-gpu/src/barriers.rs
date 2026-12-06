@@ -500,7 +500,8 @@ pub(crate) fn bracket_for(
 
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+/// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or
+/// [`ACCESS_UNORDERED_ACCESS`]) and back.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     around_for(texture, sub, layout, access, false)
@@ -518,6 +519,7 @@ fn around_for(
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, shader_sync),
+        ACCESS_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, shader_sync),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();

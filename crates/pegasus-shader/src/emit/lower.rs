@@ -1989,6 +1989,8 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_unwritten_lds`]: the first byte never written, 0 for none.
+    static UNWRITTEN_LDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
@@ -2046,6 +2048,17 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = IDLE_LDS_READS.replace(on);
     let r = f();
     IDLE_LDS_READS.set(was);
+    r
+}
+
+/// Runs `f` with (`end`) the LDS reads of dwords at or past byte `end` giving 0: the part of
+/// its LDS a program never writes, which it reads all the same and takes for data. On the
+/// host that memory holds no value of the program's (`Lower::ds`). For the programs
+/// [`super::by_hash::unwritten_lds`] names, so that every other program is lowered as before.
+pub(super) fn with_unwritten_lds<R>(end: Option<u32>, f: impl FnOnce() -> R) -> R {
+    let was = UNWRITTEN_LDS.replace(end.unwrap_or(0));
+    let r = f();
+    UNWRITTEN_LDS.set(was);
     r
 }
 
@@ -6782,11 +6795,26 @@ impl<'a> Lower<'a> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
+            // The dwords a program never writes hold nothing of its own on the host: for
+            // the programs named ([`with_unwritten_lds`]) a read there gives 0.
+            let unwritten = match UNWRITTEN_LDS.get() {
+                0 => None,
+                end => Some(end),
+            };
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
                     let p = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
+                    let mut x = self.s.m.load(self.cur, p);
+                    if let Some(end) = unwritten {
+                        let c = self.cur;
+                        let o = self.s.m.i32(off + 4 * k);
+                        let at = self.s.m.bin(c, Bin::Add, a, o);
+                        let end = self.s.m.i32(end);
+                        let past = self.s.m.cmp(c, pred::IUGE, at, end);
+                        let z = self.s.m.i32(0);
+                        x = self.s.m.select(c, past, z, x);
+                    }
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }

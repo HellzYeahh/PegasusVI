@@ -8,7 +8,7 @@
   .\bin\pegasus.exe nv-profile --mb 2048
   ```
   *(Use `--mb 1024` on 8 GB GPUs.)*
-- **Global Illumination:** If you set `global_illumination_quality = ultra` in `settings.ini`, lower it to **`high`** (recommended ceiling on NVIDIA GPUs).
+- **Global Illumination:** If you set `global_illumination_quality = ultra` in `settings.ini`, lower it to **`high`** (the recommended maximum on every GPU).
 - **8–12 GB VRAM GPUs:** Switch **Profile Type** to `Xbox Series S` in `F1` → `Graphics` and click **Save & Restart (`F5`)** (or set `console = series-s` in `options.ini`), and lower `texture_detail` to `1 level down` in the `F1` menu (`Graphics` tab).
 
 ### `exit -1073740791` (Out of VRAM or Wrong GPU Selected)

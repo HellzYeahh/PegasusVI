@@ -1197,6 +1197,20 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
+        // With `PEGASUS_DUMP_RAW`: the texels as the host holds them too,
+        // for values a picture of eight bits a channel loses (the dark
+        // part of a scene whose brightest texel is the sun's).
+        if raw_wanted(d.Width, d.Height)
+            && let Some(folder) = folder()
+        {
+            let name = format!(
+                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}-p{pitch}.raw",
+                d.Width, d.Height, d.Format.0
+            );
+            if let Err(error) = std::fs::write(folder.join(name), rows) {
+                tracing::warn!(%error, "capture: a target's raw texels could not be written");
+            }
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
@@ -1207,6 +1221,32 @@ fn dump_one(
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
         buffer.Unmap(0, None);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+/// `PEGASUS_DUMP_RAW`: whether a dumped target of this size is written as
+/// its raw texels too (`frame-<n>-<i>-<object>-<w>x<h>-f<format>-p<row
+/// pitch>.raw`: the first mip level's rows, each of the pitch in the name).
+/// The value lists the sizes wanted (`1488x832,744x416`); `all` is every
+/// target, some gigabytes a frame.
+fn raw_wanted(width: u64, height: u32) -> bool {
+    static SIZES: std::sync::OnceLock<Option<Vec<(u64, u32)>>> = std::sync::OnceLock::new();
+    let sizes = SIZES.get_or_init(|| {
+        let text = pegasus_core::env::var("PEGASUS_DUMP_RAW").ok()?;
+        Some(
+            text.split(',')
+                .filter_map(|size| {
+                    let (w, h) = size.trim().split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                })
+                .collect(),
+        )
+    });
+    match sizes {
+        None => false,
+        Some(sizes) if sizes.is_empty() => true,
+        Some(sizes) => sizes.contains(&(width, height)),
     }
 }
 
