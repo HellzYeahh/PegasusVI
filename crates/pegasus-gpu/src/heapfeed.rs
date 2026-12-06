@@ -186,12 +186,12 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-struct Queued {
-    buffer: ID3D12Resource,
-    offset: u64,
-    arena: Option<usize>,
-    at: u64,
-    len: u64,
+pub(crate) struct Queued {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) arena: Option<usize>,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
 }
 
 /// The card buffer and what it is of.
@@ -1610,6 +1610,28 @@ fn lie_line(frames: f64) {
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
+}
+
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let heap = feed.heap.as_ref()?;
+        (queued, heap.shadow.buffer.clone())
+    };
+    if queued.is_empty() {
+        return None;
+    }
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes

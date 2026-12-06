@@ -331,6 +331,61 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    if crate::perf_flags::opt_list_reuse() {
+        let mut states = Vec::with_capacity(lists.len());
+        let mut to_idle = Vec::with_capacity(lists.len());
+        let idle_len = {
+            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            idle.0[0].len() + idle.0[1].len()
+        };
+        let mut projected = idle_len;
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            if let Some(mut state) = _state {
+                state.clear();
+                states.push(state);
+            }
+            drop(_uploads);
+            if !ran.contains(&i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                continue;
+            }
+            if projected >= IDLE_MOST.0 {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                continue;
+            }
+            let bucket = usize::from(host.is_compute());
+            host.release();
+            let bytes = host.scratch_kept();
+            to_idle.push((bucket, host, bytes));
+            projected += 1;
+        }
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            for state in states {
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (bucket, host, bytes) in to_idle {
+                let total = idle.0[0].len() + idle.0[1].len();
+                if total < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    idle.0[bucket].push(Idle(host, bytes));
+                    idle.1 += bytes;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                }
+            }
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).

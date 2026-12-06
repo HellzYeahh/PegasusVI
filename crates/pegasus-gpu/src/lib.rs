@@ -65,6 +65,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
