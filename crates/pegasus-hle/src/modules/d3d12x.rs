@@ -41,7 +41,9 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     pegasus_gpu::shader_cache::use_shader_cache(dir);
 }
 
-pub use pegasus_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use pegasus_gpu::pipeline::{
+    configure_graphics_pipeline_residency, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use pegasus_gpu::shader_replace;

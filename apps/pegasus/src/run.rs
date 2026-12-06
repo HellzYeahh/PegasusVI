@@ -105,6 +105,10 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
+    let keep_env = pegasus_core::env::var_os("PEGASUS_KEEP_GRAPHICS_PIPELINES");
+    pegasus_hle::modules::d3d12x::configure_graphics_pipeline_residency(
+        keep_env.as_deref().is_some_and(|v| v == "1"),
+    );
     let images = cfg.cache_subdir("images")?;
     pegasus_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
@@ -230,6 +234,10 @@ pub fn run(
         }
         pegasus_hle::modules::gameinput::install_dualsense_triggers();
     }
+    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+    // heap reservation always fits.
+    pegasus_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     pegasus_hle::modules::placement::start();
     // The settings file before the hooks that read it.

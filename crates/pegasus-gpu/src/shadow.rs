@@ -269,6 +269,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Below the host RAM floor a new card copy is not made either: the copy
+    // stays on the host. Uploads that return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
+        return None;
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -1507,6 +1512,87 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// Of windows outside buffers, each given as its copy (the `Arc`'s
+/// address), its bytes, the holders of the `Arc` and the references on its
+/// host buffer, each copy once: how many there are and their bytes; those
+/// something holds beside their table and their bytes; those a view slot
+/// shows and their bytes.
+fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64; 6] {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = [0u64; 6];
+    for (copy, bytes, holders, references) in windows {
+        if !seen.insert(copy) {
+            continue;
+        }
+        out[0] += 1;
+        out[1] += bytes;
+        if holders > 1 {
+            out[2] += 1;
+            out[3] += bytes;
+        }
+        if references > 1 {
+            out[4] += 1;
+            out[5] += bytes;
+        }
+    }
+    out
+}
+
+/// Every build's memory line, once a minute and at the first report.
+pub(crate) fn memory_line() {
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let windows = {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        windows_held(loose.values().map(|s| {
+            (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
+        }))
+    };
+    let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let numbered = crate::memory::held();
+    let (started, finished) = crate::host::submissions();
+    let waiting = crate::host::retired_waiting();
+    tracing::info!(
+        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+        crate::host::private_resident() >> 20,
+        LIVE[0].load(Ordering::Relaxed),
+        LIVE[1].load(Ordering::Relaxed) >> 20,
+        crate::resource::placed_textures(),
+        kept >> 20,
+        started.saturating_sub(finished),
+        waiting,
+    );
+    tracing::info!(
+        "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
+         held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
+        windows[0],
+        windows[1] >> 20,
+        MAPPED[0].load(Ordering::Relaxed) >> 20,
+        windows[2],
+        windows[3] >> 20,
+        windows[4],
+        windows[5] >> 20,
+        LET_GO[0].load(Ordering::Relaxed),
+        LET_GO[1].load(Ordering::Relaxed) >> 20,
+    );
+    tracing::info!(
+        "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
+         none lately, {} held by nothing else let go so far {} MB",
+        numbered[0],
+        numbered[1] >> 20,
+        numbered[2],
+        numbered[3] >> 20,
+        numbered[4],
+        numbered[5] >> 20,
+    );
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3585,6 +3671,16 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4671,4 +4767,31 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_are_counted_once_and_by_what_keeps_them() {
+        const MIB: u64 = 1 << 20;
+        let windows = [
+            (0x1000, 4 * MIB, 1, 1),
+            (0x2000, 4 * MIB, 2, 1),
+            (0x3000, 8 * MIB, 1, 2),
+            (0x4000, 4 * MIB, 3, 5),
+            (0x1000, 4 * MIB, 1, 1),
+        ];
+        assert_eq!(windows_held(windows.into_iter()), [4, 20 * MIB, 2, 8 * MIB, 2, 12 * MIB]);
+        assert_eq!(windows_held(std::iter::empty()), [0; 6]);
+    }
+
+    #[test]
+    fn asks_in_one_window_share_its_key() {
+        let first = window_of(0x4000_1000, 0x4000_1001, WINDOW);
+        assert_eq!(first, (0x4000_0000, WINDOW));
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0000, WINDOW), first);
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
 }

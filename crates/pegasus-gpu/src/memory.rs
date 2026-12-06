@@ -135,6 +135,60 @@ const IDLE_FRAMES: u64 = 8;
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Copies let go because only this table still held them
+/// ([`Memory::orphans`]), since the start, and their bytes.
+static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a numbered copy is let go: only this table holds it (`holders`,
+/// the strong count of its `Arc`, is 1) and nothing named it for
+/// [`IDLE_FRAMES`] frames.
+fn orphaned(holders: usize, used: u64, now: u64) -> bool {
+    holders == 1 && used + IDLE_FRAMES <= now
+}
+
+/// Whether [`Memory::orphans`] runs: `PEGASUS_MEMORY_ORPHANS=1`, off unless
+/// set.
+fn orphans_let_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pegasus_core::env::var_os("PEGASUS_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+}
+
+/// What [`Memory::orphans`] gave, let go when dropped: declared before the
+/// table's guard, so with its lock let go, and once no submission running
+/// now may still read them (`crate::host::retire`).
+struct LetGo(Vec<Arc<Shadow>>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        for shadow in self.0.drain(..) {
+            crate::host::retire(shadow);
+        }
+    }
+}
+
+/// For the memory line (`crate::shadow::memory_line`): the copies numbered
+/// now and their bytes, of them those nothing named in the last
+/// [`IDLE_FRAMES`] frames and their bytes, and [`ORPHANS`].
+pub(crate) fn held() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0u64; 6];
+    if let Some(m) = memory().as_ref() {
+        let now = crate::frame::current();
+        for c in m.copies.iter().flatten() {
+            let (_, len) = c.span();
+            out[0] += 1;
+            out[1] += len;
+            if c.used.get() + IDLE_FRAMES <= now {
+                out[2] += 1;
+                out[3] += len;
+            }
+        }
+    }
+    out[4] = ORPHANS[0].load(Relaxed);
+    out[5] = ORPHANS[1].load(Relaxed);
+    out
+}
+
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
 /// copies, then copies and bytes brought up to date, and left out as idle.
@@ -391,9 +445,12 @@ impl Memory {
     /// next brought up to date, and the copy is let go by its other holders
     /// in their time.
     fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
-        };
+        drop(self.take_back(n));
+    }
+
+    /// [`Memory::give_back`], with the copy that had the number.
+    fn take_back(&mut self, n: usize) -> Option<Numbered> {
+        let c = self.copies.get_mut(n).and_then(Option::take)?;
         for &page in &c.pages {
             if self.entry(u64::from(page)).0 == n as u32 + 1 {
                 self.empty(u64::from(page));
@@ -402,6 +459,29 @@ impl Memory {
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c)
+    }
+
+    /// Takes the numbers from the copies only this table still holds
+    /// ([`orphaned`]) and gives the copies to the caller, who lets them go
+    /// with the table's lock let go.
+    fn orphans(&mut self) -> Vec<Arc<Shadow>> {
+        let now = self.now;
+        let numbers: Vec<usize> = self
+            .copies
+            .iter()
+            .enumerate()
+            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
+            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .map(|(n, _)| n)
+            .collect();
+        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        if !gone.is_empty() {
+            self.handed += 1;
+            ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+        }
+        gone
     }
 
     /// The pages shaders found empty since the last frame: each gets its
@@ -562,6 +642,8 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
+    // Declared before the table's guard: dropped after it.
+    let mut let_go = LetGo(Vec::new());
     let mut guard = memory();
     if guard.is_none() {
         *guard = Memory::new();
@@ -573,6 +655,9 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        if orphans_let_go() {
+            let_go.0.extend(m.orphans());
+        }
     }
     for &address in addresses {
         m.name(address);
@@ -688,4 +773,29 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_numbered_copy_another_holder_has_keeps_its_number() {
+        for holders in [2, 3, 64] {
+            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
+            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
+            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
+        }
+    }
+
+    #[test]
+    fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
+        let used = 100;
+        for now in used..used + IDLE_FRAMES {
+            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
+        }
+        assert!(orphaned(1, used, used + IDLE_FRAMES));
+        assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));
+        assert!(!orphaned(1, used, used - 1));
+    }
 }

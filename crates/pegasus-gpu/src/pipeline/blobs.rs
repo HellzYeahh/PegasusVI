@@ -679,6 +679,11 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Entries queued for the blob writer thread and not yet on disk.
+pub(crate) fn queued_writes() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
