@@ -1,4 +1,12 @@
-# PegasusVI
+<p align="center">
+  <img src="assets/pegasus-logo.png" alt="PegasusVI Logo" width="220" />
+</p>
+
+<h1 align="center">PegasusVI</h1>
+
+<p align="center">
+  <strong>Native Windows D3D12/DXR Compatibility Layer &bull; Obsidian-Gold TrueType UI &bull; Hardware Async Compute</strong>
+</p>
 
 A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series title on PC.
 
