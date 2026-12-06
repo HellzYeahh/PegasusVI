@@ -75,6 +75,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub(crate) mod hudless;
 mod host;
 mod indirect;
 pub mod list;

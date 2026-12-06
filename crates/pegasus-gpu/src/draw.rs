@@ -4799,6 +4799,17 @@ impl State {
         if list.is_compute_type() || self.masked_out() {
             return;
         }
+        // More than 65,535 groups in a dimension is undefined on the host
+        // (D3D12's limit); cut to that, said once.
+        let x = if x > 65_535 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535")
+            });
+            65_535
+        } else {
+            x
+        };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -6119,6 +6130,29 @@ impl State {
         out
     }
 
+    /// With frame generation (`crate::hudless`), before a draw into one
+    /// colour target without depth: if the target is one the title
+    /// presents, the draw is told there, where the colour without the
+    /// interface is copied in front of the title's interface composite.
+    /// `triangle`: one triangle, one instance (the composite's shape).
+    /// Only copies and barriers are recorded; the target is moved back to
+    /// a render target by the draw's own preparation.
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::hudless::before_target_draw(list, target as This, p, triangle);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6132,6 +6166,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -6315,6 +6352,9 @@ impl State {
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("rectangles: indexed ones not drawn");
+        }
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {

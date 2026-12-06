@@ -137,9 +137,15 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, old_bc7_reading())
+    }
+
+    /// [`Tables::parse`], with the BC7 dictionary's indices read as before
+    /// the fix when `old_bc7` is set (see [`old_bc7_reading`]).
+    pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -230,11 +236,23 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                // The 32 index slots follow the widths. The first word holds
+                // the widths again in all entries but the first, yet the
+                // console's decoder (GDK BCPack.dll, compared byte for byte on
+                // the title's streams) takes it as pixel 0's index: read the
+                // old way, the stored indices land one pixel early and BC7
+                // blocks built from the dictionary come out wrong. The last
+                // word spills into set 1, which no entry uses (0 bits).
+                if old_bc7 {
+                    // The reading before the fix: skip the word, 31 indices.
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -258,6 +276,13 @@ impl Tables {
             bc7,
         })
     }
+}
+
+/// `PEGASUS_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
+/// fix (skip the word after the widths, 31 indices), for an A/B. Off by
+/// default: that reading differs from the console's decoder.
+pub fn old_bc7_reading() -> bool {
+    std::env::var_os("PEGASUS_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -1167,4 +1192,29 @@ fn bc6<'a>(
         block.copy_from_slice(&w.v.to_le_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The BC7 dictionary as the console's decoder reads it: the word after
+    /// the widths is pixel 0's index (the widths again in all entries but the
+    /// first), so set 1 holds only the spilled 32nd word. The old reading
+    /// (`PEGASUS_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
+    #[test]
+    fn bc7_dictionary_indices_line_up() {
+        let (new, old) = (
+            Tables::parse_with(BUILTIN, false).unwrap(),
+            Tables::parse_with(BUILTIN, true).unwrap(),
+        );
+        for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
+            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
+            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
+    }
 }

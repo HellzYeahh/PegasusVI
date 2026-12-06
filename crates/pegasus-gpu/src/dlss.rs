@@ -593,6 +593,212 @@ pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
 }
 
+/// What NGX's header says of a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResultName {
+    /// The header's name for it, without the `NVSDK_NGX_Result_` or
+    /// `NVSDK_NGX_Result_FAIL_` before it.
+    pub name: &'static str,
+    /// The header's comment on it, in short.
+    pub meaning: &'static str,
+}
+
+/// The name and meaning NGX's header gives a failure (`NVSDK_NGX_Result`).
+/// None: a success, or a failure the header has no name for.
+///
+/// From `include/nvsdk_ngx_defs.h` of NVIDIA/DLSS (commit 9981c63), lines
+/// 96 to 178; each arm names the line of its value.
+pub(crate) fn result_name(result: u32) -> Option<ResultName> {
+    let (name, meaning) = match result {
+        // Line 102.
+        0xBAD0_0000 => ("Fail", "a failure of no named kind"),
+        // Line 106.
+        0xBAD0_0001 => (
+            "FeatureNotSupported",
+            "not supported by this system, card or graphics API",
+        ),
+        // Line 113.
+        0xBAD0_0002 => (
+            "PlatformError",
+            "an error in the graphics API, the operating system or a library NGX uses, such as NvAPI",
+        ),
+        // Line 118.
+        0xBAD0_0003 => (
+            "FeatureAlreadyExists",
+            "a feature with the same parameters exists already",
+        ),
+        // Line 121.
+        0xBAD0_0004 => ("FeatureNotFound", "no feature of this handle was found"),
+        // Line 125.
+        0xBAD0_0005 => (
+            "InvalidParameter",
+            "a parameter had the wrong value or type, or a required one was missing",
+        ),
+        // Line 130.
+        0xBAD0_0006 => (
+            "ScratchBufferTooSmall",
+            "a scratch buffer was needed, and none or too small a one was given",
+        ),
+        // Line 134.
+        0xBAD0_0007 => ("NotInitialized", "NGX was not initialised"),
+        // Line 138.
+        0xBAD0_0008 => (
+            "UnsupportedInputFormat",
+            "an input buffer has a format that is not supported",
+        ),
+        // Line 143.
+        0xBAD0_0009 => (
+            "RWFlagMissing",
+            "an output buffer does not allow unordered access",
+        ),
+        // Line 146.
+        0xBAD0_000A => ("MissingInput", "a required input was not given"),
+        // Line 150.
+        0xBAD0_000B => (
+            "UnableToInitializeFeature",
+            "the feature could not be initialised, likely because its library was not found",
+        ),
+        // Line 154.
+        0xBAD0_000C => ("OutOfDate", "a newer driver or feature library is needed"),
+        // Line 158.
+        0xBAD0_000D => ("OutOfGPUMemory", "not enough GPU memory"),
+        // Line 161.
+        0xBAD0_000E => (
+            "UnsupportedFormat",
+            "a buffer has a format that is not supported",
+        ),
+        // Line 165.
+        0xBAD0_000F => (
+            "UnableToWriteToAppDataPath",
+            "NGX has no permission to write to its data folder",
+        ),
+        // Line 169.
+        0xBAD0_0010 => (
+            "UnsupportedParameter",
+            "a parameter or its value is not supported by this version",
+        ),
+        // Line 173.
+        0xBAD0_0011 => (
+            "Denied",
+            "NVIDIA has restricted the feature for this application",
+        ),
+        // Line 177.
+        0xBAD0_0012 => (
+            "NotImplemented",
+            "not implemented in this version of NGX, the driver or the feature library",
+        ),
+        _ => return None,
+    };
+    Some(ResultName { name, meaning })
+}
+
+/// A result code as a message shows it: the number, and where the header
+/// names it ([`result_name`]) the name and meaning, as in
+/// `0xbad00005 (InvalidParameter: a parameter had the wrong value ...)`.
+pub(crate) fn result_text(result: u32) -> String {
+    match result_name(result) {
+        Some(ResultName { name, meaning }) => format!("{result:#x} ({name}: {meaning})"),
+        None => format!("{result:#x}"),
+    }
+}
+
+/// A feature's `FeatureInitResult` capability parameter as a message shows
+/// it: a result code ([`result_text`]) NGX gives as a signed integer, or
+/// that NGX gave none.
+pub(crate) fn init_result_text(init_result: Option<i32>) -> String {
+    init_result.map_or("not given".to_owned(), |result| result_text(result as u32))
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::{init_result_text, result_name, result_text, succeeded};
+
+    /// Every failure of the header's `NVSDK_NGX_Result`, in its order.
+    const NAMES: [(u32, &str); 19] = [
+        (0xBAD0_0000, "Fail"),
+        (0xBAD0_0001, "FeatureNotSupported"),
+        (0xBAD0_0002, "PlatformError"),
+        (0xBAD0_0003, "FeatureAlreadyExists"),
+        (0xBAD0_0004, "FeatureNotFound"),
+        (0xBAD0_0005, "InvalidParameter"),
+        (0xBAD0_0006, "ScratchBufferTooSmall"),
+        (0xBAD0_0007, "NotInitialized"),
+        (0xBAD0_0008, "UnsupportedInputFormat"),
+        (0xBAD0_0009, "RWFlagMissing"),
+        (0xBAD0_000A, "MissingInput"),
+        (0xBAD0_000B, "UnableToInitializeFeature"),
+        (0xBAD0_000C, "OutOfDate"),
+        (0xBAD0_000D, "OutOfGPUMemory"),
+        (0xBAD0_000E, "UnsupportedFormat"),
+        (0xBAD0_000F, "UnableToWriteToAppDataPath"),
+        (0xBAD0_0010, "UnsupportedParameter"),
+        (0xBAD0_0011, "Denied"),
+        (0xBAD0_0012, "NotImplemented"),
+    ];
+
+    #[test]
+    fn every_failure_of_the_header_has_its_name() {
+        for (at, (result, name)) in NAMES.into_iter().enumerate() {
+            assert_eq!(result, 0xBAD0_0000 + at as u32, "{name}");
+            assert!(!succeeded(result), "{name}");
+            assert_eq!(
+                result_name(result).map(|named| named.name),
+                Some(name),
+                "{result:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_name_has_a_meaning_of_its_own() {
+        let meanings: std::collections::BTreeSet<&str> = NAMES
+            .iter()
+            .filter_map(|&(result, _)| result_name(result))
+            .map(|named| named.meaning)
+            .collect();
+        assert_eq!(meanings.len(), NAMES.len(), "{meanings:?}");
+        assert!(meanings.iter().all(|meaning| !meaning.is_empty()));
+    }
+
+    #[test]
+    fn a_result_the_header_names_is_shown_with_its_name_and_meaning() {
+        assert_eq!(
+            result_text(0xBAD0_0005),
+            "0xbad00005 (InvalidParameter: a parameter had the wrong value or type, or a required one was missing)"
+        );
+        assert_eq!(
+            result_text(0xBAD0_0000),
+            "0xbad00000 (Fail: a failure of no named kind)"
+        );
+        assert!(result_text(0xBAD0_0012).starts_with("0xbad00012 (NotImplemented: "));
+    }
+
+    #[test]
+    fn a_result_the_header_does_not_name_is_shown_as_its_number() {
+        // One past the header's last, a success and a number of another library's.
+        for (result, shown) in [
+            (0xBAD0_0013, "0xbad00013"),
+            (1, "0x1"),
+            (0x8007_000E, "0x8007000e"),
+        ] {
+            assert_eq!(result_name(result), None, "{shown}");
+            assert_eq!(result_text(result), shown);
+        }
+    }
+
+    #[test]
+    fn a_feature_init_result_is_shown_as_the_result_code_it_is() {
+        // 0xBAD0000B as NGX gives it, in a signed integer.
+        let shown = init_result_text(Some(0xBAD0_000B_u32 as i32));
+        assert!(
+            shown.starts_with("0xbad0000b (UnableToInitializeFeature: "),
+            "{shown}"
+        );
+        assert_eq!(init_result_text(Some(1)), "0x1");
+        assert_eq!(init_result_text(None), "not given");
+    }
+}
+
 // The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
 type InitProjectId = unsafe extern "C" fn(
     project: *const u8,
@@ -979,14 +1185,20 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     if !succeeded(result) {
-        return Err(format!("NGX init refused ({result:#x}; core {core})"));
+        return Err(format!(
+            "NGX init refused ({}; core {core})",
+            result_text(result)
+        ));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
     if !succeeded(result) || caps.is_null() {
-        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+        return Err(format!(
+            "NGX gave no capability parameters ({})",
+            result_text(result)
+        ));
     }
     let map = Map { params: caps, layout };
     let available = map.get_i32(c"SuperSampling.Available");
@@ -1004,8 +1216,9 @@ pub fn prepare() -> Result<String, String> {
     }
     if available != Some(1) {
         return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
+            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
              model folder {})",
+            init_result_text(init_result),
             model.as_deref().unwrap_or("none: PEGASUS_DLSS_PATH unset")
         ));
     }
@@ -1018,7 +1231,8 @@ pub fn prepare() -> Result<String, String> {
     } else {
         format!(
             "Ray Reconstruction not available (SuperSamplingDenoising.Available {rr_available:?}, NeedsUpdatedDriver \
-             {rr_old_driver:?}, FeatureInitResult {rr_init_result:?})"
+             {rr_old_driver:?}, FeatureInitResult {})",
+            init_result_text(rr_init_result)
         )
     };
     let _ = NGX.set(Ngx {
@@ -1081,7 +1295,7 @@ impl Drop for Feature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
+                tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -1370,7 +1584,7 @@ fn once_failed(what: &str, result: u32) {
     if !SAID.swap(true, Relaxed) {
         tracing::error!(
             what,
-            result = format_args!("{result:#x}"),
+            result = %result_text(result),
             "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
         );
     }
@@ -1481,7 +1695,7 @@ fn make_feature(
             RR_REFUSED.store(true, Relaxed);
             refresh_reset_flag();
             tracing::warn!(
-                result = format_args!("{result:#x}"),
+                result = %result_text(result),
                 "DLSS: Ray Reconstruction could not be created; DLSS Super Resolution answers instead (said once)"
             );
         } else {
@@ -1816,7 +2030,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if !RR_REFUSED.swap(true, Relaxed) {
                 refresh_reset_flag();
                 tracing::warn!(
-                    result = format_args!("{result:#x}"),
+                    result = %result_text(result),
                     "DLSS: Ray Reconstruction's evaluation failed; DLSS Super Resolution answers from the next frame on"
                 );
             }

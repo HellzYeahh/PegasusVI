@@ -942,6 +942,32 @@ pub struct ViewItems {
     pub lods: usize,
     pub list_entry: usize,
     pub record_count_at: usize,
+    /// The frame's instance map, which the finish job asks for the slot of
+    /// each listed object whose entity has an item, and asks without an end:
+    /// its probe goes on to the next group until it finds the key, so an
+    /// object the map does not hold keeps the job (and with it the frame)
+    /// turning for ever. Offset in the image of the map's u32 count of
+    /// groups (a power of two); its u32 count of entries follows, its
+    /// groups' address at `map + 8`. A group is `map_group` bytes: 16
+    /// control bytes (the hash's low 7 bits, 0x80 empty), then 16 slots of
+    /// 8 bytes whose u32 key comes first.
+    pub map: usize,
+    pub map_group: usize,
+    /// Where an entry holds the object whose key the job asks for (the
+    /// entity is at `entry_entity_at`).
+    pub entry_object_at: usize,
+    /// The object's key: its pool's index is the byte at `pool_at`; the
+    /// pools' descriptors are eight bytes apart from `pools` (offset in the
+    /// image), each with the pool's base at 0, its u32 stride at
+    /// `pool_stride_at` and the address of its u32 generations at
+    /// `pool_generations_at`. The key is the object's index in the pool (17
+    /// bits), the pool's index (5 bits) above it and the index's
+    /// generation shifted left by five in the top ten bits; an entry
+    /// without an object has key 0x1FFFF.
+    pub pool_at: usize,
+    pub pools: usize,
+    pub pool_stride_at: usize,
+    pub pool_generations_at: usize,
 }
 
 /// The frame heaps as the title's globals hold them (offsets in the image),
@@ -1167,6 +1193,7 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1767,6 +1794,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             lods: 4,
             list_entry: 4,
             record_count_at: 32,
+            map: 0x876_FC48,
+            map_group: 0x90,
+            entry_object_at: 0,
+            pool_at: 0x30,
+            pools: 0xABB_E7C0,
+            pool_stride_at: 8,
+            pool_generations_at: 0x28,
         },
         frame_heaps: FrameHeapGlobals {
             base: 0x77A_E310,
@@ -1846,9 +1880,76 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+/// The audio mixer's lock leak, and the title's mode without an audio
+/// output (`apps/pegasus` `hooks.rs` `audio_mix_unlock`).
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early return's `je` is retargeted from the plain epilogue to the
+    /// unlocking exit, and nothing else about the instruction changes.
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else { continue };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
 }

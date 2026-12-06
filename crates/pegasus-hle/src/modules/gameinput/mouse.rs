@@ -349,28 +349,47 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Pins the OS cursor to a 1x1 clip at the client centre while captured.
+/// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
+/// Raw Input deltas; centre-lock matches standard FPS relative-mouse behaviour.
+#[cfg(windows)]
+fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    unsafe {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        let mut center = POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
+        };
+        ClientToScreen(hwnd, &mut center);
+        let _ = SetCursorPos(center.x, center.y);
+        let clip = RECT {
+            left: center.x,
+            top: center.y,
+            right: center.x + 1,
+            bottom: center.y + 1,
+        };
+        ClipCursor(&clip);
+    }
+}
+
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, ShowCursor};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
     let prev = CAPTURED.swap(capture, Ordering::Relaxed);
     if prev == capture {
         return;
     }
     unsafe {
         if capture {
-            let mut rc = RECT::default();
-            if GetClientRect(hwnd, &mut rc) != 0 {
-                let mut tl = windows_sys::Win32::Foundation::POINT { x: rc.left, y: rc.top };
-                let mut br = windows_sys::Win32::Foundation::POINT { x: rc.right, y: rc.bottom };
-                ClientToScreen(hwnd, &mut tl);
-                ClientToScreen(hwnd, &mut br);
-                let clip = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-                ClipCursor(&clip);
-            }
+            clip_cursor_to_client_center(hwnd);
             while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look");
+            tracing::debug!("mouse: captured for camera look (centre-locked)");
         } else {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
@@ -555,6 +574,12 @@ pub fn handle_window_message(
     }
 
     match message {
+        wm::WM_SIZE | wm::WM_MOVE => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                clip_cursor_to_client_center(hwnd);
+            }
+            false
+        }
         wm::WM_KILLFOCUS => {
             set_capture(hwnd, false);
             false
@@ -562,6 +587,8 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 set_capture(hwnd, false);
+            } else if CAPTURED.load(Ordering::Relaxed) {
+                clip_cursor_to_client_center(hwnd);
             }
             false
         }

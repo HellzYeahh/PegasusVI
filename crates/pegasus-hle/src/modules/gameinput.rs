@@ -35,6 +35,19 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Stops rumble and releases DualSense adaptive trigger resistance on all open
+/// PlayStation pads before process exit (#875).
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Installs the DualSense adaptive-trigger hook when `PEGASUS_DS_TRIGGERS=1` is set.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();

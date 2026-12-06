@@ -233,6 +233,9 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// The colour without the interface (`crate::hudless`), read by the
+    /// configuration; none: the input stays empty.
+    pub hudless: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -281,7 +284,7 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: Resource::NONE,
+            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,

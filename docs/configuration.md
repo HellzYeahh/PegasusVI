@@ -22,6 +22,7 @@ PegasusVI does not bundle proprietary third-party upscaler binaries. To enable h
 - **NVIDIA DLSS (`bin\dlss\` or `PEGASUS_DLSS_PATH`):**
   - `nvngx_dlss.dll` (Super Resolution)
   - `nvngx_dlssg.dll` (Frame Generation)
+  - `nvngx_dlssd.dll` (Optional: DLSS Ray Reconstruction)
 - **AMD FSR (`bin\fsr\` or `PEGASUS_FSR_PATH`):**
   - `amd_fidelityfx_loader_dx12.dll`
   - `amd_fidelityfx_upscaler_dx12.dll`
@@ -56,10 +57,12 @@ Once present, configure **Render resolution** (`auto` or live fixed size), **Ups
 | `PEGASUS_UPSCALER` | `off`, `dlss`, `fsr` | Upscaler backend |
 | `PEGASUS_UPSCALER_MODEL` | `auto`, `cnn`, `transformer` | DLSS render preset (`Auto`, `CNN` Preset E, or `Transformer` Preset M) |
 | `PEGASUS_UPSCALER_SCALE` | `native`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33`..`1.0` | Internal render scale ratio |
+| `PEGASUS_RAY_RECONSTRUCTION` | `0` / `1` | Enable DLSS Ray Reconstruction (`nvngx_dlssd.dll`) driven by the title's G-buffer (falls back to Super Resolution when unavailable) |
 | `PEGASUS_SHARPENING` | `off` or `0.0`..`1.0` | Post-upscale sharpening strength |
 | `PEGASUS_EXPOSURE` | `-2.0`..`+2.0` | Live exposure brightness offset (EV) |
 | `PEGASUS_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x`, `5x`, `6x` | Frame generation multiplier |
 | `PEGASUS_FRAME_GENERATOR` | `dlss`, `fsr` | Frame generation backend |
+| `PEGASUS_FG_HUDLESS` | `0` / `1` | Enable (`1`, default) or disable (`0`) HUD-less UI exclusion capture for Frame Generation |
 | `PEGASUS_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode |
 | `PEGASUS_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` | Streamed texture mip-drop offset |
 | `PEGASUS_PERF_OVERLAY` | `0` / `1` | Start with the `F2` Performance HUD shown |

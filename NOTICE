@@ -10,11 +10,12 @@ version. See the LICENSE file for the complete license text.
 Upstream & Open-Source Attributions
 ================================================================================
 
-1. VIctory & Community Contributors (GPL-3.0-or-later)
+1. VIctory, Darner & Community Contributors (GPL-3.0-or-later)
    PegasusVI is derived from open-source Xbox Series compatibility layer work
-   originally licensed under GPL-3.0-or-later, substantially refactored,
-   re-architected, and extended with new shader translation rules, audio/input
-   subsystems, TrueType UI rendering, and performance telemetry.
+   originally licensed under GPL-3.0-or-later (including VIctory, Darner
+   call-site thunks by TrustNo1, and community contributors), substantially
+   refactored, re-architected, and extended with new shader translation rules,
+   audio/input subsystems, TrueType UI rendering, and performance telemetry.
 
 2. D3D12 Memory Allocator (MIT License)
    Copyright (c) 2019-2025 Advanced Micro Devices, Inc.

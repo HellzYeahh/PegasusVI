@@ -502,7 +502,6 @@ pub(crate) fn bracket_for(
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or
 /// [`ACCESS_UNORDERED_ACCESS`]) and back.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     around_for(texture, sub, layout, access, false)
 }
@@ -1123,11 +1122,11 @@ impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
-    /// - Before a copy: shader accesses before (copies before it waited
-    ///   behind them already); the copy after, named by its sync alone.
+    /// - Before a copy: earlier accesses, including copies and uploads
+    ///   recorded outside this helper; the copy after, named by its sync.
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
-    /// - After a copy: its writes before; anything after.
+    /// - After a copy: its reads and writes before; anything after.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
@@ -1139,9 +1138,11 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::CopyAfter => {
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1922,9 +1923,13 @@ mod tests {
     #[test]
     fn sanitize_global_and_texture_enforce_compute_legality() {
         let wait_copy = Wait::CopyBefore.global_for(true);
-        assert_eq!(wait_copy.sync, [SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_COPY]);
+        assert_eq!(wait_copy.sync, [SYNC_ALL, SYNC_COPY]);
         assert_eq!(wait_copy.access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(wait_copy.sync[0] & GRAPHICS_ONLY_SYNC, 0);
+
+        let wait_copy_after = Wait::CopyAfter.global_for(true);
+        assert_eq!(wait_copy_after.sync, [SYNC_COPY, SYNC_ALL]);
+        assert_eq!(wait_copy_after.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
 
         let sync_full = sanitize_global_compute(FULL);
         assert_eq!(sync_full, FULL);
