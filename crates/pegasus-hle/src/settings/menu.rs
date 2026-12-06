@@ -52,6 +52,11 @@ pub fn cursor_is_hand() -> bool {
     CURSOR_HAND.load(Ordering::Relaxed)
 }
 
+pub(super) fn clear_overlay_flags() {
+    CURSOR_HAND.store(false, Ordering::Relaxed);
+    MENU_OPEN.store(false, Ordering::Release);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OpenDropdown {
     /// Index into `State::opts`.
@@ -214,48 +219,82 @@ pub(super) fn refresh_if_open(s: &State) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseDownAction {
+    Unchanged,
+    Redraw,
+    SaveAndRestart,
+}
+
+fn finish_save_and_restart(snapshot: (std::path::PathBuf, String)) {
+    match super::save_and_restart_unlocked(Some(snapshot)) {
+        Ok(()) => {
+            let mut guard = state();
+            if let Some(s) = guard.as_mut() {
+                close_menu(s);
+            }
+        }
+        Err(e) => {
+            let mut guard = state();
+            if let Some(s) = guard.as_mut() {
+                s.menu.note = Some(e);
+                if s.menu.open {
+                    show(s);
+                }
+            }
+        }
+    }
+}
+
 /// Polled keyboard + gamepad input handler from `gameinput`. Returns `true` when title input must be swallowed.
 pub fn input(held: u32, anything: bool) -> bool {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else {
-        return false;
-    };
-    let pressed = held & !s.menu.held;
-    s.menu.held = held;
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close_menu(s);
-        } else {
-            open_menu(s);
-        }
-        return true;
-    }
-    if !s.menu.open {
-        if s.menu.swallow && anything {
+    let mut restart = None;
+    {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else {
+            return false;
+        };
+        let pressed = held & !s.menu.held;
+        s.menu.held = held;
+        if pressed & TOGGLE != 0 {
+            if s.menu.open {
+                close_menu(s);
+            } else {
+                open_menu(s);
+            }
             return true;
         }
-        s.menu.swallow = false;
-        return false;
+        if !s.menu.open {
+            if s.menu.swallow && anything {
+                return true;
+            }
+            s.menu.swallow = false;
+            return false;
+        }
+        let now = Instant::now();
+        let mut act = pressed;
+        match s.menu.repeat {
+            _ if pressed & DIRECTIONS != 0 => {
+                let d = pressed & DIRECTIONS;
+                s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+            }
+            Some((d, _)) if held & d == 0 => s.menu.repeat = None,
+            Some((d, at)) if now >= at => {
+                act |= d;
+                s.menu.repeat = Some((d, now + REPEAT_EVERY));
+            }
+            _ => {}
+        }
+        if act != 0 {
+            if act_on(s, act) {
+                restart = Some(super::restart_snapshot(s));
+            } else if s.menu.open {
+                show(s);
+            }
+        }
     }
-    let now = Instant::now();
-    let mut act = pressed;
-    match s.menu.repeat {
-        _ if pressed & DIRECTIONS != 0 => {
-            let d = pressed & DIRECTIONS;
-            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
-        }
-        Some((d, _)) if held & d == 0 => s.menu.repeat = None,
-        Some((d, at)) if now >= at => {
-            act |= d;
-            s.menu.repeat = Some((d, now + REPEAT_EVERY));
-        }
-        _ => {}
-    }
-    if act != 0 {
-        act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+    if let Some(snapshot) = restart {
+        finish_save_and_restart(snapshot);
     }
     true
 }
@@ -274,13 +313,27 @@ pub fn on_mouse_move(lx: i32, ly: i32) {
 
 /// Mouse left-button press in logical modal coordinates `(lx, ly)`.
 pub fn on_mouse_down(lx: i32, ly: i32) {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    if !s.menu.open {
-        return;
+    let mut restart = None;
+    {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        if !s.menu.open {
+            return;
+        }
+        match apply_mouse_down_action(s, lx, ly) {
+            MouseDownAction::Unchanged => {}
+            MouseDownAction::Redraw => {
+                if s.menu.open {
+                    show(s);
+                }
+            }
+            MouseDownAction::SaveAndRestart => {
+                restart = Some(super::restart_snapshot(s));
+            }
+        }
     }
-    if apply_mouse_down(s, lx, ly) && s.menu.open {
-        show(s);
+    if let Some(snapshot) = restart {
+        finish_save_and_restart(snapshot);
     }
 }
 
@@ -395,7 +448,12 @@ fn apply_mouse_move(s: &mut State, lx: i32, ly: i32) -> bool {
     changed
 }
 
+#[cfg(test)]
 fn apply_mouse_down(s: &mut State, lx: i32, ly: i32) -> bool {
+    !matches!(apply_mouse_down_action(s, lx, ly), MouseDownAction::Unchanged)
+}
+
+fn apply_mouse_down_action(s: &mut State, lx: i32, ly: i32) -> MouseDownAction {
     let view = build_view(s);
     let layout = compute_layout(&view);
     let hit = layout.hit_test(lx, ly);
@@ -407,12 +465,12 @@ fn apply_mouse_down(s: &mut State, lx: i32, ly: i32) -> bool {
                 s.menu.dropdown = None;
                 s.menu.note = None;
                 change(s, dd.opt_idx, pick_of(idx));
-                true
+                MouseDownAction::Redraw
             }
-            MenuHit::DropdownBackground => false,
+            MenuHit::DropdownBackground => MouseDownAction::Unchanged,
             _ => {
                 s.menu.dropdown = None;
-                true
+                MouseDownAction::Redraw
             }
         };
     }
@@ -421,33 +479,32 @@ fn apply_mouse_down(s: &mut State, lx: i32, ly: i32) -> bool {
     match hit {
         MenuHit::HeaderClose | MenuHit::FooterClose => {
             close_menu(s);
-            false
+            MouseDownAction::Unchanged
         }
         MenuHit::Tab(i) => {
             if i < TABS.len() && s.menu.tab != i {
                 s.menu.tab = i;
                 s.menu.hovered_slot = None;
                 s.menu.dropdown = None;
-                return true;
+                return MouseDownAction::Redraw;
             }
-            false
+            MouseDownAction::Unchanged
         }
         MenuHit::ResetTab => {
             reset_active_tab(s);
-            true
+            MouseDownAction::Redraw
         }
-        MenuHit::SaveAndRestart => {
-            if let Err(e) = super::save_and_restart() {
-                s.menu.note = Some(e);
-            }
-            true
-        }
+        MenuHit::SaveAndRestart => MouseDownAction::SaveAndRestart,
         MenuHit::ScrollbarTrack(rel_y) => {
             s.menu.dragging_scrollbar = true;
             if let Some(track) = layout.scrollbar_track {
-                scroll_from_track_y(s, track.h, rel_y)
+                if scroll_from_track_y(s, track.h, rel_y) {
+                    MouseDownAction::Redraw
+                } else {
+                    MouseDownAction::Unchanged
+                }
             } else {
-                false
+                MouseDownAction::Unchanged
             }
         }
         MenuHit::Row(slot) | MenuHit::RowControl(slot) => {
@@ -455,13 +512,15 @@ fn apply_mouse_down(s: &mut State, lx: i32, ly: i32) -> bool {
             let list = on_tab(s, tab);
             let idx = s.menu.top[tab] + slot;
             let Some(&opt_idx) = list.get(idx) else {
-                return false;
+                return MouseDownAction::Unchanged;
             };
             s.menu.cursor[tab] = idx;
             activate_option(s, opt_idx, slot);
-            true
+            MouseDownAction::Redraw
         }
-        MenuHit::DropdownItem(_) | MenuHit::DropdownBackground | MenuHit::ModalBody | MenuHit::Outside => false,
+        MenuHit::DropdownItem(_) | MenuHit::DropdownBackground | MenuHit::ModalBody | MenuHit::Outside => {
+            MouseDownAction::Unchanged
+        }
     }
 }
 
@@ -549,11 +608,11 @@ fn reset_active_tab(s: &mut State) {
     }
 }
 
-fn act_on(s: &mut State, act: u32) {
+fn act_on(s: &mut State, act: u32) -> bool {
     let tab = s.menu.tab;
     let list = on_tab(s, tab);
     let at = s.menu.cursor[tab].min(list.len().saturating_sub(1));
-    let Some(&opt_idx) = list.get(at) else { return };
+    let Some(&opt_idx) = list.get(at) else { return false };
     s.menu.note = None;
 
     if let Some(mut dd) = s.menu.dropdown {
@@ -565,10 +624,10 @@ fn act_on(s: &mut State, act: u32) {
         } else if act & CONFIRM != 0 {
             s.menu.dropdown = None;
             change(s, dd.opt_idx, pick_of(dd.highlighted));
-            return;
+            return false;
         } else if act & BACK != 0 {
             s.menu.dropdown = None;
-            return;
+            return false;
         }
         if dd.highlighted < dd.scroll_offset {
             dd.scroll_offset = dd.highlighted;
@@ -576,7 +635,7 @@ fn act_on(s: &mut State, act: u32) {
             dd.scroll_offset = dd.highlighted + 1 - MAX_DROPDOWN_VISIBLE;
         }
         s.menu.dropdown = Some(dd);
-        return;
+        return false;
     }
 
     if act & UP != 0 {
@@ -593,13 +652,10 @@ fn act_on(s: &mut State, act: u32) {
         let slot = at.saturating_sub(s.menu.top[tab]).min(VISIBLE_ROWS - 1);
         activate_option(s, opt_idx, slot);
     } else if act & RESTART != 0 {
-        if let Err(e) = super::save_and_restart() {
-            s.menu.note = Some(e);
-        }
-        return;
+        return true;
     } else if act & BACK != 0 {
         close_menu(s);
-        return;
+        return false;
     }
 
     let tab = s.menu.tab;
@@ -610,6 +666,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if at >= *top + VISIBLE_ROWS {
         *top = at + 1 - VISIBLE_ROWS;
     }
+    false
 }
 
 fn change(s: &mut State, o: usize, to: Pick) {
@@ -1166,5 +1223,88 @@ mod tests {
         let fps_cap_post = post_hook.rows.iter().find(|r| r.label == "FPS Cap").unwrap();
         assert_eq!(fps_cap_post.badge, BadgeKind::Live);
         let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn save_and_restart_from_mouse_down_and_input_never_relocks_state() {
+        use super::super::{LAST_RESTART_CAPTURE, TEST_STATE_SERIAL};
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let path = s.path.clone();
+        let res_idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        change(&mut s, res_idx, Some(0)); // 3840x2160
+        let _ = std::fs::remove_file(&path); // Prove Save & Restart itself flushes to disk.
+
+        let layout = compute_layout(&build_view(&s));
+        let rb = layout.restart_btn;
+        let click_x = rb.x + rb.w / 2;
+        let click_y = rb.y + rb.h / 2;
+
+        // 1. Mouse click Save & Restart while STATE is populated (would deadlock if guard stayed held).
+        MENU_OPEN.store(true, Ordering::Release);
+        *state() = Some(s);
+        *LAST_RESTART_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        on_mouse_down(click_x, click_y);
+        assert!(
+            LAST_RESTART_CAPTURE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some(),
+            "on_mouse_down Save & Restart must trigger unlocked restart handoff"
+        );
+        assert!(!is_open(), "menu closes cleanly after restart handoff");
+        let saved = std::fs::read_to_string(&path).expect("settings.ini flushed to disk");
+        assert!(saved.contains("resolution = 3840x2160"), "saved INI: {saved}");
+
+        // 2. Keyboard/gamepad RESTART (F5 / Y) through public input() also drops STATE before restarting.
+        {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            s.menu.open = true;
+            s.menu.held = 0;
+        }
+        MENU_OPEN.store(true, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
+        assert!(input(RESTART, true));
+        assert!(
+            LAST_RESTART_CAPTURE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some(),
+            "input(RESTART) must trigger unlocked restart handoff"
+        );
+        assert!(!is_open(), "menu closes cleanly after F5/Y restart handoff");
+        assert!(path.is_file(), "input(RESTART) flushed settings.ini");
+
+        // 3. Error path keeps menu open and displays note cleanly without holding lock across save().
+        let missing_dir = path.with_file_name("missing_restart_dir_nonexistent").join("settings.ini");
+        {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            s.menu.open = true;
+            s.menu.held = 0;
+            s.path = missing_dir;
+        }
+        MENU_OPEN.store(true, Ordering::Release);
+        on_mouse_down(click_x, click_y);
+        assert!(
+            LAST_RESTART_CAPTURE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "failed flush must not trigger restart"
+        );
+        assert!(is_open(), "menu stays open so user sees error note");
+        {
+            let guard = state();
+            let note = guard.as_ref().unwrap().menu.note.as_deref().unwrap_or_default();
+            assert!(note.starts_with("failed to write "), "unexpected note: {note}");
+        }
+
+        *state() = None;
+        clear_overlay_flags();
+        let _ = std::fs::remove_file(&path);
     }
 }

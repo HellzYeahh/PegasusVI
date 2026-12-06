@@ -173,6 +173,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+pub(super) static TEST_STATE_SERIAL: Mutex<()> = Mutex::new(());
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -648,37 +651,100 @@ where
     out
 }
 
-/// Flushes `settings.ini` to disk, spawns a clean replacement instance without user-setting
-/// override env vars (preserving structural paths like `PEGASUS_DATA_DIR`), and exits cleanly.
-pub fn save_and_restart() -> Result<(), String> {
-    if let Some(s) = state().as_mut() {
-        save(&s.path, &s.file.text()).map_err(|e| format!("failed to write {}: {e}", s.path.display()))?;
-        println!("settings       Save & Restart: flushed {}", s.path.display());
-    }
-    crate::modules::gameinput::mouse::release_cursor();
-    pegasus_gpu::overlay::hide();
-    pegasus_gpu::pipeline::save_pipeline_cache();
+fn restart_snapshot(s: &State) -> (PathBuf, String) {
+    (s.path.clone(), s.file.text())
+}
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let args = filter_restart_args(std::env::args_os().skip(1));
-    let mut command = std::process::Command::new(&exe);
-    command.args(&args);
+fn build_restart_command(exe: &Path, args: &[std::ffi::OsString]) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command.args(args);
     for var in RESTART_STRIPPED_ENV_VARS {
         command.env_remove(var);
     }
-    crate::modules::lifecycle::pass_relaunch_handle(&mut command);
-    let child = command.spawn().map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
-    println!(
-        "settings       Save & Restart: spawned replacement PID {} ({})",
-        child.id(),
-        exe.display()
+    command
+}
+
+#[cfg(not(test))]
+fn trigger_restart_shutdown(exe: PathBuf, args: Vec<std::ffi::OsString>) {
+    crate::modules::lifecycle::end_title(
+        "settings restart",
+        Box::new(move || {
+            let mut command = build_restart_command(&exe, &args);
+            crate::modules::lifecycle::pass_relaunch_handle(&mut command);
+            match command.spawn() {
+                Ok(child) => println!(
+                    "settings       Save & Restart: spawned replacement PID {} ({})",
+                    child.id(),
+                    exe.display()
+                ),
+                Err(e) => {
+                    eprintln!(
+                        "settings       Save & Restart: failed to spawn {}: {e}",
+                        exe.display()
+                    );
+                    tracing::warn!(%e, "settings: Save & Restart failed to spawn replacement");
+                }
+            }
+            // Note: `lifecycle::end()` already saves the pipeline cache before `TerminateProcess`.
+            {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+            }
+        }),
     );
-    {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
+}
+
+#[cfg(test)]
+pub(super) static LAST_RESTART_CAPTURE: Mutex<Option<(PathBuf, Vec<std::ffi::OsString>)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn trigger_restart_shutdown(exe: PathBuf, args: Vec<std::ffi::OsString>) {
+    assert!(
+        STATE.try_lock().is_ok(),
+        "STATE mutex must not be locked during restart shutdown"
+    );
+    let _cmd = build_restart_command(&exe, &args);
+    *LAST_RESTART_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((exe, args));
+}
+
+/// Flushes `settings.ini` to disk, hides overlays / unlocks cursor, and hands off a clean
+/// replacement launch + process termination to [`crate::modules::lifecycle::end_title`].
+///
+/// Must never be called while `STATE` is locked.
+pub(super) fn save_and_restart_unlocked(snapshot: Option<(PathBuf, String)>) -> Result<(), String> {
+    #[cfg(test)]
+    assert!(
+        STATE.try_lock().is_ok(),
+        "STATE mutex must not be locked when save_and_restart_unlocked runs"
+    );
+
+    if let Some((path, text)) = snapshot {
+        save(&path, &text).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        println!("settings       Save & Restart: flushed {}", path.display());
     }
-    std::process::exit(0);
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let args = filter_restart_args(std::env::args_os().skip(1));
+
+    crate::modules::gameinput::mouse::release_cursor();
+    pegasus_gpu::overlay::hide();
+    menu::clear_overlay_flags();
+
+    trigger_restart_shutdown(exe, args);
+    Ok(())
+}
+
+/// Flushes `settings.ini` to disk, spawns a clean replacement instance without user-setting
+/// override env vars (preserving structural paths like `PEGASUS_DATA_DIR`), and exits cleanly
+/// off the calling thread via [`crate::modules::lifecycle::end_title`].
+pub fn save_and_restart() -> Result<(), String> {
+    let snapshot = {
+        let guard = state();
+        guard.as_ref().map(restart_snapshot)
+    };
+    save_and_restart_unlocked(snapshot)
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -1408,6 +1474,7 @@ mod tests {
 
     #[test]
     fn legacy_frame_generation_ini_maps_cleanly_to_enabled_and_multiplier() {
+        let _serial = super::TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pegasus_fg_compat_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.ini");
@@ -1445,6 +1512,38 @@ mod tests {
             let s = guard.as_ref().unwrap();
             let en = s.opts.iter().find(|o| o.def.key == "frame_generation_enabled").unwrap();
             assert_eq!(en.wanted, None);
+        }
+
+        *super::state() = None;
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn save_and_restart_flushes_unlocked_and_strips_override_envs() {
+        let _serial = super::TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pegasus_restart_ext_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.ini");
+        std::fs::write(&p, "[display]\nframe_rate = 120\n").unwrap();
+
+        super::load(p.clone());
+        *super::LAST_RESTART_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        super::save_and_restart().expect("save_and_restart should succeed without deadlock");
+        let captured = super::LAST_RESTART_CAPTURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("restart handoff captured");
+        assert_eq!(captured.0, std::env::current_exe().unwrap());
+
+        let cmd = super::build_restart_command(&captured.0, &captured.1);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .collect();
+        for req in super::RESTART_STRIPPED_ENV_VARS {
+            assert!(removed.iter().any(|k| k == req), "missing env_remove for {req}");
         }
 
         *super::state() = None;
