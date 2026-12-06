@@ -3318,6 +3318,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            if l.is_compute() {
+                crate::queues::record_hw_dxr_build();
+            }
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }

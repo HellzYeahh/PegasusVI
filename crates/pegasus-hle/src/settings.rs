@@ -186,6 +186,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { kind: Kind::Bool, .. } => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => Some(0.0),
+            "1" | "true" | "yes" | "on" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         Target::Field { .. } => {
             let trimmed = text.trim();
             if s.key == "frame_rate" && trimmed.eq_ignore_ascii_case("uncapped") {

@@ -620,19 +620,28 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `PEGASUS_SUBRENDER_WORKERS` asks for, else `most`.
+/// `PEGASUS_SUBRENDER_WORKERS` asks for, else `None` when
+/// `PEGASUS_ASYNC_COMPUTE=1` keeps the title's 5 workers + async compute,
+/// else `most`.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = pegasus_core::env::var("PEGASUS_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: PEGASUS_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
+    if let Ok(text) = pegasus_core::env::var("PEGASUS_SUBRENDER_WORKERS") {
+        return match text.trim().parse::<usize>() {
+            Ok(n) if n == BUILT => None,
+            Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+            _ => {
+                tracing::warn!("recording threads: PEGASUS_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+                None
+            }
+        };
+    }
+    if let Ok(text) = pegasus_core::env::var("PEGASUS_ASYNC_COMPUTE") {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return None,
+            "0" | "false" | "no" | "off" => return (most > BUILT).then_some(most),
+            _ => {}
         }
     }
+    (most > BUILT).then_some(most)
 }
 
 /// Gives the title in the image at `base` the recording threads

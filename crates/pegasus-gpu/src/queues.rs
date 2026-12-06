@@ -64,7 +64,12 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +77,82 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `PEGASUS_ASYNC_COMPUTE_DIRECT=1`: keeps host queue [`COMPUTE`] on a second
+/// `D3D12_COMMAND_LIST_TYPE_DIRECT` engine instead of hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` (A/B fallback toggle).
+pub(crate) fn async_compute_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pegasus_core::env::var_os("PEGASUS_ASYNC_COMPUTE_DIRECT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("host queue COMPUTE: using fallback D3D12_COMMAND_LIST_TYPE_DIRECT (PEGASUS_ASYNC_COMPUTE_DIRECT=1)");
+        }
+        on
+    })
+}
+
+/// The D3D12 command list / queue type backing host queue [`COMPUTE`]: genuine
+/// hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` by default, or `DIRECT` when
+/// `PEGASUS_ASYNC_COMPUTE_DIRECT=1`.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    static TYPE: OnceLock<i32> = OnceLock::new();
+    let raw = *TYPE.get_or_init(|| {
+        if async_compute_direct() {
+            D3D12_COMMAND_LIST_TYPE_DIRECT.0
+        } else {
+            tracing::info!("host queue COMPUTE: using true hardware D3D12_COMMAND_LIST_TYPE_COMPUTE");
+            D3D12_COMMAND_LIST_TYPE_COMPUTE.0
+        }
+    });
+    D3D12_COMMAND_LIST_TYPE(raw)
+}
+
+/// Whether host queue [`COMPUTE`] and its lists actually use hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` (requiring compute-only command and
+/// barrier legality).
+#[inline]
+pub(crate) fn compute_is_true_compute() -> bool {
+    compute_type() == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+/// Per-frame hardware compute queue counters (active in all builds).
+/// `[submits, lists, dispatches, dxr_builds]`.
+static HW_COMPUTE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn record_hw_submit(lists: usize) {
+    HW_COMPUTE[0].fetch_add(1, Relaxed);
+    HW_COMPUTE[1].fetch_add(lists as u64, Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_hw_dispatch() {
+    HW_COMPUTE[2].fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_hw_dxr_build() {
+    HW_COMPUTE[3].fetch_add(1, Relaxed);
+}
+
+/// Emits an unconditional `INFO` telemetry line every report interval showing
+/// real activity on host queue [`COMPUTE`].
+pub(crate) fn hw_compute_line(frames: f64) {
+    let [submits, lists, dispatches, dxr_builds] =
+        [0, 1, 2, 3].map(|i| HW_COMPUTE[i].swap(0, Relaxed) as f64 / frames);
+    if submits == 0.0 && lists == 0.0 && dispatches == 0.0 && dxr_builds == 0.0 && one() {
+        return;
+    }
+    let kind = if one() {
+        "ONE_QUEUE->DIRECT"
+    } else if compute_is_true_compute() {
+        "HW_COMPUTE"
+    } else {
+        "FALLBACK_DIRECT"
+    };
+    tracing::info!(
+        "async compute ({kind}): {submits:.1} submits/frame, {lists:.1} lists/frame, {dispatches:.1} dispatches/frame, {dxr_builds:.1} DXR builds/frame"
+    );
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -449,4 +522,19 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_mapping_and_counters() {
+        assert_eq!(other(GRAPHICS), COMPUTE);
+        assert_eq!(other(COMPUTE), GRAPHICS);
+        assert_eq!(name(GRAPHICS), "graphics");
+        assert_eq!(name(COMPUTE), "compute");
+        assert_eq!(for_kind(0), GRAPHICS);
+        assert_eq!(for_kind(2), COMPUTE);
+    }
 }

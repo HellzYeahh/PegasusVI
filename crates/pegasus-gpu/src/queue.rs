@@ -263,7 +263,7 @@ fn submit_cut(this: This, lists: &[This]) {
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
-        host.execute(&now);
+        host.execute_on(&now, crate::queues::for_kind(queue(this).kind));
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -423,11 +423,12 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                         } else {
                             let _ = after;
                             let ran = {
+                                let kind = unsafe { (*(q as *const Queue)).kind };
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute(&runs);
+                                        host.execute_on(&runs, crate::queues::for_kind(kind));
                                         true
                                     }
                                     None => false,
@@ -668,7 +669,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
-        host.execute(&host_lists);
+        let target_queue = if this.is_null() {
+            crate::queues::GRAPHICS
+        } else {
+            crate::queues::for_kind(queue(this).kind)
+        };
+        host.execute_on(&host_lists, target_queue);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.

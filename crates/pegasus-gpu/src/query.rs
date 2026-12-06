@@ -409,6 +409,9 @@ fn chunk() -> Option<Chunk> {
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    if list.is_compute_type() {
+        return;
+    }
     count(C_BEGINS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -450,6 +453,9 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    if list.is_compute_type() {
+        return;
+    }
     count(C_ENDS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -549,6 +555,9 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
+    if list.is_compute_type() {
+        return;
+    }
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {

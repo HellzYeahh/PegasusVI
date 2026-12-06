@@ -488,7 +488,16 @@ pub const SETTINGS: &[Setting] = &[
     // -------------------------------------------------------------------------
     // Advanced
     // -------------------------------------------------------------------------
-    adv("async_compute_enabled", "Asynchronous compute", "Lets the title schedule work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
+    Setting {
+        key: "async_compute_enabled",
+        page: Page::Advanced,
+        label: "Asynchronous compute",
+        about: "Lets the title schedule work on its asynchronous compute queue.",
+        target: field(0x4f0, Kind::Bool),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("PEGASUS_ASYNC_COMPUTE"),
+    },
     adv("transfer_queues_enabled", "Transfer queues", "Lets the title use its copy/transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     adv("vrs_enabled", "Variable-rate shading", "Enables variable-rate shading where supported.", 0x619, Kind::Bool, SWITCH, When::Now),
     adv("bvh_quality", "Ray-tracing structure quality", "Quality of ray-tracing acceleration structures.", 0x4f8, Kind::I32, QUALITY, When::Now),

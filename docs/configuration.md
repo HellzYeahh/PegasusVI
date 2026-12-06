@@ -78,6 +78,8 @@ Once present, select **Upscaler**, **Upscaler mode**, **Frame generation**, and 
 | `PEGASUS_PROMPTS` | `auto`, `xbox`, `playstation`, `keys` | In-game button prompt icon style |
 | `PEGASUS_DS_TRIGGERS` | `0` / `1` | Enable DualSense adaptive triggers |
 | `PEGASUS_DS_LIGHTBAR` | `RRGGBB` or `off` | DualSense / DualShock 4 lightbar color |
+| `PEGASUS_ASYNC_COMPUTE` | `0` / `1` | Enable the title's asynchronous compute schedule on the hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (also configurable in `F1` -> `Advanced`) |
+| `PEGASUS_ASYNC_COMPUTE_DIRECT` | `0` / `1` | Fallback toggle (`1`) to back the async compute queue with a second `D3D12_COMMAND_LIST_TYPE_DIRECT` queue instead of hardware `COMPUTE` |
 | `PEGASUS_PIPELINE_WAIT_MS` | Milliseconds (e.g. `8`) | Cap per-frame wait when compiling new pipelines mid-play |
 | `PEGASUS_NO_ADVISOR` | `0` / `1` | Silence startup hardware/driver checks |
 
