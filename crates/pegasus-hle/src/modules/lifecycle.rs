@@ -248,9 +248,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "PEGASUS_RELAUNCHED_FROM";
 
-/// Starts `larp` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
-pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+/// Attaches an inheritable duplicate handle of the current process in `PEGASUS_RELAUNCHED_FROM`
+/// so a replacement `pegasus` process waits until this instance exits before opening shared files.
+pub(crate) fn pass_relaunch_handle(command: &mut std::process::Command) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -265,12 +265,18 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
             DUPLICATE_SAME_ACCESS,
         )
     } != 0;
+    if duplicated {
+        command.env(RELAUNCHED_FROM, (me as usize).to_string());
+    }
+}
+
+/// Starts `larp` again with `args` (after the title has suspended); the
+/// new process waits until this one has ended.
+pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
+        pass_relaunch_handle(&mut command);
         command.spawn()
     });
     match spawned {

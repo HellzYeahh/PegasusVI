@@ -1,17 +1,17 @@
 # Configuration Reference
 
 PegasusVI can be configured through:
-1. **In-game `F1` Settings Menu** (recommended — mouse-driven tabs and dropdowns; writes immediately to `settings.ini`).
+1. **In-game `F1` Settings Menu** (recommended — mouse-driven tabs and dropdowns; writes immediately to `settings.ini` with zero `[LOCKED]` options, and offers **Save & Restart** via footer button or `F5`/`Y` for startup-only changes).
 2. **`data\<TitleID>\settings.ini`** (plain INI file; see [`settings.example.ini`](../settings.example.ini)).
-3. **`PEGASUS_*` Environment Variables** (override `settings.ini` when set).
+3. **`PEGASUS_*` Environment Variables** (override `settings.ini` at launch; changing the option in `F1` persists your new choice to `settings.ini`, and **Save & Restart** applies it cleanly without env overrides).
 
 ---
 
 ## Recommended GPU Guidelines
 
 - **Global Illumination (`global_illumination_quality`):** On NVIDIA GPUs, **`high`** is the recommended maximum ceiling over `ultra` for optimal stability and visual consistency.
-- **8–12 GB VRAM GPUs:** Use `PEGASUS_CONSOLE=series-s`, set `texture_detail = 1 level down` (or `full` with `--stream-budget 2500`), and monitor VRAM usage with the `F2` Performance HUD.
-- **High-Refresh Displays:** Set `frame_rate = 0 (Uncapped)` (or `120`) in `Display` and pair with DLSS/FSR upscaling and optional Frame Generation.
+- **8–12 GB VRAM GPUs:** Select `Xbox Series S` under `F1` → `Graphics` → `Profile Type` (and click **Save & Restart** / `F5`), set `texture_detail = 1 level down` (or `full` with `--stream-budget 2500`), and monitor VRAM usage with the `F2` Performance HUD.
+- **High-Refresh Displays:** Set `FPS Cap` (`frame_rate`) to `unlocked` (or `120`) and `FPS Target` (`desired_fps`) to `unlocked` in `Display`, and pair with DLSS/FSR upscaling and optional Frame Generation (`2x`–`6x` on supported GPUs).
 
 ---
 
@@ -27,7 +27,7 @@ PegasusVI does not bundle proprietary third-party upscaler binaries. To enable h
   - `amd_fidelityfx_upscaler_dx12.dll`
   - `amd_fidelityfx_framegeneration_dx12.dll`
 
-Once present, select **Upscaler**, **Upscaler mode**, **Frame generation**, and **Frame generator** live from the `F1` Settings Menu (`Display` tab).
+Once present, configure **Render resolution** (`auto` or live fixed size), **Upscaler**, **Upscaler type** (`Auto`, `CNN`, `Transformer`), **Upscaler quality** (`Native (DLAA)` through `Ultra Performance`), **Frame generation** toggle, **Frame gen multiplier** (`2x`–`6x`), and **Frame generator** live from the `F1` Settings Menu (`Display` tab).
 
 ---
 
@@ -40,7 +40,7 @@ Once present, select **Upscaler**, **Upscaler mode**, **Frame generation**, and 
 | `PEGASUS_GAME_DIR` | Path to your unpacked title directory |
 | `PEGASUS_DATA_DIR` | Persistent storage root (saves, `settings.ini`, crash logs) |
 | `PEGASUS_CACHE_DIR` | Derived cache root (translated shaders, DirectStorage cache, prepared images) |
-| `PEGASUS_CONSOLE` | Default console profile when `--console` is omitted (`series-x` or `series-s`) |
+| `PEGASUS_CONSOLE` / `PEGASUS_CONSOLE_PROFILE` | Override saved `console_profile` (`series-x` or `series-s`) at launch |
 | `PEGASUS_SHADER_REPLACE` | Custom directory containing compiled `*.dxil` replacement shaders |
 | `PEGASUS_LANGUAGE` | UI language (`auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`) |
 | `PEGASUS_LOG` | Tracing filter (e.g. `info`, `pegasus_gpu=debug`); falls back to `RUST_LOG` |
@@ -49,13 +49,16 @@ Once present, select **Upscaler**, **Upscaler mode**, **Frame generation**, and 
 
 | Variable | Values | Description |
 |---|---|---|
+| `PEGASUS_RENDER_RESOLUTION` | `auto`, `3840x2160`, `2560x1440`, `1920x1080`, `1712x960`, `1664x936`, `1488x832`, `1280x720`, `960x544` | Internal render resolution before upscaling (applied live via frame reset) |
 | `PEGASUS_RESOLUTION` | `3840x2160`, `2560x1440`, `1920x1080`, `1664x936`, `1280x720` | Output resolution (applied at launch) |
-| `PEGASUS_FRAME_RATE` | `30`, `40`, `60`, `120`, `0` / `uncapped` | Frame-rate cap |
+| `PEGASUS_FRAME_RATE` | `30`, `60`, `90`, `120`, `unlocked` / `0` | Frame-rate cap (`FPS Cap`) |
+| `PEGASUS_DESIRED_FPS` | `30`, `60`, `unlocked` / `0` | Auxiliary desired frame-rate target (`FPS Target`) |
 | `PEGASUS_UPSCALER` | `off`, `dlss`, `fsr` | Upscaler backend |
-| `PEGASUS_UPSCALER_SCALE` | `0.33`..`1.0` | Internal render scale ratio |
+| `PEGASUS_UPSCALER_MODEL` | `auto`, `cnn`, `transformer` | DLSS render preset (`Auto`, `CNN` Preset E, or `Transformer` Preset M) |
+| `PEGASUS_UPSCALER_SCALE` | `native`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33`..`1.0` | Internal render scale ratio |
 | `PEGASUS_SHARPENING` | `off` or `0.0`..`1.0` | Post-upscale sharpening strength |
 | `PEGASUS_EXPOSURE` | `-2.0`..`+2.0` | Live exposure brightness offset (EV) |
-| `PEGASUS_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | Frame generation multiplier |
+| `PEGASUS_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x`, `5x`, `6x` | Frame generation multiplier |
 | `PEGASUS_FRAME_GENERATOR` | `dlss`, `fsr` | Frame generation backend |
 | `PEGASUS_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode |
 | `PEGASUS_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` | Streamed texture mip-drop offset |

@@ -16,9 +16,9 @@ A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series
 
 ## Highlights
 
-- **Interactive Mouse-Driven Settings Menu (`F1`)** — Modern Obsidian & Gold modal UI with crisp anti-aliased TrueType typography (`Bahnschrift` + `Cascadia Mono`), four category tabs (`Display`, `Overlay`, `Graphics`, `Advanced`), interactive floating dropdown popups, single-click toggles, mouse-wheel scrolling, and full keyboard/gamepad navigation.
+- **Interactive Mouse-Driven Settings Menu (`F1`)** — Modern Obsidian & Gold modal UI with crisp anti-aliased TrueType typography (`Bahnschrift` + `Cascadia Mono`), four category tabs (`Display`, `Overlay`, `Graphics`, `Advanced`), interactive floating dropdown popups, single-click toggles, mouse-wheel scrolling, full keyboard/gamepad navigation, zero `[LOCKED]` items even when launch environment overrides are active, and one-click **Save & Restart** (`F5` / `Y`) for startup-only options such as output resolution or `Profile Type` (`Series X` / `Series S`).
 - **Performance Telemetry HUD (`F2` / `Shift+F2`)** — Three live modes (`Simple` horizontal telemetry pill, `Medium` compact card, `Extended` VRAM pool breakdown + rolling sparklines + host hardware summary) with zero overhead when hidden.
-- **Modern Upscaling & Frame Generation** — Drop-in support for NVIDIA DLSS, AMD FSR, NVIDIA Reflex, post-upscale sharpening (NIS / RCAS), and live EV exposure adjustment.
+- **Modern Upscaling & Frame Generation** — Drop-in support for NVIDIA DLSS (including live **CNN** Preset E / **Transformer** Preset M switching, **Native (DLAA)**, live fixed **Render resolution**, and **2×–6×** multi-frame generation on supported hardware), AMD FSR, NVIDIA Reflex, post-upscale sharpening (NIS / RCAS), and live EV exposure adjustment.
 - **Hardware Async Compute Queue** — Runs the title's async compute workloads on a true hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`PEGASUS_ASYNC_COMPUTE=1` or `F1` → `Advanced`, with `PEGASUS_ASYNC_COMPUTE_DIRECT=1` fallback).
 - **Flexible Input** — Full Raw Input mouse & keyboard camera control (`controls.ini` remappable), native DualSense / DualShock 4 HID (USB & Bluetooth) with adaptive triggers, and XInput / SDL3 gamepads.
 - **7-Language UI Localization** — English, Deutsch, Français, Polski, Türkçe, 简体中文, and 繁體中文 with automatic OS language detection.
@@ -47,6 +47,7 @@ A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series
 | **`F1`** | Open / close the **PegasusVI Settings Menu** (unlocks mouse cursor automatically) |
 | **`F2`** | Show / hide the **Performance HUD** |
 | **`Shift + F2`** | Cycle Performance HUD mode (`Simple` → `Medium` → `Extended`) |
+| **`F5`** / **`Y`** *(in `F1` Menu)* | **Save & Restart** — flush `settings.ini` and cleanly relaunch with updated startup settings |
 | **`Alt + Enter`** | Toggle borderless fullscreen / windowed mode |
 | **`View + Menu`** *(Gamepad)* | Open / close the **PegasusVI Settings Menu** (`LB + RB + View` also works) |
 

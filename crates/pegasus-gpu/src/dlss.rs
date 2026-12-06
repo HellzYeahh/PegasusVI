@@ -43,7 +43,10 @@
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -66,16 +69,36 @@ pub const FSR: u32 = 2;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
-/// What is asked for: the upscaler, and the render size as a part of the
-/// output size (an `f32`'s bits).
+/// DLSS model presets exposed through `upscaler_model` (`Auto`, `CNN`, `Transformer`).
+pub const MODEL_AUTO: u32 = 0;
+pub const MODEL_CNN: u32 = 1;
+pub const MODEL_TRANSFORMER: u32 = 2;
+
+/// Unified asked vs taken upscaler settings resolved at start and at each frame reset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Config {
+    upscaler: u32,
+    scale_bits: u32,
+    /// Packed `(width << 16) | height` in pixels, or `0` for Auto (follow `scale_bits`).
+    render_size: u32,
+    model: u32,
+}
+
+/// What is asked for: upscaler, scale ratio, optional explicit render size, and model preset.
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_RENDER_SIZE: AtomicU32 = AtomicU32::new(0);
+static ASKED_MODEL: AtomicU32 = AtomicU32::new(MODEL_AUTO);
 
-/// What the title is answered with: the scale's bits, the upscaler above
-/// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
-static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
-const NOT_TAKEN: u64 = u64::MAX;
-const UPSCALER_SHIFT: u32 = 32;
+/// What the title was last answered with (written once at first query, then only in [`resetting`]).
+static TAKEN_INIT: AtomicBool = AtomicBool::new(false);
+static TAKEN_LOCK: Mutex<()> = Mutex::new(());
+static TAKEN_UPSCALER: AtomicU32 = AtomicU32::new(OWN);
+static TAKEN_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static TAKEN_RENDER_SIZE: AtomicU32 = AtomicU32::new(0);
+static TAKEN_MODEL: AtomicU32 = AtomicU32::new(MODEL_AUTO);
+/// Lock-free reset dirty flag set whenever asked config diverges from taken config.
+static NEEDS_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
@@ -114,9 +137,23 @@ fn name(upscaler: u32) -> &'static str {
     }
 }
 
-/// The upscaler of what is asked or taken.
-fn upscaler_of(taken: u64) -> u32 {
-    (taken >> UPSCALER_SHIFT) as u32
+fn model_name(model: u32) -> &'static str {
+    match model {
+        MODEL_CNN => "CNN (Preset E)",
+        MODEL_TRANSFORMER => "Transformer (Preset M)",
+        _ => "Auto",
+    }
+}
+
+fn pack_render_size(size: Option<(u32, u32)>) -> u32 {
+    match size {
+        Some((w, h)) if w > 0 && h > 0 => ((w.min(u32::from(u16::MAX))) << 16) | h.min(u32::from(u16::MAX)),
+        _ => 0,
+    }
+}
+
+fn unpack_render_size(packed: u32) -> Option<(u32, u32)> {
+    (packed != 0).then_some((packed >> 16, packed & 0xFFFF))
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
@@ -130,8 +167,38 @@ fn asked_upscaler() -> u32 {
     }
 }
 
-fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+fn asked_config() -> Config {
+    Config {
+        upscaler: asked_upscaler(),
+        scale_bits: ASKED_SCALE.load(Relaxed),
+        render_size: ASKED_RENDER_SIZE.load(Relaxed),
+        model: ASKED_MODEL.load(Relaxed),
+    }
+}
+
+fn taken_snapshot() -> Config {
+    Config {
+        upscaler: TAKEN_UPSCALER.load(Relaxed),
+        scale_bits: TAKEN_SCALE.load(Relaxed),
+        render_size: TAKEN_RENDER_SIZE.load(Relaxed),
+        model: TAKEN_MODEL.load(Relaxed),
+    }
+}
+
+fn store_taken(cfg: Config) {
+    TAKEN_UPSCALER.store(cfg.upscaler, Relaxed);
+    TAKEN_SCALE.store(cfg.scale_bits, Relaxed);
+    TAKEN_RENDER_SIZE.store(cfg.render_size, Relaxed);
+    TAKEN_MODEL.store(cfg.model, Relaxed);
+    TAKEN_INIT.store(true, Release);
+}
+
+fn refresh_reset_flag() {
+    if !TAKEN_INIT.load(Acquire) {
+        return;
+    }
+    let dirty = taken_snapshot() != asked_config();
+    NEEDS_RESET.store(dirty, Release);
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -140,6 +207,7 @@ fn asked_for() -> u64 {
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    refresh_reset_flag();
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -155,6 +223,35 @@ pub fn missing(upscaler: u32, why: &str) {
 /// reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    refresh_reset_flag();
+}
+
+/// Asks for an explicit render resolution `(width, height)` (`None` for
+/// `Auto (Upscaler)`, which follows `Upscaler quality`); clamped cleanly to
+/// the title's 16-px grid and `<= output` at [`render_size`], and applied
+/// live via the title's frame reset.
+pub fn ask_render_size(size: Option<(u32, u32)>) {
+    ASKED_RENDER_SIZE.store(pack_render_size(size), Relaxed);
+    refresh_reset_flag();
+}
+
+/// Asks for a DLSS render preset model (`0` = Auto, `1` = CNN Preset E, `2` = Transformer Preset M).
+/// Applied live by triggering a frame reset and recreating the DLSS feature with the new preset.
+pub fn ask_model(which: Option<u32>) {
+    let which = which
+        .filter(|&w| matches!(w, MODEL_AUTO | MODEL_CNN | MODEL_TRANSFORMER))
+        .unwrap_or(MODEL_AUTO);
+    ASKED_MODEL.store(which, Relaxed);
+    refresh_reset_flag();
+}
+
+/// Maps `upscaler_model` (`0` = Auto, `1` = CNN, `2` = Transformer) to its NGX render preset ID.
+pub const fn effective_preset_for(model: u32, env_preset: u32) -> u32 {
+    match model {
+        MODEL_CNN => PRESET_E,
+        MODEL_TRANSFORMER => PRESET_M,
+        _ => env_preset,
+    }
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -195,31 +292,41 @@ pub fn status() -> String {
             .unwrap_or_else(|| pegasus_core::i18n::text("status.not_readied"));
         said.push(pegasus_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
-    match TAKEN.load(Relaxed) {
-        taken if taken != NOT_TAKEN && taken != asked_for() => {
-            let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
-            said.push(pegasus_core::i18n::text(key).to_owned());
-        }
-        taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
+    let pending = TAKEN_INIT.load(Acquire) && taken_snapshot() != asked_config();
+    if pending {
+        let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
+        said.push(pegasus_core::i18n::text(key).to_owned());
+    } else {
+        let active_upscaler = if TAKEN_INIT.load(Acquire) {
+            TAKEN_UPSCALER.load(Relaxed)
+        } else {
+            asked_upscaler()
+        };
+        match active_upscaler {
             DLSS => said.push(pegasus_core::i18n::text("status.dlss_answers").to_owned()),
             FSR => said.push(match crate::fsr::version() {
                 Some(v) => pegasus_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => pegasus_core::i18n::text("status.fsr_answers").to_owned(),
             }),
             _ => {}
-        },
+        }
     }
     said.join(" ")
 }
 
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
-fn taken() -> u64 {
-    let asked = asked_for();
-    match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
-        Err(taken) => taken,
+fn taken() -> Config {
+    if TAKEN_INIT.load(Acquire) {
+        return taken_snapshot();
     }
+    let _held = TAKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !TAKEN_INIT.load(Acquire) {
+        let cfg = asked_config();
+        store_taken(cfg);
+        NEEDS_RESET.store(false, Release);
+    }
+    taken_snapshot()
 }
 
 /// The title's render thread begins a frame: while what is asked is not
@@ -229,8 +336,7 @@ fn taken() -> u64 {
 /// taken it.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
-    let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0 && NEEDS_RESET.load(Acquire) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -242,10 +348,11 @@ pub fn render_frame_begins() {
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
 pub(crate) fn upscaler() -> u32 {
-    upscaler_of(match TAKEN.load(Relaxed) {
-        NOT_TAKEN => asked_for(),
-        taken => taken,
-    })
+    if TAKEN_INIT.load(Acquire) {
+        TAKEN_UPSCALER.load(Relaxed)
+    } else {
+        asked_upscaler()
+    }
 }
 
 /// Last upscaler dispatch `[render_w, render_h, output_w, output_h]` (zeros before first dispatch).
@@ -255,9 +362,10 @@ pub(crate) fn last_sizes() -> [u32; 4] {
 
 /// Active render-to-output scale ratio (`0.333..=1.0`).
 pub(crate) fn active_scale() -> f32 {
-    let bits = match TAKEN.load(Relaxed) {
-        NOT_TAKEN => ASKED_SCALE.load(Relaxed),
-        taken => taken as u32,
+    let bits = if TAKEN_INIT.load(Acquire) {
+        TAKEN_SCALE.load(Relaxed)
+    } else {
+        ASKED_SCALE.load(Relaxed)
     };
     f32::from_bits(bits)
 }
@@ -272,12 +380,19 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
-    let asked = asked_for();
-    let was = TAKEN.swap(asked, Relaxed);
-    if was != asked {
+    let _held = TAKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let was = TAKEN_INIT.load(Acquire).then(taken_snapshot);
+    let asked = asked_config();
+    store_taken(asked);
+    NEEDS_RESET.store(false, Release);
+    if was != Some(asked) {
+        let size_note = unpack_render_size(asked.render_size)
+            .map_or_else(|| "auto".to_owned(), |(w, h)| format!("{w}x{h}"));
         tracing::info!(
-            upscaler = name(upscaler_of(asked)),
-            scale = f32::from_bits(asked as u32),
+            upscaler = name(asked.upscaler),
+            scale = f32::from_bits(asked.scale_bits),
+            render_size = size_note,
+            model = model_name(asked.model),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
@@ -286,19 +401,38 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    taken().upscaler != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
-pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+/// Pure helper computing grid-snapped, output-clamped render dimensions.
+pub fn resolve_render_size(explicit: Option<(u32, u32)>, scale: f64, width: i32, height: i32) -> (i32, i32) {
+    if let Some((req_w, req_h)) = explicit.filter(|&(w, h)| w > 0 && h > 0) {
+        let snap = |req: u32, output: i32| -> i32 {
+            let max_lines = (output / GRID).max(1);
+            let clamped = (req as i32).min(output.max(GRID));
+            let lines = (clamped + GRID / 2) / GRID;
+            lines.clamp(1, max_lines) * GRID
+        };
+        return (snap(req_w, width), snap(req_h, height));
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// The render size on the path DLSS or FSR answers for an output of `width` x
+/// `height`: either the explicit render size or the scale taken of the output's,
+/// snapped to the title's 16-pixel [`GRID`] and clamped `<= output`.
+pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+    let cfg = taken();
+    resolve_render_size(
+        unpack_render_size(cfg.render_size),
+        f64::from(f32::from_bits(cfg.scale_bits)),
+        width,
+        height,
+    )
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -327,8 +461,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: NVIDIA DLSS CNN preset.
+const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: NVIDIA DLSS Transformer preset.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -791,6 +926,8 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// Render preset used to create this feature (`PRESET_E` CNN vs `PRESET_M` Transformer).
+    preset: u32,
 }
 
 impl Drop for Feature {
@@ -817,9 +954,9 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<Option<Arc<Feature>>>,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
+    /// and output size, auto exposure, preset): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -931,7 +1068,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
-    let upscaler = match upscaler_of(taken()) {
+    let upscaler = match taken().upscaler {
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
@@ -1113,6 +1250,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    preset: u32,
 ) -> Option<Feature> {
     let _zone = pegasus_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1158,7 +1296,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1183,11 +1321,11 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
-    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
+    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, preset })
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1349,13 +1487,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let preset = effective_preset_for(taken().model, ngx.preset);
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
+                    && f.preset == preset
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, preset);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -1365,7 +1505,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 made_here = true;
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset)
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
@@ -1493,4 +1633,29 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_render_size_snaps_to_16px_grid_and_clamps_to_output() {
+        assert_eq!(resolve_render_size(Some((1920, 1080)), 0.5, 2560, 1440), (1920, 1088));
+        assert_eq!(resolve_render_size(Some((3840, 2160)), 0.5, 2560, 1440), (2560, 1440));
+        assert_eq!(resolve_render_size(Some((1920, 1080)), 0.5, 1920, 1080), (1920, 1072));
+        assert_eq!(resolve_render_size(Some((1280, 720)), 0.5, 2560, 1440), (1280, 720));
+        assert_eq!(resolve_render_size(Some((960, 544)), 0.5, 1280, 720), (960, 544));
+        // Auto (None) falls back to scale ratio.
+        assert_eq!(resolve_render_size(None, 0.5, 2560, 1440), (1280, 720));
+        assert_eq!(resolve_render_size(None, 1.0, 2560, 1440), (2560, 1440));
+    }
+
+    #[test]
+    fn model_preset_selects_cnn_e_and_transformer_m() {
+        assert_eq!(effective_preset_for(MODEL_AUTO, PRESET_M), PRESET_M);
+        assert_eq!(effective_preset_for(MODEL_AUTO, 11), 11);
+        assert_eq!(effective_preset_for(MODEL_CNN, PRESET_M), PRESET_E);
+        assert_eq!(effective_preset_for(MODEL_TRANSFORMER, PRESET_E), PRESET_M);
+    }
 }

@@ -20,20 +20,28 @@ pub enum Kind {
 pub enum Target {
     /// A field of the title's settings block, at this byte offset.
     Field { at: usize, kind: Kind },
+    /// Explicit internal render resolution `(w, h)` (`0` = follow `UpscalerScale`).
+    RenderResolution,
     /// Render scale while DLSS or FSR answers the title's upscaler.
     UpscalerScale,
     /// NVIDIA Reflex low-latency mode (`pegasus_gpu::reflex`): 0 off, 1 on, 2 boost.
     Reflex,
     /// Upscaler backend (`pegasus_gpu::dlss`): 0 title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// DLSS upscaler model preset (`pegasus_gpu::dlss`): 0 Auto, 1 CNN (E), 2 Transformer (M).
+    UpscalerModel,
     /// Post-upscale sharpening strength (`pegasus_gpu::sharpen`): 0.0 to 1.0.
     Sharpening,
     /// Live exposure brightness offset in EV (`pegasus_gpu::planes`): -2.0 to +2.0.
     Exposure,
-    /// Generated frames per title frame (`pegasus_gpu::dlssfg`): 0 none, 1 to 3.
+    /// Master frame generation switch (`pegasus_gpu::dlssfg`): 0 off, 1 on.
+    FrameGenerationEnabled,
+    /// Generated frames multiplier (`pegasus_gpu::dlssfg`): 1 (2x) to 5 (6x).
     FrameGeneration,
     /// Frame generator backend (`pegasus_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Console hardware profile (`pegasus_hle::console`): 0 Series X, 1 Series S.
+    ConsoleProfile,
     /// Streamed texture mip-drop levels (`pegasus_gpu::cardmem`): 0 to 2.
     TextureDetail,
     /// Display language for PegasusVI UI and advisor (`pegasus_core::i18n`).
@@ -51,13 +59,17 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::RenderResolution => Some("auto"),
             Target::Upscaler => Some("DLSS where available, else FSR"),
+            Target::UpscalerModel => Some("auto"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
-            Target::FrameGeneration => Some("off"),
+            Target::FrameGenerationEnabled => Some("off"),
+            Target::FrameGeneration => Some("2x"),
             Target::FrameGenerator => Some("DLSS where available, else FSR"),
+            Target::ConsoleProfile => Some("series-x"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("auto"),
             Target::PerfOverlay => Some("off"),
@@ -69,13 +81,17 @@ impl Target {
     pub const fn in_block(self) -> bool {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => true,
-            Target::UpscalerScale
+            Target::RenderResolution
+            | Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::UpscalerModel
             | Target::Sharpening
             | Target::Exposure
+            | Target::FrameGenerationEnabled
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::ConsoleProfile
             | Target::TextureDetail
             | Target::Language
             | Target::PerfOverlay
@@ -195,13 +211,89 @@ const fn adv(
 /// Every option offered in `settings.ini` and the `F1` Settings Menu, grouped by category.
 pub const SETTINGS: &[Setting] = &[
     // -------------------------------------------------------------------------
-    // Display
+    // Display (Top 9 visible without scrolling: 0..=8)
     // -------------------------------------------------------------------------
+    Setting {
+        key: "render_resolution",
+        page: Page::Display,
+        label: "Render resolution",
+        about: "Internal render resolution before upscaling. Auto follows Upscaler quality; fixed sizes apply live via frame reset.",
+        target: Target::RenderResolution,
+        choices: &[
+            c("auto", 0.0),
+            c("3840x2160", size(3840, 2160)),
+            c("2560x1440", size(2560, 1440)),
+            c("1920x1080", size(1920, 1080)),
+            c("1712x960", size(1712, 960)),
+            c("1664x936", size(1664, 936)),
+            c("1488x832", size(1488, 832)),
+            c("1280x720", size(1280, 720)),
+            c("960x544", size(960, 544)),
+        ],
+        when: When::Reset,
+        env: Some("PEGASUS_RENDER_RESOLUTION"),
+    },
+    Setting {
+        key: "upscaler",
+        page: Page::Display,
+        label: "Upscaler",
+        about: "Upscaler backend: NVIDIA DLSS, AMD FSR, or Off (title's built-in upscaler).",
+        target: Target::Upscaler,
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("off", 0.0)],
+        when: When::Reset,
+        env: Some("PEGASUS_UPSCALER"),
+    },
+    Setting {
+        key: "upscaler_model",
+        page: Page::Display,
+        label: "Upscaler type",
+        about: "DLSS model preset: Auto (default), CNN (Preset E), or Transformer (Preset M). Rebuilds DLSS live without restarting.",
+        target: Target::UpscalerModel,
+        choices: &[c("auto", 0.0), c("cnn", 1.0), c("transformer", 2.0)],
+        when: When::Reset,
+        env: Some("PEGASUS_UPSCALER_MODEL"),
+    },
+    Setting {
+        key: "upscaler_mode",
+        page: Page::Display,
+        label: "Upscaler quality",
+        about: "Internal render resolution ratio while DLSS or FSR is active: Native (DLAA) 1.0, Quality 0.667, Balanced 0.58, Performance 0.50, Ultra Performance 0.333.",
+        target: Target::UpscalerScale,
+        choices: &[
+            c("native", 1.0),
+            c("quality", 2.0 / 3.0),
+            c("balanced", 0.58),
+            c("performance", 0.5),
+            c("ultra performance", 1.0 / 3.0),
+        ],
+        when: When::Reset,
+        env: Some("PEGASUS_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "frame_generation_enabled",
+        page: Page::Display,
+        label: "Frame generation",
+        about: "Enables or disables live AI frame generation between rendered frames (requires DLSS or FSR upscaling).",
+        target: Target::FrameGenerationEnabled,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_generation",
+        page: Page::Display,
+        label: "Frame gen multiplier",
+        about: "Total frame rate multiplier when Frame generation is On (2x to 6x on supported GPUs; FSR clamps to 2x).",
+        target: Target::FrameGeneration,
+        choices: &[c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+        when: When::Now,
+        env: Some("PEGASUS_FRAME_GENERATION"),
+    },
     Setting {
         key: "resolution",
         page: Page::Display,
-        label: "Resolution",
-        about: "Output size the title renders at: window, back buffers, and output-sized targets.",
+        label: "Output resolution",
+        about: "Output size the title presents at: window, back buffers, and output-sized targets.",
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
@@ -216,37 +308,42 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_rate",
         page: Page::Display,
-        label: "Frame-rate cap",
-        about: "Target frame rate limit for the title's frame pacing and game clock.",
+        label: "FPS Cap",
+        about: "Target frame rate cap for the title's frame pacing and game clock (Unlocked removes the cap).",
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("0 (Uncapped)", 0.0)],
+        choices: &[c("30", 30.0), c("60", 60.0), c("90", 90.0), c("120", 120.0), c("unlocked", 0.0)],
         when: When::Now,
         env: Some("PEGASUS_FRAME_RATE"),
     },
     Setting {
-        key: "upscaler",
+        key: "desired_fps",
         page: Page::Display,
-        label: "Upscaler",
-        about: "Upscaler backend: NVIDIA DLSS, AMD FSR, or off (title's built-in upscaler).",
-        target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
-        when: When::Reset,
-        env: Some("PEGASUS_UPSCALER"),
+        label: "FPS Target",
+        about: "Auxiliary desired frame-rate target in the title's settings block (30, 60, or Unlocked).",
+        target: field(0x49c, Kind::U32),
+        choices: &[c("30", 30.0), c("60", 60.0), c("unlocked", 0.0)],
+        when: When::Now,
+        env: Some("PEGASUS_DESIRED_FPS"),
     },
     Setting {
-        key: "upscaler_mode",
+        key: "frame_generator",
         page: Page::Display,
-        label: "Upscaler mode",
-        about: "Internal render resolution ratio while DLSS or FSR is active: quality 0.667, balanced 0.58, performance 0.50, ultra performance 0.333.",
-        target: Target::UpscalerScale,
-        choices: &[
-            c("quality", 2.0 / 3.0),
-            c("balanced", 0.58),
-            c("performance", 0.5),
-            c("ultra performance", 1.0 / 3.0),
-        ],
-        when: When::Reset,
-        env: Some("PEGASUS_UPSCALER_SCALE"),
+        label: "Frame generator",
+        about: "Backend used for frame generation: NVIDIA DLSS Frame Generation or AMD FSR Frame Generation.",
+        target: Target::FrameGenerator,
+        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        when: When::Now,
+        env: Some("PEGASUS_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "reflex",
+        page: Page::Display,
+        label: "NVIDIA Reflex",
+        about: "Low-latency frame pacing on NVIDIA GPUs. Boost also holds higher GPU clocks for minimum input lag.",
+        target: Target::Reflex,
+        choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
+        when: When::Now,
+        env: Some("PEGASUS_REFLEX"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -293,36 +390,6 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("PEGASUS_EXPOSURE"),
-    },
-    Setting {
-        key: "frame_generation",
-        page: Page::Display,
-        label: "Frame generation",
-        about: "Generated frames inserted between title frames (2x to 4x; FSR generates 2x). Requires DLSS or FSR upscaling.",
-        target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
-        when: When::Now,
-        env: Some("PEGASUS_FRAME_GENERATION"),
-    },
-    Setting {
-        key: "frame_generator",
-        page: Page::Display,
-        label: "Frame generator",
-        about: "Backend used for frame generation: NVIDIA DLSS Frame Generation or AMD FSR Frame Generation.",
-        target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
-        when: When::Now,
-        env: Some("PEGASUS_FRAME_GENERATOR"),
-    },
-    Setting {
-        key: "reflex",
-        page: Page::Display,
-        label: "NVIDIA Reflex",
-        about: "Low-latency frame pacing on NVIDIA GPUs. Boost also holds higher GPU clocks for minimum input lag.",
-        target: Target::Reflex,
-        choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
-        when: When::Now,
-        env: Some("PEGASUS_REFLEX"),
     },
     Setting {
         key: "scaling_mode",
@@ -457,6 +524,16 @@ pub const SETTINGS: &[Setting] = &[
     // Graphics
     // -------------------------------------------------------------------------
     Setting {
+        key: "console_profile",
+        page: Page::Graphics,
+        label: "Profile Type",
+        about: "Console hardware profile reported to the title (memory budgets, FidelityFX shader paths, and base preset).",
+        target: Target::ConsoleProfile,
+        choices: &[c("series-x", 0.0), c("series-s", 1.0)],
+        when: When::Start("the title configures its console memory pools and base rendering profile once, at start"),
+        env: Some("PEGASUS_CONSOLE_PROFILE"),
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Graphics,
         label: "Texture detail",
@@ -555,7 +632,6 @@ pub const SETTINGS: &[Setting] = &[
     adv("tex_lod_scale_slod2", "Texture distance, far 2", "Texture streaming distance scale for far LOD level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
     adv("tex_lod_scale_slod3", "Texture distance, far 3", "Texture streaming distance scale for far LOD level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
     adv("tex_lod_scale_slod4", "Texture distance, far 4", "Texture streaming distance scale for far LOD level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
-    adv("desired_fps", "Desired frame rate", "Auxiliary desired frame-rate field in the title's settings block.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     adv("graphics_quality_preset", "Graphics quality preset", "Numeric graphics preset slot stored in the title's block.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     adv("texture_quality", "Texture quality", "Auxiliary texture quality enum in the title's settings block.", 0x4d4, Kind::I32, QUALITY, When::Now),
     adv("sharpen_intensity", "Sharpening strength (adv.)", "Secondary sharpening intensity in the title's advanced block.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),

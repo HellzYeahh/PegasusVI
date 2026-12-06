@@ -160,21 +160,10 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Console {
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Console {
     SeriesX,
     SeriesS,
-}
-
-fn console_from_env() -> Console {
-    match pegasus_core::env::var("PEGASUS_CONSOLE")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("series-s" | "seriess" | "s") => Console::SeriesS,
-        _ => Console::SeriesX,
-    }
 }
 
 fn main() -> Result<()> {
@@ -224,7 +213,6 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            let console = console.unwrap_or_else(console_from_env);
             if execute {
                 advisor::check();
                 mods::load_mfg();

@@ -388,6 +388,20 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// Unconditionally clears any cursor clip/capture before process restart or shutdown.
+pub fn release_cursor() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
+        CAPTURED.store(false, Ordering::Release);
+        WAS_CAPTURED_BEFORE_MENU.store(false, Ordering::Release);
+        unsafe {
+            ClipCursor(std::ptr::null());
+            while ShowCursor(1) < 0 {}
+        }
+    }
+}
+
 /// Notifies the presentation window thread whenever the `F1` Settings Menu opens or closes
 /// so the Windows mouse cursor is immediately unlocked/shown on open and cleanly restored on close.
 pub fn notify_menu_state_changed(open: bool) {

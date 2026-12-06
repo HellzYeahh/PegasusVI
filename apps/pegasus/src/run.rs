@@ -42,12 +42,49 @@ fn start_timed_exit() {
         });
 }
 
+fn console_from_env_override() -> Option<Console> {
+    if let Ok(v) = pegasus_core::env::var("PEGASUS_CONSOLE_PROFILE")
+        .or_else(|_| pegasus_core::env::var("PEGASUS_CONSOLE"))
+    {
+        return Some(match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "s" | "series-s" | "series s" | "seriess" | "xbox series s" => Console::SeriesS,
+            _ => Console::SeriesX,
+        });
+    }
+    if let Ok(v) = pegasus_core::env::var("PEGASUS_SERIES_S") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return Some(Console::SeriesS);
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return Some(Console::SeriesX);
+        }
+    }
+    None
+}
+
+fn resolve_console_profile(explicit_cli: Option<Console>, settings_path: &Path) -> Console {
+    if let Some(cli) = explicit_cli {
+        return cli;
+    }
+    if let Some(env_console) = console_from_env_override() {
+        return env_console;
+    }
+    if let Some(saved) = pegasus_hle::settings::console_profile_from_file(settings_path) {
+        return match saved {
+            pegasus_hle::console::Console::SeriesS => Console::SeriesS,
+            pegasus_hle::console::Console::SeriesX => Console::SeriesX,
+        };
+    }
+    Console::SeriesX
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
-    console: Console,
+    console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
@@ -116,7 +153,10 @@ pub fn run(
     pegasus_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     pegasus_hle::modules::files::mount_at('T', &temp);
-    pegasus_hle::runtime::set_title(pegasus_hle::runtime::Title { storage, ..title });
+    let title = pegasus_hle::runtime::Title { storage, ..title };
+    let settings_path = title.settings_file();
+    let console = resolve_console_profile(console, &settings_path);
+    pegasus_hle::runtime::set_title(title);
     pegasus_hle::console::set(match console {
         Console::SeriesX => pegasus_hle::console::Console::SeriesX,
         Console::SeriesS => pegasus_hle::console::Console::SeriesS,
@@ -229,6 +269,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    pegasus_hle::settings::refresh_menu();
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

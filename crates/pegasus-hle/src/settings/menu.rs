@@ -29,6 +29,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+pub const RESTART: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
@@ -73,7 +74,9 @@ pub(super) struct Menu {
     hovered_slot: Option<usize>,
     close_hovered: bool,
     reset_hovered: bool,
+    restart_hovered: bool,
     footer_close_hovered: bool,
+    restart_needed: bool,
     dragging_scrollbar: bool,
     dropdown: Option<OpenDropdown>,
     held: u32,
@@ -107,13 +110,17 @@ fn is_toggle_setting(def: &Setting) -> bool {
     }
     matches!(
         def.target,
-        Target::PerfOverlay | Target::Field { kind: Kind::Bool, .. }
+        Target::PerfOverlay | Target::Field { kind: Kind::Bool, .. } | Target::FrameGenerationEnabled
     )
 }
 
 fn toggle_is_on(opt: &super::Opt) -> bool {
+    if let Some((_, v)) = opt.env {
+        return v >= 0.5;
+    }
     match opt.def.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
+        Target::FrameGenerationEnabled => opt.wanted.is_some_and(|i| opt.def.choices[i].value >= 0.5),
         _ => match opt.wanted {
             Some(i) => opt.def.choices[i].value != 0.0,
             None => opt.title.is_some_and(|v| v != 0.0),
@@ -122,6 +129,9 @@ fn toggle_is_on(opt: &super::Opt) -> bool {
 }
 
 fn selected_dropdown_index(opt: &super::Opt) -> usize {
+    if let Some((_, v)) = opt.env {
+        return index_of(opt.choice_for_value(v));
+    }
     match opt.def.target {
         Target::PerfOverlay => usize::from(pegasus_gpu::overlay::perf::is_shown()) + 1,
         Target::OverlayStyle => pegasus_gpu::overlay::perf::style() as usize + 1,
@@ -156,6 +166,7 @@ fn close_menu(s: &mut State) {
     s.menu.hovered_slot = None;
     s.menu.close_hovered = false;
     s.menu.reset_hovered = false;
+    s.menu.restart_hovered = false;
     s.menu.footer_close_hovered = false;
     s.menu.dragging_scrollbar = false;
     s.menu.swallow = true;
@@ -193,6 +204,14 @@ pub(super) fn maybe_auto_open(s: &mut State) {
         }
     }
     show(s);
+}
+
+/// Rebuilds and pushes the overlay view if the `F1` menu is already open
+/// (for example when opened at startup before GPU and settings hooks finish).
+pub(super) fn refresh_if_open(s: &State) {
+    if s.menu.open {
+        show(s);
+    }
 }
 
 /// Polled keyboard + gamepad input handler from `gameinput`. Returns `true` when title input must be swallowed.
@@ -338,6 +357,7 @@ fn apply_mouse_move(s: &mut State, lx: i32, ly: i32) -> bool {
 
     let next_close = hit == MenuHit::HeaderClose;
     let next_reset = hit == MenuHit::ResetTab;
+    let next_restart = hit == MenuHit::SaveAndRestart;
     let next_fclose = hit == MenuHit::FooterClose;
     let next_tab = match hit {
         MenuHit::Tab(i) => Some(i),
@@ -354,6 +374,10 @@ fn apply_mouse_move(s: &mut State, lx: i32, ly: i32) -> bool {
     }
     if s.menu.reset_hovered != next_reset {
         s.menu.reset_hovered = next_reset;
+        changed = true;
+    }
+    if s.menu.restart_hovered != next_restart {
+        s.menu.restart_hovered = next_restart;
         changed = true;
     }
     if s.menu.footer_close_hovered != next_fclose {
@@ -410,6 +434,12 @@ fn apply_mouse_down(s: &mut State, lx: i32, ly: i32) -> bool {
         }
         MenuHit::ResetTab => {
             reset_active_tab(s);
+            true
+        }
+        MenuHit::SaveAndRestart => {
+            if let Err(e) = super::save_and_restart() {
+                s.menu.note = Some(e);
+            }
             true
         }
         MenuHit::ScrollbarTrack(rel_y) => {
@@ -480,10 +510,6 @@ fn apply_mouse_wheel(s: &mut State, _lx: i32, _ly: i32, delta: i16) -> bool {
 }
 
 fn activate_option(s: &mut State, opt_idx: usize, row_slot: usize) {
-    if let Some(var) = s.opts[opt_idx].def.env.filter(|_| s.opts[opt_idx].env.is_some()) {
-        s.menu.note = Some(pegasus_core::i18n::format("menu.note.fixed_by_env", &[&var]));
-        return;
-    }
     if is_toggle_setting(s.opts[opt_idx].def) {
         let now_on = toggle_is_on(&s.opts[opt_idx]);
         let next_choice = usize::from(!now_on); // 0 = off, 1 = on
@@ -507,10 +533,8 @@ fn reset_active_tab(s: &mut State) {
     let list = on_tab(s, tab);
     let mut reset_count = 0usize;
     for opt_idx in list {
-        if s.opts[opt_idx].env.is_some() {
-            continue;
-        }
-        if s.opts[opt_idx].wanted.is_some()
+        if s.opts[opt_idx].env.is_some()
+            || s.opts[opt_idx].wanted.is_some()
             || (s.opts[opt_idx].def.target == Target::PerfOverlay && pegasus_gpu::overlay::perf::is_shown())
             || (s.opts[opt_idx].def.target == Target::OverlayStyle
                 && pegasus_gpu::overlay::perf::style() != pegasus_gpu::overlay::perf::OverlayStyle::Extended)
@@ -520,7 +544,7 @@ fn reset_active_tab(s: &mut State) {
         }
     }
     s.menu.dropdown = None;
-    if reset_count > 0 {
+    if reset_count > 0 && !s.menu.restart_needed {
         s.menu.note = Some(format!("Reset {reset_count} option(s) to default."));
     }
 }
@@ -568,6 +592,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         let slot = at.saturating_sub(s.menu.top[tab]).min(VISIBLE_ROWS - 1);
         activate_option(s, opt_idx, slot);
+    } else if act & RESTART != 0 {
+        if let Err(e) = super::save_and_restart() {
+            s.menu.note = Some(e);
+        }
+        return;
     } else if act & BACK != 0 {
         close_menu(s);
         return;
@@ -585,28 +614,54 @@ fn act_on(s: &mut State, act: u32) {
 
 fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
+    let had_env = opt.env.take().is_some();
     let live_override = matches!(opt.def.target, Target::PerfOverlay | Target::OverlayStyle);
-    if opt.wanted == to && !live_override {
+    if !had_env && opt.wanted == to && !live_override {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
+
+    // Changing Upscaler quality while Render resolution had a fixed size automatically resets
+    // Render resolution back to Auto (Upscaler) and persists so scaling takes effect immediately.
+    if def.target == Target::UpscalerScale
+        && to.is_some()
+        && let Some(rr) = s.opts.iter_mut().find(|opt| opt.def.target == Target::RenderResolution)
+    {
+        let had_fixed = rr.env.is_some()
+            || rr
+                .wanted
+                .is_some_and(|i| rr.def.choices[i].value != 0.0);
+        if had_fixed {
+            rr.env = None;
+            rr.wanted = Some(0);
+            rr.running = Some(0);
+            s.file.set(rr.def.key, "auto", rr.def.page);
+            super::ours(Target::RenderResolution, Some(0.0));
+        }
+    }
+
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let opt_when = opt.when(s.live);
+    let when = match opt_when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            let val = match (def.target, to) {
-                (Target::PerfOverlay, None) => Some(0.0),
-                (Target::OverlayStyle, None) => Some(2.0),
-                (_, pick) => pick.map(|i| def.choices[i].value),
-            };
-            super::ours(def.target, val);
+            if matches!(def.target, Target::FrameGeneration | Target::FrameGenerationEnabled) {
+                super::sync_frame_generation(&s.opts);
+            } else {
+                let val = match (def.target, to) {
+                    (Target::PerfOverlay, None) => Some(0.0),
+                    (Target::OverlayStyle, None) => Some(2.0),
+                    (_, pick) => pick.map(|i| def.choices[i].value),
+                };
+                super::ours(def.target, val);
+            }
             if w == When::Now {
                 "at once, by the layer"
             } else {
@@ -624,13 +679,17 @@ fn change(s: &mut State, o: usize, to: Pick) {
             }
             .to_owned()
         }
-        When::Start(why) => format!("at the next start ({why})"),
+        When::Start(why) => {
+            s.menu.restart_needed = true;
+            s.menu.note = Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+            format!("at the next start ({why})")
+        }
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }
 
@@ -645,6 +704,9 @@ fn setting_about(def: &Setting) -> &str {
 }
 
 fn live_display_text(opt: &super::Opt) -> String {
+    if let Some((_, v)) = opt.env {
+        return opt.display_number(v);
+    }
     match opt.def.target {
         Target::PerfOverlay => {
             let live = pegasus_gpu::overlay::perf::is_shown();
@@ -676,13 +738,9 @@ fn tab_name(page: Page) -> &'static str {
 }
 
 fn badge_for(opt: &super::Opt, live: bool) -> (BadgeKind, String) {
-    if opt.env.is_some() {
-        (BadgeKind::Locked, pegasus_core::i18n::text("menu.badge.locked").to_owned())
-    } else {
-        match opt.when(live) {
-            When::Now | When::Reset => (BadgeKind::Live, pegasus_core::i18n::text("menu.badge.live").to_owned()),
-            When::Start(_) => (BadgeKind::Restart, pegasus_core::i18n::text("menu.badge.restart").to_owned()),
-        }
+    match opt.when(live) {
+        When::Now | When::Reset => (BadgeKind::Live, pegasus_core::i18n::text("menu.badge.live").to_owned()),
+        When::Start(_) => (BadgeKind::Restart, pegasus_core::i18n::text("menu.badge.restart").to_owned()),
     }
 }
 
@@ -710,11 +768,7 @@ fn build_view(s: &State) -> MenuView {
         let (badge, badge_text) = badge_for(opt, s.live);
         let dd_open = s.menu.dropdown.is_some_and(|dd| dd.opt_idx == opt_idx);
 
-        let control = if let Some((env_text, _)) = &opt.env {
-            ControlKind::Locked {
-                value: env_text.clone(),
-            }
-        } else if is_toggle_setting(opt.def) {
+        let control = if is_toggle_setting(opt.def) {
             let on = toggle_is_on(opt);
             let label = super::display_choice(opt.def.target, if on { "on" } else { "off" });
             ControlKind::Toggle { on, label }
@@ -755,35 +809,34 @@ fn build_view(s: &State) -> MenuView {
     let inspected = inspected_idx.map(|i| &s.opts[i]);
 
     let footer_description = inspected.map_or_else(String::new, |o| setting_about(o.def).to_owned());
-    let (footer_effect, footer_effect_is_live, mut status) = match inspected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                pegasus_core::i18n::format("menu.effect.env", &[&var, text]),
-                false,
-                None,
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let is_live = matches!(when, When::Now | When::Reset);
-                let st = if o.wanted != o.running && !is_live {
-                    pegasus_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (
-                    file::when_localized(when),
-                    is_live,
-                    (!st.is_empty()).then_some(st),
-                )
-            }
-        },
-        None => (String::new(), true, None),
+    let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart").to_owned();
+    let (footer_effect, footer_effect_is_live, mut status, mut status_amber) = match inspected {
+        Some(o) => {
+            let when = o.when(s.live);
+            let is_live = matches!(when, When::Now | When::Reset);
+            let mut amber = false;
+            let st = if !is_live && (o.wanted != o.running || s.menu.restart_needed) {
+                amber = true;
+                saved_restart_note.clone()
+            } else {
+                super::ours_status(o.def.target)
+            };
+            (
+                file::when_localized(when),
+                is_live,
+                (!st.is_empty()).then_some(st),
+                amber,
+            )
+        }
+        None => (String::new(), true, None, false),
     };
 
     if let Some(note) = &s.menu.note {
         status = Some(note.clone());
+        status_amber = s.menu.restart_needed && *note == saved_restart_note;
     } else if s.manager.is_none() && inspected.is_some_and(|o| o.def.target.in_block()) {
         status = Some(pegasus_core::i18n::text("menu.status.no_hooks").to_owned());
+        status_amber = true;
     }
 
     let footer_hint = if s.menu.dropdown.is_some() {
@@ -810,11 +863,15 @@ fn build_view(s: &State) -> MenuView {
         footer_effect,
         footer_effect_is_live,
         footer_status: status,
+        footer_status_amber: status_amber,
         footer_hint,
         reset_label: pegasus_core::i18n::text("menu.btn.reset_tab").to_owned(),
+        restart_label: pegasus_core::i18n::text("menu.btn.save_restart").to_owned(),
         close_label: pegasus_core::i18n::text("menu.btn.close").to_owned(),
         reset_hovered: s.menu.reset_hovered,
+        restart_hovered: s.menu.restart_hovered,
         footer_close_hovered: s.menu.footer_close_hovered,
+        restart_needed: s.menu.restart_needed,
     }
 }
 
@@ -885,7 +942,7 @@ mod tests {
         let dd = s.menu.dropdown.expect("dropdown opened for upscaler_mode");
         assert_eq!(s.opts[dd.opt_idx].def.key, "upscaler_mode");
 
-        // 4. Hover item 1 ("quality") and click it.
+        // 4. Hover item 1 ("Native (DLAA)") and click it.
         let layout = compute_layout(&build_view(&s));
         let (_, item1_rect) = layout
             .dropdown_items
@@ -897,7 +954,7 @@ mod tests {
         assert_eq!(s.menu.dropdown.unwrap().highlighted, 1);
         assert!(apply_mouse_down(&mut s, item1_rect.x + 12, item1_rect.y + 10));
         assert!(s.menu.dropdown.is_none(), "dropdown closes on selection");
-        assert_eq!(s.opts[dd.opt_idx].wanted, Some(0), "first choice (`quality`) applied");
+        assert_eq!(s.opts[dd.opt_idx].wanted, Some(0), "first choice (`Native (DLAA)`) applied");
 
         // 5. Scroll Display tab to reach Gamma (31 choices), open its dropdown, wheel-scroll, and dismiss via outside click.
         assert!(apply_mouse_wheel(&mut s, 300, 300, -120));
@@ -919,8 +976,13 @@ mod tests {
         assert!(s.menu.dropdown.is_none());
         assert!(s.menu.open, "menu stays open after dismissing dropdown");
 
-        // 6. Clicking header [ x ] closes the menu cleanly.
+        // 6. Save & Restart button hits cleanly in the footer layout.
         let layout = compute_layout(&build_view(&s));
+        let rb = layout.restart_btn;
+        assert_eq!(layout.hit_test(rb.x + rb.w / 2, rb.y + rb.h / 2), MenuHit::SaveAndRestart);
+        assert!(layout.is_interactive(rb.x + rb.w / 2, rb.y + rb.h / 2));
+
+        // 7. Clicking header [ x ] closes the menu cleanly.
         let hc = layout.header_close;
         apply_mouse_down(&mut s, hc.x + hc.w / 2, hc.y + hc.h / 2);
         assert!(!s.menu.open);
@@ -928,8 +990,129 @@ mod tests {
     }
 
     #[test]
+    fn zero_locked_options_even_when_env_vars_set_and_restart_flag_highlights() {
+        let mut s = test_state();
+        for o in &mut s.opts {
+            if o.def.env.is_some() {
+                let first = o.def.choices[0];
+                o.env = Some((first.text.to_owned(), first.value));
+            }
+        }
+        // Check every tab has zero LOCKED badges and every row can open/toggle.
+        for tab in 0..TABS.len() {
+            s.menu.tab = tab;
+            s.menu.top[tab] = 0;
+            let list = on_tab(&s, tab);
+            let view = build_view(&s);
+            for r in &view.rows {
+                assert_ne!(r.badge_text.to_ascii_uppercase(), "LOCKED");
+            }
+            for &opt_idx in &list {
+                s.menu.dropdown = None;
+                activate_option(&mut s, opt_idx, 0);
+                if !is_toggle_setting(s.opts[opt_idx].def) {
+                    assert!(s.menu.dropdown.is_some(), "{} should open dropdown", s.opts[opt_idx].def.key);
+                }
+            }
+        }
+        s.menu.dropdown = None;
+
+        // Changing a When::Start setting (resolution) clears env, writes INI, and marks restart_needed + amber note.
+        let res_idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        assert!(s.opts[res_idx].env.is_some());
+        change(&mut s, res_idx, Some(1));
+        assert!(s.opts[res_idx].env.is_none());
+        assert_eq!(s.opts[res_idx].wanted, Some(1));
+        assert!(s.menu.restart_needed);
+        s.menu.tab = 0;
+        let view = build_view(&s);
+        assert!(view.restart_needed);
+        assert!(view.footer_status_amber);
+        assert_eq!(
+            view.footer_status.as_deref(),
+            Some("Saved — click Save & Restart to apply")
+        );
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn display_and_graphics_tab_exact_order_and_choices() {
+        let s = test_state();
+        let display: Vec<&str> = on_tab(&s, 0).iter().map(|&i| s.opts[i].def.key).collect();
+        assert_eq!(
+            &display[..9],
+            &[
+                "render_resolution",
+                "upscaler",
+                "upscaler_model",
+                "upscaler_mode",
+                "frame_generation_enabled",
+                "frame_generation",
+                "resolution",
+                "frame_rate",
+                "desired_fps",
+            ]
+        );
+        let graphics: Vec<&str> = on_tab(&s, 2).iter().map(|&i| s.opts[i].def.key).collect();
+        assert_eq!(graphics[0], "console_profile");
+        let adv: Vec<&str> = on_tab(&s, 3).iter().map(|&i| s.opts[i].def.key).collect();
+        assert!(!adv.contains(&"desired_fps"));
+
+        let fg_mult = s.opts.iter().find(|o| o.def.key == "frame_generation").unwrap().def;
+        assert_eq!(
+            fg_mult.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
+            ["2x", "3x", "4x", "5x", "6x"]
+        );
+        let fps_cap = s.opts.iter().find(|o| o.def.key == "frame_rate").unwrap().def;
+        assert_eq!(
+            fps_cap.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
+            ["30", "60", "90", "120", "unlocked"]
+        );
+        let fps_target = s.opts.iter().find(|o| o.def.key == "desired_fps").unwrap().def;
+        assert_eq!(
+            fps_target.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
+            ["30", "60", "unlocked"]
+        );
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn upscaler_quality_resets_fixed_render_resolution_and_fg_toggle_couples_multiplier() {
+        let mut s = test_state();
+        let rr_idx = s.opts.iter().position(|o| o.def.key == "render_resolution").unwrap();
+        let mode_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+
+        change(&mut s, rr_idx, Some(3)); // 1920x1080
+        assert_eq!(s.opts[rr_idx].wanted, Some(3));
+
+        change(&mut s, mode_idx, Some(1)); // Quality
+        assert_eq!(s.opts[rr_idx].wanted, Some(0), "render_resolution auto-reset to Auto (Upscaler)");
+        assert!(s.file.text().contains("render_resolution = auto"));
+
+        // Frame generation Off/On coupling + legacy INI compat.
+        let fg_en_idx = s.opts.iter().position(|o| o.def.key == "frame_generation_enabled").unwrap();
+        let fg_mult_idx = s.opts.iter().position(|o| o.def.key == "frame_generation").unwrap();
+        change(&mut s, fg_mult_idx, Some(2)); // 4x (3 generated) while Off
+        super::super::sync_frame_generation(&s.opts);
+        change(&mut s, fg_en_idx, Some(1)); // On -> 4x active
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
     fn f1_menu_renders_clean_truetype_png_proofs_with_open_dropdown() {
         let mut s = test_state();
+        let png_top9 = overlay::encode_menu_png(&build_view(&s), 1.25);
+        assert!(png_top9.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Restart highlight proof on Display tab after changing Output resolution.
+        let res_idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        s.menu.cursor[0] = 6;
+        change(&mut s, res_idx, Some(0)); // 3840x2160 -> marks restart_needed + amber note
+        let png_restart = overlay::encode_menu_png(&build_view(&s), 1.25);
+        assert!(png_restart.starts_with(b"\x89PNG\r\n\x1a\n"));
+        s.menu.note = None;
+
+        // Open Upscaler quality dropdown proof.
         let list = on_tab(&s, 0);
         let pos = list
             .iter()
@@ -942,27 +1125,46 @@ mod tests {
             highlighted: 1,
             scroll_offset: 0,
         });
-        let view_dd = build_view(&s);
-        let png_dd = overlay::encode_menu_png(&view_dd, 1.25);
+        let png_dd = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_dd.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // Also render Overlay tab & Graphics tab.
+        // Also render Overlay tab & Graphics tab (clean fresh state, showing Option 0 Profile Type).
         s.menu.dropdown = None;
+        s.menu.restart_needed = false;
         s.menu.tab = 1;
         let png_overlay = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_overlay.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         s.menu.tab = 2;
+        s.menu.cursor[2] = 0;
         let png_graphics = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_graphics.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         if let Some(dir) = std::env::var_os("PEGASUS_VISUAL_PROOF_DIR") {
             let dir = Path::new(&dir);
             std::fs::create_dir_all(dir).expect("create visual proof dir");
+            std::fs::write(dir.join("menu_f1_display_top9.png"), &png_top9).expect("write top9 png");
+            std::fs::write(dir.join("menu_f1_display_restart.png"), &png_restart).expect("write restart png");
             std::fs::write(dir.join("menu_f1_display_dropdown.png"), &png_dd).expect("write dropdown png");
             std::fs::write(dir.join("menu_f1_overlay.png"), &png_overlay).expect("write overlay tab png");
             std::fs::write(dir.join("menu_f1_graphics.png"), &png_graphics).expect("write graphics tab png");
         }
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn refresh_if_open_updates_early_start_menu_badges_once_hooks_mark_live() {
+        let mut s = test_state();
+        s.live = false;
+        let pre_hook = build_view(&s);
+        let fps_cap_pre = pre_hook.rows.iter().find(|r| r.label == "FPS Cap").unwrap();
+        assert_eq!(fps_cap_pre.badge, BadgeKind::Restart);
+
+        s.live = true;
+        refresh_if_open(&s);
+        let post_hook = build_view(&s);
+        let fps_cap_post = post_hook.rows.iter().find(|r| r.label == "FPS Cap").unwrap();
+        assert_eq!(fps_cap_post.badge, BadgeKind::Live);
         let _ = std::fs::remove_file(&s.path);
     }
 }

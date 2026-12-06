@@ -41,7 +41,7 @@ pegasus-public\
 
 ## 3. Choosing a Console Profile
 
-Set `console` in `options.ini` or pass `PEGASUS_CONSOLE`:
+Configure **Profile Type** (`Xbox Series X` or `Xbox Series S`) directly from **`F1` → `Graphics` → `Profile Type`** and click **Save & Restart (`F5`)** to persist it in `settings.ini`, or override it per-launch in `options.ini` (`console = ...`) or via `PEGASUS_CONSOLE`:
 
 | Profile | Recommended VRAM | Behavior |
 |---|---|---|

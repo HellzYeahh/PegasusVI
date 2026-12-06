@@ -20,12 +20,13 @@
   - Scroll the mouse wheel over long option lists or long dropdowns (such as `Gamma 0..30`).
   - Click any boolean toggle pill (`ON` / `OFF`) to flip it in one click.
   - Click outside an open dropdown (or right-click / press `Esc`) to dismiss the dropdown without closing the menu.
-  - Click **`Reset Tab`** to reset unlocked options in the current tab to `default`, or click **`[ × ]`** / **`Close (F1)`** to return to the game (mouse capture restores automatically if previously active).
+  - Click **`Reset Tab`** to reset options in the current tab to `default`, **`Save & Restart`** (or press `F5` / `Y`) to cleanly relaunch after changing startup-only options, or click **`[ × ]`** / **`Close (F1)`** to return to the game (mouse capture restores automatically if previously active).
 - **Keyboard & Gamepad:**
   - `Up` / `Down` or D-Pad / Left Stick: move selection
   - `Enter` / `A`: open dropdown, confirm choice, or toggle switch
   - `Esc` / `B`: dismiss open dropdown or close menu
   - `Tab` / `PageUp` / `PageDown` / `LB` / `RB`: switch tabs
+  - `F5` / `Y`: save and restart cleanly
 
 ---
 

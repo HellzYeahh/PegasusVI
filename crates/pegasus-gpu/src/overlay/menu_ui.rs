@@ -44,10 +44,6 @@ const BADGE_RESTART_BG: [u8; 3] = [46, 35, 18];
 const BADGE_RESTART_BORDER: [u8; 3] = [92, 67, 28];
 const BADGE_RESTART_FG: [u8; 3] = [251, 191, 36];
 
-const BADGE_LOCKED_BG: [u8; 3] = [28, 34, 45];
-const BADGE_LOCKED_BORDER: [u8; 3] = [51, 65, 85];
-const BADGE_LOCKED_FG: [u8; 3] = [148, 163, 184];
-
 const TOGGLE_OFF_BG: [u8; 3] = [34, 40, 52];
 const TOGGLE_ON_BG: [u8; 3] = [229, 184, 105];
 const TOGGLE_KNOB_OFF: [u8; 3] = [164, 174, 192];
@@ -58,7 +54,6 @@ const TOGGLE_KNOB_ON: [u8; 3] = [14, 16, 20];
 pub enum BadgeKind {
     Live,
     Restart,
-    Locked,
 }
 
 /// Interactive right-hand control inside an option row.
@@ -68,8 +63,6 @@ pub enum ControlKind {
     Dropdown { value: String, open: bool },
     /// Single-click boolean toggle pill (`[ ON ]` / `[ OFF ]`).
     Toggle { on: bool, label: String },
-    /// Read-only env-overridden display box.
-    Locked { value: String },
 }
 
 /// One visible row in the Settings Menu option list.
@@ -116,11 +109,15 @@ pub struct MenuView {
     pub footer_effect: String,
     pub footer_effect_is_live: bool,
     pub footer_status: Option<String>,
+    pub footer_status_amber: bool,
     pub footer_hint: String,
     pub reset_label: String,
+    pub restart_label: String,
     pub close_label: String,
     pub reset_hovered: bool,
+    pub restart_hovered: bool,
     pub footer_close_hovered: bool,
+    pub restart_needed: bool,
 }
 
 /// Live screen placement of the rendered F1 modal in backbuffer coordinates.
@@ -172,6 +169,7 @@ pub struct MenuLayout {
     pub dropdown_scrollbar: Option<Rect>,
     pub footer: Rect,
     pub reset_btn: Rect,
+    pub restart_btn: Rect,
     pub footer_close_btn: Rect,
 }
 
@@ -186,6 +184,7 @@ pub enum MenuHit {
     Row(usize),
     ScrollbarTrack(i32),
     ResetTab,
+    SaveAndRestart,
     FooterClose,
     ModalBody,
     Outside,
@@ -263,12 +262,18 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
     // Footer bar.
     let footer_y = list_viewport.bottom() + 14;
     let footer = Rect::new(card.x + 1, footer_y, card.w - 2, card.bottom() - footer_y - 1);
-    let btn_h = 34;
-    let btn_y = footer.y + 18;
-    let close_w = 122;
-    let reset_w = 122;
+    let btn_h = 32;
+    let btn_y = footer.y + 14;
+    let btn_w = |label: &str, min_w: i32| {
+        let tw = font::measure_text(FontRole::UiSemibold, 14, label).0 as i32;
+        (tw + 24).clamp(min_w, 210)
+    };
+    let close_w = btn_w(&view.close_label, 96);
+    let restart_w = btn_w(&view.restart_label, 128);
+    let reset_w = btn_w(&view.reset_label, 96);
     let footer_close_btn = Rect::new(footer.right() - 22 - close_w, btn_y, close_w, btn_h);
-    let reset_btn = Rect::new(footer_close_btn.x - 10 - reset_w, btn_y, reset_w, btn_h);
+    let restart_btn = Rect::new(footer_close_btn.x - 8 - restart_w, btn_y, restart_w, btn_h);
+    let reset_btn = Rect::new(restart_btn.x - 8 - reset_w, btn_y, reset_w, btn_h);
 
     // Floating dropdown popup geometry.
     let mut dropdown_box = None;
@@ -322,6 +327,7 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
         dropdown_scrollbar,
         footer,
         reset_btn,
+        restart_btn,
         footer_close_btn,
     }
 }
@@ -368,6 +374,9 @@ impl MenuLayout {
         if self.reset_btn.contains(lx, ly) {
             return MenuHit::ResetTab;
         }
+        if self.restart_btn.contains(lx, ly) {
+            return MenuHit::SaveAndRestart;
+        }
         if self.footer_close_btn.contains(lx, ly) {
             return MenuHit::FooterClose;
         }
@@ -385,6 +394,7 @@ impl MenuLayout {
                 | MenuHit::Row(_)
                 | MenuHit::ScrollbarTrack(_)
                 | MenuHit::ResetTab
+                | MenuHit::SaveAndRestart
                 | MenuHit::FooterClose
         )
     }
@@ -593,7 +603,6 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         let (b_bg, b_border, b_fg) = match row.badge {
             BadgeKind::Live => (BADGE_LIVE_BG, BADGE_LIVE_BORDER, BADGE_LIVE_FG),
             BadgeKind::Restart => (BADGE_RESTART_BG, BADGE_RESTART_BORDER, BADGE_RESTART_FG),
-            BadgeKind::Locked => (BADGE_LOCKED_BG, BADGE_LOCKED_BORDER, BADGE_LOCKED_FG),
         };
         let badge_r = Rect::new(
             label_x + lw as i32 + spx(10.0) as i32,
@@ -699,23 +708,6 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                     if *on { ACCENT_GOLD } else { TEXT_MUTED },
                 );
             }
-            ControlKind::Locked { value } => {
-                fill_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, BADGE_LOCKED_BG, 1.0);
-                stroke_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, (1.0 * s).max(1.0), BADGE_LOCKED_BORDER, 1.0);
-                let (_, vh) = font::measure_text(FontRole::MonoRegular, spx(14.0), value);
-                font::draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    cr.x + spx(12.0) as i32,
-                    cr.y + (cr.h - vh as i32) / 2,
-                    (cr.w - spx(24.0) as i32).max(20) as u32,
-                    FontRole::MonoRegular,
-                    spx(14.0),
-                    value,
-                    BADGE_LOCKED_FG,
-                );
-            }
         }
     }
 
@@ -734,11 +726,12 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     fill_rounded_rect(&mut pixels, width, height, fsep, 0.0, BORDER_SUBTLE, 0.9);
 
     let reset_r = sc(layout.reset_btn);
+    let restart_r = sc(layout.restart_btn);
     let fclose_r = sc(layout.footer_close_btn);
-    let desc_max_w = (reset_r.x - footer.x - spx(38.0) as i32).max(120) as u32;
+    let desc_max_w = (reset_r.x - footer.x - spx(34.0) as i32).max(120) as u32;
     let desc_px = spx(14.0);
     let desc_lines = font::wrap_text(FontRole::UiRegular, desc_px, &view.footer_description, desc_max_w);
-    let mut fy = footer.y + spx(12.0) as i32;
+    let mut fy = footer.y + spx(10.0) as i32;
     for line in desc_lines.iter().take(2) {
         font::draw_text(
             &mut pixels,
@@ -752,28 +745,66 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
             line,
             TEXT_PRIMARY,
         );
-        fy += spx(19.0) as i32;
+        fy += spx(18.0) as i32;
     }
 
-    // Effect timing + optional live status.
+    // Effect timing + optional live status (spans full footer width below buttons).
     let eff_px = spx(13.0);
-    let eff_line = match &view.footer_status {
-        Some(st) if !st.is_empty() => format!("{}  ·  {}", view.footer_effect, st),
-        _ => view.footer_effect.clone(),
-    };
+    let full_footer_w = (footer.w - spx(44.0) as i32).max(120) as u32;
+    let eff_x = footer.x + spx(22.0) as i32;
+    let eff_y = footer.y + spx(54.0) as i32;
     let eff_colour = if view.footer_effect_is_live { BADGE_LIVE_FG } else { BADGE_RESTART_FG };
-    font::draw_text(
+    let st = view.footer_status.as_deref().filter(|s| !s.is_empty());
+    let (first_txt, first_col, second_txt, second_col) = match st {
+        Some(status) if view.footer_status_amber => {
+            (status, BADGE_RESTART_FG, Some(view.footer_effect.as_str()), TEXT_MUTED)
+        }
+        Some(status) => (view.footer_effect.as_str(), eff_colour, Some(status), eff_colour),
+        None => (view.footer_effect.as_str(), eff_colour, None, eff_colour),
+    };
+    let (ew, _) = font::draw_text(
         &mut pixels,
         width,
         height,
-        footer.x + spx(22.0) as i32,
-        footer.y + spx(54.0) as i32,
-        desc_max_w,
+        eff_x,
+        eff_y,
+        full_footer_w,
         FontRole::UiSemibold,
         eff_px,
-        &eff_line,
-        eff_colour,
+        first_txt,
+        first_col,
     );
+    if let Some(tail) = second_txt.filter(|t| !t.is_empty()) {
+        let sep = "  ·  ";
+        let (sw, _) = font::draw_text(
+            &mut pixels,
+            width,
+            height,
+            eff_x + ew as i32,
+            eff_y,
+            full_footer_w.saturating_sub(ew),
+            FontRole::UiSemibold,
+            eff_px,
+            sep,
+            TEXT_MUTED,
+        );
+        let st_x = eff_x + ew as i32 + sw as i32;
+        let rem_w = full_footer_w.saturating_sub(ew + sw);
+        if rem_w > 24 {
+            font::draw_text(
+                &mut pixels,
+                width,
+                height,
+                st_x,
+                eff_y,
+                rem_w,
+                FontRole::UiSemibold,
+                eff_px,
+                tail,
+                second_col,
+            );
+        }
+    }
 
     // Bottom navigation hint.
     let hint_px = spx(12.0);
@@ -782,57 +813,66 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         width,
         height,
         footer.x + spx(22.0) as i32,
-        footer.bottom() - spx(24.0) as i32,
-        (footer.w - spx(44.0) as i32).max(100) as u32,
+        footer.bottom() - spx(22.0) as i32,
+        full_footer_w,
         FontRole::UiRegular,
         hint_px,
         &view.footer_hint,
         TEXT_MUTED,
     );
 
-    // Footer buttons (`Reset Tab` + `Close (F1)`).
+    // Footer buttons (`Reset Tab`, `Save & Restart`, `Close (F1)`).
     let btn_px = spx(14.0);
+    let draw_btn = |pixels: &mut [[u8; 3]], rect: Rect, label: &str, bg: [u8; 3], border: [u8; 3], fg: [u8; 3], border_px: f32| {
+        fill_rounded_rect(pixels, width, height, rect, 7.0 * s, bg, 1.0);
+        stroke_rounded_rect(pixels, width, height, rect, 7.0 * s, border_px, border, 1.0);
+        let (bw, bh) = font::measure_text(FontRole::UiSemibold, btn_px, label);
+        font::draw_text(
+            pixels,
+            width,
+            height,
+            rect.x + (rect.w - bw as i32) / 2,
+            rect.y + (rect.h - bh as i32) / 2,
+            (rect.w - 8).max(10) as u32,
+            FontRole::UiSemibold,
+            btn_px,
+            label,
+            fg,
+        );
+    };
+
     let (r_bg, r_border, r_fg) = if view.reset_hovered {
         (SURFACE_HOVER, [110, 122, 142], TEXT_PRIMARY)
     } else {
         (CARD_BG, BORDER_SUBTLE, TEXT_MUTED)
     };
-    fill_rounded_rect(&mut pixels, width, height, reset_r, 7.0 * s, r_bg, 1.0);
-    stroke_rounded_rect(&mut pixels, width, height, reset_r, 7.0 * s, (1.1 * s).max(1.0), r_border, 1.0);
-    let (rw, rh) = font::measure_text(FontRole::UiSemibold, btn_px, &view.reset_label);
-    font::draw_text(
-        &mut pixels,
-        width,
-        height,
-        reset_r.x + (reset_r.w - rw as i32) / 2,
-        reset_r.y + (reset_r.h - rh as i32) / 2,
-        (reset_r.w - 8).max(10) as u32,
-        FontRole::UiSemibold,
-        btn_px,
-        &view.reset_label,
-        r_fg,
-    );
+    draw_btn(&mut pixels, reset_r, &view.reset_label, r_bg, r_border, r_fg, (1.1 * s).max(1.0));
 
-    let (c_bg, c_border, c_fg) = if view.footer_close_hovered {
+    let (sr_bg, sr_border, sr_fg, sr_stroke) = if view.restart_needed {
+        if view.restart_hovered {
+            (ACCENT_GOLD, ACCENT_GOLD_LIGHT, CARD_BG, (1.4 * s).max(1.0))
+        } else {
+            (GOLD_WASH, ACCENT_GOLD, ACCENT_GOLD, (1.4 * s).max(1.0))
+        }
+    } else if view.restart_hovered {
+        (SURFACE_HOVER, [110, 122, 142], TEXT_PRIMARY, (1.15 * s).max(1.0))
+    } else {
+        (SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_PRIMARY, (1.1 * s).max(1.0))
+    };
+    draw_btn(&mut pixels, restart_r, &view.restart_label, sr_bg, sr_border, sr_fg, sr_stroke);
+
+    let (c_bg, c_border, c_fg) = if view.restart_needed {
+        if view.footer_close_hovered {
+            (SURFACE_HOVER, [110, 122, 142], TEXT_PRIMARY)
+        } else {
+            (CARD_BG, BORDER_SUBTLE, TEXT_MUTED)
+        }
+    } else if view.footer_close_hovered {
         (ACCENT_GOLD, ACCENT_GOLD_LIGHT, CARD_BG)
     } else {
         (GOLD_WASH, ACCENT_GOLD, ACCENT_GOLD)
     };
-    fill_rounded_rect(&mut pixels, width, height, fclose_r, 7.0 * s, c_bg, 1.0);
-    stroke_rounded_rect(&mut pixels, width, height, fclose_r, 7.0 * s, (1.2 * s).max(1.0), c_border, 1.0);
-    let (cw_b, ch_b) = font::measure_text(FontRole::UiSemibold, btn_px, &view.close_label);
-    font::draw_text(
-        &mut pixels,
-        width,
-        height,
-        fclose_r.x + (fclose_r.w - cw_b as i32) / 2,
-        fclose_r.y + (fclose_r.h - ch_b as i32) / 2,
-        (fclose_r.w - 8).max(10) as u32,
-        FontRole::UiSemibold,
-        btn_px,
-        &view.close_label,
-        c_fg,
-    );
+    draw_btn(&mut pixels, fclose_r, &view.close_label, c_bg, c_border, c_fg, (1.2 * s).max(1.0));
 
     // 7. Floating Dropdown Popup (rendered last with soft drop shadow & gold border).
     if let (Some(dd), Some(pop_l)) = (&view.dropdown, layout.dropdown_box) {

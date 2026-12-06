@@ -1,10 +1,10 @@
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to `DLSSG.MultiFrameCountMax`, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX offers frame
 //! generation, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -98,8 +98,9 @@ use crate::object::This;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (up to 6x rate, dynamically
+/// clamped at runtime to `DLSSG.MultiFrameCountMax` and `FSR_MOST`).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -199,7 +200,7 @@ fn chosen() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS up to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
@@ -1717,5 +1718,17 @@ mod movie_gate_tests {
         assert!(!super::movie_gate_enabled_from(Some("0")));
         assert!(!super::movie_gate_enabled_from(Some(" off ")));
         assert!(!super::movie_gate_enabled_from(Some("FALSE")));
+    }
+
+    #[test]
+    fn ask_clamps_to_most_generated_6x_and_allows_off() {
+        let prev = super::asked();
+        super::ask(0);
+        assert_eq!(super::asked(), 0);
+        super::ask(5);
+        assert_eq!(super::asked(), 5);
+        super::ask(99);
+        assert_eq!(super::asked(), super::MOST_GENERATED);
+        super::ask(prev);
     }
 }

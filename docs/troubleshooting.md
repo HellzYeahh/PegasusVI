@@ -9,7 +9,7 @@
   ```
   *(Use `--mb 1024` on 8 GB GPUs.)*
 - **Global Illumination:** If you set `global_illumination_quality = ultra` in `settings.ini`, lower it to **`high`** (recommended ceiling on NVIDIA GPUs).
-- **8–12 GB VRAM GPUs:** Switch to `series-s` in `options.ini` (or `PEGASUS_CONSOLE=series-s`) and lower `texture_detail` to `1 level down` in the `F1` menu (`Graphics` tab).
+- **8–12 GB VRAM GPUs:** Switch **Profile Type** to `Xbox Series S` in `F1` → `Graphics` and click **Save & Restart (`F5`)** (or set `console = series-s` in `options.ini`), and lower `texture_detail` to `1 level down` in the `F1` menu (`Graphics` tab).
 
 ### `exit -1073740791` (Out of VRAM or Wrong GPU Selected)
 - On laptops or desktops with integrated graphics, open **Windows Settings → System → Display → Graphics**, add `bin\pegasus.exe`, and set it to **High Performance** so Windows selects your discrete GPU.
