@@ -493,8 +493,14 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             mouse::set_ads_sensitivity(sens)
         }
         ControlRow::ButtonPrompts => {
+            let prev = mouse::prompt_preference();
             let pref = PromptPreference::ALL.get(idx).copied().unwrap_or(PromptPreference::Auto);
-            mouse::set_prompt_preference(pref)
+            let res = mouse::set_prompt_preference(pref);
+            if res.is_ok() && pref != prev {
+                s.menu.restart_needed = true;
+                s.menu.note = Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+            }
+            res
         }
         ControlRow::VehicleAutoCenter => {
             let mode = AutoCenterMode::ALL.get(idx).copied().unwrap_or(AutoCenterMode::On);
@@ -1159,8 +1165,16 @@ fn reset_active_tab(s: &mut State) {
     s.menu.dropdown = None;
     cancel_rebind(s, false);
     if tab == TAB_CONTROLS {
+        let prev_prompts = mouse::prompt_preference();
         match mouse::reset_defaults() {
-            Ok(_) => s.menu.note = Some(pegasus_core::i18n::text("controls.note.reset").to_owned()),
+            Ok(_) => {
+                if prev_prompts != PromptPreference::Auto {
+                    s.menu.restart_needed = true;
+                    s.menu.note = Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+                } else {
+                    s.menu.note = Some(pegasus_core::i18n::text("controls.note.reset").to_owned());
+                }
+            }
             Err(err) => s.menu.note = Some(err),
         }
         return;
@@ -1401,6 +1415,7 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
     let top = s.menu.top[tab].min(total_rows.saturating_sub(VISIBLE_ROWS));
     let cursor = s.menu.cursor[tab].min(total_rows.saturating_sub(1));
     let live_badge = pegasus_core::i18n::text("menu.badge.live").to_owned();
+    let restart_badge = pegasus_core::i18n::text("menu.badge.restart").to_owned();
     let bind_badge = pegasus_core::i18n::text("menu.badge.bind").to_owned();
     let on_label = pegasus_core::i18n::text("menu.choice.on").to_owned();
     let off_label = pegasus_core::i18n::text("menu.choice.off").to_owned();
@@ -1452,9 +1467,14 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
                     .menu
                     .dropdown
                     .is_some_and(|dd| dd.target == DropdownTarget::Control(row));
+                let (badge_kind, badge_lbl) = if row == ControlRow::ButtonPrompts {
+                    (BadgeKind::Restart, restart_badge.clone())
+                } else {
+                    (BadgeKind::Live, live_badge.clone())
+                };
                 (
-                    BadgeKind::Live,
-                    live_badge.clone(),
+                    badge_kind,
+                    badge_lbl,
                     ControlKind::Dropdown {
                         value: control_display_value(row),
                         open: dd_open,
@@ -1489,14 +1509,24 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
         .and_then(|slot| control_row_at(top + slot))
         .or_else(|| control_row_at(cursor));
     let footer_description = inspected.map_or_else(String::new, control_about);
-    let footer_effect = pegasus_core::i18n::text("menu.effect.now").to_owned();
+    let is_restart_row = inspected == Some(ControlRow::ButtonPrompts);
+    let footer_effect = if is_restart_row {
+        pegasus_core::i18n::format(
+            "menu.effect.start",
+            &[&pegasus_core::i18n::text("controls.start_reason.button_prompts")],
+        )
+    } else {
+        pegasus_core::i18n::text("menu.effect.now").to_owned()
+    };
     let mut status = inspected.and_then(control_status);
     let mut status_amber = false;
 
+    let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart");
     if let Some(note) = &s.menu.note {
         status = Some(note.clone());
         status_amber = s.menu.rebind.is_some()
-            || *note == pegasus_core::i18n::text("controls.note.hooks_restart");
+            || *note == pegasus_core::i18n::text("controls.note.hooks_restart")
+            || (s.menu.restart_needed && *note == saved_restart_note);
     }
 
     let footer_hint = if s.menu.rebind.is_some() {
@@ -1521,7 +1551,7 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
         dropdown,
         footer_description,
         footer_effect,
-        footer_effect_is_live: true,
+        footer_effect_is_live: !is_restart_row,
         footer_status: status,
         footer_status_amber: status_amber,
         footer_hint,
@@ -1920,6 +1950,31 @@ mod tests {
         let view = build_view(&s);
         assert_eq!(view.total_rows, CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len());
         assert_eq!(view.rows.len(), VISIBLE_ROWS);
+        // Button prompts (slot 5) shows RESTART badge and flags restart_needed on change.
+        assert_eq!(view.rows[5].badge, BadgeKind::Restart);
+        assert!(!s.menu.restart_needed);
+        apply_control_choice(&mut s, ControlRow::ButtonPrompts, 1); // PC
+        assert_eq!(mouse::prompt_preference(), PromptPreference::Pc);
+        assert!(s.menu.restart_needed);
+        let restart_view = build_view(&s);
+        assert!(restart_view.restart_needed);
+        assert!(restart_view.footer_status_amber);
+        assert_eq!(
+            restart_view.footer_status.as_deref(),
+            Some("Saved — click Save & Restart to apply")
+        );
+        s.menu.restart_needed = false;
+        s.menu.note = None;
+        let _ = mouse::set_prompt_preference(PromptPreference::Auto);
+
+        // Open Map (`map`, default `M`) is visible and live-rebindable in F1 -> Controls.
+        let map_ctrl_idx = mouse::CONTROLS.iter().position(|m| m.key == "map").expect("map row");
+        assert_eq!(mouse::format_binding("map"), "M");
+        assert!(mouse::rebind_control("map", b'N').is_ok());
+        assert_eq!(mouse::format_binding("map"), "N");
+        let _ = mouse::reset_defaults();
+        assert_eq!(mouse::format_binding("map"), "M");
+        assert!(map_ctrl_idx > 0);
 
         // 2. Open Profile dropdown (slot 2) and pick Classic PC (index 1).
         let layout = compute_layout(&view);
@@ -2092,9 +2147,18 @@ mod tests {
         // New Tab 4: Controls tab (default top 9, open Profile dropdown, active keybind capture).
         s.menu.tab = TAB_CONTROLS;
         s.menu.top[TAB_CONTROLS] = 0;
-        s.menu.cursor[TAB_CONTROLS] = 1; // Mouse Camera highlighted
+        s.menu.cursor[TAB_CONTROLS] = 5; // Button prompts [RESTART] highlighted
         let png_controls_top = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_controls_top.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Open Map (`M`) row scrolled into view on Controls tab.
+        let map_bind_idx = mouse::CONTROLS.iter().position(|m| m.key == "map").expect("map row");
+        let map_row = CONTROL_SETTING_ROWS.len() + map_bind_idx;
+        s.menu.top[TAB_CONTROLS] = map_row.saturating_sub(4);
+        s.menu.cursor[TAB_CONTROLS] = map_row;
+        let png_controls_map = overlay::encode_menu_png(&build_view(&s), 1.25);
+        assert!(png_controls_map.starts_with(b"\x89PNG\r\n\x1a\n"));
+        s.menu.top[TAB_CONTROLS] = 0;
 
         s.menu.cursor[TAB_CONTROLS] = 2; // Controls Profile
         s.menu.dropdown = Some(OpenDropdown {
@@ -2128,6 +2192,7 @@ mod tests {
             std::fs::write(dir.join("menu_f1_overlay.png"), &png_overlay).expect("write overlay tab png");
             std::fs::write(dir.join("menu_f1_graphics.png"), &png_graphics).expect("write graphics tab png");
             std::fs::write(dir.join("menu_f1_controls_top.png"), &png_controls_top).expect("write controls top png");
+            std::fs::write(dir.join("menu_f1_controls_map.png"), &png_controls_map).expect("write controls map png");
             std::fs::write(dir.join("menu_f1_controls_dropdown.png"), &png_controls_dd)
                 .expect("write controls dropdown png");
             std::fs::write(dir.join("menu_f1_controls_rebind.png"), &png_controls_rebind)

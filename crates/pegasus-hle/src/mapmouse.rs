@@ -255,11 +255,11 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
     }
 }
 
-/// Whether the title's interactive world map is open and updating (and the
-/// `F1` menu is closed and map mouse is enabled).
-pub fn is_map_active() -> bool {
+/// Whether the title's interactive world map is open and updating (independent
+/// of whether native map mouse steering is enabled, while the `F1` menu is closed).
+pub fn map_is_open() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !ENABLED.load(Ordering::Relaxed) || crate::settings::is_open() {
+    if base == 0 || crate::settings::is_open() {
         return false;
     }
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
@@ -268,6 +268,12 @@ pub fn is_map_active() -> bool {
     let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
     // SAFETY: `BASE` is set only for the matching build.
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
+}
+
+/// Whether the title's interactive world map is open and updating (and the
+/// `F1` menu is closed and map mouse is enabled).
+pub fn is_map_active() -> bool {
+    ENABLED.load(Ordering::Relaxed) && map_is_open()
 }
 
 fn forget_map() {

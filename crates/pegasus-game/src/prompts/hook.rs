@@ -295,14 +295,19 @@ impl<'a> InMemory<'a> {
     }
 }
 
-/// The address text for one of our redrawn movies, tagged with the requested movie name.
-fn address_text(movie: &[u8], name: &str) -> Option<CString> {
+/// The address text for one of our redrawn movies, keeping an explicit tag.
+fn address_text_with_tag(movie: &[u8], tag: &str) -> Option<CString> {
     CString::new(format!(
-        "memory:${:016X},{},0:pegasus:{name}",
+        "memory:${:016X},{},0:{tag}",
         movie.as_ptr().addr(),
         movie.len()
     ))
     .ok()
+}
+
+/// The address text for one of our redrawn movies, tagged with the requested movie name.
+fn address_text(movie: &[u8], name: &str) -> Option<CString> {
+    address_text_with_tag(movie, &format!("pegasus:{name}"))
 }
 
 /// The text of a UI runtime string, read into a stack buffer.
@@ -444,33 +449,39 @@ fn redrawn_for(original: &[u8], style: Style) -> Option<&'static [u8]> {
     None
 }
 
-/// Records the icon movie handed over by the streaming store and eagerly draws the active style.
+/// Records the icon movie handed over by the streaming store, eagerly draws the active style,
+/// and redirects the `HandedOver` load itself so direct reads of the root icon movie also see it.
 ///
 /// # Safety
 /// `memory` names bytes the title holds readable for this call.
-unsafe fn keep(memory: &InMemory) {
+unsafe fn keep(title: &Title, out: *mut UiString, memory: &InMemory) {
     // SAFETY: forwarded from caller.
     let copy = unsafe { copy_of(memory) };
     let icon_original = copy.filter(|bytes| is_icon_movie(bytes));
-    if let Some(ref original) = icon_original
-        && let Some(style) = active_style()
+    let redrawn = icon_original
+        .as_ref()
+        .and_then(|original| active_style().and_then(|style| redrawn_for(original, style)));
     {
-        let _ = redrawn_for(original, style);
+        let mut kept = kept();
+        kept.stored.retain(|stored| stored.tag != memory.tag);
+        if let Some(original) = icon_original {
+            if kept.stored.len() >= MOST_STORED {
+                kept.stored.remove(0);
+            }
+            kept.stored.push(Stored {
+                tag: memory.tag.to_owned(),
+                address: memory.address,
+                len: memory.len,
+                original,
+            });
+        }
     }
-    let mut kept = kept();
-    kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(original) = icon_original else {
-        return;
-    };
-    if kept.stored.len() >= MOST_STORED {
-        kept.stored.remove(0);
+    if let Some(movie) = redrawn
+        && let Some(text) = address_text_with_tag(movie, memory.tag)
+    {
+        // SAFETY: assigns into the caller's output string via the title's own assign helper.
+        unsafe { (title.assign_string)(out, text.as_ptr()) };
     }
-    kept.stored.push(Stored {
-        tag: memory.tag.to_owned(),
-        address: memory.address,
-        len: memory.len,
-        original,
-    });
 }
 
 /// Finds the stored original bytes matching `memory`, cloned so redraw happens outside the lock.
@@ -538,7 +549,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     };
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
-        Request::HandedOver => unsafe { keep(&memory) },
+        Request::HandedOver => unsafe { keep(title, out, &memory) },
         Request::LoadedByAMovie => serve(title, out, name, &memory),
     }
 }
@@ -713,13 +724,19 @@ mod tests {
         // Nothing is kept yet: the title's answer stands.
         assert_eq!(ask(3, &name, &one), [""; 0]);
 
-        assert_eq!(ask(0, &name, &one), [""; 0]);
+        // HandedOver also receives the active redrawn copy while preserving its original store tag.
+        let handed = ask(0, &name, &one);
+        assert_eq!(handed.len(), 1);
+        let handed_mem = InMemory::parse(&handed[0]).unwrap();
+        assert_eq!(handed_mem.tag, "tag-one");
+        assert_ne!(handed_mem.address, icons.as_ptr().addr());
+
         let served = ask(3, &name, &one);
         assert_eq!(served.len(), 1);
         let ours = InMemory::parse(&served[0]).unwrap();
         assert_eq!(ours.tag, "pegasus:our.movie");
-        assert_ne!(ours.address, icons.as_ptr().addr());
-        // Only a movie loaded by a movie is answered with the copy.
+        assert_eq!(ours.address, handed_mem.address);
+        // Only HandedOver (0) and LoadedByAMovie (3) are acted on.
         assert_eq!(ask(2, &name, &one), [""; 0]);
 
         // Switching to Xbox pad in Auto mode keeps the stock Xbox movie untouched.
@@ -748,8 +765,12 @@ mod tests {
         assert_eq!(active_style(), Some(Style::PlayStation));
         set_preference(PromptPreference::Auto);
 
-        // The same movie under another tag shares the copy.
-        assert_eq!(ask(0, &name, &two), [""; 0]);
+        // The same movie under another tag shares the redrawn copy.
+        let handed_two = ask(0, &name, &two);
+        assert_eq!(handed_two.len(), 1);
+        let handed_two_mem = InMemory::parse(&handed_two[0]).unwrap();
+        assert_eq!(handed_two_mem.tag, "tag-two");
+        assert_eq!(handed_two_mem.address, ours.address);
         assert_eq!(ask(3, &name, &two), served);
 
         // The tag at another address is not the movie the copy was made of.

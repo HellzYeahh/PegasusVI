@@ -353,8 +353,15 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "menu",
         aliases: &["start"],
         label: "Pause / Menu (Start)",
-        about: "Open the pause menu.",
+        about: "Open the pause menu (Esc opens Pause Menu, or hold for Map; use Open Map to open the World Map directly).",
         default_text: "Esc",
+    },
+    ControlMeta {
+        key: "map",
+        aliases: &["open_map", "world_map"],
+        label: "Open Map (hold Start)",
+        about: "Tap to open the World Map directly (holds Start ~550 ms) or close it when already open (default M).",
+        default_text: "M",
     },
     ControlMeta {
         key: "view",
@@ -411,6 +418,7 @@ struct Bindings {
     move_right: u8,
     handbrake_vk: u8,
     right_stick_mouse_vk: u8,
+    map_vks: Vec<u8>,
     walk_vks: Vec<u8>,
     horn_vks: Vec<u8>,
     radio_vks: Vec<u8>,
@@ -685,6 +693,34 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
+/// Map keys: `map`/`open_map`/`world_map` in `controls.ini`, else `PEGASUS_MAP_KEY`, else `M`.
+fn map_keys(custom: &HashMap<String, String>) -> Vec<u8> {
+    let raw = ["map", "open_map", "world_map"]
+        .into_iter()
+        .find_map(|k| custom.get(k).cloned())
+        .or_else(|| pegasus_core::env::var("PEGASUS_MAP_KEY").ok());
+    let Some(raw) = raw else {
+        return vec![b'M'];
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        if let Some(vk) = parse_vk(part.trim())
+            && !out.contains(&vk)
+        {
+            out.push(vk);
+        }
+    }
+    if out.is_empty() {
+        vec![b'M']
+    } else {
+        out
+    }
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
@@ -716,7 +752,6 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["menu", "start"], 0x1B, MENU);
     push_bind(&["pause"], b'P', MENU);
     push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
     push_bind(&["x", "jump", "melee"], 0x20, X);
@@ -769,6 +804,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        map_vks: map_keys(custom),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -832,7 +868,12 @@ fn sync_atomics(s: &LiveStore) {
     crate::mapmouse::set_enabled(s.map_mouse);
     PROMPT_PREF.store(s.prompt_pref as u8, Ordering::Release);
     #[cfg(windows)]
-    pegasus_game::prompts::hook::set_preference(s.prompt_pref);
+    {
+        pegasus_game::prompts::hook::set_preference(s.prompt_pref);
+        if s.input_mode == ControlsMode::Mnk {
+            pegasus_game::prompts::hook::set_active_input(false, false);
+        }
+    }
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     ADS_SENS_BITS.store(s.ads_sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
@@ -1271,6 +1312,14 @@ pub(crate) fn format_binding(control_key: &str) -> String {
                 names.join(", ")
             }
         }
+        None if meta.key == "map" => {
+            let names: Vec<String> = guard.bindings.map_vks.iter().map(|&vk| vk_name(vk)).collect();
+            if names.is_empty() {
+                "(unbound)".to_owned()
+            } else {
+                names.join(", ")
+            }
+        }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
         None => meta.default_text.to_owned(),
     }
@@ -1377,10 +1426,10 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("focus", "CAPSLOCK"),
     ("confirm", "ENTER"),
     ("cancel", "BACKSPACE"),
-    ("view", "V, M"),
+    ("view", "V"),
     ("menu", "ESC"),
     ("pause", "P"),
-    ("map", "none"),
+    ("map", "M"),
     ("dpad_up", "UP, T"),
     ("dpad_down", "DOWN"),
     ("dpad_left", "LEFT"),
@@ -1400,7 +1449,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["confirm", "cancel", "pause", "map"]);
+    names.extend(["confirm", "cancel", "pause"]);
     names
 }
 
@@ -1566,6 +1615,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(pegasus_core::pad::PadControl, Vec<u8>)
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
+            || cfg.map_vks.contains(&vk)
             || cfg.walk_vks.contains(&vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
@@ -1605,6 +1655,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(pegasus_core::pad::PadControl, Vec<u8>)
         (C::LeftStickDown, one(cfg.move_down)),
         (C::LeftStickLeft, one(cfg.move_left)),
         (C::LeftStickRight, one(cfg.move_right)),
+        (C::RightStickUp, vec![pegasus_core::pad::VK_MOUSE_UP]),
+        (C::RightStickDown, vec![pegasus_core::pad::VK_MOUSE_DOWN]),
+        (C::RightStickLeft, vec![pegasus_core::pad::VK_MOUSE_LEFT]),
+        (C::RightStickRight, vec![pegasus_core::pad::VK_MOUSE_RIGHT]),
     ]
 }
 
@@ -1623,6 +1677,7 @@ pub(super) fn discard_motion() {
     f.vy = 0.0;
     f.last = None;
     f.last_motion = None;
+    MAP_MACRO.lock().unwrap_or_else(|e| e.into_inner()).reset();
 }
 
 /// The saved base look sensitivity (`controls.ini` `sensitivity`, `PEGASUS_MOUSE_SENS`;
@@ -2156,7 +2211,9 @@ pub fn handle_window_message(
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {
                             crate::vehicle::note_mouse_motion();
-                            pegasus_game::prompts::hook::set_active_input(false, false);
+                            if controls_mode() != ControlsMode::Pad {
+                                pegasus_game::prompts::hook::set_active_input(false, false);
+                            }
                         }
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                             crate::mousehook::add_motion(m.lLastX, m.lLastY);
@@ -2297,6 +2354,7 @@ fn eval_buttons(
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
+            || cfg.map_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
@@ -2351,6 +2409,70 @@ fn apply_driving_overrides(
     *left_y = on(0x10) - on(0x11);
 }
 
+/// Hold-Start (`MENU`) duration to open the title's World Map directly, and
+/// close-pulse (`B`) duration when toggling the World Map closed via `map` (`M`).
+const MAP_OPEN_HOLD_US: u64 = 550_000;
+const MAP_CLOSE_PULSE_US: u64 = 150_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MapMacroAction {
+    #[default]
+    Idle,
+    Opening { until_us: u64 },
+    Closing { until_us: u64 },
+}
+
+#[derive(Debug, Default)]
+struct MapMacro {
+    was_held: bool,
+    action: MapMacroAction,
+}
+
+impl MapMacro {
+    fn reset(&mut self) {
+        self.was_held = false;
+        self.action = MapMacroAction::Idle;
+    }
+
+    fn poll(&mut self, key_down: bool, map_open: bool, now_us: u64) -> u32 {
+        let rising = key_down && !self.was_held;
+        self.was_held = key_down;
+
+        match self.action {
+            MapMacroAction::Opening { until_us } if now_us >= until_us || map_open => {
+                self.action = MapMacroAction::Idle;
+            }
+            MapMacroAction::Closing { until_us } if now_us >= until_us || !map_open => {
+                self.action = MapMacroAction::Idle;
+            }
+            _ => {}
+        }
+
+        if rising && self.action == MapMacroAction::Idle {
+            self.action = if map_open {
+                MapMacroAction::Closing {
+                    until_us: now_us.saturating_add(MAP_CLOSE_PULSE_US),
+                }
+            } else {
+                MapMacroAction::Opening {
+                    until_us: now_us.saturating_add(MAP_OPEN_HOLD_US),
+                }
+            };
+        }
+
+        match self.action {
+            MapMacroAction::Idle => 0,
+            MapMacroAction::Opening { .. } => MENU,
+            MapMacroAction::Closing { .. } => B,
+        }
+    }
+}
+
+static MAP_MACRO: Mutex<MapMacro> = Mutex::new(MapMacro {
+    was_held: false,
+    action: MapMacroAction::Idle,
+});
+
 /// Builds a `PadState` from PC Mouse & Keyboard when KB+M is active.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -2364,6 +2486,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
+    let map_open = crate::mapmouse::map_is_open();
     MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
@@ -2392,6 +2515,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active);
+
+    // Dedicated rebindable Open Map key (`map`, default `M`): tap holds Start (~550 ms)
+    // when closed to jump straight to the World Map, and pulses B (~150 ms) when open.
+    let map_key_down = any_bound_vk_held(keys, mb, &cfg.map_vks);
+    buttons |= MAP_MACRO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .poll(map_key_down, map_open, super::now());
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -2727,7 +2858,65 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![pegasus_core::pad::VK_MOUSE_UP]);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![pegasus_core::pad::VK_MOUSE_DOWN]);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![pegasus_core::pad::VK_MOUSE_LEFT]);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![pegasus_core::pad::VK_MOUSE_RIGHT]);
+
+        // Every PadControl in both Modern PC and Classic PC profiles produces a non-empty PC key-cap.
+        for profile_map in [HashMap::new(), preset_map(Profile::Classic)] {
+            let bound = bound_keys_of(&build_bindings(&profile_map));
+            for &ctrl in pegasus_core::pad::PadControl::ALL {
+                assert!(
+                    !keys_of(&bound, ctrl).is_empty(),
+                    "control {ctrl:?} has no bound PC key for prompts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_map_macro_holds_menu_to_open_toggles_b_to_close_and_persists_in_ini() {
+        // Default binding is M and exposed in CONTROLS beside Pause/Menu.
+        let map_meta = CONTROLS.iter().find(|m| m.key == "map").expect("map control in CONTROLS");
+        assert_eq!(map_meta.default_text, "M");
+        assert_eq!(default_bindings().map_vks, vec![b'M']);
+        assert_eq!(build_bindings(&parse_ini_text("map = Tab\n")).map_vks, vec![0x09]);
+        assert!(build_bindings(&parse_ini_text("map = none\n")).map_vks.is_empty());
+        assert_eq!(build_bindings(&preset_map(Profile::Classic)).map_vks, vec![b'M']);
+        // Binding map to Mouse4 claims Mouse4 away from default LB.
+        let b_m4 = build_bindings(&parse_ini_text("map = Mouse4\n"));
+        assert_eq!(eval_buttons(&b_m4, &[], MB_X1, false, false, false), 0);
+
+        // Tap M while map closed -> holds MENU for 550 ms even after M is released.
+        let mut m = MapMacro::default();
+        assert_eq!(m.poll(false, false, 1_000), 0);
+        assert_eq!(m.poll(true, false, 10_000), MENU);
+        assert_eq!(m.poll(false, false, 50_000), MENU);
+        assert_eq!(m.poll(false, false, 559_999), MENU);
+        assert_eq!(m.poll(false, false, 560_000), 0);
+
+        // Re-tap while already opening does not extend the 550 ms hold past the title's threshold.
+        assert_eq!(m.poll(true, false, 600_000), MENU);
+        assert_eq!(m.poll(false, false, 650_000), MENU);
+        assert_eq!(m.poll(true, false, 700_000), MENU);
+        assert_eq!(m.poll(false, false, 1_150_000), 0);
+
+        // Releases MENU early as soon as map reports open.
+        assert_eq!(m.poll(true, false, 2_000_000), MENU);
+        assert_eq!(m.poll(true, true, 2_200_000), 0);
+        // Holding M across map open does not re-trigger Closing until released & pressed again.
+        assert_eq!(m.poll(true, true, 2_250_000), 0);
+        assert_eq!(m.poll(false, true, 2_300_000), 0);
+
+        // Tap M while map is open -> pulses B for 150 ms (or stops early when map closes).
+        assert_eq!(m.poll(true, true, 3_000_000), B);
+        assert_eq!(m.poll(false, true, 3_100_000), B);
+        assert_eq!(m.poll(false, true, 3_150_000), 0);
+
+        // Early stop when map closes during Closing pulse.
+        assert_eq!(m.poll(true, true, 4_000_000), B);
+        assert_eq!(m.poll(false, false, 4_040_000), 0);
     }
 
     #[test]

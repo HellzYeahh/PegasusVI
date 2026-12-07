@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pegasus_core::pad::{
-    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
-    fallback_key,
+    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MOUSE_DOWN, VK_MOUSE_LEFT, VK_MOUSE_RIGHT,
+    VK_MOUSE_UP, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, fallback_key,
 };
 use pegasus_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
@@ -258,6 +258,31 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0x60 => "N0",
+        0x61 => "N1",
+        0x62 => "N2",
+        0x63 => "N3",
+        0x64 => "N4",
+        0x65 => "N5",
+        0x66 => "N6",
+        0x67 => "N7",
+        0x68 => "N8",
+        0x69 => "N9",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        VK_MOUSE_UP => "M\u{2191}",
+        VK_MOUSE_DOWN => "M\u{2193}",
+        VK_MOUSE_LEFT => "M\u{2190}",
+        VK_MOUSE_RIGHT => "M\u{2192}",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -324,20 +349,67 @@ fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
+/// the first of its keys that has a label; mouse-axis combos collapse into
+/// concise `Mouse` / `M↑↓` / `M←→` caps; explicitly unbound controls show `-`
+/// so no stray gamepad picture remains in PC key-cap mode. Without bound keys,
+/// the stand-in pad's key is used.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
+    let Some(bound) = bound else {
+        return controls
+            .iter()
+            .map(|&control| key_label(fallback_key(control)))
+            .collect();
+    };
+    let first_vk = |control: PadControl| -> Option<u8> {
+        bound
+            .iter()
+            .filter(|(bound_to, _)| *bound_to == control)
+            .flat_map(|(_, keys)| keys)
+            .copied()
+            .find(|&key| key_label(key).is_some())
+    };
+    // Collapse multi-direction mouse-axis right-stick icons into crisp single caps.
+    if controls.len() == 4
+        && controls.iter().all(|&c| {
+            matches!(
+                first_vk(c),
+                Some(VK_MOUSE_UP | VK_MOUSE_DOWN | VK_MOUSE_LEFT | VK_MOUSE_RIGHT)
+            )
+        })
+    {
+        return Some(vec!["Mouse"]);
+    }
+    if controls.len() == 2 {
+        match (first_vk(controls[0]), first_vk(controls[1])) {
+            (Some(VK_MOUSE_UP), Some(VK_MOUSE_DOWN))
+            | (Some(VK_MOUSE_DOWN), Some(VK_MOUSE_UP)) => return Some(vec!["M\u{2191}\u{2193}"]),
+            (Some(VK_MOUSE_LEFT), Some(VK_MOUSE_RIGHT))
+            | (Some(VK_MOUSE_RIGHT), Some(VK_MOUSE_LEFT)) => {
+                return Some(vec!["M\u{2190}\u{2192}"]);
+            }
+            _ => {}
+        }
+    }
     controls
         .iter()
-        .map(|&control| match bound {
-            Some(bound) => bound
+        .map(|&control| {
+            let mut has_entry = false;
+            let found = bound
                 .iter()
                 .filter(|(bound_to, _)| *bound_to == control)
+                .inspect(|_| has_entry = true)
                 .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+                .find_map(|&key| key_label(key));
+            found.or_else(|| {
+                if has_entry {
+                    Some("-")
+                } else {
+                    key_label(fallback_key(control))
+                }
+            })
         })
         .collect()
 }
@@ -1127,18 +1199,77 @@ mod tests {
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
+        use pegasus_core::pad::{VK_MOUSE_DOWN, VK_MOUSE_LEFT, VK_MOUSE_RIGHT, VK_MOUSE_UP};
         use super::labels_for;
         let bound = vec![
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
+            (PadControl::B, vec![]),
+            (PadControl::RightStickUp, vec![VK_MOUSE_UP]),
+            (PadControl::RightStickDown, vec![VK_MOUSE_DOWN]),
+            (PadControl::RightStickLeft, vec![VK_MOUSE_LEFT]),
+            (PadControl::RightStickRight, vec![VK_MOUSE_RIGHT]),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        // Explicitly unbound controls render `-` so no stray Xbox icon stays in PC mode.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::B]), Some(vec!["-"]));
+        // Mouse-axis right-stick directions collapse cleanly into Mouse / M↑↓ / M←→ / M↑.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), Some(vec!["M\u{2191}"]));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::RightStickUp, PadControl::RightStickDown]),
+            Some(vec!["M\u{2191}\u{2193}"])
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::RightStickLeft, PadControl::RightStickRight]),
+            Some(vec!["M\u{2190}\u{2192}"])
+        );
+        assert_eq!(
+            labels_for(
+                Some(&bound),
+                &[
+                    PadControl::RightStickUp,
+                    PadControl::RightStickLeft,
+                    PadControl::RightStickDown,
+                    PadControl::RightStickRight,
+                ]
+            ),
+            Some(vec!["Mouse"])
+        );
+        // Every icon in the title's 38-icon sheet produces a non-empty PC key-cap label when
+        // bound keys cover every PadControl (including synthetic mouse-axis right-stick VKs).
+        let full_bound: Vec<(PadControl, Vec<u8>)> = PadControl::ALL
+            .iter()
+            .map(|&control| {
+                let vk = match control {
+                    PadControl::RightStickUp => VK_MOUSE_UP,
+                    PadControl::RightStickDown => VK_MOUSE_DOWN,
+                    PadControl::RightStickLeft => VK_MOUSE_LEFT,
+                    PadControl::RightStickRight => VK_MOUSE_RIGHT,
+                    other => fallback_key(other),
+                };
+                (control, vec![vk])
+            })
+            .collect();
+        assert_eq!(ICONS.len(), 38);
+        for &(icon_id, icon_controls) in ICONS {
+            let labels = labels_for(Some(&full_bound), icon_controls)
+                .unwrap_or_else(|| panic!("icon {icon_id} produced no PC key-cap label"));
+            assert!(!labels.is_empty(), "icon {icon_id} produced empty label list");
+            assert!(
+                labels.iter().all(|l| !l.is_empty()),
+                "icon {icon_id} produced empty label"
+            );
+        }
+        // Every numpad and punctuation VK has a label so rebinds never leak Xbox icons.
+        for vk in [
+            0x60, 0x69, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
+        ] {
+            assert!(key_label(vk).is_some(), "missing label for VK {vk:#x}");
+        }
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }

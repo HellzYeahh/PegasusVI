@@ -20,6 +20,12 @@ pub const VK_UP: u8 = 0x26;
 pub const VK_RIGHT: u8 = 0x27;
 /// The Windows virtual key of the down arrow.
 pub const VK_DOWN: u8 = 0x28;
+/// Synthetic virtual keys representing mouse movement directions for PC prompt key caps
+/// (unassigned Win32 VK range `0xE8..=0xEB`).
+pub const VK_MOUSE_UP: u8 = 0xE8;
+pub const VK_MOUSE_DOWN: u8 = 0xE9;
+pub const VK_MOUSE_LEFT: u8 = 0xEA;
+pub const VK_MOUSE_RIGHT: u8 = 0xEB;
 
 /// Declares the gamepad's controls and the list of all of them from one
 /// list, so that the list cannot miss a control.

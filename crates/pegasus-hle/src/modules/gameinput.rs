@@ -237,7 +237,9 @@ impl Packets {
         }
         ACTIVITY.observe(slot, pad, now());
         if pad.pressed() {
-            pegasus_game::prompts::hook::set_active_input(true, playstation_pad_present());
+            if mouse::controls_mode() != mouse::ControlsMode::Mnk {
+                pegasus_game::prompts::hook::set_active_input(true, playstation_pad_present());
+            }
             if !HOST_PAD_USED.load(Ordering::Relaxed) {
                 HOST_PAD_USED.store(true, Ordering::Relaxed);
                 tracing::debug!(slot, "input: first activity on a host pad");
@@ -865,7 +867,10 @@ impl State {
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
-        if mapped && (!keys.is_empty() || typed.pressed()) {
+        if mapped
+            && mouse::controls_mode() != mouse::ControlsMode::Pad
+            && (!keys.is_empty() || typed.pressed())
+        {
             pegasus_game::prompts::hook::set_active_input(false, false);
         }
         let capture = mapped && mouse::mouse_captured();

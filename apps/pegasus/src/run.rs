@@ -212,9 +212,9 @@ pub fn run(
         use pegasus_game::prompts::{PromptPreference, Style};
         let pref = pegasus_hle::modules::gameinput::mouse::prompt_preference();
         let initial_style = pick_prompt_style(
+            pref,
             pegasus_hle::modules::gameinput::mouse::controls_mode(),
             pegasus_hle::modules::gameinput::playstation_pad_present,
-            pegasus_hle::modules::gameinput::xinput_pad_present,
         );
         let (initial_is_pad, initial_is_ps) = match initial_style {
             Some(Style::KeyCaps) => (false, false),
@@ -576,31 +576,40 @@ impl LoaderLock {
     }
 }
 
-/// Initial prompt style for `PEGASUS_PROMPTS=auto`: key caps when KB+M is forced
-/// or no controller is connected, PlayStation symbols for DualSense/DS4, else stock
-/// Xbox prompts (`None`). The pad checks are queried only when needed because an
-/// empty XInput slot can take up to ~67 ms to answer.
+/// Initial prompt style at startup:
+/// - Explicit `Pc` / `Xbox` / `PlayStation` always wins immediately without probing pads.
+/// - `Auto` with `Input mode = KB+M` or `Auto` starts with PC key caps so an idle connected
+///   controller on the desk never caches PlayStation/Xbox icons into Scaleform movies on boot
+///   (live gamepad input still switches `Auto` dynamically when `Input mode = Auto`).
+/// - `Auto` with `Input mode = Gamepad` selects PlayStation symbols if a DualSense/DS4 is
+///   connected, else stock Xbox prompts (`None`).
 fn pick_prompt_style(
+    pref: pegasus_game::prompts::PromptPreference,
     mode: pegasus_hle::modules::gameinput::mouse::ControlsMode,
     playstation_pad: impl FnOnce() -> bool,
-    xinput_pad: impl FnOnce() -> bool,
 ) -> Option<pegasus_game::prompts::Style> {
-    use pegasus_game::prompts::Style;
+    use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
-    if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
-    } else if playstation_pad() {
-        Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
-    } else {
-        Some(Style::KeyCaps)
+    match pref {
+        PromptPreference::Pc => Some(Style::KeyCaps),
+        PromptPreference::Xbox => None,
+        PromptPreference::PlayStation => Some(Style::PlayStation),
+        PromptPreference::Auto => match mode {
+            ControlsMode::Mnk | ControlsMode::Auto => Some(Style::KeyCaps),
+            ControlsMode::Pad => {
+                if playstation_pad() {
+                    Some(Style::PlayStation)
+                } else {
+                    None
+                }
+            }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use pegasus_game::prompts::Style;
+    use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
     #[test]
@@ -615,38 +624,37 @@ mod tests {
     }
 
     #[test]
-    fn prompt_style_auto_selection_handles_mnk_ps_xbox_and_none() {
+    fn prompt_style_startup_selection_prefers_pc_unless_pad_mode_or_explicit() {
+        // Explicit preferences never touch pad checks.
         assert_eq!(
-            super::pick_prompt_style(ControlsMode::Mnk, || true, || true),
+            super::pick_prompt_style(PromptPreference::Pc, ControlsMode::Pad, || panic!("pad probed")),
             Some(Style::KeyCaps)
         );
         assert_eq!(
-            super::pick_prompt_style(ControlsMode::Auto, || true, || false),
-            Some(Style::PlayStation)
-        );
-        assert_eq!(
-            super::pick_prompt_style(ControlsMode::Pad, || true, || false),
-            Some(Style::PlayStation)
-        );
-        assert_eq!(
-            super::pick_prompt_style(ControlsMode::Auto, || false, || true),
+            super::pick_prompt_style(PromptPreference::Xbox, ControlsMode::Mnk, || panic!("pad probed")),
             None
         );
         assert_eq!(
-            super::pick_prompt_style(ControlsMode::Pad, || false, || false),
+            super::pick_prompt_style(PromptPreference::PlayStation, ControlsMode::Mnk, || panic!("pad probed")),
+            Some(Style::PlayStation)
+        );
+        // Auto with KB+M or Auto starts with PC key caps even if a controller is connected.
+        assert_eq!(
+            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Mnk, || panic!("pad probed")),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Auto, || panic!("pad probed")),
+            Some(Style::KeyCaps)
+        );
+        // Auto with Gamepad mode selects PlayStation or Xbox based on connected pad.
+        assert_eq!(
+            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || true),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || false),
             None
-        );
-        assert_eq!(
-            super::pick_prompt_style(ControlsMode::Auto, || false, || false),
-            Some(Style::KeyCaps)
-        );
-        assert_eq!(
-            super::pick_prompt_style(
-                ControlsMode::Mnk,
-                || panic!("PlayStation check asked in mnk mode"),
-                || panic!("XInput check asked in mnk mode"),
-            ),
-            Some(Style::KeyCaps)
         );
     }
 }

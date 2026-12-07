@@ -22,7 +22,7 @@
   - Click category pill tabs (`Display`, `Overlay`, `Graphics`, `Advanced`, `Controls`) to switch sections.
   - Click any multi-option control box (`[ Value ▾ ]`) to open its floating dropdown list; hover and click an item to apply and save immediately.
   - Click any boolean toggle pill (`ON` / `OFF`) to flip it in one click.
-  - Scroll the mouse wheel over long option lists or long dropdowns (such as `Gamma 0..30` or the 40-row `Controls` tab).
+  - Scroll the mouse wheel over long option lists or long dropdowns (such as `Gamma 0..30` or the 41-row `Controls` tab).
   - On **`F1 → Controls`**, click any **`BIND`** row (or press `Enter` / `A`) to enter live key/mouse capture mode (`Press any key or mouse button...`), press any keyboard key or mouse button (`Mouse1..Mouse5`) to bind it immediately to `controls.ini`, press **`Delete`** to unbind it, or press **`Esc`** to cancel.
   - Click **`Reset Tab`** to reset the current tab (`Controls` resets to `Modern PC` defaults), **`Save & Restart`** (`F5` / `Y`) to relaunch cleanly, or **`[ × ]`** / **`Close (F1)`** to return to the game (mouse capture restores automatically if previously active).
 - **Keyboard & Gamepad:**
@@ -45,7 +45,7 @@ Click inside the game window to capture the mouse (centre-locked 1×1 clip so re
 - **Native World Map Mouse (`PEGASUS_MAP_MOUSE=1|0`):** Automatically reveals the OS cursor on the world map — point to move the map cursor, left-click to place/clear waypoints, hold & drag to pan 1:1, scroll the wheel to zoom around the cursor, and right-click to go back.
 - **Controls Profiles (`Modern PC (default)` / `Classic PC` / `Custom`):** Switch binding presets live in `F1 → Controls`, or rebind any key/mouse button (`Mouse1..Mouse5`) to enter `Custom` automatically.
 - **Separate ADS Aiming Sensitivity (`ads_sensitivity` / `PEGASUS_ADS_SENS`):** Scales camera sensitivity only while aiming a weapon on foot, keeping your saved base `sensitivity` unscaled.
-- **Dynamic Button Prompts (`PEGASUS_PROMPTS=auto|pc|xbox|playstation`):** `Auto` dynamically renders your exact current `controls.ini` key caps on KB+M input and swaps cleanly back to PlayStation or Xbox icons on gamepad input.
+- **Button Prompts (`PEGASUS_PROMPTS=auto|pc|xbox|playstation`):** `Auto` starts with PC key caps on KB+M/Auto mode (ignoring idle connected controllers) and renders all 38/38 button icons from your exact `controls.ini` bindings (including `Mouse` / `M↑↓` / `M←→` for right-stick look). Because the title's UI caches already-loaded HUD icon sheets for the session, changing **Button prompts** marks **`RESTART`** — click **Save & Restart** (`F5` / `Y`) to refresh already-loaded HUD icons cleanly.
 - **Vehicle Controls (`keyboard_driving`, `vehicle_auto_center`):**
   - Enable **Keyboard Driving** to accelerate/brake with `W`/`S` and handbrake with `Space` (cinematic-camera aware, yielding to Auto Drive) while leaving mouse look free, plus optional in-vehicle `horn`, `radio_wheel`, and `headlights` binds.
   - Set **Vehicle Auto-Center** to `On` (stock), `Auto (1.5s)` (keeps camera free for 1.5 s after mouse movement before re-centering), or `Off`, or cycle live in-game with **`F8`**.
@@ -72,7 +72,8 @@ Click inside the game window to capture the mouse (centre-locked 1×1 clip so re
 | Focus / Special (`LS+RS`) | `CapsLock` |
 | Driving Handbrake (`A`) | `Space` *(when Keyboard Driving is On)* |
 | Mouse → Right Stick *(minigames)* | `Alt` *(hold in Direct 1:1 mode)* |
-| Pause / Map (`Menu`) | `Esc` / `P` / `M` |
+| Pause / Menu (`Start`) | `Esc` / `P` *(tap for Pause Menu; hold to open Map)* |
+| Open Map *(hold `Start`)* | `M` *(dedicated toggle: holds `Start` ~550 ms to open World Map, taps `B` to close; rebindable via `F1 → Controls`, `map = ...`, or `PEGASUS_MAP_KEY`)* |
 | Camera View (`View`) | `V` |
 | D-Pad (`Up`/`Down`/`Left`/`Right`) | Arrow keys or `1` `2` `3` `4` / Mouse Wheel (`Left`/`Right`) |
 

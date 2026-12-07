@@ -276,12 +276,15 @@ mod tests {
     #[test]
     fn the_host_font_outlines_every_label_character_within_its_advance() {
         let fonts = Fonts::open();
-        let characters: Vec<char> = ICONS
+        let mut characters: Vec<char> = ICONS
             .iter()
             .flat_map(|(_, controls)| controls.iter())
             .filter_map(|&control| key_label(fallback_key(control)))
             .flat_map(str::chars)
             .collect();
+        characters.extend("Mouse0123456789-=;,./`[]\\'".chars());
+        characters.sort_unstable();
+        characters.dedup();
 
         for character in characters {
             let glyph = fonts
