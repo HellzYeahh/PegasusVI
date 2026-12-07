@@ -18,6 +18,22 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
+    // Sibling CS_GenerateShadowMasks variants (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave). Like 0a5ecfee6b79e13b above, each computes the tile's shadow mean and variance
+    // across all 64 lanes (DPP8 + row_mirror + v_permlanex16_b32 + v_readlane_b32 lane 32,
+    // divided by s_bcnt1_i32_b64 of active lanes) and shares the allocated atlas slot via LDS[0]
+    // (12b0005a30bc18a9 and bc76c37f9fa3672b also compute the 64-lane tile bounding box;
+    // eb9a057a81d18c42, 888af37a584acf98 and 2889c21328c69e58 run in the rt_local_shadows >=
+    // medium pipeline for non-RT local lights). Under local half-waves, v_readlane_b32 lane 32
+    // wraps to lane 0, doubling both sum(x) and sum(x^2) while s_bcnt1 counts 32 lanes, making
+    // mean = 2 * true_mean and variance = 2 * E[x^2] - 4 * mean^2 < 0 whenever true_mean > 0.5,
+    // which skips atlas allocation and writes solid 8 x 8 uniform shadow blocks across edges.
+    // Each has a single s_endpgm and scalar-bounded or non-cyclic control flow.
+    (0x12b0005a30bc18a9, Rule::WaveWide),
+    (0xbc76c37f9fa3672b, Rule::WaveWide),
+    (0x2889c21328c69e58, Rule::WaveWide),
+    (0x888af37a584acf98, Rule::WaveWide),
+    (0xeb9a057a81d18c42, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,

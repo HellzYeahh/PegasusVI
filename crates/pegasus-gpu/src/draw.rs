@@ -4854,6 +4854,14 @@ impl State {
         }
     }
 
+    /// The title descriptor table address bound at compute root slot `slot`.
+    pub(crate) fn compute_table(&self, slot: usize) -> Option<u64> {
+        match self.roots_ref(true).get(slot) {
+            Some(&Root::Table(table)) => Some(table),
+            _ => None,
+        }
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -6560,6 +6568,11 @@ impl State {
             why("prepare failed");
             return false;
         }
+        let compute_hash =
+            (kind == DISPATCH).then(|| p.stages.first().map(|s| s.shader.hash.as_str())).flatten();
+        if let Some(hash) = compute_hash {
+            crate::shadow_atlas::restore_before_trace(list, self, hash);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6611,6 +6624,9 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
+        if let Some(hash) = compute_hash {
+            crate::shadow_atlas::unpack_after_denoise(list, self, hash);
+        }
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]

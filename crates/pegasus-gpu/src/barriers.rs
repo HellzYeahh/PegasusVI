@@ -125,7 +125,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
@@ -506,7 +506,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     around_for(texture, sub, layout, access, false)
 }
 
-fn around_for(
+pub(crate) fn around_for(
     texture: &ID3D12Resource,
     sub: [u32; 6],
     layout: u32,

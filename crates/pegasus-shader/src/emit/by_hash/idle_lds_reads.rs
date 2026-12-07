@@ -20,6 +20,11 @@
     0xf0aa2b1e79275592, // CS_ScanMip3
     0x71883e40620a567a, // CS_TemporalResolve2_Opaque_FrameStatistics
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
+    0x12b0005a30bc18a9, // CS_GenerateShadowMasks sibling (Rule::WaveWide, ds_read at 0x7a18)
+    0xbc76c37f9fa3672b, // CS_GenerateShadowMasks sibling (Rule::WaveWide, ds_read at 0x7aa8)
+    0x2889c21328c69e58, // CS_GenerateShadowMasks sibling (Rule::WaveWide, ds_read at 0x4f9c)
+    0x888af37a584acf98, // CS_GenerateShadowMasks sibling (Rule::WaveWide, ds_read at 0x4fcc)
+    0xeb9a057a81d18c42, // CS_GenerateShadowMasks sibling (Rule::WaveWide, ds_read at 0x6324)
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
