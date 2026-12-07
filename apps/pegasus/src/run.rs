@@ -202,34 +202,51 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   PEGASUS_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
-    //   PEGASUS_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   PEGASUS_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    // Dynamic PC key-cap / Xbox / PlayStation button prompts:
+    //   PEGASUS_PROMPTS=auto (default): automatically swaps between exact `controls.ini`
+    //     PC key caps when keyboard/mouse is used and PlayStation/Xbox icons on pad input.
+    //   PEGASUS_PROMPTS=pc|keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   PEGASUS_PROMPTS=playstation|ps|dualsense: force PlayStation symbols
     //   PEGASUS_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = pegasus_core::env::var("PEGASUS_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(pegasus_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(pegasus_game::prompts::Style::KeyCaps),
-            _ if pegasus_hle::modules::gameinput::playstation_pad_present() => {
-                Some(pegasus_game::prompts::Style::PlayStation)
-            }
-            _ => None,
+        use pegasus_game::prompts::{PromptPreference, Style};
+        let pref = pegasus_hle::modules::gameinput::mouse::prompt_preference();
+        let initial_style = pick_prompt_style(
+            pegasus_hle::modules::gameinput::mouse::controls_mode(),
+            pegasus_hle::modules::gameinput::playstation_pad_present,
+            pegasus_hle::modules::gameinput::xinput_pad_present,
+        );
+        let (initial_is_pad, initial_is_ps) = match initial_style {
+            Some(Style::KeyCaps) => (false, false),
+            Some(Style::PlayStation) => (true, true),
+            None => (true, false),
         };
-        if let Some(style) = style {
-            let label = match style {
-                pegasus_game::prompts::Style::PlayStation => "PlayStation symbols",
-                pegasus_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        pegasus_game::prompts::use_bound_keys(
+            pegasus_hle::modules::gameinput::mouse::bound_keys(),
+        );
+        if let Some(b) = build {
+            let label = match pref {
+                PromptPreference::Auto => match initial_style {
+                    Some(Style::KeyCaps) => "Auto (PC key caps)",
+                    Some(Style::PlayStation) => "Auto (PlayStation symbols)",
+                    None => "Auto (Xbox stock)",
+                },
+                PromptPreference::Pc => "PC key caps",
+                PromptPreference::PlayStation => "PlayStation symbols",
+                PromptPreference::Xbox => "Xbox (stock)",
             };
-            if let Some(b) = build {
-                match unsafe { pegasus_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+            // SAFETY: mapped image is live and no title thread has started.
+            match unsafe {
+                pegasus_game::prompts::hook::install_dynamic(
+                    &image,
+                    b.key_prompts,
+                    pref,
+                    initial_is_pad,
+                    initial_is_ps,
+                )
+            } {
+                Ok(()) => println!("prompts        {label}: dynamic hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
         pegasus_hle::modules::gameinput::install_dualsense_triggers();
@@ -280,6 +297,9 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     pegasus_hle::settings::refresh_menu();
     crate::hooks::rain_height_range(&hash, image.base());
+    // Native mouse on the world map (build 1.0.2.1), before the title runs.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { pegasus_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -287,6 +307,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Direct 1:1 raw mouse camera (`PEGASUS_MOUSE_CAMERA=direct|stick`), before the title runs.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { pegasus_hle::mousehook::install(image.base()) };
+    // Keyboard driving and the vehicle camera auto-center hook (live-configurable via `F1 -> Controls`).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { pegasus_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -550,8 +576,33 @@ impl LoaderLock {
     }
 }
 
+/// Initial prompt style for `PEGASUS_PROMPTS=auto`: key caps when KB+M is forced
+/// or no controller is connected, PlayStation symbols for DualSense/DS4, else stock
+/// Xbox prompts (`None`). The pad checks are queried only when needed because an
+/// empty XInput slot can take up to ~67 ms to answer.
+fn pick_prompt_style(
+    mode: pegasus_hle::modules::gameinput::mouse::ControlsMode,
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+) -> Option<pegasus_game::prompts::Style> {
+    use pegasus_game::prompts::Style;
+    use pegasus_hle::modules::gameinput::mouse::ControlsMode;
+    if mode == ControlsMode::Mnk {
+        Some(Style::KeyCaps)
+    } else if playstation_pad() {
+        Some(Style::PlayStation)
+    } else if mode == ControlsMode::Pad || xinput_pad() {
+        None
+    } else {
+        Some(Style::KeyCaps)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use pegasus_game::prompts::Style;
+    use pegasus_hle::modules::gameinput::mouse::ControlsMode;
+
     #[test]
     fn exit_after_s_parses_positive_seconds_and_rejects_zero_or_invalid() {
         assert_eq!(super::parse_exit_after_s(None), None);
@@ -561,5 +612,41 @@ mod tests {
         assert_eq!(super::parse_exit_after_s(Some("-5")), None);
         assert_eq!(super::parse_exit_after_s(Some("75")), Some(75));
         assert_eq!(super::parse_exit_after_s(Some(" 15 ")), Some(15));
+    }
+
+    #[test]
+    fn prompt_style_auto_selection_handles_mnk_ps_xbox_and_none() {
+        assert_eq!(
+            super::pick_prompt_style(ControlsMode::Mnk, || true, || true),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            super::pick_prompt_style(ControlsMode::Auto, || true, || false),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            super::pick_prompt_style(ControlsMode::Pad, || true, || false),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            super::pick_prompt_style(ControlsMode::Auto, || false, || true),
+            None
+        );
+        assert_eq!(
+            super::pick_prompt_style(ControlsMode::Pad, || false, || false),
+            None
+        );
+        assert_eq!(
+            super::pick_prompt_style(ControlsMode::Auto, || false, || false),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            super::pick_prompt_style(
+                ControlsMode::Mnk,
+                || panic!("PlayStation check asked in mnk mode"),
+                || panic!("XInput check asked in mnk mode"),
+            ),
+            Some(Style::KeyCaps)
+        );
     }
 }

@@ -11,7 +11,8 @@
 //! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use pegasus_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -34,6 +35,53 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+}
+
+/// User prompt preference (`PEGASUS_PROMPTS=auto|pc|xbox|playstation` and `F1 -> Controls`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromptPreference {
+    /// Automatically swap to PC key caps on KB+M input and Xbox / PlayStation on gamepad input.
+    #[default]
+    Auto = 0,
+    /// Force PC keyboard & mouse key caps.
+    Pc = 1,
+    /// Keep stock Xbox button icons.
+    Xbox = 2,
+    /// Force PlayStation button symbols.
+    PlayStation = 3,
+}
+
+impl PromptPreference {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Pc, Self::Xbox, Self::PlayStation];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pc => "pc",
+            Self::Xbox => "xbox",
+            Self::PlayStation => "playstation",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Pc,
+            2 => Self::Xbox,
+            3 => Self::PlayStation,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Some(Self::Auto),
+            "pc" | "keys" | "keycaps" | "keyboard" | "kb" | "kbm" | "mnk" => Some(Self::Pc),
+            "xbox" => Some(Self::Xbox),
+            "playstation" | "ps" | "dualsense" => Some(Self::PlayStation),
+            _ => None,
+        }
+    }
 }
 
 impl Style {
@@ -185,12 +233,31 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x10 | 0xA0 | 0xA1 => "Shift",
         0x11 | 0xA2 | 0xA3 => "Ctrl",
         0x12 | 0xA4 | 0xA5 => "Alt",
+        0x14 => "Caps",
         VK_ESCAPE => "Esc",
         0x20 => "Space",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
         VK_LEFT => "\u{2190}",
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        0x2D => "Ins",
+        0x2E => "Del",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -216,21 +283,44 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+/// The keys mouse & keyboard binds to each control (`controls.ini`), updated live
+/// whenever bindings or profiles change in `F1 -> Controls`.
+static BOUND_KEYS: Mutex<Option<Vec<(PadControl, Vec<u8>)>>> = Mutex::new(None);
+static BOUND_KEYS_REV: AtomicU64 = AtomicU64::new(0);
 
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// Sets or updates the bound keys shown on key-cap prompts. May be called
+/// before the hook is placed and again whenever `controls.ini` is edited live.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    let mut guard = BOUND_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref() == Some(&keys) {
+        return false;
+    }
+    *guard = Some(keys);
+    BOUND_KEYS_REV.fetch_add(1, Ordering::Release);
+    true
+}
+
+/// Monotonic revision of [`BOUND_KEYS`] so the prompt hook knows when to redraw key caps.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook caches redrawn movies")
+)]
+pub(crate) fn bound_keys_revision() -> u64 {
+    BOUND_KEYS_REV.load(Ordering::Acquire)
+}
+
+/// Quick structural check for whether `movie` is the title's prompt icon movie.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook inspects incoming movies")
+)]
+pub(crate) fn is_icon_movie(movie: &[u8]) -> bool {
+    read_icons(movie).is_ok()
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let guard = BOUND_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    labels_for(guard.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -1027,7 +1117,12 @@ mod tests {
         }
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
-        assert_eq!(key_label(0x70), None);
+        assert_eq!(key_label(0x14), Some("Caps"));
+        assert_eq!(key_label(0x21), Some("PgUp"));
+        assert_eq!(key_label(0x2E), Some("Del"));
+        assert_eq!(key_label(0x70), Some("F1"));
+        assert_eq!(key_label(0x7B), Some("F12"));
+        assert_eq!(key_label(0xFF), None);
     }
 
     #[test]

@@ -29,10 +29,29 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod taps;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
+/// any of the four slots right now. Asked once at start for the prompt style:
+/// an empty slot can take up to ~67 ms to answer.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
@@ -138,6 +157,39 @@ impl PadState {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct PadActivity([AtomicU64; PADS]);
+
+impl PadActivity {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; PADS])
+    }
+
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        if pad.pressed() {
+            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+    }
+
+    fn gone(&self, slot: usize) {
+        self.0[slot].store(0, Ordering::Relaxed);
+    }
+
+    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+        match mode {
+            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Mnk => true,
+            // Preserve the legacy keyboard stand-in in pad mode.
+            mouse::ControlsMode::Pad => !ever_used,
+        }
+    }
+}
+
+static ACTIVITY: PadActivity = PadActivity::new();
+
+fn maps_keys() -> bool {
+    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -183,15 +235,21 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+        ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            pegasus_game::prompts::hook::set_active_input(true, playstation_pad_present());
+            if !HOST_PAD_USED.load(Ordering::Relaxed) {
+                HOST_PAD_USED.store(true, Ordering::Relaxed);
+                tracing::debug!(slot, "input: first activity on a host pad");
+            }
         }
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
-        self.packet[slot] = None;
+        if self.packet[slot].take().is_some() {
+            ACTIVITY.gone(slot);
+        }
     }
 }
 
@@ -343,9 +401,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+/// held on the host's pads and keyboard. Returns `true` while the menu owns
+/// input so the title gets pads at rest, no keys, and no mapped mouse buttons.
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     // Virtual keys: F1, F5, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -386,33 +444,25 @@ fn menu_input(pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([Opti
         {
             held |= menu::TOGGLE;
         }
-        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        held |= BUTTONS
+            .iter()
+            .filter(|(bit, _)| pad.buttons & bit != 0)
+            .fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
-        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
+        for (on, action) in [
+            (pad.left_y > 0.5, menu::UP),
+            (pad.left_y < -0.5, menu::DOWN),
+            (pad.left_x < -0.5, menu::LEFT),
+            (pad.left_x > 0.5, menu::RIGHT),
+        ] {
             if on {
                 held |= action;
             }
         }
     }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
-    } else {
-        keys.retain(|k| k.virtual_key != SETTINGS_HOTKEY_VK);
-        (pads, keys)
-    }
-}
-
-/// While the layer makes the title's pipelines the title gets pads at
-/// rest and no keys (`pegasus_gpu::pipeline::holding_input`): it stands at
-/// its menu, and its world starts with a press made after the last
-/// pipeline. The layer's own menu and keys are served before this.
-fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
-    if pegasus_gpu::pipeline::holding_input() {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
-    } else {
-        (pads, keys)
-    }
+    menu::input_with_keys(held, anything, &raw_vks)
 }
 
 #[repr(C)]
@@ -601,6 +651,8 @@ struct Slot {
 }
 
 struct State {
+    mapped: bool,
+    taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -655,6 +707,8 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
+                mapped: true,
+                taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -744,8 +798,12 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        let mut keys = perf_key(keys);
+        // Neutralise mapped mouse buttons as well as host keys/pads while
+        // the settings overlay or pipeline prewarm owns input.
+        let blocked = menu_input(&pads, &keys) || pegasus_gpu::pipeline::holding_input();
+        keys.retain(|k| k.virtual_key != SETTINGS_HOTKEY_VK);
+        let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -789,26 +847,39 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
+        mut pads: [Option<PadState>; PADS],
+        mut keys: Vec<KeyState>,
+        blocked: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        if blocked {
+            pads = pads.map(|p| p.map(|_| PadState::default()));
+            keys.clear();
+        }
         let any_pad = pads.iter().any(Option::is_some);
-        // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
-        for (slot, pad) in pads.into_iter().enumerate() {
+        let mapped = !blocked && maps_keys();
+        if std::mem::replace(&mut self.mapped, mapped) != mapped {
+            // Relative mouse packets received during the other device's turn
+            // must not all become one turn of the camera on hand-off.
+            mouse::discard_motion();
+        }
+        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        if mapped && (!keys.is_empty() || typed.pressed()) {
+            pegasus_game::prompts::hook::set_active_input(false, false);
+        }
+        let capture = mapped && mouse::mouse_captured();
+        let fallback_pad = (!any_pad).then(PadState::default);
+        for (slot, pad) in pads.into_iter().chain([fallback_pad]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let pad = pad.map(|p| with_keys(p, &typed));
+            let mapped_keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let pad = pad.map(|p| with_keys(p, &mapped_keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -939,7 +1010,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -965,7 +1036,15 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some((hub.index(r.device)?, p)),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).
@@ -1538,6 +1617,13 @@ mod host {
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
+    fn ps_slot(slot: usize, id: u64) {
+        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
+            ACTIVITY.gone(slot);
+            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
@@ -1573,7 +1659,7 @@ mod host {
                 let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
-                    PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                    ps_slot(slot, u64::MAX);
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1589,10 +1675,15 @@ mod host {
                 .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
-                PS_SLOT_IDS[slot].store(ps_id, Ordering::Relaxed);
+                ps_slot(slot, ps_id);
+                ACTIVITY.observe(slot, &ps_pad, now());
+                if ps_pad.pressed() {
+                    pegasus_game::prompts::hook::set_active_input(true, true);
+                    HOST_PAD_USED.store(true, Ordering::Relaxed);
+                }
                 return Some(ps_pad);
             }
-            PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+            ps_slot(slot, u64::MAX);
             None
         }
 
@@ -1783,5 +1874,27 @@ mod auto_a_tests {
         let _ = super::perf_key(vec![key(super::PERF_HUD_HOTKEY_VK)]);
         assert!(!perf::is_shown());
         let _ = super::perf_key(Vec::new());
+    }
+
+    #[test]
+    fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
+        use super::{A, PadActivity, PadState, mouse::ControlsMode::{Auto, Mnk, Pad}};
+        let activity = PadActivity::new();
+        let pressed = PadState { buttons: A, ..Default::default() };
+        activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+        assert!(activity.maps_keys(Auto, false, 10));
+        activity.observe(0, &pressed, 100);
+        assert!(!activity.maps_keys(Auto, true, 101));
+        assert!(activity.maps_keys(Mnk, true, 101));
+        // Polling a held, unchanged packet renews its priority.
+        activity.observe(0, &pressed, 290_100);
+        activity.observe(1, &pressed, 300_000);
+        activity.gone(0);
+        assert!(!activity.maps_keys(Auto, true, 599_999));
+        assert!(activity.maps_keys(Auto, true, 600_000));
+        activity.observe(1, &pressed, 610_000);
+        activity.gone(1);
+        assert!(activity.maps_keys(Auto, true, 610_001));
+        assert!(!activity.maps_keys(Pad, true, 610_001));
     }
 }

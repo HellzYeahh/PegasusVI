@@ -44,6 +44,10 @@ const BADGE_RESTART_BG: [u8; 3] = [46, 35, 18];
 const BADGE_RESTART_BORDER: [u8; 3] = [92, 67, 28];
 const BADGE_RESTART_FG: [u8; 3] = [251, 191, 36];
 
+const BADGE_BIND_BG: [u8; 3] = [22, 29, 44];
+const BADGE_BIND_BORDER: [u8; 3] = [56, 72, 102];
+const BADGE_BIND_FG: [u8; 3] = [176, 194, 224];
+
 const TOGGLE_OFF_BG: [u8; 3] = [34, 40, 52];
 const TOGGLE_ON_BG: [u8; 3] = [229, 184, 105];
 const TOGGLE_KNOB_OFF: [u8; 3] = [164, 174, 192];
@@ -54,6 +58,7 @@ const TOGGLE_KNOB_ON: [u8; 3] = [14, 16, 20];
 pub enum BadgeKind {
     Live,
     Restart,
+    Bind,
 }
 
 /// Interactive right-hand control inside an option row.
@@ -63,6 +68,8 @@ pub enum ControlKind {
     Dropdown { value: String, open: bool },
     /// Single-click boolean toggle pill (`[ ON ]` / `[ OFF ]`).
     Toggle { on: bool, label: String },
+    /// Click-to-rebind keyboard/mouse keycap button (`[ Shift ]` or active capture state).
+    Keybind { value: String, capturing: bool, unbound: bool },
 }
 
 /// One visible row in the Settings Menu option list.
@@ -603,6 +610,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         let (b_bg, b_border, b_fg) = match row.badge {
             BadgeKind::Live => (BADGE_LIVE_BG, BADGE_LIVE_BORDER, BADGE_LIVE_FG),
             BadgeKind::Restart => (BADGE_RESTART_BG, BADGE_RESTART_BORDER, BADGE_RESTART_FG),
+            BadgeKind::Bind => (BADGE_BIND_BG, BADGE_BIND_BORDER, BADGE_BIND_FG),
         };
         let badge_r = Rect::new(
             label_x + lw as i32 + spx(10.0) as i32,
@@ -706,6 +714,64 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                     value_px,
                     label,
                     if *on { ACCENT_GOLD } else { TEXT_MUTED },
+                );
+            }
+            ControlKind::Keybind { value, capturing, unbound } => {
+                let (bg, border, fg, stroke_px, role) = if *capturing {
+                    (
+                        GOLD_WASH,
+                        ACCENT_GOLD,
+                        ACCENT_GOLD_LIGHT,
+                        (1.5 * s).max(1.0),
+                        FontRole::UiSemibold,
+                    )
+                } else {
+                    let bg = if row.hovered || row.focused {
+                        SURFACE_HOVER
+                    } else {
+                        CARD_BG
+                    };
+                    let border = if row.focused {
+                        ACCENT_GOLD_DARK
+                    } else if row.hovered {
+                        [78, 88, 108]
+                    } else {
+                        BORDER_SUBTLE
+                    };
+                    let fg = if *unbound { TEXT_MUTED } else { ACCENT_GOLD_LIGHT };
+                    (bg, border, fg, (1.15 * s).max(1.0), FontRole::MonoSemibold)
+                };
+                fill_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, bg, 1.0);
+                // Subtle bottom keycap bevel when idle so bound keys feel tactile.
+                if !*capturing {
+                    let bevel = Rect::new(
+                        cr.x + spx(3.0) as i32,
+                        cr.bottom() - spx(3.0) as i32,
+                        (cr.w - spx(6.0) as i32).max(4),
+                        spx(2.0) as i32,
+                    );
+                    fill_rounded_rect(&mut pixels, width, height, bevel, 1.0 * s, [10, 12, 16], 0.85);
+                }
+                stroke_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, stroke_px, border, 1.0);
+                let key_px = if *capturing { spx(13.5) } else { spx(14.0) };
+                let text_max = (cr.w - spx(20.0) as i32).max(24) as u32;
+                let (kw, kh) = font::measure_text(role, key_px, value);
+                let tx = if kw as i32 <= text_max as i32 {
+                    cr.x + (cr.w - kw as i32) / 2
+                } else {
+                    cr.x + spx(10.0) as i32
+                };
+                font::draw_text(
+                    &mut pixels,
+                    width,
+                    height,
+                    tx,
+                    cr.y + (cr.h - kh as i32) / 2,
+                    text_max,
+                    role,
+                    key_px,
+                    value,
+                    fg,
                 );
             }
         }

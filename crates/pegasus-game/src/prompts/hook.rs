@@ -1,12 +1,14 @@
-//! Hands the redrawn icon movie to the title.
+//! Hands the redrawn icon movie to the title with dynamic style switching
+//! (`Auto` / `PC` / `Xbox` / `PlayStation`).
 //!
 //! The UI runtime asks one title function, through a pointer, for the address
-//! of every movie it loads. [`install`] puts [`movie_address`] in that
-//! pointer. The streaming store hands a movie over as an address in memory;
-//! when that movie is the icon movie, a redrawn copy is kept. A movie that
-//! later loads the icon movie by name is answered with the copy's address;
-//! one that asks while the copy is still being drawn gets the original.
-//! Nothing else about a request changes.
+//! of every movie it loads. [`install`] / [`install_dynamic`] places [`movie_address`]
+//! in that pointer. When the streaming store hands over the icon movie, its original
+//! bytes are recorded and the active prompt style is eagerly redrawn. Whenever any
+//! UI movie loads the icon movie by name, [`serve`] checks the active prompt style
+//! (tracking live KBM vs Gamepad input in `Auto` mode and live `controls.ini`
+//! keybind revisions for `KeyCaps`) and answers with the matching redrawn copy, or
+//! leaves the title's original stock Xbox movie untouched when Xbox prompts are active.
 
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
@@ -17,7 +19,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use pegasus_formats::gfx;
 use pegasus_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{
+    HookOffsets, PromptPreference, Refusal, Style, bound_keys_revision, font::Fonts, is_icon_movie,
+};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -25,15 +29,13 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
-const MOST_DRAWN: usize = 8;
-/// The most places in the store remembered at once; the oldest go first.
+/// Maximum distinct redrawn copies kept alive (never freed while title runs; ~28 KB each).
+const MOST_DRAWN: usize = 32;
+/// The most places in the store remembered at once; oldest go first.
 const MOST_STORED: usize = 64;
-/// A UI runtime string is a pointer to a block, with flags in these bits
-/// (seen in the strings the title passes, Series 1.0.2.1).
+/// A UI runtime string is a pointer to a block, with flags in these bits.
 const STRING_FLAG_MASK: usize = 3;
-/// Where the text starts in a string's block, after a size and a count
-/// (seen there too).
+/// Where the text starts in a string's block, after a size and a count.
 const STRING_TEXT_OFFSET_BYTES: usize = 12;
 
 /// A UI runtime string: a pointer to a block, with flags in its low bits.
@@ -41,9 +43,7 @@ const STRING_TEXT_OFFSET_BYTES: usize = 12;
 #[derive(Clone, Copy, Debug)]
 struct UiString(usize);
 
-/// The start of what the UI runtime passes to describe the movie it wants:
-/// the kind of request and the movie's name. The parent's path follows, and
-/// is not read.
+/// The start of what the UI runtime passes to describe the movie it wants.
 #[repr(C)]
 struct Location {
     kind: u32,
@@ -52,8 +52,6 @@ struct Location {
 
 const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
 
-/// The requests the hook acts on, by the kind the record names (seen in the
-/// title's requests while its first screen loads, Series 1.0.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     /// Kind 0: the streaming store has just read the movie into memory.
@@ -77,7 +75,6 @@ impl TryFrom<u32> for Request {
 type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
 type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
 
-/// The title's own functions, set once before the pointer is replaced.
 struct Title {
     build_address: BuildAddress,
     assign_string: AssignString,
@@ -85,13 +82,17 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
-/// What the icon movie is redrawn as, set once with the hook; key caps
-/// until then.
-static STYLE: OnceLock<Style> = OnceLock::new();
+/// Active prompt preference (`Auto` / `Pc` / `Xbox` / `PlayStation`).
+static PREFERENCE: AtomicU8 = AtomicU8::new(PromptPreference::Auto as u8);
+/// Last active input device for `Auto` mode: `0 = KB+M`, `1 = Xbox pad`, `2 = PlayStation pad`.
+static ACTIVE_DEVICE: AtomicU8 = AtomicU8::new(0);
+const DEVICE_KBM: u8 = 0;
+const DEVICE_XBOX: u8 = 1;
+const DEVICE_PLAYSTATION: u8 = 2;
 
-/// Whether a movie has been answered with a copy yet, so that the first
-/// answer is logged.
-static SERVED: AtomicBool = AtomicBool::new(false);
+/// Whether a movie has been answered with a copy yet (logged once per style).
+static SERVED_KEYCAPS: AtomicBool = AtomicBool::new(false);
+static SERVED_PLAYSTATION: AtomicBool = AtomicBool::new(false);
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -113,31 +114,83 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// Updates the active prompt preference (`Auto`, `PC`, `Xbox`, or `PlayStation`).
+pub fn set_preference(pref: PromptPreference) {
+    PREFERENCE.store(pref as u8, Ordering::Release);
+}
+
+/// Returns the active prompt preference.
+pub fn preference() -> PromptPreference {
+    PromptPreference::from_u8(PREFERENCE.load(Ordering::Acquire))
+}
+
+/// Updates the live active input device used when `preference() == PromptPreference::Auto`.
+pub fn set_active_input(is_pad: bool, is_playstation: bool) {
+    let dev = if !is_pad {
+        DEVICE_KBM
+    } else if is_playstation {
+        DEVICE_PLAYSTATION
+    } else {
+        DEVICE_XBOX
+    };
+    let prev = ACTIVE_DEVICE.swap(dev, Ordering::Release);
+    if prev != dev && preference() == PromptPreference::Auto {
+        tracing::debug!(
+            device = match dev {
+                DEVICE_KBM => "pc_keycaps",
+                DEVICE_PLAYSTATION => "playstation",
+                _ => "xbox",
+            },
+            "prompts: auto input device switched"
+        );
+    }
+}
+
+/// Resolves the icon movie style to serve right now (`None` = keep stock Xbox icons).
+pub fn active_style() -> Option<Style> {
+    match preference() {
+        PromptPreference::Pc => Some(Style::KeyCaps),
+        PromptPreference::Xbox => None,
+        PromptPreference::PlayStation => Some(Style::PlayStation),
+        PromptPreference::Auto => match ACTIVE_DEVICE.load(Ordering::Acquire) {
+            DEVICE_KBM => Some(Style::KeyCaps),
+            DEVICE_PLAYSTATION => Some(Style::PlayStation),
+            _ => None,
+        },
+    }
+}
+
+/// Returns whether the prompt hook has been installed in the title image.
+pub fn is_installed() -> bool {
+    TITLE.get().is_some()
+}
+
+/// A movie the store handed over and one redrawn copy of it (for a given style & keybind rev).
 struct Drawn {
     original: Box<[u8]>,
+    style: Style,
+    keys_rev: u64,
     redrawn: &'static [u8],
 }
 
-/// Where the store keeps a movie we have a redrawn copy of.
+/// Where the store keeps an icon movie we recognised.
 struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    original: Box<[u8]>,
 }
 
-/// The redrawn movies, one per distinct original; icon movies that could
-/// not be redrawn; and where the store keeps each original. A redrawn movie
-/// is never freed: the title may read it for as long as it runs.
+/// The redrawn movies, refused originals, and where the store holds each icon movie.
+/// A redrawn movie is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<Box<[u8]>>,
+    refused: Vec<(Box<[u8]>, Style, u64)>,
     stored: Vec<Stored>,
 }
 
 /// Held only to look up or change an entry: never across a call into the
-/// title, a redraw or a log line.
+/// title, a redraw, or a log line.
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
     drawn: Vec::new(),
     refused: Vec::new(),
@@ -159,18 +212,36 @@ pub enum Refused {
     Slot(#[from] SlotError),
 }
 
-/// Replaces the title's movie address pointer with [`movie_address`], which
-/// answers with the icon movie redrawn in `style`. The pointer is read and
-/// checked, and the title's functions kept, before it is written.
+/// Installs the prompt hook with a fixed [`Style`].
 ///
 /// # Safety
-///
 /// `image` is the mapped and bound image of the build `offsets` belong to,
 /// and no title thread runs yet.
 pub unsafe fn install(
     image: &LoadedImage,
     offsets: HookOffsets,
     style: Style,
+) -> Result<(), Refused> {
+    let pref = match style {
+        Style::KeyCaps => PromptPreference::Pc,
+        Style::PlayStation => PromptPreference::PlayStation,
+    };
+    // SAFETY: forwarded from caller.
+    unsafe { install_dynamic(image, offsets, pref, false, style == Style::PlayStation) }
+}
+
+/// Installs the prompt hook with dynamic [`PromptPreference`] (`Auto` / `PC` / `Xbox` / `PlayStation`)
+/// and initial device detection state (`initial_is_pad`, `initial_is_ps`).
+///
+/// # Safety
+/// `image` is the mapped and bound image of the build `offsets` belong to,
+/// and no title thread runs yet.
+pub unsafe fn install_dynamic(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    pref: PromptPreference,
+    initial_is_pad: bool,
+    initial_is_ps: bool,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
@@ -183,9 +254,7 @@ pub unsafe fn install(
     if image.code_address(builder_offset).is_err() {
         return Err(Refused::NotATitlePointer);
     }
-    // SAFETY: both addresses are code of the build the offsets belong to,
-    // checked to lie in its code sections, and the types are those
-    // functions' arguments.
+    // SAFETY: both addresses lie in the image's code sections.
     let title = unsafe {
         Title {
             build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
@@ -193,7 +262,8 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    set_preference(pref);
+    set_active_input(initial_is_pad, initial_is_ps);
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -225,19 +295,17 @@ impl<'a> InMemory<'a> {
     }
 }
 
-/// The address text for one of our movies, tagged with the name the movie
-/// was asked for by. With the store's own tag in the text instead, the
-/// title's screen stayed black (Series 1.0.2.1, measured).
+/// The address text for one of our redrawn movies, tagged with the requested movie name.
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
     CString::new(format!(
-        "memory:${:016X},{},0:darner:{name}",
+        "memory:${:016X},{},0:pegasus:{name}",
         movie.as_ptr().addr(),
         movie.len()
     ))
     .ok()
 }
 
-/// The text of a UI runtime string, read into a buffer of our own.
+/// The text of a UI runtime string, read into a stack buffer.
 struct UiText {
     bytes: [u8; TEXT_BUFFER_BYTES],
     len: usize,
@@ -251,12 +319,8 @@ impl UiText {
             .unwrap_or_default()
     }
 
-    /// The text of `string`. `None` when it is empty, does not fit the
-    /// buffer with its NUL, or is not UTF-8.
-    ///
     /// # Safety
-    ///
-    /// `string` is a live UI runtime string that no other thread changes.
+    /// `string` is a live UI runtime string that no other thread mutates.
     unsafe fn read(string: UiString) -> Option<Self> {
         let block = string.0 & !STRING_FLAG_MASK;
         if block == 0 {
@@ -268,7 +332,7 @@ impl UiText {
             len: 0,
         };
         for at in 0..TEXT_BUFFER_BYTES {
-            // SAFETY: the text ends in a NUL, and the read stops at it.
+            // SAFETY: the text ends in NUL, and the read stops at it.
             let byte = unsafe { from.add(at).read() };
             if byte == 0 {
                 text.len = at;
@@ -281,23 +345,19 @@ impl UiText {
     }
 }
 
-/// A copy of the movie at `memory`; `None` when its header does not name
-/// an uncompressed movie of that length.
+/// Copies the movie at `memory`; `None` if its header does not name an uncompressed movie.
 ///
 /// # Safety
-///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     let from = memory.address as *const u8;
-    // SAFETY: the first bytes of the ones the title names; `InMemory`
-    // names at least a header's worth.
+    // SAFETY: `InMemory` guarantees at least `HEADER_BYTES`.
     let header = unsafe { from.cast::<[u8; gfx::HEADER_BYTES]>().read_unaligned() };
     if !gfx::names_movie(&header, memory.len) {
         return None;
     }
     let mut copy = Vec::with_capacity(memory.len);
-    // SAFETY: the title names these bytes, and the copy has room for them;
-    // they are copied, since the store reuses its buffer.
+    // SAFETY: title holds these bytes readable for this call.
     unsafe {
         from.copy_to_nonoverlapping(copy.as_mut_ptr(), memory.len);
         copy.set_len(memory.len);
@@ -305,22 +365,28 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+/// Returns or lazily draws the copy of `original` in `style` (respecting current keybind rev for `KeyCaps`).
+fn redrawn_for(original: &[u8], style: Style) -> Option<&'static [u8]> {
+    let keys_rev = match style {
+        Style::KeyCaps => bound_keys_revision(),
+        Style::PlayStation => 0,
+    };
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
-            .map(|drawn| drawn.redrawn)
+            .find(|d| d.style == style && d.keys_rev == keys_rev && d.original.as_ref() == original)
+            .map(|d| d.redrawn)
     };
     {
         let kept = kept();
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.contains(&original) {
+        if kept
+            .refused
+            .iter()
+            .any(|(orig, st, rev)| *st == style && *rev == keys_rev && orig.as_ref() == original)
+        {
             return None;
         }
         if kept.drawn.len() >= MOST_DRAWN {
@@ -331,8 +397,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let warning = match style.redraw(original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -340,12 +405,18 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn {
+                original: original.to_vec().into_boxed_slice(),
+                style,
+                keys_rev,
+                redrawn,
+            });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
                     bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
+                    keys_rev,
+                    "prompts: PC key caps drawn into the icon movie"
                 ),
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
@@ -359,26 +430,36 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if kept.refused.len() < MOST_DRAWN
+        && !kept
+            .refused
+            .iter()
+            .any(|(orig, st, rev)| *st == style && *rev == keys_rev && orig.as_ref() == original)
+    {
+        kept.refused
+            .push((original.to_vec().into_boxed_slice(), style, keys_rev));
     }
     drop(kept);
     warn_once(warning);
     None
 }
 
-/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
-/// and forgets what the store kept under its tag before.
+/// Records the icon movie handed over by the streaming store and eagerly draws the active style.
 ///
 /// # Safety
-///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
-    // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    // SAFETY: forwarded from caller.
+    let copy = unsafe { copy_of(memory) };
+    let icon_original = copy.filter(|bytes| is_icon_movie(bytes));
+    if let Some(ref original) = icon_original
+        && let Some(style) = active_style()
+    {
+        let _ = redrawn_for(original, style);
+    }
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(original) = icon_original else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -388,53 +469,51 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        original,
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
+/// Finds the stored original bytes matching `memory`, cloned so redraw happens outside the lock.
+fn stored_original(memory: &InMemory) -> Option<Box<[u8]>> {
     kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| stored.original.clone())
 }
 
-/// Answers a movie that loads the icon movie by name with our copy.
+/// Answers a movie that loads the icon movie by name with the active style's copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    let Some(style) = active_style() else {
         return;
     };
-    // SAFETY: the name in the caller's record, owned by the caller.
+    let Some(original) = stored_original(memory) else {
+        return;
+    };
+    let Some(movie) = redrawn_for(&original, style) else {
+        return;
+    };
+    // SAFETY: `name` belongs to the caller's `Location`.
     let Some(text) =
         unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
     else {
         return;
     };
-    // SAFETY: the title's own string assignment on the answer string, the
-    // way the title's function has just assigned it; the text is copied.
+    // SAFETY: assigns into the caller's output string via the title's own assign helper.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
-    if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
-            Style::KeyCaps => {
-                tracing::info!("prompts: the title loads the icon movie with key caps");
-            }
-            Style::PlayStation => {
-                tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
-            }
+    match style {
+        Style::KeyCaps if !SERVED_KEYCAPS.swap(true, Ordering::Relaxed) => {
+            tracing::info!("prompts: title loaded the icon movie with PC key caps");
         }
+        Style::PlayStation if !SERVED_PLAYSTATION.swap(true, Ordering::Relaxed) => {
+            tracing::info!("prompts: title loaded the icon movie with PlayStation symbols");
+        }
+        _ => {}
     }
 }
 
-/// The title's movie address function, with the icon movie's address
-/// replaced by our copy's.
-///
-/// The UI runtime calls it from any thread that loads a movie. It takes the
-/// [`KEPT`] lock to look up or change an entry, and redraws a movie the
-/// store hands over outside it.
 extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location: *const Location) {
     let Some(title) = TITLE.get() else {
         return;
@@ -444,14 +523,13 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     if out.is_null() || location.is_null() {
         return;
     }
-    // SAFETY: the caller's record and its answer string, which the caller
-    // owns for this call.
+    // SAFETY: caller owns `location` and `out` for this call.
     let (Location { kind, name }, answer) =
         unsafe { (location.read_unaligned(), out.read_unaligned()) };
     let Ok(request) = Request::try_from(kind) else {
         return;
     };
-    // SAFETY: the answer the title has just assigned, owned by the caller.
+    // SAFETY: `answer` was just written by `build_address`.
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
@@ -470,14 +548,12 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
-    use super::super::fixtures::{icon_movie, known_icons};
     use super::{
-        InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address,
+        InMemory, LARGEST_MOVIE_BYTES, Location, PromptPreference, Request, Style,
+        TEXT_BUFFER_BYTES, TITLE, Title, UiString, UiText, active_style, address_text,
+        movie_address, set_active_input, set_preference,
     };
 
-    /// A UI runtime string block: twelve bytes of header, then the text and
-    /// its NUL, in words so that it is aligned like the title's.
     fn block(text: &[u8]) -> Vec<u64> {
         let mut bytes = vec![0u8; 12];
         bytes.extend(text);
@@ -532,7 +608,7 @@ mod tests {
             Some(InMemory {
                 address: movie.as_ptr().addr(),
                 len: 9,
-                tag: "darner:our.movie",
+                tag: "pegasus:our.movie",
             })
         );
     }
@@ -553,9 +629,6 @@ mod tests {
         let longest = block(&[b'a'; TEXT_BUFFER_BYTES - 1]);
         let overlong = block(&[b'a'; TEXT_BUFFER_BYTES]);
 
-        // SAFETY: a null string and one whose text would start past the end
-        // of the address space are not read; the blocks are ours, end in a
-        // NUL and are read no further than it.
         let read = unsafe {
             [
                 UiText::read(UiString(1)).is_some(),
@@ -578,29 +651,21 @@ mod tests {
         }
     }
 
-    /// A stand-in for the title's function: the answer is the string its
-    /// first argument names.
     unsafe extern "system" fn build_address(
         this: *mut c_void,
         out: *mut UiString,
         _: *const Location,
     ) {
-        // SAFETY: the test passes a live answer slot.
         unsafe { out.write(UiString(this.addr())) };
     }
 
     static ASSIGNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    /// A stand-in for the title's string assignment: it records the text.
     unsafe extern "system" fn assign_string(_: *mut UiString, text: *const c_char) {
-        // SAFETY: the hook passes NUL-terminated text.
         let text = unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned();
         ASSIGNED.lock().unwrap().push(text);
     }
 
-    /// Asks the hook as the UI runtime would: `kind` of request, the name
-    /// `name` names, and the store's answer `answer` names. Returns the
-    /// texts the hook assigned.
     fn ask(kind: u32, name: &[u64], answer: &[u64]) -> Vec<String> {
         let location = Location {
             kind,
@@ -627,18 +692,20 @@ mod tests {
         )
     }
 
+    static HOOK_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
-        assert!(
-            TITLE
-                .set(Title {
-                    build_address,
-                    assign_string,
-                })
-                .is_ok()
-        );
+    fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_and_switches_dynamically() {
+        let _serial = HOOK_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = TITLE.set(Title {
+            build_address,
+            assign_string,
+        });
+        set_preference(PromptPreference::Auto);
+        set_active_input(false, false);
+
         let name = block(b"our.movie");
-        let icons = icon_movie(&known_icons());
+        let icons = super::super::playstation::tests::title_like();
         let again = icons.clone();
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
         let (one, two) = (in_memory(&icons, "tag-one"), in_memory(&again, "tag-two"));
@@ -650,10 +717,36 @@ mod tests {
         let served = ask(3, &name, &one);
         assert_eq!(served.len(), 1);
         let ours = InMemory::parse(&served[0]).unwrap();
-        assert_eq!(ours.tag, "darner:our.movie");
+        assert_eq!(ours.tag, "pegasus:our.movie");
         assert_ne!(ours.address, icons.as_ptr().addr());
         // Only a movie loaded by a movie is answered with the copy.
         assert_eq!(ask(2, &name, &one), [""; 0]);
+
+        // Switching to Xbox pad in Auto mode keeps the stock Xbox movie untouched.
+        set_active_input(true, false);
+        assert_eq!(active_style(), None);
+        assert_eq!(ask(3, &name, &one), [""; 0]);
+
+        // Switching to PlayStation pad in Auto mode serves a PlayStation redrawn movie.
+        set_active_input(true, true);
+        assert_eq!(active_style(), Some(Style::PlayStation));
+        let ps_served = ask(3, &name, &one);
+        assert_eq!(ps_served.len(), 1);
+        assert_ne!(ps_served, served);
+
+        // Switching back to KBM restores the cached PC key-cap movie.
+        set_active_input(false, false);
+        assert_eq!(active_style(), Some(Style::KeyCaps));
+        assert_eq!(ask(3, &name, &one), served);
+
+        // Explicit preferences override active device.
+        set_preference(PromptPreference::Xbox);
+        assert_eq!(active_style(), None);
+        set_preference(PromptPreference::Pc);
+        assert_eq!(active_style(), Some(Style::KeyCaps));
+        set_preference(PromptPreference::PlayStation);
+        assert_eq!(active_style(), Some(Style::PlayStation));
+        set_preference(PromptPreference::Auto);
 
         // The same movie under another tag shares the copy.
         assert_eq!(ask(0, &name, &two), [""; 0]);

@@ -28,8 +28,9 @@ use pegasus_game::hooks::SettingsManager;
 use pegasus_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, cursor_is_hand, input, is_open,
-    on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel, on_right_click,
+    BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, cursor_is_hand,
+    input, input_with_keys, is_open, on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel,
+    on_right_click,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -598,6 +599,18 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_ASYNC_COMPUTE",
     "PEGASUS_DLSS_PRESET",
     "PEGASUS_START_MENU",
+    "PEGASUS_CONTROLS",
+    "PEGASUS_MOUSE_CAMERA",
+    "PEGASUS_MAP_MOUSE",
+    "PEGASUS_PROMPTS",
+    "PEGASUS_MOUSE_SENS",
+    "PEGASUS_ADS_SENS",
+    "PEGASUS_MOUSE_INVERT_Y",
+    "PEGASUS_WHEEL_SCROLL_INVERT",
+    "PEGASUS_KEYBOARD_DRIVING",
+    "PEGASUS_VEHICLE_AUTO_CENTER",
+    "PEGASUS_LMB_MELEE",
+    "PEGASUS_WALK_KEY",
     "LARP_RESOLUTION",
     "LARP_SCENE_RESOLUTION",
     "LARP_RENDER_RESOLUTION",
@@ -621,6 +634,18 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "LARP_ASYNC_COMPUTE",
     "LARP_DLSS_PRESET",
     "LARP_START_MENU",
+    "LARP_CONTROLS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_MAP_MOUSE",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_SENS",
+    "LARP_ADS_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_WHEEL_SCROLL_INVERT",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_LMB_MELEE",
+    "LARP_WALK_KEY",
 ];
 
 /// Filters CLI arguments for [`save_and_restart`], stripping `--console` / `--lang` flags

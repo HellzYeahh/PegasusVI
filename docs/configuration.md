@@ -76,12 +76,19 @@ Once present, configure **Render resolution** (`auto` or live fixed size), **Ups
 
 | Variable | Values | Description |
 |---|---|---|
-| `PEGASUS_CONTROLS` | `auto`, `mnk`, `pad` | Input mode preference |
+| `PEGASUS_CONTROLS` | `auto`, `mnk`, `pad` | Input mode preference (also editable live in `F1 → Controls`) |
 | `PEGASUS_CONTROLS_INI` | File path | Explicit path to custom `controls.ini` |
-| `PEGASUS_MOUSE_SENS` | Float (default `1.0`) | Mouse look sensitivity multiplier |
+| `PEGASUS_MOUSE_CAMERA` | `direct`, `stick` | Mouse camera mode: Direct 1:1 raw look (`direct`, default) or velocity-filtered right-stick (`stick`) |
+| `PEGASUS_MAP_MOUSE` | `0` / `1` | Enable (`1`, default) or disable (`0`) native world map mouse cursor, click waypoint, drag pan, and wheel zoom |
+| `PEGASUS_MOUSE_SENS` | Float (default `1.0`) | Base mouse look sensitivity multiplier (unscaled from ADS sensitivity) |
+| `PEGASUS_ADS_SENS` | Float (default `1.0`) | Aiming-down-sights sensitivity multiplier on foot |
 | `PEGASUS_MOUSE_INVERT_Y` | `0` / `1` | Invert vertical mouse look |
-| `PEGASUS_WHEEL_SCROLL_INVERT` | `0` / `1` | Invert mouse wheel direction |
-| `PEGASUS_PROMPTS` | `auto`, `xbox`, `playstation`, `keys` | In-game button prompt icon style |
+| `PEGASUS_WHEEL_SCROLL_INVERT` | `0` / `1` | Invert mouse wheel direction on radial wheels |
+| `PEGASUS_KEYBOARD_DRIVING` | `0` / `1` | Enable keyboard driving (`W`/`S` gas/brake, `Space` handbrake, free mouse look) |
+| `PEGASUS_VEHICLE_AUTO_CENTER` | `1` / `auto` / `0` | Vehicle camera auto-center (`1` on, `auto` 1.5s free-look delay, `0` off; `F8` cycles live) |
+| `PEGASUS_LMB_MELEE` | `0` / `1` | On foot and unarmed, pressing LMB also triggers melee (`X`) |
+| `PEGASUS_WALK_KEY` | Key name or `none` | Opt-in hold-to-walk key (`PEGASUS_WALK_SCALE` sets stick scale, default `0.4`) |
+| `PEGASUS_PROMPTS` | `auto`, `pc`, `xbox`, `playstation` | In-game button prompt icon style (`auto` swaps dynamically between live `controls.ini` PC key caps and Xbox/PlayStation icons) |
 | `PEGASUS_DS_TRIGGERS` | `0` / `1` | Enable DualSense adaptive triggers |
 | `PEGASUS_DS_LIGHTBAR` | `RRGGBB` or `off` | DualSense / DualShock 4 lightbar color |
 | `PEGASUS_ASYNC_COMPUTE` | `0` / `1` | Enable the title's asynchronous compute schedule on the hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (also configurable in `F1` -> `Advanced`) |

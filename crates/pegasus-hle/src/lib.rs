@@ -29,11 +29,14 @@ macro_rules! assert_layout {
 }
 
 mod host;
+pub mod mapmouse;
 pub mod modules;
+pub mod mousehook;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

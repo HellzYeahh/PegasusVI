@@ -7,54 +7,76 @@
 | **`F1`** | Toggle **PegasusVI Settings Menu** (releases & displays mouse cursor automatically) |
 | **`F2`** | Toggle **Performance HUD** |
 | **`Shift + F2`** | Cycle Performance HUD style (`Simple` → `Medium` → `Extended`) |
+| **`F5`** / **`Y`** *(in `F1` Menu)* | **Save & Restart** cleanly after changing startup-only options |
+| **`F6`** *(in-game)* | Toggle Mouse Y-axis inversion live |
+| **`F8`** *(in-game)* | Cycle Vehicle Camera Auto-Center (`Auto (1.5s)` → `Off` → `On`) |
+| **`[`** / **`]`** *(in-game)* | Decrease / increase base look sensitivity by 10% live |
 | **`Alt + Enter`** | Toggle borderless fullscreen / windowed mode |
 | **`View + Menu`** *(Gamepad)* | Toggle **PegasusVI Settings Menu** (`LB + RB + View` also supported) |
 
 ---
 
-## Navigating the `F1` Settings Menu
+## Navigating the `F1` Settings Menu (`Display | Overlay | Graphics | Advanced | Controls`)
 
 - **Mouse (Primary):**
-  - Click category pill tabs (`Display`, `Overlay`, `Graphics`, `Advanced`) to switch sections.
+  - Click category pill tabs (`Display`, `Overlay`, `Graphics`, `Advanced`, `Controls`) to switch sections.
   - Click any multi-option control box (`[ Value ▾ ]`) to open its floating dropdown list; hover and click an item to apply and save immediately.
-  - Scroll the mouse wheel over long option lists or long dropdowns (such as `Gamma 0..30`).
   - Click any boolean toggle pill (`ON` / `OFF`) to flip it in one click.
-  - Click outside an open dropdown (or right-click / press `Esc`) to dismiss the dropdown without closing the menu.
-  - Click **`Reset Tab`** to reset options in the current tab to `default`, **`Save & Restart`** (or press `F5` / `Y`) to cleanly relaunch after changing startup-only options, or click **`[ × ]`** / **`Close (F1)`** to return to the game (mouse capture restores automatically if previously active).
+  - Scroll the mouse wheel over long option lists or long dropdowns (such as `Gamma 0..30` or the 40-row `Controls` tab).
+  - On **`F1 → Controls`**, click any **`BIND`** row (or press `Enter` / `A`) to enter live key/mouse capture mode (`Press any key or mouse button...`), press any keyboard key or mouse button (`Mouse1..Mouse5`) to bind it immediately to `controls.ini`, press **`Delete`** to unbind it, or press **`Esc`** to cancel.
+  - Click **`Reset Tab`** to reset the current tab (`Controls` resets to `Modern PC` defaults), **`Save & Restart`** (`F5` / `Y`) to relaunch cleanly, or **`[ × ]`** / **`Close (F1)`** to return to the game (mouse capture restores automatically if previously active).
 - **Keyboard & Gamepad:**
   - `Up` / `Down` or D-Pad / Left Stick: move selection
-  - `Enter` / `A`: open dropdown, confirm choice, or toggle switch
-  - `Esc` / `B`: dismiss open dropdown or close menu
+  - `Enter` / `A`: open dropdown, confirm choice, toggle switch, or start key rebind capture
+  - `Esc` / `B`: cancel active rebind, dismiss open dropdown, or close menu
   - `Tab` / `PageUp` / `PageDown` / `LB` / `RB`: switch tabs
   - `F5` / `Y`: save and restart cleanly
 
 ---
 
-## Mouse & Keyboard Gameplay (`PEGASUS_CONTROLS=auto|mnk|pad`)
+## Full PC Mouse & Keyboard Gameplay (`F1 → Controls` & `controls.ini`)
 
-Click inside the game window to capture the mouse for Raw Input camera look; press `F1` or `Alt + Tab` to release the cursor at any time.
+Click inside the game window to capture the mouse (centre-locked 1×1 clip so relative Raw Input never hits window edges); press `F1`, open the world map, or `Alt + Tab` to release the cursor automatically.
 
-### Default Bindings
+### Key Capabilities (All Live-Editable in `F1 → Controls`)
+
+- **Input Mode (`Auto` / `KB+M` / `Gamepad`):** `Auto` seamlessly switches between KB+M and any connected controller; idle or disconnected pads hand mapped KB+M input back automatically after 300 ms.
+- **Direct 1:1 Raw Mouse Camera (`PEGASUS_MOUSE_CAMERA=direct|stick`):** Enabled by default (`Direct 1:1`), injecting raw mouse counts straight into the title's camera angle without analog stick deadzones or velocity curves, while preserving radial wheel navigation (`Tab`) and pause/map screens. Switch live to `Stick` at any time if desired.
+- **Native World Map Mouse (`PEGASUS_MAP_MOUSE=1|0`):** Automatically reveals the OS cursor on the world map — point to move the map cursor, left-click to place/clear waypoints, hold & drag to pan 1:1, scroll the wheel to zoom around the cursor, and right-click to go back.
+- **Controls Profiles (`Modern PC (default)` / `Classic PC` / `Custom`):** Switch binding presets live in `F1 → Controls`, or rebind any key/mouse button (`Mouse1..Mouse5`) to enter `Custom` automatically.
+- **Separate ADS Aiming Sensitivity (`ads_sensitivity` / `PEGASUS_ADS_SENS`):** Scales camera sensitivity only while aiming a weapon on foot, keeping your saved base `sensitivity` unscaled.
+- **Dynamic Button Prompts (`PEGASUS_PROMPTS=auto|pc|xbox|playstation`):** `Auto` dynamically renders your exact current `controls.ini` key caps on KB+M input and swaps cleanly back to PlayStation or Xbox icons on gamepad input.
+- **Vehicle Controls (`keyboard_driving`, `vehicle_auto_center`):**
+  - Enable **Keyboard Driving** to accelerate/brake with `W`/`S` and handbrake with `Space` (cinematic-camera aware, yielding to Auto Drive) while leaving mouse look free, plus optional in-vehicle `horn`, `radio_wheel`, and `headlights` binds.
+  - Set **Vehicle Auto-Center** to `On` (stock), `Auto (1.5s)` (keeps camera free for 1.5 s after mouse movement before re-centering), or `Off`, or cycle live in-game with **`F8`**.
+- **Extras:** Opt-in **Walk (hold)** key (`walk`), **Unarmed LMB Melee** (`lmb_melee`), **1-button Focus (`LS+RS`)** (`focus`, default `CapsLock`), **Mouse → Right Stick** (`Alt`, hold in Direct 1:1 mode for 360° right-stick minigames), and non-UTF-8 safe `controls.ini` loading (UTF-8, UTF-16 LE/BE, ANSI).
+
+### Default Bindings (`Modern PC` Profile)
 
 | Action | Default Key / Button |
 |---|---|
-| Move | `W` `A` `S` `D` |
-| Camera Look | Mouse movement (Raw Input) |
-| Shoot / Accelerate (`RT`) | Left Mouse Button / `X` |
-| Aim / Brake (`LT`) | Right Mouse Button / `Z` |
+| Move / Gas & Brake *(Keyboard Driving)* | `W` `A` `S` `D` |
+| Camera Look | Mouse movement (Direct 1:1 Raw Input) |
+| Shoot / Trigger (`RT`) | Left Mouse Button / `X` *(binding a mouse button frees LMB)* |
+| Aim / Trigger (`LT`) | Right Mouse Button / `Z` *(binding a mouse button frees RMB)* |
+| Walk *(hold, opt-in)* | *(unbound — bind in `F1 → Controls` or `PEGASUS_WALK_KEY`)* |
 | Sprint / Confirm (`A`) | `Shift` / `Enter` |
-| Jump (`X`) | `Space` |
+| Jump / Melee (`X`) | `Space` |
 | Reload / Cancel (`B`) | `R` / `Backspace` |
-| Enter Vehicle (`Y`) | `F` |
-| Weapon Wheel (`LB`) | `Tab` / Mouse XButton1 |
-| Cover (`RB`) | `Q` / Mouse XButton2 |
-| Crouch (`LS`) | `Ctrl` |
-| Look Behind (`RS`) | `C` / Middle Mouse Button |
+| Enter / Hijack Vehicle (`Y`) | `F` |
+| Interact (`D-pad Right`) | `E` |
+| Weapon Wheel (`LB`) | `Tab` / `Mouse4` (`XButton1`) |
+| Cover / Car Fire (`RB`) | `Q` / `Mouse5` (`XButton2`) |
+| Crouch / Horn (`LS`) | `Ctrl` |
+| Look Behind (`RS`) | `C` / `Mouse3` (Middle Mouse Button) |
+| Focus / Special (`LS+RS`) | `CapsLock` |
+| Driving Handbrake (`A`) | `Space` *(when Keyboard Driving is On)* |
+| Mouse → Right Stick *(minigames)* | `Alt` *(hold in Direct 1:1 mode)* |
 | Pause / Map (`Menu`) | `Esc` / `P` / `M` |
 | Camera View (`View`) | `V` |
 | D-Pad (`Up`/`Down`/`Left`/`Right`) | Arrow keys or `1` `2` `3` `4` / Mouse Wheel (`Left`/`Right`) |
 
-Copy [`controls.example.ini`](controls.example.ini) to `controls.ini` in your PegasusVI root folder to customize sensitivity, Y-axis inversion, or any keybinding.
+Copy [`controls.example.ini`](controls.example.ini) to `data\<TitleID>\controls.ini` (or `controls.ini` in your PegasusVI root folder), or edit everything directly in-game via **`F1 → Controls`**.
 
 ---
 
