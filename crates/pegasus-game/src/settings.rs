@@ -32,6 +32,8 @@ pub enum Target {
     UpscalerModel,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution (`pegasus_gpu::dlss`): 0 off, 1 on.
     RayReconstruction,
+    /// Full ray tracing (`pegasus_gpu::fullrt`): 0 off, 1 on.
+    FullRt,
     /// Post-upscale sharpening strength (`pegasus_gpu::sharpen`): 0.0 to 1.0.
     Sharpening,
     /// Live exposure brightness offset in EV (`pegasus_gpu::planes`): -2.0 to +2.0.
@@ -65,6 +67,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where available, else FSR"),
             Target::UpscalerModel => Some("auto"),
             Target::RayReconstruction => Some("off"),
+            Target::FullRt => Some("off"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -90,6 +93,7 @@ impl Target {
             | Target::Upscaler
             | Target::UpscalerModel
             | Target::RayReconstruction
+            | Target::FullRt
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGenerationEnabled
@@ -277,7 +281,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_reconstruction",
         page: Page::Display,
         label: "DLSS Ray Reconstruction",
-        about: "Replaces DLSS Super Resolution with DLSS Ray Reconstruction, NVIDIA's AI denoiser and upscaler in one, guided by the game's own surface data (albedo, normals, roughness). Needs DLSS as the upscaler, an RTX GPU and nvngx_dlssd.dll beside the DLSS model; applies live. Off leaves DLSS exactly as before.",
+        about: "DLSS Ray Reconstruction replaces DLSS Super Resolution: an AI denoiser and upscaler in one. Needs DLSS, an RTX GPU and nvngx_dlssd.dll.",
         target: Target::RayReconstruction,
         choices: SWITCH,
         when: When::Reset,
@@ -544,8 +548,18 @@ pub const SETTINGS: &[Setting] = &[
         about: "Console hardware profile reported to the title (memory budgets, FidelityFX shader paths, and base preset).",
         target: Target::ConsoleProfile,
         choices: &[c("series-x", 0.0), c("series-s", 1.0)],
-        when: When::Start("the title configures its console memory pools and base rendering profile once, at start"),
+        when: When::Start("the title sets its console memory pools and base rendering profile once, at start"),
         env: Some("PEGASUS_CONSOLE_PROFILE"),
+    },
+    Setting {
+        key: "full_rt",
+        page: Page::Graphics,
+        label: "Full ray tracing",
+        about: "Ray tracing without the console's shadow economies: densest shadow rays, Ultra dials. Costs frame rate; best with DLSS-RR.",
+        target: Target::FullRt,
+        choices: SWITCH,
+        when: When::Start("the title's ray tracing programs and dials are chosen once, at start"),
+        env: Some("PEGASUS_FULL_RT"),
     },
     Setting {
         key: "texture_detail",
@@ -557,7 +571,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("PEGASUS_TEXTURE_DETAIL"),
     },
-    gfx("global_illumination_quality", "Global illumination quality", "Quality of global illumination. High is the recommended maximum: at Ultra, water loses its traced reflections.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    gfx("global_illumination_quality", "Global illumination quality", "Quality of the global illumination. At Ultra the traced lighting (reflections included) is kept at full resolution; at High, at half.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     gfx("lighting_quality", "Lighting quality", "Quality of direct and indirect lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     gfx("directional_shadow_quality", "Sun shadow quality", "Quality of directional sunlight shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     gfx("local_shadow_quality", "Local shadow quality", "Quality of shadows cast by local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),

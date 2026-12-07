@@ -99,7 +99,7 @@
 mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, full_rt_stretches, rules_for, set_full_rt};
 pub mod sites;
 mod container;
 mod counted;

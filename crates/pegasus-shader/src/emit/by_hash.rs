@@ -29,6 +29,9 @@
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
+//! Replaced code has a second table, [`CODE_FULL_RT`], whose rules apply only while Full RT is
+//! on ([`set_full_rt`]).
+//!
 //! Containers that differ only around the code share either of the first two keys, so such a
 //! rule holds for each of them; a rule of the third kind is for the one container.
 
@@ -54,6 +57,41 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// Stretches replaced only while Full RT is on (`pegasus-gpu` `fullrt`; [`set_full_rt`]): the
+/// title's ray tracing programs without an economy of the console build, each with the part
+/// of Full RT it belongs to (a bit of [`set_full_rt`]'s mask). Kept apart from [`CODE`]: with
+/// Full RT off no rule here applies, so every program translates, and is kept in the cache,
+/// exactly as without this table ([`rules_for`] digests only what applies).
+pub(crate) const CODE_FULL_RT: &[(u32, Code)] = include!("by_hash/code_full_rt.rs");
+
+/// The parts of Full RT whose rules apply ([`CODE_FULL_RT`]).
+static FULL_RT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Which parts of [`CODE_FULL_RT`] apply from now on (a mask of the entries' part bits; 0:
+/// none, as a run starts). Set before the first translation of a run and left alone: a
+/// program's cache key and its translation must see the same rules.
+pub fn set_full_rt(parts: u32) {
+    FULL_RT.store(parts, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many stretches of the program in `container` Full RT replaces in this run.
+pub fn full_rt_stretches(container: &[u8]) -> usize {
+    let parts = FULL_RT.load(std::sync::atomic::Ordering::Relaxed);
+    if parts == 0 {
+        return 0;
+    }
+    let Some(program) = Container::parse(container).ok().and_then(|c| super::translated_program(&c).ok()) else {
+        return 0;
+    };
+    let (len, fnv) = (program.code.len(), code_key(&program.code));
+    full_rt_rules(parts).filter(|r| r.len == len && r.fnv == fnv).count()
+}
+
+/// The rules of [`CODE_FULL_RT`] whose part is in `parts`, in the table's order.
+fn full_rt_rules(parts: u32) -> impl Iterator<Item = &'static Code> {
+    CODE_FULL_RT.iter().filter(move |(part, _)| parts & part != 0).map(|(_, rule)| rule)
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -64,7 +102,9 @@ const S_NOP: u32 = 0xBF80_0000;
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let parts = FULL_RT.load(std::sync::atomic::Ordering::Relaxed);
     CODE.iter()
+        .chain(full_rt_rules(parts))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -593,6 +633,48 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stretch lies on words inside its program and holds no more words than it has room
+    /// for.
+    fn well_formed(r: &Code) -> bool {
+        r.from < r.to && r.from % 4 == 0 && r.to % 4 == 0 && r.to <= r.len && r.words.len() * 4 <= r.to - r.from
+    }
+
+    #[test]
+    fn the_stretches_of_both_code_tables_are_well_formed() {
+        for r in CODE.iter().chain(full_rt_rules(u32::MAX)) {
+            assert!(well_formed(r), "{:#x} {:#x}..{:#x}", r.fnv, r.from, r.to);
+        }
+    }
+
+    #[test]
+    fn full_rt_rules_have_one_part_each_and_none_applies_unasked() {
+        assert_eq!(full_rt_rules(0).count(), 0);
+        assert_eq!(full_rt_rules(u32::MAX).count(), CODE_FULL_RT.len());
+        for (part, _) in CODE_FULL_RT {
+            assert_eq!(part.count_ones(), 1, "part {part:#x}");
+            assert_eq!(full_rt_rules(*part).count(), CODE_FULL_RT.iter().filter(|(p, _)| p == part).count());
+        }
+    }
+
+    /// A program's stretches do not overlap, whichever table they are from: both tables'
+    /// rules are found by the code as stored and applied one after the other.
+    #[test]
+    fn no_two_stretches_of_a_program_overlap() {
+        let all: Vec<&Code> = CODE.iter().chain(full_rt_rules(u32::MAX)).collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                if (a.len, a.fnv) == (b.len, b.fnv) {
+                    assert!(a.to <= b.from || b.to <= a.from, "{:#x}: {:#x}..{:#x} and {:#x}..{:#x}", a.fnv, a.from, a.to, b.from, b.to);
+                }
+            }
         }
     }
 }

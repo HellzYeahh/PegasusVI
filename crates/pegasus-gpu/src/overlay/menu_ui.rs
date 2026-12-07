@@ -407,6 +407,67 @@ impl MenuLayout {
     }
 }
 
+/// What stands between the footer's effect text and its status where the two share a line.
+const FOOTER_SEPARATOR: &str = "  ·  ";
+
+/// The widths the footer's texts have at scale `s`: the description's (left of the
+/// buttons, which are as wide as their words) and that of the lines below it.
+fn footer_rooms(layout: &MenuLayout, s: f32) -> (u32, u32) {
+    let spx = |v: f32| (v * s).round().max(1.0) as u32;
+    let (footer, reset) = (layout.footer.scale(s), layout.reset_btn.scale(s));
+    let description = (reset.x - footer.x - spx(34.0) as i32).max(120) as u32;
+    let line = (footer.w - spx(44.0) as i32).max(120) as u32;
+    (description, line)
+}
+
+/// Whether the footer's two texts below the description (the effect and the status, in
+/// either order) fit one line of `room` pixels together at text height `px`.
+fn shares_line(px: u32, first: &str, second: &str, room: u32) -> bool {
+    let w = |text: &str| font::measure_text(FontRole::UiSemibold, px, text).0;
+    w(first) + w(FOOTER_SEPARATOR) + w(second) <= room
+}
+
+/// How a view's footer texts fit at a scale, as [`raster_menu`] draws them. What does
+/// not fit is lost: the description past its second line is not drawn, and a line
+/// wider than its room is cut with `...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterFit {
+    /// The lines the description wraps to; the first two are drawn.
+    pub description_lines: usize,
+    /// The effect text fits a line.
+    pub effect_fits: bool,
+    /// The status (if there is one) fits a line.
+    pub status_fits: bool,
+    /// The effect and the status share one line; else the second of them is drawn on a
+    /// line of its own below the first.
+    pub one_line: bool,
+    /// The hint fits its line.
+    pub hint_fits: bool,
+}
+
+impl FooterFit {
+    /// Nothing of the footer's texts is lost.
+    pub fn whole(&self) -> bool {
+        self.description_lines <= 2 && self.effect_fits && self.status_fits && self.hint_fits
+    }
+}
+
+/// How `view`'s footer texts fit at output scale `scale` (clamped as the menu's is).
+pub fn footer_fit(view: &MenuView, scale: f32) -> FooterFit {
+    let s = scale.clamp(0.55, 2.0);
+    let spx = |v: f32| (v * s).round().max(1.0) as u32;
+    let (description, line) = footer_rooms(&compute_layout(view), s);
+    let fits = |role, px, text: &str| font::measure_text(role, px, text).0 <= line;
+    let status = view.footer_status.as_deref().filter(|t| !t.is_empty());
+    FooterFit {
+        description_lines: font::wrap_text(FontRole::UiRegular, spx(14.0), &view.footer_description, description).len(),
+        effect_fits: fits(FontRole::UiSemibold, spx(13.0), &view.footer_effect),
+        status_fits: status.is_none_or(|t| fits(FontRole::UiSemibold, spx(13.0), t)),
+        one_line: status.is_none_or(|t| shares_line(spx(13.0), &view.footer_effect, t, line)),
+        hint_fits: fits(FontRole::UiRegular, spx(12.0), &view.footer_hint),
+    }
+}
+
 /// Rasterizes the full Obsidian & Gold Settings Modal at output scale `scale`.
 pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     let s = scale.clamp(0.55, 2.0);
@@ -794,7 +855,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     let reset_r = sc(layout.reset_btn);
     let restart_r = sc(layout.restart_btn);
     let fclose_r = sc(layout.footer_close_btn);
-    let desc_max_w = (reset_r.x - footer.x - spx(34.0) as i32).max(120) as u32;
+    let (desc_max_w, full_footer_w) = footer_rooms(&layout, s);
     let desc_px = spx(14.0);
     let desc_lines = font::wrap_text(FontRole::UiRegular, desc_px, &view.footer_description, desc_max_w);
     let mut fy = footer.y + spx(10.0) as i32;
@@ -816,7 +877,6 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
 
     // Effect timing + optional live status (spans full footer width below buttons).
     let eff_px = spx(13.0);
-    let full_footer_w = (footer.w - spx(44.0) as i32).max(120) as u32;
     let eff_x = footer.x + spx(22.0) as i32;
     let eff_y = footer.y + spx(54.0) as i32;
     let eff_colour = if view.footer_effect_is_live { BADGE_LIVE_FG } else { BADGE_RESTART_FG };
@@ -828,6 +888,12 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         Some(status) => (view.footer_effect.as_str(), eff_colour, Some(status), eff_colour),
         None => (view.footer_effect.as_str(), eff_colour, None, eff_colour),
     };
+    let second_txt = second_txt.filter(|t| !t.is_empty());
+    // Where the two do not fit the line together, the second takes a line of its own
+    // instead of being cut short: both a little higher then, to stand evenly between the
+    // description and the hint.
+    let own_line = second_txt.filter(|tail| !shares_line(eff_px, first_txt, tail, full_footer_w));
+    let eff_y = if own_line.is_some() { eff_y - spx(2.0) as i32 } else { eff_y };
     let (ew, _) = font::draw_text(
         &mut pixels,
         width,
@@ -840,8 +906,21 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         first_txt,
         first_col,
     );
-    if let Some(tail) = second_txt.filter(|t| !t.is_empty()) {
-        let sep = "  ·  ";
+    if let Some(tail) = own_line {
+        font::draw_text(
+            &mut pixels,
+            width,
+            height,
+            eff_x,
+            eff_y + spx(17.0) as i32,
+            full_footer_w,
+            FontRole::UiSemibold,
+            eff_px,
+            tail,
+            second_col,
+        );
+    } else if let Some(tail) = second_txt {
+        let sep = FOOTER_SEPARATOR;
         let (sw, _) = font::draw_text(
             &mut pixels,
             width,

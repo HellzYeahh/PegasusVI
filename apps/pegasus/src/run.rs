@@ -160,6 +160,10 @@ pub fn run(
     let title = pegasus_hle::runtime::Title { storage, ..title };
     let settings_path = title.settings_file();
     let console = resolve_console_profile(console, &settings_path);
+    // Full ray tracing is fixed here, before any of the title's programs is translated.
+    if pegasus_hle::settings::fix_full_rt(&settings_path) {
+        println!("full rt        on (the settings file's full_rt, or PEGASUS_FULL_RT)");
+    }
     pegasus_hle::runtime::set_title(title);
     pegasus_hle::console::set(match console {
         Console::SeriesX => pegasus_hle::console::Console::SeriesX,

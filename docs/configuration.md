@@ -9,9 +9,21 @@ PegasusVI can be configured through:
 
 ## Recommended GPU Guidelines
 
-- **Global Illumination (`global_illumination_quality`):** **`high`** is the recommended maximum; it traces at half resolution. **`ultra`** traces at full resolution, which the title's own passes were not finished for, on any GPU: PegasusVI corrects the two filters that drew stripes every 8 pixels and coloured speckles on glass, but water still loses its traced reflections there (the title's water resolve is never dispatched at that level).
+- **Global Illumination (`global_illumination_quality`):** **`high`** keeps the traced lighting at half resolution; **`ultra`** keeps it at full resolution. The title's own passes were not finished for `ultra`, on any GPU: PegasusVI corrects the two filters that drew stripes every 8 pixels and coloured speckles on glass, and the water's resolve, which was never dispatched at that level and addressed its output at twice each pixel's place (water had no traced reflections there). `ultra` costs frame rate; `high` remains the balanced choice.
+- **Full ray tracing (`full_rt`, `F1` > Graphics, off by default):** runs the title's ray tracing without its console build's shadow economies and with its dials at the top. Every ray-traced sun-shadow tile takes the title's densest trace rate (one ray in two pixels) instead of one in four or eight where the title's cost balance thins it; every traced local light's shadow gets a ray a pixel instead of one in two, four or eight by the light's share of its tile's lighting; and the ray tracing dials (`rt_directional_shadows`, `rt_local_shadows`, `rt_lod_light_shadows`, `rt_dynamic_shadows`, `reflection_quality`, `mirror_quality`, `global_illumination_quality`, `bvh_quality`) run at their top values whatever `settings.ini` holds (the file's values are kept and return when it is off). It takes effect at the next start (`Save & Restart`), needs hardware ray tracing, and costs frame rate (measured outdoors at sunset at a 2560x1440 scene: about a tenth of it, nearly all for the dials); pair it with DLSS Ray Reconstruction. Off leaves the title's rendering, its translated programs and its pipelines exactly as they are. The title's reflection ray budget stays the title's: with the traced lighting at full resolution it traces one reflection pixel in four a frame and fills the rest from its neighbours and the last frames. Lifting it is a separate part, off unless named (`PEGASUS_FULL_RT_PARTS=shadows,dials,local,budget` beside `full_rt = on`): every wanted reflection ray is then traced (4.4 times the rays), which cost a further third of the frame rate in the same scene and showed no gain in a still picture.
 - **8–12 GB VRAM GPUs:** Select `Xbox Series S` under `F1` → `Graphics` → `Profile Type` (and click **Save & Restart** / `F5`), set `texture_detail = 1 level down` (or `full` with `--stream-budget 2500`), and monitor VRAM usage with the `F2` Performance HUD.
 - **High-Refresh Displays:** Set `FPS Cap` (`frame_rate`) to `unlocked` (or `120`) and `FPS Target` (`desired_fps`) to `unlocked` in `Display`, and pair with DLSS/FSR upscaling and optional Frame Generation (`2x`–`6x` on supported GPUs).
+
+---
+
+## Menu Rows in Full
+
+The `F1` menu's footer has two lines for a row's description, so the menu states these rows briefly. In full:
+
+- **DLSS Ray Reconstruction (`ray_reconstruction`):** replaces DLSS Super Resolution with DLSS Ray Reconstruction, NVIDIA's AI denoiser and upscaler in one, guided by the game's own surface data (albedo, normals, roughness). It needs DLSS as the upscaler, an NVIDIA RTX GPU, a current driver and `nvngx_dlssd.dll` beside the DLSS model, and applies live. Off leaves DLSS exactly as before. When a requirement is not met, the row's status line says which.
+- **NVIDIA Reflex (`reflex`):** the driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. `boost` also holds the card at its highest clock. NVIDIA cards only.
+- **Upscaler sharpening (`upscaler_sharpening`):** sharpening of the upscaled picture: FSR's own (RCAS) under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.
+- **Texture detail (`texture_detail`):** streamed textures one or two levels coarser than the title asks for, at every distance. Each level down takes about three quarters off the nearest textures' memory on the card. It is for a card whose memory fills (the VRAM row of the `F2` panel).
 
 ---
 
@@ -65,6 +77,8 @@ Once present, configure **Render resolution** (`auto` or live fixed size), **Ups
 | `PEGASUS_FG_HUDLESS` | `0` / `1` | Enable (`1`, default) or disable (`0`) HUD-less UI exclusion capture for Frame Generation |
 | `PEGASUS_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode |
 | `PEGASUS_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` | Streamed texture mip-drop offset |
+| `PEGASUS_FULL_RT` | `0` / `1` | Full ray tracing for this run (overrides `full_rt` of `settings.ini`) |
+| `PEGASUS_FULL_RT_PARTS` | Comma list of `shadows`, `dials`, `local`, `budget` | The parts of Full ray tracing for this run, in place of its own three (unset: `shadows,dials,local`: the sun's shadow rate, the dials, the local lights' shadow rate). The list is the whole set: `shadows,dials,local,budget` is Full ray tracing with the reflections' ray budget lifted as well (every wanted reflection ray traced, at a large cost in frame rate); a shorter list runs a part alone, for measuring |
 | `PEGASUS_PERF_OVERLAY` | `0` / `1` | Start with the `F2` Performance HUD shown |
 | `PEGASUS_OVERLAY_STYLE` | `simple`, `medium`, `extended` | Initial `F2` Performance HUD style |
 | `PEGASUS_DLSS_PATH` | Directory path | Alternate search path for DLSS DLLs |

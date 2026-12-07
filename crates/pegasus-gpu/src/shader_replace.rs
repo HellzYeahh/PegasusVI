@@ -149,6 +149,9 @@ struct File {
     interface: Option<Interface>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Sidecar build with `FULL_RT` defined (`full-rt/` beside the file), used
+    /// in its place while Full RT is on (`crate::fullrt`).
+    full_rt: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -338,6 +341,9 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         if let Some(od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             file.od = Some(Box::new(od));
         }
+        if let Some(full) = load_variant(&dir.join("full-rt").join(&fname), file, "Full RT", refused) {
+            file.full_rt = Some(Box::new(full));
+        }
     }
 }
 
@@ -485,6 +491,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         heap: false,
         interface: None,
         od: None,
+        full_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -686,6 +693,14 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = file(hash, stage)?;
+    // Under Full RT, the file's build for it where the folder has one.
+    let base = match base.full_rt.as_deref() {
+        Some(full) if crate::fullrt::replacements() => {
+            crate::fullrt::twinned();
+            full
+        }
+        _ => base,
+    };
     let od_variant = base.od.as_deref();
     let env = pegasus_core::env::var("PEGASUS_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {

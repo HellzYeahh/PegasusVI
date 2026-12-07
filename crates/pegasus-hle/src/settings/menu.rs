@@ -213,6 +213,7 @@ fn is_toggle_setting(def: &Setting) -> bool {
             | Target::Field { kind: Kind::Bool, .. }
             | Target::FrameGenerationEnabled
             | Target::RayReconstruction
+            | Target::FullRt
     )
 }
 
@@ -222,7 +223,7 @@ fn toggle_is_on(opt: &super::Opt) -> bool {
     }
     match opt.def.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
-        Target::FrameGenerationEnabled | Target::RayReconstruction => {
+        Target::FrameGenerationEnabled | Target::RayReconstruction | Target::FullRt => {
             opt.wanted.is_some_and(|i| opt.def.choices[i].value >= 0.5)
         }
         _ => match opt.wanted {
@@ -1646,7 +1647,7 @@ fn build_view(s: &State) -> MenuView {
                 amber = true;
                 saved_restart_note.clone()
             } else {
-                super::ours_status(o.def.target)
+                super::status_of(o.def)
             };
             (
                 file::when_localized(when),
@@ -2097,6 +2098,152 @@ mod tests {
         let _ = std::fs::remove_file(&s.path);
     }
 
+    const LOCALES: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
+
+    /// Every scale the menu is drawn at (`pegasus_gpu::overlay::menu_scale`): sixteenths
+    /// from 0.75, which the title's smallest output (1280x720) gives, to 2. (Its clamp
+    /// goes down to 0.55 for an output under 750x550, which the title does not make.)
+    fn menu_scales() -> impl Iterator<Item = f32> {
+        (12u8..=32).map(|sixteenths| f32::from(sixteenths) / 16.0)
+    }
+
+    #[test]
+    fn the_scales_measured_are_the_ones_the_titles_outputs_give() {
+        let outputs = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+        for (w, h) in outputs {
+            let scale = overlay::menu_scale(w, h);
+            assert!(menu_scales().any(|s| s == scale), "{w}x{h} gives {scale}");
+        }
+        assert_eq!(overlay::menu_scale(1280, 720), 0.75);
+    }
+
+    /// The footer draws two lines of a row's description (what is past them is not drawn)
+    /// and cuts a line wider than itself with `...`. Its buttons are as wide as their
+    /// words, so the description's room differs by locale: every row of every tab is
+    /// measured in each. (A row's status is not measured here: it goes by the state of
+    /// the run, and its messages are measured one by one in the test below.)
+    #[test]
+    fn every_rows_footer_texts_fit_in_every_locale_at_every_scale() {
+        use super::super::TEST_STATE_SERIAL;
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let mut lost = Vec::new();
+        let mut rows_seen = 0;
+        for tag in LOCALES {
+            pegasus_core::i18n::set_language(Some(tag));
+            for tab in 0..TABS_COUNT {
+                s.menu.tab = tab;
+                let rows = if tab == TAB_CONTROLS { controls_row_count() } else { on_tab(&s, tab).len() };
+                for pos in 0..rows {
+                    s.menu.cursor[tab] = pos;
+                    let view = build_view(&s);
+                    assert!(!view.footer_description.is_empty(), "locale {tag}, tab {tab}, row {pos}");
+                    rows_seen += 1;
+                    if let Some((scale, fit)) = menu_scales()
+                        .map(|scale| (scale, overlay::footer_fit(&view, scale)))
+                        .find(|(_, fit)| !(fit.description_lines <= 2 && fit.effect_fits && fit.hint_fits))
+                    {
+                        lost.push(format!(
+                            "{tag}, tab {tab}, row {pos} at scale {scale}: {fit:?}\n    {}\n    {}",
+                            view.footer_description, view.footer_effect
+                        ));
+                    }
+                }
+                s.menu.cursor[tab] = 0;
+            }
+        }
+        pegasus_core::i18n::set_language(None);
+        let _ = std::fs::remove_file(&s.path);
+        assert!(rows_seen >= LOCALES.len() * 60, "{rows_seen} rows seen");
+        assert!(lost.is_empty(), "{} footers lose text:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    /// The footer's line below the description holds the effect text and a status, which
+    /// take a line each where they do not fit one together: each must then fit a line by
+    /// itself, whatever the row's state. Every such message of every locale is measured,
+    /// its arguments filled with a stand-in.
+    #[test]
+    fn every_effect_status_and_hint_text_fits_a_footer_line_in_every_locale() {
+        use super::super::TEST_STATE_SERIAL;
+        use pegasus_core::i18n::{format, keys, text};
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_state();
+        const STAND_IN: &str = "0123456789abcdef";
+        let fill = |key: &str| format(key, &[&STAND_IN, &STAND_IN, &STAND_IN, &STAND_IN]);
+        let status_key = |key: &str| {
+            ["status.", "controls.status.", "controls.note.", "menu.note.", "menu.status."].iter().any(|p| key.starts_with(p))
+                || key == "controls.rebind.prompt"
+        };
+        let mut lost = Vec::new();
+        let mut seen = [0usize; 3];
+        for tag in LOCALES {
+            pegasus_core::i18n::set_language(Some(tag));
+            let mut view = build_view(&s);
+            let mut effects = vec![text("menu.effect.now").to_owned(), text("menu.effect.reset").to_owned()];
+            effects.extend(
+                keys()
+                    .filter(|k| k.starts_with("setting.start_reason.") || k.starts_with("controls.start_reason."))
+                    .map(|reason| format("menu.effect.start", &[&text(reason)])),
+            );
+            let statuses: Vec<String> = keys().filter(|k| status_key(k)).map(fill).collect();
+            let hints: Vec<String> = keys().filter(|k| k.starts_with("menu.hints.")).map(fill).collect();
+            for (kind, texts) in [&effects, &statuses, &hints].into_iter().enumerate() {
+                for line in texts {
+                    seen[kind] += 1;
+                    view.footer_effect = if kind == 0 { line.clone() } else { String::new() };
+                    view.footer_status = (kind == 1).then(|| line.clone());
+                    view.footer_hint = if kind == 2 { line.clone() } else { String::new() };
+                    if let Some(scale) = menu_scales().find(|&scale| {
+                        let fit = overlay::footer_fit(&view, scale);
+                        !(fit.effect_fits && fit.status_fits && fit.hint_fits)
+                    }) {
+                        lost.push(format!("{tag} at scale {scale}: {line}"));
+                    }
+                }
+            }
+        }
+        pegasus_core::i18n::set_language(None);
+        let _ = std::fs::remove_file(&s.path);
+        assert!(seen[0] >= 7 * 8 && seen[1] >= 7 * 40 && seen[2] >= 7 * 3, "{seen:?} texts seen");
+        assert!(lost.is_empty(), "{} footer lines are cut:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    /// The effect and the status share the footer's line while both fit it; where they do
+    /// not, each takes a line of its own, in either order, and neither is cut.
+    #[test]
+    fn a_status_that_does_not_fit_beside_the_effect_takes_a_line_of_its_own() {
+        use super::super::TEST_STATE_SERIAL;
+        use pegasus_core::i18n::{format, text};
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_state();
+        for tag in LOCALES {
+            pegasus_core::i18n::set_language(Some(tag));
+            let mut view = build_view(&s);
+            // A short status stands beside the effect, as it always has.
+            view.footer_effect = text("menu.effect.now").to_owned();
+            view.footer_status = Some(text("status.sharpen_off").to_owned());
+            assert!(menu_scales().all(|scale| overlay::footer_fit(&view, scale).one_line), "locale {tag}");
+            let beside = overlay::encode_menu_png(&view, 1.0);
+            // The Full ray tracing row while it is on, and a restart row with its change saved:
+            // in English too long for one line together at every scale. Whether a locale's
+            // pair shares the line or not, nothing of it is cut.
+            let full_rt = format("menu.effect.start", &[&text("setting.start_reason.full_rt")]);
+            for (status, amber) in [(format("status.full_rt_on", &[&3]), false), (text("menu.note.saved_restart").to_owned(), true)] {
+                view.footer_effect = full_rt.clone();
+                view.footer_status = Some(status);
+                view.footer_status_amber = amber;
+                for scale in menu_scales() {
+                    let fit = overlay::footer_fit(&view, scale);
+                    assert!(fit.whole(), "locale {tag} at scale {scale}: {fit:?}");
+                    assert!(tag != "en" || !fit.one_line, "scale {scale}: {fit:?}");
+                }
+                assert_ne!(overlay::encode_menu_png(&view, 1.0), beside, "locale {tag}");
+            }
+        }
+        pegasus_core::i18n::set_language(None);
+        let _ = std::fs::remove_file(&s.path);
+    }
+
     #[test]
     fn f1_menu_renders_clean_truetype_png_proofs_with_open_dropdown() {
         use super::super::TEST_STATE_SERIAL;
@@ -2143,6 +2290,17 @@ mod tests {
         s.menu.cursor[2] = 0;
         let png_graphics = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_graphics.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Full ray tracing [RESTART] highlighted on the Graphics tab, its text shown.
+        let list = on_tab(&s, 2);
+        let pos = list
+            .iter()
+            .position(|&i| s.opts[i].def.key == "full_rt")
+            .expect("full_rt on Graphics tab");
+        s.menu.cursor[2] = pos;
+        let png_full_rt = overlay::encode_menu_png(&build_view(&s), 1.25);
+        assert!(png_full_rt.starts_with(b"\x89PNG\r\n\x1a\n"));
+        s.menu.cursor[2] = 0;
 
         // New Tab 4: Controls tab (default top 9, open Profile dropdown, active keybind capture).
         s.menu.tab = TAB_CONTROLS;
@@ -2191,6 +2349,7 @@ mod tests {
             std::fs::write(dir.join("menu_f1_display_dropdown.png"), &png_dd).expect("write dropdown png");
             std::fs::write(dir.join("menu_f1_overlay.png"), &png_overlay).expect("write overlay tab png");
             std::fs::write(dir.join("menu_f1_graphics.png"), &png_graphics).expect("write graphics tab png");
+            std::fs::write(dir.join("menu_f1_graphics_full_rt.png"), &png_full_rt).expect("write full rt png");
             std::fs::write(dir.join("menu_f1_controls_top.png"), &png_controls_top).expect("write controls top png");
             std::fs::write(dir.join("menu_f1_controls_map.png"), &png_controls_map).expect("write controls map png");
             std::fs::write(dir.join("menu_f1_controls_dropdown.png"), &png_controls_dd)

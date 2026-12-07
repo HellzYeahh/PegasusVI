@@ -481,6 +481,21 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+/// The container named `short` (the first 16 hex digits of its BLAKE3)
+/// among those of earlier runs' creations, if the file holds it. Reads the
+/// whole file: for the few programs looked up by name
+/// (`crate::fullrt`'s twins), not for a list.
+pub(crate) fn listed_container(short: &str) -> Option<Vec<u8>> {
+    let bytes = container_bytes();
+    let mut found = None;
+    visit_shaders(&bytes, |full, container| {
+        if found.is_none() && full.to_hex()[..16] == *short {
+            found = Some(container.to_vec());
+        }
+    });
+    found
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);

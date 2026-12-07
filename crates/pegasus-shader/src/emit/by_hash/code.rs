@@ -850,5 +850,144 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2616_1687, // 654 v_min_u32 v11, 7, v11 (s_waitcnt vmcnt(0) in the title's code)
         ],
     },
+    // CS_Tiling_Generate_Water: the water's four dispatch arguments, with the trace as large as
+    // the output.
+    //
+    // Thread 0 of each 16 x 16 pixel tile that holds water (8 x 8 threads of 2 x 2 pixels)
+    // counts the tile into a buffer of four arguments (the descriptor at table 1 +0x80): four
+    // groups to the first (+0, 0x27c) and eight to the second (+32, 0x2d8) always, with the
+    // tile's place in pixels to one list (table 1 +0x160, 0x31c); and only with the trace
+    // narrower than the output (`v_cmp_ge_f32` of the constants' +0x20 and +0x50 at 0x178, the
+    // branch at 0x184) one group to the third (+64, 0x1c4), two to the fourth (+96, 0x21c) and
+    // the tile's place in trace texels to a second list (table 1 +0x100, 0x240). The title
+    // dispatches CS_TemporalResolve2_Water from the third argument at every size, and with
+    // global illumination quality ultra (the trace as large as the output) nothing writes it:
+    // the resolve runs no group and the water's traced reflections are missing.
+    //
+    // The resolve's own code for that size takes four groups to a tile (its entry below), so
+    // the replacement gives the third argument four groups to a tile there and leaves the rest
+    // of that path out: s70 = 2 with the trace as large as the output, else 0, from the two
+    // widths compared as words (both are positive floats, whose order is their bits' order;
+    // a scalar compare, since a flag taken from the lane mask of the `v_cmp` would be a
+    // wave's value where not every lane runs), in the `s_waitcnt` slot at 0x174 and one
+    // more, the `v_cmp` and the `s_and_b64` moved down over the branch; the tile's count shifted
+    // by s70 before the add to +64 (the moves at 0x1b8-0x1c0, over the `s_nop`); and the branch
+    // to 0x248 behind that add (in place of the `s_waitcnt` at 0x1d4), with VCC as the
+    // `s_and_b64` left it (the `v_cmpx` at 0x1b0 writes EXEC alone). With the trace narrower
+    // s70 is 0 and the code does what it did. v3 and v4 are written again from 0x248; no
+    // instruction of the program names s70. On the console the code is as valid.
+    // The program 5e7cd6d3557a6c35 (the first 16 hex digits of its container's BLAKE3).
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x174,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0xBF09_1802, // 174 s_cmp_ge_u32 s2, s24 (s_waitcnt lgkmcnt(0) in the title's code)
+            0x8546_8082, // 178 s_cselect_b32 s70, 2, 0
+            0xD406_0002, // 17c v_cmp_ge_f32 s[2:3], s2, s24 (the title's at 0x178)
+            0x0000_3002, // 180
+            0x87EA_027E, // 184 s_and_b64 vcc, exec, s[2:3] (0x180; the branch to 0x248 is gone)
+        ],
+    },
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x1bc,
+        to: 0x1c4,
+        every_host: true,
+        words: &[
+            0x8F02_4602, // 1bc s_lshl_b32 s2, s2, s70: the tiles, or four groups to a tile
+            0x7E08_0202, // 1c0 v_mov_b32 v4, s2 (the title's at 0x1bc)
+        ],
+    },
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x1d4,
+        to: 0x1d8,
+        every_host: true,
+        words: &[
+            0xBF87_001C, // 1d4 s_cbranch_vccnz to 0x248 (s_waitcnt vmcnt(0) in the title's code)
+        ],
+    },
+    // CS_TemporalResolve2_Water: the G-buffer and the output addressed by the pixel, with the
+    // trace as large as the output.
+    //
+    // A group is 8 x 8 threads, a thread one trace texel (v10, v11: the tile's place from the
+    // list, the group's place in the tile, the thread's in the group; 0x138-0x1c4). With the
+    // trace narrower than the output a tile is one group; else four (`s75` = 2 at 0x80, the
+    // group's place (group & 1) * 8, (group >> 1) * 8). Either way the code then takes the four
+    // pixels of the G-buffer at twice the thread's place (0x1d0, 0x1d4; the offsets of the four
+    // from the table behind the code, 0x1d8-0x214) and stores four texels of its output there
+    // (0x12f90-0x131c8). That is right for a trace at half the output's size. With global
+    // illumination quality ultra trace, G-buffer and output are one size, and every store lands
+    // at twice its texel's place (measured: 67 texels of the output's corner written, the rest
+    // outside it).
+    //
+    // The replacement keeps the title's addressing where the trace is narrower and takes the
+    // thread's own pixel where it is not: s70 = 2 - s75 (1 narrower, else 0) and s71 = 2 * s70,
+    // set in the two `v_nop` slots at 0xfc and 0x114, behind the last write of s75's count
+    // (0x80) and ahead of its reuse (0x19c); the two shifts by s70 in place of 1; the table's
+    // index `s74 * s71` in place of `s74 << 1`, which is entry 0, the offsets (0, 0), for all
+    // four pixels where the sizes are equal; and the stores' `+ 1` (0x12f90, 0x13058) `+ s70`.
+    // The four pixels a thread then works out are its own, four times over, with the flag that
+    // marks a pixel as traced already set for all four (0x1b8, 0x338), and the four stores write
+    // one texel the same value. SCC is dead at 0xfc and 0x114 (set again at 0x144), and no
+    // instruction of the program names s70 or s71. On the console the code is as valid.
+    // The program 9a33a94e28209a2f (the first 16 hex digits of its container's BLAKE3).
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0xfc,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0x81C6_4B82, // fc s_sub_i32 s70, 2, s75 (v_nop in the title's code)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x114,
+        to: 0x118,
+        every_host: true,
+        words: &[
+            0x8F47_8146, // 114 s_lshl_b32 s71, s70, 1 (v_nop in the title's code)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d0,
+        to: 0x1dc,
+        every_host: true,
+        words: &[
+            0x3402_1646, // 1d0 v_lshlrev_b32 v1, s70, v11 (by 1 in the title's code)
+            0x3400_1446, // 1d4 v_lshlrev_b32 v0, s70, v10 (by 1)
+            0x9302_474A, // 1d8 s_mul_i32 s2, s74, s71 (s_lshl_b32 s2, s74, 1)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x12f90,
+        to: 0x12f94,
+        every_host: true,
+        words: &[
+            0x4A0C_0046, // 12f90 v_add_nc_u32 v6, s70, v0 (1 in the title's code)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x13058,
+        to: 0x1305c,
+        every_host: true,
+        words: &[
+            0x4A02_0246, // 13058 v_add_nc_u32 v1, s70, v1 (1 in the title's code)
+        ],
+    },
 ]
 }

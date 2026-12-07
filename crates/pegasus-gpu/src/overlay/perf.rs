@@ -736,10 +736,12 @@ mod sampler {
             } else {
                 "DXR".to_owned()
             };
+            // Full RT by what this run has, not by what is asked (`crate::fullrt`).
+            let state = if crate::fullrt::on() { "FULL RT" } else { "ON" };
             let text = if with_mb && snap.rt_vram_bytes >= (1 << 20) {
-                format!("{ver} ON ({} MB)", snap.rt_vram_bytes >> 20)
+                format!("{ver} {state} ({} MB)", snap.rt_vram_bytes >> 20)
             } else {
-                format!("{ver} ON")
+                format!("{ver} {state}")
             };
             (text, Tone::Now)
         } else {

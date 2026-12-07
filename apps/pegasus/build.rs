@@ -194,6 +194,11 @@ fn embed_resources(out: &Path) {
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
 }
 
+/// The replacements with a second build for Full RT (`FULL_RT` defined): the two programs
+/// that sort the sun's ray-traced shadow tiles into the lists of its trace rates
+/// (`shaders/replace/rt_tile_classes.hlsli`).
+const FULL_RT: [&str; 2] = ["67353810417f6c19.compute", "4e9b58cc637d9272.compute"];
+
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
@@ -247,10 +252,11 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt_flag: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt_flag: &str, define: Option<&str>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect"])
+        .args(define.into_iter().flat_map(|d| ["-D", d]))
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -304,17 +310,21 @@ fn replacements() {
             continue;
         }
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, &str)> = [(out.clone(), "-O3")]
+        // The files with a build for Full RT (`pegasus_gpu::fullrt`): compiled a second time
+        // with `FULL_RT` defined, into `full-rt/`, which the layer reads only for them.
+        let has_full_rt = FULL_RT.contains(&name);
+        let variants: Vec<(PathBuf, &str, Option<&str>)> = [(out.clone(), "-O3", None)]
             .into_iter()
-            .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), "-Od")))
+            .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), "-Od", None)))
+            .chain(has_full_rt.then(|| (out.join("full-rt"), "-O3", Some("FULL_RT=1"))))
             .collect();
-        for (dir, opt_flag) in variants {
+        for (dir, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, opt_flag) {
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, opt_flag, define) {
                 failed.push(e);
             }
         }

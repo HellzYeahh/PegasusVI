@@ -141,6 +141,11 @@ pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
 
+/// Every message key: the English catalog's, which every other falls back to.
+pub fn keys() -> impl Iterator<Item = &'static str> {
+    CATALOGS[ENGLISH].messages.iter().map(|&(key, _)| key)
+}
+
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }

@@ -198,6 +198,52 @@ fn parse_console_profile(text: &str) -> Option<f64> {
     }
 }
 
+/// An on/off word of the environment or the settings file as 1.0 or 0.0.
+fn switch_word(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Some(0.0),
+        "1" | "true" | "yes" | "on" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Whether Full RT (`pegasus_gpu::fullrt`) is asked for: `PEGASUS_FULL_RT`
+/// where it is set to an on/off word, else `full_rt` of the settings file
+/// at `path` (absent, `default` or unreadable: off). Read ahead of the full
+/// settings load, because programs are translated from the start on.
+pub fn full_rt_asked(path: &Path) -> bool {
+    if let Some(v) = pegasus_core::env::var("PEGASUS_FULL_RT").ok().as_deref().and_then(switch_word) {
+        return v >= 0.5;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let file = file::File::parse(&text);
+    let mut on = false;
+    for e in file.entries() {
+        if e.key == "full_rt" {
+            on = switch_word(e.value).is_some_and(|v| v >= 0.5);
+        }
+    }
+    on
+}
+
+/// Fixes Full RT for this run from [`full_rt_asked`], before the title
+/// starts; whether it is on.
+pub fn fix_full_rt(path: &Path) -> bool {
+    pegasus_gpu::fullrt::ask(full_rt_asked(path));
+    pegasus_gpu::fullrt::on()
+}
+
+/// Under Full RT, the value its dials give the title's setting `key`
+/// (`pegasus_gpu::fullrt::DIALS`) in place of the settings file's.
+fn full_rt_dial(key: &str) -> Option<f64> {
+    if !pegasus_gpu::fullrt::dials() {
+        return None;
+    }
+    pegasus_gpu::fullrt::DIALS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -343,11 +389,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::FrameGenerationEnabled | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "no" | "off" => Some(0.0),
-            "1" | "true" | "yes" | "on" => Some(1.0),
-            _ => None,
-        },
+        Target::FrameGenerationEnabled | Target::RayReconstruction | Target::FullRt => {
+            switch_word(&text)
+        }
         Target::FrameGeneration => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" => Some(0.0),
             "1" | "2" | "2x" => Some(1.0),
@@ -425,6 +469,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => pegasus_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerModel => pegasus_gpu::dlss::ask_model(value.map(|v| v as u32)),
         Target::RayReconstruction => pegasus_gpu::dlss::ask_ray_reconstruction(value.is_some_and(|v| v >= 0.5)),
+        // What this run has was fixed before the title started (`full_rt_asked`); a change
+        // is for the next start, and the menu's line says so.
+        Target::FullRt => pegasus_gpu::fullrt::ask(value.is_some_and(|v| v >= 0.5)),
         Target::UpscalerScale => pegasus_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => pegasus_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => pegasus_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -525,6 +572,20 @@ fn display_choice(target: Target, text: &str) -> String {
     key.map_or_else(|| text.to_owned(), |k| pegasus_core::i18n::text(k).to_owned())
 }
 
+/// The menu's line for an option: for one of the title's that Full RT holds
+/// in this run, the value it is held at; else [`ours_status`].
+fn status_of(def: &Setting) -> String {
+    if let Some(v) = full_rt_dial(def.key) {
+        let held = def
+            .choices
+            .iter()
+            .find(|c| (c.value - v).abs() < 1e-4)
+            .map_or_else(|| v.to_string(), |c| display_choice(def.target, c.text));
+        return pegasus_core::i18n::format("status.full_rt_dial", &[&held]);
+    }
+    ours_status(def.target)
+}
+
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
@@ -537,6 +598,7 @@ fn ours_status(target: Target) -> String {
             pegasus_gpu::dlss::status()
         }
         Target::RayReconstruction => pegasus_gpu::dlss::ray_reconstruction_status(),
+        Target::FullRt => pegasus_gpu::fullrt::status(),
         Target::Sharpening => pegasus_gpu::sharpen::status(),
         Target::Exposure => pegasus_gpu::planes::exposure_status(),
         Target::TextureDetail => pegasus_gpu::cardmem::texture_drop_status(),
@@ -584,6 +646,7 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_UPSCALER_MODEL",
     "PEGASUS_UPSCALER_SCALE",
     "PEGASUS_RAY_RECONSTRUCTION",
+    "PEGASUS_FULL_RT",
     "PEGASUS_FRAME_GENERATION",
     "PEGASUS_FRAME_GENERATOR",
     "PEGASUS_CONSOLE_PROFILE",
@@ -1146,6 +1209,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::UpscalerModel
             | Target::RayReconstruction
+            | Target::FullRt
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGenerationEnabled
@@ -1189,6 +1253,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::UpscalerModel
             | Target::RayReconstruction
+            | Target::FullRt
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGenerationEnabled
@@ -1225,7 +1290,10 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        // Under Full RT its dials stand over the file's and the environment's values
+        // (`pegasus_gpu::fullrt::DIALS`); the option keeps what the file says.
+        let dial = full_rt_dial(o.def.key);
+        match dial.or(o.written()) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1235,9 +1303,10 @@ pub unsafe fn applying(block: *mut u8) {
                 unsafe { put(block, o.def.target, v) };
                 if first {
                     ours.push(format!(
-                        "{} {} (the title's {})",
+                        "{} {}{} (the title's {})",
                         o.def.key,
                         o.number(v),
+                        if dial.is_some() { " by full ray tracing" } else { "" },
                         o.number(was)
                     ));
                 }
@@ -1345,6 +1414,11 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        // A dial Full RT holds stays as it holds it: the change is kept for the file and
+        // for a run without Full RT.
+        if full_rt_dial(o.def.key).is_some() {
+            continue;
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {

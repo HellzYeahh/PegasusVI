@@ -21,8 +21,8 @@ use draw::{
 };
 use font::FontRole;
 pub use menu_ui::{
-    BadgeKind, ControlKind, DropdownPopupView, MenuHit, MenuLayout, MenuRowView, MenuScreenRect,
-    MenuView, compute_layout, live_menu_rect, menu_scale,
+    BadgeKind, ControlKind, DropdownPopupView, FooterFit, MenuHit, MenuLayout, MenuRowView, MenuScreenRect,
+    MenuView, compute_layout, footer_fit, live_menu_rect, menu_scale,
 };
 
 /// Semantic text color token for HUD / status panels.

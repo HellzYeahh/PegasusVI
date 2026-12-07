@@ -117,6 +117,34 @@ pub fn ellipsize(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Stri
     out
 }
 
+/// A character of Chinese, Japanese or Korean text (or a full-width form).
+fn wide(c: char) -> bool {
+    pegasus_core::i18n::char_width(c) == 2
+}
+
+/// A closing mark of Chinese, Japanese or Korean text, which starts no line.
+fn closes(c: char) -> bool {
+    matches!(c, '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '”' | '’')
+}
+
+/// Where the line `current` breaks when `ch` no longer fits it: the byte index from
+/// which its end goes to the next line with `ch`. A break stands where a wide character
+/// (or a space) is on one side of it, so a Latin part of the run (a file name, a number)
+/// stays whole, and never before a closing mark.
+fn break_before(current: &str, ch: char) -> usize {
+    let mut at = current.len();
+    let mut first = ch;
+    while let Some(prev) = current[..at].chars().next_back() {
+        if (wide(first) || wide(prev) || prev == ' ') && !closes(first) {
+            break;
+        }
+        at -= prev.len_utf8();
+        first = prev;
+    }
+    // Nothing would be left of the line: it breaks where it is full.
+    if current[..at].trim_end().is_empty() { current.len() } else { at }
+}
+
 /// Wraps `text` into pixel-accurate lines no wider than `max_w` pixels.
 pub fn wrap_text(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Vec<String> {
     if text.is_empty() || max_w == 0 {
@@ -133,6 +161,25 @@ pub fn wrap_text(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Vec<
         };
         if measure_text(role, px_height, &candidate).0 <= max_w {
             current = candidate;
+            continue;
+        }
+        // A run of Chinese, Japanese or Korean text may break between any two of its
+        // characters: it fills what is left of the line, where a word of Latin text
+        // moves to the next line whole and would leave this one short.
+        if word.chars().any(wide) {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            for ch in word.chars() {
+                let mut next = current.clone();
+                next.push(ch);
+                if !current.trim_end().is_empty() && measure_text(role, px_height, &next).0 > max_w {
+                    let tail = current.split_off(break_before(&current, ch));
+                    lines.push(current.trim_end().to_owned());
+                    current = tail;
+                }
+                current.push(ch);
+            }
             continue;
         }
         if !current.is_empty() {
@@ -783,5 +830,35 @@ mod tests {
         for line in &wrapped {
             assert!(measure_text(FontRole::UiRegular, 16, line).0 <= 220);
         }
+    }
+
+    #[test]
+    fn chinese_runs_fill_their_lines_and_no_line_starts_with_a_closing_mark() {
+        // Spaces stand around the Latin parts only: the runs between them break anywhere.
+        let text = "将流式纹理整体降低 1 或 2 级：每级节省约 75% 的近景纹理显存，适合显存吃紧时使用（见 F2 面板）。";
+        let room = 300;
+        let lines = wrap_text(FontRole::UiRegular, 14, text, room);
+        assert!(lines.len() >= 2, "{lines:?}");
+        for (i, line) in lines.iter().enumerate() {
+            let width = measure_text(FontRole::UiRegular, 14, line).0;
+            assert!(width <= room, "{line:?} is {width} wide");
+            assert!(!line.starts_with(closes) && !line.starts_with(' ') && !line.ends_with(' '), "{line:?}");
+            // Every line but the last is filled to within two characters of its room.
+            assert!(i + 1 == lines.len() || width + 2 * 14 + 8 > room, "{line:?} is only {width} wide");
+        }
+        // Nothing is lost or added but the spaces at the breaks.
+        let joined: String = lines.concat().chars().filter(|c| *c != ' ').collect();
+        assert_eq!(joined, text.chars().filter(|c| *c != ' ').collect::<String>());
+        // A Latin part inside a run stays whole, and a closing mark takes what stands before it along.
+        for room in (120..=260).step_by(7) {
+            let lines = wrap_text(FontRole::UiRegular, 14, "并在模型旁放置nvngx_dlssd.dll；实时生效（见面板）。关闭时与之前一致。", room);
+            let name_whole = lines.iter().any(|l| l.contains("nvngx_dlssd.dll"));
+            assert!(name_whole, "{room}: {lines:?}");
+            assert!(lines.iter().all(|l| !l.starts_with(closes)), "{room}: {lines:?}");
+            assert!(lines.iter().all(|l| measure_text(FontRole::UiRegular, 14, l).0 <= room), "{room}: {lines:?}");
+        }
+        // Latin text wraps by its words as before.
+        let latin = wrap_text(FontRole::UiRegular, 14, "Render scale while DLSS or FSR upscales the picture", 160);
+        assert!(latin.iter().all(|l| !l.ends_with(' ') && l.split(' ').all(|w| "Render scale while DLSS or FSR upscales the picture".contains(w))));
     }
 }

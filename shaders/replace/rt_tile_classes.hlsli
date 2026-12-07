@@ -32,6 +32,15 @@ uint rt_tile_classes(uint word, uint s8)
         int n = lower ? max(levels - 1, 0) : levels;                                      // 0x20c-0x224
         if (((s8 >> 7u) & 1u) != 0u)            // 0x218-0x228
             n = min(2, int((word >> 5u) & 1u) + int((word >> 4u) & 1u) + n);              // 0x22c-0x244
+#ifdef FULL_RT
+        // The build for Full RT (the folder's full-rt/, `pegasus_gpu::fullrt`): the lists 22, 23 and 24 are
+        // the sun's shadow trace at one ray in two, four and eight pixels (the frame dispatches
+        // CS_RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled, _OneOver4RPP_Tiled and _OneOver8RPP_Tiled from
+        // three arguments in a row); a tile in one of them takes the first, whatever the title's cost
+        // balance (bits 4 and 5 of the word) and level asked for. A tile in none (25) stays in none.
+        if (n < 3)
+            n = 0;
+#endif
         uint c1 = uint(22 + n);                 // 0x248
         mask = (1u << c0) | (1u << c1);         // 0x250-0x274
     }

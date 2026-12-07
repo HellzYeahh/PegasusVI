@@ -117,6 +117,31 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .clone()
 }
 
+/// With Full RT's part `reflections` (`crate::fullrt`), the twin whose code
+/// the compute program `hash` runs: its hash and its container, from the
+/// containers this run
+/// has seen or, failing that, from those earlier runs' creations left on
+/// disk. None with Full RT off, for a program without a twin, and for a
+/// twin no run has seen yet (said once a program: the program then runs
+/// its own code, and the next start finds the twin).
+fn twin_of(hash: &str, stage: &'static str) -> Option<(&'static str, Arc<Shader>)> {
+    let twin = crate::fullrt::twin(hash, stage)?;
+    let seen = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|shaders| shaders.values().find(|s| s.hash == twin).cloned());
+    let found = seen.or_else(|| created::listed_container(twin).map(|bytes| shader(stage, &bytes)));
+    if found.is_none() {
+        tracing::warn!(
+            hash,
+            twin,
+            "full ray tracing: the program's twin is in no container seen so far; it runs its own code in this run"
+        );
+    }
+    found.map(|shader| (twin, shader))
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: pegasus_shader::emit::HostShader,
@@ -145,13 +170,23 @@ impl Shader {
             &self.translated,
             || {
                 let zone = pegasus_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                // Full RT's part `reflections` (not taken unless named, `crate::fullrt`): the
+                // program runs its traced twin's code, the twin's container translated in this
+                // one's place, with the twin's replacement if it has one. The twin reads a part
+                // of what this program reads through the same root parameters, so the title's
+                // bindings serve it as they are.
+                let twin = twin_of(&self.hash, self.stage);
+                let (code_hash, container): (&str, &[u8]) = match &twin {
+                    Some((hash, twin)) => (hash, &twin.container),
+                    None => (&self.hash, &self.container),
+                };
+                let mut done = translate(container, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(container, code_hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -178,13 +213,44 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied = crate::shader_replace::apply(code_hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
                     }
-                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+                    Err(_) => crate::shader_replace::untranslated(code_hash, self.stage),
+                }
+                if twin.is_some() {
+                    match &done {
+                        Ok(_) => {
+                            crate::fullrt::twinned();
+                            tracing::info!(
+                                hash = %self.hash,
+                                twin = code_hash,
+                                "full ray tracing: the program runs its traced twin's code"
+                            );
+                        }
+                        Err(e) => tracing::warn!(
+                            hash = %self.hash,
+                            twin = code_hash,
+                            error = %e,
+                            "full ray tracing: the program's twin does not translate; its dispatches are dropped"
+                        ),
+                    }
+                }
+                // Full RT: stretches of the program's console code replaced by the translator's
+                // rules for it (`pegasus_shader` `emit/by_hash/code_full_rt.rs`).
+                if crate::fullrt::on()
+                    && done.is_ok()
+                    && let stretches @ 1.. = pegasus_shader::emit::full_rt_stretches(container)
+                {
+                    crate::fullrt::twinned();
+                    tracing::info!(
+                        hash = %self.hash,
+                        stretches,
+                        "full ray tracing: the program runs without its console economy"
+                    );
                 }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
