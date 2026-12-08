@@ -199,6 +199,20 @@ fn embed_resources(out: &Path) {
 /// (`shaders/replace/rt_tile_classes.hlsli`).
 const FULL_RT: [&str; 2] = ["67353810417f6c19.compute", "4e9b58cc637d9272.compute"];
 
+/// The replacements with a second build that counts lanes at its position reads (`RT_COUNTS`
+/// defined, into `counts/`): the six builds of the reflections' and the probes' V-buffer
+/// trace. The counters are a buffer in system memory the CPU maps, where every atomic
+/// crosses the bus, so the plain build has none: a run asks for the counting build
+/// (`PEGASUS_RT_COUNTS=1`, `pegasus_gpu::shader_replace`) to read them in its report.
+const RT_COUNTS: [&str; 6] = [
+    "08e50a381bf0a55d.compute",
+    "0fa0a1fcb90a8d21.compute",
+    "381ef16494cc782d.compute",
+    "41d9434155880e8a.compute",
+    "6d7fe7745ab9c6d8.compute",
+    "8e5d070d8d4793ea.compute",
+];
+
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
@@ -313,10 +327,14 @@ fn replacements() {
         // The files with a build for Full RT (`pegasus_gpu::fullrt`): compiled a second time
         // with `FULL_RT` defined, into `full-rt/`, which the layer reads only for them.
         let has_full_rt = FULL_RT.contains(&name);
+        // The files with a counting build: compiled a second time with `RT_COUNTS` defined,
+        // into `counts/`, which the layer reads only for a run that asks for the counters.
+        let has_counts = RT_COUNTS.contains(&name);
         let variants: Vec<(PathBuf, &str, Option<&str>)> = [(out.clone(), "-O3", None)]
             .into_iter()
             .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), "-Od", None)))
             .chain(has_full_rt.then(|| (out.join("full-rt"), "-O3", Some("FULL_RT=1"))))
+            .chain(has_counts.then(|| (out.join("counts"), "-O3", Some("RT_COUNTS=1"))))
             .collect();
         for (dir, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));

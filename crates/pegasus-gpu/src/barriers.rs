@@ -498,6 +498,66 @@ pub(crate) fn bracket_for(
     (there, back)
 }
 
+/// The textures the D3D12 debug layer's message 1417 named in this run
+/// ("cannot be accessed after a previous barrier specifies
+/// D3D12_BARRIER_SYNC_NONE as SyncAfter in the same ExecuteCommandLists
+/// scope"; `crate::host` reads the layer's messages), the first 64, each
+/// with the barriers of it logged since ([`note_named`]): the sequence
+/// behind the next message can then be read beside it. (Found with it: at
+/// `global_illumination_quality = ultra` the title leaves seven trace-size
+/// textures UNDEFINED with SyncAfter NONE in one list and takes them from
+/// UNDEFINED into unordered access in another, both lists in one
+/// `ExecuteCommandLists` call of the host's.)
+static NAMED: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+static ANY_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The barriers logged of one named texture.
+const NAMED_NOTES: u32 = 48;
+
+/// The debug layer's message 1417 names the host resource at `resource`.
+pub(crate) fn named_by_debug_layer(resource: usize) {
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if resource != 0 && named.len() < 64 && named.iter().all(|(r, _)| *r != resource) {
+        named.push((resource, 0));
+        ANY_NAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            resource = format_args!("{resource:#018X}"),
+            "barriers: the debug layer's message 1417 names a texture; its next barriers are logged"
+        );
+    }
+}
+
+/// Logs a barrier of a texture message 1417 named ([`NAMED`]), the first
+/// [`NAMED_NOTES`] of each: `whose` is "title" for an entry as the title
+/// states it ([`Read::texture`], with the title's own layouts, accesses and
+/// syncs beside the host's) and "recorded" for every texture barrier as it
+/// goes into a list ([`record`], the title's and the layer's own), with the
+/// list. Nothing but a flag's load in a run whose debug layer names none.
+fn note_named(whose: &str, host: &Texture, title: Option<&TextureRecord>, list: usize) {
+    if !ANY_NAMED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let resource = host.resource as usize;
+    {
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        match named.iter_mut().find(|(r, _)| *r == resource) {
+            Some((_, said)) if *said < NAMED_NOTES => *said += 1,
+            _ => return,
+        }
+    }
+    let stated = title.map(|r| (r.layout, r.access, r.sync));
+    tracing::info!(
+        whose,
+        resource = format_args!("{resource:#018X}"),
+        list = format_args!("{list:#x}"),
+        sub = format_args!("{:x?}", host.sub),
+        layout = format_args!("{:?}", host.layout.map(|l| l as i32)),
+        access = format_args!("{:x?}", host.access),
+        sync = format_args!("{:x?}", host.sync),
+        title = format_args!("{stated:x?}"),
+        "barriers: a barrier of a texture that message 1417 named"
+    );
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or
@@ -980,6 +1040,7 @@ impl Read {
         if compute {
             barrier = sanitize_texture_compute(barrier);
         }
+        note_named("title", &barrier, Some(r), 0);
         let final_layout = barrier.layout[1];
         self.textures.push(barrier);
         self.says.push((at, written_layout(final_layout)));
@@ -1210,6 +1271,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         count += 1;
     }
     if !textures.is_empty() {
+        for t in textures {
+            note_named("recorded", t, None, windows::core::Interface::as_raw(list7) as usize);
+        }
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
             NumBarriers: textures.len() as u32,

@@ -69,7 +69,8 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+// The parts of a dispatch written in parts (the layer's SPLIT, the same number).
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -401,8 +402,10 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts run 262,140 groups in x: the
+/// records of [`OVER`] reach 129,600 at a 3840x2160 scene (two parts held
+/// 131,070, with no room above that size).
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -738,5 +741,47 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clamp's shader writes as many parts as the layer executes.
+    #[test]
+    fn the_clamps_parts_are_the_layers() {
+        let line = SOURCE
+            .lines()
+            .find(|l| l.trim_start().starts_with("static const uint SPLIT"))
+            .expect("the shader's SPLIT");
+        let parts: u32 = line
+            .split('=')
+            .nth(1)
+            .and_then(|v| v.trim().trim_end_matches(';').trim().parse().ok())
+            .expect("a number");
+        assert_eq!(parts, SPLIT);
+    }
+
+    /// The parts hold the largest records of [`OVER`] at a 3840x2160 scene:
+    /// the final gather's 8 groups for each 16x16 tile, and a group for each
+    /// 8x8 tile of the resolves.
+    #[test]
+    fn the_parts_hold_the_listed_records_at_a_2160p_scene() {
+        let most = u64::from(SPLIT) * u64::from(PART);
+        assert_eq!(most, 262_140);
+        assert!(most >= 8 * (3840 / 16) * (2160 / 16));
+        assert!(most >= (3840 / 8) * (2160 / 8));
+        // Below the most groups the clamp lets one dispatch run (its GROUPS).
+        assert!(most <= 1 << 20);
+        assert_eq!(u64::from(SPLIT) * PART_BYTES, 48);
+    }
+
+    /// The lists are searched by halves.
+    #[test]
+    fn the_lists_of_programs_are_in_order() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]));
+        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(OVER.iter().all(|h| bounded(h).is_none()));
     }
 }

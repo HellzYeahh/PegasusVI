@@ -2502,7 +2502,115 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    Ok(Header { top: kind == 0, flags: host_flags(kind == 0, flags & 0x3F), count, descs })
+}
+
+/// D3D12's build flags `PREFER_FAST_TRACE`, `PREFER_FAST_BUILD` and `MINIMIZE_MEMORY`.
+const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+const MINIMIZE_MEMORY: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+
+/// How the host's build flags differ from the title's ([`host_flags`]): bit 0 the top levels
+/// prefer a fast trace, bit 1 the bottom levels do, bit 2 none minimizes memory.
+const HOST_TOPS_TRACE: u32 = 1;
+const HOST_BOTTOMS_TRACE: u32 = 2;
+const HOST_NO_MINIMIZE: u32 = 4;
+
+/// `PEGASUS_RT_BUILD`, for measuring: a comma list of `tops-trace`, `bottoms-trace` and
+/// `no-minimize` ([`host_flags`]); `title` or nothing is the title's flags as given.
+fn host_build() -> u32 {
+    static HOW: OnceLock<u32> = OnceLock::new();
+    *HOW.get_or_init(|| {
+        let text = pegasus_core::env::var("PEGASUS_RT_BUILD").unwrap_or_default();
+        let how = build_words(&text);
+        if how != 0 {
+            tracing::info!(how, %text, "host ray tracing: build flags other than the title's (PEGASUS_RT_BUILD)");
+        }
+        how
+    })
+}
+
+/// The bits of [`host_build`] a `PEGASUS_RT_BUILD` of `text` names.
+fn build_words(text: &str) -> u32 {
+    text.split(',').fold(0, |how, word| {
+        how | match word.trim().to_ascii_lowercase().as_str() {
+            "tops-trace" => HOST_TOPS_TRACE,
+            "bottoms-trace" => HOST_BOTTOMS_TRACE,
+            "no-minimize" => HOST_NO_MINIMIZE,
+            _ => 0,
+        }
+    })
+}
+
+/// The D3D12 build flags the host takes for the title's `flags` of a top or a bottom level:
+/// the title's, but where [`host_build`] says so. Every call of a structure (its prebuild,
+/// its build, its updates) comes through [`header`], so all of them get the same flags, as
+/// D3D12 wants of an update and its source, and the title's sizes are the host's.
+fn host_flags(top: bool, flags: u32) -> u32 {
+    flags_as(host_build(), top, flags)
+}
+
+/// [`host_flags`] for the bits `how`.
+fn flags_as(how: u32, top: bool, mut flags: u32) -> u32 {
+    let trace = how & if top { HOST_TOPS_TRACE } else { HOST_BOTTOMS_TRACE } != 0;
+    if trace && flags & PREFER_FAST_BUILD != 0 {
+        flags = (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+    }
+    if how & HOST_NO_MINIMIZE != 0 {
+        flags &= !MINIMIZE_MEMORY;
+    }
+    flags
+}
+
+/// `PEGASUS_RT_STATS=1`: about every ten seconds a line of the structures recorded since
+/// the last one, by level and D3D12 build flags (bit 0 ALLOW_UPDATE, 1 ALLOW_COMPACTION, 2
+/// PREFER_FAST_TRACE, 3 PREFER_FAST_BUILD, 4 MINIMIZE_MEMORY, 5 PERFORM_UPDATE): the calls,
+/// their instances (top) or geometries (bottom), the geometries flagged opaque, and the
+/// triangles. What the speed of every trace rests on.
+fn build_stats(jobs: &[Job]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| pegasus_core::env::var_os("PEGASUS_RT_STATS").is_some()) {
+        return;
+    }
+    type Row = [u64; 4];
+    static SEEN: Mutex<Option<(std::time::Instant, BTreeMap<(bool, u32), Row>, u64)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, rows, calls) = seen.get_or_insert_with(|| (std::time::Instant::now(), BTreeMap::new(), 0));
+    *calls += 1;
+    for job in jobs {
+        let row = rows.entry((job.top, job.flags)).or_default();
+        row[0] += 1;
+        if job.top {
+            row[1] += u64::from(job.count);
+            continue;
+        }
+        row[1] += job.geometries.len() as u64;
+        for g in &job.geometries {
+            row[2] += u64::from(g.Flags.0 & 1 != 0);
+            // SAFETY: every description here is one of triangles ([`describe`]).
+            let t = unsafe { g.Anonymous.Triangles };
+            row[3] += u64::from(if t.IndexCount > 0 { t.IndexCount } else { t.VertexCount } / 3);
+        }
+    }
+    let seconds = since.elapsed().as_secs_f64();
+    if seconds < 10.0 {
+        return;
+    }
+    let text: Vec<String> = rows
+        .iter()
+        .map(|((top, flags), r)| {
+            if *top {
+                format!("top {flags:#04x}: {} with {} instances", r[0], r[1])
+            } else {
+                format!("bottom {flags:#04x}: {} with {} geometries ({} opaque), {} triangles", r[0], r[1], r[2], r[3])
+            }
+        })
+        .collect();
+    tracing::info!(
+        "host ray tracing, structures recorded in {seconds:.1} s ({calls} calls; PEGASUS_RT_STATS): {}",
+        text.join("; ")
+    );
+    *seen = None;
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -2900,6 +3008,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    build_stats(&jobs);
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -4985,6 +5094,35 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod rt_triangles_tests {
+    /// The host's build flags are the title's unless `PEGASUS_RT_BUILD` names a change, and a
+    /// change is the same for a structure's build and its updates (bit 5).
+    #[test]
+    fn the_hosts_build_flags_are_the_titles_unless_a_run_asks() {
+        use super::{
+            HOST_BOTTOMS_TRACE, HOST_NO_MINIMIZE, HOST_TOPS_TRACE, MINIMIZE_MEMORY, PREFER_FAST_BUILD,
+            PREFER_FAST_TRACE, build_words, flags_as,
+        };
+        assert_eq!((PREFER_FAST_TRACE, PREFER_FAST_BUILD, MINIMIZE_MEMORY), (4, 8, 16));
+        for flags in 0..0x40 {
+            for top in [false, true] {
+                assert_eq!(flags_as(0, top, flags), flags);
+            }
+        }
+        assert_eq!(build_words(""), 0);
+        assert_eq!(build_words("title"), 0);
+        assert_eq!(build_words(" Tops-Trace , no-minimize"), HOST_TOPS_TRACE | HOST_NO_MINIMIZE);
+        assert_eq!(build_words("bottoms-trace"), HOST_BOTTOMS_TRACE);
+        // A fast build becomes a fast trace for the level asked, never both, and an update
+        // (0x20) of it gets its source's flags.
+        assert_eq!(flags_as(HOST_BOTTOMS_TRACE, false, 0x09), 0x05);
+        assert_eq!(flags_as(HOST_BOTTOMS_TRACE, false, 0x29), 0x25);
+        assert_eq!(flags_as(HOST_BOTTOMS_TRACE, true, 0x09), 0x09);
+        assert_eq!(flags_as(HOST_TOPS_TRACE, true, 0x08), 0x04);
+        assert_eq!(flags_as(HOST_TOPS_TRACE, false, 0x08), 0x08);
+        assert_eq!(flags_as(HOST_NO_MINIMIZE, false, 0x14), 0x04);
+        assert_eq!(flags_as(HOST_TOPS_TRACE | HOST_BOTTOMS_TRACE, true, 0x04), 0x04);
+    }
+
     #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
         use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};

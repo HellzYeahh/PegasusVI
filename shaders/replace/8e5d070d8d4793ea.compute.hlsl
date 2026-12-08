@@ -153,7 +153,12 @@ RWByteAddressBuffer rt_instances1 : register(u249, space1);
 // The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 site 2, 2 sites 3 and 4, 3 sites 5
 // and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
 // length 0; dword 12 lanes at the facing test, 13 lanes passing it.
+// Only with RT_COUNTS defined (the folder's `counts/` build, PEGASUS_RT_COUNTS=1): the buffer is in system
+// memory the CPU maps, and an atomic there crosses the bus. With them in, this program's card time was
+// 22 ms a frame for a million rays; without, 0.3 ms (README "Ray tracing").
+#ifdef RT_COUNTS
 RWByteAddressBuffer rt_counts : register(u252, space1);
+#endif
 #define RT_NONE 4294967295u
 #define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
@@ -170,15 +175,17 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// Adds the active lanes where `lanes` holds to counter `i`, once a wave (with RT_COUNTS; nothing without).
 void rt_count(uint i, bool lanes)
 {
+#ifdef RT_COUNTS
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 cbuffer _63_65 : register(b0, space0)
 {

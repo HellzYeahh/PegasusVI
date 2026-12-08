@@ -10135,6 +10135,15 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12 debug layer: {text}");
+                    // "... SYNC_NONE as SyncAfter in the same ExecuteCommandLists scope": the
+                    // texture's barriers are logged from here on, to read the sequence.
+                    if m.ID.0 == 1417
+                        && let Some(at) = text.find("Resource 0x")
+                        && let Some(hex) = text[at + 11..].split(':').next()
+                        && let Ok(resource) = usize::from_str_radix(hex.trim(), 16)
+                    {
+                        crate::barriers::named_by_debug_layer(resource);
+                    }
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }

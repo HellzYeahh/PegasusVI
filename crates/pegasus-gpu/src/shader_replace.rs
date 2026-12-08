@@ -152,6 +152,27 @@ struct File {
     /// Sidecar build with `FULL_RT` defined (`full-rt/` beside the file), used
     /// in its place while Full RT is on (`crate::fullrt`).
     full_rt: Option<Box<File>>,
+    /// Sidecar build with `RT_COUNTS` defined (`counts/` beside the file): the
+    /// same program, counting lanes at its position reads ([`counting`]).
+    counts: Option<Box<File>>,
+}
+
+/// `PEGASUS_RT_COUNTS=1`: the replacements that have a counting build
+/// (`counts/` in the folder) run it, so the diagnostics report's position
+/// counters are live. Off unless asked for: the counters are a buffer in
+/// system memory the CPU maps (`crate::rt`), where every atomic of a shader
+/// crosses the bus. With them compiled into the plain build, the
+/// reflections' V-buffer trace took 22 ms of card time a frame for a million
+/// rays against 0.3 ms without.
+fn counting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pegasus_core::env::var("PEGASUS_RT_COUNTS").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        if on {
+            tracing::info!("shader replacements: the counting builds are used (PEGASUS_RT_COUNTS); their traces are slow");
+        }
+        on
+    })
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -344,6 +365,9 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         if let Some(full) = load_variant(&dir.join("full-rt").join(&fname), file, "Full RT", refused) {
             file.full_rt = Some(Box::new(full));
         }
+        if let Some(counts) = load_variant(&dir.join("counts").join(&fname), file, "counting", refused) {
+            file.counts = Some(Box::new(counts));
+        }
     }
 }
 
@@ -492,6 +516,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         od: None,
         full_rt: None,
+        counts: None,
     };
     Ok(((hash, stage), file))
 }
@@ -699,6 +724,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             crate::fullrt::twinned();
             full
         }
+        _ => base,
+    };
+    // For a run that asks for the position counters, the file's counting build.
+    let base = match base.counts.as_deref() {
+        Some(counts) if counting() => counts,
         _ => base,
     };
     let od_variant = base.od.as_deref();
@@ -1002,5 +1032,51 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    /// No replacement's plain build touches the counters (`u252`, a buffer
+    /// in system memory the CPU maps: an atomic there crosses the bus, and
+    /// with them in, the reflections' trace took 22 ms a frame against
+    /// 0.3 ms). In the sources every line that names the buffer stands
+    /// inside `#ifdef RT_COUNTS`, which only the `counts/` build defines.
+    #[test]
+    fn no_replacement_names_the_counters_outside_its_counting_build() {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut files = 0;
+        let mut guarded = 0;
+        for entry in std::fs::read_dir(&sources).expect("the replacements' sources") {
+            let path = entry.expect("an entry").path();
+            if !matches!(path.extension().and_then(|e| e.to_str()), Some("hlsl" | "hlsli")) {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).expect("a source");
+            // The depth of `#if` blocks that began with `#ifdef RT_COUNTS`, and of all of them.
+            let (mut counting, mut depth): (Vec<usize>, usize) = (Vec::new(), 0);
+            for (n, line) in text.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("#if") {
+                    depth += 1;
+                    if code.split_whitespace().eq(["#ifdef", "RT_COUNTS"]) {
+                        counting.push(depth);
+                    }
+                } else if code.starts_with("#endif") {
+                    if counting.last() == Some(&depth) {
+                        counting.pop();
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                if code.starts_with("//") {
+                    continue;
+                }
+                if code.contains("register(u252, space1)") || code.contains("rt_counts.") {
+                    assert!(!counting.is_empty(), "{}:{}: the counters outside #ifdef RT_COUNTS", path.display(), n + 1);
+                    guarded += 1;
+                }
+            }
+        }
+        assert!(files > 80, "{files} sources read");
+        // Six programs, each with the buffer and one atomic.
+        assert_eq!(guarded, 12);
     }
 }

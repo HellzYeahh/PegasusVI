@@ -22,23 +22,34 @@
 //!   pixels by its share of the tile's lighting. Under Full RT a word of it
 //!   is replaced before it is translated: every traced local light gets a
 //!   ray a pixel.
+//! - **The reflections' ray budget lifted** (`budget`; the translator's
+//!   other rules for Full RT). The title's ray budget leaves out wanted
+//!   reflection rays where a frame wants more than the console's budget:
+//!   with the trace at half the output's size (global illumination up to
+//!   `high`) an eighth to a third of the glass's indoors and under a
+//!   hundredth elsewhere, with the trace as large as the output (`ultra`)
+//!   three of four of every kind. With the part no ray is left out for it.
+//!   It was out of Full RT's own parts while the reflections' trace took
+//!   22 ms of card time a frame with it; that time was our replacement's
+//!   lane counters, not the rays (`shaders/replace` README, "The hit
+//!   triangle's positions"), and without them the trace takes 0.3 ms with
+//!   the part at `ultra` and 0.2 ms without.
 //! - **Its dials** ([`DIALS`]). The title's ray tracing quality settings at
 //!   their top values, put into its settings block over whatever the
 //!   settings file holds (which is left as it is: off gives them back).
+//!   `global_illumination_quality` is **not** one of them: at its top value
+//!   the title traces reflections and screen probes as large as the output,
+//!   a size its temporal filters were not made for (the console never
+//!   selects it), and every moving edge leaves a trail on what is beside
+//!   it. Measured in a pan across a glass door: with the dial at `ultra`
+//!   blocks of the glass's colour on the frame beside it and dark bands
+//!   behind every edge, with or without the ray budget; with it at `high`
+//!   and every other part on, the picture of the title's own settings. The
+//!   dial stays the user's.
 //!
-//! Not among them, though the code for each is here and a run can name it
-//! in `PEGASUS_FULL_RT_PARTS`:
+//! Not among them, though its code is here and a run can name it in
+//! `PEGASUS_FULL_RT_PARTS`:
 //!
-//! - **The reflections' ray budget lifted** (`budget`; the translator's
-//!   other rules for Full RT). The title's ray budget leaves out up to
-//!   three of four wanted reflection rays where a frame wants more than the
-//!   console's budget; with the part no ray is left out for it. Measured on
-//!   the sunset deck at a 2560x1440 scene: 4.4 times the rays traced, the
-//!   trace's card time from 6 to 22 ms a frame, 27.1 frames a second down
-//!   to 18.4, and in stills and behind a camera cut a picture not told from
-//!   the one without it (the title fills the texels it leaves out from four
-//!   rotating frames). `PEGASUS_FULL_RT_PARTS=shadows,dials,local,budget`
-//!   is Full RT with it.
 //! - **The reflections' ray pre-pass without its screen-space march**
 //!   (`reflections`; [`twin`]). The title ships that pre-pass twice for
 //!   each kind of surface on one binding interface, and the marching build
@@ -108,7 +119,6 @@ pub const DIALS: &[(&str, f64)] = &[
     ("rt_dynamic_shadows", 1.0),
     ("reflection_quality", 3.0),
     ("mirror_quality", 3.0),
-    ("global_illumination_quality", 3.0),
     ("bvh_quality", 3.0),
 ];
 
@@ -137,11 +147,10 @@ const TWINS: &[(&str, &str)] = &[
 /// The parts of Full RT, as `PEGASUS_FULL_RT_PARTS` names them.
 const PARTS: [&str; 5] = ["reflections", "shadows", "dials", "budget", "local"];
 
-/// The parts Full RT is made of when none is named: `shadows`, `dials` and
-/// `local`. Not the reflections' ray budget (by far the costliest part, with
-/// no gain seen in a picture) and not the pre-passes' twins (which lose the
-/// water its far reflections): see the module's text.
-const DEFAULT_PARTS: [bool; 5] = [false, true, true, false, true];
+/// The parts Full RT is made of when none is named: `shadows`, `dials`,
+/// `budget` and `local`. Not the pre-passes' twins (which lose the water its
+/// far reflections): see the module's text.
+const DEFAULT_PARTS: [bool; 5] = [false, true, true, true, true];
 
 /// The bits of the translator's Full RT rules (`pegasus_shader`
 /// `emit/by_hash/code_full_rt.rs`) for the parts `budget` (the reflections'
@@ -158,11 +167,11 @@ fn chosen(text: &str) -> [bool; 5] {
 }
 
 /// `PEGASUS_FULL_RT_PARTS`, to run Full RT with other parts than its own
-/// three: a comma list of `shadows` (our replacement programs' builds for
+/// four: a comma list of `shadows` (our replacement programs' builds for
 /// Full RT), `dials`, `local` and `budget` (the translator's rules for Full
 /// RT), and `reflections` (the pre-passes' twins). The list is the whole
-/// set: `shadows,dials,local,budget` is Full RT with the reflections' ray
-/// budget lifted as well, `dials` the dials alone.
+/// set: `shadows,dials,local` is Full RT with the title's reflection ray
+/// budget left as it is, `dials` the dials alone.
 fn parts() -> [bool; 5] {
     static CHOSEN: OnceLock<[bool; 5]> = OnceLock::new();
     *CHOSEN.get_or_init(|| chosen(&pegasus_core::env::var("PEGASUS_FULL_RT_PARTS").unwrap_or_default()))
@@ -240,18 +249,28 @@ mod tests {
     }
 
     #[test]
-    fn the_ray_budget_and_the_pre_pass_twins_are_not_part_of_full_rt_unless_named() {
+    fn the_pre_pass_twins_are_not_part_of_full_rt_unless_named_and_the_ray_budget_is() {
         assert_eq!(PARTS, ["reflections", "shadows", "dials", "budget", "local"]);
-        assert_eq!(DEFAULT_PARTS, [false, true, true, false, true]);
+        assert_eq!(DEFAULT_PARTS, [false, true, true, true, true]);
         for text in ["", " ", "none of them", ","] {
             assert_eq!(chosen(text), DEFAULT_PARTS, "{text:?}");
         }
-        // The list is the whole set: Full RT with the ray budget lifted names all four.
-        assert_eq!(chosen("shadows,dials,local,budget"), [false, true, true, true, true]);
+        // The list is the whole set: Full RT's own parts named are Full RT's own.
+        assert_eq!(chosen("shadows,dials,local,budget"), DEFAULT_PARTS);
+        // A run can still leave the ray budget as the title has it, or take a part alone.
+        assert_eq!(chosen("shadows,dials,local"), [false, true, true, false, true]);
         assert_eq!(chosen(" Budget "), [false, false, false, true, false]);
         assert_eq!(chosen("reflections,dials"), [true, false, true, false, false]);
-        // The budget's rules are still the translator's to apply for a run that names the part.
+        // The budget's and the local lights' rules are the translator's to apply for their parts.
         assert!(RULES.contains(&(3, 1)) && RULES.contains(&(4, 2)));
+    }
+
+    /// The dial that sizes the traces as large as the output is the user's: the title's
+    /// temporal filters leave trails behind moving edges at that size (the module's text).
+    #[test]
+    fn full_rt_does_not_hold_the_global_illumination_dial() {
+        assert!(DIALS.iter().all(|(key, _)| *key != "global_illumination_quality"));
+        assert_eq!(DIALS.len(), 7);
     }
 
     #[test]
