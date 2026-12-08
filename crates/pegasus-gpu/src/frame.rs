@@ -106,15 +106,6 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// The clock's interval now (zero when uncapped; a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    if is_uncapped() {
-        Duration::ZERO
-    } else {
-        clock().as_ref().map_or(SIXTIETH, |c| c.interval)
-    }
-}
-
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -141,10 +132,15 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+/// let the next one end on the same tick), how long until it, and the clock's
+/// interval.
+fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     if is_uncapped() {
-        return (last(kind).load(Ordering::Relaxed) + 1, Duration::ZERO);
+        return (
+            last(kind).load(Ordering::Relaxed) + 1,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
     }
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
@@ -153,13 +149,15 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = c.interval;
+    let interval_ns = interval.as_nanos().max(1);
     let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
+        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let at = u128::from(tick - c.first) * interval_ns;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        interval,
     )
 }
 
@@ -178,10 +176,10 @@ pub(crate) extern "system" fn wait(
     pegasus_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -267,8 +265,8 @@ mod tests {
     fn uncapped_mode_returns_zero_wait_and_advances_ticks() {
         set_uncapped(true);
         assert!(is_uncapped());
-        assert_eq!(clock_interval(), Duration::ZERO);
-        let (tick, wait_dur) = next_tick(0);
+        let (tick, wait_dur, interval) = next_tick(0);
+        assert_eq!(interval, Duration::ZERO);
         assert!(tick >= 1);
         assert_eq!(wait_dur, Duration::ZERO);
         set_uncapped(false);

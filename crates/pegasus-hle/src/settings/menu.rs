@@ -142,6 +142,61 @@ struct RebindState {
     started_by_mouse: bool,
 }
 
+/// Safety cap for post-close input swallowing so a stuck key or held chord can
+/// never wedge title input permanently (#1254).
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// Post-close swallow state: tracks only the specific menu actions, digital pad
+/// buttons, and keyboard virtual keys that were held at the moment the `F1`
+/// menu closed, ignoring analog stick drift and unrelated inputs, bounded by
+/// [`SWALLOW_MAX`].
+#[derive(Clone, Debug)]
+pub(crate) struct Swallow {
+    actions: u32,
+    pad_buttons: u32,
+    vks: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Swallow {
+    pub(crate) fn start(actions: u32, pad_buttons: u32, vks: &[u8], now: Instant) -> Self {
+        Self {
+            actions,
+            pad_buttons,
+            vks: vks.to_vec(),
+            deadline: now + SWALLOW_MAX,
+        }
+    }
+
+    pub(crate) fn active(&self, actions: u32, pad_buttons: u32, vks: &[u8], now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        (actions & self.actions) != 0
+            || (pad_buttons & self.pad_buttons) != 0
+            || vks.iter().any(|vk| self.vks.contains(vk))
+    }
+}
+
+/// Advances the post-close swallow window by one poll. Returns `(swallow_title, expired)`.
+fn post_close_step(
+    swallow: &mut Option<Swallow>,
+    held: u32,
+    pad_buttons: u32,
+    raw_vks: &[u8],
+    now: Instant,
+) -> (bool, bool) {
+    let Some(sw) = swallow.as_ref() else {
+        return (false, false);
+    };
+    if sw.active(held, pad_buttons, raw_vks, now) {
+        return (true, false);
+    }
+    let expired = now >= sw.deadline;
+    *swallow = None;
+    (false, expired)
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -160,8 +215,10 @@ pub(super) struct Menu {
     rebind: Option<RebindState>,
     rebind_swallow: bool,
     held: u32,
+    last_pad_buttons: u32,
+    last_vks: Vec<u8>,
     repeat: Option<(u32, Instant)>,
-    swallow: bool,
+    swallow: Option<Swallow>,
     note: Option<String>,
 }
 
@@ -581,7 +638,7 @@ fn clear_rebind(s: &mut State, control_idx: usize) {
 
 fn open_menu(s: &mut State) {
     s.menu.open = true;
-    s.menu.swallow = false;
+    s.menu.swallow = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = false;
     s.menu.dragging_scrollbar = false;
@@ -605,7 +662,12 @@ fn close_menu(s: &mut State) {
     s.menu.restart_hovered = false;
     s.menu.footer_close_hovered = false;
     s.menu.dragging_scrollbar = false;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Swallow::start(
+        s.menu.held,
+        s.menu.last_pad_buttons,
+        &s.menu.last_vks,
+        Instant::now(),
+    ));
     mouse::set_capturing_rebind(false, false);
     CURSOR_HAND.store(false, Ordering::Relaxed);
     MENU_OPEN.store(false, Ordering::Release);
@@ -711,19 +773,34 @@ fn finish_save_and_restart(snapshot: (std::path::PathBuf, String)) {
 
 /// Polled keyboard + gamepad input handler (backwards-compatible wrapper with no raw VKs).
 pub fn input(held: u32, anything: bool) -> bool {
-    input_with_keys(held, anything, &[])
+    input_with_state(held, if anything { held.max(1) } else { 0 }, &[])
 }
 
-/// Polled keyboard + gamepad input handler from `gameinput`, also carrying raw keyboard VKs
-/// for live in-game key rebinding on `F1 -> Controls`. Returns `true` while title input must
-/// be swallowed.
+/// Polled keyboard + gamepad input handler carrying raw keyboard VKs.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    let pad_buttons = if anything && raw_vks.is_empty() {
+        held.max(1)
+    } else {
+        0
+    };
+    input_with_state(held, pad_buttons, raw_vks)
+}
+
+/// Polled keyboard + gamepad input handler from `gameinput`, carrying digital
+/// gamepad buttons (excluding analog stick drift) and raw keyboard VKs for
+/// live in-game key rebinding on `F1 -> Controls`. Returns `true` while title
+/// input must be swallowed.
+pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mut restart = None;
     {
         let mut guard = state();
         let Some(s) = guard.as_mut() else {
             return false;
         };
+
+        s.menu.last_pad_buttons = pad_buttons;
+        s.menu.last_vks.clear();
+        s.menu.last_vks.extend_from_slice(raw_vks);
 
         // Active live key/mouse rebind capture intercepts all raw keys and mouse buttons.
         if s.menu.open
@@ -777,11 +854,17 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             return true;
         }
         if !s.menu.open {
-            if s.menu.swallow && anything {
-                return true;
+            let (swallowing, expired) = post_close_step(
+                &mut s.menu.swallow,
+                held,
+                pad_buttons,
+                raw_vks,
+                Instant::now(),
+            );
+            if expired {
+                tracing::debug!("settings menu: post-close input swallow hit 2s safety cap");
             }
-            s.menu.swallow = false;
-            return false;
+            return swallowing;
         }
         let now = Instant::now();
         let mut act = pressed;
@@ -2462,5 +2545,28 @@ mod tests {
         *state() = None;
         clear_overlay_flags();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn post_close_swallow_clears_on_release_ignores_unrelated_and_caps_at_2s() {
+        let t0 = Instant::now();
+        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x70], t0));
+        assert_eq!(
+            post_close_step(&mut sw, TOGGLE, 0x3, &[0x70], t0 + Duration::from_millis(50)),
+            (true, false)
+        );
+        // Unrelated key/button does not keep swallow active once closing inputs release.
+        assert_eq!(
+            post_close_step(&mut sw, 0, 0x4, &[b'W'], t0 + Duration::from_millis(80)),
+            (false, false)
+        );
+        assert!(sw.is_none());
+        // Stuck closing input expires cleanly at SWALLOW_MAX.
+        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x70], t0));
+        assert_eq!(
+            post_close_step(&mut stuck, TOGGLE, 0, &[0x70], t0 + SWALLOW_MAX),
+            (false, true)
+        );
+        assert!(stuck.is_none());
     }
 }

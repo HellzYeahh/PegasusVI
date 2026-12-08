@@ -190,6 +190,34 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
 fn view_stride(view: &View) -> Option<u32> {
+    let (stride, raw, format) = view_elements(view)?;
+    Some(if stride > 0 {
+        stride
+    } else if raw {
+        1
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+    })
+}
+
+/// What else the table of strides says of a typed buffer view of an integer
+/// format (`pegasus_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
+/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
+/// 9a6c829d6.)
+fn view_kind(view: &View) -> u32 {
+    use pegasus_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match view_elements(view) {
+        // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
+        // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
+        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
+        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// A buffer view's structure stride, whether it is raw, and its format;
+/// `None` if `view` is not a buffer view.
+fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -200,23 +228,16 @@ fn view_stride(view: &View) -> Option<u32> {
         _ => return None,
     };
     // SAFETY: buffer views' union members.
-    let (stride, raw, format) = unsafe {
+    Some(unsafe {
         if unordered {
             let d = uav_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         } else {
             let d = srv_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         }
-    };
-    Some(if stride > 0 {
-        stride
-    } else if raw {
-        1
-    } else {
-        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes as u32)
     })
 }
 
@@ -1300,7 +1321,11 @@ impl HostHeap {
         }
         let opt = crate::perf_flags::opt_view_mirror();
         let stride = view.and_then(view_stride);
-        let stride_val = stride.unwrap_or(0);
+        // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
+        // view is a typed one of an integer format (its d16 accesses move
+        // bits); readers of the stride mask them off.
+        let kind = view.map_or(0, view_kind);
+        let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < pegasus_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -1357,25 +1382,12 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        });
+        for old in old {
+            crate::host::retire(old);
         }
     }
 
@@ -1890,8 +1902,10 @@ impl HostHeap {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
-                // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), 0))
+                // (`crate::rt`, programs that pick it from the heap), its
+                // shift the mark those programs trace only a slot with.
+                crate::rt::show(handle, title, self.cpu(index))
+                    .map(|k| (Some(k), pegasus_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
@@ -3659,32 +3673,6 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
-/// A buffer view's structure stride, whether it is raw, and its format;
-/// `None` if `view` is not a buffer view.
-fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
-    const BUFFER: u32 = 1;
-    let (words, unordered): (&[u32; 10], bool) = match view {
-        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
-        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
-        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
-            (d[..10].try_into().ok()?, *unordered)
-        }
-        _ => return None,
-    };
-    // SAFETY: buffer views' union members.
-    Some(unsafe {
-        if unordered {
-            let d = uav_desc(words);
-            let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
-        } else {
-            let d = srv_desc(words);
-            let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
-        }
-    })
-}
-
 /// Whether the null unordered buffer view standing for `view` is raw: it is
 /// unless `view` is typed (a format, no stride, not raw). Raw and
 /// structured views are made raw on the host (`buffer_uav`) and translated
@@ -3837,6 +3825,49 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
+/// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
+/// and returns what they kept, for the caller to retire; `given` is told,
+/// under `next`'s lock, how many of them were taken.
+///
+/// A list's slots keep nothing (the list holds what they show): what
+/// another user of the slots kept goes here, not when the slot is next
+/// written. It is taken while the slots still read taken and `next` is
+/// held: once they read free, another taker may get them and keep its own
+/// resources there, which a later take here would retire from under it.
+/// Only slots that were taken are emptied.
+fn give_back<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    kept: &[Mutex<Option<T>>],
+    base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n).min(dynamic) as usize;
+    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+        let mut count = 0;
+        for (i, taken) in slots.iter_mut().enumerate() {
+            if !*taken {
+                continue;
+            }
+            count += 1;
+            let index = (base as usize).saturating_add(at as usize + i);
+            if let Some(slot) = kept.get(index)
+                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                old.push(resource);
+            }
+            *taken = false;
+        }
+        given(count);
+    }
+    drop(guard);
+    old
+}
+
 #[cfg(test)]
 mod null_uav_tests {
     use super::*;
@@ -3888,5 +3919,106 @@ mod null_uav_tests {
         assert_eq!(null_kind_buf_uav(&bare), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
+    }
+
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().1[0] = true;
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            loop {
+                let mut guard = next.lock().unwrap();
+                if !guard.1[0] {
+                    guard.1[0] = true;
+                    break;
+                }
+                drop(guard);
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went exactly once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
+
+    /// Typed buffer views of integer formats are marked in the table of
+    /// strides; float, normalized, raw and structured ones are not, and the
+    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    #[test]
+    fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
+        use pegasus_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
+        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
+        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
+        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
+        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
+        assert_eq!(view_stride(&srv(12)), Some(8));
+        // What a shader reads of the stride.
+        let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
+        assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
+        assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
     }
 }

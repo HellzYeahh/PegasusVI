@@ -313,6 +313,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -366,6 +367,7 @@ dependencies = [
  "pegasus-pe",
  "pegasus-tracy",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]

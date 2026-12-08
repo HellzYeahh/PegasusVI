@@ -29,9 +29,11 @@ use pegasus_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, 
 
 pub use menu::{
     BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, cursor_is_hand,
-    input, input_with_keys, is_open, on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel,
-    on_right_click,
+    input, input_with_keys, input_with_state, is_open, on_mouse_down, on_mouse_move, on_mouse_up,
+    on_mouse_wheel, on_right_click,
 };
+#[cfg(test)]
+pub(crate) use menu::{SWALLOW_MAX, Swallow};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -1047,6 +1049,12 @@ pub fn load(path: PathBuf) {
     };
     menu::maybe_auto_open(&mut st);
     *state() = Some(st);
+    #[cfg(windows)]
+    {
+        pegasus_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_window_message,
+        ));
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

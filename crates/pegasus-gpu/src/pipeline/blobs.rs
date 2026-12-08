@@ -67,6 +67,12 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
 fn entries() -> Option<PathBuf> {
+    entries_dir().map(Path::to_path_buf)
+}
+
+/// The folder this run's blobs are kept in (`blobs`, `blobs-pix`, or
+/// `blobs-<vkd3d_host>`): `None` without a cache folder.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
     Some(
@@ -80,7 +86,7 @@ fn entries() -> Option<PathBuf> {
                     dir.join("blobs")
                 }
             })
-            .clone(),
+            .as_path(),
     )
 }
 
@@ -149,6 +155,11 @@ pub(crate) fn save_created() {
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
+    }
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
     }
 }
 
@@ -303,6 +314,16 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The name of the pipeline [`pipeline`] was last asked for on this
+    /// thread ([`take_last_name`]).
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name on disk of the pipeline [`pipeline`] was last asked for on this
+/// thread, made, loaded or passed over, taken (so `None` until it is asked
+/// for another): what `super::manifest` keeps against a title pipeline's key.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -327,7 +348,7 @@ pub(crate) fn passed_over() -> bool {
 
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
+pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
@@ -458,9 +479,9 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -590,7 +611,7 @@ fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("pegasus-pipeline-blobs".into()).spawn(move || {
             // Below the title's threads and ours that it waits for.
             // SAFETY: a plain call on our own thread.
             unsafe {
@@ -682,6 +703,12 @@ pub(crate) fn save_soon() {
 /// Entries queued for the blob writer thread and not yet on disk.
 pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
+}
+
+/// The most entries given to the writer and not written yet at once, since
+/// the start.
+pub(crate) fn queue_peak() -> u64 {
+    COUNTS.queue_peak.load(Relaxed)
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

@@ -182,6 +182,20 @@ pub fn dials() -> bool {
     on() && parts()[2]
 }
 
+/// The Full RT flags that change shader translations or replacements
+/// (whether on, and each part bit), for the pipeline warm manifest identity.
+pub(crate) fn identity_bytes() -> [u8; 6] {
+    let p = parts();
+    [
+        u8::from(on()),
+        u8::from(p[0]),
+        u8::from(p[1]),
+        u8::from(p[2]),
+        u8::from(p[3]),
+        u8::from(p[4]),
+    ]
+}
+
 /// The twin of the compute program `hash` under Full RT, if it has one and
 /// Full RT is on.
 pub(crate) fn twin(hash: &str, stage: &str) -> Option<&'static str> {

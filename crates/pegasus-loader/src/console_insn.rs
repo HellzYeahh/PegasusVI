@@ -810,6 +810,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
         let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
+            #[allow(deprecated)]
             let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
             VirtualProtect(word as *const _, 8, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);

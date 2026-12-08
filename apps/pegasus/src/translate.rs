@@ -182,6 +182,11 @@ pub fn run(
     if let Some(n) = pegasus_core::env::var("PEGASUS_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         pegasus_shader::emit::set_host_max_wave(n);
     }
+    let nvidia = std::env::var("PEGASUS_HOST_NVIDIA").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    });
+    pegasus_shader::emit::set_host_nvidia(nvidia);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

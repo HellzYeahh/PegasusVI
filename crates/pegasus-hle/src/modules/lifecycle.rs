@@ -150,6 +150,10 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
+    #[cfg(windows)]
+    {
+        pegasus_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+    }
     if hwnd.is_null() {
         return;
     }
@@ -307,6 +311,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Release any stiff DualSense triggers and stop pad rumble before terminating.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     pegasus_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

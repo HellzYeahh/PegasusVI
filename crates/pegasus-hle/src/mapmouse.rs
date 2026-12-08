@@ -11,6 +11,11 @@
 //! - scroll wheel zooms around the cursor (`PEGASUS_MAP_WHEEL_INVERT=1` inverts);
 //!   in an interior view, wheel down returns to the world map;
 //! - middle click presses X, right click presses B (back), side buttons LB / RB.
+//!
+//! `PEGASUS_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
+//! cursor shows, moving the mouse does nothing on the map, the map is moved
+//! with the keys, and each wheel notch zooms as a trigger press does. The
+//! buttons keep their pad buttons, as in play (LMB / RMB: the triggers).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -86,6 +91,36 @@ fn var_is(name: &str, value: &str) -> bool {
     pegasus_core::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
+/// What the mouse does on the world map (`PEGASUS_MAP_MOUSE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapMouse {
+    /// `0`: nothing; the map is left to the keys.
+    Off,
+    /// `wheel`: only the wheel, which zooms as the triggers do. The mouse stays
+    /// captured (no cursor), its buttons press what they press in play, and
+    /// the map is moved with the keys.
+    Wheel,
+    /// Anything else: cursor, click, drag and wheel.
+    Full,
+}
+
+fn map_mouse(value: Option<&str>) -> MapMouse {
+    match value.map(str::trim) {
+        Some("0") => MapMouse::Off,
+        Some(v) if v.eq_ignore_ascii_case("wheel") => MapMouse::Wheel,
+        _ => MapMouse::Full,
+    }
+}
+
+static MODE: LazyLock<MapMouse> =
+    LazyLock::new(|| map_mouse(pegasus_core::env::var("PEGASUS_MAP_MOUSE").ok().as_deref()));
+/// Whether the map takes only the wheel (`PEGASUS_MAP_MOUSE=wheel`): the mouse
+/// is not let go when the map opens.
+pub(crate) fn wheel_only() -> bool {
+    ENABLED.load(Ordering::Relaxed) && *MODE == MapMouse::Wheel
+}
+/// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
+const TOUCHPAD_MAP_PX: f32 = 1280.0;
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("PEGASUS_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("PEGASUS_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -522,7 +557,9 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
 
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !ENABLED.load(Ordering::Relaxed) || !ptr_ok(rax) || (rax & 0x0f) != 0 {
+    let cam_active = ENABLED.load(Ordering::Relaxed)
+        || crate::modules::gameinput::playstation_touchpad_map_enabled();
+    if base == 0 || !cam_active || !ptr_ok(rax) || (rax & 0x0f) != 0 {
         let _ = take_map_inputs();
         return;
     }
@@ -770,9 +807,66 @@ fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     }
 }
 
+fn accumulate_touchpad_drag(slot: &mut Option<DragStep>, dnx: f32, dny: f32) {
+    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+        return;
+    }
+    let dx_px = (dnx * TOUCHPAD_MAP_PX).round() as i32;
+    let dy_px = (dny * TOUCHPAD_MAP_PX).round() as i32;
+    match slot.as_mut() {
+        Some(s) => {
+            s.cur_norm[0] = (s.cur_norm[0] + dnx).clamp(0.05, 0.95);
+            s.cur_norm[1] = (s.cur_norm[1] + dny).clamp(0.15, 0.95);
+            s.dx_px = s.dx_px.saturating_add(dx_px);
+            s.dy_px = s.dy_px.saturating_add(dy_px);
+        }
+        None => {
+            *slot = Some(DragStep {
+                prev_norm: [0.5, 0.5],
+                cur_norm: [(0.5 + dnx).clamp(0.05, 0.95), (0.5 + dny).clamp(0.15, 0.95)],
+                dx_px,
+                dy_px,
+            });
+        }
+    }
+}
+
+/// Queues a PlayStation capacitive touchpad pan delta (in normalized viewport
+/// units) for the active world map camera.
+pub(crate) fn on_touchpad_drag(dnx: f32, dny: f32) {
+    if BASE.load(Ordering::Acquire) == 0 || !map_is_open() {
+        return;
+    }
+    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+        return;
+    }
+    // Keep the centered gamepad reticle active instead of a stale mouse corner.
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    accumulate_touchpad_drag(&mut lock(&DRAG_STEP), dnx, dny);
+}
+
+/// Queues a PlayStation capacitive touchpad pinch-zoom delta (in `WM_MOUSEWHEEL`
+/// units, 120 = 1 notch) pivoted around screen center on the active world map.
+pub(crate) fn on_touchpad_zoom(delta: i32) {
+    if BASE.load(Ordering::Acquire) == 0 || delta == 0 || !map_is_open() {
+        return;
+    }
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    if ZOOM_OK.load(Ordering::Relaxed) {
+        WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
 /// Processes window mouse messages on the window thread while the map is open.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if BASE.load(Ordering::Relaxed) == 0 || !ENABLED.load(Ordering::Relaxed) {
+    if BASE.load(Ordering::Relaxed) == 0
+        || !ENABLED.load(Ordering::Relaxed)
+        || *MODE == MapMouse::Off
+    {
         return;
     }
     let mut ui = lock(&UI);
@@ -842,16 +936,38 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             _ => {}
         },
         wm::WM_MOUSEWHEEL => {
-            let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
-            let delta = if *WHEEL_INVERT { -delta } else { delta };
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-            if ZOOM_OK.load(Ordering::Relaxed) {
+            let delta = wheel_delta(wparam, *WHEEL_INVERT);
+            let wheel_only = *MODE == MapMouse::Wheel;
+            if !wheel_only {
+                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            }
+            if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if delta != 0 {
-                ui.push(if delta > 0 { Press::RightTrigger } else { Press::LeftTrigger }, now);
+            } else if let Some(press) = wheel_press(delta) {
+                // No zoom call, or no cursor to zoom around (wheel only): the
+                // triggers zoom.
+                ui.push(press, now);
             }
         }
         _ => {}
+    }
+}
+
+/// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
+/// positive), the other way round with `invert` (`PEGASUS_MAP_WHEEL_INVERT=1`).
+fn wheel_delta(wparam: usize, invert: bool) -> i32 {
+    let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
+    if invert { -delta } else { delta }
+}
+
+/// The trigger a wheel turn presses where the wheel zooms by presses (no zoom
+/// call, or `PEGASUS_MAP_MOUSE=wheel`): the right one (in) up, the left one
+/// (out) down; one press a message, however many notches it holds.
+fn wheel_press(delta: i32) -> Option<Press> {
+    match delta.signum() {
+        1 => Some(Press::RightTrigger),
+        -1 => Some(Press::LeftTrigger),
+        _ => None,
     }
 }
 
@@ -868,7 +984,10 @@ pub(crate) fn on_focus_lost() {
 /// Returns active map click pulses for one pad poll.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if BASE.load(Ordering::Relaxed) == 0 || !ENABLED.load(Ordering::Relaxed) {
+    if BASE.load(Ordering::Relaxed) == 0
+        || !ENABLED.load(Ordering::Relaxed)
+        || *MODE == MapMouse::Off
+    {
         return pad;
     }
     let mut ui = lock(&UI);
@@ -900,11 +1019,13 @@ pub(crate) fn pad() -> MapPad {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    let wanted = crate::modules::gameinput::mouse::map_mouse_enabled();
+    let wanted = crate::modules::gameinput::mouse::map_mouse_enabled() && *MODE != MapMouse::Off;
     ENABLED.store(wanted, Ordering::Release);
-    if crate::modules::gameinput::mouse::controls_mode()
-        == crate::modules::gameinput::mouse::ControlsMode::Pad
-    {
+    let hooks_on = *MODE != MapMouse::Off
+        && (crate::modules::gameinput::mouse::controls_mode()
+            != crate::modules::gameinput::mouse::ControlsMode::Pad
+            || crate::modules::gameinput::playstation_touchpad_map_enabled());
+    if !hooks_on {
         return;
     }
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
@@ -996,6 +1117,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn map_mouse_is_full_unless_set_to_0_or_wheel() {
+        assert_eq!(map_mouse(None), MapMouse::Full);
+        assert_eq!(map_mouse(Some("")), MapMouse::Full);
+        assert_eq!(map_mouse(Some("1")), MapMouse::Full);
+        assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
+        assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
+        assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn a_wheel_message_presses_one_trigger_by_the_way_it_turns() {
+        // A `WM_MOUSEWHEEL`'s wparam: the turn in the high word, the keys and
+        // buttons held in the low one.
+        let wparam = |delta: i16| usize::from(delta as u16) << 16;
+        assert_eq!(wheel_delta(wparam(120), false), 120);
+        assert_eq!(wheel_delta(wparam(-120), false), -120);
+        assert_eq!(wheel_delta(wparam(120) | 0x0001, false), 120); // MK_LBUTTON held
+        // Several notches in one message, and part of one (a fine wheel).
+        assert_eq!(wheel_delta(wparam(360), false), 360);
+        assert_eq!(wheel_delta(wparam(-30), false), -30);
+        // `PEGASUS_MAP_WHEEL_INVERT=1` turns them round.
+        assert_eq!(wheel_delta(wparam(120), true), -120);
+        assert_eq!(wheel_delta(wparam(-240), true), 240);
+        // Up presses the right trigger (in), down the left one (out; in an
+        // interior's view that takes the map back out, as on a pad); one
+        // press a message, whatever its size; no turn, no press.
+        assert_eq!(wheel_press(120), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(360), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(30), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(-120), Some(Press::LeftTrigger));
+        assert_eq!(wheel_press(-240), Some(Press::LeftTrigger));
+        assert_eq!(wheel_press(0), None);
+        // A press pushed again while its pulse runs starts that pulse again:
+        // quick turns hold the trigger, they do not queue presses.
+        let mut ui = Ui::new();
+        ui.push(Press::RightTrigger, 0);
+        ui.push(Press::RightTrigger, 10);
+        assert_eq!(ui.pulses.len(), 1);
+        assert_eq!(ui.pulses[0].start_us, 10);
+    }
+
+    #[test]
     fn a_short_press_is_no_drag() {
         let mut ui = Ui::new();
         ui.lmb = Some(Held {
@@ -1036,5 +1199,27 @@ mod tests {
         let (a, b) = clamp_drag_ray_pair([0.0, 0.0], [0.2, 0.1]);
         assert!((a[0] - 0.4).abs() < 1e-5 && (b[0] - 0.6).abs() < 1e-5);
         assert!((a[1] - 0.45).abs() < 1e-5 && (b[1] - 0.55).abs() < 1e-5);
+    }
+
+    #[test]
+    fn touchpad_drag_accumulates_across_reports_and_clamps_to_safe_viewport() {
+        let mut slot = None;
+        accumulate_touchpad_drag(&mut slot, 0.1, -0.05);
+        accumulate_touchpad_drag(&mut slot, 0.15, -0.05);
+        let step = slot.expect("drag queued");
+        assert_eq!(step.prev_norm, [0.5, 0.5]);
+        assert!((step.cur_norm[0] - 0.75).abs() < 1e-5);
+        assert!((step.cur_norm[1] - 0.40).abs() < 1e-5);
+        assert_eq!(step.dx_px, 320);
+        assert_eq!(step.dy_px, -128);
+
+        // Extreme drags clamp inside clamp_drag_ray_pair's safe viewport bounds.
+        accumulate_touchpad_drag(&mut slot, 5.0, -5.0);
+        let clamped = slot.unwrap();
+        assert_eq!(clamped.cur_norm, [0.95, 0.15]);
+
+        // Non-finite or zero deltas are ignored.
+        accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
+        assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
     }
 }

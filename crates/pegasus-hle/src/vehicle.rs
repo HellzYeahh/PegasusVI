@@ -9,6 +9,11 @@
 //!   Xbox `A` handbrake (yielding to `X` in Cinematic Camera for Auto Drive), `LMB` fires `RB`
 //!   without `RMB` strobing the `LB` wheel, and optional `horn` / `radio_wheel` / `headlights`
 //!   binds activate in vehicles.
+//! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
+//!   bound by the Classic PC controls profile, unbound by default): in the
+//!   pilot's seat of a plane or helicopter the keys send the title's aircraft
+//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+//!   [`seat`]'s `AircraftPilot` turns them on.
 //! - Vehicle camera auto-center (`controls.ini` `vehicle_auto_center = on|auto|off` or
 //!   `PEGASUS_VEHICLE_AUTO_CENTER`, live-toggleable in `F1 -> Controls` and via `F8`):
 //!   `on` uses stock auto-center, `auto` holds the camera free for 1.5 s after mouse motion
@@ -193,7 +198,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let ac_mode = mouse::vehicle_auto_center_mode();
     KEYBOARD_DRIVING.store(driving, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
-    if mouse::controls_mode() == mouse::ControlsMode::Pad {
+    if mouse::controls_mode() == mouse::ControlsMode::Pad && !mouse::flight_keys_wanted() {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
