@@ -58,19 +58,82 @@ impl Runs {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Packed {
+    dst: usize,
+    src: usize,
+    at: u64,
+    off: u64,
+    len: u64,
+    class: usize,
+    idx: usize,
+}
+
+thread_local! {
+    static EMIT_PACKED: std::cell::RefCell<Vec<Packed>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn emit(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
     batch: bool,
-    copy: impl FnMut(usize, u64),
+    mut copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
+    if !batch || run.len() <= 2 {
+        send(run.iter().copied(), info, batch, copy);
+        return;
     }
-    send(run.iter().copied(), info, batch, copy);
+    // Materialize `info(i)` once into a contiguous thread-local buffer before
+    // sorting so `sort_unstable_by_key` avoids O(N log N) indirect COM/struct
+    // fetches and coalescing reads directly from the sorted packed slice.
+    EMIT_PACKED.with_borrow_mut(|packed| {
+        packed.clear();
+        if packed.capacity() < run.len() {
+            packed.reserve(run.len() - packed.capacity());
+        }
+        let mut sorted = true;
+        let mut prev_key = (0usize, 0usize, 0u64);
+        for (pos, &i) in run.iter().enumerate() {
+            let (dst, src, at, off, len, class) = info(i);
+            let key = (dst, src, at);
+            if pos != 0 && key < prev_key {
+                sorted = false;
+            }
+            prev_key = key;
+            packed.push(Packed { dst, src, at, off, len, class, idx: i });
+        }
+        if !sorted {
+            packed.sort_unstable_by_key(|p| (p.dst, p.src, p.at));
+        }
+        let mut it = packed.iter();
+        let Some(&first_item) = it.next() else { return };
+        let mut first = first_item.idx;
+        let mut dst = first_item.dst;
+        let mut src = first_item.src;
+        let mut at = first_item.at;
+        let mut off = first_item.off;
+        let mut len = first_item.len;
+        let mut class = first_item.class;
+        for next in it {
+            if (dst, src, class) == (next.dst, next.src, next.class)
+                && at.checked_add(len) == Some(next.at)
+                && off.checked_add(len) == Some(next.off)
+                && let Some(total) = len.checked_add(next.len)
+            {
+                len = total;
+            } else {
+                copy(first, len);
+                first = next.idx;
+                dst = next.dst;
+                src = next.src;
+                at = next.at;
+                off = next.off;
+                len = next.len;
+                class = next.class;
+            }
+        }
+        copy(first, len);
+    });
 }
 
 // Fold adjacent source and destination spans only within the same barrier

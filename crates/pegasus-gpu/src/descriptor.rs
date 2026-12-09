@@ -589,13 +589,28 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K2: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h1 = u64::from(shape.0).wrapping_mul(K1);
+    let mut h2 = 0x94D0_49BB_1331_11EBu64;
+    let a = &shape.1;
+    let b = &shape.2;
+    let mut i = 0;
+    while i < 14 {
+        let wa = u64::from(a[i]) | (u64::from(a[i + 1]) << 32);
+        let wb = u64::from(b[i]) | (u64::from(b[i + 1]) << 32);
+        h1 = (h1 ^ wa).wrapping_mul(K1);
+        h2 = (h2 ^ wb).wrapping_mul(K2);
+        i += 2;
     }
-    h
+    let mut h = h1 ^ h2.rotate_left(31);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K2);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    h ^ (h >> 31)
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -763,17 +778,24 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     out
 }
 
-/// A placed view's shape and its address.
-fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
+/// A placed view's shape and its address when `resource` and `desc` are already
+/// normalized by [`crate::resource::placed_desc_key`] and [`normalize_placed_desc`].
+#[inline]
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
+}
+
+/// A placed view's shape and its address.
+fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let resource = crate::resource::placed_desc_key(resource);
+    let desc = normalize_placed_desc(unordered, desc);
+    shape_of_normalized(unordered, &resource, &desc)
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -899,6 +921,28 @@ impl Views {
         };
         [i, self.list[i as usize].1]
     }
+}
+
+/// Record words for a `View::Placed` whose `resource` and `desc` are already
+/// normalized (avoids double normalization and avoids cloning `View` on the
+/// fast shape-table path).
+fn words_for_placed_normalized(view: &View) -> [u32; 2] {
+    if let View::Placed(unordered, resource, desc) = view {
+        let (shape, address) = shape_of_normalized(*unordered, resource, desc);
+        if crate::mips::is_handle(address)
+            && let Some(shape) = shape_number(shape)
+        {
+            return mip_words(shape, address);
+        }
+        if address >> PLACED_ADDRESS_BITS == 0
+            && let Some(shape) = shape_number(shape)
+        {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(shape, address);
+        }
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1202,15 +1246,24 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 512;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// Spin iterations in [`read_record`] before yielding/sleeping on a contended
+/// stripe (a descriptor store finishes in ~50 ns; 256 PAUSEs covers ~1-2 us
+/// without dropping recording workers into a 1-2 ms Windows timer sleep).
+pub(super) const READ_SPINS: u32 = 256;
+#[cfg(not(test))]
+const READ_YIELDS: u32 = 8;
+
+/// The stripe of the record at `handle`: by its 32-byte slot, mixing upper
+/// address bits so stride-aligned descriptor tables do not alias one stripe.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let idx = ((handle >> 5) ^ (handle >> 14)) as usize & (STRIPES - 1);
+    &STRIPE[idx].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1246,7 +1299,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
+    #[cfg(not(test))]
+    let mut yields_left = READ_YIELDS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1268,11 +1323,18 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             again = true;
         }
         // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
+        // Spin briefly for unpreempted ~50 ns stores, yield a few times before
+        // falling back to a 1 ms timer sleep.
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
         } else {
+            #[cfg(not(test))]
+            if yields_left > 0 {
+                yields_left -= 1;
+                std::thread::yield_now();
+                continue;
+            }
             sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -1489,14 +1551,33 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Decodes an already-read 32-byte descriptor slot into a staged [`Record`],
+/// avoiding redundant memory reads and `STRIPE` seqlock checks when the caller
+/// has already loaded the 8 words (e.g. immutable transient tables in `draw`).
+#[inline]
+pub(crate) fn record_from_words(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Decodes an already-read 32-byte descriptor slot into its [`View`].
+#[inline]
+pub(crate) fn view_from_words(words: [u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    record_from_words(read_record::<8>(handle))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1593,9 +1674,12 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = if matches!(view, View::Placed(..)) {
+        words_for_placed_normalized(&view)
+    } else {
+        words_for(view.clone())
+    };
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1653,9 +1737,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for_placed_normalized(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     mirror(handle, host::By::Write);
 }

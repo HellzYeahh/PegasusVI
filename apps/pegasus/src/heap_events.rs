@@ -177,9 +177,12 @@ impl Marks {
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
+        if crate::hooks::rage_hooks_on() {
+            return address.wrapping_add(len).wrapping_sub(1) as u64;
+        }
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
@@ -195,6 +198,14 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
+    // On PC D3D12 (coherent PCIe + explicit upload copies), console `clwb` cache-line
+    // writebacks over CPU memory (`+0x4E4_B670`) have zero effect except burning cycles
+    // and flushing hot L1/L2 lines to DRAM.
+    if crate::hooks::rage_hooks_on() {
+        return address.wrapping_add(len).wrapping_sub(1) as u64;
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     original(address, len)
 }
 

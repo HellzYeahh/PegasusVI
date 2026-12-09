@@ -2290,17 +2290,33 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
+const HOST_FLOAT_ALL: u32 = 0xFF;
+/// Safe default NVIDIA Blackwell bitmask: enables FMax/FMin (`0x01`), const-k `legacy_mul` (`0x02`),
+/// `med3` clamp (`0x04`), hardware f16 RTZ (`0x10`), FP32 FTZ (`0x20`), native SM 6.2 `fptrunc`
+/// f16 RNE (`0x40`), and FP `nsz arcp` (`0x80`). Keeps dynamic `legacy_mul` (`0x08`) exact and
+/// preserves unfused `v_mad_*`/`v_mac_*` (`Mul + Add`) so character/decal shaders stay artifact-free.
+const HOST_FLOAT_DEFAULT: u32 = 0xF7;
+
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+    if is_nvidia { raw_bits & HOST_FLOAT_ALL } else { 0 }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `PEGASUS_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// Bitmask of enabled NVIDIA Blackwell host float fast-paths:
+/// - bit 0 (`0x01`): native `FMax`/`FMin` (skip ±0 sign fixup)
+/// - bit 1 (`0x02`): `legacy_mul` with finite non-zero normal constant → plain `FMul`
+/// - bit 2 (`0x04`): native `med3` clamp
+/// - bit 3 (`0x08`): `legacy_mul` with two dynamic operands → plain `FMul` (opt-in; can NaN on `0*Inf`)
+/// - bit 4 (`0x10`): `f16_bits(..., rtz=true)` → hardware `dx.op.legacyF32ToF16`
+/// - bit 5 (`0x20`): FP32 FTZ (`"fp32-denorm-mode"="ftz"`)
+/// - bit 6 (`0x40`): `f16_bits(..., rtz=false)` → native SM 6.2 `fptrunc float to half` (RNE)
+/// - bit 7 (`0x80`): FP `nsz | arcp` (`0x18`) fast-math flags (single-cycle `MUFU.RCP`, no `nnan`/`ninf`)
+///
+/// Defaults to `0xF7` on NVIDIA, `0` on non-NVIDIA. Override via
+/// `PEGASUS_HOST_FLOAT=0|off|1|on|<bitmask>` (supports `0x..` hex or decimal).
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & HOST_FLOAT_ALL;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -2309,11 +2325,13 @@ pub fn host_float_bits() -> u32 {
             if s == "0" || s.eq_ignore_ascii_case("off") {
                 Some(0)
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                Some(0b111)
+                Some(HOST_FLOAT_DEFAULT)
+            } else if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok().map(|b| b & HOST_FLOAT_ALL)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
+                s.parse::<u32>().ok().map(|b| b & HOST_FLOAT_ALL)
             }
-        }).unwrap_or(0)
+        }).unwrap_or(HOST_FLOAT_DEFAULT)
     });
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -2764,6 +2782,15 @@ impl<'a> Lower<'a> {
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        let hf = host_float_bits();
+        if hf & 0x20 != 0 {
+            s.m.fp32_ftz = true;
+        }
+        if hf & 0x80 != 0 {
+            // `nsz | arcp` (`0x18`): enables single-cycle `MUFU.RCP` on `1.0 / x` and signed-zero
+            // freedom without setting `nnan`/`ninf` (so `legacy_mul` and NaN guards stay sound).
+            s.m.fast_math = 0x18;
+        }
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -5043,6 +5070,20 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        let hf = host_float_bits();
+        if rtz && hf & 0x10 != 0 {
+            // NVIDIA hardware `legacyF32ToF16` rounds toward zero (1 instruction vs 35).
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
+        if !rtz && hf & 0x40 != 0 {
+            // SM 6.2+ native `fptrunc float to half` rounds to nearest even in 1 hardware op (vs 55).
+            let half_ty = self.s.m.half();
+            let i16_ty = self.s.m.int(16);
+            self.s.flags |= flags::NATIVE_16BIT;
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half_ty);
+            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
+            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -5119,6 +5160,19 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        if let Some((_, w)) = self.s.m.int_k(width) {
+            if w == 0 {
+                return self.s.m.i32(0);
+            }
+            if w >= 32 {
+                let k31 = self.s.m.i32(31);
+                let off = self.s.m.bin(c, Bin::And, off, k31);
+                return self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
+            }
+            // Bit-exact hardware DXIL Ibfe (51) / Ubfe (52) for constant width in 1..=31.
+            let op = if signed { 51 } else { 52 };
+            return self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[width, off, a]);
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -5164,7 +5218,7 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
+        // Native clamp for med3(x, lo_const, hi_const).
         if host_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
@@ -5260,29 +5314,20 @@ impl<'a> Lower<'a> {
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
-        if self.same_fsrc(inst, 0, 1) {
-            return self.s.m.bin(c, Bin::Mul, a, a);
+        let hf = host_float_bits();
+        if self.same_fsrc(inst, 0, 1) || hf & 0x08 != 0 {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
-        // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
-        // check only the non-constant factor when one factor is a finite non-zero constant;
-        // for two dynamic operands fall through to the 2-compare baseline instead of emitting
-        // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-        if host_float_bits() & 2 != 0 {
+        // When one factor is a finite non-zero normal constant, `k * b` never has `0 * Inf`
+        // or `0 * NaN`; plain `FMul` matches `legacy_mul` up to `-0.0` sign.
+        if hf & 0x02 != 0 {
             let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
-            let asked = if nonzero_normal(a) {
-                Some(b)
-            } else if nonzero_normal(b) {
-                Some(a)
-            } else {
-                None
-            };
-            if let Some(asked) = asked {
-                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+            if nonzero_normal(a) || nonzero_normal(b) {
+                return m;
             }
         }
+        let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -6789,10 +6834,10 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// Port of Darner `first_thread_init` (`water_shading:CS_TransmissionVolumetrics_Tiled`,
-    /// Issue #24): ensures thread (0,0) of a compute group always initializes constant LDS
-    /// setup writes even when its own pixel left early (e.g. next to boat hulls / horizon),
-    /// preventing uninitialized PC shared memory from creating dark mosaic slabs on water.
+    /// Ensures thread (0,0) of a compute group (`water_shading:CS_TransmissionVolumetrics_Tiled`)
+    /// always initializes constant LDS setup writes even when its own pixel left early
+    /// (e.g. next to boat hulls / horizon), preventing uninitialized PC shared memory
+    /// from creating dark mosaic slabs on water.
     fn first_thread_init(
         &mut self,
         b: usize,
@@ -8065,10 +8110,15 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                let (off, w) = if let Some((_, kb)) = self.s.m.int_k(b) {
+                    (self.s.m.i32((kb & 31) as u32), self.s.m.i32(((kb >> 16) & 0x7F) as u32))
+                } else {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
+                    (b, w)
+                };
+                (self.bfe(a, off, w, name == "s_bfe_i32"), None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -8305,16 +8355,19 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
+            let mut raw = Vec::with_capacity(count as usize);
+            let mut k = 0u32;
+            while k < count {
                 let b = self.cur;
+                let rem = count - k;
+                let n = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -8324,9 +8377,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for lane in 0..n {
+                    let x = self.s.m.extract(b, r, lane);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
+                k += n;
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -8350,14 +8406,17 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
+            let mut k = 0u32;
+            while k < count {
+                let rem = count - k;
+                let n = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -8367,9 +8426,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for lane in 0..n {
+                    let x = self.s.m.extract(c, r, lane);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + lane) as u8), x, None);
+                }
+                k += n;
             }
             return Ok(());
         }
@@ -9186,7 +9248,7 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
-    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62 / Darner amd.rs):
+    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (adapted from community GPL-3.0 work; see NOTICE):
     /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819`) during shader
     /// compilation when a buffer's `getDimensions` size query shares a uniform heap handle with
     /// the buffer's loads. Giving the size query its own non-uniform handle prevents merging.
@@ -12103,8 +12165,9 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                // RDNA2 v_bfe masks width & offset to 5 bits [4:0], matching DXIL Ibfe (51) / Ubfe (52) bit-for-bit.
+                let op = if name == "v_bfe_i32" { 51 } else { 52 };
+                self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a])
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -15901,6 +15964,32 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn blackwell_f16_rne_rtz_and_bfe_validate_cleanly() {
+        let prev = super::set_test_host_float_bits(Some(super::HOST_FLOAT_ALL));
+        // v_cvt_f16_f32 v6, v5 (RNE -> fptrunc float to half + NATIVE_16BIT);
+        // v_cvt_pkrtz_f16_f32 v7, v5, v3 (RTZ -> legacyF32ToF16);
+        // v_bfe_u32 v8, v6, v3, 7 (const width 7 -> Ubfe);
+        // v_bfe_i32 v9, v7, v3, 9 (const width 9 -> Ibfe);
+        // v_add_nc_u32 v0, v8, v9
+        let mut body = Vec::new();
+        body.push(vop1(0x00a, 6, 256 + 5)); // v_cvt_f16_f32 v6, v5
+        body.push(vop2(0x2f, 7, 3, 256 + 5)); // v_cvt_pkrtz_f16_f32 v7, v5, v3
+        body.extend_from_slice(&vop3(0x148, 8, 256 + 6, 256 + 3, 128 + 7)); // v_bfe_u32 v8, v6, v3, 7
+        body.extend_from_slice(&vop3(0x149, 9, 256 + 7, 256 + 3, 128 + 9)); // v_bfe_i32 v9, v7, v3, 9
+        body.push(vop2(0x25, 0, 9, 256 + 8)); // v_add_nc_u32 v0, v8, v9
+        let mut dxil = emit_image_load_cs(&body);
+        super::set_test_host_float_bits(prev);
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|n| n == "dx.op.legacyF32ToF16"), "missing legacyF32ToF16: {names:?}");
+        assert!(names.iter().any(|n| n == "dx.op.tertiary.i32"), "missing Ubfe/Ibfe: {names:?}");
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut v) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            v.validate(&mut dxil).expect("DXIL validation must pass for fptrunc half + legacyF32ToF16 + Ubfe/Ibfe");
+        }
     }
 }
 

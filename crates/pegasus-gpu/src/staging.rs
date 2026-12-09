@@ -47,6 +47,16 @@ pub(crate) struct Piece {
     pub(crate) arena: Option<usize>,
 }
 
+/// Arena-referenced upload cut avoiding per-cut COM `AddRef`/`Release` under a
+/// hot staging lock; `own_buffer` is only `Some` for standalone `> ARENA_PIECE_MOST`
+/// allocations.
+pub(crate) struct RawPiece {
+    pub(crate) own_buffer: Option<ID3D12Resource>,
+    pub(crate) offset: u64,
+    pub(crate) data: *mut u8,
+    pub(crate) arena: Option<usize>,
+}
+
 /// One arena of upload memory.
 struct Arena {
     buffer: ID3D12Resource,
@@ -189,13 +199,92 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// [`Staging::cut`] without cloning the arena's `ID3D12Resource` per cut.
+    pub(crate) fn cut_raw(&mut self, len: u64) -> Result<RawPiece, Want> {
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            let finished = crate::host::finished();
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            let Some(i) = free else {
+                return Err(want(false));
+            };
+            self.arenas[i].as_mut().unwrap().used = 0;
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(piece))
+    }
+
+    pub(crate) fn cut_raw_with(&mut self, len: u64, made: Made) -> Result<RawPiece, Made> {
+        if made.own {
+            if made.len < len {
+                return Err(made);
+            }
+            return Ok(RawPiece { own_buffer: Some(made.buffer), offset: 0, data: made.data, arena: None });
+        }
+        if len > ARENA_PIECE_MOST {
+            return Err(made);
+        }
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        if i == self.arenas.len() {
+            self.arenas.push(arena);
+        } else {
+            self.arenas[i] = arena;
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(piece))
+    }
+
+    pub(crate) fn cut_raw_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<RawPiece, Want> {
+        match made.take().map(|m| self.cut_raw_with(len, m)) {
+            Some(Ok(piece)) => Ok(piece),
+            Some(Err(m)) => {
+                *made = Some(m);
+                self.cut_raw(len)
+            }
+            None => self.cut_raw(len),
+        }
+    }
+
+    fn cut_current_raw(&mut self, piece: u64) -> RawPiece {
+        let i = self.current.expect("an arena with room is current");
+        let a = self.arenas[i].as_mut().unwrap();
+        let at = a.used;
+        a.used += piece;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        RawPiece { own_buffer: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    /// Clones each live arena's `ID3D12Resource` once per submission drain.
+    pub(crate) fn arena_buffers(&self) -> Vec<Option<ID3D12Resource>> {
+        self.arenas.iter().map(|slot| slot.as_ref().map(|a| a.buffer.clone())).collect()
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_n(arena, 1, number);
+    }
+
+    /// O(1) version of [`Staging::taken`] for `pieces` coalesced cuts from `arena`.
+    pub(crate) fn taken_n(&mut self, arena: Option<usize>, pieces: u32, number: u64) {
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.waiting = usage.waiting.saturating_sub(pieces);
             usage.sent_in = usage.sent_in.max(number);
         }
     }

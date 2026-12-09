@@ -590,8 +590,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
+        if let Some(cl12) = crate::agility12::CommandList12::from_list(&list.list) {
+            use windows::core::Interface;
+            cl12.copy_resources(
+                &[copies.depth.as_raw(), copies.vectors.as_raw()],
+                &[depth.as_raw(), vectors.as_raw()],
+            );
+        } else {
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, vectors);
+        }
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),

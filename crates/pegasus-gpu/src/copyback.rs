@@ -115,7 +115,10 @@ fn add(i: usize, n: u64) {
 /// no-overwrite) [V]. Anything else has no mode here (`None`).
 fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
     let mut lock = [0u8; 64];
-    if out.is_null() || !crate::host::read_title(out.cast_const().cast(), &mut lock) {
+    if out.is_null()
+        || (!crate::safecopy::copy_known(out.cast_const().cast(), lock.as_mut_ptr(), lock.len())
+            && !crate::host::read_title(out.cast_const().cast(), &mut lock))
+    {
         return None;
     }
     let object = usize::from_le_bytes(lock[0x30..0x38].try_into().ok()?);
@@ -123,7 +126,9 @@ fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
         return None;
     }
     let mut d3d = [0u8; 8];
-    if !crate::host::read_title(object.wrapping_add(0x20) as *const u8, &mut d3d)
+    let d3d_ptr = object.wrapping_add(0x20) as *const u8;
+    if (!crate::safecopy::copy_known(d3d_ptr, d3d.as_mut_ptr(), d3d.len())
+        && !crate::host::read_title(d3d_ptr, &mut d3d))
         || usize::from_le_bytes(d3d) != resource as usize
     {
         return None;
@@ -173,7 +178,10 @@ pub(crate) fn mapped(
     // The read range's start (`D3D12_RANGE::Begin`): the offset the title
     // adds to the answer.
     let mut begin = [0u8; 8];
-    let offset = if read.is_null() || !crate::host::read_title(read.cast(), &mut begin) {
+    let offset = if read.is_null()
+        || (!crate::safecopy::copy_known(read.cast(), begin.as_mut_ptr(), begin.len())
+            && !crate::host::read_title(read.cast(), &mut begin))
+    {
         0
     } else {
         usize::from_le_bytes(begin)

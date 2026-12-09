@@ -17,13 +17,16 @@ pegasus-public\
     ├── pegasus.exe          PegasusVI runtime & CLI
     ├── SDL3.dll             Optional gamepad runtime (DualSense / DualShock / XInput)
     ├── D3D12\
-    │   └── D3D12Core.dll    DirectX 12 Agility SDK runtime
+    │   ├── D3D12Core.dll        DirectX 12 Agility SDK 1.621.0 runtime (D3D12SDKVersion = 621)
+    │   └── d3d12SDKLayers.dll   DirectX 12 Agility SDK 1.621.0 debug layers (optional/redistributable)
     ├── shader-replace\      Pre-compiled replacement shaders (*.dxil, *.views, *.interface)
     ├── dlss\                (Optional) Drop nvngx_dlss.dll / nvngx_dlssg.dll here
     └── fsr\                 (Optional) Drop amd_fidelityfx_*_dx12.dll here
 ```
 
 > **Note:** Keep your game files, caches (`cache\`), and save data (`data\`) outside any source checkout containing `.pegasus-root`.
+>
+> **DirectX 12 Agility SDK `1.621.0` Requirement:** `pegasus.exe` exports `D3D12SDKVersion = 621` and `D3D12SDKPath = ".\D3D12\"`. Both `D3D12Core.dll` and `d3d12SDKLayers.dll` (`1.621.0`) are included in the portable release bundle under `bin\D3D12\`. If building from source into a fresh directory, copy the x64 redistributable binaries from the official `Microsoft.Direct3D.D3D12` `1.621.0` NuGet package (`build\native\bin\x64\`) into `bin\D3D12\`.
 
 ---
 

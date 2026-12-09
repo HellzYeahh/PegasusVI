@@ -1156,7 +1156,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
-            if !crate::host::read_title(from as *const u8, piece) {
+            if !crate::safecopy::copy_known(from as *const u8, piece.as_mut_ptr(), len)
+                && !crate::host::read_title(from as *const u8, piece)
+            {
                 add(UNREADABLE + reader as usize, 1);
                 #[cfg(feature = "diagnostics")]
                 {

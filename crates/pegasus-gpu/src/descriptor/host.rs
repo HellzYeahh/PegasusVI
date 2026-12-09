@@ -3296,7 +3296,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     desc = Some(view);
                     twin
                 }
-                None => texture,
+                None => {
+                    if crate::resource::native_depth_uav(resource)
+                        && let Some(view) = twin_uav(texture, desc.as_ref())
+                    {
+                        desc = Some(view);
+                    }
+                    texture
+                }
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;

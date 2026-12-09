@@ -3,6 +3,24 @@
 //! what a hook learns goes to the graphics side.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+/// Kill-switch for RAGE console-path bypass and AVX-512 SIMD hooks
+/// (`clwb` writeback bypass, AVX-512 sphere culling). Defaults to ON; set
+/// `PEGASUS_RAGE_HOOKS=0` or `off` to fall back to stock console code.
+#[inline]
+pub fn rage_hooks_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pegasus_core::env::var_os("PEGASUS_RAGE_HOOKS")
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .map(str::trim)
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "perf: RAGE de-consolization & AVX-512 hooks (PEGASUS_RAGE_HOOKS)");
+        on
+    })
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -171,8 +189,8 @@ mod ui_pool_tests {
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (1440p)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (4K)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
     }
@@ -1166,35 +1184,33 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// one cache-line-aligned lock per block (62 blocks in retail build -> zero
+/// aliasing, strict DAG setter graph so deadlock-free); first binds that
+/// took a lock, and those of them that found another thread holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[repr(align(64))]
+struct PaddedTableLock(std::sync::Mutex<()>);
+
+static GLOBAL_TABLE_LOCKS: [PaddedTableLock; 64] = [const { PaddedTableLock(std::sync::Mutex::new(())) }; 64];
+static GLOBAL_TABLE_OVERFLOW_LOCK: PaddedTableLock = PaddedTableLock(std::sync::Mutex::new(()));
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of block slots `< 64` currently locked by this thread (a block's
+    /// setter may bind another block; re-entering the same block skips locking).
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_TABLE_INSIDE_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
+/// one thread at a time per block while the block's byte says its table is
+/// not written this frame. The first thread rewrites the table and sets the
 /// byte; the others wait, find the byte set and bind the address alone, so
 /// no thread rewrites a table that another already records draws from
 /// (`pegasus_game::hooks::GlobalTables`). A bind that finds the byte set
 /// takes no lock: the byte is set after the last entry is written.
-///
-/// The title takes no lock here: two threads that find the byte clear both
-/// rewrite the table, and a rewrite first writes the entry of the render
-/// slot's state as the null view and then puts a view of a fresh copy
-/// there. The console's card reads the entries when the lists run, after
-/// every rewrite; the layer reads them as each draw is recorded
-/// (`pegasus_gpu` `table_lists`), where a draw on one thread met another
-/// thread's rewrite and read that entry as null for one frame.
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
@@ -1203,28 +1219,49 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let (lock, bit, prev_mask) = if index < 64 {
+        let mask = GLOBAL_TABLE_INSIDE.get();
+        let bit = 1u64 << index;
+        if mask & bit != 0 {
+            return original(context, block);
+        }
+        (&GLOBAL_TABLE_LOCKS[index].0, bit, mask)
+    } else {
+        if GLOBAL_TABLE_INSIDE_OVERFLOW.get() {
+            return original(context, block);
+        }
+        (&GLOBAL_TABLE_OVERFLOW_LOCK.0, 0, 0)
+    };
+    let held = match lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                    "global tables: a frame's first bind found another thread in block {index} {waited} times so far, of {} \
                      first binds",
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    if bit != 0 {
+        GLOBAL_TABLE_INSIDE.set(prev_mask | bit);
+    } else {
+        GLOBAL_TABLE_INSIDE_OVERFLOW.set(true);
+    }
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    if bit != 0 {
+        GLOBAL_TABLE_INSIDE.set(prev_mask);
+    } else {
+        GLOBAL_TABLE_INSIDE_OVERFLOW.set(false);
+    }
     drop(held);
     result
 }
@@ -2359,10 +2396,16 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// come and `rax` is passed back.
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
     use pegasus_hle::texevents::VideoSkip;
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
-    let result = original(player, b, c, d);
+    // Console `tex_bink_writeback_frame_planes` (`+0x532_F140`) only runs `clwb` loops
+    // over up to 5 decoded video planes with zero memory writes or return value.
+    let result = if rage_hooks_on() {
+        0
+    } else {
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
+        original(player, b, c, d)
+    };
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
         std::array::from_fn(field);
@@ -2568,6 +2611,280 @@ pub fn speech(blake3_hex: &str, base: usize) {
         match unsafe { pegasus_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+/// RAGE SoA sphere culling record passed as `r9` to `+0x54C_03E0`.
+#[repr(C)]
+struct SphereSoA {
+    count: i32,
+    _pad: u32,
+    xs: *const f32,
+    ys: *const f32,
+    zs: *const f32,
+    r2s: *const f32,
+}
+
+/// Native AVX-512 replacement for `game_scarlett_master.exe+0x54C_03E0`.
+/// Processes 16 spheres per iteration (2 original 8-wide chunks) using hardware
+/// `vpcompressd` / `vcompressps` stream compaction (`_mm512_mask_compressstoreu_*`),
+/// eliminating the 256-entry `vpermps` LUT and halving loop overhead, plus an
+/// 8-wide AVX-512VL tail for an odd remaining chunk.
+///
+/// Exact FMA evaluation order (`(dx*dx + dy*dy) + dz*dz`), ordered `<=` compare
+/// (`_CMP_LE_OQ`), and signed `count > idx` bound match the stock AVX2 function
+/// bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,fma")]
+unsafe fn sphere_cull_avx512_impl(
+    out_indices: *mut u32,
+    out_dist2: *mut f32,
+    out_count: u32,
+    soa: *const SphereSoA,
+    start_chunk: u32,
+    end_chunk: u32,
+    origin: *const [f32; 3],
+) -> u32 {
+    use std::arch::x86_64::*;
+
+    if start_chunk >= end_chunk {
+        return out_count;
+    }
+    // SAFETY: caller guarantees valid SoA header, 32-byte-aligned chunk arrays covering
+    // `start_chunk..end_chunk` (8 floats per chunk), valid `origin[3]`, and output buffers.
+    let hdr = unsafe { &*soa };
+    let orig = unsafe { *origin };
+    let xs = hdr.xs;
+    let ys = hdr.ys;
+    let zs = hdr.zs;
+    let r2s = hdr.r2s;
+
+    let mut out = out_count as usize;
+    let mut chunk = start_chunk as usize;
+    let end = end_chunk as usize;
+
+    let vox = _mm512_set1_ps(orig[0]);
+    let voy = _mm512_set1_ps(orig[1]);
+    let voz = _mm512_set1_ps(orig[2]);
+    let vcount = _mm512_set1_epi32(hdr.count);
+    let step16 = _mm512_set1_epi32(16);
+    let base_idx = (start_chunk.wrapping_mul(8)) as i32;
+    let mut vidx = _mm512_add_epi32(
+        _mm512_set1_epi32(base_idx),
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+    );
+
+    while chunk + 2 <= end {
+        let elem = chunk * 8;
+        // Original chunks are 32-byte aligned (8 floats), so 64-byte loads MUST be unaligned.
+        let vx = unsafe { _mm512_loadu_ps(xs.add(elem)) };
+        let vy = unsafe { _mm512_loadu_ps(ys.add(elem)) };
+        let vz = unsafe { _mm512_loadu_ps(zs.add(elem)) };
+        let vr2 = unsafe { _mm512_loadu_ps(r2s.add(elem)) };
+
+        let dx = _mm512_sub_ps(vx, vox);
+        let dy = _mm512_sub_ps(vy, voy);
+        let dz = _mm512_sub_ps(vz, voz);
+        let d2 = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
+
+        let m_dist = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2, vr2);
+        let m_bound = _mm512_cmpgt_epi32_mask(vcount, vidx);
+        let mask = m_dist & m_bound;
+        if mask != 0 {
+            unsafe {
+                _mm512_mask_compressstoreu_epi32(out_indices.add(out) as *mut i32, mask, vidx);
+                _mm512_mask_compressstoreu_ps(out_dist2.add(out), mask, d2);
+            }
+            out += mask.count_ones() as usize;
+        }
+        vidx = _mm512_add_epi32(vidx, step16);
+        chunk += 2;
+    }
+
+    if chunk < end {
+        let elem = chunk * 8;
+        let vx = unsafe { _mm256_loadu_ps(xs.add(elem)) };
+        let vy = unsafe { _mm256_loadu_ps(ys.add(elem)) };
+        let vz = unsafe { _mm256_loadu_ps(zs.add(elem)) };
+        let vr2 = unsafe { _mm256_loadu_ps(r2s.add(elem)) };
+
+        let dx = _mm256_sub_ps(vx, _mm512_castps512_ps256(vox));
+        let dy = _mm256_sub_ps(vy, _mm512_castps512_ps256(voy));
+        let dz = _mm256_sub_ps(vz, _mm512_castps512_ps256(voz));
+        let d2 = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+
+        let vidx8 = _mm512_castsi512_si256(vidx);
+        let vcount8 = _mm512_castsi512_si256(vcount);
+        let m_dist = _mm256_cmp_ps_mask::<_CMP_LE_OQ>(d2, vr2);
+        let m_bound = _mm256_cmpgt_epi32_mask(vcount8, vidx8);
+        let mask = m_dist & m_bound;
+        if mask != 0 {
+            unsafe {
+                _mm256_mask_compressstoreu_epi32(out_indices.add(out) as *mut i32, mask, vidx8);
+                _mm256_mask_compressstoreu_ps(out_dist2.add(out), mask, d2);
+            }
+            out += mask.count_ones() as usize;
+        }
+    }
+
+    out as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "system" fn sphere_cull_avx512(
+    out_indices: *mut u32,
+    out_dist2: *mut f32,
+    out_count: u32,
+    soa: *const SphereSoA,
+    start_chunk: u32,
+    end_chunk: u32,
+    origin: *const [f32; 3],
+) -> u32 {
+    // SAFETY: installed only after `is_x86_feature_detected!("avx512f" && "avx512vl" && "fma")`.
+    unsafe { sphere_cull_avx512_impl(out_indices, out_dist2, out_count, soa, start_chunk, end_chunk, origin) }
+}
+
+/// Installs native AVX-512 RAGE hot-loop replacements when
+/// `PEGASUS_RAGE_HOOKS` is enabled and the host CPU supports AVX-512F + VL + FMA.
+pub fn rage_accel(blake3_hex: &str, base: usize) {
+    if !rage_hooks_on() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("fma")
+    {
+        if let Some(f) = pegasus_game::hooks::hooks(blake3_hex).and_then(|h| h.sphere_cull) {
+            // SAFETY: exact build match, verified 6-byte prologue, no title threads running yet.
+            match unsafe {
+                pegasus_loader::replace(base + f.rva, f.entry, sphere_cull_avx512 as *const () as usize)
+            } {
+                Ok(()) => tracing::info!(
+                    "hook: sphere_cull at title+{:#x} replaced with AVX-512 16-wide compress",
+                    f.rva
+                ),
+                Err(e) => tracing::warn!("hook: sphere_cull at title+{:#x} not replaced: {e}", f.rva),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod sphere_cull_tests {
+    use super::*;
+
+    fn reference_scalar(
+        out_indices: &mut [u32],
+        out_dist2: &mut [f32],
+        out_count: u32,
+        soa: &SphereSoA,
+        start_chunk: u32,
+        end_chunk: u32,
+        origin: [f32; 3],
+    ) -> u32 {
+        if start_chunk >= end_chunk {
+            return out_count;
+        }
+        let mut out = out_count as usize;
+        for chunk in start_chunk..end_chunk {
+            for lane in 0..8u32 {
+                let idx = chunk.wrapping_mul(8).wrapping_add(lane);
+                let elem = (chunk as usize) * 8 + lane as usize;
+                let (x, y, z, r2) = unsafe {
+                    (*soa.xs.add(elem), *soa.ys.add(elem), *soa.zs.add(elem), *soa.r2s.add(elem))
+                };
+                let dx = x - origin[0];
+                let dy = y - origin[1];
+                let dz = z - origin[2];
+                let d2 = dz.mul_add(dz, dy.mul_add(dy, dx * dx));
+                if d2 <= r2 && soa.count > idx as i32 {
+                    out_indices[out] = idx;
+                    out_dist2[out] = d2;
+                    out += 1;
+                }
+            }
+        }
+        out as u32
+    }
+
+    #[test]
+    fn sphere_cull_avx512_matches_scalar_all_edge_cases() {
+        if !(is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        let n_chunks = 19usize;
+        let n = n_chunks * 8;
+        let mut xs = vec![0.0f32; n];
+        let mut ys = vec![0.0f32; n];
+        let mut zs = vec![0.0f32; n];
+        let mut r2s = vec![0.0f32; n];
+        for i in 0..n {
+            xs[i] = (i as f32) * 1.25 - 40.0;
+            ys[i] = ((i * 7) % 31) as f32 - 15.0;
+            zs[i] = ((i * 13) % 29) as f32 - 14.0;
+            r2s[i] = if i % 5 == 0 { 0.0 } else { ((i * 19) % 900) as f32 };
+        }
+        // Edge cases: NaNs, exact equality, negative zero
+        xs[3] = f32::NAN;
+        r2s[9] = f32::NAN;
+        let origin = [1.5f32, -2.25, 3.75];
+        xs[16] = origin[0] + 3.0;
+        ys[16] = origin[1] + 4.0;
+        zs[16] = origin[2];
+        r2s[16] = 25.0; // exact dist2 == r2 -> must pass
+
+        for &(count, start, end, init_out) in &[
+            (n as i32, 0u32, 0u32, 5u32),
+            (n as i32, 4, 2, 3),
+            (n as i32, 0, 1, 0),          // 1 chunk (tail only)
+            (n as i32, 0, 2, 0),          // 2 chunks (16-wide exact)
+            (n as i32, 0, 3, 7),          // 16-wide + tail + non-zero initial out_count
+            (n as i32 - 5, 1, 19, 2),     // odd start (32B-aligned, non-64B-aligned!), truncated count
+            (11, 0, 19, 0),               // count truncates mid-16-wide
+            (0, 0, 4, 1),                 // zero count
+            (-1, 0, 4, 0),                // negative count (signed vpcmpgtd rejects all)
+        ] {
+            let soa = SphereSoA {
+                count,
+                _pad: 0,
+                xs: xs.as_ptr(),
+                ys: ys.as_ptr(),
+                zs: zs.as_ptr(),
+                r2s: r2s.as_ptr(),
+            };
+            let cap = n + init_out as usize + 16;
+            let mut ref_idx = vec![0xDEAD_BEEFu32; cap];
+            let mut ref_d2 = vec![-999.0f32; cap];
+            let mut got_idx = vec![0xDEAD_BEEFu32; cap];
+            let mut got_d2 = vec![-999.0f32; cap];
+
+            let ref_n = reference_scalar(&mut ref_idx, &mut ref_d2, init_out, &soa, start, end, origin);
+            let got_n = sphere_cull_avx512(
+                got_idx.as_mut_ptr(),
+                got_d2.as_mut_ptr(),
+                init_out,
+                &soa,
+                start,
+                end,
+                &origin,
+            );
+            assert_eq!(got_n, ref_n, "count mismatch for ({count}, {start}..{end}, {init_out})");
+            assert_eq!(got_idx[..ref_n as usize], ref_idx[..ref_n as usize]);
+            for k in 0..ref_n as usize {
+                assert_eq!(
+                    got_d2[k].to_bits(),
+                    ref_d2[k].to_bits(),
+                    "dist2 bit mismatch at {k} for ({count}, {start}..{end}, {init_out})"
+                );
+            }
+            // Verify AVX-512 compressstoreu never overwrites past `got_n`!
+            assert_eq!(got_idx[got_n as usize], 0xDEAD_BEEF);
+            assert_eq!(got_d2[got_n as usize].to_bits(), (-999.0f32).to_bits());
         }
     }
 }

@@ -116,12 +116,14 @@ const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
 struct Slot {
     shown: AtomicBool,
+    latest: AtomicU64,
     content: Mutex<Option<(u64, Content)>>,
 }
 
 static SLOTS: [Slot; 3] = [const {
     Slot {
         shown: AtomicBool::new(false),
+        latest: AtomicU64::new(0),
         content: Mutex::new(None),
     }
 }; 3];
@@ -133,6 +135,7 @@ fn put(place: Place, content: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.content.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, content));
+    slot.latest.store(number, Ordering::Release);
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
@@ -627,39 +630,78 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+fn srgb_to_f16_lut() -> &'static [u16; 256] {
+    static LUT: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            let lin = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            half(lin)
+        })
+    })
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+    let w = picture.width as usize;
+    let h = picture.height as usize;
+    match texel {
+        Texel::Rgba8 => {
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                // SAFETY: inside the caller's rows.
+                let out = unsafe { to.add(y * pitch) };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    // SAFETY: `x` is below picture width.
+                    unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, 255]) };
+                }
+            }
         }
-    };
-    for y in 0..picture.height as usize {
-        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
-        // SAFETY: inside the caller's rows.
-        let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
-            // SAFETY: `x` is below picture width.
-            unsafe {
-                match texel {
-                    Texel::Rgba8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, 255]),
-                    Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
-                    }
-                    Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
-                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
-                    }
+        Texel::Bgra8 => {
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                // SAFETY: inside the caller's rows.
+                let out = unsafe { to.add(y * pitch) };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    // SAFETY: `x` is below picture width.
+                    unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, 255]) };
+                }
+            }
+        }
+        Texel::Rgb10a2 => {
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                // SAFETY: inside the caller's rows.
+                let out = unsafe { to.add(y * pitch) };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    let v = (u32::from(r) * 1023 / 255)
+                        | ((u32::from(g) * 1023 / 255) << 10)
+                        | ((u32::from(b) * 1023 / 255) << 20)
+                        | (3 << 30);
+                    // SAFETY: `x` is below picture width.
+                    unsafe { out.add(4 * x).cast::<u32>().write_unaligned(v) };
+                }
+            }
+        }
+        Texel::Rgba16f => {
+            let lut = srgb_to_f16_lut();
+            let one = half(1.0);
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                // SAFETY: inside the caller's rows.
+                let out = unsafe { to.add(y * pitch) };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    let v = [lut[usize::from(r)], lut[usize::from(g)], lut[usize::from(b)], one];
+                    // SAFETY: `x` is below picture width.
+                    unsafe { out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v) };
                 }
             }
         }
@@ -669,7 +711,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 pub(crate) use copy::record;
 
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -679,15 +722,35 @@ mod copy {
         raster_panel,
     };
 
+    /// Retires alongside a submission that copied from a ring upload buffer so
+    /// [`UploadSlot::in_flight`] drops back to strong count 1 only once every
+    /// GPU command list referencing that slot has finished.
+    pub(crate) struct OverlayHold(#[allow(dead_code)] ID3D12Resource, #[allow(dead_code)] Arc<()>);
+
+    struct UploadSlot {
+        resource: ID3D12Resource,
+        data: *mut u8,
+        capacity: u64,
+        in_flight: Arc<()>,
+    }
+
+    // SAFETY: `data` is a persistently mapped D3D12 UPLOAD heap pointer whose
+    // lifetime is tied to `resource` and only written under `DRAWN[place]` when
+    // `Arc::strong_count(&in_flight) == 1`.
+    unsafe impl Send for UploadSlot {}
+
     struct Drawn {
         output: (u32, u32, i32),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        ring: Vec<UploadSlot>,
+        active: Option<(usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
+        requested: u64,
         inset: u32,
         scale: f32,
     }
 
     const CORNER_INSET: f32 = 16.0;
+    const MAX_RING_SLOTS: usize = 4;
 
     fn hud_scale(back_height: u32) -> f32 {
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
@@ -701,6 +764,112 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    struct CornerJob {
+        number: u64,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        content: Content,
+    }
+
+    struct CornerEncoded {
+        number: u64,
+        output: (u32, u32, i32),
+        pic_w: u32,
+        pic_h: u32,
+        pitch: u64,
+        scale: f32,
+        inset: u32,
+        bytes: Vec<u8>,
+    }
+
+    struct CornerAsync {
+        pending: Mutex<Option<CornerJob>>,
+        wake: Condvar,
+        ready: Mutex<Option<CornerEncoded>>,
+        recycle: Mutex<Option<Vec<u8>>>,
+    }
+
+    fn corner_async() -> &'static Arc<CornerAsync> {
+        static WORKER: OnceLock<Arc<CornerAsync>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let state = Arc::new(CornerAsync {
+                pending: Mutex::new(None),
+                wake: Condvar::new(),
+                ready: Mutex::new(None),
+                recycle: Mutex::new(None),
+            });
+            let bg = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("pegasus-overlay".into())
+                .spawn(move || corner_worker_loop(bg));
+            state
+        })
+    }
+
+    fn corner_worker_loop(state: Arc<CornerAsync>) {
+        let mut scratch: Vec<u8> = Vec::new();
+        loop {
+            let job = {
+                let mut guard = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(j) = guard.take() {
+                        break j;
+                    }
+                    guard = state.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let (pic, scale) = raster_content(&job.content, job.width, job.height);
+            let pitch = (u64::from(pic.width) * job.texel.bytes() as u64)
+                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            let total = (pitch * u64::from(pic.height)) as usize;
+            if let Ok(mut rec) = state.recycle.try_lock()
+                && let Some(buf) = rec.take()
+            {
+                scratch = buf;
+            }
+            if scratch.len() < total {
+                scratch.resize(total, 0);
+            } else {
+                scratch.truncate(total);
+            }
+            // SAFETY: `scratch` has at least `pitch * pic.height` bytes.
+            unsafe { encode(&pic, job.texel, scratch.as_mut_ptr(), pitch as usize) };
+            let encoded = CornerEncoded {
+                number: job.number,
+                output: (job.width, job.height, job.format.0),
+                pic_w: pic.width,
+                pic_h: pic.height,
+                pitch,
+                scale,
+                inset: (CORNER_INSET * scale).round() as u32,
+                bytes: std::mem::take(&mut scratch),
+            };
+            let prev = state.ready.lock().unwrap_or_else(|e| e.into_inner()).replace(encoded);
+            if let Some(old) = prev {
+                scratch = old.bytes;
+            }
+        }
+    }
+
+    fn raster_content(content: &Content, width: u32, height: u32) -> (Picture, f32) {
+        match content {
+            Content::Menu(view) => {
+                let s = menu_ui::menu_scale(width, height);
+                (menu_ui::raster_menu(view, s), s)
+            }
+            Content::Panel(panel) => {
+                let (lw, lh) = panel_logical_size(panel);
+                let mut s = hud_scale(height);
+                let max_w = width.saturating_sub(32) as f32 / lw.max(1) as f32;
+                let max_h = height.saturating_sub(32) as f32 / lh.max(1) as f32;
+                s = s.min(max_w).min(max_h).clamp(0.65, 2.25);
+                (raster_panel(panel, s), s)
+            }
+        }
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -719,17 +888,48 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Vec<OverlayHold>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let buffers: Vec<OverlayHold> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
 
+    fn acquire_ring_slot(host: &crate::host::Host, d: &mut Drawn, needed: u64) -> Option<usize> {
+        let active_idx = d.active.map(|(i, _)| i);
+        // Prefer an idle slot already large enough (zero allocation).
+        if let Some(idx) = d.ring.iter().enumerate().position(|(i, s)| {
+            Some(i) != active_idx && Arc::strong_count(&s.in_flight) == 1 && s.capacity >= needed
+        }) {
+            return Some(idx);
+        }
+        // Otherwise replace an undersized idle slot if one exists.
+        if let Some(idx) = d.ring.iter().enumerate().position(|(i, s)| {
+            Some(i) != active_idx && Arc::strong_count(&s.in_flight) == 1
+        }) {
+            let alloc_bytes = needed.next_multiple_of(64 << 10);
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, alloc_bytes)?;
+            d.ring[idx] = UploadSlot { resource, data, capacity: alloc_bytes, in_flight: Arc::new(()) };
+            return Some(idx);
+        }
+        // Or grow the ring up to MAX_RING_SLOTS.
+        if d.ring.len() < MAX_RING_SLOTS {
+            let alloc_bytes = needed.next_multiple_of(64 << 10);
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, alloc_bytes)?;
+            d.ring.push(UploadSlot { resource, data, capacity: alloc_bytes, in_flight: Arc::new(()) });
+            return Some(d.ring.len() - 1);
+        }
+        // All 4 slots are currently in flight on the GPU: wait for next frame rather than stalling.
+        None
+    }
+
     fn raster_if_changed(place: Place, drawn_num: u64, width: u32, height: u32) -> Option<(u64, Picture, f32)> {
+        if SLOTS[place as usize].latest.load(Ordering::Acquire) == drawn_num {
+            return None;
+        }
         let (number, content) = {
             let guard = SLOTS[place as usize].content.lock().unwrap_or_else(|e| e.into_inner());
             let (n, c) = guard.as_ref()?;
@@ -738,22 +938,8 @@ mod copy {
             }
             (*n, c.clone())
         };
-        match content {
-            Content::Menu(view) => {
-                let s = menu_ui::menu_scale(width, height);
-                let pic = menu_ui::raster_menu(&view, s);
-                Some((number, pic, s))
-            }
-            Content::Panel(panel) => {
-                let (lw, lh) = panel_logical_size(&panel);
-                let mut s = hud_scale(height);
-                let max_w = width.saturating_sub(32) as f32 / lw.max(1) as f32;
-                let max_h = height.saturating_sub(32) as f32 / lh.max(1) as f32;
-                s = s.min(max_w).min(max_h).clamp(0.65, 2.25);
-                let pic = raster_panel(&panel, s);
-                Some((number, pic, s))
-            }
-        }
+        let (pic, s) = raster_content(&content, width, height);
+        Some((number, pic, s))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,7 +952,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<OverlayHold> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -774,37 +960,107 @@ mod copy {
         }
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
-            buffer: None,
+            ring: Vec::new(),
+            active: None,
             number: 0,
+            requested: 0,
             inset: 0,
             scale: 1.0,
         });
-        if let Some((number, picture, s)) = raster_if_changed(place, d.number, width, height) {
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
+
+        if place == Place::Corner {
+            // Non-blocking async path for periodic 250ms Perf HUD: rasterization & encoding
+            // run entirely on `pegasus-overlay`, so the Submit/Present thread never stalls.
+            let worker = corner_async();
+            if let Ok(mut ready) = worker.ready.try_lock()
+                && let Some(enc) = ready.take()
+            {
+                if enc.output == output && enc.number > d.number {
+                    let needed = enc.bytes.len() as u64;
+                    if let Some(slot_idx) = acquire_ring_slot(host, d, needed) {
+                        // SAFETY: `slot` is idle (`strong_count == 1`) with `capacity >= needed`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(enc.bytes.as_ptr(), d.ring[slot_idx].data, enc.bytes.len());
+                        }
+                        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: enc.pic_w,
+                                Height: enc.pic_h,
+                                Depth: 1,
+                                RowPitch: enc.pitch as u32,
+                            },
+                        };
+                        d.active = Some((slot_idx, footprint));
+                        d.number = enc.number;
+                        d.scale = enc.scale;
+                        d.inset = enc.inset;
+                    } else {
+                        // Ring momentarily full: keep ready buffer for the next present.
+                        *ready = Some(enc);
+                        return emit_active(d, list, back, width, height, place);
+                    }
+                }
+                if let Ok(mut rec) = worker.recycle.try_lock() {
+                    *rec = Some(enc.bytes);
+                }
+            }
+            let latest = SLOTS[place as usize].latest.load(Ordering::Acquire);
+            if latest != d.requested && latest != 0 {
+                let maybe_content = SLOTS[place as usize]
+                    .content
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if let Some((num, content)) = maybe_content {
+                    d.requested = num;
+                    let mut pend = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    *pend = Some(CornerJob { number: num, width, height, format, texel, content });
+                    worker.wake.notify_one();
+                }
+            }
+        } else if let Some((number, picture, s)) = raster_if_changed(place, d.number, width, height) {
+            let pitch = (u64::from(picture.width) * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: fresh mapped upload buffer sized for `pitch * picture.height`.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
-            d.number = number;
-            d.scale = s;
-            d.inset = if place == Place::Middle {
-                0
-            } else {
-                (CORNER_INSET * s).round() as u32
-            };
+            let needed = pitch * u64::from(picture.height);
+            if let Some(slot_idx) = acquire_ring_slot(host, d, needed) {
+                // SAFETY: `slot` is idle (`strong_count == 1`) with `capacity >= needed`.
+                unsafe { encode(&picture, texel, d.ring[slot_idx].data, pitch as usize) };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: picture.width,
+                        Height: picture.height,
+                        Depth: 1,
+                        RowPitch: pitch as u32,
+                    },
+                };
+                d.active = Some((slot_idx, footprint));
+                d.number = number;
+                d.scale = s;
+                d.inset = if place == Place::Middle {
+                    0
+                } else {
+                    (CORNER_INSET * s).round() as u32
+                };
+            }
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+
+        emit_active(d, list, back, width, height, place)
+    }
+
+    fn emit_active(
+        d: &Drawn,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        place: Place,
+    ) -> Option<OverlayHold> {
+        let (slot_idx, footprint) = d.active?;
+        let slot = &d.ring[slot_idx];
         let f = footprint.Footprint;
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
@@ -828,9 +1084,9 @@ mod copy {
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: borrowed pointer not released by the copy location.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            pResource: unsafe { std::mem::transmute_copy(&slot.resource) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: borrowed pointer not released by the copy location.
@@ -840,6 +1096,6 @@ mod copy {
         };
         // SAFETY: open command list; back buffer is in copy-destination state and bounds-checked.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(OverlayHold(slot.resource.clone(), Arc::clone(&slot.in_flight)))
     }
 }

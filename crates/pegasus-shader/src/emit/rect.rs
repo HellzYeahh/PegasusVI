@@ -18,10 +18,11 @@
 //! space and on the screen, whatever the interpolation mode); three that
 //! differ in w, or are not such corners, stay the triangle they make.
 //!
-//! Flat values are the first vertex's: both triangles start with it (the
-//! halves on either side of the diagonal through it, turning as the three
-//! vertices do), which is the vertex the host takes a flat input from, and
-//! the fourth vertex's integer outputs are the first vertex's.
+//! Flat values are the first vertex's: the four-vertex triangle strip writes
+//! the first vertex's integer outputs to all four emitted vertices so both
+//! triangles' provoking vertices carry it, while rotating the strip start to
+//! the detected corner so both triangles preserve the input winding without
+//! needing `cutStream`.
 //!
 //! shortcut: that the console takes a rectangle's flat values from its
 //! first vertex follows from the hardware's provoking-vertex setting for
@@ -33,8 +34,8 @@ use super::shader::{Geometry, Shader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
 
-/// Vertices emitted per rectangle: two triangles.
-const VERTICES: u32 = 6;
+/// Vertices emitted per rectangle: a single 4-vertex triangle strip (2 triangles).
+const VERTICES: u32 = 4;
 
 /// The scalars a geometry shader may emit per invocation (vertices times
 /// output components).
@@ -172,33 +173,41 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         corner.push(here);
     }
 
-    // What the six emitted vertices carry: [element][column][vertex].
-    let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
+    // What the four strip vertices carry: [element][column][vertex].
+    let mut emitted: Vec<Vec<[V; 4]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let float = s.inputs[id].comp == 9;
         let mut out = Vec::new();
         for &[p0, p1, p2] in columns {
-            // The fourth vertex: `a + b - corner`. Integers (flat), and
-            // three vertices without a corner, keep the first vertex's
-            // value; the second triangle of the latter is then empty.
-            let mut fourth = p0;
-            if float {
-                for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let sum = s.m.bin(b, Bin::Add, a, c);
-                    let opposite = s.m.bin(b, Bin::Sub, sum, at);
-                    fourth = s.m.select(b, corner[k], opposite, fourth);
-                }
+            if !float {
+                // Flat integer outputs always come from vertex 0 for both triangles.
+                out.push([p0, p0, p0, p0]);
+                continue;
             }
-            // Corner first: (v0, v1, v3), (v0, v3, v2). Second: (v0, v1,
-            // v2), (v0, v2, v3). Third: (v0, v1, v2), (v0, v3, v1).
-            let third = s.m.select(b, corner[0], fourth, p2);
-            let fifth = s.m.select(b, corner[1], p2, fourth);
-            let sixth = s.m.select(b, corner[0], p2, p1);
-            let sixth = s.m.select(b, corner[1], fourth, sixth);
-            out.push([p0, p1, third, p0, fifth, sixth]);
+            // The fourth vertex: `a + b - corner`. Three vertices without a
+            // detected corner emit `[p0, p1, p2, p2]` so triangle 0 stays the
+            // input triangle and triangle 1 is degenerate.
+            let mut fourth = p2;
+            for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
+                .into_iter()
+                .enumerate()
+            {
+                let sum = s.m.bin(b, Bin::Add, a, c);
+                let opposite = s.m.bin(b, Bin::Sub, sum, at);
+                fourth = s.m.select(b, corner[k], opposite, fourth);
+            }
+            // Rotate the strip start to the corner vertex so both strip triangles
+            // preserve the exact winding of `(v0, v1, v2)`:
+            // - corner[0] or none: `[v0, v1, v2, v3/v2]`
+            // - corner[1]:         `[v1, v2, v0, v3]`
+            // - corner[2]:         `[v2, v0, v1, v3]`
+            let q0 = s.m.select(b, corner[2], p2, p0);
+            let q0 = s.m.select(b, corner[1], p1, q0);
+            let q1 = s.m.select(b, corner[2], p0, p1);
+            let q1 = s.m.select(b, corner[1], p2, q1);
+            let q2 = s.m.select(b, corner[2], p1, p2);
+            let q2 = s.m.select(b, corner[1], p0, q2);
+            out.push([q0, q1, q2, fourth]);
         }
         emitted.push(out);
     }
@@ -232,10 +241,6 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
-        // The strip ends after the first triangle.
-        if vertex == 2 {
-            s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
-        }
     }
     s.m.terminate(b, Term::Ret);
     Ok(s.finish())

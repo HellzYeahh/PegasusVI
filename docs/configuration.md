@@ -107,6 +107,16 @@ Once present, configure **Render resolution** (`auto` or live fixed size), **Ups
 | `PEGASUS_DS_LIGHTBAR` | `RRGGBB` or `off` | DualSense / DualShock 4 lightbar color |
 | `PEGASUS_ASYNC_COMPUTE` | `0` / `1` | Enable the title's asynchronous compute schedule on the hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (also configurable in `F1` -> `Advanced`) |
 | `PEGASUS_ASYNC_COMPUTE_DIRECT` | `0` / `1` | Fallback toggle (`1`) to back the async compute queue with a second `D3D12_COMMAND_LIST_TYPE_DIRECT` queue instead of hardware `COMPUTE` |
+| `PEGASUS_CL12_ASYNC` | `0` / `1` (default `1`) | Use Agility SDK `1.621.0` `ID3D12GraphicsCommandList12` native batched async copies (`CopyBufferRegions`, `CopyTextureRegions`, `CopyResources`) when supported by the GPU driver |
+| `PEGASUS_WIDE_DISPATCH_1D` | `0` / `1` (default `1`) | Use Agility SDK `OPTIONS22` `Max1DDispatchSize` single-pass wide 1D dispatches instead of splitting dispatches above 65,535 groups |
+| `PEGASUS_UAV_DEPTH` | `0` / `1` (default `1`) | Use Agility SDK `1.621.0` native UAVs of single-plane depth buffers (`D3D12_FEATURE_UAV_OF_DEPTH_STENCIL`), eliminating colour-twin copies |
+| `PEGASUS_HOST_FLOAT` | `0`, `off`, `1`, `on`, or bitmask | Control NVIDIA fast-float / native FP16 / FP32 FTZ shader lowering (defaults to `0xF7` on NVIDIA GPUs, `0` on non-NVIDIA; set `0` for strict software-emulated lowering) |
+| `PEGASUS_D3D_BG_OPT` | `1` (default), `0`, `nocache` | Disable D3D12 dynamic background shader recompilation threads while keeping the implicit driver shader cache active (`0` restores stock D3D12 behavior; `nocache` also disables the implicit driver cache for diagnostics) |
+| `PEGASUS_OPT_COALESCE_ECL` | `0` / `1` (default `1`) | Coalesce pre-submission layer command lists into the submission's `ExecuteCommandLists` call |
+| `PEGASUS_OPT_RT_BARRIERS` | `0` / `1` (default `1`) | Coalesce ray-tracing acceleration structure build barriers and skip redundant post-build readback slots on in-place BLAS refits |
+| `PEGASUS_OPT_BARRIER_DIET` | `0` / `1` (default `1`) | Deduplicate and merge redundant global D3D12 barriers emitted by title barrier batches |
+| `PEGASUS_RAGE_HOOKS` | `0` / `1` (default `1`) | Enable console `clwb` cache-writeback bypass and runtime-detected AVX-512 sphere culling (`0` or `off` falls back to stock console routines) |
+| `PEGASUS_ASYNC_APU` | `0` / `1` (default `0`) | Opt-in 3-worker asynchronous Opus/APU audio decode pool (off by default to avoid preempting command-list recording workers on 8-core CPUs; enable on high-core-count CPUs if desired) |
 | `PEGASUS_PIPELINE_WAIT_MS` | Milliseconds (e.g. `8`) | Cap per-frame wait when compiling new pipelines mid-play |
 | `PEGASUS_NO_ADVISOR` | `0` / `1` | Silence startup hardware/driver checks |
 

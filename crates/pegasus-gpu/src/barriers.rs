@@ -1002,6 +1002,56 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates exact duplicate global barriers, collapses to [`FULL`] when
+    /// a full barrier is already present, and merges global barriers that share
+    /// identical `(SyncBefore, SyncAfter)` scopes when the combined access mask
+    /// remains legal for D3D12 (`global_takes`).
+    fn coalesce(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let g = self.kept[i];
+            let mut merged = false;
+            for prev in &mut self.kept[..out_len] {
+                if *prev == g {
+                    merged = true;
+                    break;
+                }
+                if prev.sync == g.sync
+                    && prev.access[0] != ACCESS_NO_ACCESS
+                    && prev.access[1] != ACCESS_NO_ACCESS
+                    && g.access[0] != ACCESS_NO_ACCESS
+                    && g.access[1] != ACCESS_NO_ACCESS
+                {
+                    let combine = |a: u32, b: u32| {
+                        if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b }
+                    };
+                    let cand = Global {
+                        sync: prev.sync,
+                        access: [combine(prev.access[0], g.access[0]), combine(prev.access[1], g.access[1])],
+                    };
+                    if cand.global_takes() {
+                        *prev = cand;
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            if !merged {
+                self.kept[out_len] = g;
+                out_len += 1;
+            }
+        }
+        self.kept.truncate(out_len);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1017,7 +1067,7 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let depth_unordered = crate::resource::uses_depth_twin(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1315,6 +1365,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read, compute);
         read.widen();
         read.host_access();
+        if crate::perf_flags::opt_barrier_diet() {
+            read.coalesce();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -2074,5 +2127,39 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn coalesce_dedups_merges_same_sync_and_subsumes_full() {
+        let uav_to_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let uav_to_uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let copy_to_srv = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+
+        let mut read = Read::default();
+        read.kept = vec![uav_to_srv, uav_to_srv, uav_to_uav, copy_to_srv];
+        read.coalesce();
+        assert_eq!(read.kept.len(), 2);
+        assert_eq!(
+            read.kept[0],
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+            }
+        );
+        assert_eq!(read.kept[1], copy_to_srv);
+
+        let mut full_read = Read::default();
+        full_read.kept = vec![uav_to_srv, FULL, copy_to_srv];
+        full_read.coalesce();
+        assert_eq!(full_read.kept, vec![FULL]);
     }
 }

@@ -19,6 +19,10 @@
 ### `Error: no replacement shaders`
 - `pegasus.exe` expects `bin\shader-replace\` next to `pegasus.exe` (or a folder pointed to by `PEGASUS_SHADER_REPLACE`). Always run from the complete staged `pegasus-public\` directory built via `build.ps1`.
 
+### D3D12 Device Creation Fails on Launch (`D3D12Core.dll` / Agility SDK `1.621.0`)
+- `pegasus.exe` requires **DirectX 12 Agility SDK `1.621.0`** (`D3D12SDKVersion = 621`). Ensure `bin\D3D12\D3D12Core.dll` (version `1.621.0.*`, plus optional `d3d12SDKLayers.dll`) sits next to `bin\pegasus.exe`. Older `D3D12Core.dll` versions (such as `1.620.2` or earlier) will be rejected by the D3D12 loader.
+- When diagnosing driver-specific regressions or artifacts, you can isolate individual runtime optimizations via environment variables: `PEGASUS_CL12_ASYNC=0`, `PEGASUS_UAV_DEPTH=0`, `PEGASUS_HOST_FLOAT=0`, `PEGASUS_OPT_COALESCE_ECL=0`, `PEGASUS_OPT_RT_BARRIERS=0`, `PEGASUS_D3D_BG_OPT=0`, or `PEGASUS_RAGE_HOOKS=0`.
+
 ### No Input Response on the Title Screen
 - Check the top-center pipeline compilation progress bar: input is held until the initial pipeline compilation batch completes.
 - If using a DualSense or DualShock controller, close Steam or third-party controller wrappers that claim exclusive HID access.

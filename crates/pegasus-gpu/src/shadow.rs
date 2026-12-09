@@ -138,6 +138,29 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Last frame number on which an unwatched copy was whole-refreshed by
+    /// `crate::draw::State::heap_buffers` (`u64::MAX`: never). Lock-free
+    /// replacement for a global mutex so parallel recording threads do not
+    /// serialize across every heap pass.
+    last_whole_frame: AtomicU64,
+}
+
+/// Immutable snapshot of a descriptor heap's picked spans (`crate::draw::Picks`).
+///
+/// Shared via `Arc` across command lists and `Touch` flight records so
+/// `heap_buffers`, `HostList::hold_copy_batch`, and `Touch::of` pay one
+/// `Arc::clone` instead of cloning and hashing ~6,300 `Arc<Shadow>` entries
+/// per command list and per submission.
+pub(crate) struct HeldBatch {
+    pub(crate) spans: Box<[(Arc<Shadow>, u64, u64)]>,
+    pub(crate) bytes: u64,
+    /// Pointer keys (`Arc::as_ptr(s) as usize`) of every pure-held copy in
+    /// `spans` (`Shadow::is_pure_held`).
+    pub(crate) held_keys: crate::host::FastSet<usize>,
+    /// Indices into `spans` requiring per-span `Shadow::refresh` work beyond
+    /// holding the copy alive (non-owned buffers, buffer objects with
+    /// open-lock checks, or all spans in diagnostics builds).
+    pub(crate) active_indices: Box<[u32]>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1689,7 +1712,46 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Claims the single per-frame whole refresh for an unwatched copy in
+    /// `crate::draw::State::heap_buffers`. Returns `true` if this call claimed
+    /// `frame` and should refresh; `false` if already claimed for `frame` or
+    /// a later frame.
+    #[inline]
+    pub(crate) fn claim_whole_refresh(&self, frame: u64) -> bool {
+        let mut cur = self.last_whole_frame.load(Ordering::Relaxed);
+        loop {
+            if cur != u64::MAX && frame <= cur {
+                return false;
+            }
+            match self.last_whole_frame.compare_exchange_weak(
+                cur,
+                frame,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Whether `Shadow::refresh` on this copy does nothing beyond keeping the
+    /// copy alive on the command list (`HostList::hold_copy`), allowing
+    /// `heap_buffers` to hold the entire heap batch with one `Arc::clone`.
+    #[inline]
+    pub(crate) fn is_pure_held(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            false
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.owned && self.uploaded.is_none()
+        }
+    }
+
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1872,6 +1934,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            last_whole_frame: AtomicU64::new(u64::MAX),
         }
     }
 

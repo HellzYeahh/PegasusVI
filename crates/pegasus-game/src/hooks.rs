@@ -1243,6 +1243,11 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// SoA sphere-distance culling + stream compaction (`+0x54C_03E0`):
+    /// `(out_indices, out_dist2, out_count, soa, start_chunk, end_chunk, origin) -> new_count`.
+    /// Replaced with a native AVX-512 16-wide implementation using hardware
+    /// `vpcompressd` / `vcompressps` when `PEGASUS_RAGE_HOOKS` is enabled.
+    pub sphere_cull: Option<Function>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1964,6 +1969,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    // push rsi; push rdi; sub rsp, 48h (6 bytes, zero RIP-relative operands).
+    sphere_cull: Some(Function { rva: 0x54C_03E0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48], rip_relative: &[] }),
 }];
 
 /// The audio mixer's lock leak, and the title's mode without an audio

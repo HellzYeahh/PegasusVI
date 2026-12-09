@@ -110,10 +110,38 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// Reads the 8-byte header (`layout + 8..+16`: slot count + run counts) of a
+/// `rage_desc_table_layout` in a single unaligned load for fast cache validation.
+#[inline]
+pub(crate) fn layout_header(layout: u64) -> u64 {
+    // SAFETY: `layout` is a valid `rage_desc_table_layout` pointer (title data).
+    unsafe { ((layout + 8) as *const u64).read_unaligned() }
+}
+
+const LAYOUT_CACHE_SLOTS: usize = 64;
+
+struct CachedLayout {
+    layout: u64,
+    header: u64,
+    persistent: bool,
+    count: u32,
+    entries: Vec<u32>,
+}
+
+thread_local! {
+    /// Direct-mapped per-thread cache of parsed `rage_desc_table_layout` entries.
+    /// Layouts are immutable title shader-effect data; validating the 8-byte header
+    /// (`count` + run byte counts) also guards against any hypothetical reuse.
+    static LAYOUT_CACHE: std::cell::RefCell<Vec<Option<CachedLayout>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
+/// [`CLASS_SHIFT`]), read from its layout now (or served from the thread-local
+/// layout cache when the layout pointer and 8-byte header match). None for no
+/// description or no layout. An entry at or past the table's size is left out
+/// (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     let (layout, persistent) = match described {
         Described::None => return None,
@@ -123,19 +151,35 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    let header = layout_header(layout);
+    let slot = (((layout >> 4) ^ (layout >> 11)) as usize ^ usize::from(persistent)) & (LAYOUT_CACHE_SLOTS - 1);
+    let hit = LAYOUT_CACHE.with_borrow(|cache| {
+        if let Some(Some(c)) = cache.get(slot)
+            && c.layout == layout
+            && c.header == header
+            && c.persistent == persistent
+        {
+            out.extend_from_slice(&c.entries);
+            return Some(c.count);
+        }
+        None
+    });
+    if let Some(count) = hit {
+        return Some(count);
+    }
+    let count = u32::from(header as u16);
+    let b10 = ((header >> 16) & 0xFF) as u32;
+    let b11 = ((header >> 24) & 0xFF) as u32;
+    let b12 = ((header >> 32) & 0xFF) as u32;
+    let b13 = ((header >> 40) & 0xFF) as u32;
+    let b15 = ((header >> 56) & 0xFF) as u32;
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+        [(SRV, b10 + b11), (UAV, b12 + b13), (CBV, b15)]
     } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+        [(SRV, b11), (UAV, b13), (CBV, b15)]
     };
+    let start = out.len();
     let mut at = layout + 24;
     out.reserve(runs.iter().map(|r| r.1 as usize).sum());
     for (class, n) in runs {
@@ -159,6 +203,31 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let parsed = &out[start..];
+    LAYOUT_CACHE.with_borrow_mut(|cache| {
+        if cache.is_empty() {
+            cache.resize_with(LAYOUT_CACHE_SLOTS, || None);
+        }
+        match &mut cache[slot] {
+            Some(c) => {
+                c.layout = layout;
+                c.header = header;
+                c.persistent = persistent;
+                c.count = count;
+                c.entries.clear();
+                c.entries.extend_from_slice(parsed);
+            }
+            slot_opt => {
+                *slot_opt = Some(CachedLayout {
+                    layout,
+                    header,
+                    persistent,
+                    count,
+                    entries: parsed.to_vec(),
+                });
+            }
+        }
+    });
     Some(count)
 }
 
@@ -375,6 +444,7 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
+#[inline(always)]
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);

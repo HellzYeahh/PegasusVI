@@ -152,7 +152,11 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        *shadows = vec![None; slots as usize];
+        SHADOWS_GEN.fetch_add(1, Ordering::Release);
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -322,6 +326,17 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Monotonic generation bumped under `SHADOWS.write()` so recording workers
+/// cache slot -> `Arc<Shadow>` in TLS without bouncing the global `RwLock`.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
+
+const TLS_SHADOW_SLOTS: usize = 16;
+
+thread_local! {
+    static TLS_SHADOWS: std::cell::RefCell<(u64, [(u32, Option<Arc<Shadow>>); TLS_SHADOW_SLOTS])> =
+        const { std::cell::RefCell::new((0, [const { (u32::MAX, None) }; TLS_SHADOW_SLOTS])) };
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -374,6 +389,7 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_GEN.fetch_add(1, Ordering::Release);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -453,6 +469,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_GEN.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -804,7 +821,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !crate::safecopy::copy_known(system as *const u8, data, len)
+        && !crate::host::read_title(system as *const u8, into)
+    {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -936,7 +955,35 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address);
+    let epoch = SHADOWS_GEN.load(Ordering::Acquire);
+    let shadow = TLS_SHADOWS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != epoch {
+            for e in &mut cache.1 {
+                *e = (u32::MAX, None);
+            }
+            cache.0 = epoch;
+        }
+        let idx = (slot as usize) & (TLS_SHADOW_SLOTS - 1);
+        if cache.1[idx].0 == slot {
+            return cache.1[idx].1.clone();
+        }
+        let (found, cur_epoch) = {
+            let guard = SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+            let cur_epoch = SHADOWS_GEN.load(Ordering::Acquire);
+            let found = guard.get(slot as usize).cloned().flatten();
+            (found, cur_epoch)
+        };
+        if cur_epoch != cache.0 {
+            for e in &mut cache.1 {
+                *e = (u32::MAX, None);
+            }
+            cache.0 = cur_epoch;
+        }
+        cache.1[idx] = (slot, found.clone());
+        found
+    });
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);

@@ -51,14 +51,14 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,18 +183,27 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
+/// A copy queued: `len` bytes from `offset` of an upload arena (`arena: Some(i)`)
+/// or standalone upload buffer (`own_buffer: Some(buf)`), to offset `at` of the
+/// card buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) own_buffer: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken_n`] decrements `waiting` in O(1).
     pieces: u32,
+}
+
+impl Queued {
+    #[inline]
+    pub(crate) fn source<'a>(&'a self, arenas: &'a [Option<ID3D12Resource>]) -> &'a ID3D12Resource {
+        self.own_buffer
+            .as_ref()
+            .unwrap_or_else(|| arenas[self.arena.expect("arena copy without index")].as_ref().expect("live staging arena"))
+    }
 }
 
 /// The card buffer and what it is of.
@@ -222,6 +231,9 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Non-atomic per-event counters updated under `FEED` lock to eliminate
+    /// cross-core cache-line atomic bouncing in [`written`].
+    counts: [u64; 2 * EVENTS + 6],
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -240,6 +252,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    counts: [0; 2 * EVENTS + 6],
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -265,6 +278,127 @@ pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| pegasus_core::env::var_os("PEGASUS_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
+
+/// Cache-line-padded sharded reader-writer gate for parallel upload-memory copies
+/// (`take()`) against `take_for_send`/`send`.
+///
+/// Readers (`heapfeed::written` across 8+ RAGE workers) increment/decrement only
+/// their own thread-local cache-line slot instead of bouncing a single `RwLock`
+/// word across cores under heavy parallel recording.
+/// Lock hierarchy remains strictly `COPY_GATE` -> `FEED`.
+const COPY_GATE_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct CopyGateSlot(AtomicU32);
+
+#[repr(align(64))]
+struct CopyGateFlag(AtomicBool);
+
+struct ShardedCopyGate {
+    slots: [CopyGateSlot; COPY_GATE_SHARDS],
+    draining: CopyGateFlag,
+    drain_lock: Mutex<()>,
+    drain_cv: Condvar,
+    next_slot: AtomicUsize,
+}
+
+struct CopyGateReadGuard<'a> {
+    gate: &'a ShardedCopyGate,
+    slot: usize,
+}
+
+struct CopyGateWriteGuard<'a> {
+    gate: &'a ShardedCopyGate,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl ShardedCopyGate {
+    const fn new() -> Self {
+        Self {
+            slots: [const { CopyGateSlot(AtomicU32::new(0)) }; COPY_GATE_SHARDS],
+            draining: CopyGateFlag(AtomicBool::new(false)),
+            drain_lock: Mutex::new(()),
+            drain_cv: Condvar::new(),
+            next_slot: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn thread_slot(&self) -> usize {
+        thread_local! {
+            static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+        }
+        SLOT.with(|c| {
+            let s = c.get();
+            if s != usize::MAX {
+                s
+            } else {
+                let assigned = self.next_slot.fetch_add(1, Ordering::Relaxed) % COPY_GATE_SHARDS;
+                c.set(assigned);
+                assigned
+            }
+        })
+    }
+
+    #[inline]
+    fn read(&self) -> CopyGateReadGuard<'_> {
+        let slot = self.thread_slot();
+        loop {
+            // `SeqCst` pairs with `draining.store(true, SeqCst)` + `slot.load(SeqCst)` in `write()`.
+            self.slots[slot].0.fetch_add(1, Ordering::SeqCst);
+            if !self.draining.0.load(Ordering::SeqCst) {
+                return CopyGateReadGuard { gate: self, slot };
+            }
+            self.slots[slot].0.fetch_sub(1, Ordering::Release);
+            let mut g = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.draining.0.load(Ordering::Acquire) {
+                g = self.drain_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn write(&self) -> CopyGateWriteGuard<'_> {
+        let lock = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.draining.0.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        loop {
+            let mut active = false;
+            for s in &self.slots {
+                if s.0.load(Ordering::SeqCst) != 0 {
+                    active = true;
+                    break;
+                }
+            }
+            if !active {
+                break;
+            }
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        CopyGateWriteGuard { gate: self, _lock: lock }
+    }
+}
+
+impl Drop for CopyGateReadGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.gate.slots[self.slot].0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Drop for CopyGateWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.gate.draining.0.store(false, Ordering::Release);
+        self.gate.drain_cv.notify_all();
+    }
+}
+
+static COPY_GATE: ShardedCopyGate = ShardedCopyGate::new();
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
@@ -359,12 +493,16 @@ fn can_coalesce_span(
 }
 
 impl Feed {
+    #[inline]
+    fn add_count(&mut self, at: usize, n: u64) {
+        self.counts[at] = self.counts[at].wrapping_add(n);
+    }
+
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, own_buffer: Option<ID3D12Resource>, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
@@ -373,21 +511,25 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { own_buffer, offset, arena, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
     }
 
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    /// Reserves upload memory and queues the copy for `[from, to)` under `FEED`.
+    /// On the normal (non-`model`) path, returns `Ok(Some((from, dst, len)))` so the
+    /// caller can perform `take()` into the privately reserved slice after dropping `FEED`
+    /// while holding `COPY_GATE.read()`.
+    fn reserve(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+    ) -> Result<Option<(usize, *mut u8, usize)>, Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let crate::staging::RawPiece { own_buffer, offset, data, arena } = self.staging.cut_raw_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -397,11 +539,19 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            self.push_queued(own_buffer, offset, arena, (from - start) as u64, len);
+            return Ok(None);
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.push_queued(own_buffer, offset, arena, (from - start) as u64, len);
+        Ok(Some((from, data, to - from)))
+    }
+
+    /// Title bytes `[from, to)` of the heap into upload memory, and their
+    /// copy queued, in this one section of the feed's lock.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some((src, dst, n)) = self.reserve(start, from, to, made)? {
+            take(src, dst, n);
+        }
         Ok(())
     }
 }
@@ -647,28 +797,40 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let track_held = tracing::enabled!(tracing::Level::DEBUG);
     loop {
+        let copy_gate = COPY_GATE.read();
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = track_held.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
+            feed.add_count(DROPPED, 1);
+            feed.add_count(DROPPED + 1, len as u64);
             drop(feed);
+            drop(copy_gate);
             drop(made);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut pending_first: Option<(usize, *mut u8, usize)> = None;
+        let mut pending_extra: Vec<(usize, *mut u8, usize)> = Vec::new();
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                match feed.reserve(start, a, b, &mut made) {
+                    Ok(deferred) => {
+                        if let Some(copy) = deferred {
+                            if pending_first.is_none() {
+                                pending_first = Some(copy);
+                            } else {
+                                pending_extra.push(copy);
+                            }
+                        }
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        feed.add_count(2 * event as usize, 1);
+                        feed.add_count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -685,14 +847,26 @@ pub fn written(address: usize, len: usize, event: Event) {
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
                 if !refused {
-                    count(REFUSED, 1);
+                    feed.add_count(REFUSED, 1);
                     refused = true;
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
+                feed.add_count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        if let Some(t0) = held {
+            feed.add_count(HELD_US, t0.elapsed().as_micros() as u64);
+        }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        // Copy title bytes into our privately reserved upload slices outside `FEED`
+        // so concurrent RAGE workers write upload memory in parallel; `copy_gate`
+        // prevents `take_for_send`/`send` from submitting until all writes finish.
+        if let Some((src, dst, n)) = pending_first {
+            take(src, dst, n);
+        }
+        for (src, dst, n) in pending_extra {
+            take(src, dst, n);
+        }
+        drop(copy_gate);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1624,9 +1798,16 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
+    }
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let mut f = feed();
+        for (dst, src) in c.iter_mut().zip(f.counts.iter_mut()) {
+            *dst = dst.wrapping_add(*src);
+            *src = 0;
+        }
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -1708,7 +1889,12 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    let same_buf = match (q.arena, r.arena) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => q.own_buffer == r.own_buffer,
+                        _ => false,
+                    };
+                    counts[4] += u64::from(same_buf && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1754,6 +1940,7 @@ pub(crate) fn queued() -> bool {
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
 /// `queued` (accounting for coalesced [`Queued::pieces`]).
+#[cfg(test)]
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
@@ -1769,22 +1956,26 @@ fn take_queued_pieces<T>(
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource)> {
+    let (queued, arenas, buffer) = {
+        let _copy_gate = COPY_GATE.write();
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let arenas = feed.staging.arena_buffers();
+        for q in &queued {
+            feed.staging.taken_n(q.arena, q.pieces, number);
+        }
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, arenas, heap.shadow.buffer.clone())
     };
     if crate::cardzones::times() {
         lie(&queued);
     }
-    Some((queued, buffer))
+    Some((queued, arenas, buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1792,28 +1983,32 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, arenas, buffer) = {
+        let _copy_gate = COPY_GATE.write();
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let arenas = feed.staging.arena_buffers();
+        for q in &queued {
+            feed.staging.taken_n(q.arena, q.pieces, number);
+        }
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (queued, arenas, heap.shadow.buffer.clone())
     };
     if crate::cardzones::times() {
         lie(&queued);
     }
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
+    // Borrow both destination (`&buffer`) and source (`q.source(&arenas)`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
         .iter()
         .map(|q| CopyRef {
             class: CopyClass::Heap,
             to: &buffer,
-            from: &q.buffer,
+            from: q.source(&arenas),
             offset: q.offset,
             at: q.at,
             len: q.len,
@@ -1823,8 +2018,8 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+        if let Some(own) = q.own_buffer {
+            crate::host::retire(own);
         }
     }
 }
@@ -2124,6 +2319,49 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn sharded_copy_gate_excludes_readers_during_write() {
+        use std::sync::atomic::AtomicUsize;
+
+        static GATE: ShardedCopyGate = ShardedCopyGate::new();
+        static ACTIVE_READERS: AtomicUsize = AtomicUsize::new(0);
+        static ACTIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+        const READERS: usize = 8;
+        const WRITERS: usize = 2;
+        const READ_ITERS: usize = 20_000;
+        const WRITE_ITERS: usize = 2_000;
+
+        let mut handles = Vec::new();
+        for _ in 0..READERS {
+            handles.push(std::thread::spawn(|| {
+                for _ in 0..READ_ITERS {
+                    let _r = GATE.read();
+                    ACTIVE_READERS.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(ACTIVE_WRITERS.load(Ordering::SeqCst), 0, "reader overlapped writer");
+                    ACTIVE_READERS.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for _ in 0..WRITERS {
+            handles.push(std::thread::spawn(|| {
+                for _ in 0..WRITE_ITERS {
+                    let _w = GATE.write();
+                    let prev_w = ACTIVE_WRITERS.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(prev_w, 0, "concurrent writers overlapped");
+                    assert_eq!(ACTIVE_READERS.load(Ordering::SeqCst), 0, "writer overlapped active reader");
+                    ACTIVE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        for s in &GATE.slots {
+            assert_eq!(s.0.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

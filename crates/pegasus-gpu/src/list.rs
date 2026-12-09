@@ -970,9 +970,10 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = pegasus_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    with_state(this, |host, state| {
+        state.flush_counts();
         host.close();
-    }
+    });
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {

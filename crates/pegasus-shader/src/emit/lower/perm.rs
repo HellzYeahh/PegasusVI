@@ -924,5 +924,87 @@ mod tests {
                 );
             });
         }
+
+        #[test]
+        fn hardware_bfe_and_f16_match_rdna2_on_gpu() {
+            let bfe_model = |a: u32, off: u32, w: u32, signed: bool| -> u32 {
+                let off = off & 31;
+                let w = w & 31;
+                if w == 0 {
+                    return 0;
+                }
+                let shifted = if signed {
+                    ((a as i32) >> off) as u32
+                } else {
+                    a >> off
+                };
+                let mask = (1u32 << w) - 1;
+                let r = shifted & mask;
+                if !signed {
+                    return r;
+                }
+                let left = 32 - w;
+                (((r << left) as i32) >> left) as u32
+            };
+            let cases: Vec<[u32; 4]> = vec![
+                [0xFEDC_BA98, 0, 8, 0],
+                [0xFEDC_BA98, 4, 12, 0],
+                [0xFEDC_BA98, 28, 8, 0], // off + w > 32!
+                [0x7EDC_BA98, 28, 8, 0], // off + w > 32 positive!
+                [0xFEDC_BA98, 13, 0, 0], // w == 0!
+                [0xFEDC_BA98, 37, 39, 0], // off >= 32, w >= 32!
+                [0x8000_0001, 0, 1, 0],
+                [0x8000_0001, 31, 1, 0],
+                [0x1234_5678, 16, 16, 0],
+                [0x8765_4321, 16, 16, 0],
+            ];
+            for (opc, signed) in [(0x148u16, false), (0x149u16, true)] {
+                let shader = build_cs(&vop3(opc, 0, vgpr(1), vgpr(2), vgpr(3)));
+                run_cases(&shader, &cases, 1, |backend, i, got| {
+                    let [a, off, w, _] = cases[i];
+                    let want = bfe_model(a, off, w, signed);
+                    assert_eq!(
+                        got[0], want,
+                        "{backend} bfe(signed={signed}) a={a:#010x} off={off} w={w}: got={:#010x} want={want:#010x}",
+                        got[0]
+                    );
+                });
+            }
+            // Test f16 RNE (`fptrunc` bit 6) & RTZ (`legacyF32ToF16` bit 4) vs software `f16_bits`!
+            let f_cases: Vec<[u32; 4]> = [
+                0.0f32, -0.0, 1.0, -1.0, 0.5, 65504.0, 65519.0, 65520.0, 1e10, -1e10,
+                f32::INFINITY, f32::NEG_INFINITY, 1e-6, -1e-6, 1e-40, 0.33333334,
+            ]
+            .into_iter()
+            .map(|x| [x.to_bits(), (-x).to_bits(), 0, 0])
+            .collect();
+            for (name, body, bits) in [
+                ("rtz_hw_vs_sw", vec![vop2(0x2f, 0, vgpr(1), 2)], 0xF7u32),
+                ("rne_hw_vs_sw", vec![vop1(0x00a, 0, vgpr(1))], 0xF7u32),
+            ] {
+                let prev = crate::emit::lower::set_test_host_float_bits(Some(0));
+                let sw_shader = build_cs(&body);
+                crate::emit::lower::set_test_host_float_bits(Some(bits));
+                let hw_shader = build_cs(&body);
+                crate::emit::lower::set_test_host_float_bits(prev);
+                let mut sw_out = Vec::new();
+                run_cases(&sw_shader, &f_cases, 1, |backend, i, got| {
+                    if backend == "hardware" {
+                        sw_out.push((i, got[0]));
+                    }
+                });
+                run_cases(&hw_shader, &f_cases, 1, |backend, i, got| {
+                    if backend == "hardware" {
+                        let want = sw_out.iter().find(|x| x.0 == i).unwrap().1;
+                        let f0 = f32::from_bits(f_cases[i][0]);
+                        assert_eq!(
+                            got[0], want,
+                            "{name} case {i} f={f0} ({:#010x}): hw={:#010x} sw={want:#010x}",
+                            f_cases[i][0], got[0]
+                        );
+                    }
+                });
+            }
+        }
     }
 }

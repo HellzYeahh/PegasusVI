@@ -79,6 +79,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A native 16-bit type (`half` or `i16`), as a result or an operand.
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -645,6 +647,66 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// Sound unsigned upper bound on a 32-bit integer value (`u32::MAX` when unknown).
+    fn u32_max_bound(&self, v: V, depth: u32) -> u32 {
+        if let Some((bits, k)) = self.int_k(v) {
+            return if bits <= 32 { k as u32 } else { u32::MAX };
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(i) = v else {
+            return u32::MAX;
+        };
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => {
+                self.u32_max_bound(*a, depth - 1).min(self.u32_max_bound(*b, depth - 1))
+            }
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => self.u32_max_bound(*a, depth - 1) >> (s as u32),
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                Some((_, 0)) => self.u32_max_bound(*a, depth - 1),
+                Some((_, s)) if s < 32 => {
+                    let s = s as u32;
+                    let ba = self.u32_max_bound(*a, depth - 1);
+                    if ba <= (u32::MAX >> s) {
+                        ba << s
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Add, a, b) => self
+                .u32_max_bound(*a, depth - 1)
+                .checked_add(self.u32_max_bound(*b, depth - 1))
+                .unwrap_or(u32::MAX),
+            Op::Bin(Bin::Or, a, b) => {
+                let u = self.u32_max_bound(*a, depth - 1) | self.u32_max_bound(*b, depth - 1);
+                if u == 0 { 0 } else { u32::MAX >> u.leading_zeros() }
+            }
+            Op::Select(_, t, f) => {
+                self.u32_max_bound(*t, depth - 1).max(self.u32_max_bound(*f, depth - 1))
+            }
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits < 32 => (1u32 << bits) - 1,
+                _ => u32::MAX,
+            },
+            Op::Call(f, args)
+                if args.len() == 3
+                    && self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 40) =>
+            {
+                self.u32_max_bound(args[1], depth - 1)
+                    .min(self.u32_max_bound(args[2], depth - 1))
+            }
+            _ => u32::MAX,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -841,6 +903,32 @@ impl Module {
                     }
                     _ => None,
                 }
+            }
+            Op::Call(f, ref args)
+                if args.len() == 3
+                    && self.funcs[f as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 40) =>
+            {
+                // UMin(a, b): constant fold, identity, and provable upper-bound elimination.
+                let (a, b) = (args[1], args[2]);
+                if a == b {
+                    return Some(a);
+                }
+                let (ka, kb) = (self.int_k(a).map(|k| k.1 as u32), self.int_k(b).map(|k| k.1 as u32));
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    return Some(self.i32(x.min(y)));
+                }
+                if let Some(y) = kb
+                    && self.u32_max_bound(a, 6) <= y
+                {
+                    return Some(a);
+                }
+                if let Some(x) = ka
+                    && self.u32_max_bound(b, 6) <= x
+                {
+                    return Some(b);
+                }
+                None
             }
             _ => None,
         }
@@ -1279,6 +1367,9 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let is_16bit = |ty: Ty| {
+            matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16))
+        };
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -1329,7 +1420,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= is_16bit(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.native_16bit |= is_16bit(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -1785,6 +1881,45 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn umin_upper_bound_and_const_fold_elide_redundant_clamps() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let voidt = s.t.void;
+        let (k0, k2, k4, k5, k100) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(5), s.m.i32(100));
+        let (k_max, k_lim, mask1) = (s.m.i32(0x7fff_ffc0), s.m.i32(2097151), s.m.i8(1));
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        // 1) (tid >> 5) << 2 has max bound 0x1fff_fffc <= 0x7fff_ffc0 -> UMin elided!
+        let sh5 = s.m.bin(b, Bin::LShr, tid, k5);
+        let tab_off = s.m.bin(b, Bin::Shl, sh5, k2);
+        let clamp_tab = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tab_off, k_max]);
+        // 2) UMin(tid, 2097151) << 2 has max bound 0x007f_fffc <= 0x7fff_ffc0 -> outer UMin elided!
+        let idx = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tid, k_lim]);
+        let sh2 = s.m.bin(b, Bin::Shl, idx, k2);
+        let clamp_shift = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[sh2, k_max]);
+        // 3) Constant UMin(100, 0x7fff_ffc0) -> 100.
+        let clamp_k = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[k100, k_max]);
+        // 4) Unbounded (tid << 4) MUST keep its UMin clamp!
+        let unb = s.m.bin(b, Bin::Shl, tid, k4);
+        let clamp_unb = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[unb, k_max]);
+        let sum1 = s.m.bin(b, Bin::Add, clamp_tab, clamp_shift);
+        let sum2 = s.m.bin(b, Bin::Add, clamp_k, clamp_unb);
+        let sum = s.m.bin(b, Bin::Add, sum1, sum2);
+        let uav = s.root_uav_handle(0);
+        let undef = s.m.undef(i32t);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, k0, undef, sum, sum, sum, sum, mask1, k4]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+        // Only the inner UMin(tid, 2097151) and unbounded UMin(tid << 4, 0x7fff_ffc0) should remain
+        // (store offset 0 is also constant <= 0x7fff_ffc0 and elided).
+        let umin_calls = s.m.blocks.iter().flat_map(|blk| &blk.body).filter(|&&i| {
+            matches!(&s.m.insts[i as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.binary.i32" && args.len() == 3 && s.m.int_k(args[0]).is_some_and(|(_, op)| op == 40))
+        }).count();
+        assert_eq!(umin_calls, 2, "expected exactly 2 surviving UMin calls");
     }
 
     #[test]

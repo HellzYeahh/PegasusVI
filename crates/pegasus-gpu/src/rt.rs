@@ -1951,15 +1951,52 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory via in-place VEH-protected copy first, falling
+/// back to the kernel only on fault (eliminates thousands of `ZwReadVirtualMemory`
+/// syscalls/frame during BVH batch builds).
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at < 0x10000 {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    (crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len())
+        || crate::host::read_into(at as *const u8, bytes))
+        .then_some(v)
+}
+
+/// Reads `N` contiguous bytes of title memory via in-place VEH-protected copy
+/// first, falling back to the kernel only on fault.
+#[inline]
+fn read_array<const N: usize>(at: u64) -> Option<[u8; N]> {
+    if at < 0x10000 {
+        return None;
+    }
+    let mut buf = [0u8; N];
+    (crate::safecopy::copy_known(at as *const u8, buf.as_mut_ptr(), N)
+        || crate::host::read_into(at as *const u8, &mut buf))
+        .then_some(buf)
+}
+
+#[inline]
+fn u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
 }
 
 /// One structure of a call, as the host builds it.
@@ -2020,16 +2057,49 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    let count = count.min(4096) as usize;
+    if count == 0 {
+        return;
+    }
+    // Read the whole batch of 80-byte build descriptions once via in-place VEH copy.
+    let mut raw_descs = vec![[0u8; 80]; count];
+    let total_bytes = count * 80;
+    let bulk_ok = (descs as u64) >= 0x10000
+        && (crate::safecopy::copy_known(descs, raw_descs.as_mut_ptr().cast::<u8>(), total_bytes)
+            || crate::host::read_into(descs, unsafe {
+                std::slice::from_raw_parts_mut(raw_descs.as_mut_ptr().cast::<u8>(), total_bytes)
+            }));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs = Vec::new();
+    let scratches: Vec<u64> = if bulk_ok {
+        raw_descs.iter().map(|b| u64_le(b, 0x28)).collect()
+    } else {
+        (0..count as u64).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect()
+    };
+    let mut jobs = Vec::with_capacity(count);
     for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let d = descs as u64 + (i as u64) * 80;
+        let desc_bytes = if bulk_ok {
+            Some(&raw_descs[i])
+        } else {
+            None
+        };
+        let Some(dest) = desc_bytes
+            .map(|b| u64_le(b, 0))
+            .or_else(|| read::<u64>(d))
+            .filter(|&a| a != 0)
+        else {
+            continue;
+        };
+        let posts = match desc_bytes {
+            Some(b) => post_asks_from(u32_le(b, 0x30), u64_le(b, 0x38)),
+            None => post_asks(d),
+        };
+        let hdr = match desc_bytes {
+            Some(b) => parse_header(&b[8..32]),
+            None => header(d + 8),
+        };
+        if let Some(mut job) = job_with_header(dest, hdr) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -2046,7 +2116,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2104,9 +2174,17 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
     let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    post_asks_from(n, at)
+}
+
+fn post_asks_from(n: u32, at: u64) -> Vec<u64> {
+    if n == 0 || at < 0x10000 {
+        return Vec::new();
+    }
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        let Some(raw) = read_array::<16>(at + p * 16) else { continue };
+        let (dest, kind) = (u64_le(&raw, 0), u32_le(&raw, 8));
         if dest == 0 {
             continue;
         }
@@ -2336,12 +2414,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
+    job_with_header(dest, header(inputs))
+}
+
+fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags, count, descs: at } = match hdr {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -2494,16 +2576,22 @@ struct Header {
     descs: u64,
 }
 
-fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
+#[inline]
+fn parse_header(raw: &[u8]) -> Result<Header, Refusal> {
+    let kind = u32_le(raw, 0);
+    let flags = u32_le(raw, 4);
+    let count = u32_le(raw, 8);
+    let layout = u32_le(raw, 12);
+    let descs = u64_le(raw, 16);
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
     Ok(Header { top: kind == 0, flags: host_flags(kind == 0, flags & 0x3F), count, descs })
+}
+
+fn header(at: u64) -> Result<Header, Refusal> {
+    let raw = read_array::<24>(at).ok_or(Refusal::Unreadable)?;
+    parse_header(&raw)
 }
 
 /// D3D12's build flags `PREFER_FAST_TRACE`, `PREFER_FAST_BUILD` and `MINIMIZE_MEMORY`.
@@ -2643,17 +2731,16 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    let raw = read_array::<56>(g).ok_or(Refusal::Unreadable)?;
+    if u32_le(&raw, 0) != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = u32_le(&raw, 4);
+    let transform = u64_le(&raw, 8);
+    let (index_format, vertex_format) = (u32_le(&raw, 16), u32_le(&raw, 20));
+    let (indices, vertices) = (u32_le(&raw, 24), u32_le(&raw, 28));
+    let (ib, vb) = (u64_le(&raw, 32), u64_le(&raw, 40));
+    let stride_word = u64_le(&raw, 48);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -3154,8 +3241,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
+    // Hoist the live bottom-level lookup table & offset upload ONCE per batch instead of
+    // re-copying ~60 KB into scratch and re-binding the compute PSO per TLAS.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    let mut batch_live: Option<(u64, u64, u32, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = None;
+    let rt_opt = crate::perf_flags::opt_rt_barriers();
+    let mut pool_barrier_done = false;
+    let mut pool_written: Vec<(u64, u64)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3171,25 +3264,34 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         else {
             continue;
         };
-        let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        let (table_gpu, offsets_gpu, table_pairs, holds, ranges) = match &batch_live {
+            Some(cached) => (cached.0, cached.1, cached.2, cached.3.clone(), cached.4.clone()),
+            None => {
+                let live = live();
+                let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+                let ranges = live.ranges.clone();
+                let bytes = (table.len() as u64 * 8).max(16);
+                let Some((t_gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the table fits.
+                unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+                let bytes = (offsets.len() as u64 * 4).max(16);
+                let Some((o_gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+                unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+                #[cfg(feature = "diagnostics")]
+                count_instances(&job.described, table, offsets);
+                let pairs = (table.len() / 2) as u32;
+                drop(live);
+                ready.copies.instances.bind(l);
+                batch_live = Some((t_gpu, o_gpu, pairs, holds.clone(), ranges.clone()));
+                (t_gpu, o_gpu, pairs, holds, ranges)
+            }
+        };
         l.hold(Box::new(array.clone()));
-        #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, table_pairs, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -3201,8 +3303,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            // read it. When `rt_opt` is on, emit the pool barrier once before the first TLAS
+            // dispatch and only re-barrier if a later TLAS in the same batch overlaps an
+            // already-written slice of `_pool`.
+            let range = (array.at, array.at + array.len);
+            let need_pool_barrier = !rt_opt
+                || !pool_barrier_done
+                || pool_written.iter().any(|&(s, e)| s < range.1 && range.0 < e);
+            if need_pool_barrier {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                pool_barrier_done = true;
+                pool_written.clear();
+            }
+            pool_written.push(range);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3233,10 +3346,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
-    // (one taken by a structure skipped below stays unused).
-    let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+    // (one taken by a structure skipped below stays unused). With `rt_opt`, skip allocating
+    // PCIe-mapped post-build slots for in-place BLAS refits that already have a full-build
+    // compacted size and no explicit title `job.posts` readback.
+    let (post, post_cap) = {
+        let compactable = if rt_opt {
+            let m = map_read();
+            jobs.iter()
+                .filter(|j| {
+                    j.flags & ALLOW_COMPACTION != 0
+                        && (!j.posts.is_empty()
+                            || j.flags & 0x20 == 0
+                            || !m
+                                .as_ref()
+                                .and_then(|m| m.get(&j.dest))
+                                .is_some_and(|s| s.top == j.top && s.updatable && s.compacted.is_some()))
+                })
+                .count() as u64
+        } else {
+            jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64
+        };
+        let buf = (compactable > 0).then(|| post_build(compactable)).flatten();
+        (buf, compactable as u32)
     };
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
@@ -3376,8 +3507,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 range
             };
-            // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            // Its compacted size's qword (skipped on in-place refits that already have a
+            // compacted size and no explicit title `job.posts` request when `rt_opt` is on).
+            let need_slot = compactable
+                && (!rt_opt
+                    || !updating
+                    || !job.posts.is_empty()
+                    || m.get(&job.dest).is_none_or(|s| s.compacted.is_none()));
+            let slot = post.as_ref().filter(|_| need_slot && slots < post_cap).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3504,6 +3641,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let any_post_copy = rt_opt
+        && post.is_some()
+        && descs.iter().any(|(_, k, slot)| {
+            slot.is_some()
+                && jobs[*k]
+                    .posts
+                    .iter()
+                    .any(|&dest| !crate::pieces::holds(dest, 8) && !crate::regions::owned(dest as usize, 8))
+        });
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3523,12 +3669,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 crate::queues::record_hw_dxr_build();
             }
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        if any_post_copy && let Some(p) = &post {
+            l4.ResourceBarrier(&[
+                uav_barrier(),
+                transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, post.as_ref(), &jobs, &descs, rt_opt);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -3565,17 +3718,21 @@ fn give_sizes(
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    rt_opt: bool,
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+        if !rt_opt {
+            // SAFETY: an open list; the buffer was written by this list's builds.
+            unsafe {
+                l.list.ResourceBarrier(&[
+                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    uav_barrier(),
+                ]);
+            }
         }
         l.keep(&post.resource);
     }
+    let mut did_copy = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3615,11 +3772,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            did_copy = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !rt_opt {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    } else if did_copy {
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

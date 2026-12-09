@@ -349,6 +349,34 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+/// Whether a depth+UAV texture uses Agility 1.621 native UAV-of-depth-stencil
+/// directly (no colour twin). Supported for single-plane non-MSAA depth formats
+/// (`R32_TYPELESS`, `R16_TYPELESS`) when the host reports
+/// `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL`.
+pub(crate) fn native_depth_uav_desc(desc: &ResourceDesc) -> bool {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    const ONE_PLANE: [u32; 2] = [39, 53];
+    desc.dimension != BUFFER
+        && desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
+        && desc.sample_count <= 1
+        && ONE_PLANE.contains(&family(pc_format(desc.format)))
+        && crate::agility12::uav_of_depth_stencil_enabled()
+}
+
+/// Whether title resource `this` uses Agility 1.621 native UAV-of-depth-stencil.
+pub(crate) fn native_depth_uav(this: This) -> bool {
+    !this.is_null() && native_depth_uav_desc(&resource(this).desc)
+}
+
+/// Whether title resource `this` is a depth+UAV texture emulated via a colour
+/// twin (i.e. `depth_and_unordered` without native UAV-of-depth-stencil).
+pub(crate) fn uses_depth_twin(this: This) -> bool {
+    !this.is_null() && {
+        let d = &resource(this).desc;
+        d.flags & 6 == 6 && !native_depth_uav_desc(d)
+    }
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
@@ -465,6 +493,10 @@ fn twin_texture(
     // R32 and R16 typeless: the families of the depth formats of one plane.
     const ONE_PLANE: [u32; 2] = [39, 53];
     if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
+        return None;
+    }
+    if native_depth_uav_desc(desc) {
+        crate::agility12::record_native_depth_uav();
         return None;
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
@@ -1690,7 +1722,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // In the layout the title created it with, as the host has that
         // layout (`crate::barriers`): the title's barriers of it start
         // there.
-        let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
+        let layout = crate::barriers::made_in(
+            r.host.layout,
+            r.desc.flags & 6 == 6 && !native_depth_uav_desc(&r.desc),
+        );
         // A title's object at an address may be a member of the alias
         // pool, placed in its heap (`crate::poolheap`).
         let at = match r.backing {
@@ -2289,13 +2324,14 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d.layout = 0;
     d.alignment = 0;
     d.flags &= PC_FLAGS;
-    // PC refuses depth targets that are also unordered-access (the console
-    // allows both; the title's shadow maps ask for it).
-    // The host copy loses the unordered access: shaders write a colour
-    // twin instead ([`Twin`]).
+    // PC refuses depth targets that are also unordered-access unless Agility
+    // 1.621 `UAVOfDepthStencilSupported` covers single-plane non-MSAA depth
+    // formats (`R32_TYPELESS`, `R16_TYPELESS`). Other depth+UAV textures lose
+    // unordered access on the host copy and use a colour twin (`Twin`).
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    if d.flags & DEPTH != 0 {
+    let native_uav_depth = native_depth_uav_desc(desc);
+    if d.flags & DEPTH != 0 && !native_uav_depth {
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
@@ -2304,7 +2340,9 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
         d.format = target_format(d.format);
     }
     const DENY_SHADER_RESOURCE: u32 = 8;
-    if d.flags & DENY_SHADER_RESOURCE == 0
+    if native_uav_depth {
+        d.format = family(d.format);
+    } else if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
     {
         d.format = typeless;
@@ -2913,12 +2951,16 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
+            // Query format casting first so the host device & Agility 1.621
+            // capabilities (`uav_of_depth_stencil`) are initialized before
+            // `host_desc` computes the pool member's host description.
+            let has_casting = crate::formatviews::casting().is_some();
             let d = host_desc(&desc);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
-            let casts = if crate::formatviews::casting().is_some() {
+            let casts = if has_casting {
                 crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
             } else {
                 Vec::new()

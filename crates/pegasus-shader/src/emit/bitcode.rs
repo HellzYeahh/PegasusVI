@@ -90,6 +90,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +170,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -296,6 +298,12 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Attach `"fp32-denorm-mode"="ftz"` attribute group to the entry point.
+    pub(crate) fp32_ftz: bool,
+    /// LLVM 3.7 `FastMathFlags` emitted on `TypeDef::Float` binary ops (`0` = strict IEEE, `0x1F` = `fast`).
+    pub(crate) fast_math: u64,
+    /// Use the native 16-bit data layout (`i8:8-i16:16-f16:16`) required with `SHADER_FLAG_USE_NATIVE_LOW_PRECISION`.
+    pub(crate) native_16bit: bool,
 }
 
 impl Module {
@@ -343,6 +351,9 @@ impl Module {
             _ => {}
         }
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
@@ -929,7 +940,7 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 (and 5 for entry-point `"fp32-denorm-mode"="ftz"` when enabled).
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -944,9 +955,16 @@ impl Module {
             }
             w.record(3, &r);
         }
+        if self.fp32_ftz {
+            r.clear();
+            r.extend([5, 0xFFFF_FFFF, 4]);
+            r.extend(b"fp32-denorm-mode\0ftz\0".iter().map(|&b| u64::from(b)));
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        let group_count = if self.fp32_ftz { 5 } else { 4 };
+        for id in 1..=group_count {
             w.record(2, &[id]);
         }
         w.exit();
@@ -956,6 +974,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -984,11 +1003,12 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        let datalayout: &[u8] = if self.native_16bit {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], datalayout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1013,7 +1033,11 @@ impl Module {
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = f.attr.map_or(0, |a| a as u64);
+            let attr = if f.body && self.fp32_ftz {
+                5
+            } else {
+                f.attr.map_or(0, |a| a as u64)
+            };
             w.record(
                 8,
                 &[
@@ -1212,7 +1236,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if self.fast_math != 0 && self.types[inst.ty.0 as usize] == TypeDef::Float {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

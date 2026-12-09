@@ -67,6 +67,66 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_cl12_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "PEGASUS_CL12_ASYNC",
+        "Agility 1.620.2+ ID3D12GraphicsCommandList12 batched async copies",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_wide_dispatch_1d() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "PEGASUS_WIDE_DISPATCH_1D",
+        "Agility 1.620.2+ OPTIONS22 Max1DDispatchSize single-pass 1D dispatches",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_coalesce_ecl() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "PEGASUS_OPT_COALESCE_ECL",
+        "coalesce ahead layer lists into submission ExecuteCommandLists",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_uav_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "PEGASUS_UAV_DEPTH",
+        "Agility 1.621 native UAVs of single-plane depth buffers (no colour twin)",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_rt_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "PEGASUS_OPT_RT_BARRIERS",
+        "coalesce RT build barriers and skip post-build PCIe writes on BLAS refits",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_barrier_diet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "PEGASUS_OPT_BARRIER_DIET",
+        "deduplicate and coalesce redundant global barriers per title Barrier call",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

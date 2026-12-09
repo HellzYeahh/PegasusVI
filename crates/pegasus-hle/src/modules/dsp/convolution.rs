@@ -34,6 +34,87 @@ pub(super) struct ConvolutionState {
     fft_buf: Box<Spectrum>,
 }
 
+/// Register-tiled AVX-512 complex multiply-accumulate across all `n`
+/// frequency-domain partitions (`HALF_BINS == 1024`, 16 complex bins per tile).
+/// Holds `acc_re` and `acc_im` in ZMM registers across all partitions, avoiding
+/// `2 * (n - 1)` redundant `fft_buf` reloads/stores per block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn accumulate_partitions_avx512(
+    ring: &[Spectrum],
+    ir_partitions: &[Spectrum],
+    head: usize,
+    out: &mut Spectrum,
+) {
+    use std::arch::x86_64::*;
+
+    let n = ir_partitions.len();
+    let x0_re = ring[head].re.as_ptr();
+    let x0_im = ring[head].im.as_ptr();
+    let h0_re = ir_partitions[0].re.as_ptr();
+    let h0_im = ir_partitions[0].im.as_ptr();
+    let out_re = out.re.as_mut_ptr();
+    let out_im = out.im.as_mut_ptr();
+
+    let mut b = 0usize;
+    while b < HALF_BINS {
+        // SAFETY: `HALF_BINS == 1024` is a multiple of 16; `b + 16 <= HALF_BINS`.
+        let (mut acc_re, mut acc_im) = unsafe {
+            let xr = _mm512_loadu_ps(x0_re.add(b));
+            let xi = _mm512_loadu_ps(x0_im.add(b));
+            let hr = _mm512_loadu_ps(h0_re.add(b));
+            let hi = _mm512_loadu_ps(h0_im.add(b));
+            (
+                _mm512_fnmadd_ps(xi, hi, _mm512_mul_ps(xr, hr)),
+                _mm512_fmadd_ps(xi, hr, _mm512_mul_ps(xr, hi)),
+            )
+        };
+        for k in 1..n {
+            let slot = ring_slot(head, n, k);
+            // SAFETY: `slot < n`, `k < n`, `b + 16 <= HALF_BINS`.
+            unsafe {
+                let xr = _mm512_loadu_ps(ring.get_unchecked(slot).re.as_ptr().add(b));
+                let xi = _mm512_loadu_ps(ring.get_unchecked(slot).im.as_ptr().add(b));
+                let hr = _mm512_loadu_ps(ir_partitions.get_unchecked(k).re.as_ptr().add(b));
+                let hi = _mm512_loadu_ps(ir_partitions.get_unchecked(k).im.as_ptr().add(b));
+                acc_re = _mm512_fnmadd_ps(xi, hi, _mm512_fmadd_ps(xr, hr, acc_re));
+                acc_im = _mm512_fmadd_ps(xi, hr, _mm512_fmadd_ps(xr, hi, acc_im));
+            }
+        }
+        // SAFETY: `b + 16 <= HALF_BINS`.
+        unsafe {
+            _mm512_storeu_ps(out_re.add(b), acc_re);
+            _mm512_storeu_ps(out_im.add(b), acc_im);
+        }
+        b += 16;
+    }
+}
+
+fn accumulate_partitions_scalar(
+    ring: &[Spectrum],
+    ir_partitions: &[Spectrum],
+    head: usize,
+    out: &mut Spectrum,
+) {
+    let n = ir_partitions.len();
+    {
+        let x0 = &ring[head];
+        let h0 = &ir_partitions[0];
+        for b in 0..HALF_BINS {
+            out.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+            out.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+        }
+    }
+    for k in 1..n {
+        let x_part = &ring[ring_slot(head, n, k)];
+        let ir_part = &ir_partitions[k];
+        for b in 0..HALF_BINS {
+            out.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
+            out.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+        }
+    }
+}
+
 impl ConvolutionState {
     /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
     pub(super) fn from_desc(desc: &StreamDesc) -> Option<Self> {
@@ -91,22 +172,19 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
+        #[cfg(target_arch = "x86_64")]
         {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+            if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma") {
+                // SAFETY: runtime AVX-512F + FMA feature detection succeeded above.
+                unsafe {
+                    accumulate_partitions_avx512(&self.ring, &self.ir_partitions, head, &mut self.fft_buf);
+                }
+            } else {
+                accumulate_partitions_scalar(&self.ring, &self.ir_partitions, head, &mut self.fft_buf);
             }
         }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-        }
+        #[cfg(not(target_arch = "x86_64"))]
+        accumulate_partitions_scalar(&self.ring, &self.ir_partitions, head, &mut self.fft_buf);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
@@ -750,6 +828,45 @@ mod tests {
                 "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, scalar_r2c={scalar_med:6.2} us/blk (speedup={:.2}x)",
                 ref_med / scalar_med
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_partition_accumulate_matches_scalar() {
+        if !(is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        for &(n, head) in &[(1usize, 0usize), (2, 1), (16, 7), (32, 31)] {
+            let mut ring = vec![Spectrum::ZERO; n];
+            let mut ir = vec![Spectrum::ZERO; n];
+            for p in 0..n {
+                for b in 0..HALF_BINS {
+                    let s = ((p * 131 + b * 17) as f32) * 0.001;
+                    ring[p].re[b] = s.sin();
+                    ring[p].im[b] = (s * 1.3).cos();
+                    ir[p].re[b] = (s * 0.7).cos() * 0.25;
+                    ir[p].im[b] = (s * 1.9).sin() * 0.25;
+                }
+            }
+            let mut scalar_out = Spectrum::ZERO;
+            let mut simd_out = Spectrum::ZERO;
+            accumulate_partitions_scalar(&ring, &ir, head, &mut scalar_out);
+            unsafe { accumulate_partitions_avx512(&ring, &ir, head, &mut simd_out) };
+            for b in 0..HALF_BINS {
+                assert!(
+                    (simd_out.re[b] - scalar_out.re[b]).abs() < 1e-5,
+                    "re mismatch n={n} head={head} b={b}: simd={} scalar={}",
+                    simd_out.re[b],
+                    scalar_out.re[b]
+                );
+                assert!(
+                    (simd_out.im[b] - scalar_out.im[b]).abs() < 1e-5,
+                    "im mismatch n={n} head={head} b={b}: simd={} scalar={}",
+                    simd_out.im[b],
+                    scalar_out.im[b]
+                );
+            }
         }
     }
 }

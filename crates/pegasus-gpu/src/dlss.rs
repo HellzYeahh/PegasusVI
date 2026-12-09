@@ -1992,6 +1992,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", guides.world_to_view.as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", guides.view_to_clip.as_ptr().cast());
             }
+            crate::cardzones::own(
+                list,
+                if feature.rr {
+                    "layer: upscaler (DLSS RR)"
+                } else {
+                    "layer: upscaler (DLSS)"
+                },
+            );
             let result = match feature.rr.then(|| forced_failure(true)).flatten() {
                 Some(failure) => failure,
                 // SAFETY: an open host list, a live feature and its map.

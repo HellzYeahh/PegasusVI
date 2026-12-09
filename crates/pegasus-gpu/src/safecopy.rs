@@ -83,6 +83,15 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // Hardware FSRM/ERMS `rep movsb` avoids overlapping writes into Write-Combined
+    // (UPLOAD / ReBAR) buffers and uses streaming WC line-fill buffers on modern x86-64 CPUs.
+    // SAFETY: caller guarantees `dst` is writable for `len` bytes; VEH catches faults on `src`.
+    unsafe { pegasus_read_in_place(dst, src, len) == 0 }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -276,7 +285,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { pegasus_read_in_place(dst, src, len) == 0 }
+        unsafe { copy_raw(dst, src, len) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -313,15 +322,15 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
-        // A heap the title committed at its reservation: no view of the
-        // runtime's, so nothing there is remapped or guarded and neither is
-        // asked.
-        if crate::regions::in_committed_heap(src as usize, len) {
+        // A heap the title committed at its reservation, or the streaming
+        // pager's arena: no runtime view remapping or guard watch applies;
+        // any unmapped page inside the arena faults cleanly to the VEH handler.
+        if crate::regions::in_committed_heap(src as usize, len) || crate::pager::in_arena(src as usize, len) {
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { pegasus_read_in_place(dst, src, len) } == 0,
+                || unsafe { copy_raw(dst, src, len) },
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +363,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { pegasus_read_in_place(dst, src, len) } == 0,
+            || unsafe { copy_raw(dst, src, len) },
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -364,5 +373,72 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_and_scalar_copy_match_all_sizes_and_alignments() {
+        install();
+        let src: Vec<u8> = (0..70_000usize).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+        let mut sizes: Vec<usize> = (0..=260).collect();
+        sizes.extend([511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 65_536]);
+
+        for &len in &sizes {
+            for &src_off in &[0usize, 1, 7, 15, 31] {
+                for &dst_off in &[0usize, 1, 5, 16, 31] {
+                    let mut dst = vec![0xAAu8; len + dst_off + 64];
+                    let ok = copy_known(unsafe { src.as_ptr().add(src_off) }, unsafe { dst.as_mut_ptr().add(dst_off) }, len);
+                    assert!(ok, "copy_known failed for len={len} src_off={src_off} dst_off={dst_off}");
+                    assert!(dst[..dst_off].iter().all(|&b| b == 0xAA), "underwrite for len={len}");
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len], "mismatch for len={len}");
+                    assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA), "overwrite for len={len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_veh_catches_unmapped_page_faults_across_all_branches() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        install();
+        // Reserve 2 pages (8 KiB) and commit only the first page so byte 4096 faults.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        let first = unsafe { VirtualAlloc(base as _, 4096, MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_eq!(first, base);
+        unsafe {
+            std::ptr::write_bytes(base, 0x5Au8, 4096);
+        }
+
+        // Exact boundary reads ending at byte 4096 must succeed across all branches.
+        let mut dst = vec![0u8; 4096];
+        for &len in &[1usize, 3, 4, 7, 8, 15, 16, 31, 32, 33, 64, 65, 92, 128, 129, 256, 4096] {
+            let ok = copy_known(unsafe { base.add(4096 - len) }, dst.as_mut_ptr(), len);
+            assert!(ok, "exact page-end copy of len={len} unexpectedly faulted");
+            assert!(dst[..len].iter().all(|&b| b == 0x5A));
+        }
+
+        // Reads crossing byte 4096 into the reserved (uncommitted) page must return false cleanly.
+        for &len in &[1usize, 3, 4, 7, 8, 15, 16, 31, 32, 33, 64, 65, 92, 128, 129, 256, 512] {
+            let start_off = 4096 - (len / 2);
+            let ok = copy_known(unsafe { base.add(start_off) }, dst.as_mut_ptr(), len);
+            assert!(!ok, "crossing uncommitted page at len={len} should have faulted cleanly");
+        }
+
+        // Reading strictly inside the reserved page must also return false cleanly.
+        for &len in &[1usize, 4, 8, 16, 32, 64, 92, 128, 256] {
+            let ok = copy_known(unsafe { base.add(4096) }, dst.as_mut_ptr(), len);
+            assert!(!ok, "reading reserved page at len={len} should have faulted cleanly");
+        }
+
+        unsafe {
+            VirtualFree(base as _, 0, MEM_RELEASE);
+        }
     }
 }

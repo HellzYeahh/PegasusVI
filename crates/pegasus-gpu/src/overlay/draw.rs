@@ -65,10 +65,11 @@ pub fn blend_pixel(dst: &mut [u8; 3], src: [u8; 3], alpha: f32) {
 /// Signed distance from point `(px, py)` to a rounded rectangle (`< 0` inside).
 #[inline]
 fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let r = r.min(hx).min(hy).max(0.0);
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
 /// Draws an anti-aliased filled rounded rectangle.
@@ -95,16 +96,50 @@ pub fn fill_rounded_rect(
     let cy = rect.y as f32 + hy;
     let r = radius.min(hx).min(hy).max(0.0);
 
+    // Interior band where `d <= -0.5` identically (full coverage = `alpha`), avoiding per-pixel SDF.
+    let y_in0 = ((rect.y as f32 + r.max(1.0) + 1.0).ceil() as i32).clamp(y0 as i32, y1 as i32) as u32;
+    let y_in1 = ((rect.bottom() as f32 - r.max(1.0) - 1.0).floor() as i32).clamp(y_in0 as i32, y1 as i32) as u32;
+    let x_in0 = (rect.x + 1).clamp(x0 as i32, x1 as i32) as u32;
+    let x_in1 = (rect.right() - 1).clamp(x_in0 as i32, x1 as i32) as u32;
+    let opaque = alpha >= 0.999;
+
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let row = (y * cw) as usize;
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
-            let d = sd_rounded_box(px, py, cx, cy, hx, hy, r);
-            if d < 0.5 {
-                let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
-                if cov > 0.001 {
-                    blend_pixel(&mut pixels[row + x as usize], colour, cov);
+        if y >= y_in0 && y < y_in1 && x_in0 < x_in1 {
+            for x in x0..x_in0 {
+                let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+                if d < 0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
+                    if cov > 0.001 {
+                        blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                    }
+                }
+            }
+            if opaque {
+                pixels[row + x_in0 as usize..row + x_in1 as usize].fill(colour);
+            } else {
+                for px in &mut pixels[row + x_in0 as usize..row + x_in1 as usize] {
+                    blend_pixel(px, colour, alpha);
+                }
+            }
+            for x in x_in1..x1 {
+                let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+                if d < 0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
+                    if cov > 0.001 {
+                        blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                    }
+                }
+            }
+        } else {
+            for x in x0..x1 {
+                let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+                if d < 0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
+                    if cov > 0.001 {
+                        blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                    }
                 }
             }
         }
@@ -137,20 +172,39 @@ pub fn stroke_rounded_rect(
     let cy = rect.y as f32 + hy;
     let r = radius.min(hx).min(hy).max(0.0);
 
+    // Hollow interior guaranteed to satisfy `d < -(stroke_px + 0.5)`: skip completely.
+    let margin = r.max(stroke_px) + 1.5;
+    let hol_x0 = ((rect.x as f32 + margin).ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
+    let hol_x1 = ((rect.right() as f32 - margin).floor() as i32).clamp(hol_x0 as i32, x1 as i32) as u32;
+    let hol_y0 = ((rect.y as f32 + margin).ceil() as i32).clamp(y0 as i32, y1 as i32) as u32;
+    let hol_y1 = ((rect.bottom() as f32 - margin).floor() as i32).clamp(hol_y0 as i32, y1 as i32) as u32;
+
+    let mut eval = |row: usize, x: u32, py: f32| {
+        let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+        // Stroke spans inside edge [ -stroke_px, 0 ].
+        if d < 0.5 && d > -(stroke_px + 0.5) {
+            let outer = (0.5 - d).clamp(0.0, 1.0);
+            let inner = (d + stroke_px + 0.5).clamp(0.0, 1.0);
+            let cov = outer.min(inner) * alpha;
+            if cov > 0.001 {
+                blend_pixel(&mut pixels[row + x as usize], colour, cov);
+            }
+        }
+    };
+
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let row = (y * cw) as usize;
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
-            let d = sd_rounded_box(px, py, cx, cy, hx, hy, r);
-            // Stroke spans inside edge [ -stroke_px, 0 ].
-            if d < 0.5 && d > -(stroke_px + 0.5) {
-                let outer = (0.5 - d).clamp(0.0, 1.0);
-                let inner = (d + stroke_px + 0.5).clamp(0.0, 1.0);
-                let cov = outer.min(inner) * alpha;
-                if cov > 0.001 {
-                    blend_pixel(&mut pixels[row + x as usize], colour, cov);
-                }
+        if y >= hol_y0 && y < hol_y1 && hol_x0 < hol_x1 {
+            for x in x0..hol_x0 {
+                eval(row, x, py);
+            }
+            for x in hol_x1..x1 {
+                eval(row, x, py);
+            }
+        } else {
+            for x in x0..x1 {
+                eval(row, x, py);
             }
         }
     }
@@ -254,21 +308,30 @@ pub fn draw_line(
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len2 = dx * dx + dy * dy;
+    let inv_len2 = if len2 > 1e-6 { 1.0 / len2 } else { 0.0 };
+    let max_d = half + 0.5;
+    let max_d2 = max_d * max_d;
 
     for y in min_y..=max_y {
         let py = y as f32 + 0.5;
         let row = (y * cw) as usize;
+        let oy0 = py - y0;
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
-            let dist = if len2 <= 1e-6 {
-                (px - x0).hypot(py - y0)
+            let ox0 = px - x0;
+            let dist2 = if inv_len2 == 0.0 {
+                ox0 * ox0 + oy0 * oy0
             } else {
-                let t = (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0);
-                (px - (x0 + t * dx)).hypot(py - (y0 + t * dy))
+                let t = ((ox0 * dx + oy0 * dy) * inv_len2).clamp(0.0, 1.0);
+                let rx = ox0 - t * dx;
+                let ry = oy0 - t * dy;
+                rx * rx + ry * ry
             };
-            let cov = (half + 0.5 - dist).clamp(0.0, 1.0) * alpha;
-            if cov > 0.001 {
-                blend_pixel(&mut pixels[row + x as usize], colour, cov);
+            if dist2 < max_d2 {
+                let cov = (max_d - dist2.sqrt()).clamp(0.0, 1.0) * alpha;
+                if cov > 0.001 {
+                    blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                }
             }
         }
     }
@@ -423,5 +486,61 @@ pub fn draw_sparkline(
             let x1 = (inner.x + dx as i32) as f32;
             draw_line(pixels, cw, ch, x0, y0, x1, y1, 1.6, line_colour, 0.96);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+        let r = r.min(hx).min(hy).max(0.0);
+        let qx = (px - cx).abs() - (hx - r);
+        let qy = (py - cy).abs() - (hy - r);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    #[test]
+    fn fast_fill_and_stroke_rounded_rect_match_reference() {
+        let (cw, ch) = (120u32, 96u32);
+        let rect = Rect::new(8, 10, 96, 72);
+        let radius = 12.0;
+        let stroke_px = 2.0;
+        let bg = [10, 12, 16];
+
+        let mut fast_fill = vec![bg; (cw * ch) as usize];
+        let mut ref_fill = vec![bg; (cw * ch) as usize];
+        fill_rounded_rect(&mut fast_fill, cw, ch, rect, radius, [229, 184, 105], 0.85);
+        let (hx, hy) = (rect.w as f32 * 0.5, rect.h as f32 * 0.5);
+        let (cx, cy) = (rect.x as f32 + hx, rect.y as f32 + hy);
+        let r = radius.min(hx).min(hy).max(0.0);
+        for y in 0..ch {
+            for x in 0..cw {
+                let d = ref_sd_rounded_box(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, r);
+                if d < 0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0) * 0.85;
+                    if cov > 0.001 {
+                        blend_pixel(&mut ref_fill[(y * cw + x) as usize], [229, 184, 105], cov);
+                    }
+                }
+            }
+        }
+        assert_eq!(fast_fill, ref_fill);
+
+        let mut fast_stroke = vec![bg; (cw * ch) as usize];
+        let mut ref_stroke = vec![bg; (cw * ch) as usize];
+        stroke_rounded_rect(&mut fast_stroke, cw, ch, rect, radius, stroke_px, [42, 48, 60], 1.0);
+        for y in 0..ch {
+            for x in 0..cw {
+                let d = ref_sd_rounded_box(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, r);
+                if d < 0.5 && d > -(stroke_px + 0.5) {
+                    let cov = (0.5 - d).clamp(0.0, 1.0).min((d + stroke_px + 0.5).clamp(0.0, 1.0));
+                    if cov > 0.001 {
+                        blend_pixel(&mut ref_stroke[(y * cw + x) as usize], [42, 48, 60], cov);
+                    }
+                }
+            }
+        }
+        assert_eq!(fast_stroke, ref_stroke);
     }
 }

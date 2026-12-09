@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 29] = [
+const RUNTIME_ONLY: [&str; 35] = [
     "PEGASUS_PRELOAD",
     "PEGASUS_KEEP_GRAPHICS_PIPELINES",
     "PEGASUS_KEEP_DRAWN_PIPELINES",
@@ -78,9 +78,15 @@ const RUNTIME_ONLY: [&str; 29] = [
     "PEGASUS_CONTROLS",
     "PEGASUS_PROMPTS",
     "PEGASUS_LANG",
+    "PEGASUS_D3D_BG_OPT",
+    "PEGASUS_HITCH_LOG",
+    "PEGASUS_UAV_DEPTH",
+    "PEGASUS_CL12_ASYNC",
+    "PEGASUS_WIDE_DISPATCH_1D",
+    "PEGASUS_FAST_HEAP_TABLES",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["PEGASUS_PRELOAD_", "PEGASUS_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["PEGASUS_PRELOAD_", "PEGASUS_LOG_", "PEGASUS_OPT_"];
 
 /// `PEGASUS_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

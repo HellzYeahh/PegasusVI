@@ -31,15 +31,18 @@ pub(crate) fn hooked() -> bool {
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
+/// not readable. Uses in-place VEH-protected copy first, falling back to the
+/// kernel only if a page faults.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at < 0x10000 {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    (crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len())
+        || crate::host::read_into(at as *const u8, bytes))
+        .then_some(v)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -64,7 +67,10 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
     let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if !records.is_empty()
+        && (crate::safecopy::copy_known((ib + 12) as *const u8, records.as_mut_ptr(), records.len())
+            || crate::host::read_into((ib + 12) as *const u8, &mut records))
+    {
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
@@ -178,10 +184,17 @@ static ARENA: AtomicUsize = AtomicUsize::new(0);
 /// two qwords), in the image (0: not known for this build).
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
+/// Cached arena vtable entries `(arena_ptr, vtable_ptr, size_fn_0x48, owns_fn_0xc0)`
+/// to avoid redundant pointer chasing and kernel reads on every BVH build.
+static ARENA_CACHE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// The addresses of the title's `g_mem_bvh_arena_q` and `g_mem_bvh_alloc_fail_count_q`.
 pub fn arena_at(global: usize, failures: Option<usize>) {
     ARENA.store(global, Ordering::Release);
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
+    for c in &ARENA_CACHE {
+        c.store(0, Ordering::Release);
+    }
 }
 
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
@@ -189,7 +202,31 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
+    if ARENA_CACHE[0].load(Ordering::Acquire) == arena {
+        let cached = match slot {
+            0x48 => ARENA_CACHE[2].load(Ordering::Acquire),
+            0xC0 => ARENA_CACHE[3].load(Ordering::Acquire),
+            _ => 0,
+        };
+        if cached != 0 {
+            return Some((arena, cached));
+        }
+    }
+    let vtable = read::<u64>(arena)?;
+    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    if slot == 0x48 || slot == 0xC0 {
+        if ARENA_CACHE[0].load(Ordering::Acquire) != arena {
+            ARENA_CACHE[2].store(0, Ordering::Release);
+            ARENA_CACHE[3].store(0, Ordering::Release);
+            ARENA_CACHE[1].store(vtable, Ordering::Release);
+            ARENA_CACHE[0].store(arena, Ordering::Release);
+        }
+        if slot == 0x48 {
+            ARENA_CACHE[2].store(entry, Ordering::Release);
+        } else {
+            ARENA_CACHE[3].store(entry, Ordering::Release);
+        }
+    }
     Some((arena, entry))
 }
 
