@@ -266,14 +266,14 @@ pub(crate) fn near_heaps(va: u64) -> String {
 
 /// The host's limit for shader-visible view heaps on resource binding
 /// tiers 1 and 2; tier 3 hardware may take more.
-const PORTABLE_VIEWS: u32 = 1_000_000;
+pub(crate) const PORTABLE_VIEWS: u32 = 1_000_000;
 
 /// The size of every host view heap on a host that takes more than
 /// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
 /// views in the retail game) plus the lists' slots ([`SINGLES`],
 /// [`STAGED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
-const UNCAPPED_VIEWS: u32 = 1 << 21;
+pub(crate) const UNCAPPED_VIEWS: u32 = 1 << 21;
 
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
@@ -342,7 +342,7 @@ const STAGED: u32 = 1 << 18;
 /// an index a shader computes into the heap past the title's reads
 /// (`pegasus_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
-pub(super) fn title_end(size: u32) -> u32 {
+pub(crate) fn title_end(size: u32) -> u32 {
     size.saturating_sub(2 + SINGLES + STAGED)
 }
 

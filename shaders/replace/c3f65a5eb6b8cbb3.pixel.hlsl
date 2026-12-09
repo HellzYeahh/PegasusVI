@@ -88,6 +88,8 @@
 //   multiply and an add.
 // - What the items are (lights, volumes, decals) and what the two tests stand for is not read here.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
 
 ByteAddressBuffer _27 : register(t252, space1);   // the tables' lists of view slots
@@ -136,7 +138,7 @@ void frag_main()
     bool _78 = (_74 >> 31u) != 0u;
     uint _92 = _78 ? (_74 << 4u) : asuint(asfloat(_31.Load<uint>(((min(_74, 2097151u) << 2u) >> 2u) * 4 + 0)));
     uint _93 = _61 + _92;
-    uint _96 = min((_78 ? 606783u : _74), 999999u);
+    uint _96 = min((_78 ? HEAP_VIEW_SLOT : _74), NULL_SLOT);
     uint _105 = asuint(asfloat(heap_bab(_96).Load<uint>((min(((_93 < _92) ? _61 : _93), 2147483584u) >> 2u) * 4 + 0)));
     uint _106 = _59 + 128u;
     uint _108 = _106 + _92;
@@ -149,17 +151,17 @@ void frag_main()
     uint _126 = 511u & _105;
     uint _131 = ((_126 << 8u) >> 8u) * 9u;
     uint _134 = _54.x;
-    float4 _149 = heap_tex2d(min(asuint(asfloat(_27.Load<uint>(((((_134 + 1728u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2(_58, _57), 0u));
+    float4 _149 = heap_tex2d(min(asuint(asfloat(_27.Load<uint>(((((_134 + 1728u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_58, _57), 0u));
     float _151 = _149.y;
     uint _153 = (_131 + 3u) * 16u;
     uint _164 = asuint(asfloat(_27.Load<uint>(((((_134 + 3200u) >> 5u) << 2u) >> 2u) * 4 + 0)));
     bool _166 = (_164 >> 31u) != 0u;
     uint _169 = _166 ? (_164 << 4u) : 0u;
-    uint _170 = min((_166 ? 606783u : _164), 999999u);
+    uint _170 = min((_166 ? HEAP_VIEW_SLOT : _164), NULL_SLOT);
     uint _189 = asuint(asfloat(heap_bab(_170).Load<uint>((min((_169 + ((_153 + 12u) & 4294967292u)), 2147483584u) >> 2u) * 4 + 0)));
     uint _199 = asuint(asfloat(_27.Load<uint>(((((_55 + 32u) >> 5u) << 2u) >> 2u) * 4 + 0)));
     bool _201 = (_199 >> 31u) != 0u;
-    uint _204 = min((_201 ? 606783u : _199), 999999u);
+    uint _204 = min((_201 ? HEAP_VIEW_SLOT : _199), NULL_SLOT);
     uint _214 = _201 ? (_199 << 4u) : asuint(asfloat(_31.Load<uint>(((min(_199, 2097151u) << 2u) >> 2u) * 4 + 0)));
     uint _215 = 52u + _214;
     float _223 = asfloat(heap_bab(_204).Load<uint>((min(((_215 < _214) ? 52u : _215), 2147483584u) >> 2u) * 4 + 0));
@@ -235,9 +237,9 @@ void frag_main()
             uint _3671;
             if (_314 <= _313)
             {
-                uint slot_b60 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u);
-                uint slot_b80 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 128u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u);
-                uint slot_b40 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u);
+                uint slot_b60 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
+                uint slot_b80 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 128u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
+                uint slot_b40 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
                 uint _316 = _59 + _92;
                 uint _320 = min(((_316 < _92) ? _59 : _316), 2147483584u) >> 2u;
                 float3 _332 = asfloat(heap_bab(_96).Load3(_320 * 4));
@@ -1035,9 +1037,9 @@ void frag_main()
             uint _2021 = uint(min(31.0f, _2006));
             if (_2021 <= _2020)
             {
-                uint slot_b60 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u);
-                uint slot_b80 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 128u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u);
-                uint slot_b40 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0))), 999999u);
+                uint slot_b60 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
+                uint slot_b80 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 128u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
+                uint slot_b40 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
                 uint _2023 = _1973 * 136u;
                 uint _2024 = _2023 + _92;
                 uint _2028 = min(((_2024 < _92) ? _2023 : _2024), 2147483584u) >> 2u;

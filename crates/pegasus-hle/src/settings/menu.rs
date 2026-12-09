@@ -1624,7 +1624,7 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
     MenuView {
         title: "PegasusVI".to_owned(),
         subtitle: pegasus_core::i18n::text("menu.title").to_owned(),
-        version_badge: "v2.0.1".to_owned(),
+        version_badge: "v2.0.2".to_owned(),
         tabs,
         active_tab: tab,
         hovered_tab: s.menu.hovered_tab,
@@ -1761,7 +1761,7 @@ fn build_view(s: &State) -> MenuView {
     MenuView {
         title: "PegasusVI".to_owned(),
         subtitle: pegasus_core::i18n::text("menu.title").to_owned(),
-        version_badge: "v2.0.1".to_owned(),
+        version_badge: "v2.0.2".to_owned(),
         tabs,
         active_tab: tab,
         hovered_tab: s.menu.hovered_tab,

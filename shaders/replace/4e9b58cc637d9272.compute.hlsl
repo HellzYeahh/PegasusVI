@@ -29,6 +29,7 @@
 // [WaveSize(32)]: the code takes host waves of 32 (the translation asks for waves of 64, which a host of
 // 32-lane waves refuses: "host pipeline: refused", and the program's dispatches were dropped).
 
+#include "view_heap_layout.hlsli"
 #include "rt_tile_classes.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (dword 4), .y table 1 (dword 5), .z Other(260)
@@ -36,8 +37,6 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 

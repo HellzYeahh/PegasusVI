@@ -122,8 +122,8 @@ fn format_rc(icon: Option<&Path>) -> String {
     }
     rc.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,0,1,0
-PRODUCTVERSION 2,0,1,0
+FILEVERSION 2,0,2,0
+PRODUCTVERSION 2,0,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -135,12 +135,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v2.0.1"
-            VALUE "FileVersion", "2.0.1.0"
+            VALUE "FileDescription", "PegasusVI v2.0.2"
+            VALUE "FileVersion", "2.0.2.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.0.1.0"
+            VALUE "ProductVersion", "2.0.2.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -264,13 +264,24 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// The AMD/uncapped descriptor heap build (`2,097,152` views = `1 << 21`).
+const HEAP_2M_DIR: &str = "heap-2097152";
+const HEAP_2M_DEFINE: &str = "PEGASUS_VIEW_HEAP_SIZE=2097152u";
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt_flag: &str, define: Option<&str>) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    opt_flag: &str,
+    defines: &[&str],
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect"])
-        .args(define.into_iter().flat_map(|d| ["-D", d]))
+        .args(defines.iter().flat_map(|&d| ["-D", d]))
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -282,7 +293,18 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt_flag: &str, de
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+struct CompileJob {
+    from: PathBuf,
+    to: PathBuf,
+    profile: &'static str,
+    opt_flag: &'static str,
+    defines: Vec<&'static str>,
+}
+
 fn replacements() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -295,11 +317,26 @@ fn replacements() {
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    for sub in [
+        "",
+        HEAP_2M_DIR,
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "full-rt",
+        "full-rt/heap-2097152",
+        "counts",
+        "counts/heap-2097152",
+    ] {
+        let dir = if sub.is_empty() { out.clone() } else { out.join(sub) };
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        if !sub.is_empty() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+        }
+    }
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
+    let mut jobs: Vec<CompileJob> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -330,22 +367,68 @@ fn replacements() {
         // The files with a counting build: compiled a second time with `RT_COUNTS` defined,
         // into `counts/`, which the layer reads only for a run that asks for the counters.
         let has_counts = RT_COUNTS.contains(&name);
-        let variants: Vec<(PathBuf, &str, Option<&str>)> = [(out.clone(), "-O3", None)]
+        let base_variants: Vec<(PathBuf, &'static str, Option<&'static str>)> = [(out.clone(), "-O3", None)]
             .into_iter()
             .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), "-Od", None)))
             .chain(has_full_rt.then(|| (out.join("full-rt"), "-O3", Some("FULL_RT=1"))))
             .chain(has_counts.then(|| (out.join("counts"), "-O3", Some("RT_COUNTS=1"))))
             .collect();
-        for (dir, opt_flag, define) in variants {
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, opt_flag, define) {
-                failed.push(e);
+        for (dir, opt_flag, extra_define) in base_variants {
+            let heap_variants: [(PathBuf, Option<&'static str>); 2] = [
+                (dir.clone(), None),
+                (dir.join(HEAP_2M_DIR), Some(HEAP_2M_DEFINE)),
+            ];
+            for (variant_dir, heap_define) in heap_variants {
+                let to = variant_dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                let mut defines = Vec::with_capacity(2);
+                if let Some(d) = extra_define {
+                    defines.push(d);
+                }
+                if let Some(d) = heap_define {
+                    defines.push(d);
+                }
+                jobs.push(CompileJob {
+                    from: path.clone(),
+                    to,
+                    profile,
+                    opt_flag,
+                    defines,
+                });
             }
         }
+    }
+    if !jobs.is_empty() {
+        let compiler = dxc();
+        let next = AtomicUsize::new(0);
+        let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, 16)
+            .min(jobs.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let compiler = &compiler;
+                let jobs = &jobs;
+                let next = &next;
+                let errors = &errors;
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        if let Err(e) =
+                            compile(compiler, &job.from, &job.to, job.profile, job.opt_flag, &job.defines)
+                        {
+                            errors.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+                        }
+                    }
+                });
+            }
+        });
+        failed.extend(errors.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

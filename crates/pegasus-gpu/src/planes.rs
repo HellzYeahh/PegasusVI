@@ -451,4 +451,16 @@ mod tests {
         assert!(aspect_viewport_for([2560, 1440], [600, 319]).is_none());
         assert!(aspect_viewport_for([2560, 1440], [0, 0]).is_none());
     }
+
+    #[test]
+    fn plane_shaders_compile_cleanly_via_d3dcompile() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))
+            .expect("planes::SOURCE corner (vs_5_1) must compile cleanly");
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))
+            .expect("planes::SOURCE texel (ps_5_1) must compile cleanly");
+        assert!(vs.starts_with(b"DXBC"), "vs bytecode must be DXBC");
+        assert!(ps.starts_with(b"DXBC"), "ps bytecode must be DXBC");
+        assert!(vs.len() > 64 && ps.len() > 64);
+    }
 }

@@ -168,7 +168,27 @@ struct File {
     /// Sidecar build with `RT_COUNTS` defined (`counts/` beside the file): the
     /// same program, counting lanes at its position reads ([`counting`]).
     counts: Option<Box<File>>,
+    /// Sidecar build for `2,097,152`-view host descriptor heaps (`heap-2097152/`
+    /// beside this variant's file, used on AMD / uncapped-heap hosts).
+    heap_2m: Option<Box<File>>,
 }
+
+/// Variant subfolders scanned beside the base replacement folder (`attach_variants`).
+const VARIANT_SUBDIRS: [&str; 8] = [
+    "",
+    "heap-2097152",
+    "nvidia-od",
+    "nvidia-od/heap-2097152",
+    "full-rt",
+    "full-rt/heap-2097152",
+    "counts",
+    "counts/heap-2097152",
+];
+
+/// Null slot (`views - 1`) for the default portable `1,000,000`-view heap build.
+const HEAP_1M_LIMIT: u32 = crate::descriptor::host::PORTABLE_VIEWS - 1;
+/// Null slot (`views - 1`) for the uncapped `2,097,152`-view heap build (AMD).
+const HEAP_2M_LIMIT: u32 = crate::descriptor::host::UNCAPPED_VIEWS - 1;
 
 /// `PEGASUS_RT_COUNTS=1`: the replacements that have a counting build
 /// (`counts/` in the folder) run it, so the diagnostics report's position
@@ -237,7 +257,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "full-rt", "counts"] {
+    for sub in VARIANT_SUBDIRS {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -435,6 +455,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
+        with_heap_2m = files.values().filter(|f| f.heap_2m.is_some()).count(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
@@ -484,13 +505,42 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        if let Some(od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        if let Some(heap_2m) =
+            load_variant(&dir.join("heap-2097152").join(&fname), file, "2M heap", refused)
+        {
+            file.heap_2m = Some(Box::new(heap_2m));
+        }
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+            if let Some(od_2m) = load_variant(
+                &dir.join("nvidia-od").join("heap-2097152").join(&fname),
+                &od,
+                "-Od 2M heap",
+                refused,
+            ) {
+                od.heap_2m = Some(Box::new(od_2m));
+            }
             file.od = Some(Box::new(od));
         }
-        if let Some(full) = load_variant(&dir.join("full-rt").join(&fname), file, "Full RT", refused) {
+        if let Some(mut full) = load_variant(&dir.join("full-rt").join(&fname), file, "Full RT", refused) {
+            if let Some(full_2m) = load_variant(
+                &dir.join("full-rt").join("heap-2097152").join(&fname),
+                &full,
+                "Full RT 2M heap",
+                refused,
+            ) {
+                full.heap_2m = Some(Box::new(full_2m));
+            }
             file.full_rt = Some(Box::new(full));
         }
-        if let Some(counts) = load_variant(&dir.join("counts").join(&fname), file, "counting", refused) {
+        if let Some(mut counts) = load_variant(&dir.join("counts").join(&fname), file, "counting", refused) {
+            if let Some(counts_2m) = load_variant(
+                &dir.join("counts").join("heap-2097152").join(&fname),
+                &counts,
+                "counting 2M heap",
+                refused,
+            ) {
+                counts.heap_2m = Some(Box::new(counts_2m));
+            }
             file.counts = Some(Box::new(counts));
         }
     }
@@ -642,6 +692,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         full_rt: None,
         counts: None,
+        heap_2m: None,
     };
     Ok(((hash, stage), file))
 }
@@ -838,6 +889,32 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Selects the replacement build matching the host's probed view-heap null slot
+/// (`pegasus_shader::emit::view_heap_limit()`).
+///
+/// - `0` (not yet probed, e.g. isolated offline tests) or `999_999` (`1,000,000`-view
+///   heap, NVIDIA): uses the default `1000000` build.
+/// - `2_097_151` (`2,097,152`-view heap, AMD): requires the `heap-2097152` sidecar and
+///   fails closed (`Err`) if it is absent, so the layer falls back to the dynamically
+///   translated shader instead of reading wrong heap slots.
+/// - Any other non-zero heap limit: fails closed (`Err`).
+fn select_heap_variant(file: &File, heap_limit: u32) -> Result<(&File, &'static str), String> {
+    match heap_limit {
+        0 | HEAP_1M_LIMIT => Ok((file, "1000000")),
+        HEAP_2M_LIMIT => match file.heap_2m.as_deref() {
+            Some(heap_2m) => Ok((heap_2m, "2097152")),
+            None => Err(format!(
+                "host uses a 2,097,152-view descriptor heap (limit {heap_limit}) but the heap-2097152 \
+                 replacement variant beside {} is missing",
+                file.path.display()
+            )),
+        },
+        other => Err(format!(
+            "host uses unsupported view descriptor heap limit {other} (replacements support 1,000,000 or 2,097,152 views)"
+        )),
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -858,7 +935,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     };
     let od_variant = base.od.as_deref();
     let env = pegasus_core::env::var("PEGASUS_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    let selected = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let host_info = crate::host::host();
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
         let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
@@ -901,6 +978,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
     } else {
         base
+    };
+    let heap_limit = pegasus_shader::emit::view_heap_limit();
+    let (file, heap_variant) = match select_heap_variant(selected, heap_limit) {
+        Ok(picked) => picked,
+        Err(why) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %selected.path.display(),
+                heap_limit,
+                "shader replacement refused: {why}; the translation is used"
+            );
+            return None;
+        }
     };
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -962,6 +1054,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         hash,
         stage,
         file = %file.path.display(),
+        heap_variant,
         size = file.bytes.len(),
         blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
         vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
@@ -1226,5 +1319,179 @@ mod tests {
         assert!(files > 80, "{files} sources read");
         // Six programs, each with the buffer and one atomic.
         assert_eq!(guarded, 12);
+    }
+
+    fn stub_file(name: &str, heap_2m: Option<super::File>) -> super::File {
+        super::File {
+            path: std::path::PathBuf::from(name),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            full_rt: None,
+            counts: None,
+            heap_2m: heap_2m.map(Box::new),
+        }
+    }
+
+    #[test]
+    fn select_heap_variant_picks_matching_build_and_fails_closed() {
+        let mut base = stub_file("base.dxil", Some(stub_file("heap-2097152/base.dxil", None)));
+        base.full_rt = Some(Box::new(stub_file(
+            "full-rt/base.dxil",
+            Some(stub_file("full-rt/heap-2097152/base.dxil", None)),
+        )));
+        base.counts = Some(Box::new(stub_file(
+            "counts/base.dxil",
+            Some(stub_file("counts/heap-2097152/base.dxil", None)),
+        )));
+        base.od = Some(Box::new(stub_file(
+            "nvidia-od/base.dxil",
+            Some(stub_file("nvidia-od/heap-2097152/base.dxil", None)),
+        )));
+
+        for (variant, expected_1m, expected_2m) in [
+            (&base, "base.dxil", "heap-2097152/base.dxil"),
+            (base.full_rt.as_deref().unwrap(), "full-rt/base.dxil", "full-rt/heap-2097152/base.dxil"),
+            (base.counts.as_deref().unwrap(), "counts/base.dxil", "counts/heap-2097152/base.dxil"),
+            (base.od.as_deref().unwrap(), "nvidia-od/base.dxil", "nvidia-od/heap-2097152/base.dxil"),
+        ] {
+            let (f0, tag0) = super::select_heap_variant(variant, 0).unwrap();
+            assert_eq!(f0.path, std::path::Path::new(expected_1m));
+            assert_eq!(tag0, "1000000");
+
+            let (f1, tag1) = super::select_heap_variant(variant, super::HEAP_1M_LIMIT).unwrap();
+            assert_eq!(f1.path, std::path::Path::new(expected_1m));
+            assert_eq!(tag1, "1000000");
+
+            let (f2, tag2) = super::select_heap_variant(variant, super::HEAP_2M_LIMIT).unwrap();
+            assert_eq!(f2.path, std::path::Path::new(expected_2m));
+            assert_eq!(tag2, "2097152");
+        }
+
+        // Missing heap-2097152 sidecar on an AMD 2M heap must fail closed (`Err`), never use 1M build.
+        let without_2m = stub_file("missing2m.dxil", None);
+        assert!(super::select_heap_variant(&without_2m, super::HEAP_1M_LIMIT).is_ok());
+        let err = super::select_heap_variant(&without_2m, super::HEAP_2M_LIMIT)
+            .err()
+            .expect("missing heap-2097152 must fail closed");
+        assert!(err.contains("heap-2097152"), "unexpected error: {err}");
+
+        // Unexpected non-zero heap limit must also fail closed.
+        let err_other = super::select_heap_variant(&base, 1_500_000)
+            .err()
+            .expect("unexpected heap limit must fail closed");
+        assert!(err_other.contains("1500000"), "unexpected error: {err_other}");
+    }
+
+    #[test]
+    fn folder_identity_tracks_all_heap_2m_variant_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "pegasus_shader_replace_id_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let id_empty = super::folder_identity(&base);
+
+        let mut prev = id_empty;
+        for sub in [
+            "heap-2097152",
+            "nvidia-od/heap-2097152",
+            "full-rt/heap-2097152",
+            "counts/heap-2097152",
+        ] {
+            let dir = base.join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("0000000000000001.compute.dxil"), sub.as_bytes()).unwrap();
+            let id_now = super::folder_identity(&base);
+            assert_ne!(id_now, prev, "folder_identity did not change when adding {sub}");
+            prev = id_now;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn view_heap_layout_math_matches_host_descriptor_limits() {
+        // Exact formula from shaders/replace/view_heap_layout.hlsli:
+        //   NULL_SLOT      = PEGASUS_VIEW_HEAP_SIZE - 1
+        //   TITLE_LIMIT    = NULL_SLOT - 1 - (1 << 17) - (1 << 18)
+        //   HEAP_VIEW_SLOT = TITLE_LIMIT + 1
+        for (views, expected_null, expected_title, expected_heap_view) in [
+            (crate::descriptor::host::PORTABLE_VIEWS, 999_999u32, 606_782u32, 606_783u32),
+            (crate::descriptor::host::UNCAPPED_VIEWS, 2_097_151u32, 1_703_934u32, 1_703_935u32),
+        ] {
+            let null_slot = views - 1;
+            let title_limit = null_slot - 1 - (1 << 17) - (1 << 18);
+            let heap_view_slot = title_limit + 1;
+            assert_eq!(null_slot, expected_null);
+            assert_eq!(title_limit, expected_title);
+            assert_eq!(title_limit, crate::descriptor::host::title_end(views));
+            assert_eq!(heap_view_slot, expected_heap_view);
+        }
+    }
+
+    /// Guard against re-introducing hardcoded 1M view-heap slot literals (`999999u`,
+    /// `606783u`, `606782u`) in replacement HLSL sources outside `view_heap_layout.hlsli`,
+    /// which would break AMD `2,097,152`-view hosts (Issue #2).
+    #[test]
+    fn no_replacement_hardcodes_view_heap_layout_constants() {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&sources).expect("the replacements' sources") {
+            let path = entry.expect("an entry").path();
+            if !matches!(path.extension().and_then(|e| e.to_str()), Some("hlsl" | "hlsli")) {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("view_heap_layout.hlsli") {
+                continue;
+            }
+            checked += 1;
+            let text = std::fs::read_to_string(&path).expect("a source");
+            let mut in_block = false;
+            for (n, line) in text.lines().enumerate() {
+                let bytes = line.as_bytes();
+                let mut code = String::with_capacity(line.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if in_block {
+                        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            in_block = false;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                        break;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        in_block = true;
+                        i += 2;
+                    } else {
+                        code.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                for forbidden in ["999999u", "606783u", "606782u"] {
+                    for (idx, _) in code.match_indices(forbidden) {
+                        let before = idx
+                            .checked_sub(1)
+                            .and_then(|k| code.as_bytes().get(k).copied());
+                        let after = code.as_bytes().get(idx + forbidden.len()).copied();
+                        let is_ident_or_dot = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+                        if !before.is_some_and(is_ident_or_dot) && !after.is_some_and(is_ident_or_dot) {
+                            panic!(
+                                "{}:{}: hardcoded {forbidden} outside view_heap_layout.hlsli (use NULL_SLOT / HEAP_VIEW_SLOT / TITLE_LIMIT)",
+                                path.display(),
+                                n + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 90, "expected >= 90 shader sources, checked {checked}");
     }
 }

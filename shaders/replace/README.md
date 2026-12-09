@@ -83,8 +83,8 @@ A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USE
 - **A constant view of a table** is no descriptor of its own. Its dword in the list says where its constants
   lie, and they are read as raw bytes (`table_cbv(e, row)` in the files here, `e` the dword unclamped, `row`
   the 16-byte row): with the top bit set, in the heap view (a raw view of the title's graphics heap in place,
-  at the heap slot after the null slot that ends the title's slots, `larp_shader::emit::heap_view_slot`;
-  606,783 in a heap of 1,000,000 views) at the byte offset `e << 4`; otherwise at byte 0 of the raw view at
+  at the heap slot after the null slot that ends the title's slots, `pegasus_shader::emit::heap_view_slot`;
+  606,783 in a 1,000,000-view heap and 1,703,935 in a 2,097,152-view heap) at the byte offset `e << 4`; otherwise at byte 0 of the raw view at
   heap slot `e`. A constant view the program picks from the heap by an index it computes is a constant buffer
   view at that slot, as before.
 - **A sampler table** keeps the title's descriptor order: the descriptor at byte `o` of the table is at
@@ -258,8 +258,9 @@ A program with a spilled user-data table is refused.
 Some files here are the translation itself turned into HLSL (dxil-spirv, SPIRV-Cross) with its bindings restored:
 `<hash>.compute.hlsl` and `<hash>.compute.views` for a program whose query sites the translator substitutes by
 host ray queries (an entry in `crates/larp-shader/src/emit/sites/table.rs`). Such a file reads the user data as
-the translation without the entry numbers it, so it is for a build whose table no longer has the entry. The
-heap's clamps and the heap view's slot in it are this host's (null slot 999,999). Its header comment is the
+the translation without the entry numbers it, so it is for a build whose table no longer has the entry. The heap's clamps and the heap view's slot are parameterized through `#include "view_heap_layout.hlsli"`
+(`NULL_SLOT`, `TITLE_LIMIT`, `HEAP_VIEW_SLOT` derived from `PEGASUS_VIEW_HEAP_SIZE`, defaulting to
+`1000000u`; never hardcode `999999u`, `606783u`, or `606782u`). Its header comment is the
 reading of the sites, and each `TraceRayInline` is marked with its site. In some, each waterfall loop of the
 translation over the wave's textures (the console compiler's loop that serves one texture a pass, by
 `v_readfirstlane`) is one read of the lane's own texture.
@@ -270,8 +271,13 @@ converted by hand, as `6d7fe7745ab9c6d8`'s was.
 ## Compiling
 
 The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
-and `.interface` files there (`apps/larp/build.rs`, which says when a file is compiled and with which
-dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
+and `.interface` files there (`apps/pegasus/build.rs`, which says when a file is compiled and with which
+dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. Every
+replacement (including `nvidia-od/`, `full-rt/`, and `counts/` sidecars) is compiled twice in parallel:
+once for portable `1,000,000`-view heaps (NVIDIA) and once with `-DPEGASUS_VIEW_HEAP_SIZE=2097152u` into
+`heap-2097152/` for uncapped `2,097,152`-view heaps (AMD). At runtime `shader_replace::apply` picks the
+variant matching `view_heap_limit()` and fails closed to the translated shader if a `heap-2097152/` variant
+is missing on a 2M-view host. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
 reflection stripped). A container compiled without

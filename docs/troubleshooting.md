@@ -16,8 +16,9 @@
 - On laptops or desktops with integrated graphics, open **Windows Settings → System → Display → Graphics**, add `bin\pegasus.exe`, and set it to **High Performance** so Windows selects your discrete GPU.
 - Lower `--stream-budget` (e.g. `2500` MB) or switch to `series-s`.
 
-### `Error: no replacement shaders`
-- `pegasus.exe` expects `bin\shader-replace\` next to `pegasus.exe` (or a folder pointed to by `PEGASUS_SHADER_REPLACE`). Always run from the complete staged `pegasus-public\` directory built via `build.ps1`.
+### `Error: no replacement shaders` / Black 3D World with Visible Minimap on AMD GPUs
+- `pegasus.exe` expects the complete `bin\shader-replace\` tree next to `pegasus.exe` (or a folder pointed to by `PEGASUS_SHADER_REPLACE`), including the `heap-2097152\` subfolder compiled for AMD's `2,097,152`-view descriptor heap. Always run from the complete staged `pegasus-public\` directory built via `build.ps1` (or extracted intact from the release `.zip`).
+- If a `heap-2097152\` variant is missing on an AMD GPU, `pegasus.exe` v2.0.2+ refuses that replacement and safely falls back to the dynamically translated shader (logged under `shader replacement refused`).
 
 ### D3D12 Device Creation Fails on Launch (`D3D12Core.dll` / Agility SDK `1.621.0`)
 - `pegasus.exe` requires **DirectX 12 Agility SDK `1.621.0`** (`D3D12SDKVersion = 621`). Ensure `bin\D3D12\D3D12Core.dll` (version `1.621.0.*`, plus optional `d3d12SDKLayers.dll`) sits next to `bin\pegasus.exe`. Older `D3D12Core.dll` versions (such as `1.620.2` or earlier) will be rejected by the D3D12 loader.

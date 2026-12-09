@@ -283,3 +283,72 @@ fn not(s: &mut Shader, a: V) -> V {
     let (entry, on) = (s.entry, s.m.bool(true));
     s.m.bin(entry, Bin::Xor, a, on)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::validator::Validator;
+
+    fn sig_elem(name: &str, index: u32, kind: u8, comp: u8, interp: u8, row: u32, col: u8, cols: u8) -> SigElement {
+        SigElement {
+            name: name.to_owned(),
+            index,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols,
+            usage: (1u8 << cols) - 1,
+            half: false,
+        }
+    }
+
+    fn minimal_stage(pixel: bool, inputs: Vec<SigElement>, outputs: Vec<SigElement>) -> Vec<u8> {
+        let mut s = Shader::new(pixel);
+        s.inputs = inputs;
+        s.outputs = outputs;
+        s.m.terminate(s.entry, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn rect_list_gs_validates_with_dxil_for_float_int_and_primitive_id() {
+        let pos = sig_elem("SV_Position", 0, 3, 9, 4, 0, 0, 4);
+        let uv = sig_elem("TEXCOORD", 0, 0, 9, 2, 1, 0, 2);
+        let flat_id = sig_elem("TEXCOORD", 1, 0, 5, 1, 2, 0, 1);
+        let prim_id = sig_elem("SV_PrimitiveID", 0, 10, 5, 1, 3, 0, 1);
+
+        let vs_float_only = minimal_stage(false, Vec::new(), vec![pos.clone(), uv.clone()]);
+        let vs_with_int = minimal_stage(false, Vec::new(), vec![pos.clone(), uv.clone(), flat_id.clone()]);
+        let ps_plain = minimal_stage(true, vec![pos.clone(), uv.clone(), flat_id.clone()], Vec::new());
+        let ps_prim = minimal_stage(true, vec![pos.clone(), uv.clone(), flat_id.clone(), prim_id], Vec::new());
+
+        let cases: [(&str, &[u8], Option<&[u8]>, usize); 3] = [
+            ("float_only", &vs_float_only, None, 2),
+            ("float_and_flat_uint", &vs_with_int, Some(&ps_plain), 3),
+            ("with_sv_primitive_id", &vs_with_int, Some(&ps_prim), 4),
+        ];
+
+        let mut validator = Validator::default_path()
+            .and_then(|p| Validator::load(Some(&p)).ok());
+
+        for (label, vs, ps, expected_outputs) in cases {
+            let mut gs = rect_list_gs(vs, ps)
+                .unwrap_or_else(|e| panic!("rect_list_gs({label}) failed: {e}"));
+            let container = Container::parse(&gs)
+                .unwrap_or_else(|e| panic!("rect_list_gs({label}) container parse failed: {e}"));
+            let osg = container
+                .part(FourCC::OSG1)
+                .unwrap_or_else(|| panic!("rect_list_gs({label}) missing OSG1"));
+            let out_elems = super::super::signature(osg.data)
+                .unwrap_or_else(|e| panic!("rect_list_gs({label}) OSG1 decode failed: {e}"));
+            assert_eq!(out_elems.len(), expected_outputs, "unexpected output count for {label}");
+
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut gs)
+                    .unwrap_or_else(|e| panic!("dxil.dll rejected rect_list_gs({label}): {e}"));
+            }
+        }
+    }
+}
