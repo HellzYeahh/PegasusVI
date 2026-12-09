@@ -122,8 +122,8 @@ fn format_rc(icon: Option<&Path>) -> String {
     }
     rc.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,0,0,0
-PRODUCTVERSION 2,0,0,0
+FILEVERSION 2,0,1,0
+PRODUCTVERSION 2,0,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -135,12 +135,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v2.0"
-            VALUE "FileVersion", "2.0.0.0"
+            VALUE "FileDescription", "PegasusVI v2.0.1"
+            VALUE "FileVersion", "2.0.1.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.0.0.0"
+            VALUE "ProductVersion", "2.0.1.0"
         END
     END
     BLOCK "VarFileInfo"

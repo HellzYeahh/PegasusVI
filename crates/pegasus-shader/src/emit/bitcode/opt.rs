@@ -905,7 +905,8 @@ impl Module {
                 }
             }
             Op::Call(f, ref args)
-                if args.len() == 3
+                if self.opt_umin_bounds
+                    && args.len() == 3
                     && self.funcs[f as usize].name == "dx.op.binary.i32"
                     && self.int_k(args[0]).is_some_and(|(_, op)| op == 40) =>
             {
@@ -1885,41 +1886,47 @@ mod tests {
 
     #[test]
     fn umin_upper_bound_and_const_fold_elide_redundant_clamps() {
-        let mut s = crate::emit::shader::Shader::new(false);
-        s.threads = Some([64, 1, 1]);
-        let b = s.entry;
-        let i32t = s.t.i32;
-        let voidt = s.t.void;
-        let (k0, k2, k4, k5, k100) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(5), s.m.i32(100));
-        let (k_max, k_lim, mask1) = (s.m.i32(0x7fff_ffc0), s.m.i32(2097151), s.m.i8(1));
-        let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
-        // 1) (tid >> 5) << 2 has max bound 0x1fff_fffc <= 0x7fff_ffc0 -> UMin elided!
-        let sh5 = s.m.bin(b, Bin::LShr, tid, k5);
-        let tab_off = s.m.bin(b, Bin::Shl, sh5, k2);
-        let clamp_tab = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tab_off, k_max]);
-        // 2) UMin(tid, 2097151) << 2 has max bound 0x007f_fffc <= 0x7fff_ffc0 -> outer UMin elided!
-        let idx = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tid, k_lim]);
-        let sh2 = s.m.bin(b, Bin::Shl, idx, k2);
-        let clamp_shift = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[sh2, k_max]);
-        // 3) Constant UMin(100, 0x7fff_ffc0) -> 100.
-        let clamp_k = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[k100, k_max]);
-        // 4) Unbounded (tid << 4) MUST keep its UMin clamp!
-        let unb = s.m.bin(b, Bin::Shl, tid, k4);
-        let clamp_unb = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[unb, k_max]);
-        let sum1 = s.m.bin(b, Bin::Add, clamp_tab, clamp_shift);
-        let sum2 = s.m.bin(b, Bin::Add, clamp_k, clamp_unb);
-        let sum = s.m.bin(b, Bin::Add, sum1, sum2);
-        let uav = s.root_uav_handle(0);
-        let undef = s.m.undef(i32t);
-        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, k0, undef, sum, sum, sum, sum, mask1, k4]);
-        s.m.terminate(b, Term::Ret);
-        s.m.optimise(ALL);
-        // Only the inner UMin(tid, 2097151) and unbounded UMin(tid << 4, 0x7fff_ffc0) should remain
-        // (store offset 0 is also constant <= 0x7fff_ffc0 and elided).
-        let umin_calls = s.m.blocks.iter().flat_map(|blk| &blk.body).filter(|&&i| {
-            matches!(&s.m.insts[i as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.binary.i32" && args.len() == 3 && s.m.int_k(args[0]).is_some_and(|(_, op)| op == 40))
-        }).count();
-        assert_eq!(umin_calls, 2, "expected exactly 2 surviving UMin calls");
+        let build = |opt_umin_bounds: bool| {
+            let mut s = crate::emit::shader::Shader::new(false);
+            s.m.opt_umin_bounds = opt_umin_bounds;
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let voidt = s.t.void;
+            let (k0, k2, k4, k5, k100) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(5), s.m.i32(100));
+            let (k_max, k_lim, mask1) = (s.m.i32(0x7fff_ffc0), s.m.i32(2097151), s.m.i8(1));
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            // 1) (tid >> 5) << 2 has max bound 0x1fff_fffc <= 0x7fff_ffc0 -> UMin elided!
+            let sh5 = s.m.bin(b, Bin::LShr, tid, k5);
+            let tab_off = s.m.bin(b, Bin::Shl, sh5, k2);
+            let clamp_tab = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tab_off, k_max]);
+            // 2) UMin(tid, 2097151) << 2 has max bound 0x007f_fffc <= 0x7fff_ffc0 -> outer UMin elided!
+            let idx = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tid, k_lim]);
+            let sh2 = s.m.bin(b, Bin::Shl, idx, k2);
+            let clamp_shift = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[sh2, k_max]);
+            // 3) Constant UMin(100, 0x7fff_ffc0) -> 100.
+            let clamp_k = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[k100, k_max]);
+            // 4) Unbounded (tid << 4) MUST keep its UMin clamp!
+            let unb = s.m.bin(b, Bin::Shl, tid, k4);
+            let clamp_unb = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[unb, k_max]);
+            let sum1 = s.m.bin(b, Bin::Add, clamp_tab, clamp_shift);
+            let sum2 = s.m.bin(b, Bin::Add, clamp_k, clamp_unb);
+            let sum = s.m.bin(b, Bin::Add, sum1, sum2);
+            let uav = s.root_uav_handle(0);
+            let undef = s.m.undef(i32t);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, k0, undef, sum, sum, sum, sum, mask1, k4]);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(ALL);
+            s.m.blocks.iter().flat_map(|blk| &blk.body).filter(|&&i| {
+                matches!(&s.m.insts[i as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.binary.i32" && args.len() == 3 && s.m.int_k(args[0]).is_some_and(|(_, op)| op == 40))
+            }).count()
+        };
+        // With `opt_umin_bounds` enabled (NVIDIA): only the inner UMin(tid, 2097151) and
+        // unbounded UMin(tid << 4, 0x7fff_ffc0) remain.
+        assert_eq!(build(true), 2, "expected exactly 2 surviving UMin calls when enabled");
+        // With `opt_umin_bounds` disabled (AMD/Intel default): all 6 UMin calls
+        // (4 explicit + inner UMin(tid, 2097151) + rawBufferStore's offset clamp) are preserved.
+        assert_eq!(build(false), 6, "expected all 6 UMin calls preserved when disabled");
     }
 
     #[test]

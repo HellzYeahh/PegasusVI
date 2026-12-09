@@ -6,6 +6,7 @@
 //! * [`logging`]: unified tracing setup for all binaries.
 
 pub mod config;
+pub mod crash_context;
 pub mod env;
 pub mod i18n;
 pub mod logging;

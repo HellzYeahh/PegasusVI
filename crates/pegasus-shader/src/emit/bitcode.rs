@@ -304,6 +304,8 @@ pub(crate) struct Module {
     pub(crate) fast_math: u64,
     /// Use the native 16-bit data layout (`i8:8-i16:16-f16:16`) required with `SHADER_FLAG_USE_NATIVE_LOW_PRECISION`.
     pub(crate) native_16bit: bool,
+    /// Enable `dx.op.binary.i32` `UMin` constant folding and upper-bound elision.
+    pub(crate) opt_umin_bounds: bool,
 }
 
 impl Module {

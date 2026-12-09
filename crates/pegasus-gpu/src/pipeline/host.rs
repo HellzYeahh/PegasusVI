@@ -799,7 +799,7 @@ impl HostPipeline {
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -810,15 +810,21 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
-            );
+            let made = {
+                let _crash_ctx = pegasus_core::crash_context::ContextGuard::enter_fmt(format_args!(
+                    "compiling compute pipeline {}",
+                    cs.hash
+                ));
+                super::blobs::pipeline(
+                    &name,
+                    "compute",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -874,7 +880,13 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let made_mesh = {
+                let _crash_ctx = pegasus_core::crash_context::ContextGuard::enter_fmt(format_args!(
+                    "compiling mesh pipeline {shaders:?}"
+                ));
+                mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name)
+            };
+            let pso = match made_mesh {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -972,6 +984,9 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        let _crash_ctx = pegasus_core::crash_context::ContextGuard::enter_fmt(format_args!(
+            "compiling graphics pipeline {shaders:?}"
+        ));
         let mut made = make(&desc, &name(rect_gs.as_ref()));
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -985,6 +1000,7 @@ impl HostPipeline {
             rect_gs = None;
             made = make(&desc, &name(None));
         }
+        drop(_crash_ctx);
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {

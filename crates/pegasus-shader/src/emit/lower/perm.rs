@@ -958,17 +958,21 @@ mod tests {
                 [0x1234_5678, 16, 16, 0],
                 [0x8765_4321, 16, 16, 0],
             ];
-            for (opc, signed) in [(0x148u16, false), (0x149u16, true)] {
-                let shader = build_cs(&vop3(opc, 0, vgpr(1), vgpr(2), vgpr(3)));
-                run_cases(&shader, &cases, 1, |backend, i, got| {
-                    let [a, off, w, _] = cases[i];
-                    let want = bfe_model(a, off, w, signed);
-                    assert_eq!(
-                        got[0], want,
-                        "{backend} bfe(signed={signed}) a={a:#010x} off={off} w={w}: got={:#010x} want={want:#010x}",
-                        got[0]
-                    );
-                });
+            for bits in [0xF7u32, 0u32] {
+                for (opc, signed) in [(0x148u16, false), (0x149u16, true)] {
+                    let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
+                    let shader = build_cs(&vop3(opc, 0, vgpr(1), vgpr(2), vgpr(3)));
+                    crate::emit::lower::set_test_host_float_bits(prev);
+                    run_cases(&shader, &cases, 1, |backend, i, got| {
+                        let [a, off, w, _] = cases[i];
+                        let want = bfe_model(a, off, w, signed);
+                        assert_eq!(
+                            got[0], want,
+                            "{backend} bfe(bits={bits:#x}, signed={signed}) a={a:#010x} off={off} w={w}: got={:#010x} want={want:#010x}",
+                            got[0]
+                        );
+                    });
+                }
             }
             // Test f16 RNE (`fptrunc` bit 6) & RTZ (`legacyF32ToF16` bit 4) vs software `f16_bits`!
             let f_cases: Vec<[u32; 4]> = [

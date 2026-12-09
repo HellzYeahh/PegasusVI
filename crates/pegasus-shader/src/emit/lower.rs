@@ -2783,6 +2783,7 @@ impl<'a> Lower<'a> {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         let hf = host_float_bits();
+        s.m.opt_umin_bounds = hf != 0;
         if hf & 0x20 != 0 {
             s.m.fp32_ftz = true;
         }
@@ -5160,7 +5161,9 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
-        if let Some((_, w)) = self.s.m.int_k(width) {
+        if host_float_bits() != 0
+            && let Some((_, w)) = self.s.m.int_k(width)
+        {
             if w == 0 {
                 return self.s.m.i32(0);
             }
@@ -8355,12 +8358,21 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let vectorize = host_float_bits() != 0;
             let mut raw = Vec::with_capacity(count as usize);
             let mut k = 0u32;
             while k < count {
                 let b = self.cur;
                 let rem = count - k;
-                let n = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
+                let n = if !vectorize {
+                    1
+                } else if rem >= 4 {
+                    4
+                } else if rem >= 2 {
+                    2
+                } else {
+                    1
+                };
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let a = match shift {
@@ -8406,10 +8418,19 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let vectorize = host_float_bits() != 0;
             let mut k = 0u32;
             while k < count {
                 let rem = count - k;
-                let n = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
+                let n = if !vectorize {
+                    1
+                } else if rem >= 4 {
+                    4
+                } else if rem >= 2 {
+                    2
+                } else {
+                    1
+                };
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
@@ -12165,9 +12186,14 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                // RDNA2 v_bfe masks width & offset to 5 bits [4:0], matching DXIL Ibfe (51) / Ubfe (52) bit-for-bit.
-                let op = if name == "v_bfe_i32" { 51 } else { 52 };
-                self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a])
+                if host_float_bits() != 0 {
+                    // RDNA2 v_bfe masks width & offset to 5 bits [4:0], matching DXIL Ibfe (51) / Ubfe (52) bit-for-bit.
+                    let op = if name == "v_bfe_i32" { 51 } else { 52 };
+                    self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a])
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, name == "v_bfe_i32")
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -15989,6 +16015,208 @@ mod int_image_load_tests {
             && let Ok(mut v) = crate::emit::validator::Validator::load(Some(&path))
         {
             v.validate(&mut dxil).expect("DXIL validation must pass for fptrunc half + legacyF32ToF16 + Ubfe/Ibfe");
+        }
+    }
+
+    #[test]
+    fn non_nvidia_gates_bfe_and_s_buffer_load_vectorization() {
+        // s_buffer_load_dwordx4 s[20:23], s[16:19], 0  (SMEM op 0x0A)
+        // s_bfe_u32 s24, s20, (8<<16)|4               (SOP2 op 0x27, literal)
+        // s_bfe_i32 s25, s21, (9<<16)|3               (SOP2 op 0x28, literal)
+        // v_bfe_u32 v6, v1, v2, 7                     (VOP3 op 0x148)
+        // v_bfe_i32 v7, v3, v4, 9                     (VOP3 op 0x149)
+        // combine all loaded & extracted results into v0 and store 1 dword to UAV.
+        let s_buffer_load_dwordx4 = |dst: u8, base: u8| -> [u32; 2] {
+            [
+                0x3D << 26 | 0x0A << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                125 << 25,
+            ]
+        };
+        let sop2 = |op: u8, sdst: u8, ssrc0: u8, ssrc1: u8| -> u32 {
+            0x8000_0000 | (op as u32) << 23 | (sdst as u32) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+        };
+
+        let emit = |bits: u32| -> Vec<u8> {
+            let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(&s_load_dwordx4(16, 6));
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, i as u16));
+            }
+            words.extend_from_slice(&s_buffer_load_dwordx4(20, 16));
+            words.push(sop2(0x27, 24, 20, 255));
+            words.push((8 << 16) | 4);
+            words.push(sop2(0x28, 25, 21, 255));
+            words.push((9 << 16) | 3);
+            words.extend_from_slice(&vop3(0x148, 6, 256 + 1, 256 + 2, 128 + 7));
+            words.extend_from_slice(&vop3(0x149, 7, 256 + 3, 256 + 4, 128 + 9));
+            words.push(vop2(0x25, 0, 6, 256 + 7)); // v0 = v6 + v7
+            words.push(vop2(0x25, 0, 0, 24));      // v0 += s24
+            words.push(vop2(0x25, 0, 0, 25));      // v0 += s25
+            words.push(vop2(0x25, 0, 0, 22));      // v0 += s22
+            words.push(vop2(0x25, 0, 0, 23));      // v0 += s23
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let prev = super::set_test_host_float_bits(Some(bits));
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            super::set_test_host_float_bits(prev);
+            lowered.dxil
+        };
+
+        let raw_buf_load_calls = |dxil: &[u8]| -> usize {
+            let mut n_globals = 0u64;
+            let mut func_tys = Vec::new();
+            let mut target_val_id = None;
+            let mut call_tys = Vec::new();
+            dxil_records(dxil, |blk, code, ops| match (blk, code) {
+                (Some(8), 7) => n_globals += 1,
+                (Some(8), 8) if !ops.is_empty() => func_tys.push(ops[0]),
+                (Some(14), 1) if ops.len() > 1 => {
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    if s == "dx.op.rawBufferLoad.f32" {
+                        target_val_id = Some(ops[0]);
+                    }
+                }
+                (Some(12), 34) if ops.len() == 10 => call_tys.push(ops[2]),
+                _ => {}
+            });
+            let fn_idx = (target_val_id.expect("rawBufferLoad.f32 symbol") - n_globals) as usize;
+            let target_ty = func_tys[fn_idx];
+            call_tys.into_iter().filter(|&ty| ty == target_ty).count()
+        };
+
+        let mut amd_dxil = emit(0);
+        let amd_names = dxil_names(&amd_dxil);
+        assert!(
+            !amd_names.iter().any(|n| n == "dx.op.tertiary.i32"),
+            "non-NVIDIA lowering must not emit dx.op.tertiary.i32: {amd_names:?}"
+        );
+
+        let mut nv_dxil = emit(super::HOST_FLOAT_DEFAULT);
+        let nv_names = dxil_names(&nv_dxil);
+        assert!(
+            nv_names.iter().any(|n| n == "dx.op.tertiary.i32"),
+            "NVIDIA lowering must emit dx.op.tertiary.i32: {nv_names:?}"
+        );
+
+        // Non-NVIDIA lowers s_buffer_load_dwordx4 as 4 scalar mask=1 rawBufferLoad.f32
+        // calls instead of 1 vectorized 4-wide mask=15 call (+3 calls over NVIDIA).
+        let amd_loads = raw_buf_load_calls(&amd_dxil);
+        let nv_loads = raw_buf_load_calls(&nv_dxil);
+        assert_eq!(
+            amd_loads,
+            nv_loads + 3,
+            "expected non-NVIDIA s_buffer_load_dwordx4 to emit 3 more scalar rawBufferLoad.f32 calls than NVIDIA (amd={amd_loads}, nv={nv_loads})"
+        );
+        // Check that `i8(15)` (4-wide mask) is absent from non-NVIDIA constants and present on NVIDIA.
+        let has_i8_const = |dxil: &[u8], want: u64| -> bool {
+            let mut cur_ty = None;
+            let mut i8_ty = None;
+            let mut next_ty = 0u64;
+            let mut found = false;
+            dxil_records(dxil, |blk, code, ops| match (blk, code) {
+                (Some(17), 1 | 19) => {} // NUMENTRY / STRUCT_NAME don't add a type
+                (Some(17), 7) => {
+                    if ops.first() == Some(&8) {
+                        i8_ty = Some(next_ty);
+                    }
+                    next_ty += 1;
+                }
+                (Some(17), _) => next_ty += 1,
+                (Some(11), 1) => cur_ty = ops.first().copied(),
+                (Some(11), 4) if cur_ty == i8_ty => {
+                    // CST_CODE_INTEGER: signed VBR encoded as (v << 1) for >= 0
+                    if ops.first() == Some(&(want << 1)) {
+                        found = true;
+                    }
+                }
+                _ => {}
+            });
+            found
+        };
+        assert!(!has_i8_const(&amd_dxil, 15), "non-NVIDIA must not emit mask=15 (4-wide) load");
+        assert!(has_i8_const(&nv_dxil, 15), "NVIDIA must emit mask=15 (4-wide) load");
+
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut v) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            v.validate(&mut amd_dxil).expect("non-NVIDIA DXIL validation must pass");
+            v.validate(&mut nv_dxil).expect("NVIDIA DXIL validation must pass");
         }
     }
 }

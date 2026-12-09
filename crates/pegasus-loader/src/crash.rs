@@ -40,8 +40,13 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
+            let ctx_line = match pegasus_core::crash_context::current(&mut ctx_buf) {
+                Some(ctx) => format!("  context: {ctx}\n"),
+                None => String::new(),
+            };
             append_to_log(&format!(
-                "pegasus: panic on thread {:?}: {info}\n{}",
+                "pegasus: panic on thread {:?}: {info}\n{ctx_line}{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
@@ -474,6 +479,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
+    if let Some(ctx) = pegasus_core::crash_context::current(&mut ctx_buf) {
+        line(format!("  context: {ctx}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,

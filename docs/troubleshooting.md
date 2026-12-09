@@ -40,4 +40,4 @@ Run the built-in log packager to collect recent logs, `options.ini`, `controls.i
 .\bin\pegasus.exe zip-logs
 ```
 
-The resulting `pegasus-logs-<timestamp>.zip` is written to `logs\`.
+The resulting `pegasus-logs-<timestamp>.zip` is written to `logs\`. If a crash occurs inside a GPU driver shader compiler during pipeline creation, `crashes.log` includes a `context:` line naming the exact shader hash(es) being compiled.

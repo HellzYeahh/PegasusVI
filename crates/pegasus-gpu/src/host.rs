@@ -2499,13 +2499,11 @@ fn create() -> windows::core::Result<Host> {
         // Disable D3D12 dynamic background shader recompilation so `D3D Background Thread 0..7`
         // do not burn 3-5 CPU cores in `nvgpucomp64.dll` during gameplay, while keeping the
         // driver's implicit shader cache enabled so warm PSO creation stays fast (~12-17s).
-        // `PEGASUS_D3D_BG_OPT=0` restores default D3D12 behavior; `=nocache` also disables
-        // D3D12's implicit driver cache (diagnostics only).
-        let bg_opt = pegasus_core::env::var("PEGASUS_D3D_BG_OPT")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase());
-        let disable_bg = !matches!(bg_opt.as_deref(), Some("0" | "off" | "false"));
-        let disable_cache = matches!(bg_opt.as_deref(), Some("2" | "nocache"));
+        // Enabled by default on NVIDIA GPUs and disabled by default on non-NVIDIA (AMD/Intel);
+        // `PEGASUS_D3D_BG_OPT=1|on|true` forces it on, `0|off|false` disables it on any GPU,
+        // and `2|nocache` also disables D3D12's implicit driver cache (diagnostics only).
+        let bg_opt = pegasus_core::env::var("PEGASUS_D3D_BG_OPT").ok();
+        let (disable_bg, disable_cache) = resolve_d3d_bg_opt(bg_opt.as_deref(), nvidia);
         if disable_bg {
             let bg_res = device.cast::<ID3D12Device6>().and_then(|d6| {
                 d6.SetBackgroundProcessingMode(
@@ -17823,4 +17821,35 @@ pub(crate) mod pix_test_support {
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
     }
+
+    #[test]
+    fn d3d_bg_opt_defaults_to_nvidia_only_and_respects_overrides() {
+        assert_eq!(resolve_d3d_bg_opt(None, true), (true, false));
+        assert_eq!(resolve_d3d_bg_opt(None, false), (false, false));
+        assert_eq!(resolve_d3d_bg_opt(Some(""), false), (false, false));
+        for off in ["0", "off", "OFF", "false", " False "] {
+            assert_eq!(resolve_d3d_bg_opt(Some(off), true), (false, false), "{off}");
+            assert_eq!(resolve_d3d_bg_opt(Some(off), false), (false, false), "{off}");
+        }
+        for on in ["1", "on", "ON", "true", " True "] {
+            assert_eq!(resolve_d3d_bg_opt(Some(on), true), (true, false), "{on}");
+            assert_eq!(resolve_d3d_bg_opt(Some(on), false), (true, false), "{on}");
+        }
+        for nocache in ["2", "nocache", "NOCACHE", " 2 "] {
+            assert_eq!(resolve_d3d_bg_opt(Some(nocache), true), (true, true), "{nocache}");
+            assert_eq!(resolve_d3d_bg_opt(Some(nocache), false), (true, true), "{nocache}");
+        }
+    }
+}
+
+/// Resolve `(disable_background_work, disable_implicit_cache)` from `PEGASUS_D3D_BG_OPT`.
+fn resolve_d3d_bg_opt(raw: Option<&str>, nvidia: bool) -> (bool, bool) {
+    let norm = raw.map(|v| v.trim().to_ascii_lowercase());
+    let disable_bg = match norm.as_deref() {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true" | "2" | "nocache") => true,
+        _ => nvidia,
+    };
+    let disable_cache = matches!(norm.as_deref(), Some("2" | "nocache"));
+    (disable_bg, disable_cache)
 }

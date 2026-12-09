@@ -29,8 +29,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "pegasus",
-    version,
-    about = "PegasusVI v2.0 — Run an Xbox Series title natively on Windows"
+    version = "2.0.1",
+    about = "PegasusVI v2.0.1 — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
