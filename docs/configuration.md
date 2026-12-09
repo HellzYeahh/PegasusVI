@@ -27,15 +27,15 @@ The `F1` menu's footer has two lines for a row's description, so the menu states
 
 ---
 
-## Optional Upscaler & Frame Generation Libraries
+## Upscaler & Frame Generation Libraries
 
-PegasusVI does not bundle proprietary third-party upscaler binaries. To enable hardware upscaling or frame generation, drop the official DLLs into the corresponding folders under `bin\`:
+The git source repository contains no third-party `.dll` binaries. Portable release bundles include official signed NVIDIA DLSS / Ray Reconstruction / Frame Generation libraries in `bin\dlss\`, while AMD FSR 3.1 libraries can optionally be dropped into `bin\fsr\`:
 
-- **NVIDIA DLSS (`bin\dlss\` or `PEGASUS_DLSS_PATH`):**
-  - `nvngx_dlss.dll` (Super Resolution)
-  - `nvngx_dlssg.dll` (Frame Generation)
-  - `nvngx_dlssd.dll` (Optional: DLSS Ray Reconstruction)
-- **AMD FSR (`bin\fsr\` or `PEGASUS_FSR_PATH`):**
+- **NVIDIA DLSS (`bin\dlss\` or `PEGASUS_DLSS_PATH`):** *(included in portable release bundles)*
+  - `nvngx_dlss.dll` (DLSS Super Resolution)
+  - `nvngx_dlssg.dll` (DLSS Frame Generation)
+  - `nvngx_dlssd.dll` (DLSS Ray Reconstruction)
+- **AMD FSR 3.1 (`bin\fsr\` or `PEGASUS_FSR_PATH`):** *(optional user-supplied DLLs)*
   - `amd_fidelityfx_loader_dx12.dll`
   - `amd_fidelityfx_upscaler_dx12.dll`
   - `amd_fidelityfx_framegeneration_dx12.dll`

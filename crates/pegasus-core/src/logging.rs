@@ -53,7 +53,7 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 };
 
 /// The filter without `PEGASUS_LOG`: info, and in a diagnostics build the
-/// debug lines of the layer's own crates (every target starting `larp`).
+/// debug lines of the layer's own crates (every target starting `pegasus`).
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info,pegasus=debug"
 } else {

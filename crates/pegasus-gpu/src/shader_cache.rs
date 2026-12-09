@@ -6,7 +6,7 @@
 //! an old translation, one that did not change keeps its translations
 //! through a rebuild, and a rule by hash edited, added or removed translates
 //! again only the programs it applies to. Entries go through
-//! `larp-pipeline`'s content-addressed cache, which writes them
+//! `pegasus-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it

@@ -10,12 +10,14 @@ version. See the LICENSE file for the complete license text.
 Upstream & Open-Source Attributions
 ================================================================================
 
-1. VIctory, Darner & Community Contributors (GPL-3.0-or-later)
-   PegasusVI is derived from open-source Xbox Series compatibility layer work
-   originally licensed under GPL-3.0-or-later (including VIctory, Darner
-   call-site thunks by TrustNo1, and community contributors), substantially
-   refactored, re-architected, and extended with new shader translation rules,
-   audio/input subsystems, TrueType UI rendering, and performance telemetry.
+1. VIctory, LarpCity, Darner (TrustNo1) & Community Contributors (GPL-3.0-or-later)
+   PegasusVI is an open-source GPL-3.0-or-later fork building directly upon
+   open-source Xbox Series compatibility layer foundations created by VIctory,
+   LarpCity, Darner (call-site thunks by TrustNo1), and community contributors.
+   PegasusVI extends and substantially re-architects that foundation with
+   DirectX 12 Agility SDK 1.621.0 features, Blackwell/Wave32 shader
+   optimizations, RAGE AVX-512 hooks, TrueType F1/F2 UI and telemetry, and full
+   PC Mouse & Keyboard + controller subsystems.
 
 2. D3D12 Memory Allocator (MIT License)
    Copyright (c) 2019-2025 Advanced Micro Devices, Inc.
@@ -29,7 +31,8 @@ Upstream & Open-Source Attributions
    Built with open-source crates listed in Cargo.lock under their respective
    permissive licenses (MIT, Apache-2.0, BSD-3-Clause, Zlib).
 
-5. Optional Runtime Redistributables (not included in source repository)
-   - Microsoft DirectX 12 Agility SDK (D3D12Core.dll)
+5. Runtime Redistributables (not included in source repository; bundled in portable releases where noted)
+   - Microsoft DirectX 12 Agility SDK 1.621.0 (D3D12Core.dll, d3d12SDKLayers.dll)
    - Simple DirectMedia Layer 3 (SDL3.dll, Zlib License)
-   - Optional user-supplied upscaler libraries (NVIDIA DLSS / AMD FSR)
+   - NVIDIA DLSS SDK redistributables (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll — included in portable release bundles under bin\dlss\)
+   - Optional user-supplied AMD FidelityFX Super Resolution (FSR 3.1) libraries in bin\fsr\

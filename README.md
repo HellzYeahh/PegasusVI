@@ -10,6 +10,8 @@
 
 A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series title on PC.
 
+PegasusVI is an open-source **GPL-3.0-or-later** fork building on **VIctory, LarpCity, and Darner** foundations, extended with substantial PegasusVI optimizations including DirectX 12 Agility SDK `1.621.0`, Blackwell/Wave32 shader diet & fixes, RAGE AVX-512 hooks, an Obsidian-Gold `F1`/`F2` TrueType UI & telemetry HUD, and full PC Mouse & Keyboard support.
+
 **This repository contains no game files, code, or copyrighted assets.** You must supply your own legal copy of the game. PegasusVI is an independent open-source project and is not affiliated with or endorsed by any game developer, publisher, or console manufacturer.
 
 ---
@@ -37,7 +39,7 @@ A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series
    .\bin\pegasus.exe nv-profile --mb 2048
    ```
    *(Use `--mb 1024` on 8 GB VRAM GPUs.)*
-4. *(Optional, Upscalers)* Place optional third-party upscaler/frame-generation DLLs in `bin\dlss\` (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, and optional `nvngx_dlssd.dll` for DLSS Ray Reconstruction) or `bin\fsr\` (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`).
+4. *(Upscalers & Frame Generation)* The portable release bundle includes official signed NVIDIA DLSS / Ray Reconstruction / Frame Generation DLLs in `bin\dlss\` (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`). AMD FSR 3.1 DLLs are optional — drop `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, and `amd_fidelityfx_framegeneration_dx12.dll` into `bin\fsr\` (or set `PEGASUS_FSR_PATH`). *(Source checkouts contain no `.dll` binaries.)*
 5. Launch **`play.cmd`**. Wait for the top pipeline compilation bar to reach 100% before pressing input.
 
 ---
@@ -96,4 +98,4 @@ The build script compiles `pegasus.exe` with path-prefix remapping and stripped 
 
 PegasusVI is free software released under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for full terms and [NOTICE](NOTICE) for upstream and third-party component attributions.
 
-PegasusVI builds upon open-source Xbox Series compatibility research and community GPL-3.0 work (including VIctory and upstream contributors), together with permissive third-party libraries including D3D12 Memory Allocator (MIT), NVIDIA Image Scaling (MIT), `opus-pure` (BSD-3-Clause), `zlib-rs` (Zlib), `iced-x86` (MIT), and SDL3 (Zlib).
+PegasusVI is an open-source **GPL-3.0-or-later** fork building directly upon **VIctory, LarpCity, Darner (TrustNo1), and upstream community contributors**, substantially extended with PegasusVI optimizations (Agility SDK `1.621.0`, Blackwell/Wave32 shader diet, RAGE AVX-512 hooks, `F1`/`F2` TrueType UI, and full PC KB+M support), together with permissive third-party libraries including D3D12 Memory Allocator (MIT), NVIDIA Image Scaling (MIT), `opus-pure` (BSD-3-Clause), `zlib-rs` (Zlib), `iced-x86` (MIT), and SDL3 (Zlib).
