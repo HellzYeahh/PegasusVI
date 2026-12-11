@@ -10,10 +10,10 @@ version. See the LICENSE file for the complete license text.
 Upstream & Open-Source Attributions
 ================================================================================
 
-1. VIctory, LarpCity, Darner (TrustNo1) & Community Contributors (GPL-3.0-or-later)
+1. VIctory, Darner (TrustNo1) & Community Contributors (GPL-3.0-or-later)
    PegasusVI is an open-source GPL-3.0-or-later fork building directly upon
    open-source Xbox Series compatibility layer foundations created by VIctory,
-   LarpCity, Darner (call-site thunks by TrustNo1), and community contributors.
+   Darner (call-site thunks by TrustNo1), and community contributors.
    PegasusVI extends and substantially re-architects that foundation with
    DirectX 12 Agility SDK 1.621.0 features, Blackwell/Wave32 shader
    optimizations, RAGE AVX-512 hooks, TrueType F1/F2 UI and telemetry, and full
