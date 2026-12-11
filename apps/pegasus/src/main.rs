@@ -1,4 +1,4 @@
-//! `pegasus`: PegasusVI v2.0.2 command-line front end and runtime launcher.
+//! `pegasus`: PegasusVI v2.1.0 command-line front end and runtime launcher.
 //!
 //! Reads user-supplied title artifacts and restricts writes strictly to stdout
 //! or configured external cache/data directories outside the source tree.
@@ -30,8 +30,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "pegasus",
-    version = "2.0.2",
-    about = "PegasusVI v2.0.2 — Run an Xbox Series title natively on Windows"
+    version = "2.1.0",
+    about = "PegasusVI v2.1.0 — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     /// Display language tag (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
