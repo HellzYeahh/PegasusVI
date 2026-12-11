@@ -12,6 +12,8 @@ A native Windows D3D12 compatibility layer that runs a user-supplied Xbox Series
 
 PegasusVI is an open-source **GPL-3.0-or-later** fork building on **VIctory, LarpCity, and Darner** foundations, extended with substantial PegasusVI optimizations including DirectX 12 Agility SDK `1.621.0`, Blackwell/Wave32 shader diet & fixes, RAGE AVX-512 hooks, an Obsidian-Gold `F1`/`F2` TrueType UI & telemetry HUD, and full PC Mouse & Keyboard support.
 
+**v2.1.0 is a full rewrite of the Rust runtime.** The Rust code that came from the LarpCity fork has been replaced, module by module, with PegasusVI's own code: by the project's line-matching audit, 0.33% of the Rust lines (attributes, module declarations and names fixed by outside APIs, plus the shader translator's lowering code) still coincide with the old fork's text. The HLSL replacement shaders under `shaders/replace/` and the bundled third-party libraries are not part of the rewrite.
+
 **This repository contains no game files, code, or copyrighted assets.** You must supply your own legal copy of the game. PegasusVI is an independent open-source project and is not affiliated with or endorsed by any game developer, publisher, or console manufacturer.
 
 ---
