@@ -204,7 +204,7 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
-    let _zone = pegasus_tracy::zone!("shader: resource tracking");
+    let _span = pegasus_tracy::zone!("pegasus::shader::resource_track");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p
@@ -225,7 +225,7 @@ pub fn track(
     let mut offset_at =
         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
     for (b, block) in p.blocks.iter().enumerate() {
-        t.at.set(Some(b));
+        t.set_block(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
             let fail = |what| ShaderError::Unsupported {
@@ -335,7 +335,7 @@ pub fn track(
         }
     }
     // What follows traces no access of one block.
-    t.at.set(None);
+    t.set_block(None);
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -344,12 +344,12 @@ pub fn track(
     for (block, (accesses, mut reads)) in first_lane_at {
         reads.sort_unstable();
         reads.dedup();
-        let proof = t
-            .waterfall(block, &accesses, &reads)
-            .map_err(|what| ShaderError::Unsupported {
-                offset: t.inst((block, accesses[0])).machine.offset,
-                what,
-            })?;
+        let proof =
+            t.waterfall(block, &accesses, &reads)
+                .map_err(|what| ShaderError::Unsupported {
+                    offset: t.inst((block, accesses[0])).machine.offset,
+                    what,
+                })?;
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
     }
@@ -412,11 +412,15 @@ struct Tracer<'a> {
     meets: std::cell::RefCell<Meets>,
     /// Reverse-postorder index per block.
     rpo: Vec<usize>,
-    /// The block of the access being traced ([`Self::live`]).
-    at: std::cell::Cell<Option<usize>>,
-    /// The guard of the access whose descriptor is being traced, where it has one: the lanes
-    /// in EXEC there ([`Self::only_edge_in_exec`]).
-    exec: std::cell::Cell<Option<Bool>>,
+    /// Active block and optional EXEC guard for the access currently being traced.
+    cursor: std::cell::Cell<TraceCursor>,
+}
+
+/// Interior-mutable location context while tracing a single resource access.
+#[derive(Clone, Copy, Default)]
+struct TraceCursor {
+    block: Option<usize>,
+    guard: Option<Bool>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -483,8 +487,7 @@ impl<'a> Tracer<'a> {
             read_first_lane: Default::default(),
             meets: Default::default(),
             rpo,
-            at: Default::default(),
-            exec: Default::default(),
+            cursor: std::cell::Cell::new(TraceCursor::default()),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -752,9 +755,10 @@ impl<'a> Tracer<'a> {
     /// [`Self::code_high`], at most `depth` additions deep.
     fn code_high_in(&self, t: Term, depth: u32) -> bool {
         let Term::Value(x) = t else { return false };
-        if self.def(x).is_some_and(|i| {
-            i.name() == "s_getpc_b64" && i.writes.get(1).is_some_and(|w| w.1 == x)
-        }) {
+        if self
+            .def(x)
+            .is_some_and(|i| i.name() == "s_getpc_b64" && i.writes.get(1).is_some_and(|w| w.1 == x))
+        {
             return true;
         }
         depth > 0
@@ -963,7 +967,11 @@ impl<'a> Tracer<'a> {
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
             let joined = s.dynamic.is_some_and(|d| self.code_join(d).is_some());
-            let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
+            let first = if joined {
+                0
+            } else {
+                pc.machine.offset as u32 + 4
+            };
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
@@ -1118,23 +1126,44 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, the instruction at `site`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, site: Site) -> Result<Source, &'static str> {
+    fn set_block(&self, block: Option<usize>) {
+        let mut cur = self.cursor.get();
+        cur.block = block;
+        self.cursor.set(cur);
+    }
+
+    fn with_guard<T>(&self, guard: Option<Bool>, f: impl FnOnce() -> T) -> T {
+        let prev = self.cursor.get();
+        self.cursor.set(TraceCursor {
+            block: prev.block,
+            guard,
+        });
+        let res = f();
+        self.cursor.set(prev);
+        res
+    }
+
+    /// Resolves the descriptor origin for operand `op` at `site`.
+    fn descriptor(&self, ins: &Inst, op: &Operand, at: Site) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
         let words = (0..dwords)
-            .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
+            .map(|k| ins.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
-        // Only the lanes that reach the access read the descriptor,
-        let (at, i) = site;
-        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
-        // and of those only the lanes in EXEC there ([`Self::phi`]).
-        self.exec.set(self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten()));
-        let source = self.classify(&words, &mut Vec::new(), &mut known);
-        self.exec.set(None);
-        source
+        let (blk, inst_idx) = at;
+        let mut assumptions: Known = self
+            .lanes
+            .map(|st| (st.reach[blk], true))
+            .into_iter()
+            .collect();
+        let active_guard = self
+            .lanes
+            .and_then(|st| st.guards.get(blk)?.get(inst_idx).copied().flatten());
+        self.with_guard(active_guard, || {
+            self.classify(&words, &mut Vec::new(), &mut assumptions)
+        })
     }
 
     /// The source of a descriptor's words; `joins` are the phi blocks
@@ -1282,16 +1311,16 @@ impl<'a> Tracer<'a> {
     /// `t` as the lanes that reach the access being traced hold it: through
     /// joins they can have entered by one edge only ([`Self::only_edge`]).
     fn live(&self, mut t: Term) -> Term {
-        let (Some(at), Some(lanes)) = (self.at.get(), self.lanes) else {
+        let (Some(blk), Some(lanes)) = (self.cursor.get().block, self.lanes) else {
             return t;
         };
-        let mut known = vec![(lanes.reach[at], true)];
+        let mut assumptions = Vec::from([(lanes.reach[blk], true)]);
         for _ in 0..MAX_JOINS {
             let Term::Value(v) = t else { break };
             let Some((block, i)) = self.phis[v.0 as usize] else {
                 break;
             };
-            let Some(j) = self.only_edge(block, &mut known) else {
+            let Some(j) = self.only_edge(block, &mut assumptions) else {
                 break;
             };
             t = self.origin(self.p.blocks[block].phis[i].args[j]);
@@ -1346,15 +1375,18 @@ impl<'a> Tracer<'a> {
             // has no lane left that reads it), if that can be named where
             // it is read.
             Err(e) => {
-                let only = self
-                    .only_edge(block, known)
-                    .or_else(|| self.only_edge_in_exec(block, known));
-                match only {
-                    Some(j) => match self.classify(&edge(j), joins, known) {
+                let unique_pred = if let Some(edge_i) = self.only_edge(block, known) {
+                    Some(edge_i)
+                } else {
+                    self.sole_guarded_edge(block, known)
+                };
+                if let Some(j) = unique_pred {
+                    match self.classify(&edge(j), joins, known) {
                         Ok(source) if self.anywhere(&source) => Ok(source),
                         _ => Err(e),
-                    },
-                    None => Err(e),
+                    }
+                } else {
+                    Err(e)
                 }
             }
         };
@@ -1362,21 +1394,16 @@ impl<'a> Tracer<'a> {
         source.map(Some)
     }
 
-    /// [`Self::only_edge`] for the lanes that are also in EXEC at the access being traced:
-    /// asked only where the lanes that reach the access can have come by several edges. A
-    /// lane that walks the code with its EXEC bit clear reads no descriptor. In a form of a
-    /// program without its early-outs ([`crate::ir::without_early_outs`]) every lane reaches
-    /// every access, and what tells the lanes that ran a branch from those whose wave
-    /// skipped it is EXEC alone (the title's `CS_AlphTransmissionPrefilterMip` builds a
-    /// sampler behind `s_and_saveexec_b64 s20, s40; s_cbranch_execz` at 0x4a0, which only a
-    /// wave with no lane left takes, and samples with it at 0x4d0 after the join).
-    fn only_edge_in_exec(&self, block: usize, known: &mut Known) -> Option<usize> {
-        let exec = self.exec.get()?;
-        let n = known.len();
-        known.push((exec, true));
-        let only = self.only_edge(block, known);
-        known.truncate(n);
-        only
+    /// Re-runs [`Self::only_edge`] with the current access's EXEC guard assumed true.
+    /// When early-out stripping lets inactive lanes reach a join, only the active-lane
+    /// guard isolates the predecessor edge that populated the descriptor.
+    fn sole_guarded_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
+        let guard = self.cursor.get().guard?;
+        let saved_len = known.len();
+        known.push((guard, true));
+        let edge_idx = self.only_edge(block, known);
+        known.truncate(saved_len);
+        edge_idx
     }
 
     /// Words that `s_cselect` (or `s_cmov`) picks by one SCC value, traced
@@ -1935,15 +1962,16 @@ impl<'a> Tracer<'a> {
     /// itself only through a back edge).
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut seen = vec![false; self.p.blocks.len()];
-        let mut stack = self.p.blocks[from].exit.successors().to_vec();
-        while let Some(x) = stack.pop() {
+        let mut worklist = Vec::with_capacity(8);
+        worklist.extend(self.p.blocks[from].exit.successors());
+        while let Some(x) = worklist.pop() {
             if x == to {
                 return true;
             }
             if std::mem::replace(&mut seen[x], true) {
                 continue;
             }
-            stack.extend(self.p.blocks[x].exit.successors());
+            worklist.extend(self.p.blocks[x].exit.successors());
         }
         false
     }
@@ -2062,7 +2090,8 @@ impl<'a> Tracer<'a> {
                 } else {
                     continue;
                 };
-                let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
+                let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1)))
+                else {
                     continue;
                 };
                 if meet(&[reach, (selected, true), (matched, false)]) {

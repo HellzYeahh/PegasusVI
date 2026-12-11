@@ -1,333 +1,367 @@
-//! PegasusVI settings for the title (`pegasus_game::settings`): `settings.ini` beside the
-//! saves, live application into the title's settings blocks, and the interactive `F1`
-//! Settings Menu ([`input`], [`on_mouse_down`]).
+//! PegasusVI settings controller for the title (`pegasus_game::settings`):
+//! comment-preserving `settings.ini` persistence, live injection into the title's
+//! graphics settings manager, host GPU/layer routing, and the interactive `F1`
+//! Settings Menu.
 //!
-//! How a value reaches the title: at the entry of every
-//! `frame_settings_mgr_apply` ([`applying`]), the block the title is about
-//! to make current gets every value of ours, so the boot apply has them
-//! before anything reads them. What this run puts in is fixed at the start
-//! for an option that takes effect at the next start. An option that takes
-//! effect while the title runs is changed the way the title's menu pages
-//! change a setting: at the entry of the condition of the settings
-//! manager's update ([`asking`]), which the title asks every frame, a copy
-//! of the current block with the new value goes to the manager's set. The set keeps it as
-//! pending, which the update then commits through the apply, or, for a
-//! field of the title's restart list, as restart-pending with a frame
-//! reset asked for, which the render thread commits at its next frame
-//! boundary before it makes the renderer's resources again
-//! (`pegasus_game::settings::When::Reset`).
+//! Runtime injection lifecycle:
+//! 1. Before boot, [`load`] parses `settings.ini` (creating it with defaults if missing),
+//!    applies any `PEGASUS_*` startup environment overrides, and configures host-side
+//!    subsystems (DLSS/FSR, Frame Generation, Reflex, sharpening, exposure, overlay, i18n).
+//! 2. At every `frame_settings_mgr_apply` entry ([`applying`]), active overrides are
+//!    stamped directly into the incoming settings block before the engine commits it,
+//!    recording the title's native baseline values on first apply.
+//! 3. Live in-menu edits to engine-block settings queue an update flag (`PENDING_PUSH`);
+//!    on the next frame's `frame_settings_mgr_needs_update` check ([`asking`]), a cloned
+//!    block containing the edited fields is submitted through the manager's `set` vtable
+//!    slot so the engine commits or triggers a clean frame reset on its own render thread.
 
-mod file;
-mod menu;
+mod file; // comment-preserving settings.ini parser/writer
+mod menu; // interactive F1 settings menu controller
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use pegasus_game::hooks::SettingsManager;
-use pegasus_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
-
-pub use menu::{
-    BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, cursor_is_hand,
-    input, input_with_keys, input_with_state, is_open, on_mouse_down, on_mouse_move, on_mouse_up,
-    on_mouse_wheel, on_right_click,
+use pegasus_game::hooks::SettingsManager as TitleSettingsMgr;
+use pegasus_game::settings::{
+    BLOCK_SIZE as SETTINGS_BLOCK_BYTES, Kind as FieldKind, SETTINGS as SETTING_DEFS,
+    Setting as SettingDef, Target as SettingTarget, When as SettingWhen, size as pack_dims,
+    size_of as unpack_dims,
 };
+
+// Menu action bits.
+pub use self::menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP};
+// Pad and keyboard entry points.
+pub use self::menu::{cursor_is_hand, input, input_with_keys, input_with_state, is_open};
+// Mouse entry points.
 #[cfg(test)]
-pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use self::menu::{CloseHold, SWALLOW_MAX};
+pub use self::menu::{on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel, on_right_click};
 
-/// An option's value: one of its choices, or `None`, the title's own (the
-/// layer's, for one of the layer's options).
-type Pick = Option<usize>;
+/// Index into `SettingDef::choices`, or `None` for the title/layer default.
+pub(super) type ChoicePick = Option<usize>;
 
-pub(super) struct Opt {
-    def: &'static Setting,
-    /// The file's value.
-    wanted: Pick,
-    /// What this run puts into the title: the file's value at the start for
-    /// an option that takes effect at the next start, the last one given to
-    /// the title for one that takes effect at once.
-    running: Pick,
-    /// A change of an option that takes effect at once, waiting for the
-    /// manager's next update.
-    queued: Option<Pick>,
-    /// The title's own value as its blocks carry it where ours is not in
-    /// them (read at its first apply for every option).
-    title: Option<f64>,
-    /// The environment's value, when a variable fixes the option: its text
-    /// and the number.
-    env: Option<(String, f64)>,
+/// Live runtime state of one configurable setting entry.
+pub(super) struct SettingSlot {
+    pub(super) spec: &'static SettingDef,
+    /// Choice saved in `settings.ini`.
+    pub(super) saved: ChoicePick,
+    /// Choice active during the current run.
+    pub(super) active: ChoicePick,
+    /// Pending live edit awaiting the next title settings-manager frame poll.
+    pub(super) pending_edit: Option<ChoicePick>,
+    /// Native value captured from the title's first settings block apply.
+    pub(super) baseline: Option<f64>,
+    /// Startup environment override `(raw_text, numeric_value)` if present.
+    pub(super) env_override: Option<(String, f64)>,
 }
 
-impl Opt {
-    /// The number this run writes, if any.
-    fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+impl SettingSlot {
+    fn new_empty(def: &'static SettingDef, env_override: Option<(String, f64)>) -> Self {
+        Self {
+            spec: def,
+            saved: None,
+            active: None,
+            pending_edit: None,
+            baseline: None,
+            env_override,
+        }
     }
 
-    /// When a change takes effect in this run. One of the layer's own
-    /// options does not go through the title's settings manager.
-    fn when(&self, live: bool) -> When {
-        match self.def.when {
-            When::Now | When::Reset if !live && self.def.target.in_block() => {
-                When::Start("no hook of the condition of the settings manager's update")
-            }
-            When::Reset
-                if matches!(
-                    self.def.target,
-                    Target::Upscaler
-                        | Target::UpscalerScale
-                        | Target::RenderResolution
-                        | Target::UpscalerModel
-                        | Target::RayReconstruction
-                ) && !pegasus_gpu::dlss::live() =>
+    /// Numeric value currently enforced for this run, if any.
+    pub(super) fn effective_value(&self) -> Option<f64> {
+        if let Some((_, val)) = &self.env_override {
+            return Some(*val);
+        }
+        self.active.map(|idx| self.spec.choices[idx].value)
+    }
+
+    /// Effective activation timing considering whether live title hooks and upscalers are wired.
+    pub(super) fn effective_when(&self, live_hooks: bool) -> SettingWhen {
+        match self.spec.when {
+            SettingWhen::Now | SettingWhen::Reset
+                if !live_hooks && self.spec.target.writes_title_block() =>
             {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                SettingWhen::Start("no hook of the condition of the settings manager's update")
             }
-            w => w,
+            SettingWhen::Reset
+                if matches!(
+                    self.spec.target,
+                    SettingTarget::Upscaler
+                        | SettingTarget::UpscalerScale
+                        | SettingTarget::RenderResolution
+                        | SettingTarget::UpscalerModel
+                        | SettingTarget::RayReconstruction
+                ) && !pegasus_gpu::dlss::switches_live() =>
+            {
+                SettingWhen::Start(
+                    "neither DLSS nor FSR is there, or no hook of the title's frame reset",
+                )
+            }
+            other => other,
         }
     }
 
-    fn text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None => match self.title {
-                Some(v) => format!("title ({})", self.number(v)),
-                None => "title".to_owned(),
-            },
+    /// Non-localized value label for logs and diagnostics.
+    pub(super) fn log_label(&self, pick: ChoicePick) -> String {
+        if let Some(idx) = pick {
+            return self.spec.choices[idx].text.to_owned();
+        }
+        if let Some(layer_def) = self.spec.target.layer_default() {
+            return format!("default ({layer_def})");
+        }
+        match self.baseline {
+            Some(val) => format!("title ({})", self.format_numeric(val)),
+            None => String::from("title"),
         }
     }
 
-    /// Display text for the F1 settings menu (localised, unlike [`Self::text`]).
-    fn display_text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(ours) = self.def.target.layer_default() => {
-                let default_word = pegasus_core::i18n::text("menu.value.default");
-                let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        pegasus_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
-                    _ => display_choice(self.def.target, ours),
-                };
-                format!("{default_word} ({ours_label})")
-            }
-            None => {
-                let title_word = pegasus_core::i18n::text("menu.value.title");
-                match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
-                    None => title_word.to_owned(),
+    /// Localized display label rendered inside the `F1` Settings Menu.
+    pub(super) fn display_text(&self, pick: ChoicePick) -> String {
+        if let Some(idx) = pick {
+            return display_choice(self.spec.target, self.spec.choices[idx].text);
+        }
+        if let Some(layer_def) = self.spec.target.layer_default() {
+            let default_word = pegasus_core::i18n::text("menu.value.default");
+            let ours_label = match self.spec.target {
+                SettingTarget::Upscaler | SettingTarget::FrameGenerator => {
+                    pegasus_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                 }
+                _ => display_choice(self.spec.target, layer_def),
+            };
+            return format!("{default_word} ({ours_label})");
+        }
+        let title_word = pegasus_core::i18n::text("menu.value.title");
+        match self.baseline {
+            Some(val) => format!("{title_word} ({})", self.format_numeric(val)),
+            None => title_word.to_owned(),
+        }
+    }
+
+    /// Finds the choice index matching `val` within `1e-4`.
+    pub(super) fn choice_for_value(&self, val: f64) -> Option<usize> {
+        let choices = self.spec.choices;
+        choices
+            .iter()
+            .position(|choice| (choice.value - val).abs() < 1e-4)
+    }
+
+    /// Localized display label for an arbitrary numeric value.
+    pub(super) fn display_number(&self, val: f64) -> String {
+        if let Some(idx) = self.choice_for_value(val) {
+            return display_choice(self.spec.target, self.spec.choices[idx].text);
+        }
+        if matches!(
+            self.spec.target,
+            SettingTarget::OutputSize { .. } | SettingTarget::RenderResolution
+        ) {
+            if val == 0.0 && self.spec.target == SettingTarget::RenderResolution {
+                return display_choice(SettingTarget::RenderResolution, "auto");
             }
+            let (width, height) = unpack_dims(val);
+            return format!("{width}x{height}");
         }
+        self.format_numeric(val)
     }
 
-    /// Best matching choice index for a numeric setting value, if one matches within `1e-4`.
-    fn choice_for_value(&self, v: f64) -> Option<usize> {
-        self.def.choices.iter().position(|c| (c.value - v).abs() < 1e-4)
-    }
-
-    /// Display text for an arbitrary numeric value (matching a choice when possible).
-    fn display_number(&self, v: f64) -> String {
-        if let Some(i) = self.choice_for_value(v) {
-            return display_choice(self.def.target, self.def.choices[i].text);
+    /// Compact ASCII representation of a numeric setting value.
+    pub(super) fn format_numeric(&self, val: f64) -> String {
+        let choices = self.spec.choices;
+        if let Some(choice) = choices.iter().find(|c| (c.value - val).abs() < 1e-4) {
+            return choice.text.to_owned();
         }
-        if matches!(self.def.target, Target::OutputSize { .. } | Target::RenderResolution) {
-            if v == 0.0 && self.def.target == Target::RenderResolution {
-                return display_choice(Target::RenderResolution, "auto");
-            }
-            let (w, h) = size_of(v);
-            return format!("{w}x{h}");
+        if matches!(
+            self.spec.target,
+            SettingTarget::OutputSize { .. } | SettingTarget::RenderResolution
+        ) {
+            let (width, height) = unpack_dims(val);
+            return format!("{width}x{height}");
         }
-        self.number(v)
-    }
-
-    /// A number as its choice's text if one has it.
-    fn number(&self, v: f64) -> String {
-        if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
-            return c.text.to_owned();
-        }
-        if matches!(self.def.target, Target::OutputSize { .. } | Target::RenderResolution) {
-            let (w, h) = size_of(v);
-            return format!("{w}x{h}");
-        }
-        let t = format!("{v:.3}");
-        t.trim_end_matches('0').trim_end_matches('.').to_owned()
+        let formatted = format!("{val:.3}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        String::from(trimmed)
     }
 }
 
-struct State {
+/// Process-wide settings store guarded by [`RUNTIME_STATE`].
+struct SettingsRuntime {
     path: PathBuf,
-    file: file::File,
-    opts: Vec<Opt>,
-    menu: menu::Menu,
-    /// The title's settings manager as the hooks found it, and whether its
-    /// update is hooked (changes at once).
-    manager: Option<&'static SettingsManager>,
-    live: bool,
-    /// The title's first apply was seen.
-    applied: bool,
+    doc: file::IniDoc,
+    slots: Vec<SettingSlot>,
+    menu: self::menu::MenuState,
+    mgr_hooks: Option<&'static TitleSettingsMgr>,
+    live_hooks: bool,
+    first_apply_seen: bool,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// A change waits for the manager's update: the one thing the update's
-/// hook reads while none does.
-static QUEUED: AtomicBool = AtomicBool::new(false);
+static RUNTIME_STATE: Mutex<Option<SettingsRuntime>> = Mutex::new(None);
+
+/// Lock-free indicator polled on every title frame before acquiring [`RUNTIME_STATE`].
+pub(super) static PENDING_PUSH: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub(super) static TEST_STATE_SERIAL: Mutex<()> = Mutex::new(());
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_runtime() -> MutexGuard<'static, Option<SettingsRuntime>> {
+    RUNTIME_STATE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn parse_dimensions(text: &str) -> Option<(u32, u32)> {
-    let trimmed = text.trim();
+fn parse_dimensions(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
     let (ws, hs) = trimmed.split_once(['x', 'X'])?;
     let w = ws.trim().parse::<u32>().ok()?.clamp(16, 16384);
     let h = hs.trim().parse::<u32>().ok()?.clamp(16, 16384);
     Some((w, h))
 }
 
-fn parse_console_profile(text: &str) -> Option<f64> {
-    match text.trim().to_ascii_lowercase().as_str() {
+fn parse_console_profile(raw: &str) -> Option<f64> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "x" | "series-x" | "series x" | "seriesx" | "xbox series x" => Some(0.0),
         "1" | "s" | "series-s" | "series s" | "seriess" | "xbox series s" => Some(1.0),
         _ => None,
     }
 }
 
-/// An on/off word of the environment or the settings file as 1.0 or 0.0.
-fn switch_word(text: &str) -> Option<f64> {
-    match text.trim().to_ascii_lowercase().as_str() {
+fn parse_bool_word(raw: &str) -> Option<f64> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" => Some(0.0),
         "1" | "true" | "yes" | "on" => Some(1.0),
         _ => None,
     }
 }
 
-/// Whether Full RT (`pegasus_gpu::fullrt`) is asked for: `PEGASUS_FULL_RT`
-/// where it is set to an on/off word, else `full_rt` of the settings file
-/// at `path` (absent, `default` or unreadable: off). Read ahead of the full
-/// settings load, because programs are translated from the start on.
+/// Checks whether Full RT (`pegasus_gpu::fullrt`) is requested via `PEGASUS_FULL_RT`
+/// or `full_rt` in `settings.ini`. Runs before shader translation starts.
 pub fn full_rt_asked(path: &Path) -> bool {
-    if let Some(v) = pegasus_core::env::var("PEGASUS_FULL_RT").ok().as_deref().and_then(switch_word) {
-        return v >= 0.5;
+    if let Some(flag) = pegasus_core::env::var("PEGASUS_FULL_RT")
+        .ok()
+        .as_deref()
+        .and_then(parse_bool_word)
+    {
+        return flag >= 0.5;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
     };
-    let file = file::File::parse(&text);
-    let mut on = false;
-    for e in file.entries() {
-        if e.key == "full_rt" {
-            on = switch_word(e.value).is_some_and(|v| v >= 0.5);
+    let doc = file::IniDoc::from_str(&raw);
+    let mut enabled = false;
+    for pair in doc.pairs() {
+        if pair.name == "full_rt" {
+            enabled = parse_bool_word(pair.val).is_some_and(|v| v >= 0.5);
         }
     }
-    on
+    enabled
 }
 
-/// Fixes Full RT for this run from [`full_rt_asked`], before the title
-/// starts; whether it is on.
+/// Locks the Full RT enablement state prior to title startup and returns whether it is active.
 pub fn fix_full_rt(path: &Path) -> bool {
     pegasus_gpu::fullrt::ask(full_rt_asked(path));
     pegasus_gpu::fullrt::on()
 }
 
-/// Under Full RT, the value its dials give the title's setting `key`
-/// (`pegasus_gpu::fullrt::DIALS`) in place of the settings file's.
-fn full_rt_dial(key: &str) -> Option<f64> {
+fn full_rt_forced_dial(setting_key: &str) -> Option<f64> {
     if !pegasus_gpu::fullrt::dials() {
         return None;
     }
-    pegasus_gpu::fullrt::DIALS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    pegasus_gpu::fullrt::DIALS
+        .iter()
+        .find(|(k, _)| *k == setting_key)
+        .map(|(_, val)| *val)
 }
 
-/// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
-fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("default") {
-        return Some(None);
+/// Resolves a textual INI value into a `ChoicePick` (`Some(None)` = explicit `default`,
+/// `Some(Some(idx))` = matching choice index, `None` = unrecognized).
+fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
+        let default_pick: ChoicePick = None;
+        return Some(default_pick);
     }
-    if matches!(s.key, "frame_rate" | "desired_fps")
-        && (value.eq_ignore_ascii_case("uncapped")
-            || value.eq_ignore_ascii_case("unlocked")
-            || value.eq_ignore_ascii_case("0 (Uncapped)"))
+    let choices = spec.choices;
+    if matches!(spec.key, "frame_rate" | "desired_fps")
+        && (trimmed.eq_ignore_ascii_case("uncapped")
+            || trimmed.eq_ignore_ascii_case("unlocked")
+            || trimmed.eq_ignore_ascii_case("0 (Uncapped)"))
     {
-        return s.choices.iter().position(|c| c.value == 0.0).map(Some);
+        return choices.iter().position(|c| c.value == 0.0).map(Some);
     }
-    if s.key == "render_resolution" && value.eq_ignore_ascii_case("auto (upscaler)") {
-        return s.choices.iter().position(|c| c.value == 0.0).map(Some);
+    if spec.key == "render_resolution" && trimmed.eq_ignore_ascii_case("auto (upscaler)") {
+        return choices.iter().position(|c| c.value == 0.0).map(Some);
     }
-    if s.key == "upscaler_mode" {
-        if value.eq_ignore_ascii_case("dlaa") || value.eq_ignore_ascii_case("native (dlaa)") {
-            return s.choices.iter().position(|c| (c.value - 1.0).abs() < 1e-4).map(Some);
+    if spec.key == "upscaler_mode" {
+        if trimmed.eq_ignore_ascii_case("dlaa") || trimmed.eq_ignore_ascii_case("native (dlaa)") {
+            return choices
+                .iter()
+                .position(|c| (c.value - 1.0).abs() < 1e-4)
+                .map(Some);
         }
-        if value.eq_ignore_ascii_case("ultra_performance") {
-            return s
-                .choices
+        if trimmed.eq_ignore_ascii_case("ultra_performance") {
+            return choices
                 .iter()
                 .position(|c| c.text.eq_ignore_ascii_case("ultra performance"))
                 .map(Some);
         }
     }
-    if s.target == Target::ConsoleProfile
-        && let Some(v) = parse_console_profile(value)
+    if spec.target == SettingTarget::ConsoleProfile
+        && let Some(profile_val) = parse_console_profile(trimmed)
     {
-        return s.choices.iter().position(|c| (c.value - v).abs() < 1e-4).map(Some);
+        return choices
+            .iter()
+            .position(|c| (c.value - profile_val).abs() < 1e-4)
+            .map(Some);
     }
-    if let Some(i) = s
-        .choices
+    if let Some(exact_idx) = choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|choice| choice.text.eq_ignore_ascii_case(trimmed))
     {
-        return Some(Some(i));
+        return Some(Some(exact_idx));
     }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
+    let numeric = trimmed.parse::<f64>().ok()?;
+    choices
         .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
+        .position(|choice| (choice.value - numeric).abs() < 1e-4)
         .map(Some)
 }
 
-/// The environment's value for `s`, if a variable overrides it at startup.
-fn env(s: &Setting) -> Option<(String, f64)> {
-    let (var, text) = if s.target == Target::ConsoleProfile {
-        if let Ok(t) = pegasus_core::env::var("PEGASUS_CONSOLE_PROFILE") {
-            ("PEGASUS_CONSOLE_PROFILE", t)
-        } else if let Ok(t) = pegasus_core::env::var("PEGASUS_CONSOLE") {
-            ("PEGASUS_CONSOLE", t)
-        } else if let Ok(t) = pegasus_core::env::var("PEGASUS_SERIES_S") {
-            ("PEGASUS_SERIES_S", t)
+fn find_choice_by_text(spec: &SettingDef, needle: &str) -> Option<f64> {
+    let choices = spec.choices;
+    choices
+        .iter()
+        .find(|choice| choice.text.eq_ignore_ascii_case(needle))
+        .map(|choice| choice.value)
+}
+
+/// Reads and validates a startup `PEGASUS_*` environment override for `spec`.
+fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
+    let (var_name, raw_val) = if spec.target == SettingTarget::ConsoleProfile {
+        if let Ok(v) = pegasus_core::env::var("PEGASUS_CONSOLE_PROFILE") {
+            ("PEGASUS_CONSOLE_PROFILE", v)
+        } else if let Ok(v) = pegasus_core::env::var("PEGASUS_CONSOLE") {
+            ("PEGASUS_CONSOLE", v)
+        } else if let Ok(v) = pegasus_core::env::var("PEGASUS_SERIES_S") {
+            ("PEGASUS_SERIES_S", v)
         } else {
             return None;
         }
     } else {
-        let var = s.env?;
-        (var, pegasus_core::env::var(var).ok()?)
+        let name = spec.env?;
+        (name, pegasus_core::env::var(name).ok()?)
     };
-    let value = match s.target {
-        Target::RenderResolution => {
-            let trimmed = text.trim();
+
+    let trimmed = raw_val.trim();
+    let parsed = match spec.target {
+        SettingTarget::RenderResolution => {
             if trimmed.eq_ignore_ascii_case("auto")
                 || trimmed.eq_ignore_ascii_case("auto (upscaler)")
                 || trimmed == "0"
             {
                 Some(0.0)
             } else {
-                s.choices
-                    .iter()
-                    .find(|c| c.text.eq_ignore_ascii_case(trimmed))
-                    .map(|c| c.value)
-                    .or_else(|| parse_dimensions(trimmed).map(|(w, h)| size(w, h)))
+                find_choice_by_text(spec, trimmed)
+                    .or_else(|| parse_dimensions(trimmed).map(|(w, h)| pack_dims(w, h)))
             }
         }
-        Target::UpscalerScale => {
-            let trimmed = text.trim();
+        SettingTarget::UpscalerScale => {
             if trimmed.eq_ignore_ascii_case("native")
                 || trimmed.eq_ignore_ascii_case("dlaa")
                 || trimmed.eq_ignore_ascii_case("native (dlaa)")
@@ -344,142 +378,152 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             {
                 Some(1.0 / 3.0)
             } else {
-                trimmed
-                    .parse::<f64>()
+                str::parse::<f64>(trimmed)
                     .ok()
-                    .filter(|v| (0.33..=1.0).contains(v))
+                    .filter(|val| (0.33..=1.0).contains(val))
             }
         }
-        Target::UpscalerModel => match text.trim().to_ascii_lowercase().as_str() {
+        SettingTarget::UpscalerModel => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "auto" => Some(0.0),
             "1" | "cnn" | "e" => Some(1.0),
             "2" | "transformer" | "m" | "k" | "j" => Some(2.0),
             _ => None,
         },
-        Target::Field { kind: Kind::Bool, .. } => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "no" | "off" => Some(0.0),
-            "1" | "true" | "yes" | "on" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-        Target::Field { .. } => {
-            let trimmed = text.trim();
-            if matches!(s.key, "frame_rate" | "desired_fps")
-                && (trimmed.eq_ignore_ascii_case("uncapped") || trimmed.eq_ignore_ascii_case("unlocked"))
+        SettingTarget::Field {
+            kind: FieldKind::Bool,
+            ..
+        } => parse_bool_word(trimmed).or_else(|| find_choice_by_text(spec, trimmed)),
+        SettingTarget::Field { .. } => {
+            let is_fps = matches!(spec.key, "frame_rate" | "desired_fps");
+            if is_fps
+                && (trimmed.eq_ignore_ascii_case("uncapped")
+                    || trimmed.eq_ignore_ascii_case("unlocked"))
             {
                 Some(0.0)
             } else {
-                let min = if matches!(s.key, "frame_rate" | "desired_fps") { 0 } else { 1 };
-                trimmed
-                    .parse::<u32>()
+                let min_bound = if is_fps { 0 } else { 1 };
+                str::parse::<u32>(trimmed)
                     .ok()
-                    .filter(|r| (min..=1000).contains(r))
+                    .filter(|val| (min_bound..=1000).contains(val))
                     .map(f64::from)
             }
         }
-        Target::Upscaler | Target::FrameGenerator => match text.trim() {
-            "0" if s.target == Target::Upscaler => Some(0.0),
-            "1" => Some(1.0),
-            "2" => Some(2.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        SettingTarget::Upscaler | SettingTarget::FrameGenerator => match trimmed {
+            "0" if spec.target == SettingTarget::Upscaler => Some(0.0),
+            "1" | "2" => str::parse::<f64>(trimmed).ok(),
+            other => find_choice_by_text(spec, other),
         },
-        Target::Sharpening => match text.trim() {
-            t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
-        },
-        Target::Exposure => match text.trim() {
-            t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
-        },
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::FrameGenerationEnabled | Target::RayReconstruction | Target::FullRt => {
-            switch_word(&text)
+        SettingTarget::Sharpening => {
+            if trimmed.eq_ignore_ascii_case("off") {
+                Some(0.0)
+            } else {
+                str::parse::<f64>(trimmed)
+                    .ok()
+                    .filter(|val| (0.0..=1.0).contains(val))
+            }
         }
-        Target::FrameGeneration => match text.trim().to_ascii_lowercase().as_str() {
+        SettingTarget::Exposure => {
+            if trimmed.eq_ignore_ascii_case("off") {
+                Some(0.0)
+            } else {
+                str::parse::<f64>(trimmed)
+                    .ok()
+                    .filter(|val| (-2.0..=2.0).contains(val))
+            }
+        }
+        SettingTarget::Reflex => find_choice_by_text(spec, trimmed),
+        SettingTarget::FrameGenerationEnabled
+        | SettingTarget::RayReconstruction
+        | SettingTarget::FullRt => parse_bool_word(trimmed),
+        SettingTarget::FrameGeneration => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "off" => Some(0.0),
             "1" | "2" | "2x" => Some(1.0),
             "3" | "3x" => Some(2.0),
             "4" | "4x" => Some(3.0),
             "5" | "5x" => Some(4.0),
             "6" | "6x" => Some(5.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+            other => find_choice_by_text(spec, other),
         },
-        Target::ConsoleProfile => {
-            let trimmed = text.trim();
-            if var == "PEGASUS_SERIES_S" {
-                match trimmed.to_ascii_lowercase().as_str() {
-                    "1" | "true" | "yes" | "on" => Some(1.0),
-                    "0" | "false" | "no" | "off" => Some(0.0),
-                    _ => parse_console_profile(trimmed),
-                }
+        SettingTarget::ConsoleProfile => {
+            if var_name == "PEGASUS_SERIES_S" {
+                parse_bool_word(trimmed).or_else(|| parse_console_profile(trimmed))
             } else {
                 parse_console_profile(trimmed)
             }
         }
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::TextureDetail => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            "2" => Some(2.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        SettingTarget::OutputSize { .. } => find_choice_by_text(spec, trimmed),
+        SettingTarget::TextureDetail => match trimmed {
+            "0" | "1" | "2" => str::parse::<f64>(trimmed).ok(),
+            other => find_choice_by_text(spec, other),
         },
-        Target::Language => {
-            let trimmed = text.trim();
+        SettingTarget::Language => {
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
                 Some(-1.0)
             } else {
                 pegasus_core::i18n::language_tag(trimmed)
-                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
-                    .map(|c| c.value)
+                    .and_then(|tag| find_choice_by_text(spec, tag))
             }
         }
-        Target::PerfOverlay => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "no" | "off" => Some(0.0),
-            "1" | "true" | "yes" | "on" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-        Target::OverlayStyle => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            "2" => Some(2.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        SettingTarget::PerfOverlay => {
+            parse_bool_word(trimmed).or_else(|| find_choice_by_text(spec, trimmed))
+        }
+        SettingTarget::OverlayStyle => match trimmed {
+            "0" | "1" | "2" => str::parse::<f64>(trimmed).ok(),
+            other => find_choice_by_text(spec, other),
         },
     };
-    match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
+
+    match parsed {
+        Some(numeric) => Some((trimmed.to_owned(), numeric)),
         None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            tracing::warn!(
+                var = var_name,
+                value = raw_val,
+                "ignoring unrecognized startup environment setting override"
+            );
             None
         }
     }
 }
 
-/// Gives the layer the value of one of its own options that takes effect
-/// while the title runs (`None`: its default); nothing for the others.
-fn ours(target: Target, value: Option<f64>) {
-    use pegasus_gpu::reflex::{self, Mode};
-    match target {
-        Target::RenderResolution => {
-            let explicit = value.filter(|&v| v > 0.0).map(size_of);
+/// Applies a host-layer setting immediately to `pegasus-gpu` or `pegasus-core`.
+pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
+    use pegasus_gpu::reflex::{self as gpu_reflex, ReflexMode};
+
+    match dest {
+        SettingTarget::RenderResolution => {
+            let explicit = value.filter(|&v| v > 0.0).map(unpack_dims);
             pegasus_gpu::dlss::ask_render_size(explicit);
         }
-        Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::On,
-        }),
-        Target::FrameGenerationEnabled | Target::FrameGeneration | Target::ConsoleProfile => {}
-        Target::Upscaler => pegasus_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerModel => pegasus_gpu::dlss::ask_model(value.map(|v| v as u32)),
-        Target::RayReconstruction => pegasus_gpu::dlss::ask_ray_reconstruction(value.is_some_and(|v| v >= 0.5)),
-        // What this run has was fixed before the title started (`full_rt_asked`); a change
-        // is for the next start, and the menu's line says so.
-        Target::FullRt => pegasus_gpu::fullrt::ask(value.is_some_and(|v| v >= 0.5)),
-        Target::UpscalerScale => pegasus_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => pegasus_gpu::sharpen::ask(value.unwrap_or(0.0)),
-        Target::Exposure => pegasus_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::FrameGenerator => pegasus_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => pegasus_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::Language => {
+        SettingTarget::Reflex => {
+            let mode = match value {
+                Some(0.0) => ReflexMode::Off,
+                Some(2.0) => ReflexMode::Boost,
+                _ => ReflexMode::On,
+            };
+            gpu_reflex::request_mode(mode);
+        }
+        SettingTarget::FrameGenerationEnabled
+        | SettingTarget::FrameGeneration
+        | SettingTarget::ConsoleProfile => {}
+        SettingTarget::Upscaler => pegasus_gpu::dlss::request_backend(value.map(|v| v as u32)),
+        SettingTarget::UpscalerModel => pegasus_gpu::dlss::ask_model(value.map(|v| v as u32)),
+        SettingTarget::RayReconstruction => {
+            pegasus_gpu::dlss::ask_ray_reconstruction(value.is_some_and(|v| v >= 0.5));
+        }
+        SettingTarget::FullRt => {
+            pegasus_gpu::fullrt::ask(value.is_some_and(|v| v >= 0.5));
+        }
+        SettingTarget::UpscalerScale => pegasus_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        SettingTarget::Sharpening => pegasus_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        SettingTarget::Exposure => pegasus_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        SettingTarget::FrameGenerator => {
+            pegasus_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
+        }
+        SettingTarget::TextureDetail => {
+            pegasus_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32);
+        }
+        SettingTarget::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
@@ -487,12 +531,12 @@ fn ours(target: Target, value: Option<f64>) {
             };
             pegasus_core::i18n::set_language(tag);
         }
-        Target::PerfOverlay => {
+        SettingTarget::PerfOverlay => {
             if let Some(v) = value {
                 pegasus_gpu::overlay::perf::set_shown(v >= 0.5);
             }
         }
-        Target::OverlayStyle => {
+        SettingTarget::OverlayStyle => {
             if let Some(v) = value {
                 let s = match v.round() as i32 {
                     0 => pegasus_gpu::overlay::perf::OverlayStyle::Simple,
@@ -502,39 +546,41 @@ fn ours(target: Target, value: Option<f64>) {
                 pegasus_gpu::overlay::perf::set_style(s);
             }
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        SettingTarget::Field { .. } | SettingTarget::OutputSize { .. } => {}
     }
 }
 
 /// Synchronizes frame generation (`dlssfg::ask`) from `frame_generation_enabled` and `frame_generation`.
-pub(super) fn sync_frame_generation(opts: &[Opt]) {
-    let enabled = opts
+pub(super) fn sync_frame_generation(slots: &[SettingSlot]) {
+    let enabled = slots
         .iter()
-        .find(|o| o.def.target == Target::FrameGenerationEnabled)
-        .and_then(Opt::written)
+        .find(|slot| slot.spec.target == SettingTarget::FrameGenerationEnabled)
+        .and_then(SettingSlot::effective_value)
         .is_some_and(|v| v >= 0.5);
     if !enabled {
         pegasus_gpu::dlssfg::ask(0);
         return;
     }
-    let mult = opts
+    let mult = slots
         .iter()
-        .find(|o| o.def.target == Target::FrameGeneration)
-        .and_then(Opt::written)
+        .find(|slot| slot.spec.target == SettingTarget::FrameGeneration)
+        .and_then(SettingSlot::effective_value)
         .unwrap_or(1.0)
         .round()
         .clamp(1.0, 5.0) as u32;
     pegasus_gpu::dlssfg::ask(mult);
 }
 
-fn display_choice(target: Target, text: &str) -> String {
-    if target == Target::Language {
-        return pegasus_core::i18n::language_name(text).unwrap_or(text).to_owned();
+pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
+    if target == SettingTarget::Language {
+        return pegasus_core::i18n::language_name(text)
+            .unwrap_or(text)
+            .to_owned();
     }
-    if target == Target::RenderResolution && text == "auto" {
+    if target == SettingTarget::RenderResolution && text == "auto" {
         return pegasus_core::i18n::text("menu.choice.auto_upscaler").to_owned();
     }
-    if target == Target::ConsoleProfile {
+    if target == SettingTarget::ConsoleProfile {
         return match text {
             "series-x" => pegasus_core::i18n::text("menu.choice.series_x").to_owned(),
             "series-s" => pegasus_core::i18n::text("menu.choice.series_s").to_owned(),
@@ -571,61 +617,64 @@ fn display_choice(target: Target, text: &str) -> String {
         "transformer" => Some("menu.choice.transformer"),
         _ => None,
     };
-    key.map_or_else(|| text.to_owned(), |k| pegasus_core::i18n::text(k).to_owned())
+    key.map_or_else(
+        || text.to_owned(),
+        |k| pegasus_core::i18n::text(k).to_owned(),
+    )
 }
 
-/// The menu's line for an option: for one of the title's that Full RT holds
-/// in this run, the value it is held at; else [`ours_status`].
-fn status_of(def: &Setting) -> String {
-    if let Some(v) = full_rt_dial(def.key) {
-        let held = def
-            .choices
+/// Returns the localized status line for `spec` in the `F1` Settings Menu footer.
+pub(super) fn status_of(spec: &SettingDef) -> String {
+    if let Some(forced) = full_rt_forced_dial(spec.key) {
+        let choices = spec.choices;
+        let label = choices
             .iter()
-            .find(|c| (c.value - v).abs() < 1e-4)
-            .map_or_else(|| v.to_string(), |c| display_choice(def.target, c.text));
-        return pegasus_core::i18n::format("status.full_rt_dial", &[&held]);
+            .find(|c| (c.value - forced).abs() < 1e-4)
+            .map_or_else(
+                || forced.to_string(),
+                |c| display_choice(spec.target, c.text),
+            );
+        return pegasus_core::i18n::format("status.full_rt_dial", &[&label]);
     }
-    ours_status(def.target)
+    layer_status(spec.target)
 }
 
-/// How one of the layer's own options stands, where it can say: a line
-/// for the menu, empty with nothing to say.
-fn ours_status(target: Target) -> String {
-    match target {
-        Target::Reflex => pegasus_gpu::reflex::status(),
-        Target::FrameGenerationEnabled | Target::FrameGeneration | Target::FrameGenerator => {
-            pegasus_gpu::dlssfg::status()
-        }
-        Target::RenderResolution | Target::Upscaler | Target::UpscalerModel | Target::UpscalerScale => {
-            pegasus_gpu::dlss::status()
-        }
-        Target::RayReconstruction => pegasus_gpu::dlss::ray_reconstruction_status(),
-        Target::FullRt => pegasus_gpu::fullrt::status(),
-        Target::Sharpening => pegasus_gpu::sharpen::status(),
-        Target::Exposure => pegasus_gpu::planes::exposure_status(),
-        Target::TextureDetail => pegasus_gpu::cardmem::texture_drop_status(),
-        Target::ConsoleProfile
-        | Target::Language
-        | Target::PerfOverlay
-        | Target::OverlayStyle
-        | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+fn layer_status(dest: SettingTarget) -> String {
+    match dest {
+        SettingTarget::Reflex => pegasus_gpu::reflex::status_text(),
+        SettingTarget::FrameGenerationEnabled
+        | SettingTarget::FrameGeneration
+        | SettingTarget::FrameGenerator => pegasus_gpu::dlssfg::status_text(),
+        SettingTarget::RenderResolution
+        | SettingTarget::Upscaler
+        | SettingTarget::UpscalerModel
+        | SettingTarget::UpscalerScale => pegasus_gpu::dlss::status_text(),
+        SettingTarget::RayReconstruction => pegasus_gpu::dlss::ray_reconstruction_status(),
+        SettingTarget::FullRt => pegasus_gpu::fullrt::status_text(),
+        SettingTarget::Sharpening => pegasus_gpu::sharpen::status_text(),
+        SettingTarget::Exposure => pegasus_gpu::planes::exposure_status(),
+        SettingTarget::TextureDetail => pegasus_gpu::cardmem::mip_drop_status(),
+        SettingTarget::ConsoleProfile
+        | SettingTarget::Language
+        | SettingTarget::PerfOverlay
+        | SettingTarget::OverlayStyle
+        | SettingTarget::Field { .. }
+        | SettingTarget::OutputSize { .. } => String::new(),
     }
 }
 
-/// Reads `console_profile` from `settings.ini` before full settings load, returning
-/// `None` if absent or set to `default`.
+/// Reads `console_profile` from `settings.ini` prior to full settings load.
 pub fn console_profile_from_file(path: &Path) -> Option<crate::console::Console> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let file = file::File::parse(&text);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let doc = file::IniDoc::from_str(&raw);
     let mut picked = None;
-    for e in file.entries() {
-        if e.key == "console_profile" {
-            let v = e.value.trim();
-            if v.eq_ignore_ascii_case("default") {
+    for pair in doc.pairs() {
+        if pair.name == "console_profile" {
+            let trimmed = pair.val.trim();
+            if trimmed.eq_ignore_ascii_case("default") {
                 picked = None;
-            } else if let Some(n) = parse_console_profile(v) {
-                picked = Some(if n >= 0.5 {
+            } else if let Some(val) = parse_console_profile(trimmed) {
+                picked = Some(if val >= 0.5 {
                     crate::console::Console::SeriesS
                 } else {
                     crate::console::Console::SeriesX
@@ -636,8 +685,9 @@ pub fn console_profile_from_file(path: &Path) -> Option<crate::console::Console>
     picked
 }
 
-/// Env vars overriding saved user settings that [`save_and_restart`] strips so the relaunched
-/// instance honors the freshly written `settings.ini` while keeping structural paths (`PEGASUS_DATA_DIR`, etc.).
+/// `PEGASUS_*` user-setting override variables stripped by [`save_and_restart`] so
+/// the relaunched instance honors the saved `settings.ini` while preserving structural
+/// directories (`PEGASUS_DATA_DIR`, `PEGASUS_CACHE_DIR`, `PEGASUS_GAME_DIR`, etc.).
 pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_RESOLUTION",
     "PEGASUS_SCENE_RESOLUTION",
@@ -677,77 +727,41 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_LMB_MELEE",
     "PEGASUS_WALK_KEY",
     "PEGASUS_MAP_KEY",
-    "LARP_RESOLUTION",
-    "LARP_SCENE_RESOLUTION",
-    "LARP_RENDER_RESOLUTION",
-    "LARP_FRAME_RATE",
-    "LARP_DESIRED_FPS",
-    "LARP_UPSCALER",
-    "LARP_UPSCALER_MODEL",
-    "LARP_UPSCALER_SCALE",
-    "LARP_FRAME_GENERATION",
-    "LARP_FRAME_GENERATOR",
-    "LARP_CONSOLE_PROFILE",
-    "LARP_SERIES_S",
-    "LARP_CONSOLE",
-    "LARP_LANGUAGE",
-    "LARP_PERF_OVERLAY",
-    "LARP_OVERLAY_STYLE",
-    "LARP_TEXTURE_DETAIL",
-    "LARP_SHARPENING",
-    "LARP_EXPOSURE",
-    "LARP_REFLEX",
-    "LARP_ASYNC_COMPUTE",
-    "LARP_DLSS_PRESET",
-    "LARP_START_MENU",
-    "LARP_CONTROLS",
-    "LARP_MOUSE_CAMERA",
-    "LARP_MAP_MOUSE",
-    "LARP_PROMPTS",
-    "LARP_MOUSE_SENS",
-    "LARP_ADS_SENS",
-    "LARP_MOUSE_INVERT_Y",
-    "LARP_WHEEL_SCROLL_INVERT",
-    "LARP_KEYBOARD_DRIVING",
-    "LARP_VEHICLE_AUTO_CENTER",
-    "LARP_LMB_MELEE",
-    "LARP_WALK_KEY",
 ];
 
 /// Filters CLI arguments for [`save_and_restart`], stripping `--console` / `--lang` flags
 /// (before `--`) so saved `console_profile` and `language` take effect cleanly.
-pub fn filter_restart_args<I>(args: I) -> Vec<std::ffi::OsString>
-where
-    I: IntoIterator<Item = std::ffi::OsString>,
-{
-    let mut out = Vec::new();
+pub fn filter_restart_args<I: IntoIterator<Item = std::ffi::OsString>>(
+    args: I,
+) -> Vec<std::ffi::OsString> {
+    let mut filtered = Vec::new();
     let mut iter = args.into_iter();
     let mut after_double_dash = false;
     while let Some(arg) = iter.next() {
         if after_double_dash {
-            out.push(arg);
+            filtered.push(arg);
             continue;
         }
-        let s = arg.to_string_lossy();
-        if s == "--" {
+        let text = arg.to_string_lossy();
+        if text == "--" {
             after_double_dash = true;
-            out.push(arg);
+            filtered.push(arg);
             continue;
         }
-        if s == "--console" || s == "--lang" {
+        if text == "--console" || text == "--lang" {
             let _ = iter.next();
             continue;
         }
-        if s.starts_with("--console=") || s.starts_with("--lang=") {
+        if text.starts_with("--console=") || text.starts_with("--lang=") {
             continue;
         }
-        out.push(arg);
+        filtered.push(arg);
     }
-    out
+    filtered
 }
 
-fn restart_snapshot(s: &State) -> (PathBuf, String) {
-    (s.path.clone(), s.file.text())
+fn restart_snapshot(rt: &SettingsRuntime) -> (PathBuf, String) {
+    (rt.path.clone(), rt.doc.to_ini_string())
 }
 
 fn build_restart_command(exe: &Path, args: &[std::ffi::OsString]) -> std::process::Command {
@@ -772,15 +786,14 @@ fn trigger_restart_shutdown(exe: PathBuf, args: Vec<std::ffi::OsString>) {
                     child.id(),
                     exe.display()
                 ),
-                Err(e) => {
+                Err(err) => {
                     eprintln!(
-                        "settings       Save & Restart: failed to spawn {}: {e}",
+                        "settings       Save & Restart: failed to spawn {}: {err}",
                         exe.display()
                     );
-                    tracing::warn!(%e, "settings: Save & Restart failed to spawn replacement");
+                    tracing::warn!(%err, "settings: Save & Restart failed to spawn replacement");
                 }
             }
-            // Note: `lifecycle::end()` already saves the pipeline cache before `TerminateProcess`.
             {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
@@ -797,34 +810,37 @@ pub(super) static LAST_RESTART_CAPTURE: Mutex<Option<(PathBuf, Vec<std::ffi::OsS
 #[cfg(test)]
 fn trigger_restart_shutdown(exe: PathBuf, args: Vec<std::ffi::OsString>) {
     assert!(
-        STATE.try_lock().is_ok(),
-        "STATE mutex must not be locked during restart shutdown"
+        RUNTIME_STATE.try_lock().is_ok(),
+        "RUNTIME_STATE mutex must not be locked during restart shutdown"
     );
     let _cmd = build_restart_command(&exe, &args);
-    *LAST_RESTART_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((exe, args));
+    *LAST_RESTART_CAPTURE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some((exe, args));
 }
 
 /// Flushes `settings.ini` to disk, hides overlays / unlocks cursor, and hands off a clean
 /// replacement launch + process termination to [`crate::modules::lifecycle::end_title`].
 ///
-/// Must never be called while `STATE` is locked.
+/// Must never be called while [`RUNTIME_STATE`] is locked.
 pub(super) fn save_and_restart_unlocked(snapshot: Option<(PathBuf, String)>) -> Result<(), String> {
     #[cfg(test)]
     assert!(
-        STATE.try_lock().is_ok(),
-        "STATE mutex must not be locked when save_and_restart_unlocked runs"
+        RUNTIME_STATE.try_lock().is_ok(),
+        "RUNTIME_STATE mutex must not be locked when save_and_restart_unlocked runs"
     );
 
-    if let Some((path, text)) = snapshot {
-        save(&path, &text).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    if let Some((path, content)) = snapshot {
+        write_ini_atomic(&path, &content)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
         println!("settings       Save & Restart: flushed {}", path.display());
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe = std::env::current_exe().map_err(|err| format!("current_exe failed: {err}"))?;
     let args = filter_restart_args(std::env::args_os().skip(1));
 
     crate::modules::gameinput::mouse::release_cursor();
-    pegasus_gpu::overlay::hide();
+    pegasus_gpu::overlay::hide_all();
     menu::clear_overlay_flags();
 
     trigger_restart_shutdown(exe, args);
@@ -836,669 +852,731 @@ pub(super) fn save_and_restart_unlocked(snapshot: Option<(PathBuf, String)>) -> 
 /// off the calling thread via [`crate::modules::lifecycle::end_title`].
 pub fn save_and_restart() -> Result<(), String> {
     let snapshot = {
-        let guard = state();
+        let guard = lock_runtime();
         guard.as_ref().map(restart_snapshot)
     };
     save_and_restart_unlocked(snapshot)
 }
 
-/// Writes the file's text, through a new file put in its place.
-fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+/// Atomically writes `content` to `dest` via a sibling `.ini.new` staging file.
+pub(super) fn write_ini_atomic(dest: &Path, content: &str) -> std::io::Result<()> {
+    let staging = dest.with_extension("ini.new");
+    std::fs::write(&staging, content)?;
+    std::fs::rename(&staging, dest)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `PEGASUS_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
-    let guard = state();
-    let s = guard.as_ref()?;
-    for o in &s.opts {
-        if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
-                return Some(size_of(v));
+    let guard = lock_runtime();
+    let rt = guard.as_ref()?;
+    for slot in &rt.slots {
+        if matches!(slot.spec.target, SettingTarget::OutputSize { .. }) {
+            if let Some(val) = slot.effective_value() {
+                return Some(unpack_dims(val));
             }
         }
     }
     None
 }
 
-pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
-            match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!(
-                    "settings: {} not written ({e}), the defaults are used",
-                    path.display()
-                ),
+/// Loads `settings.ini` from `ini_path` (creating a commented template if absent),
+/// merges startup `PEGASUS_*` overrides, applies host-layer settings, and arms the `F1` menu.
+pub fn load(ini_path: PathBuf) {
+    let raw_text = match std::fs::read_to_string(&ini_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let template = file::generate_default_ini();
+            if let Err(write_err) = write_ini_atomic(&ini_path, &template) {
+                tracing::warn!(
+                    path = %ini_path.display(),
+                    error = %write_err,
+                    "unable to create default settings.ini; using in-memory defaults"
+                );
+            } else {
+                println!("settings       created default {}", ini_path.display());
             }
-            text
+            template
         }
-        Err(e) => {
+        Err(err) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
-                path.display()
+                path = %ini_path.display(),
+                error = %err,
+                "unable to read settings.ini; using defaults"
             );
             String::new()
         }
     };
-    let file = file::File::parse(&text);
-    let mut opts: Vec<Opt> = SETTINGS
+
+    let doc = file::IniDoc::from_str(&raw_text);
+    let mut slots: Vec<SettingSlot> = SETTING_DEFS
         .iter()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def),
-        })
+        .map(|spec| SettingSlot::new_empty(spec, read_env_override(spec)))
         .collect();
-    for line in file.strays() {
+
+    for bad_line in doc.invalid_lines() {
         tracing::warn!(
-            "settings: {} line {line}: not a `key = value` line, ignored",
-            path.display()
+            path = %ini_path.display(),
+            line = bad_line,
+            "ignoring malformed line in settings.ini"
         );
     }
-    let mut has_fg_enabled_entry = false;
-    let mut legacy_fg_from_mult: Option<bool> = None;
-    for e in file.entries() {
-        if e.key == "frame_generation_enabled" {
-            has_fg_enabled_entry = true;
+
+    let mut explicit_fg_toggle = false;
+    let mut legacy_fg_implied: Option<bool> = None;
+
+    for pair in doc.pairs() {
+        if pair.name == "frame_generation_enabled" {
+            explicit_fg_toggle = true;
         }
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        let Some(slot) = slots.iter_mut().find(|item| item.spec.key == pair.name) else {
             tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
+                path = %ini_path.display(),
+                line = pair.line_no,
+                key = pair.name,
+                "ignoring unknown settings.ini key"
             );
             continue;
         };
-        if o.def.key == "frame_generation"
-            && (e.value.trim() == "0" || e.value.trim().eq_ignore_ascii_case("off"))
+        if slot.spec.key == "frame_generation"
+            && (pair.val.trim() == "0" || pair.val.trim().eq_ignore_ascii_case("off"))
         {
-            o.wanted = None;
-            legacy_fg_from_mult = Some(false);
+            slot.saved = None;
+            legacy_fg_implied = Some(false);
             continue;
         }
-        match parse(o.def, e.value) {
+        match parse_setting_value(slot.spec, pair.val) {
             Some(pick) => {
-                o.wanted = pick;
-                if o.def.key == "frame_generation" && pick.is_some() {
-                    legacy_fg_from_mult = Some(true);
+                slot.saved = pick;
+                if slot.spec.key == "frame_generation" && pick.is_some() {
+                    legacy_fg_implied = Some(true);
                 }
             }
             None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
+                path = %ini_path.display(),
+                line = pair.line_no,
+                key = pair.name,
+                value = pair.val,
+                allowed = %file::describe_choices(slot.spec),
+                "ignoring invalid settings.ini value"
             ),
         }
     }
-    if !has_fg_enabled_entry
-        && legacy_fg_from_mult == Some(true)
-        && let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::FrameGenerationEnabled)
+
+    if !explicit_fg_toggle
+        && legacy_fg_implied == Some(true)
+        && let Some(toggle_slot) = slots
+            .iter_mut()
+            .find(|s| s.spec.target == SettingTarget::FrameGenerationEnabled)
     {
-        o.wanted = Some(1);
+        toggle_slot.saved = Some(1);
     }
-    let fg_env = opts
+
+    let fg_env_info = slots
         .iter()
-        .position(|o| o.def.target == Target::FrameGeneration)
-        .and_then(|idx| opts[idx].env.clone().map(|pair| (idx, pair)));
-    if let Some((fg_idx, (env_text, v))) = fg_env {
-        if v < 0.5 {
-            opts[fg_idx].env = None;
-            if let Some(en) = opts.iter_mut().find(|o| o.def.target == Target::FrameGenerationEnabled) {
-                en.env = Some((env_text, 0.0));
+        .position(|s| s.spec.target == SettingTarget::FrameGeneration)
+        .and_then(|idx| slots[idx].env_override.clone().map(|pair| (idx, pair)));
+    if let Some((fg_idx, (raw_env, numeric))) = fg_env_info {
+        if numeric < 0.5 {
+            slots[fg_idx].env_override = None;
+            if let Some(toggle_slot) = slots
+                .iter_mut()
+                .find(|s| s.spec.target == SettingTarget::FrameGenerationEnabled)
+            {
+                toggle_slot.env_override = Some((raw_env, 0.0));
             }
-        } else if let Some(en) = opts.iter_mut().find(|o| o.def.target == Target::FrameGenerationEnabled) {
-            en.env = Some(("on".to_owned(), 1.0));
+        } else if let Some(toggle_slot) = slots
+            .iter_mut()
+            .find(|s| s.spec.target == SettingTarget::FrameGenerationEnabled)
+        {
+            toggle_slot.env_override = Some((String::from("on"), 1.0));
         }
     }
-    for o in &mut opts {
-        o.running = o
-            .env
+
+    for slot in &mut slots {
+        slot.active = slot
+            .env_override
             .as_ref()
-            .and_then(|(_, v)| o.choice_for_value(*v))
-            .or(o.wanted);
-        if o.def.target == Target::ConsoleProfile && o.running.is_none() {
-            o.running = Some(usize::from(pegasus_gpu::console::current() == crate::console::Console::SeriesS));
+            .and_then(|(_, val)| slot.choice_for_value(*val))
+            .or(slot.saved);
+        if slot.spec.target == SettingTarget::ConsoleProfile && slot.active.is_none() {
+            let is_series_s = pegasus_gpu::console::current() == crate::console::Console::SeriesS;
+            slot.active = Some(usize::from(is_series_s));
         }
-        if o.def.key == "frame_rate" {
-            pegasus_gpu::frame::set_uncapped(o.written().is_some_and(|v| v == 0.0));
-            if let Some(v) = o.written() {
-                pegasus_gpu::frame::set_target_fps(v as u32);
+        if slot.spec.key == "frame_rate" {
+            let eff = slot.effective_value();
+            pegasus_gpu::frame::set_uncapped(eff.is_some_and(|v| v == 0.0));
+            if let Some(rate) = eff {
+                pegasus_gpu::frame::set_target_fps(rate as u32);
             }
         }
-        let env_locks_overlay = (o.def.target == Target::PerfOverlay
+        let env_locks_overlay = (slot.spec.target == SettingTarget::PerfOverlay
             && pegasus_core::env::is_set("PEGASUS_PERF_OVERLAY"))
-            || (o.def.target == Target::OverlayStyle
+            || (slot.spec.target == SettingTarget::OverlayStyle
                 && pegasus_core::env::is_set("PEGASUS_OVERLAY_STYLE"));
-        if !env_locks_overlay && (o.def.target != Target::Language || o.written().is_some()) {
-            ours(o.def.target, o.written());
+        if !env_locks_overlay
+            && (slot.spec.target != SettingTarget::Language || slot.effective_value().is_some())
+        {
+            apply_layer_target(slot.spec.target, slot.effective_value());
         }
     }
-    sync_frame_generation(&opts);
-    let set: Vec<String> = opts
+    sync_frame_generation(&slots);
+
+    let configured_summary: Vec<String> = slots
         .iter()
-        .filter(|o| o.wanted.is_some())
-        .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
+        .filter(|s| s.saved.is_some())
+        .map(|s| format!("{}={}", s.spec.key, s.log_label(s.saved)))
         .collect();
-    let fixed: Vec<String> = opts
+    let env_summary: Vec<String> = slots
         .iter()
-        .filter_map(|o| {
-            o.env
-                .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+        .filter_map(|s| {
+            s.env_override.as_ref().map(|(raw, _)| {
+                format!("{}={raw} ({})", s.spec.key, s.spec.env.unwrap_or_default())
+            })
         })
         .collect();
-    println!(
-        "settings       {}: {}{}",
-        path.display(),
-        if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
-        } else {
-            format!(
-                "{} of {} options set: {}",
-                set.len(),
-                opts.len(),
-                set.join(", ")
-            )
-        },
-        if fixed.is_empty() {
-            String::new()
-        } else {
-            format!("; fixed by the environment: {}", fixed.join(", "))
-        }
-    );
-    for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
-        };
-        println!("resolution     the title's output size this run: {given}");
-    }
-    let mut st = State {
-        path,
-        file,
-        opts,
-        menu: menu::Menu::default(),
-        manager: None,
-        live: false,
-        applied: false,
+
+    let total_slots = slots.len();
+    let cfg_desc = if configured_summary.is_empty() {
+        String::from("all options at default")
+    } else {
+        format!(
+            "{}/{total_slots} active: {}",
+            configured_summary.len(),
+            configured_summary.join(", ")
+        )
     };
-    menu::maybe_auto_open(&mut st);
-    *state() = Some(st);
+    let env_desc = if env_summary.is_empty() {
+        String::new()
+    } else {
+        format!("; env overrides: {}", env_summary.join(", "))
+    };
+    println!(
+        "settings       {}: {cfg_desc}{env_desc}",
+        ini_path.display()
+    );
+
+    for slot in slots
+        .iter()
+        .filter(|s| matches!(s.spec.target, SettingTarget::OutputSize { .. }))
+    {
+        let origin = match (&slot.env_override, slot.active) {
+            (Some((_, val)), _) => {
+                format!(
+                    "{} via {}",
+                    slot.format_numeric(*val),
+                    slot.spec.env.unwrap_or_default()
+                )
+            }
+            (None, Some(idx)) => {
+                format!("{} via {}", slot.spec.choices[idx].text, ini_path.display())
+            }
+            (None, None) => String::from("title saved default"),
+        };
+        println!("resolution     output target for this session: {origin}");
+    }
+
+    let default_menu = menu::MenuState::default();
+    let mut runtime = SettingsRuntime {
+        path: ini_path,
+        doc,
+        slots,
+        menu: default_menu,
+        mgr_hooks: None,
+        live_hooks: false,
+        first_apply_seen: false,
+    };
+    menu::maybe_auto_open(&mut runtime);
+    *lock_runtime() = Some(runtime);
+
     #[cfg(windows)]
     {
-        pegasus_gpu::on_presenter_message(Some(
-            crate::modules::gameinput::mouse::handle_window_message,
-        ));
+        let msg_handler = crate::modules::gameinput::mouse::handle_window_message;
+        pegasus_gpu::on_presenter_message(Some(msg_handler));
     }
 }
 
-/// The title's settings manager is hooked: its apply always, its update's
-/// condition if `live` (else every change waits for the next start).
-pub fn hooked(manager: &'static SettingsManager, live: bool) {
-    if let Some(s) = state().as_mut() {
-        s.manager = Some(manager);
-        s.live = live;
-        menu::refresh_if_open(s);
+/// Registers the hooked title settings-manager metadata once patches are placed.
+pub fn hooked(mgr: &'static TitleSettingsMgr, live_update: bool) {
+    if let Some(rt) = lock_runtime().as_mut() {
+        rt.mgr_hooks = Some(mgr);
+        rt.live_hooks = live_update;
+        menu::refresh_if_open(rt);
     }
     #[cfg(feature = "diagnostics")]
-    if live {
-        let _ = count::TABLE.set(manager);
-        pegasus_gpu::on_report(count::report);
+    if live_update {
+        diag::install(mgr);
     }
 }
 
 /// Re-renders an already-open `F1` menu after late subsystem initialization
 /// (for example `dlss::prepare()` / `render_phases()` when `PEGASUS_START_MENU` is set).
 pub fn refresh_menu() {
-    if let Some(s) = state().as_ref() {
-        menu::refresh_if_open(s);
+    if let Some(rt) = lock_runtime().as_ref() {
+        menu::refresh_if_open(rt);
     }
 }
 
-/// Diagnostics: what the hooks of the manager's update and of its condition
-/// saw since the last report, so a run's log says whether a change made in
-/// the menu was given, held by a flag of the manager ([`asking`] gives
-/// nothing while either is set), and committed by an update.
 #[cfg(feature = "diagnostics")]
-mod count {
+mod diag {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use pegasus_game::hooks::SettingsManager;
+    use pegasus_game::hooks::SettingsManager as TitleSettingsMgr;
 
-    /// The manager's offsets, read at every entry without the state's lock.
-    pub(super) static TABLE: OnceLock<&'static SettingsManager> = OnceLock::new();
-    /// Updates entered, and times the update's condition was asked.
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static ASKED: AtomicU64 = AtomicU64::new(0);
-    /// Of them, with the pending flag set and with the restart flag set at
-    /// entry, whether or not a change of ours waited.
-    static PENDING: AtomicU64 = AtomicU64::new(0);
-    static RESTART: AtomicU64 = AtomicU64::new(0);
-    /// Of them, with a change of ours waiting, and of those held by a flag.
-    static WAITING: AtomicU64 = AtomicU64::new(0);
-    static HELD: AtomicU64 = AtomicU64::new(0);
-    /// Sets of ours given, and of those the title took as no change.
-    static GIVEN: AtomicU64 = AtomicU64::new(0);
-    static UNCHANGED: AtomicU64 = AtomicU64::new(0);
+    static MGR_META: OnceLock<&'static TitleSettingsMgr> = OnceLock::new();
+    static UPDATE_CALLS: AtomicU64 = AtomicU64::new(0);
+    static CONDITION_POLLS: AtomicU64 = AtomicU64::new(0);
+    static BUSY_PENDING: AtomicU64 = AtomicU64::new(0);
+    static BUSY_RESTART: AtomicU64 = AtomicU64::new(0);
+    static POLLS_WITH_EDIT: AtomicU64 = AtomicU64::new(0);
+    static DEFERRED_BY_FLAG: AtomicU64 = AtomicU64::new(0);
+    static PUSH_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    static PUSH_NOOPS: AtomicU64 = AtomicU64::new(0);
 
-    /// At the update's entry.
-    ///
+    pub(super) fn install(mgr: &'static TitleSettingsMgr) {
+        let _ = MGR_META.set(mgr);
+        pegasus_gpu::on_report(emit_report);
+    }
+
     /// # Safety
-    /// As [`super::updating`].
-    pub(super) unsafe fn entered(manager: usize) {
-        CALLS.fetch_add(1, Relaxed);
-        let Some(m) = TABLE.get() else { return };
-        // SAFETY: the manager's flag bytes (the caller; offsets of the table).
-        let (pending, restart) = unsafe {
+    /// `mgr_ptr` must be a live title settings manager pointer.
+    pub(super) unsafe fn on_update_entry(mgr_ptr: usize) {
+        UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let Some(meta) = MGR_META.get() else {
+            return;
+        };
+        // SAFETY: Caller supplies a valid manager instance; flag offsets come from `meta`.
+        let (has_pending, has_restart) = unsafe {
             (
-                ((manager + m.pending_flag_at) as *const u8).read() != 0,
-                ((manager + m.restart_flag_at) as *const u8).read() != 0,
+                (mgr_ptr.wrapping_add(meta.pending_flag_at) as *const u8).read() != 0,
+                (mgr_ptr.wrapping_add(meta.restart_flag_at) as *const u8).read() != 0,
             )
         };
-        PENDING.fetch_add(u64::from(pending), Relaxed);
-        RESTART.fetch_add(u64::from(restart), Relaxed);
+        if has_pending {
+            BUSY_PENDING.fetch_add(1, Ordering::Relaxed);
+        }
+        if has_restart {
+            BUSY_RESTART.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    pub(super) fn asked() {
-        ASKED.fetch_add(1, Relaxed);
+    pub(super) fn note_poll() {
+        CONDITION_POLLS.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn waiting() {
-        WAITING.fetch_add(1, Relaxed);
+    pub(super) fn note_edit_waiting() {
+        POLLS_WITH_EDIT.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn held() {
-        HELD.fetch_add(1, Relaxed);
+    pub(super) fn note_deferred() {
+        DEFERRED_BY_FLAG.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn given(changed: bool) {
-        GIVEN.fetch_add(1, Relaxed);
-        UNCHANGED.fetch_add(u64::from(!changed), Relaxed);
+    pub(super) fn note_push(accepted: bool) {
+        PUSH_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if !accepted {
+            PUSH_NOOPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    /// The report's line: when the update ran or a change of ours waits.
-    pub(super) fn report() {
-        let take = |c: &AtomicU64| c.swap(0, Relaxed);
-        let (calls, asked) = (take(&CALLS), take(&ASKED));
-        let (pending, restart) = (take(&PENDING), take(&RESTART));
-        let (waiting, held) = (take(&WAITING), take(&HELD));
-        let (given, unchanged) = (take(&GIVEN), take(&UNCHANGED));
-        let queued = super::QUEUED.load(Relaxed);
-        if calls == 0 && given == 0 && !queued {
+    fn emit_report() {
+        let updates = UPDATE_CALLS.swap(0, Ordering::Relaxed);
+        let polls = CONDITION_POLLS.swap(0, Ordering::Relaxed);
+        let pending = BUSY_PENDING.swap(0, Ordering::Relaxed);
+        let restart = BUSY_RESTART.swap(0, Ordering::Relaxed);
+        let waiting = POLLS_WITH_EDIT.swap(0, Ordering::Relaxed);
+        let deferred = DEFERRED_BY_FLAG.swap(0, Ordering::Relaxed);
+        let pushed = PUSH_ATTEMPTS.swap(0, Ordering::Relaxed);
+        let noops = PUSH_NOOPS.swap(0, Ordering::Relaxed);
+        let still_queued = super::PENDING_PUSH.load(Ordering::Relaxed);
+        if updates == 0 && pushed == 0 && !still_queued {
             return;
         }
         tracing::debug!(
-            "settings manager's update since the last report: {calls} calls, at entry the pending flag set in \
-             {pending} and the restart flag in {restart}; its condition asked {asked} times, {waiting} with a \
-             change of ours waiting, {held} of them held by a flag; {given} sets given ({unchanged} taken as no \
-             change); a change of ours waiting now: {}",
-            if queued { "yes" } else { "no" }
+            updates,
+            polls,
+            pending,
+            restart,
+            waiting,
+            deferred,
+            pushed,
+            noops,
+            still_queued,
+            "settings manager live-update telemetry"
         );
     }
 }
 
-/// Reads a field of a settings block.
+/// Reads one scalar field from a `SETTINGS_BLOCK_BYTES` title settings block.
 ///
 /// # Safety
-/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
-unsafe fn read(block: *const u8, at: usize, kind: Kind) -> f64 {
-    // SAFETY: inside the block, by the caller and the table.
+/// `block_ptr` must be valid for reads across `SETTINGS_BLOCK_BYTES`.
+unsafe fn read_block_field(block_ptr: *const u8, offset: usize, kind: FieldKind) -> f64 {
+    // SAFETY: Caller guarantees `offset` lies within the live settings block.
     unsafe {
-        let p = block.add(at);
+        let field_ptr = block_ptr.add(offset);
         match kind {
-            Kind::Bool => f64::from(p.read()),
-            Kind::U32 => f64::from(p.cast::<u32>().read_unaligned()),
-            Kind::I32 => f64::from(p.cast::<i32>().read_unaligned()),
-            Kind::F32 => f64::from(p.cast::<f32>().read_unaligned()),
+            FieldKind::Bool => f64::from(field_ptr.read()),
+            FieldKind::U32 => f64::from(field_ptr.cast::<u32>().read_unaligned()),
+            FieldKind::I32 => f64::from(field_ptr.cast::<i32>().read_unaligned()),
+            FieldKind::F32 => f64::from(field_ptr.cast::<f32>().read_unaligned()),
         }
     }
 }
 
-/// Writes a field of a settings block.
+/// Writes one scalar field into a mutable `SETTINGS_BLOCK_BYTES` title settings block.
 ///
 /// # Safety
-/// As [`read`], and the block writable.
-unsafe fn write(block: *mut u8, at: usize, kind: Kind, v: f64) {
-    // SAFETY: inside the block, by the caller and the table.
+/// `block_ptr` must be valid for writes across `SETTINGS_BLOCK_BYTES`.
+unsafe fn write_block_field(block_ptr: *mut u8, offset: usize, kind: FieldKind, val: f64) {
+    // SAFETY: Caller guarantees `offset` lies within the mutable settings block.
     unsafe {
-        let p = block.add(at);
+        let field_ptr = block_ptr.add(offset);
         match kind {
-            Kind::Bool => p.write(u8::from(v != 0.0)),
-            Kind::U32 => p.cast::<u32>().write_unaligned(v as u32),
-            Kind::I32 => p.cast::<i32>().write_unaligned(v as i32),
-            Kind::F32 => p.cast::<f32>().write_unaligned(v as f32),
+            FieldKind::Bool => field_ptr.write(u8::from(val != 0.0)),
+            FieldKind::U32 => field_ptr.cast::<u32>().write_unaligned(val as u32),
+            FieldKind::I32 => field_ptr.cast::<i32>().write_unaligned(val as i32),
+            FieldKind::F32 => field_ptr.cast::<f32>().write_unaligned(val as f32),
         }
     }
 }
 
-/// The value an option has in a settings block; `None` for one of the
-/// layer's own options.
+/// Reads a title-backed setting from `block_ptr`, returning `None` for layer-only targets.
 ///
 /// # Safety
-/// As [`read`].
-unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
-    // SAFETY: the caller's block; the offsets lie inside it (the table).
+/// Same requirements as [`read_block_field`].
+unsafe fn read_target_from_block(block_ptr: *const u8, dest: SettingTarget) -> Option<f64> {
+    // SAFETY: Field offsets are validated against the title build table.
     unsafe {
-        match target {
-            Target::Field { at, kind } => Some(read(block, at, kind)),
-            Target::OutputSize { width_at, height_at } => Some(size(
-                read(block, width_at, Kind::U32) as u32,
-                read(block, height_at, Kind::U32) as u32,
-            )),
-            Target::RenderResolution
-            | Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::UpscalerModel
-            | Target::RayReconstruction
-            | Target::FullRt
-            | Target::Sharpening
-            | Target::Exposure
-            | Target::FrameGenerationEnabled
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::ConsoleProfile
-            | Target::TextureDetail
-            | Target::Language
-            | Target::PerfOverlay
-            | Target::OverlayStyle => None,
+        match dest {
+            SettingTarget::Field { at, kind } => Some(read_block_field(block_ptr, at, kind)),
+            SettingTarget::OutputSize {
+                width_at,
+                height_at,
+            } => {
+                let w = read_block_field(block_ptr, width_at, FieldKind::U32) as u32;
+                let h = read_block_field(block_ptr, height_at, FieldKind::U32) as u32;
+                Some(pack_dims(w, h))
+            }
+            _ => None,
         }
     }
 }
 
-/// Puts an option's value into a settings block; nothing for one of the
-/// layer's own options.
+/// Writes a title-backed setting into `block_ptr` (no-op for layer-only targets).
 ///
 /// # Safety
-/// As [`write`].
-unsafe fn put(block: *mut u8, target: Target, v: f64) {
-    // SAFETY: the caller's block; the offsets lie inside it (the table).
+/// Same requirements as [`write_block_field`].
+unsafe fn write_target_to_block(block_ptr: *mut u8, dest: SettingTarget, val: f64) {
+    // SAFETY: Field offsets are validated against the title build table.
     unsafe {
-        match target {
-            Target::Field { at, kind } => write(block, at, kind, v),
-            Target::OutputSize { width_at, height_at } => {
-                let (w, h) = size_of(v);
-                write(block, width_at, Kind::U32, f64::from(w));
-                write(block, height_at, Kind::U32, f64::from(h));
+        match dest {
+            SettingTarget::Field { at, kind } => write_block_field(block_ptr, at, kind, val),
+            SettingTarget::OutputSize {
+                width_at,
+                height_at,
+            } => {
+                let (w, h) = unpack_dims(val);
+                write_block_field(block_ptr, width_at, FieldKind::U32, f64::from(w));
+                write_block_field(block_ptr, height_at, FieldKind::U32, f64::from(h));
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
-                    write(block, 0x638, Kind::Bool, 1.0);
-                    write(block, 0x63C, Kind::U32, 3840.0);
-                    write(block, 0x640, Kind::U32, 2160.0);
+                    write_block_field(block_ptr, 0x638, FieldKind::Bool, 1.0);
+                    write_block_field(block_ptr, 0x63C, FieldKind::U32, 3840.0);
+                    write_block_field(block_ptr, 0x640, FieldKind::U32, 2160.0);
                 }
             }
-            Target::RenderResolution
-            | Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::UpscalerModel
-            | Target::RayReconstruction
-            | Target::FullRt
-            | Target::Sharpening
-            | Target::Exposure
-            | Target::FrameGenerationEnabled
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::ConsoleProfile
-            | Target::TextureDetail
-            | Target::Language
-            | Target::PerfOverlay
-            | Target::OverlayStyle => {}
+            _ => {}
         }
     }
 }
 
-/// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
-/// values into `block`, which the title is about to make current; the
-/// title's own values read from it first where ours are not in it.
+/// Hook entry for `frame_settings_mgr_apply`: captures baseline engine values on first
+/// call and stamps active PegasusVI overrides into `block_ptr`.
 ///
 /// # Safety
-/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
-/// writable, and not read by another thread meanwhile.
-pub unsafe fn applying(block: *mut u8) {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    let first = !s.applied;
-    s.applied = true;
-    let mut ours = Vec::new();
-    let mut sync_overridden = false;
-    for o in &mut s.opts {
-        if o.def.key == "sync_interval" && o.written().is_some() {
-            sync_overridden = true;
+/// `block_ptr` must point to an exclusively accessible `SETTINGS_BLOCK_BYTES` block.
+pub unsafe fn applying(block_ptr: *mut u8) {
+    let mut guard = lock_runtime();
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    let is_boot_apply = !rt.first_apply_seen;
+    rt.first_apply_seen = true;
+
+    let mut applied_log = Vec::new();
+    let mut custom_sync_interval = false;
+
+    for slot in &mut rt.slots {
+        if slot.spec.key == "sync_interval" && slot.effective_value().is_some() {
+            custom_sync_interval = true;
         }
-        // SAFETY: the caller's block.
-        let Some(was) = (unsafe { get(block, o.def.target) }) else {
+        // SAFETY: `block_ptr` is a valid settings block for the duration of this hook.
+        let Some(orig_val) = (unsafe { read_target_from_block(block_ptr, slot.spec.target) })
+        else {
             continue;
         };
-        // Under Full RT its dials stand over the file's and the environment's values
-        // (`pegasus_gpu::fullrt::DIALS`); the option keeps what the file says.
-        let dial = full_rt_dial(o.def.key);
-        match dial.or(o.written()) {
-            None => o.title = Some(was),
-            Some(v) => {
-                if first {
-                    o.title = Some(was);
+        let rt_dial = full_rt_forced_dial(slot.spec.key);
+        let desired = rt_dial.or_else(|| slot.effective_value());
+        match desired {
+            None => slot.baseline = Some(orig_val),
+            Some(new_val) => {
+                if is_boot_apply {
+                    slot.baseline = Some(orig_val);
                 }
-                // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, v) };
-                if first {
-                    ours.push(format!(
-                        "{} {}{} (the title's {})",
-                        o.def.key,
-                        o.number(v),
-                        if dial.is_some() { " by full ray tracing" } else { "" },
-                        o.number(was)
+                // SAFETY: `block_ptr` is exclusively writable inside the apply hook.
+                unsafe { write_target_to_block(block_ptr, slot.spec.target, new_val) };
+                if is_boot_apply {
+                    let suffix = if rt_dial.is_some() { " [Full RT]" } else { "" };
+                    applied_log.push(format!(
+                        "{} -> {}{} (was {})",
+                        slot.spec.key,
+                        slot.format_numeric(new_val),
+                        suffix,
+                        slot.format_numeric(orig_val),
                     ));
                 }
-                if o.def.env == Some("PEGASUS_FRAME_RATE") && o.env.is_some() && was != v {
+                if slot.spec.env == Some("PEGASUS_FRAME_RATE")
+                    && slot.env_override.is_some()
+                    && orig_val != new_val
+                {
                     println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (PEGASUS_FRAME_RATE)"
+                        "frame rate     overrode title cap {orig_val} -> {new_val} FPS (PEGASUS_FRAME_RATE)"
                     );
                 }
             }
         }
     }
-    if let Some(rate) = unsafe { get(block, Target::Field { at: 0x660, kind: Kind::U32 }) } {
-        let uncapped = rate == 0.0;
-        pegasus_gpu::frame::set_uncapped(uncapped);
-        pegasus_gpu::frame::set_target_fps(rate as u32);
-        if (uncapped || rate > 60.0) && !sync_overridden {
-            // SAFETY: inside the settings block (+0x664 is sync_interval).
-            unsafe { write(block, 0x664, Kind::U32, 0.0) };
+
+    // Keep frame pacer & sync_interval aligned with effective frame_rate (+0x660 / +0x664).
+    if let Some(fps_val) = unsafe {
+        read_target_from_block(
+            block_ptr,
+            SettingTarget::Field {
+                at: 0x660,
+                kind: FieldKind::U32,
+            },
+        )
+    } {
+        let is_uncapped = fps_val == 0.0;
+        pegasus_gpu::frame::set_uncapped(is_uncapped);
+        pegasus_gpu::frame::set_target_fps(fps_val as u32);
+        if (is_uncapped || fps_val > 60.0) && !custom_sync_interval {
+            // SAFETY: +0x664 is `sync_interval` inside the settings block.
+            unsafe { write_block_field(block_ptr, 0x664, FieldKind::U32, 0.0) };
         }
     }
-    if first {
-        menu::refresh_if_open(s);
-        println!(
-            "settings       the title's first settings apply: {}",
-            if ours.is_empty() {
-                "nothing of ours in it".to_owned()
-            } else {
-                format!("ours put in: {}", ours.join(", "))
-            }
+
+    if is_boot_apply {
+        menu::refresh_if_open(rt);
+        let summary = if applied_log.is_empty() {
+            String::from("no overrides applied")
+        } else {
+            format!("applied {}", applied_log.join(", "))
+        };
+        println!("settings       boot apply complete: {summary}");
+    }
+}
+
+/// Diagnostics hook at `frame_settings_mgr_update(mgr_ptr)` entry.
+///
+/// # Safety
+/// `mgr_ptr` must be the live title settings manager pointer.
+#[cfg(feature = "diagnostics")]
+pub unsafe fn updating(mgr_ptr: usize) {
+    // SAFETY: Forwarded directly from the title settings-manager hook.
+    unsafe { diag::on_update_entry(mgr_ptr) };
+}
+
+/// Hook entry for `frame_settings_mgr_needs_update(mgr_ptr)`: submits any queued live
+/// menu edits via the manager's `set` vtable entry whenever neither pending nor restart
+/// flags are currently asserted.
+///
+/// # Safety
+/// `mgr_ptr` must be the live title settings manager pointer at the start of its per-frame
+/// update predicate.
+pub unsafe fn asking(mgr_ptr: usize) {
+    #[cfg(feature = "diagnostics")]
+    diag::note_poll();
+
+    if !PENDING_PUSH.load(Ordering::Acquire) {
+        return;
+    }
+
+    #[cfg(feature = "diagnostics")]
+    diag::note_edit_waiting();
+
+    let mut guard = lock_runtime();
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    let Some(meta) = rt.mgr_hooks else {
+        return;
+    };
+
+    // SAFETY: Manager pending/restart byte flags at build-verified offsets.
+    let mgr_busy = unsafe {
+        let pend = (mgr_ptr.wrapping_add(meta.pending_flag_at) as *const u8).read() != 0;
+        let rst = (mgr_ptr.wrapping_add(meta.restart_flag_at) as *const u8).read() != 0;
+        pend || rst
+    };
+    if mgr_busy {
+        #[cfg(feature = "diagnostics")]
+        diag::note_deferred();
+        return;
+    }
+
+    let mut staged_words = vec![0u128; SETTINGS_BLOCK_BYTES.div_ceil(16)];
+    let staged_ptr = staged_words.as_mut_ptr().cast::<u8>();
+    // SAFETY: `mgr_ptr + meta.current_at` holds the active `SETTINGS_BLOCK_BYTES` block.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            mgr_ptr.wrapping_add(meta.current_at) as *const u8,
+            staged_ptr,
+            SETTINGS_BLOCK_BYTES,
         );
     }
-}
 
-/// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
-/// build: counted.
-///
-/// # Safety
-/// `manager` must be the title's settings manager.
-#[cfg(feature = "diagnostics")]
-pub unsafe fn updating(manager: usize) {
-    // SAFETY: the caller's.
-    unsafe { count::entered(manager) };
-}
-
-/// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
-/// waiting to take effect in this run goes to the manager's set in a copy
-/// of its current block, unless the manager holds a pending or a
-/// restart-pending block of its own (then at a later frame).
-///
-/// The place is the title's: the manager's update is a node of a job
-/// graph the title begins every frame, and this function is the node's
-/// condition. With the settings file idle and nothing pending it answers
-/// no and the update is not entered, which is every frame of the world;
-/// the update itself is no place to hand a change over. The condition is
-/// asked every frame, after the frame before's run of the graph was waited
-/// for and before this one's update can be queued, so the set races with
-/// no update, and its answer then has the pending flag the set raised:
-/// the update commits the change in the same frame. A change of the
-/// restart list needs no update (`pegasus_game::settings::When::Reset`).
-///
-/// # Safety
-/// `manager` must be the title's settings manager, at the entry of its
-/// update's condition.
-pub unsafe fn asking(manager: usize) {
-    #[cfg(feature = "diagnostics")]
-    count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
-        return;
-    }
-    #[cfg(feature = "diagnostics")]
-    count::waiting();
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    let Some(m) = s.manager else { return };
-    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
-    let busy = unsafe {
-        ((manager + m.pending_flag_at) as *const u8).read() != 0
-            || ((manager + m.restart_flag_at) as *const u8).read() != 0
-    };
-    if busy {
-        #[cfg(feature = "diagnostics")]
-        count::held();
-        return;
-    }
-    // Aligned as the title's own blocks; a copy the title only reads.
-    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
-    let block = copy.as_mut_ptr().cast::<u8>();
-    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
-    // on this thread (by the apply).
-    unsafe {
-        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
-    };
-    let sync_custom = s.opts.iter().find(|o| o.def.key == "sync_interval").is_some_and(|o| {
-        o.wanted.is_some() || o.env.is_some() || o.queued.is_some()
-    });
-    let sync_title = s
-        .opts
+    let custom_sync = rt
+        .slots
         .iter()
-        .find(|o| o.def.key == "sync_interval")
-        .and_then(|o| o.title)
+        .find(|s| s.spec.key == "sync_interval")
+        .is_some_and(|s| s.saved.is_some() || s.env_override.is_some() || s.pending_edit.is_some());
+    let native_sync = rt
+        .slots
+        .iter()
+        .find(|s| s.spec.key == "sync_interval")
+        .and_then(|s| s.baseline)
         .unwrap_or(1.0);
-    let mut given = Vec::new();
-    for o in &mut s.opts {
-        let Some(pick) = o.queued.take() else {
+
+    let mut pushed_items = Vec::new();
+    for slot in &mut rt.slots {
+        let Some(new_pick) = slot.pending_edit.take() else {
             continue;
         };
-        o.running = pick;
-        // A dial Full RT holds stays as it holds it: the change is kept for the file and
-        // for a run without Full RT.
-        if full_rt_dial(o.def.key).is_some() {
+        slot.active = new_pick;
+        if full_rt_forced_dial(slot.spec.key).is_some() {
             continue;
         }
-        if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+        if slot.spec.target.writes_title_block()
+            && let Some(val) = new_pick
+                .map(|idx| slot.spec.choices[idx].value)
+                .or(slot.baseline)
         {
-            // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            if o.def.key == "frame_rate" {
-                let uncapped = v == 0.0;
+            // SAFETY: Writing into our 16-byte-aligned staged block buffer.
+            unsafe { write_target_to_block(staged_ptr, slot.spec.target, val) };
+            if slot.spec.key == "frame_rate" {
+                let uncapped = val == 0.0;
                 pegasus_gpu::frame::set_uncapped(uncapped);
-                pegasus_gpu::frame::set_target_fps(v as u32);
-                if !sync_custom {
-                    let sync = if uncapped || v > 60.0 { 0.0 } else { sync_title };
-                    // SAFETY: inside the settings block (+0x664 is sync_interval).
-                    unsafe { write(block, 0x664, Kind::U32, sync) };
+                pegasus_gpu::frame::set_target_fps(val as u32);
+                if !custom_sync {
+                    let target_sync = if uncapped || val > 60.0 {
+                        0.0
+                    } else {
+                        native_sync
+                    };
+                    // SAFETY: +0x664 is `sync_interval` in our staged block copy.
+                    unsafe { write_block_field(staged_ptr, 0x664, FieldKind::U32, target_sync) };
                 }
             }
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+            pushed_items.push(format!("{}={}", slot.spec.key, slot.format_numeric(val)));
         }
     }
-    QUEUED.store(false, Ordering::Release);
+
+    PENDING_PUSH.store(false, Ordering::Release);
     drop(guard);
-    if given.is_empty() {
+
+    if pushed_items.is_empty() {
         return;
     }
-    // SAFETY: the manager's vtable and its set slot (the table); the set
-    // reads the copy (frame_settings_copy into its pending block) and does
-    // not keep it.
-    let changed = unsafe {
-        let vtable = *(manager as *const usize);
-        let set: extern "system" fn(usize, usize) -> u8 =
-            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
+
+    // SAFETY: Invokes `ISettingsManager::Set(mgr, staged_block)` through the verified vtable slot.
+    let accepted = unsafe {
+        let vtbl = (mgr_ptr as *const usize).read();
+        let fn_addr = (vtbl.wrapping_add(meta.set_slot) as *const usize).read();
+        let set_fn: extern "system" fn(usize, usize) -> u8 = std::mem::transmute(fn_addr);
+        (set_fn(mgr_ptr, staged_ptr as usize) & 1) != 0
     };
+
     #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
+    diag::note_push(accepted);
+
+    let tid = current_thread_label();
+    let note = if accepted { "" } else { " (unchanged)" };
     println!(
-        "settings       given at once to the title's settings manager ({}): {}{}",
-        thread(),
-        given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
-        }
+        "settings       live-pushed on {tid}: {}{note}",
+        pushed_items.join(", ")
     );
-    drop(copy);
+    drop(staged_words);
 }
 
-/// The calling thread, for the log.
-fn thread() -> String {
-    // SAFETY: a plain query.
-    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    format!("thread {id}")
+fn current_thread_label() -> String {
+    // SAFETY: Win32 `GetCurrentThreadId` has no memory-safety preconditions.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    format!("tid {tid}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SETTINGS, parse};
+    use super::{SETTING_DEFS, parse_setting_value};
 
     #[test]
     fn frame_rate_accepts_30_40_60_120_and_uncapped_aliases() {
-        let s = SETTINGS
+        let spec = SETTING_DEFS
             .iter()
             .find(|s| s.key == "frame_rate")
             .expect("frame_rate setting");
-        assert_eq!(parse(s, "30").flatten().map(|i| s.choices[i].value), Some(30.0));
-        assert_eq!(parse(s, "60").flatten().map(|i| s.choices[i].value), Some(60.0));
-        assert_eq!(parse(s, "120").flatten().map(|i| s.choices[i].value), Some(120.0));
-        assert_eq!(parse(s, "0").flatten().map(|i| s.choices[i].value), Some(0.0));
-        assert_eq!(parse(s, "uncapped").flatten().map(|i| s.choices[i].value), Some(0.0));
-        assert_eq!(parse(s, "0 (Uncapped)").flatten().map(|i| s.choices[i].value), Some(0.0));
-        assert_eq!(parse(s, "unlocked").flatten().map(|i| s.choices[i].value), Some(0.0));
-        assert_eq!(parse(s, "90").flatten().map(|i| s.choices[i].value), Some(90.0));
+        assert_eq!(
+            parse_setting_value(spec, "30")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(30.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "60")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(60.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "120")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(120.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "0")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "uncapped")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "0 (Uncapped)")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "unlocked")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_setting_value(spec, "90")
+                .flatten()
+                .map(|i| spec.choices[i].value),
+            Some(90.0)
+        );
     }
 
     #[test]
@@ -1527,14 +1605,24 @@ mod tests {
             .collect();
         assert_eq!(
             filtered,
-            ["run", "game.exe", "--execute", "--stream-budget", "4096", "--", "-skipToIIS", "--console", "keep-me"]
+            [
+                "run",
+                "game.exe",
+                "--execute",
+                "--stream-budget",
+                "4096",
+                "--",
+                "-skipToIIS",
+                "--console",
+                "keep-me"
+            ]
         );
     }
 
     #[test]
     fn restart_stripped_env_list_clears_overrides_and_keeps_structural_paths() {
-        let list = super::RESTART_STRIPPED_ENV_VARS;
-        for req in [
+        let stripped = super::RESTART_STRIPPED_ENV_VARS;
+        for override_key in [
             "PEGASUS_RESOLUTION",
             "PEGASUS_SCENE_RESOLUTION",
             "PEGASUS_RENDER_RESOLUTION",
@@ -1549,13 +1637,10 @@ mod tests {
             "PEGASUS_CONSOLE_PROFILE",
             "PEGASUS_SERIES_S",
             "PEGASUS_CONSOLE",
-            "LARP_RESOLUTION",
-            "LARP_FRAME_RATE",
-            "LARP_CONSOLE",
         ] {
-            assert!(list.contains(&req), "missing {req}");
+            assert!(stripped.contains(&override_key), "missing {override_key}");
         }
-        for keep in [
+        const STRUCTURAL_KEEP: &[&str] = &[
             "PEGASUS_DATA_DIR",
             "PEGASUS_CACHE_DIR",
             "PEGASUS_GAME_DIR",
@@ -1563,8 +1648,12 @@ mod tests {
             "PEGASUS_DLSS_PATH",
             "PEGASUS_FSR_PATH",
             "PEGASUS_LOG",
-        ] {
-            assert!(!list.contains(&keep), "must preserve {keep}");
+        ];
+        for structural_key in STRUCTURAL_KEEP {
+            assert!(
+                !stripped.contains(&structural_key),
+                "must preserve {structural_key}"
+            );
         }
     }
 
@@ -1572,78 +1661,111 @@ mod tests {
     fn console_profile_from_file_parses_series_s_x_and_default() {
         let dir = std::env::temp_dir().join(format!("pegasus_console_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("settings.ini");
+        let ini = dir.join("settings.ini");
 
-        std::fs::write(&p, "[graphics]\nconsole_profile = default\n").unwrap();
-        assert!(super::console_profile_from_file(&p).is_none());
+        std::fs::write(&ini, "[graphics]\nconsole_profile = default\n").unwrap();
+        assert!(super::console_profile_from_file(&ini).is_none());
 
-        std::fs::write(&p, "[graphics]\nconsole_profile = series-s\n").unwrap();
-        assert_eq!(super::console_profile_from_file(&p), Some(crate::console::Console::SeriesS));
+        std::fs::write(&ini, "[graphics]\nconsole_profile = series-s\n").unwrap();
+        assert_eq!(
+            super::console_profile_from_file(&ini),
+            Some(crate::console::Console::SeriesS)
+        );
 
-        std::fs::write(&p, "[graphics]\nconsole_profile = Xbox Series X\n").unwrap();
-        assert_eq!(super::console_profile_from_file(&p), Some(crate::console::Console::SeriesX));
+        std::fs::write(&ini, "[graphics]\nconsole_profile = Xbox Series X\n").unwrap();
+        assert_eq!(
+            super::console_profile_from_file(&ini),
+            Some(crate::console::Console::SeriesX)
+        );
 
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&ini);
         let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
     fn legacy_frame_generation_ini_maps_cleanly_to_enabled_and_multiplier() {
-        let _serial = super::TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pegasus_fg_compat_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("settings.ini");
+        let ini = dir.join("settings.ini");
 
-        // Legacy `frame_generation = 4x` without `frame_generation_enabled` enables FG + keeps 4x.
-        std::fs::write(&p, "[display]\nframe_generation = 4x\n").unwrap();
-        super::load(p.clone());
-        assert_eq!(pegasus_gpu::dlssfg::ask(3), 0); // asked=3 stored cleanly (offered=0 in headless test)
+        std::fs::write(&ini, "[display]\nframe_generation = 4x\n").unwrap();
+        super::load(ini.clone());
+        assert_eq!(pegasus_gpu::dlssfg::ask(3), 0);
         {
-            let guard = super::state();
-            let s = guard.as_ref().unwrap();
-            let en = s.opts.iter().find(|o| o.def.key == "frame_generation_enabled").unwrap();
-            let mult = s.opts.iter().find(|o| o.def.key == "frame_generation").unwrap();
-            assert_eq!(en.wanted, Some(1));
-            assert_eq!(mult.wanted, Some(2));
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let en = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "frame_generation_enabled")
+                .unwrap();
+            let mult = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "frame_generation")
+                .unwrap();
+            assert_eq!(en.saved, Some(1));
+            assert_eq!(mult.saved, Some(2));
         }
 
-        // Explicit `frame_generation_enabled = off` + `frame_generation = 6x` keeps 6x saved while FG disabled.
-        std::fs::write(&p, "[display]\nframe_generation_enabled = off\nframe_generation = 6x\n").unwrap();
-        super::load(p.clone());
+        std::fs::write(
+            &ini,
+            "[display]\nframe_generation_enabled = off\nframe_generation = 6x\n",
+        )
+        .unwrap();
+        super::load(ini.clone());
         {
-            let guard = super::state();
-            let s = guard.as_ref().unwrap();
-            let en = s.opts.iter().find(|o| o.def.key == "frame_generation_enabled").unwrap();
-            let mult = s.opts.iter().find(|o| o.def.key == "frame_generation").unwrap();
-            assert_eq!(en.wanted, Some(0));
-            assert_eq!(mult.wanted, Some(4));
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let en = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "frame_generation_enabled")
+                .unwrap();
+            let mult = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "frame_generation")
+                .unwrap();
+            assert_eq!(en.saved, Some(0));
+            assert_eq!(mult.saved, Some(4));
         }
 
-        // Legacy `frame_generation = off` leaves enabled off cleanly.
-        std::fs::write(&p, "[display]\nframe_generation = off\n").unwrap();
-        super::load(p.clone());
+        std::fs::write(&ini, "[display]\nframe_generation = off\n").unwrap();
+        super::load(ini.clone());
         {
-            let guard = super::state();
-            let s = guard.as_ref().unwrap();
-            let en = s.opts.iter().find(|o| o.def.key == "frame_generation_enabled").unwrap();
-            assert_eq!(en.wanted, None);
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let en = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "frame_generation_enabled")
+                .unwrap();
+            assert_eq!(en.saved, None);
         }
 
-        *super::state() = None;
-        let _ = std::fs::remove_file(&p);
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
         let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
     fn save_and_restart_flushes_unlocked_and_strips_override_envs() {
-        let _serial = super::TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pegasus_restart_ext_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("settings.ini");
-        std::fs::write(&p, "[display]\nframe_rate = 120\n").unwrap();
+        let ini = dir.join("settings.ini");
+        std::fs::write(&ini, "[display]\nframe_rate = 120\n").unwrap();
 
-        super::load(p.clone());
-        *super::LAST_RESTART_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        super::load(ini.clone());
+        *super::LAST_RESTART_CAPTURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         super::save_and_restart().expect("save_and_restart should succeed without deadlock");
         let captured = super::LAST_RESTART_CAPTURE
             .lock()
@@ -1658,11 +1780,14 @@ mod tests {
             .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
             .collect();
         for req in super::RESTART_STRIPPED_ENV_VARS {
-            assert!(removed.iter().any(|k| k == req), "missing env_remove for {req}");
+            assert!(
+                removed.iter().any(|k| k == req),
+                "missing env_remove for {req}"
+            );
         }
 
-        *super::state() = None;
-        let _ = std::fs::remove_file(&p);
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
         let _ = std::fs::remove_dir(&dir);
     }
 }

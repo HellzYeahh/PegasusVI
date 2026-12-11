@@ -117,7 +117,10 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    tracing::debug!(options, "XUserAddAsync: the offline local user");
+    tracing::debug!(
+        options,
+        "xuser XUserAddAsync returning offline local profile"
+    );
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),

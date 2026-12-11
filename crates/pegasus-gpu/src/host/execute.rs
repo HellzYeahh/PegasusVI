@@ -1,0 +1,259 @@
+//! The ways host lists reach the card, around [`Host::submit`]: run and
+//! waited for (`execute`, `execute_on`), sent ahead as a flight the relay
+//! lands later (`execute_late`), and the layer's own present copy sent as a
+//! flight (`execute_own`). Also what every submission does before it
+//! starts: the sweep, and waiting for flights to land (`settle`).
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
+
+use super::blocking::{flying, merge_copy_spans, merge_spans};
+use super::clock::{now_ms, tick};
+use super::crossing::{LazyTouch, QueueReach, TexUse};
+use super::line::{
+    LATE_MOST, LATE_STATS, LINE_MOVED, Late, Line, RELAY_MOVED, Sent, SentAhead, WHY_MOST,
+    closed_in_line, in_air_changed, line, sending_ahead,
+};
+use super::relay::{late_threads, relay_wait};
+use super::{
+    Host, HostList, end_on_gpu_failure, enter_submit_guard, note_submit_phase,
+    should_sweep_before_submit, submitter_working,
+};
+use windows::core::Interface;
+
+use crate::queue::Written;
+use crate::queues::{self, COMPUTE, MAIN};
+use crate::submitzones::{self as zones, Place};
+
+/// A sent submission as the line keeps it: its host lists, detached from
+/// the title's, and the order they ran in; with the bottom-of-pipe writes
+/// it makes when it lands, which go in the line right behind it.
+fn into_flight(
+    done: Sent,
+    lists: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+) -> (SentAhead, Vec<(usize, Written, usize, u64)>) {
+    let flight = SentAhead {
+        number: done.number,
+        queue: done.queue,
+        fence: done.fence,
+        lists,
+        order,
+        card: done.card,
+        back: done.back,
+        closed: done.closed,
+        backs: done.backs,
+        touch: done.touch,
+        layers: done.layers,
+        sent_at: done.sent_at,
+        sent_slot: done.sent_slot,
+    };
+    (flight, done.writes)
+}
+
+impl Host {
+    /// Runs closed lists on the graphics queue and waits for them; with
+    /// [`sending_ahead`], everything sent to the card before them lands first.
+    pub(crate) fn execute(&self, runs: &[&HostList]) {
+        self.execute_on(runs, MAIN);
+    }
+
+    /// Runs closed lists on host queue `queue` (`crate::queues`) and waits
+    /// for them.
+    pub(crate) fn execute_on(&self, runs: &[&HostList], queue: usize) {
+        let _ = self.submit(runs, false, false, queue, [0; 2]);
+    }
+
+    /// Sends host lists taken from the title's (`lists`, run in `order`)
+    /// to host queue `on` without waiting for them, behind the flights
+    /// whose fence values `behind` names per host queue (those whose
+    /// bottom-of-pipe writes met the title's waits before them). They join
+    /// the line of flights and land with the others at the next point where
+    /// their work can be seen ([`sending_ahead`]); their lists are reset and kept
+    /// for reuse then, as a queue does with the lists it ran.
+    pub(crate) fn execute_late(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        on: usize,
+        behind: [u64; 2],
+    ) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        let _zones = zones::enter(Place::Join);
+        late_threads();
+        let runs: Vec<&HostList> = order.iter().map(|&at| lists[at].host()).collect();
+        let outcome = self.submit(&runs, true, false, on, behind);
+        drop(runs);
+        let Some((held, sent)) = outcome else {
+            // (A submission sent ahead always comes back: not reached.)
+            crate::list::recycle(lists, &order);
+            return;
+        };
+        let count = order.len();
+        let (flight, writes) = into_flight(sent, lists, order);
+        let crowded = {
+            let mut guard = line();
+            let Line {
+                line: items,
+                written,
+                written_by_owner: owners,
+                lists: in_air,
+                ..
+            } = &mut *guard;
+            // Title memory the flight writes when it lands: its declared
+            // ranges, its read-backs, and what its card copies closed.
+            let declared = flight
+                .back
+                .iter()
+                .flat_map(|(_, spans)| spans.iter().copied());
+            let read_back = flight.backs.iter().copied();
+            let closed = closed_in_line(&flight.closed);
+            let landing = declared
+                .chain(read_back)
+                .chain(closed.map(|(_, from, to)| (from, to)));
+            merge_spans(written, landing);
+            // The same, by the copy that writes it (0: no copy).
+            let by_owner = flight.back.iter().flat_map(|(copy, spans)| {
+                let owner = Arc::as_ptr(copy) as usize;
+                spans.iter().map(move |&(from, to)| (owner, from, to))
+            });
+            let read_back = flight.backs.iter().map(|&(from, to)| (0, from, to));
+            let landing = by_owner
+                .chain(read_back)
+                .chain(closed_in_line(&flight.closed));
+            merge_copy_spans(owners, landing);
+            in_air_changed(written, owners);
+            *in_air += count;
+            items.push(Late::Run(flight));
+            items.extend(
+                writes
+                    .into_iter()
+                    .map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)),
+            );
+            *in_air >= LATE_MOST
+        };
+        LATE_STATS[0].fetch_add(1, Relaxed);
+        RELAY_MOVED.notify_one();
+        zones::to(Place::Most);
+        if crowded {
+            // Until fewer are in the air, not until none are.
+            relay_wait(WHY_MOST, |now| now.lists < LATE_MOST);
+        } else {
+            LINE_MOVED.notify_one();
+        }
+        // The lander resets the lists of landed flights (each landing wakes
+        // it): not this thread, which the frame waits for, nor the relay,
+        // whose landings every settle waits for.
+        drop(held);
+    }
+
+    /// Sends `list`, a closed list of ours (the present's copy), as a
+    /// flight ([`sending_ahead`]): not waited for, landed with the others.
+    /// `textures` are the title textures it reads, so that a compute flight
+    /// writing one finishes first. The caller keeps the list, unreset,
+    /// until the submission whose number comes back has finished.
+    pub(super) fn execute_own(
+        &self,
+        list: &HostList,
+        textures: impl IntoIterator<Item = usize>,
+    ) -> u64 {
+        late_threads();
+        let started = enter_submit_guard();
+        let mut held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let was_working = submitter_working(true);
+        note_submit_phase(1, 1);
+        self.sweep(&mut held, true);
+        let number = started.advance_started();
+        queues::submitted(MAIN);
+        self.object_send(number, None);
+        let mut reads = QueueReach {
+            from: held[MAIN],
+            ..QueueReach::default()
+        };
+        if self.signalled[COMPUTE].load(Acquire) > 0 {
+            for texture in textures {
+                reads.textures.insert(
+                    texture,
+                    TexUse {
+                        bracket: true,
+                        write: false,
+                    },
+                );
+            }
+            self.graphics_lists(&reads, 0);
+        }
+        let fence = zones::host(|| self.send_lists(&mut held, MAIN, &[list.list.cast().ok()]));
+        self.card_sent(MAIN);
+        let fence = fence.unwrap_or_else(|e| {
+            end_on_gpu_failure(format_args!(
+                "the present's copy could not be sent and followed by a signal ({e})"
+            ))
+        });
+        let sent_layers = crate::cardzones::layers_sent(1, MAIN);
+        let way = crate::cardzones::sent_at();
+        note_submit_phase(0, 0);
+        submitter_working(was_working);
+        let flight = SentAhead {
+            number,
+            queue: MAIN,
+            fence,
+            lists: Default::default(),
+            order: Default::default(),
+            card: None,
+            back: Default::default(),
+            closed: Default::default(),
+            backs: Default::default(),
+            touch: Some(LazyTouch::Built(Box::new(reads))),
+            layers: sent_layers,
+            sent_at: way,
+            sent_slot: None,
+        };
+        {
+            let mut guard = line();
+            guard.lists += 1;
+            guard.line.push(Late::Run(flight));
+        }
+        LATE_STATS[0].fetch_add(1, Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(held);
+        number
+    }
+
+    /// Before a submission counts as started, under the submission lock
+    /// (`_held`): the sweep ([`super::sweep`]) lets go of what no list names
+    /// any more. At once when no flight is in the air (one submission a
+    /// frame, the present's, finds none); with flights in the air only
+    /// once they have stayed up past `SWEEP_SETTLE_MS`, and then without
+    /// waiting for the card: what the sweep lets go of is guarded by idle
+    /// frames, reference counts and retirement behind the flights.
+    pub(super) fn sweep(&self, _held: &mut [u64; 2], late: bool) {
+        tick();
+        let behind = late && flying();
+        static LAST_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let at = now_ms();
+        if !should_sweep_before_submit(behind, at, LAST_SWEPT.load(Relaxed)) {
+            return;
+        }
+        super::sweep();
+        LAST_SWEPT.store(now_ms(), Relaxed);
+    }
+
+    /// Waits until the relay has landed every flight in the air ([`sending_ahead`])
+    /// and is landing none, so that title memory, fences and bottom-of-pipe
+    /// values read as after a synchronous submission. The caller holds the
+    /// submission lock (`_held`), which the landing never takes; `why` is a
+    /// `WHY_` place. Returns at once when nothing flies.
+    pub(super) fn settle(&self, _held: &mut [u64; 2], why: usize) {
+        crate::pegasus_submit::drain();
+        if !sending_ahead() {
+            return;
+        }
+        let _traced = pegasus_tracy::zone!("settle: every flight landed", "why {why}");
+        let _waiting = crate::vmcalls::enter(crate::vmcalls::SubmitPhase::RelayWaiting);
+        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+    }
+}

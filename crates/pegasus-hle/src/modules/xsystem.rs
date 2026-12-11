@@ -252,10 +252,14 @@ mod device_type {
             if room < 4 {
                 return MORE_DATA;
             }
-            data.cast::<u32>()
-                .write_unaligned(console_mode(console::current()));
+            let profile = console::current();
+            let mode_dword = console_mode(profile);
+            std::ptr::write_unaligned(data.cast::<u32>(), mode_dword);
         }
-        tracing::debug!(console = console::current().name(), "device type: read");
+        tracing::debug!(
+            profile = console::current().name(),
+            "xsystem console device type queried"
+        );
         SUCCESS
     }
 
@@ -278,6 +282,5 @@ mod device_type {
             ],
         }
     }
-
 }
 pub(crate) use device_type::module;

@@ -1,893 +1,816 @@
-use std::fmt::Write as _;
+//! PegasusVI bounded printf-style formatter for PIX3 serialized event arguments.
+//!
+//! Parses C/Win32 format strings (including `%N$` positional indices and dynamic
+//! `*` width/precision), pulls typed scalar and encoded string arguments from a
+//! [`BlobCursor`], and renders into a character-capped output sink.
 
-use super::wire::{
-    MAX_OUTPUT_CHARS, STRING_ALIGNMENT_MASK, STRING_ALIGNMENT_SHIFT, STRING_CHUNK_SIZE_MASK,
-    STRING_CHUNK_SIZE_SHIFT, STRING_IS_ANSI_BIT, STRING_IS_SHORTCUT_BIT, read_blob_string,
-    read_le_u64,
-};
+use std::fmt;
 
-const MAX_SPECIFIERS: usize = 64;
-const MAX_WIDTH_PREC: usize = 256;
-const MAX_POSITIONAL_ARGS: usize = 64;
+use super::wire as pix_wire;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LengthMod {
-    None,
-    Hh,
-    H,
-    L,
-    Ll,
+const SPECIFIER_CAP: usize = 64;
+const WIDTH_PREC_CAP: usize = 256;
+const POSITIONAL_SLOT_CAP: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntWidth {
+    Normal32,
+    Byte8,
+    Half16,
+    Long32,
+    Quad64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArgCountVal {
-    Inline(usize),
-    Arg(Option<usize>), // None = sequential, Some(pos) = 1-based positional
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountSpec {
+    Const(usize),
+    FromArg(Option<usize>),
 }
 
-#[derive(Clone, Debug)]
-struct FmtSpec {
-    pos: Option<usize>, // 1-based positional index if `%N$`
-    left_align: bool,
-    plus: bool,
-    space: bool,
-    alt: bool,
-    zero_pad: bool,
-    width: Option<ArgCountVal>,
-    precision: Option<ArgCountVal>,
-    length: LengthMod,
-    spec: char,
+#[derive(Clone)]
+struct Directive {
+    slot: Option<usize>,
+    align_left: bool,
+    force_sign: bool,
+    blank_sign: bool,
+    alt_form: bool,
+    pad_zero: bool,
+    min_width: Option<CountSpec>,
+    prec: Option<CountSpec>,
+    int_width: IntWidth,
+    conv: char,
 }
 
-enum FmtItem<'a> {
-    Literal(&'a str),
-    Percent,
-    Spec(FmtSpec),
+enum Token<'a> {
+    Raw(&'a str),
+    LiteralPercent,
+    Format(Directive),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArgKind {
-    Scalar,
-    Str,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireArgType {
+    Numeric,
+    StrVal,
 }
 
-#[derive(Clone, Debug)]
-enum ArgVal {
-    Scalar(u64),
-    Str(Option<String>), // None => (null)
+enum DecodedArg {
+    Numeric(u64),
+    StrVal(Option<String>),
 }
 
-/// Output accumulator maintaining a running character count so enforcing
-/// [`MAX_OUTPUT_CHARS`] stays linear across multi-specifier format strings.
-struct BoundedOut {
-    buf: String,
-    chars: usize,
+struct CappedString {
+    storage: String,
+    char_len: usize,
 }
 
-impl BoundedOut {
+impl CappedString {
     fn new() -> Self {
         Self {
-            buf: String::new(),
-            chars: 0,
+            storage: String::new(),
+            char_len: 0,
         }
     }
 
-    fn is_full(&self) -> bool {
-        self.chars >= MAX_OUTPUT_CHARS
+    fn saturated(&self) -> bool {
+        self.char_len >= pix_wire::OUTPUT_CHAR_LIMIT
     }
 
-    fn into_string(self) -> String {
-        self.buf
+    fn finish(self) -> String {
+        self.storage
     }
 
-    fn push_bounded(&mut self, text: &str) {
-        for ch in text.chars() {
-            if self.chars >= MAX_OUTPUT_CHARS {
+    fn write_str(&mut self, fragment: &str) {
+        for ch in fragment.chars() {
+            if self.char_len >= pix_wire::OUTPUT_CHAR_LIMIT {
                 break;
             }
-            if ch != '\0' {
-                self.buf.push(ch);
-                self.chars += 1;
+            if ch > '\0' {
+                self.storage.push(ch);
+                self.char_len += 1;
             }
         }
     }
 
-    fn push_repeat(&mut self, ch: char, count: usize) {
-        let remaining = MAX_OUTPUT_CHARS.saturating_sub(self.chars);
-        let n = count.min(remaining);
-        for _ in 0..n {
-            self.buf.push(ch);
+    fn write_fill(&mut self, ch: char, count: usize) {
+        let avail = pix_wire::OUTPUT_CHAR_LIMIT.saturating_sub(self.char_len);
+        let actual = count.min(avail);
+        for _ in 0..actual {
+            self.storage.push(ch);
         }
-        self.chars += n;
+        self.char_len += actual;
     }
 
-    fn push_padded(
-        &mut self,
-        prefix: &str,
-        body: &str,
-        width: usize,
-        left_align: bool,
-        zero_pad: bool,
-    ) {
-        let total_chars = prefix.chars().count() + body.chars().count();
-        let pad = width.saturating_sub(total_chars).min(MAX_WIDTH_PREC);
-        if left_align {
-            self.push_bounded(prefix);
-            self.push_bounded(body);
-            self.push_repeat(' ', pad);
-        } else if zero_pad {
-            self.push_bounded(prefix);
-            self.push_repeat('0', pad);
-            self.push_bounded(body);
+    fn write_aligned(&mut self, lead: &str, payload: &str, width: usize, left: bool, zeros: bool) {
+        let content_len = lead.chars().count() + payload.chars().count();
+        let pad_len = width.saturating_sub(content_len).min(WIDTH_PREC_CAP);
+        if left {
+            self.write_str(lead);
+            self.write_str(payload);
+            self.write_fill(' ', pad_len);
+        } else if zeros {
+            self.write_str(lead);
+            self.write_fill('0', pad_len);
+            self.write_str(payload);
         } else {
-            self.push_repeat(' ', pad);
-            self.push_bounded(prefix);
-            self.push_bounded(body);
+            self.write_fill(' ', pad_len);
+            self.write_str(lead);
+            self.write_str(payload);
         }
     }
 }
 
-fn parse_uint(bytes: &[u8], i: &mut usize) -> Option<usize> {
-    let start = *i;
-    let mut val: usize = 0;
-    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
-        val = val
-            .saturating_mul(10)
-            .saturating_add(usize::from(bytes[*i] - b'0'));
-        *i += 1;
-    }
-    (*i > start).then_some(val)
+struct FormatScanner<'a> {
+    src: &'a str,
+    raw: &'a [u8],
+    offset: usize,
 }
 
-fn parse_format_items(fmt: &str) -> (Vec<FmtItem<'_>>, bool) {
-    let bytes = fmt.as_bytes();
-    let mut items = Vec::new();
-    let mut any_positional = false;
-    let mut i = 0usize;
-    let mut lit_start = 0usize;
-    let mut spec_count = 0usize;
+impl<'a> FormatScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            raw: src.as_bytes(),
+            offset: 0,
+        }
+    }
 
-    while i < bytes.len() {
-        if bytes[i] != b'%' {
-            i += 1;
-            continue;
-        }
-        if i > lit_start {
-            items.push(FmtItem::Literal(&fmt[lit_start..i]));
-        }
-        let pct_at = i;
-        i += 1;
-        if i >= bytes.len() {
-            items.push(FmtItem::Percent);
-            lit_start = i;
-            break;
-        }
-        if bytes[i] == b'%' {
-            items.push(FmtItem::Percent);
-            i += 1;
-            lit_start = i;
-            continue;
-        }
-        if spec_count >= MAX_SPECIFIERS {
-            items.push(FmtItem::Literal(&fmt[pct_at..]));
-            lit_start = bytes.len();
-            break;
-        }
+    fn peek(&self) -> Option<u8> {
+        self.raw.get(self.offset).copied()
+    }
 
-        // Optional `<pos>$`.
-        let mut pos = None;
-        let saved = i;
-        if let Some(n) = parse_uint(bytes, &mut i)
-            && i < bytes.len()
-            && bytes[i] == b'$'
+    fn read_decimal(&mut self) -> Option<usize> {
+        let origin = self.offset;
+        let mut parsed: usize = 0;
+        while let Some(b) = self.peek()
+            && b.is_ascii_digit()
         {
-            if n > 0 {
-                pos = Some(n);
-                any_positional = true;
-            }
-            i += 1;
-        } else {
-            i = saved;
+            parsed = usize::from(b - b'0').saturating_add(parsed.saturating_mul(10));
+            self.offset += 1;
         }
+        (self.offset > origin).then_some(parsed)
+    }
 
-        // Flags: `-`, `+`, ` `, `#`, `0`.
-        let (mut left_align, mut plus, mut space, mut alt, mut zero_pad) =
-            (false, false, false, false, false);
-        while i < bytes.len() {
-            match bytes[i] {
-                b'-' => left_align = true,
-                b'+' => plus = true,
-                b' ' => space = true,
-                b'#' => alt = true,
-                b'0' => zero_pad = true,
-                _ => break,
-            }
-            i += 1;
+    fn try_positional_index(&mut self) -> Option<usize> {
+        let checkpoint = self.offset;
+        if let Some(num) = self.read_decimal()
+            && self.peek() == Some(b'$')
+        {
+            self.offset += 1;
+            return Some(num);
         }
+        self.offset = checkpoint;
+        None
+    }
 
-        // Width: `*`, `*<pos>$`, or digits.
-        let width = if i < bytes.len() && bytes[i] == b'*' {
-            i += 1;
-            let saved_w = i;
-            if let Some(n) = parse_uint(bytes, &mut i)
-                && i < bytes.len()
-                && bytes[i] == b'$'
-            {
-                i += 1;
-                any_positional = true;
-                Some(ArgCountVal::Arg(Some(n)))
-            } else {
-                i = saved_w;
-                Some(ArgCountVal::Arg(None))
+    fn scan_dynamic_or_digits(
+        &mut self,
+        saw_pos: &mut bool,
+        allow_empty_zero: bool,
+    ) -> Option<CountSpec> {
+        if self.peek() == Some(b'*') {
+            self.offset += 1;
+            if let Some(slot) = self.try_positional_index() {
+                *saw_pos = true;
+                return Some(CountSpec::FromArg(Some(slot)));
             }
-        } else {
-            parse_uint(bytes, &mut i).map(|w| ArgCountVal::Inline(w.min(MAX_WIDTH_PREC)))
-        };
-
-        // Precision: `.` followed by `*`, `*<pos>$`, or optional digits.
-        let precision = if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
-            if i < bytes.len() && bytes[i] == b'*' {
-                i += 1;
-                let saved_p = i;
-                if let Some(n) = parse_uint(bytes, &mut i)
-                    && i < bytes.len()
-                    && bytes[i] == b'$'
-                {
-                    i += 1;
-                    any_positional = true;
-                    Some(ArgCountVal::Arg(Some(n)))
-                } else {
-                    i = saved_p;
-                    Some(ArgCountVal::Arg(None))
-                }
-            } else {
-                let p = parse_uint(bytes, &mut i).unwrap_or(0);
-                Some(ArgCountVal::Inline(p.min(MAX_WIDTH_PREC)))
-            }
+            return Some(CountSpec::FromArg(None));
+        }
+        if let Some(val) = self.read_decimal() {
+            Some(CountSpec::Const(val.min(WIDTH_PREC_CAP)))
+        } else if allow_empty_zero {
+            Some(CountSpec::Const(0))
         } else {
             None
-        };
-
-        // Length modifier.
-        let length = if bytes.get(i..i + 2) == Some(b"hh") {
-            i += 2;
-            LengthMod::Hh
-        } else if bytes.get(i..i + 2) == Some(b"ll") {
-            i += 2;
-            LengthMod::Ll
-        } else if bytes.get(i..i + 3) == Some(b"I64") {
-            i += 3;
-            LengthMod::Ll
-        } else if bytes.get(i..i + 3) == Some(b"I32") {
-            i += 3;
-            LengthMod::None
-        } else if i < bytes.len() {
-            match bytes[i] {
-                b'h' => {
-                    i += 1;
-                    LengthMod::H
-                }
-                b'l' | b'w' => {
-                    i += 1;
-                    LengthMod::L
-                }
-                b'I' | b'z' | b't' | b'j' | b'q' => {
-                    i += 1;
-                    LengthMod::Ll
-                }
-                b'L' => {
-                    i += 1;
-                    LengthMod::None
-                }
-                _ => LengthMod::None,
-            }
-        } else {
-            LengthMod::None
-        };
-
-        // Conversion specifier.
-        let Some(&spec_byte) = bytes.get(i) else {
-            items.push(FmtItem::Literal(&fmt[pct_at..]));
-            lit_start = bytes.len();
-            break;
-        };
-        let spec = spec_byte as char;
-        if matches!(
-            spec,
-            's' | 'S'
-                | 'd'
-                | 'i'
-                | 'u'
-                | 'o'
-                | 'x'
-                | 'X'
-                | 'p'
-                | 'f'
-                | 'F'
-                | 'e'
-                | 'E'
-                | 'g'
-                | 'G'
-                | 'c'
-                | 'C'
-                | 'n'
-        ) {
-            i += 1;
-            spec_count += 1;
-            items.push(FmtItem::Spec(FmtSpec {
-                pos,
-                left_align,
-                plus,
-                space,
-                alt,
-                zero_pad,
-                width,
-                precision,
-                length,
-                spec,
-            }));
-            lit_start = i;
-        } else {
-            // Unknown specifier: emit literally without consuming arguments.
-            let end = fmt[i..]
-                .chars()
-                .next()
-                .map_or(bytes.len(), |ch| i + ch.len_utf8());
-            items.push(FmtItem::Literal(&fmt[pct_at..end]));
-            i = end;
-            lit_start = i;
         }
     }
 
-    if lit_start < bytes.len() {
-        items.push(FmtItem::Literal(&fmt[lit_start..]));
-    }
-    (items, any_positional)
-}
-
-fn read_arg(
-    kind: ArgKind,
-    data: &[u8],
-    cursor: &mut usize,
-    qword_limit: usize,
-    max_bytes: usize,
-) -> Option<ArgVal> {
-    if *cursor >= qword_limit {
-        return None;
-    }
-    let word = read_le_u64(data, *cursor)?;
-    *cursor += 1;
-    match kind {
-        ArgKind::Scalar => Some(ArgVal::Scalar(word)),
-        ArgKind::Str => {
-            if word == 0 {
-                return Some(ArgVal::Str(None));
-            }
-            let alignment = ((word >> STRING_ALIGNMENT_SHIFT) & STRING_ALIGNMENT_MASK) as usize;
-            let chunk_size = ((word >> STRING_CHUNK_SIZE_SHIFT) & STRING_CHUNK_SIZE_MASK) as usize;
-            let is_ansi = (word & STRING_IS_ANSI_BIT) != 0;
-            let is_shortcut = (word & STRING_IS_SHORTCUT_BIT) != 0;
-            if is_shortcut {
-                return Some(ArgVal::Str(Some("<shortcut>".to_owned())));
-            }
-            if chunk_size == 0 {
-                // Not a valid PIXEncodeStringInfo header (corrupt or scalar passed to %s).
-                return Some(ArgVal::Str(Some(format!("<0x{word:x}>"))));
-            }
-            let s = read_blob_string(
-                data,
-                cursor,
-                qword_limit,
-                max_bytes,
-                is_ansi,
-                alignment,
-                chunk_size,
-            );
-            Some(ArgVal::Str(Some(s)))
+    fn scan_length_mod(&mut self) -> IntWidth {
+        let rem = &self.raw[self.offset..];
+        if rem.starts_with(b"hh") {
+            self.offset += 2;
+            return IntWidth::Byte8;
         }
+        if rem.starts_with(b"ll") {
+            self.offset += 2;
+            return IntWidth::Quad64;
+        }
+        if rem.starts_with(b"I64") {
+            self.offset += 3;
+            return IntWidth::Quad64;
+        }
+        if rem.starts_with(b"I32") {
+            self.offset += 3;
+            return IntWidth::Normal32;
+        }
+        let Some(ch) = self.peek() else {
+            return IntWidth::Normal32;
+        };
+        let (step, kind) = match ch {
+            b'h' => (1, IntWidth::Half16),
+            b'l' | b'w' => (1, IntWidth::Long32),
+            b'I' | b'z' | b't' | b'j' | b'q' => (1, IntWidth::Quad64),
+            b'L' => (1, IntWidth::Normal32),
+            _ => (0, IntWidth::Normal32),
+        };
+        self.offset += step;
+        kind
     }
-}
 
-pub(super) fn format_pix_string(
-    fmt: &str,
-    data: &[u8],
-    mut cursor: usize,
-    qword_limit: usize,
-    max_bytes: usize,
-) -> String {
-    let (items, any_positional) = parse_format_items(fmt);
-    let mut out = BoundedOut::new();
+    fn tokenize(mut self) -> (Vec<Token<'a>>, bool) {
+        let mut tokens = Vec::new();
+        let mut uses_positional = false;
+        let mut chunk_start = 0usize;
+        let mut seen_specs = 0usize;
 
-    if !any_positional {
-        for item in &items {
-            if out.is_full() {
+        while self.offset < self.raw.len() {
+            if self.raw[self.offset] != b'%' {
+                self.offset += 1;
+                continue;
+            }
+            if self.offset > chunk_start {
+                tokens.push(Token::Raw(&self.src[chunk_start..self.offset]));
+            }
+            let pct_pos = self.offset;
+            self.offset += 1;
+
+            match self.peek() {
+                None => {
+                    tokens.push(Token::LiteralPercent);
+                    chunk_start = self.offset;
+                    break;
+                }
+                Some(b'%') => {
+                    tokens.push(Token::LiteralPercent);
+                    self.offset += 1;
+                    chunk_start = self.offset;
+                    continue;
+                }
+                _ => {}
+            }
+
+            if seen_specs >= SPECIFIER_CAP {
+                tokens.push(Token::Raw(&self.src[pct_pos..]));
+                chunk_start = self.raw.len();
                 break;
             }
-            match item {
-                FmtItem::Literal(s) => out.push_bounded(s),
-                FmtItem::Percent => out.push_bounded("%"),
-                FmtItem::Spec(spec) => {
-                    let width = resolve_seq_count(spec.width, &mut || {
-                        read_arg(ArgKind::Scalar, data, &mut cursor, qword_limit, max_bytes)
-                            .and_then(|v| match v {
-                                ArgVal::Scalar(x) => Some(x),
-                                ArgVal::Str(_) => None,
-                            })
-                    });
-                    let precision = resolve_seq_count(spec.precision, &mut || {
-                        read_arg(ArgKind::Scalar, data, &mut cursor, qword_limit, max_bytes)
-                            .and_then(|v| match v {
-                                ArgVal::Scalar(x) => Some(x),
-                                ArgVal::Str(_) => None,
-                            })
-                    });
-                    let arg_kind = if matches!(spec.spec, 's' | 'S') {
-                        ArgKind::Str
-                    } else {
-                        ArgKind::Scalar
+
+            let mut explicit_slot = None;
+            if let Some(pos_idx) = self.try_positional_index()
+                && pos_idx > 0
+            {
+                explicit_slot = Some(pos_idx);
+                uses_positional = true;
+            }
+
+            let mut align_left = false;
+            let mut force_sign = false;
+            let mut blank_sign = false;
+            let mut alt_form = false;
+            let mut pad_zero = false;
+            while let Some(flag_b) = self.peek() {
+                match flag_b {
+                    b'-' => align_left = true,
+                    b'+' => force_sign = true,
+                    b' ' => blank_sign = true,
+                    b'#' => alt_form = true,
+                    b'0' => pad_zero = true,
+                    _ => break,
+                }
+                self.offset += 1;
+            }
+
+            let min_width = self.scan_dynamic_or_digits(&mut uses_positional, false);
+            let prec = if self.peek() == Some(b'.') {
+                self.offset += 1;
+                self.scan_dynamic_or_digits(&mut uses_positional, true)
+            } else {
+                None
+            };
+            let int_width = self.scan_length_mod();
+
+            let Some(conv_byte) = self.peek() else {
+                tokens.push(Token::Raw(&self.src[pct_pos..]));
+                chunk_start = self.raw.len();
+                break;
+            };
+            let conv = conv_byte as char;
+            if is_supported_conv(conv) {
+                self.offset += 1;
+                seen_specs += 1;
+                tokens.push(Token::Format(Directive {
+                    slot: explicit_slot,
+                    align_left,
+                    force_sign,
+                    blank_sign,
+                    alt_form,
+                    pad_zero,
+                    min_width,
+                    prec,
+                    int_width,
+                    conv,
+                }));
+                chunk_start = self.offset;
+            } else {
+                let char_end = self.src[self.offset..]
+                    .chars()
+                    .next()
+                    .map_or(self.raw.len(), |c| self.offset + c.len_utf8());
+                tokens.push(Token::Raw(&self.src[pct_pos..char_end]));
+                self.offset = char_end;
+                chunk_start = self.offset;
+            }
+        }
+
+        if chunk_start < self.raw.len() {
+            tokens.push(Token::Raw(&self.src[chunk_start..]));
+        }
+        (tokens, uses_positional)
+    }
+}
+
+/// The printf conversion letters the console's PIX runtime accepts.
+const SUPPORTED_CONVERSIONS: &str = "sSdiuoxXpfFeEgGcCn";
+
+fn is_supported_conv(ch: char) -> bool {
+    SUPPORTED_CONVERSIONS.contains(ch)
+}
+
+fn pull_wire_arg(kind: WireArgType, cursor: &mut pix_wire::BlobCursor<'_>) -> Option<DecodedArg> {
+    let qword = cursor.next_qword()?;
+    match kind {
+        WireArgType::Numeric => Some(DecodedArg::Numeric(qword)),
+        WireArgType::StrVal => {
+            if qword == 0 {
+                return Some(DecodedArg::StrVal(None));
+            }
+            let lead_align =
+                ((qword >> pix_wire::STR_ALIGN_SHIFT) & pix_wire::STR_ALIGN_MASK) as usize;
+            let chunk_sz =
+                ((qword >> pix_wire::STR_CHUNK_SHIFT) & pix_wire::STR_CHUNK_MASK) as usize;
+            let ansi = (qword & pix_wire::STR_ANSI_FLAG) != 0;
+            let shortcut = (qword & pix_wire::STR_SHORTCUT_FLAG) != 0;
+            if shortcut {
+                return Some(DecodedArg::StrVal(Some(String::from("<shortcut>"))));
+            }
+            if chunk_sz == 0 {
+                return Some(DecodedArg::StrVal(Some(format!("<0x{qword:x}>"))));
+            }
+            let decoded = cursor.read_string(ansi, lead_align, chunk_sz);
+            Some(DecodedArg::StrVal(Some(decoded)))
+        }
+    }
+}
+
+fn interpret_dynamic_width(word: u64) -> (usize, bool) {
+    let val = word as i32;
+    if val < 0 {
+        (val.unsigned_abs().min(WIDTH_PREC_CAP as u32) as usize, true)
+    } else {
+        ((val as usize).min(WIDTH_PREC_CAP), false)
+    }
+}
+
+fn interpret_dynamic_prec(word: u64) -> Option<usize> {
+    let val = word as i32;
+    (val >= 0).then(|| (val as usize).min(WIDTH_PREC_CAP))
+}
+
+/// Formats `fmt_str` consuming serialized arguments from `cursor`.
+pub(super) fn render_pix_format(fmt_str: &str, cursor: &mut pix_wire::BlobCursor<'_>) -> String {
+    let (tokens, positional) = FormatScanner::new(fmt_str).tokenize();
+    let mut writer = CappedString::new();
+
+    if !positional {
+        for tok in &tokens {
+            if writer.saturated() {
+                break;
+            }
+            match tok {
+                Token::Raw(t) => writer.write_str(t),
+                Token::LiteralPercent => writer.write_str("%"),
+                Token::Format(dir) => {
+                    let w = match dir.min_width {
+                        Some(CountSpec::Const(n)) => Some((n, false)),
+                        Some(CountSpec::FromArg(_)) => {
+                            cursor.next_qword().map(interpret_dynamic_width)
+                        }
+                        None => None,
                     };
-                    let val = read_arg(arg_kind, data, &mut cursor, qword_limit, max_bytes);
-                    render_spec(&mut out, spec, width, precision, val.as_ref());
+                    let p = match dir.prec {
+                        Some(CountSpec::Const(n)) => Some(n),
+                        Some(CountSpec::FromArg(_)) => {
+                            cursor.next_qword().and_then(interpret_dynamic_prec)
+                        }
+                        None => None,
+                    };
+                    let kind = if matches!(dir.conv, 's' | 'S') {
+                        WireArgType::StrVal
+                    } else {
+                        WireArgType::Numeric
+                    };
+                    let arg = pull_wire_arg(kind, cursor);
+                    emit_directive(&mut writer, dir, w, p, arg.as_ref());
                 }
             }
         }
-        return out.into_string();
+        return writer.finish();
     }
 
-    // Positional mode (`%N$`): assign kinds for 1-based slots 1..=max_slot,
-    // decode the serialized arguments in wire order, then render.
-    let mut slot_kinds: Vec<ArgKind> = Vec::new();
-    let mut next_seq = 1usize;
-    let mut record_slot = |idx: Option<usize>, kind: ArgKind| -> usize {
-        let slot = match idx {
-            Some(n) => n,
-            None => {
-                let n = next_seq;
-                next_seq += 1;
-                n
+    let mut slot_types: Vec<WireArgType> = Vec::new();
+    let mut seq_slot = 1usize;
+    let mut claim_slot = |explicit: Option<usize>, ty: WireArgType| -> usize {
+        let s = explicit.unwrap_or_else(|| {
+            let cur = seq_slot;
+            seq_slot += 1;
+            cur
+        });
+        if s > 0 && s <= POSITIONAL_SLOT_CAP {
+            if s > slot_types.len() {
+                slot_types.resize(s, WireArgType::Numeric);
             }
-        };
-        if slot > 0 && slot <= MAX_POSITIONAL_ARGS {
-            if slot > slot_kinds.len() {
-                slot_kinds.resize(slot, ArgKind::Scalar);
-            }
-            slot_kinds[slot - 1] = kind;
+            slot_types[s - 1] = ty;
         }
-        slot
+        s
     };
 
-    let mut resolved_indices: Vec<(Option<usize>, Option<usize>, usize)> = Vec::new();
-    for item in &items {
-        if let FmtItem::Spec(spec) = item {
-            let w_slot = match spec.width {
-                Some(ArgCountVal::Arg(pos)) => Some(record_slot(pos, ArgKind::Scalar)),
+    let mut binding_plan: Vec<(Option<usize>, Option<usize>, usize)> = Vec::new();
+    for tok in &tokens {
+        if let Token::Format(dir) = tok {
+            let w_slot = match dir.min_width {
+                Some(CountSpec::FromArg(s)) => Some(claim_slot(s, WireArgType::Numeric)),
                 _ => None,
             };
-            let p_slot = match spec.precision {
-                Some(ArgCountVal::Arg(pos)) => Some(record_slot(pos, ArgKind::Scalar)),
+            let p_slot = match dir.prec {
+                Some(CountSpec::FromArg(s)) => Some(claim_slot(s, WireArgType::Numeric)),
                 _ => None,
             };
-            let arg_kind = if matches!(spec.spec, 's' | 'S') {
-                ArgKind::Str
+            let ty = if matches!(dir.conv, 's' | 'S') {
+                WireArgType::StrVal
             } else {
-                ArgKind::Scalar
+                WireArgType::Numeric
             };
-            let v_slot = record_slot(spec.pos, arg_kind);
-            resolved_indices.push((w_slot, p_slot, v_slot));
+            let v_slot = claim_slot(dir.slot, ty);
+            binding_plan.push((w_slot, p_slot, v_slot));
         }
     }
 
-    let mut args = Vec::with_capacity(slot_kinds.len());
-    for kind in slot_kinds {
-        match read_arg(kind, data, &mut cursor, qword_limit, max_bytes) {
-            Some(val) => args.push(Some(val)),
-            None => args.push(None),
-        }
-    }
+    let decoded_slots: Vec<Option<DecodedArg>> = slot_types
+        .into_iter()
+        .map(|ty| pull_wire_arg(ty, cursor))
+        .collect();
 
-    let get_scalar = |slot: Option<usize>| -> Option<u64> {
-        let s = slot?;
-        if s == 0 || s > args.len() {
-            return None;
-        }
-        match args[s - 1].as_ref()? {
-            ArgVal::Scalar(v) => Some(*v),
-            ArgVal::Str(_) => None,
+    let numeric_at = |slot_opt: Option<usize>| -> Option<u64> {
+        let idx = slot_opt?.checked_sub(1)?;
+        match decoded_slots.get(idx)?.as_ref()? {
+            DecodedArg::Numeric(v) => Some(*v),
+            DecodedArg::StrVal(_) => None,
         }
     };
 
-    let mut spec_idx = 0usize;
-    for item in &items {
-        if out.is_full() {
+    let mut plan_idx = 0usize;
+    for tok in &tokens {
+        if writer.saturated() {
             break;
         }
-        match item {
-            FmtItem::Literal(s) => out.push_bounded(s),
-            FmtItem::Percent => out.push_bounded("%"),
-            FmtItem::Spec(spec) => {
-                let (w_slot, p_slot, v_slot) = resolved_indices[spec_idx];
-                spec_idx += 1;
-                let width = match spec.width {
-                    Some(ArgCountVal::Inline(w)) => Some((w, false)),
-                    Some(ArgCountVal::Arg(_)) => get_scalar(w_slot).map(dynamic_width),
+        match tok {
+            Token::Raw(t) => writer.write_str(t),
+            Token::LiteralPercent => writer.write_str("%"),
+            Token::Format(dir) => {
+                let (w_slot, p_slot, v_slot) = binding_plan[plan_idx];
+                plan_idx += 1;
+                let w = match dir.min_width {
+                    Some(CountSpec::Const(n)) => Some((n, false)),
+                    Some(CountSpec::FromArg(_)) => numeric_at(w_slot).map(interpret_dynamic_width),
                     None => None,
                 };
-                let precision = match spec.precision {
-                    Some(ArgCountVal::Inline(p)) => Some((p, false)),
-                    Some(ArgCountVal::Arg(_)) => get_scalar(p_slot)
-                        .and_then(dynamic_precision)
-                        .map(|p| (p, false)),
-                    None => None,
-                };
-                let val = if v_slot > 0 && v_slot <= args.len() {
-                    args[v_slot - 1].as_ref()
-                } else {
-                    None
-                };
-                render_spec(&mut out, spec, width, precision, val);
-            }
-        }
-    }
-    out.into_string()
-}
-
-fn dynamic_width(raw: u64) -> (usize, bool) {
-    let signed = raw as i32;
-    if signed < 0 {
-        (
-            signed.unsigned_abs().min(MAX_WIDTH_PREC as u32) as usize,
-            true,
-        )
-    } else {
-        ((signed as usize).min(MAX_WIDTH_PREC), false)
-    }
-}
-
-fn dynamic_precision(raw: u64) -> Option<usize> {
-    let signed = raw as i32;
-    (signed >= 0).then(|| (signed as usize).min(MAX_WIDTH_PREC))
-}
-
-fn resolve_seq_count(
-    val: Option<ArgCountVal>,
-    next: &mut impl FnMut() -> Option<u64>,
-) -> Option<(usize, bool)> {
-    match val? {
-        ArgCountVal::Inline(n) => Some((n, false)),
-        ArgCountVal::Arg(_) => next().map(dynamic_width),
-    }
-}
-
-fn render_spec(
-    out: &mut BoundedOut,
-    spec: &FmtSpec,
-    width_opt: Option<(usize, bool)>,
-    prec_raw: Option<(usize, bool)>,
-    val: Option<&ArgVal>,
-) {
-    if spec.spec == 'n' {
-        return;
-    }
-    let Some(val) = val else {
-        out.push_bounded("<missing>");
-        return;
-    };
-    let (width, dyn_left) = width_opt.unwrap_or((0, false));
-    let left_align = spec.left_align || dyn_left;
-    let precision = prec_raw.and_then(|(p, neg)| (!neg).then_some(p));
-
-    match spec.spec {
-        's' | 'S' => {
-            let text = match val {
-                ArgVal::Str(Some(s)) => s.as_str(),
-                ArgVal::Str(None) => "(null)",
-                ArgVal::Scalar(v) => {
-                    let formatted = format!("<0x{v:x}>");
-                    out.push_padded("", &formatted, width, left_align, false);
-                    return;
-                }
-            };
-            let truncated: String = match precision {
-                Some(p) => text.chars().take(p).collect(),
-                None => text.to_owned(),
-            };
-            out.push_padded("", &truncated, width, left_align, false);
-        }
-        'c' | 'C' => {
-            let ArgVal::Scalar(word) = *val else {
-                return;
-            };
-            let code = if spec.length == LengthMod::Hh {
-                u32::from(word as u8)
-            } else {
-                u32::from(word as u16)
-            };
-            let mut ch_buf = String::new();
-            if code != 0
-                && let Some(ch) = char::from_u32(code)
-            {
-                ch_buf.push(ch);
-            }
-            out.push_padded("", &ch_buf, width, left_align, false);
-        }
-        'd' | 'i' => {
-            let ArgVal::Scalar(word) = *val else {
-                return;
-            };
-            let signed = match spec.length {
-                LengthMod::Ll => word as i64,
-                LengthMod::H => i64::from(word as i16),
-                LengthMod::Hh => i64::from(word as i8),
-                LengthMod::None | LengthMod::L => i64::from(word as i32),
-            };
-            let sign = if signed < 0 {
-                "-"
-            } else if spec.plus {
-                "+"
-            } else if spec.space {
-                " "
-            } else {
-                ""
-            };
-            let mag = signed.unsigned_abs();
-            let digits = format_uint_digits(mag, 10, false, precision);
-            out.push_padded(
-                sign,
-                &digits,
-                width,
-                left_align,
-                spec.zero_pad && precision.is_none(),
-            );
-        }
-        'u' | 'o' | 'x' | 'X' => {
-            let ArgVal::Scalar(word) = *val else {
-                return;
-            };
-            let unsigned = match spec.length {
-                LengthMod::Ll => word,
-                LengthMod::H => u64::from(word as u16),
-                LengthMod::Hh => u64::from(word as u8),
-                LengthMod::None | LengthMod::L => u64::from(word as u32),
-            };
-            let (radix, upper) = match spec.spec {
-                'o' => (8, false),
-                'x' => (16, false),
-                'X' => (16, true),
-                _ => (10, false),
-            };
-            let mut digits = format_uint_digits(unsigned, radix, upper, precision);
-            let prefix = if spec.alt && unsigned != 0 {
-                match spec.spec {
-                    'x' => "0x",
-                    'X' => "0X",
-                    'o' if !digits.starts_with('0') => {
-                        digits.insert(0, '0');
-                        ""
+                let p = match dir.prec {
+                    Some(CountSpec::Const(n)) => Some(n),
+                    Some(CountSpec::FromArg(_)) => {
+                        numeric_at(p_slot).and_then(interpret_dynamic_prec)
                     }
-                    _ => "",
-                }
-            } else if spec.alt && spec.spec == 'o' && precision == Some(0) && unsigned == 0 {
-                "0"
-            } else {
-                ""
-            };
-            out.push_padded(
-                prefix,
-                &digits,
-                width,
-                left_align,
-                spec.zero_pad && precision.is_none(),
-            );
+                    None => None,
+                };
+                let val = v_slot
+                    .checked_sub(1)
+                    .and_then(|i| decoded_slots.get(i))
+                    .and_then(Option::as_ref);
+                emit_directive(&mut writer, dir, w, p, val);
+            }
         }
-        'p' => {
-            let ArgVal::Scalar(word) = *val else {
-                return;
-            };
-            let body = format!("{word:016x}");
-            out.push_padded("0x", &body, width, left_align, spec.zero_pad);
-        }
-        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-            let ArgVal::Scalar(word) = *val else {
-                return;
-            };
-            let f = f64::from_bits(word);
-            let upper = matches!(spec.spec, 'F' | 'E' | 'G');
-            let (prefix, body) = format_float(
-                f, spec.spec, precision, spec.plus, spec.space, spec.alt, upper,
-            );
-            out.push_padded(
-                prefix,
-                &body,
-                width,
-                left_align,
-                spec.zero_pad && f.is_finite(),
-            );
-        }
-        _ => {}
     }
+    writer.finish()
 }
 
-fn format_uint_digits(val: u64, radix: u32, upper: bool, precision: Option<usize>) -> String {
-    if precision == Some(0) && val == 0 {
-        return String::new();
+fn emit_directive(
+    out: &mut CappedString,
+    dir: &Directive,
+    width_info: Option<(usize, bool)>,
+    prec: Option<usize>,
+    arg: Option<&DecodedArg>,
+) {
+    if dir.conv == 'n' {
+        return;
     }
-    let mut raw = match radix {
-        8 => format!("{val:o}"),
-        16 if upper => format!("{val:X}"),
-        16 => format!("{val:x}"),
-        _ => format!("{val}"),
+    let Some(arg) = arg else {
+        out.write_str("<missing>");
+        return;
     };
-    if let Some(p) = precision
-        && raw.len() < p
-    {
-        let pad = p.saturating_sub(raw.len()).min(MAX_WIDTH_PREC);
-        let mut padded = String::with_capacity(pad + raw.len());
-        for _ in 0..pad {
-            padded.push('0');
-        }
-        padded.push_str(&raw);
-        raw = padded;
-    }
-    raw
-}
+    let (width, dyn_left) = width_info.unwrap_or((0, false));
+    let left = dir.align_left || dyn_left;
 
-fn format_float(
-    val: f64,
-    spec: char,
-    precision: Option<usize>,
-    plus: bool,
-    space: bool,
-    alt: bool,
-    upper: bool,
-) -> (&'static str, String) {
-    if val.is_nan() {
-        let s = if upper { "NAN" } else { "nan" };
-        let prefix = if val.is_sign_negative() {
+    if matches!(dir.conv, 's' | 'S') {
+        let text_cow: std::borrow::Cow<'_, str> = match arg {
+            DecodedArg::StrVal(Some(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+            DecodedArg::StrVal(None) => std::borrow::Cow::Borrowed("(null)"),
+            DecodedArg::Numeric(v) => std::borrow::Cow::Owned(format!("<0x{v:x}>")),
+        };
+        // A number given for `%s` prints whole: the precision clips text only.
+        let clipped: String = match prec {
+            Some(limit) if !matches!(arg, DecodedArg::Numeric(_)) => {
+                text_cow.chars().take(limit).collect()
+            }
+            _ => text_cow.into_owned(),
+        };
+        out.write_aligned("", &clipped, width, left, false);
+        return;
+    }
+
+    let DecodedArg::Numeric(raw) = *arg else {
+        return;
+    };
+
+    if matches!(dir.conv, 'c' | 'C') {
+        let cp = if dir.int_width == IntWidth::Byte8 {
+            u32::from(raw as u8)
+        } else {
+            u32::from(raw as u16)
+        };
+        let mut single = String::new();
+        if cp != 0
+            && let Some(ch) = char::from_u32(cp)
+        {
+            single.push(ch);
+        }
+        out.write_aligned("", &single, width, left, false);
+    } else if matches!(dir.conv, 'd' | 'i') {
+        let val = match dir.int_width {
+            IntWidth::Quad64 => raw as i64,
+            IntWidth::Half16 => i64::from(raw as i16),
+            IntWidth::Byte8 => i64::from(raw as i8),
+            IntWidth::Normal32 | IntWidth::Long32 => i64::from(raw as i32),
+        };
+        let sign_prefix = if val < 0 {
             "-"
-        } else if plus {
+        } else if dir.force_sign {
             "+"
-        } else if space {
+        } else if dir.blank_sign {
             " "
         } else {
             ""
         };
-        return (prefix, s.to_owned());
+        let abs_digits = render_unsigned(val.unsigned_abs(), 10, false, prec);
+        out.write_aligned(
+            sign_prefix,
+            &abs_digits,
+            width,
+            left,
+            dir.pad_zero && prec.is_none(),
+        );
+    } else if matches!(dir.conv, 'u' | 'o' | 'x' | 'X') {
+        let val = match dir.int_width {
+            IntWidth::Quad64 => raw,
+            IntWidth::Half16 => u64::from(raw as u16),
+            IntWidth::Byte8 => u64::from(raw as u8),
+            IntWidth::Normal32 | IntWidth::Long32 => u64::from(raw as u32),
+        };
+        let (base, upper) = if dir.conv == 'o' {
+            (8u32, false)
+        } else if dir.conv == 'x' {
+            (16u32, false)
+        } else if dir.conv == 'X' {
+            (16u32, true)
+        } else {
+            (10u32, false)
+        };
+        let mut digits = render_unsigned(val, base, upper, prec);
+        let lead = if dir.alt_form && val != 0 {
+            if dir.conv == 'x' {
+                "0x"
+            } else if dir.conv == 'X' {
+                "0X"
+            } else if dir.conv == 'o' && !digits.starts_with('0') {
+                digits.insert(0usize, '0');
+                ""
+            } else {
+                ""
+            }
+        } else if dir.alt_form && dir.conv == 'o' && prec == Some(0) && val == 0 {
+            "0"
+        } else {
+            ""
+        };
+        out.write_aligned(lead, &digits, width, left, dir.pad_zero && prec.is_none());
+    } else if dir.conv == 'p' {
+        let hex = format!("{raw:016x}");
+        out.write_aligned("0x", &hex, width, left, dir.pad_zero);
+    } else if matches!(dir.conv, 'f' | 'F' | 'e' | 'E' | 'g' | 'G') {
+        let num = f64::from_bits(raw);
+        let upper = matches!(dir.conv, 'F' | 'E' | 'G');
+        let parts = render_float(
+            num,
+            dir.conv,
+            prec,
+            dir.force_sign,
+            dir.blank_sign,
+            dir.alt_form,
+            upper,
+        );
+        out.write_aligned(
+            parts.lead,
+            &parts.body,
+            width,
+            left,
+            dir.pad_zero && num.is_finite(),
+        );
     }
-    let prefix = if val.is_sign_negative() {
+}
+
+fn render_unsigned(val: u64, base: u32, upper: bool, prec: Option<usize>) -> String {
+    if prec == Some(0) && val == 0 {
+        return String::new();
+    }
+    let digits = if base == 8 {
+        format!("{val:o}")
+    } else if base == 16 && upper {
+        format!("{val:X}")
+    } else if base == 16 {
+        format!("{val:x}")
+    } else {
+        format!("{val}")
+    };
+    let Some(min_digits) = prec.filter(|&p| p > digits.len()) else {
+        return digits;
+    };
+    let extra = min_digits.saturating_sub(digits.len()).min(WIDTH_PREC_CAP);
+    let mut padded = String::with_capacity(extra + digits.len());
+    for _ in 0..extra {
+        padded.push_str("0");
+    }
+    padded.push_str(&digits);
+    padded
+}
+
+struct FloatParts {
+    lead: &'static str,
+    body: String,
+}
+
+fn render_float(
+    num: f64,
+    conv: char,
+    prec: Option<usize>,
+    force_sign: bool,
+    blank_sign: bool,
+    alt_form: bool,
+    upper: bool,
+) -> FloatParts {
+    let lead = if num.is_sign_negative() {
         "-"
-    } else if plus {
+    } else if force_sign {
         "+"
-    } else if space {
+    } else if blank_sign {
         " "
     } else {
         ""
     };
-    let mag = val.abs();
-    if mag.is_infinite() {
-        return (prefix, if upper { "INF" } else { "inf" }.to_owned());
+    if num.is_nan() {
+        return FloatParts {
+            lead,
+            body: String::from(if upper { "NAN" } else { "nan" }),
+        };
     }
-
-    let prec = precision.unwrap_or(6).min(32);
-    let mut body = match spec {
-        'f' | 'F' => {
-            if mag >= 1e18 {
-                format_sci(mag, prec, upper, alt)
-            } else {
-                let mut s = format!("{mag:.prec$}");
-                if alt && prec == 0 && !s.contains('.') {
-                    s.push('.');
-                }
-                s
+    let mag = num.abs();
+    if !mag.is_finite() {
+        return FloatParts {
+            lead,
+            body: String::from(if upper { "INF" } else { "inf" }),
+        };
+    }
+    let p = prec.unwrap_or(6).min(32);
+    let mut rendered = if matches!(conv, 'f' | 'F') {
+        if mag >= 1.0e18 {
+            render_exponent(mag, p, upper, alt_form)
+        } else {
+            let mut txt = format!("{mag:.p$}");
+            if alt_form && p == 0 && !txt.contains('.') {
+                txt.push_str(".");
             }
+            txt
         }
-        'e' | 'E' => format_sci(mag, prec, upper, alt),
-        _ => {
-            // %g / %G: significant digits = prec.max(1).
-            let sig = prec.max(1);
-            let exp = if mag == 0.0 {
-                0
-            } else {
-                mag.log10().floor() as i32
-            };
-            if exp < -4 || exp >= sig as i32 {
-                let mut s = format_sci(mag, sig - 1, upper, alt);
-                if !alt {
-                    trim_sci_zeros(&mut s);
-                }
-                s
-            } else {
-                let frac_prec = ((sig as i32) - 1 - exp).max(0) as usize;
-                let mut s = format!("{mag:.frac_prec$}");
-                if !alt && s.contains('.') {
-                    while s.ends_with('0') {
-                        s.pop();
-                    }
-                    if s.ends_with('.') {
-                        s.pop();
-                    }
-                } else if alt && !s.contains('.') {
-                    s.push('.');
-                }
-                s
+    } else if matches!(conv, 'e' | 'E') {
+        render_exponent(mag, p, upper, alt_form)
+    } else {
+        let sig = p.max(1);
+        // Zero (and anything not above it) has no decimal exponent of its own.
+        let exp = (mag > 0.0).then(|| mag.log10().floor() as i32).unwrap_or(0);
+        if exp < -4i32 || exp >= sig as i32 {
+            let mut txt = render_exponent(mag, sig - 1, upper, alt_form);
+            if !alt_form {
+                strip_sci_trailing_zeros(&mut txt);
             }
+            txt
+        } else {
+            let frac = ((sig as i32) - 1 - exp).max(0) as usize;
+            let mut txt = format!("{mag:.frac$}");
+            if !alt_form && txt.contains('.') {
+                let trimmed = txt.trim_end_matches('0').trim_end_matches('.');
+                txt.truncate(trimmed.len());
+            } else if alt_form && !txt.contains('.') {
+                txt.push_str(".");
+            }
+            txt
         }
     };
-    if body.len() > MAX_OUTPUT_CHARS {
-        let end = body
-            .char_indices()
-            .nth(MAX_OUTPUT_CHARS)
-            .map_or(body.len(), |(idx, _)| idx);
-        body.truncate(end);
+    if rendered.len() > pix_wire::OUTPUT_CHAR_LIMIT {
+        if let Some((cut, _)) = rendered.char_indices().nth(pix_wire::OUTPUT_CHAR_LIMIT) {
+            rendered.truncate(cut);
+        }
     }
-    (prefix, body)
+    FloatParts {
+        lead,
+        body: rendered,
+    }
 }
 
-fn format_sci(mag: f64, prec: usize, upper: bool, alt: bool) -> String {
-    let mut s = if upper {
+fn render_exponent(mag: f64, prec: usize, upper: bool, alt_form: bool) -> String {
+    let raw = if upper {
         format!("{mag:.prec$E}")
     } else {
         format!("{mag:.prec$e}")
     };
-    // Rust emits e.g. `1.23e4` / `1.23e-4`; normalize exponent to `e+04` / `e-04`.
-    if let Some(pos) = s.rfind(['e', 'E']) {
-        let exp_char = if upper { 'E' } else { 'e' };
-        let exp_str = &s[pos + 1..];
-        let (sign, digits) = if let Some(rest) = exp_str.strip_prefix('-') {
-            ('-', rest)
-        } else {
-            ('+', exp_str.strip_prefix('+').unwrap_or(exp_str))
-        };
-        let mut mantissa = s[..pos].to_owned();
-        if alt && prec == 0 && !mantissa.contains('.') {
-            mantissa.push('.');
-        }
-        let exp_val: u32 = digits.parse().unwrap_or(0);
-        s.clear();
-        let _ = write!(s, "{mantissa}{exp_char}{sign}{exp_val:02}");
+    let Some(split_pos) = raw.rfind(['e', 'E']) else {
+        return raw;
+    };
+    let mut mantissa = raw[..split_pos].to_owned();
+    if alt_form && prec == 0 && !mantissa.contains('.') {
+        mantissa.push_str(".");
     }
-    s
+    let exp_slice = &raw[split_pos + 1..];
+    let (sign_ch, digit_str) = match exp_slice.strip_prefix('-') {
+        Some(rest) => ('-', rest),
+        None => ('+', exp_slice.strip_prefix('+').unwrap_or(exp_slice)),
+    };
+    let exp_num: u32 = digit_str.parse().unwrap_or(0);
+    let marker = if upper { 'E' } else { 'e' };
+    let mut out = String::with_capacity(mantissa.len() + 6);
+    let _ = fmt::Write::write_fmt(
+        &mut out,
+        format_args!("{mantissa}{marker}{sign_ch}{exp_num:02}"),
+    );
+    out
 }
 
-fn trim_sci_zeros(s: &mut String) {
-    if let Some(pos) = s.rfind(['e', 'E']) {
-        let tail = s[pos..].to_owned();
-        let mut head = s[..pos].to_owned();
-        if head.contains('.') {
-            while head.ends_with('0') {
-                head.pop();
-            }
-            if head.ends_with('.') {
-                head.pop();
-            }
-        }
-        s.clear();
-        s.push_str(&head);
-        s.push_str(&tail);
-    }
+fn strip_sci_trailing_zeros(buf: &mut String) {
+    let Some(exp_pos) = buf.rfind(['e', 'E']) else {
+        return;
+    };
+    let suffix = buf[exp_pos..].to_owned();
+    let trimmed = if buf[..exp_pos].contains('.') {
+        buf[..exp_pos].trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &buf[..exp_pos]
+    };
+    let rebuilt = format!("{trimmed}{suffix}");
+    *buf = rebuilt;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{pix_wire, render_pix_format};
+    use std::fmt::Write;
 
     #[test]
-    fn bounded_output_counts_multibyte_chars_accurately_across_items() {
-        // Multi-byte UTF-8 characters (`é` = 2 bytes, `日` = 3 bytes) across
-        // repeated literal and formatted segments stay capped at MAX_OUTPUT_CHARS.
-        let chunk = "é日a"; // 3 chars, 6 bytes
-        let mut fmt = String::new();
-        let mut args = Vec::new();
-        for i in 0..40 {
-            let _ = write!(fmt, "{chunk}%020d");
-            args.extend_from_slice(&(i as u64).to_le_bytes());
+    fn utf8_multibyte_char_cap_is_exact() {
+        let mut pattern = String::new();
+        let mut raw = Vec::new();
+        for n in 0..40u64 {
+            let _ = write!(pattern, "é日a%020d");
+            raw.extend_from_slice(&n.to_le_bytes());
         }
-        // Pad format to exceed MAX_OUTPUT_CHARS (1024 chars).
-        while fmt.chars().count() < MAX_OUTPUT_CHARS + 200 {
-            fmt.push('日');
+        while pattern.chars().count() < pix_wire::OUTPUT_CHAR_LIMIT + 128 {
+            pattern.push_str("日");
         }
-        let qwords = args.len() / 8;
-        let rendered = format_pix_string(&fmt, &args, 0, qwords, args.len());
-        assert_eq!(rendered.chars().count(), MAX_OUTPUT_CHARS);
+        let mut cursor = pix_wire::BlobCursor::new(&raw, raw.len());
+        let out = render_pix_format(&pattern, &mut cursor);
+        assert_eq!(out.chars().count(), pix_wire::OUTPUT_CHAR_LIMIT);
+    }
+
+    /// A slot read as a number and also named by `%s` prints as `<0x..>`
+    /// whole; the precision does not clip it.
+    #[test]
+    fn numeric_slot_under_precise_s_is_not_clipped() {
+        let raw = 42u64.to_le_bytes();
+        let mut cursor = pix_wire::BlobCursor::new(&raw, raw.len());
+        assert_eq!(render_pix_format("%1$.3s %1$d", &mut cursor), "<0x2a> 42");
     }
 }

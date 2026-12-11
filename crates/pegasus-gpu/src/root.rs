@@ -76,8 +76,8 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
 fn without_console_flags(desc: Desc) -> Desc {
     if desc.flags & CONSOLE_FLAGS != 0 {
         tracing::debug!(
-            flags = format_args!("{:#x}", desc.flags),
-            "root signature: the console's flags dropped"
+            raw_flags = format_args!("{:#x}", desc.flags),
+            "stripping console-only root signature flags"
         );
     }
     Desc {
@@ -99,7 +99,7 @@ pub extern "system" fn serialize(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("root signatures: no host d3d12.dll to serialize them");
+        tracing::warn!("D3D12SerializeRootSignature unavailable from System32 d3d12.dll");
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.
@@ -125,7 +125,7 @@ pub extern "system" fn serialize_versioned(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("root signatures: no host d3d12.dll to serialize them");
+        tracing::warn!("D3D12SerializeVersionedRootSignature unavailable from System32 d3d12.dll");
         return E_NOTIMPL;
     };
     let desc = VersionedDesc {
@@ -154,7 +154,7 @@ pub extern "system" fn create_deserializer(
     }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
-        tracing::warn!("root signatures: no host d3d12.dll to deserialize them");
+        tracing::warn!("D3D12CreateRootSignatureDeserializer unavailable from System32 d3d12.dll");
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.
@@ -182,7 +182,7 @@ pub(crate) extern "system" fn create(
     }
     // SAFETY: the title passes `size` bytes.
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
-    tracing::debug!(size, "root signature: created");
+    tracing::debug!(blob_bytes = size, "root signature object created");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
         blob,

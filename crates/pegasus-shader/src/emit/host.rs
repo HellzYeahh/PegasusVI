@@ -1,6 +1,8 @@
-//! Host D3D12 checks for emitted shaders: pipeline creation.
+//! D3D12 host pipeline verification harness for emitted DXIL modules.
 
 use std::ffi::CString;
+#[cfg(test)]
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -16,10 +18,10 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
-/// Serialises GPU/WARP shader tests across modules (concurrent WARP devices
-/// can crash the test process).
+/// Global lock guarding WARP/GPU device instantiation during unit tests so
+/// parallel test threads do not race inside the software rasterizer.
 #[cfg(test)]
-pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -67,8 +69,8 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
-    /// The default adapter, or WARP with `PEGASUS_WARP=1`.
-    pub fn new() -> Result<Self, String> {
+    /// Creates a D3D12 device on the primary hardware adapter (or WARP when `PEGASUS_WARP=1`).
+    pub fn new() -> Result<Host, String> {
         let warp = crate::env_var("PEGASUS_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -90,15 +92,15 @@ impl Host {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                // A machine without a graphics card gives the software
-                // adapter as its default device: that is no hardware
-                // device, and is refused as where there is none.
+                // Reject headless machines where the default D3D12 adapter falls back to software/WARP.
                 if let Some(made) = &device {
                     let factory: IDXGIFactory4 =
                         CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                    if let Ok(adapter) =
+                        factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                         && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                        && (desc.Flags & 2 != 0
+                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
                     {
                         return Err("the default device is the software adapter".to_owned());
                     }
@@ -117,7 +119,7 @@ impl Host {
                 .map_err(err)?;
             if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
                 return Err(format!(
-                    "the device supports SM {:#x} only",
+                    "adapter shader model {:#x} is below required SM 6.6",
                     sm.HighestShaderModel.0
                 ));
             }
@@ -233,8 +235,7 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
-            Ok(root)
+            self.device.CreateRootSignature(0, bytes).map_err(err)
         }
     }
 
@@ -262,7 +263,7 @@ impl Host {
             },
             ..Default::default()
         };
-        let _zone = pegasus_tracy::zone!("pipeline: create (compute)");
+        let _span = pegasus_tracy::zone!("pegasus::host::create_compute_pso");
         // SAFETY: the description points at live data.
         unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
     }
@@ -284,7 +285,10 @@ impl Host {
                 let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
                 if queue.GetMessage(i, Some(message), &mut len).is_ok() {
                     let m = &*message;
-                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                    let bytes = std::slice::from_raw_parts(
+                        m.pDescription,
+                        m.DescriptionByteLength.saturating_sub(1),
+                    );
                     text.push_str(" | ");
                     text.push_str(&String::from_utf8_lossy(bytes));
                 }
@@ -381,7 +385,7 @@ impl Host {
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             desc.DepthStencilState.StencilEnable = true.into();
         }
-        let _zone = pegasus_tracy::zone!("pipeline: create (graphics)");
+        let _span = pegasus_tracy::zone!("pegasus::host::create_graphics_pso");
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
         pso.map_err(err)
@@ -493,7 +497,7 @@ impl Host {
             pPipelineStateSubobjectStream: (&raw mut stream).cast(),
         };
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
-        let _zone = pegasus_tracy::zone!("pipeline: create (mesh)");
+        let _span = pegasus_tracy::zone!("pegasus::host::create_mesh_pso");
         // SAFETY: the stream points at live data and outlives the call.
         unsafe { device.CreatePipelineState(&desc) }.map_err(err)
     }
@@ -590,10 +594,10 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
-        half_views: Vec::new(),
-        half_accesses: 0,
-        lds_meetings: [0; 2],
-        constant_reads: Vec::new(),
-        slot_views: Vec::new(),
+        half_views: Vec::default(),
+        half_accesses: 0u32,
+        lds_meetings: [0u32; 2],
+        constant_reads: Vec::default(),
+        slot_views: Vec::default(),
     }
 }

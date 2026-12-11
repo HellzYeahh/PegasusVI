@@ -165,23 +165,21 @@ pub struct NativeProgram {
 }
 
 impl NativeProgram {
-    /// The code with each render target's export patched for its full
-    /// 32-bit format, so exports carry the shader's values unconverted (as
-    /// the console does at pipeline creation for that format). A program
-    /// with a rule of its own that replaces code gets that code here too,
-    /// on the hosts the rule is for ([`crate::emit::by_hash`]).
+    /// Returns machine code with per-hash host overrides ([`crate::emit::by_hash`])
+    /// and full 32-bit render-target export patches applied in sequence.
     pub fn patched_code(&self) -> Vec<u8> {
-        let mut code = self.code.clone();
-        crate::emit::by_hash::replace_code(&mut code);
+        let mut patched = self.code.clone();
+        crate::emit::by_hash::replace_code(&mut patched);
         if let StageIo::Ps { patches, .. } = &self.io {
-            for p in patches {
-                let at = p.offset as usize * 4;
-                for (i, word) in p.code.iter().enumerate() {
-                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+            for patch in patches {
+                let base = patch.offset as usize * 4;
+                for (idx, word) in patch.code.iter().enumerate() {
+                    let dst = base + idx * 4;
+                    patched[dst..dst + 4].copy_from_slice(&word.to_le_bytes());
                 }
             }
         }
-        code
+        patched
     }
 }
 
@@ -414,7 +412,7 @@ pub struct UsedResource {
 
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
-    let _zone = pegasus_tracy::zone!("shader: decode");
+    let _span = pegasus_tracy::zone!("pegasus::shader::native_decode");
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
     }

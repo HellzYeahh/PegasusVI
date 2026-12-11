@@ -1,136 +1,274 @@
-//! Detile/tile timing through the public API only, so the same file builds
-//! against `main` and against #1716. Each case is timed `REPEATS` times and
-//! reported as median (p10-p90) per pass; a pass is `iters` copies of every
-//! selected mip.
+//! Throughput microbenchmarks for RDNA2/GFX10.3 texture tiling and detiling.
 //!
-//! cargo test --release -p pegasus-formats --test detile_bench -- --ignored --nocapture
+//! Run with:
+//! `cargo test --release -p pegasus-formats --test detile_bench -- --ignored --nocapture`
 
-use std::hint::black_box;
+use std::hint;
 use std::time::Instant;
 
-use pegasus_formats::texture::{Desc, Dimension, Layout, Swizzle};
+use pegasus_formats::texture::{Desc as SurfaceDesc, Dimension, Layout, Swizzle};
 
-const REPEATS: usize = 15;
+const SAMPLE_PASSES: usize = 15;
 
-fn desc([width, height]: [u32; 2], mips: u32, element_bytes: u32, block: u32, swizzle: Swizzle) -> Desc {
-    Desc { dimension: Dimension::Tex2d, width, height, depth: 1, mips, element_bytes, block, samples: 1, swizzle }
-}
-
-fn fill(buf: &mut [u8]) {
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
-    for b in buf.iter_mut() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *b = x as u8;
-    }
-}
-
-/// Which mips a case copies.
 #[derive(Clone, Copy)]
-enum Mips {
-    First,
-    All,
-    /// Mips no wider than this many elements: the small end of the chain,
-    /// where the mip tail is.
-    AtMost(u32),
+enum MipSelection {
+    BaseOnly,
+    FullChain,
+    MaxWidth(u32),
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+struct BenchCase {
+    title: &'static str,
+    surface: SurfaceDesc,
+    selection: MipSelection,
+    batch_iters: usize,
+}
+
+fn tex2d(
+    width: u32,
+    height: u32,
+    mips: u32,
+    bpe: u32,
+    block: u32,
+    swizzle: Swizzle,
+) -> SurfaceDesc {
+    SurfaceDesc {
+        dimension: Dimension::Tex2d,
+        width,
+        height,
+        depth: 1,
+        mips,
+        element_bytes: bpe,
+        block,
+        samples: 1,
+        swizzle,
+    }
+}
+
+fn populate_pseudorandom(dst: &mut [u8], seed: u64) {
+    let mut prng = seed;
+    for chunk in dst.chunks_mut(8) {
+        prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let word_bytes = (z ^ (z >> 31)).to_le_bytes();
+        chunk.copy_from_slice(&word_bytes[..chunk.len()]);
+    }
+}
+
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    let idx = ((sorted.len().saturating_sub(1)) as f64 * q).round() as usize;
+    sorted[idx]
+}
+
+fn format_quantiles(mut samples: [f64; SAMPLE_PASSES]) -> String {
+    samples.sort_by(f64::total_cmp);
+    format!(
+        "{:9.2} ({:.2}-{:.2})",
+        quantile(&samples, 0.5),
+        quantile(&samples, 0.1),
+        quantile(&samples, 0.9)
+    )
 }
 
 #[test]
 #[ignore = "benchmark"]
-fn detile_tile_medians() {
-    let cases: &[(&str, Desc, Mips, usize)] = &[
-        ("4K BC7 64KB_S mip0", desc([4096, 4096], 1, 16, 4, Swizzle::SW_64KB_S), Mips::First, 8),
-        ("4K BC1 64KB_S mip0", desc([4096, 4096], 1, 8, 4, Swizzle::SW_64KB_S), Mips::First, 16),
-        ("2K RGBA8 64KB_S mip0", desc([2048, 2048], 1, 4, 1, Swizzle::SW_64KB_S), Mips::First, 8),
-        ("2K R8 64KB_S mip0", desc([2048, 2048], 1, 1, 1, Swizzle::SW_64KB_S), Mips::First, 16),
-        ("2K RGBA8 64KB_D mip0", desc([2048, 2048], 1, 4, 1, Swizzle::SW_64KB_D), Mips::First, 8),
-        ("1K BC7 4KB_S mip0", desc([1024, 1024], 1, 16, 4, Swizzle::SW_4KB_S), Mips::First, 64),
-        ("4K BC7 64KB_S all 13 mips", desc([4096, 4096], 13, 16, 4, Swizzle::SW_64KB_S), Mips::All, 8),
-        ("2K RGBA8 64KB_S all 12 mips", desc([2048, 2048], 12, 4, 1, Swizzle::SW_64KB_S), Mips::All, 8),
-        ("4K BC7 64KB_S mips <=64 wide", desc([4096, 4096], 13, 16, 4, Swizzle::SW_64KB_S), Mips::AtMost(64), 2000),
-        ("2K RGBA8 64KB_S mips <=128 wide", desc([2048, 2048], 12, 4, 1, Swizzle::SW_64KB_S), Mips::AtMost(128), 2000),
-        ("256 RGBA8 64KB_S all 9 mips", desc([256, 256], 9, 4, 1, Swizzle::SW_64KB_S), Mips::All, 2000),
-        ("256 BC7 4KB_S all 7 mips", desc([256, 256], 7, 16, 4, Swizzle::SW_4KB_S), Mips::All, 2000),
+fn bench_detile_and_tile_medians() {
+    let suite = [
+        BenchCase {
+            title: "4K BC7 64KB_S mip0",
+            surface: tex2d(4096, 4096, 1, 16, 4, Swizzle::SW_64KB_S),
+            selection: MipSelection::BaseOnly,
+            batch_iters: 8,
+        },
+        BenchCase {
+            title: "4K BC1 64KB_S mip0",
+            surface: tex2d(4096, 4096, 1, 8, 4, Swizzle::SW_64KB_S),
+            selection: MipSelection::BaseOnly,
+            batch_iters: 16,
+        },
+        BenchCase {
+            title: "2K RGBA8 64KB_S mip0",
+            surface: tex2d(2048, 2048, 1, 4, 1, Swizzle::SW_64KB_S),
+            selection: MipSelection::BaseOnly,
+            batch_iters: 8,
+        },
+        BenchCase {
+            title: "2K R8 64KB_S mip0",
+            surface: tex2d(2048, 2048, 1, 1, 1, Swizzle::SW_64KB_S),
+            selection: MipSelection::BaseOnly,
+            batch_iters: 16,
+        },
+        BenchCase {
+            title: "2K RGBA8 64KB_D mip0",
+            surface: tex2d(2048, 2048, 1, 4, 1, Swizzle::SW_64KB_D),
+            selection: MipSelection::BaseOnly,
+            batch_iters: 8,
+        },
+        BenchCase {
+            title: "1K BC7 4KB_S mip0",
+            surface: tex2d(1024, 1024, 1, 16, 4, Swizzle::SW_4KB_S),
+            selection: MipSelection::BaseOnly,
+            batch_iters: 64,
+        },
+        BenchCase {
+            title: "4K BC7 64KB_S all 13 mips",
+            surface: tex2d(4096, 4096, 13, 16, 4, Swizzle::SW_64KB_S),
+            selection: MipSelection::FullChain,
+            batch_iters: 8,
+        },
+        BenchCase {
+            title: "2K RGBA8 64KB_S all 12 mips",
+            surface: tex2d(2048, 2048, 12, 4, 1, Swizzle::SW_64KB_S),
+            selection: MipSelection::FullChain,
+            batch_iters: 8,
+        },
+        BenchCase {
+            title: "4K BC7 64KB_S mips <=64 wide",
+            surface: tex2d(4096, 4096, 13, 16, 4, Swizzle::SW_64KB_S),
+            selection: MipSelection::MaxWidth(64),
+            batch_iters: 2000,
+        },
+        BenchCase {
+            title: "2K RGBA8 64KB_S mips <=128 wide",
+            surface: tex2d(2048, 2048, 12, 4, 1, Swizzle::SW_64KB_S),
+            selection: MipSelection::MaxWidth(128),
+            batch_iters: 2000,
+        },
+        BenchCase {
+            title: "256 RGBA8 64KB_S all 9 mips",
+            surface: tex2d(256, 256, 9, 4, 1, Swizzle::SW_64KB_S),
+            selection: MipSelection::FullChain,
+            batch_iters: 2000,
+        },
+        BenchCase {
+            title: "256 BC7 4KB_S all 7 mips",
+            surface: tex2d(256, 256, 7, 16, 4, Swizzle::SW_4KB_S),
+            selection: MipSelection::FullChain,
+            batch_iters: 2000,
+        },
     ];
-    eprintln!("{:<34} {:>28} {:>28}", "case", "detile us/pass med (p10-p90)", "tile us/pass med (p10-p90)");
-    for &(label, d, which, iters) in cases {
-        let layout = Layout::new(&d).unwrap();
-        let mut tiled = vec![0u8; layout.size as usize];
-        fill(&mut tiled);
-        // One linear buffer per selected mip, 256-byte row pitch.
-        let mut mips: Vec<(u32, usize, usize, Vec<u8>)> = Vec::new();
-        for (i, m) in layout.mips.iter().enumerate() {
-            let keep = match which {
-                Mips::First => i == 0,
-                Mips::All => true,
-                Mips::AtMost(w) => m.width <= w,
+
+    eprintln!(
+        "{:<34} {:>28} {:>28}",
+        "workload", "detile us med (p10-p90)", "tile us med (p10-p90)"
+    );
+    for case in &suite {
+        let geom = Layout::new(&case.surface).expect("benchmark layout");
+        let mut swizzled = vec![0u8; geom.size as usize];
+        populate_pseudorandom(&mut swizzled, 0xA5A5_1234_5678_9ABC);
+
+        let mut staging: Vec<(u32, usize, usize, Vec<u8>)> = Vec::new();
+        for (mip_idx, mip_info) in geom.mips.iter().enumerate() {
+            let include = match case.selection {
+                MipSelection::BaseOnly => mip_idx == 0,
+                MipSelection::FullChain => true,
+                MipSelection::MaxWidth(cap) => mip_info.width <= cap,
             };
-            if !keep {
-                continue;
+            if include {
+                let stride = (mip_info.width as usize * case.surface.element_bytes as usize)
+                    .next_multiple_of(256);
+                let slice_bytes = stride * mip_info.height as usize;
+                staging.push((mip_idx as u32, stride, slice_bytes, vec![0u8; slice_bytes]));
             }
-            let row_pitch = (m.width as usize * d.element_bytes as usize).next_multiple_of(256);
-            let depth_pitch = row_pitch * m.height as usize;
-            mips.push((i as u32, row_pitch, depth_pitch, vec![0u8; depth_pitch]));
         }
-        assert!(!mips.is_empty(), "{label}: no mips selected");
-        let mut times = [[0f64; REPEATS]; 2];
-        for r in 0..REPEATS {
-            let t = Instant::now();
-            for _ in 0..iters {
-                for (mip, row_pitch, depth_pitch, linear) in mips.iter_mut() {
-                    layout.detile(black_box(&tiled), *mip, 0, black_box(linear), *row_pitch, *depth_pitch).unwrap();
+        assert!(!staging.is_empty(), "case {} selected 0 mips", case.title);
+
+        let mut detile_us = [0.0f64; SAMPLE_PASSES];
+        let mut tile_us = [0.0f64; SAMPLE_PASSES];
+        for pass in 0..SAMPLE_PASSES {
+            let start = Instant::now();
+            for _ in 0..case.batch_iters {
+                for (level, stride, slice_bytes, dst_buf) in &mut staging {
+                    geom.detile(
+                        hint::black_box(&swizzled),
+                        *level,
+                        0,
+                        hint::black_box(dst_buf),
+                        *stride,
+                        *slice_bytes,
+                    )
+                    .unwrap();
                 }
             }
-            times[0][r] = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
-            let t = Instant::now();
-            for _ in 0..iters {
-                for (mip, row_pitch, depth_pitch, linear) in mips.iter() {
-                    layout.tile(black_box(&mut tiled), *mip, 0, black_box(linear), *row_pitch, *depth_pitch).unwrap();
+            detile_us[pass] = start.elapsed().as_secs_f64() * 1e6 / case.batch_iters as f64;
+
+            let start = Instant::now();
+            for _ in 0..case.batch_iters {
+                for (level, stride, slice_bytes, src_buf) in &staging {
+                    geom.tile(
+                        hint::black_box(&mut swizzled),
+                        *level,
+                        0,
+                        hint::black_box(src_buf),
+                        *stride,
+                        *slice_bytes,
+                    )
+                    .unwrap();
                 }
             }
-            times[1][r] = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            tile_us[pass] = start.elapsed().as_secs_f64() * 1e6 / case.batch_iters as f64;
         }
-        let [d_us, t_us] = times.map(|mut v| {
-            v.sort_by(f64::total_cmp);
-            format!("{:9.2} ({:.2}-{:.2})", percentile(&v, 0.5), percentile(&v, 0.1), percentile(&v, 0.9))
-        });
-        eprintln!("{label:<34} {d_us:>28} {t_us:>28}");
+        eprintln!(
+            "{:<34} {:>28} {:>28}",
+            case.title,
+            format_quantiles(detile_us),
+            format_quantiles(tile_us)
+        );
     }
 }
 
 #[test]
 #[ignore = "benchmark"]
-fn detile_per_mip() {
-    for (label, d) in [
-        ("2K RGBA8 64KB_S", desc([2048, 2048], 12, 4, 1, Swizzle::SW_64KB_S)),
-        ("4K BC7 64KB_S", desc([4096, 4096], 13, 16, 4, Swizzle::SW_64KB_S)),
-    ] {
-        let layout = Layout::new(&d).unwrap();
-        let mut tiled = vec![0u8; layout.size as usize];
-        fill(&mut tiled);
-        for (i, m) in layout.mips.iter().enumerate() {
-            if m.width > 256 {
+fn bench_detile_per_mip_latency() {
+    let profiles = [
+        (
+            "2K RGBA8 64KB_S",
+            tex2d(2048, 2048, 12, 4, 1, Swizzle::SW_64KB_S),
+        ),
+        (
+            "4K BC7 64KB_S",
+            tex2d(4096, 4096, 13, 16, 4, Swizzle::SW_64KB_S),
+        ),
+    ];
+    for (name, surface) in profiles {
+        let geom = Layout::new(&surface).expect("valid surface");
+        let mut swizzled = vec![0u8; geom.size as usize];
+        populate_pseudorandom(&mut swizzled, 0xCAFE_BABE_1337_0001);
+
+        for (level, mip_info) in geom.mips.iter().enumerate() {
+            if mip_info.width > 256 {
                 continue;
             }
-            let row_pitch = (m.width as usize * d.element_bytes as usize).next_multiple_of(256);
-            let depth_pitch = row_pitch * m.height as usize;
-            let mut linear = vec![0u8; depth_pitch];
-            let iters = 20_000;
-            let mut v = [0f64; REPEATS];
-            for r in v.iter_mut() {
-                let t = Instant::now();
-                for _ in 0..iters {
-                    layout.detile(black_box(&tiled), i as u32, 0, black_box(&mut linear), row_pitch, depth_pitch).unwrap();
+            let stride =
+                (mip_info.width as usize * surface.element_bytes as usize).next_multiple_of(256);
+            let slice_bytes = stride * mip_info.height as usize;
+            let mut linear_out = vec![0u8; slice_bytes];
+            let reps = 20_000usize;
+            let mut ns_samples = [0.0f64; SAMPLE_PASSES];
+            for sample in &mut ns_samples {
+                let start = Instant::now();
+                for _ in 0..reps {
+                    geom.detile(
+                        hint::black_box(&swizzled),
+                        level as u32,
+                        0,
+                        hint::black_box(&mut linear_out),
+                        stride,
+                        slice_bytes,
+                    )
+                    .unwrap();
                 }
-                *r = t.elapsed().as_secs_f64() * 1e9 / iters as f64;
+                *sample = start.elapsed().as_secs_f64() * 1e9 / reps as f64;
             }
-            v.sort_by(f64::total_cmp);
-            eprintln!("{label} mip {i:2} {:4}x{:<4} detile {:8.1} ns", m.width, m.height, percentile(&v, 0.5));
+            ns_samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name} mip {level:2} {:4}x{:<4} detile {:8.1} ns",
+                mip_info.width,
+                mip_info.height,
+                quantile(&ns_samples, 0.5)
+            );
         }
     }
 }

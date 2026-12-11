@@ -58,13 +58,11 @@ pub struct Part<'a> {
 pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
-    /// The header's total size, checked against the data: the container is
-    /// exactly this many bytes, whatever follows it.
-    pub size: usize,
+    /// Validated byte length declared in the DXBC header.
+    pub size: usize, // exact container span in bytes
     pub parts: Vec<Part<'a>>,
-    /// The container's bytes (`size` of them): what the hash a program is known by is taken
-    /// of.
-    pub raw: &'a [u8],
+    /// Exact container byte slice (`&input[..size]`) used for shader hashing.
+    pub raw: &'a [u8], // header-bounded DXBC slice
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -77,27 +75,27 @@ impl<'a> Container<'a> {
         }
         let digest = data[4..20].try_into().expect("16 bytes");
         let version = (u16_at(data, 0x14)?, u16_at(data, 0x16)?);
-        let total = u32_at(data, 0x18)? as usize;
-        if total > data.len() || total < HEADER_SIZE {
+        let size = u32_at(data, 0x18)? as usize;
+        if size > data.len() || size < HEADER_SIZE {
             return Err(ShaderError::Malformed("container size disagrees with data"));
         }
-        let data = &data[..total];
-        let count = u32_at(data, 0x1C)? as usize;
+        let raw = &data[..size];
+        let count = u32_at(raw, 0x1C)? as usize;
         if count > MAX_PARTS {
             return Err(ShaderError::Malformed("implausible part count"));
         }
         let mut parts = Vec::with_capacity(count);
         for i in 0..count {
-            let offset = u32_at(data, HEADER_SIZE + 4 * i)? as usize;
+            let offset = u32_at(raw, HEADER_SIZE + 4 * i)? as usize;
             let fourcc = FourCC(
-                data.get(offset..offset + 4)
+                raw.get(offset..offset + 4)
                     .ok_or(ShaderError::Malformed("part header out of bounds"))?
                     .try_into()
                     .expect("4 bytes"),
             );
-            let size = u32_at(data, offset + 4)? as usize;
-            let body = data
-                .get(offset + 8..offset + 8 + size)
+            let part_len = u32_at(raw, offset + 4)? as usize;
+            let body = raw
+                .get(offset + 8..offset + 8 + part_len)
                 .ok_or(ShaderError::Malformed("part data out of bounds"))?;
             parts.push(Part {
                 fourcc,
@@ -108,9 +106,9 @@ impl<'a> Container<'a> {
         Ok(Container {
             digest,
             version,
-            size: total,
+            size,
             parts,
-            raw: data,
+            raw,
         })
     }
 

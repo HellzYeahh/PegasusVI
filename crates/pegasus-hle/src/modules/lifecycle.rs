@@ -1,8 +1,8 @@
 //! The title's life cycle. A console title is never told it is closing:
 //! quitting it or launching a new game first suspends it (its suspend
 //! routines run, and it has a second to save) and then ends the process.
-//! Closing the title's window does the same here; a new launch then starts
-//! `larp` again, which waits for this process to be gone.
+//! Closing the title's window does the same here; a relaunch spawns a new
+//! `pegasus` instance that waits for this process to exit cleanly.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -124,7 +124,13 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
-    tracing::debug!(width, height, to = ?fitted, "title window: fitted to the screen");
+    tracing::debug!(
+        requested_w = width,
+        requested_h = height,
+        fitted_w = fitted.0,
+        fitted_h = fitted.1,
+        "clamped oversized title window to desktop work area"
+    );
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
@@ -152,7 +158,8 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
-        pegasus_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        let handler = super::gameinput::mouse::handle_window_message;
+        pegasus_gpu::on_presenter_message(Some(handler));
     }
     if hwnd.is_null() {
         return;
@@ -188,13 +195,12 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // Alt+Enter is the layer's (a console title has no such key): the
-    // window the picture is shown in becomes a borderless one over its
-    // monitor, or goes back.
+    // Forward theme changes and host Alt+Enter borderless fullscreen toggles.
     if message == wm::WM_SETTINGCHANGE {
         super::theme::apply_for_setting(hwnd, lparam);
     }
-    if pegasus_gpu::alt_enter(hwnd, message, wparam, lparam) {
+    let toggled_fullscreen = pegasus_gpu::alt_enter(hwnd, message, wparam, lparam);
+    if toggled_fullscreen {
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
@@ -219,13 +225,17 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     let suspend = routines().clone();
-    tracing::info!(routines = suspend.len(), "title: suspending ({why})");
+    tracing::info!(
+        reason = why,
+        callbacks = suspend.len(),
+        "initiating title suspend sequence"
+    );
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
+    let finish = move |outcome: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("title: ending ({how})");
+        tracing::info!(outcome, "terminating title process");
         if let Some(then) = then.take() {
             then();
         }
@@ -236,20 +246,19 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         pegasus_tracy::thread_name("pegasus: title suspend routines");
-        super::placement::title_thread();
+        crate::modules::placement::pin_title_thread();
         for (_, routine, context) in suspend {
             routine(1, context as *mut c_void);
         }
-        finish("suspended");
+        finish("suspend callbacks finished");
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
+        late("suspend deadline elapsed");
     });
 }
 
-/// Set in the environment of a relaunched `larp`: an inherited handle
-/// of the process it replaces.
+/// Environment variable carrying an inheritable handle to the exiting `pegasus` process.
 const RELAUNCHED_FROM: &str = "PEGASUS_RELAUNCHED_FROM";
 
 /// Attaches an inheritable duplicate handle of the current process in `PEGASUS_RELAUNCHED_FROM`
@@ -274,8 +283,8 @@ pub(crate) fn pass_relaunch_handle(command: &mut std::process::Command) {
     }
 }
 
-/// Starts `larp` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
+/// Spawns a replacement `pegasus` process with `args` after suspend completes; the
+/// new process waits for this process handle to signal exit before resuming title files.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
@@ -284,13 +293,19 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         command.spawn()
     });
     match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+        Ok(child) => tracing::info!(
+            child_pid = child.id(),
+            ?args,
+            "spawned relaunched pegasus process"
+        ),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to spawn relaunched pegasus process; exiting")
+        }
     }
 }
 
-/// In a relaunched `larp`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
+/// In a relaunched `pegasus` process, blocks up to 30 seconds for the predecessor
+/// process to exit so shared save/storage files never overlap.
 pub fn wait_for_previous() {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -311,8 +326,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Release any stiff DualSense triggers and stop pad rumble before terminating.
-    super::gameinput::shutdown();
+    // Ensure controller haptics, adaptive triggers, and input hooks wind down cleanly.
+    crate::modules::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     pegasus_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

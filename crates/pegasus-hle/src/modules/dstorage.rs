@@ -1,1390 +1,283 @@
-//! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
-//! and creates request queues and status arrays the title polls. Its
-//! interfaces have grown since 2020 (new interface ids, new slots); the
-//! slots here are the ones the title calls, read from its call
-//! sites. Slots nobody has needed yet log their offset.
+//! Xbox Series X DirectStorage HLE (`XCRDAPI.dll`).
 //!
-//! Submitted requests of every queue run on one pool of workers, as the
-//! console's hardware runs them: in parallel, started in queue order,
-//! queues served by weighted round robin over their priorities (about 10x
-//! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
-//! memory), inflates zlib data and/or unpacks BCPack data, and writes the
-//! destination, an address (a request whose destination is physical pages
-//! fails, [`execute`]). Completion is what stays
-//! in order: a status entry is written once every request enqueued before
-//! it on its queue has finished, with the first failure (in queue order)
-//! since the previous status entry, or success.
+//! Exposes `DStorageGetFactory` and the COM interfaces the title invokes:
+//! `IDStorageFactoryX`, `IDStorageFileX`, `IDStorageStatusArrayX`, and
+//! `IDStorageQueueX`.
 //!
-//! A BCPack request from a file is served from the decoded-result store
-//! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
-//! Diagnostics builds count the requests and their time ([`stats`]).
+//! All queues share a single priority-aware worker pool that mirrors console
+//! hardware semantics:
+//! - Queued commands are held per queue until the title calls `Submit` (or the
+//!   queue fills up completely, preventing self-deadlock).
+//! - Workers pull ready reads across queues via weighted fair queueing across
+//!   three priority tiers (~10x relative bandwidth per tier) under a bounded
+//!   staging memory budget, with bounded head-of-line bypass (`HOL_BYPASS_CAP`)
+//!   so smaller requests do not stall behind a large front request while still
+//!   preventing starvation of large or high-priority requests.
+//! - Completion ordering is strictly preserved per queue: a status array entry
+//!   is signaled only once every preceding read on that queue has completed,
+//!   recording either `S_OK` or the first error in submission order.
+//! - File-backed BCPack requests consult and populate the persistent decoded
+//!   disk cache ([`disk_cache`]), in-flight address destinations are indexed
+//!   for streaming pager safety ([`destinations`]), and `diagnostics` builds
+//!   collect phase and latency metrics ([`telemetry`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::io::Error as IoError;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::path::PathBuf;
+use std::sync::atomic::{self, AtomicBool, AtomicI32, AtomicU32};
+use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
 
 use pegasus_formats::bcpack::{self, Tables};
-use pegasus_gpu::mips::Destination;
+use pegasus_gpu::mips::{self as gpu_mips, ReadTarget};
 
 mod destinations;
-mod stats;
-mod store;
+#[path = "dstorage/store.rs"]
+mod disk_cache;
+#[path = "dstorage/stats.rs"]
+mod telemetry;
 
-use stats::{Phase, Served, Stamp};
+use telemetry::{Outcome, Stage, SubmitMark};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
-/// The factory interface the title asks for.
-const FACTORY: Guid = Guid::new(
+// === ABI constants & wire structs ===
+
+/// `IDStorageFactoryX` IID requested by the title.
+const FACTORY_IID: Guid = Guid::new(
     0x6295_9d11,
     0xd45f,
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
+
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
-/// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
-const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
-/// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
-const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`.
+const HRESULT_HANDLE_EOF: HRESULT = 0x8007_0026_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`.
+const HRESULT_INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
-type Out = *mut *mut c_void;
+/// Request option bit 0: inflate an RFC 1950 zlib stream.
+pub(super) const OPT_ZLIB: u64 = 1;
+/// Request option bits 1..=4: BCPack block format index (0 = none).
+pub(super) const OPT_BCPACK_MASK: u64 = 0xF << 1;
+/// Request option bit 21: destination is an array of 64 KiB physical page numbers.
+/// Unsupported when the streaming pager runs in address-mapped mode.
+pub(super) const OPT_DEST_PAGES: u64 = 1 << 21;
+/// Request option bit 22: source pointer addresses memory rather than an `IDStorageFileX`.
+pub(super) const OPT_SRC_MEMORY: u64 = 1 << 22;
 
-static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
+const OPT_SUPPORTED_MASK: u64 = OPT_ZLIB | OPT_BCPACK_MASK | OPT_SRC_MEMORY;
 
-pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
-    // SAFETY: the title passes a GUID (null tolerated).
-    match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == FACTORY => {
-            put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
-        }
-        iid => {
-            tracing::warn!(iid = ?iid.map(Guid::to_string), "DStorageGetFactory: unknown interface");
-            E_NOINTERFACE
-        }
-    }
-}
+type ComOut = *mut *mut c_void;
 
-/// One of our objects with state: the runtime's object header (method
-/// table first), a reference count, then `T`.
-#[repr(C)]
-struct Instance<T> {
-    base: Object,
-    refs: AtomicU32,
-    state: T,
-}
-
-impl<T> Instance<T> {
-    fn create(base: Object, state: T) -> *mut c_void {
-        Box::into_raw(Box::new(Instance {
-            base,
-            refs: AtomicU32::new(1),
-            state,
-        }))
-        .cast()
-    }
-}
-
-extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
-    // SAFETY: an instance we created and the title still holds.
-    unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
-    // SAFETY: as above.
-    let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left == 0 {
-        // SAFETY: the last reference; created by `Instance::create`.
-        drop(unsafe { Box::from_raw(this) });
-    }
-    left
-}
-
-fn iid_text(iid: *const Guid) -> String {
-    // SAFETY: the title passes a GUID (null tolerated).
-    unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
-}
-
-/// `HRESULT_FROM_WIN32` of a host error.
-fn from_win32(error: &std::io::Error) -> HRESULT {
-    error
-        .raw_os_error()
-        .map_or(E_INVALIDARG, |e| (0x8007_0000 | (e as u32 & 0xffff)) as i32)
-}
-
-// The factory.
-
-type Factory = *const Object;
-
-/// Opens `path` for reading; the file object owns the handle.
-extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
-        return E_INVALIDARG;
-    }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
-    // SAFETY: the title passes a NUL-terminated path.
-    let name = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
-    };
-    if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
-        return from_win32(&error);
-    }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
-    put(out, file)
-}
-
-/// `(capacity, name, iid, out)`.
-extern "system" fn create_status_array(
-    _: Factory,
-    capacity: u32,
-    name: *const c_char,
-    iid: *const Guid,
-    out: Out,
-) -> HRESULT {
-    tracing::debug!(
-        capacity,
-        name = text(name),
-        iid = iid_text(iid),
-        "dstorage: status array"
-    );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
-    let array = Instance::create(
-        Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
-    );
-    put(out, array)
-}
-
-/// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// `DSTORAGE_QUEUE_DESC` variant passed by the title to factory slot `0x50`.
 #[repr(C)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    extra_flags: u64,
 }
 
-extern "system" fn create_queue(
-    _: Factory,
-    desc: *const QueueDesc,
-    iid: *const Guid,
-    out: Out,
-) -> HRESULT {
-    // SAFETY: the title passes its description (null tolerated).
-    let Some(desc) = (unsafe { desc.as_ref() }) else {
-        return E_INVALIDARG;
-    };
-    let name = text(desc.name);
-    tracing::debug!(
-        source = desc.source_type,
-        capacity = desc.capacity,
-        priority = desc.priority,
-        name,
-        unknown = desc.unknown,
-        iid = iid_text(iid),
-        "dstorage: queue"
-    );
-    let Some(scheduler) = scheduler() else {
-        return E_OUTOFMEMORY;
-    };
-    let mut lanes = scheduler.lock();
-    let id = lanes.next_id;
-    lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
-    lanes.lanes.insert(id, lane);
-    drop(lanes);
-    put(
-        out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
-    )
+const _: () = assert!(size_of::<QueueDesc>() == 0x20);
+
+/// `DSTORAGE_REQUEST` binary layout passed by the title (exact `0x48` bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct RawRequest {
+    pub(super) options: u64,
+    pub(super) destination: *mut c_void,
+    pub(super) page_offset: u64,
+    pub(super) destination_size: u32,
+    pub(super) source: *const c_void,
+    pub(super) offset: u64,
+    pub(super) source_size: u32,
+    pub(super) intermediate_size: u32,
+    pub(super) tag: u64,
+    pub(super) name: *const c_char,
 }
 
-fn staging_override() -> Option<u64> {
-    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        pegasus_core::env::var("PEGASUS_DSTORAGE_STAGING_MB")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|mb| mb.clamp(16, 512) << 20)
-    })
-}
+const _: () = assert!(size_of::<RawRequest>() == 0x48);
 
-/// The title asks for 32 MiB and stops if this fails.
-extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
-    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
-    if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = effective;
+impl RawRequest {
+    #[inline]
+    fn address_range(&self) -> Option<(usize, usize)> {
+        ((self.options & OPT_DEST_PAGES) == 0)
+            .then_some((self.destination as usize, self.destination_size as usize))
     }
-    S_OK
+
+    #[inline]
+    fn bc_format(&self) -> u8 {
+        ((self.options & OPT_BCPACK_MASK) >> 1) as u8
+    }
+
+    #[inline]
+    fn is_memory_source(&self) -> bool {
+        (self.options & OPT_SRC_MEMORY) != 0
+    }
+
+    #[inline]
+    fn uses_zlib(&self) -> bool {
+        (self.options & OPT_ZLIB) != 0
+    }
+
+    /// Bytes of staging buffer capacity occupied while this request executes:
+    /// file sources stage `source_size`, and two-stage zlib+BCPack requests
+    /// additionally hold the `intermediate_size` inflated stream.
+    #[inline]
+    fn staging_footprint(&self) -> u64 {
+        let file_stage = if self.is_memory_source() {
+            0
+        } else {
+            u64::from(self.source_size)
+        };
+        let inter_stage = if self.uses_zlib() && self.bc_format() != 0 {
+            u64::from(self.intermediate_size)
+        } else {
+            0
+        };
+        file_stage + inter_stage
+    }
+
+    /// Fair-queueing cost basis in bytes (never zero).
+    #[inline]
+    fn fair_bytes(&self) -> u64 {
+        u64::from(self.destination_size.max(self.source_size)).max(1)
+    }
 }
 
-fn text(name: *const c_char) -> String {
-    if name.is_null() {
+// === Reference-counted COM wrapper & helpers ===
+
+/// Heap-allocated COM object with `Object` vtable header at offset 0.
+#[repr(C)]
+struct ComObject<T> {
+    vtable_obj: Object,
+    ref_count: AtomicU32,
+    inner: T,
+}
+
+impl<T> ComObject<T> {
+    fn alloc<const N: usize>(
+        area_name: &'static str,
+        vtable: &'static Methods<N>,
+        inner: T,
+    ) -> *mut c_void {
+        Box::into_raw(Box::new(Self {
+            vtable_obj: Object::new(area_name, vtable),
+            ref_count: AtomicU32::new(1),
+            inner,
+        }))
+        .cast()
+    }
+}
+
+extern "system" fn com_add_ref<T>(this: *const ComObject<T>) -> u32 {
+    // SAFETY: valid COM instance created via `ComObject::alloc` while referenced.
+    unsafe { &*this }
+        .ref_count
+        .fetch_add(1, atomic::Ordering::Relaxed)
+        + 1
+}
+
+extern "system" fn com_release<T>(this: *mut ComObject<T>) -> u32 {
+    // SAFETY: valid COM instance created via `ComObject::alloc`.
+    let prev_refs = unsafe { &*this }
+        .ref_count
+        .fetch_sub(1, atomic::Ordering::AcqRel);
+    if prev_refs == 1 {
+        // SAFETY: last reference dropped; reclaim box allocated in `ComObject::alloc`.
+        drop(unsafe { Box::from_raw(this) });
+        return 0;
+    }
+    prev_refs - 1
+}
+
+fn format_guid(iid: *const Guid) -> String {
+    // SAFETY: title passes a valid GUID pointer or null.
+    unsafe { iid.as_ref() }.map_or_else(|| String::from("null"), Guid::to_string)
+}
+
+fn decode_cstr(ptr: *const c_char) -> String {
+    if ptr.is_null() {
         return String::new();
     }
-    // SAFETY: a NUL-terminated name from the title.
-    unsafe { CStr::from_ptr(name) }
+    // SAFETY: title supplies a NUL-terminated C string when non-null.
+    unsafe { CStr::from_ptr(ptr) }
         .to_string_lossy()
         .into_owned()
 }
 
-static FACTORY_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
-    open_file as *const (),               // 0x20
-    create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
-    set_staging_buffer_size as *const (), // 0x40
-    missing::<9> as *const (),
-    create_queue as *const (), // 0x50
-    missing::<11> as *const (),
-    missing::<12> as *const (),
-    missing::<13> as *const (),
-    missing::<14> as *const (),
-    missing::<15> as *const (),
-]);
-
-// Files.
-
-struct File {
-    file: std::fs::File,
-    /// What the decoded-result store knows it by (`None`: its size and
-    /// time could not be read; nothing of it is stored).
-    id: Option<store::FileId>,
-}
-
-static FILE_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
-    add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
-    missing::<5> as *const (),
-    missing::<6> as *const (),
-    missing::<7> as *const (),
-]);
-
-// Status arrays.
-
-struct StatusArray {
-    entries: Box<[AtomicI32]>,
-}
-
-type Array = *mut Instance<StatusArray>;
-
-/// The result of the requests before entry `index`: pending, the first
-/// failure, or success.
-extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
-    // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
-}
-
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
-extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
-}
-
-static STATUS_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
-    add_ref_instance::<StatusArray> as *const (),
-    release::<StatusArray> as *const (),
-    is_complete as *const (),   // 0x18
-    status_result as *const (), // 0x20
-]);
-
-// Queues.
-
-/// A queue object: its lane in the scheduler.
-struct Queue {
-    id: u64,
-}
-
-impl Drop for Queue {
-    fn drop(&mut self) {
-        close_lane(self.id);
-    }
-}
-
-type QueueRef = *const Instance<Queue>;
-
-/// Every queue's requests, run by a pool of workers.
-struct Scheduler {
-    lanes: Mutex<Lanes>,
-    /// Requests to start, or staging space freed.
-    work: Condvar,
-    /// A request finished (for full queues and `close`).
-    finished: Condvar,
-}
-
-/// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
-/// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
-/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
-/// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
-const MAX_HOL_BYPASS: usize = 4;
-
-#[derive(Clone, Copy)]
-struct BlockedWinner {
-    lane: u64,
-    seq: u64,
-    bypasses: usize,
-}
-
-struct Lanes {
-    lanes: HashMap<u64, Lane>,
-    destinations: destinations::Destinations,
-    next_id: u64,
-    /// Submission order over all queues.
-    next_seq: u64,
-    /// Bytes of staging held by running requests, and the limit.
-    staged: u64,
-    staging: u64,
-    /// A start waited for staging space since the last finish.
-    starved: bool,
-    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
-    blocked: Option<BlockedWinner>,
-    /// Weighted round robin: each class's virtual time (bytes × cost), and
-    /// the time of the last start; within a class, the lane clock of the
-    /// last start.
-    clock: [u64; 3],
-    now: u64,
-    lane_now: [u64; 3],
-}
-
-/// A queue's requests in the scheduler.
-struct Lane {
-    class: usize,
-    capacity: usize,
-    /// Bytes started, for round robin among the lanes of a class.
-    clock: u64,
-    /// Enqueued, not yet submitted.
-    unsubmitted: Vec<Command>,
-    /// Submitted, by sequence number: reads not started (with when they
-    /// were submitted, and their destination: [`Command::Read`]), status
-    /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
-    statuses: VecDeque<(u64, Status)>,
-    /// Reads running, each with its destination range if it names an
-    /// address ([`Request::address_destination`]).
-    running: BTreeMap<u64, Option<(usize, usize)>>,
-    failures: BTreeMap<u64, HRESULT>,
-    closed: bool,
-}
-
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
-unsafe impl Send for Lane {}
-
-/// A read a worker runs.
-struct Job {
-    lane: u64,
-    seq: u64,
-    request: Request,
-    /// Its destination ([`Command::Read`]), taken when it has run.
-    into: Option<Destination>,
-    staging: u64,
-    queued: Stamp,
-}
-
-// SAFETY: as for `Lane`.
-unsafe impl Send for Job {}
-
-#[cfg(windows)]
-fn total_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
-    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
-}
-
-#[cfg(not(windows))]
-fn total_ram_gib() -> Option<u64> {
-    None
-}
-
-/// Physical-RAM worker tiers matching `pegasus_gpu::pipeline::make::memory_cap`.
-fn memory_cap(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
-        None => 8,
-    }
-}
-
-fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
-}
-
-/// The scheduler, with its workers started on first use; `None` if not
-/// even one worker could start.
-fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let scheduler = SCHEDULER
-        .get_or_init(|| {
-            Some(Scheduler {
-                lanes: Mutex::new(Lanes {
-                    lanes: HashMap::new(),
-                    destinations: Default::default(),
-                    next_id: 0,
-                    next_seq: 0,
-                    staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
-                    starved: false,
-                    blocked: None,
-                    clock: [0; 3],
-                    now: 0,
-                    lane_now: [0; 3],
-                }),
-                work: Condvar::new(),
-                finished: Condvar::new(),
-            })
-        })
-        .as_ref()?;
-    STARTED.call_once(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = pegasus_core::env::var("PEGASUS_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
-        tracing::debug!(workers = started, "dstorage: workers");
-        #[cfg(feature = "diagnostics")]
-        pegasus_gpu::on_report(stats::report);
-    });
-    Some(scheduler)
-}
-
-impl Scheduler {
-    fn lock(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
-pub fn use_cache(dir: std::path::PathBuf) {
-    store::open(dir);
-}
-
-/// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
-fn depth_now() -> (usize, usize) {
-    let Some(scheduler) = scheduler() else {
-        return (0, 0);
-    };
-    let lanes = scheduler.lock();
-    lanes
-        .lanes
-        .values()
-        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
-}
-
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+fn decode_wide_path(path: *const u16) -> String {
+    // SAFETY: caller verified `path` is non-null and NUL-terminated.
     unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
-    let mut lanes = scheduler.lock();
-    loop {
-        let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            continue;
-        };
-        drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
+        let mut len = 0usize;
+        while *path.add(len) != 0 {
+            len += 1;
         }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            pegasus_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     }
 }
 
-impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). If the winning lane's
-    /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
-    /// smaller front requests from other lanes to bypass, then pauses bypasses
-    /// until in-flight staging drains enough for the blocked winner (or
-    /// `staged == 0` for oversized requests).
-    fn start(&mut self) -> Option<Job> {
-        if let Some(blocked) = self.blocked {
-            let still_front = self
-                .lanes
-                .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
-                .is_some_and(|(seq, ..)| *seq == blocked.seq);
-            if !still_front {
-                self.blocked = None;
-            }
-        }
-
-        let clock = self.clock;
-        let staged = self.staged;
-        let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
-
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
-
-        let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
-                self.blocked = None;
-            }
-            winner_id
-        } else {
-            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
-                self.blocked = Some(BlockedWinner {
-                    lane: winner_id,
-                    seq: winner_seq,
-                    bypasses,
-                });
-            }
-            if bypasses >= MAX_HOL_BYPASS {
-                self.starved = true;
-                stats::refused();
-                return None;
-            }
-            let Some(bypass_id) = self
-                .lanes
-                .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
-                })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
-                self.starved = true;
-                stats::refused();
-                return None;
-            };
-            if let Some(blocked) = &mut self.blocked {
-                blocked.bypasses += 1;
-            }
-            bypass_id
-        };
-        let lane = self.lanes.get_mut(&id)?;
-        let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
-        let staging = staging_bytes(&request);
-        lane.running.insert(seq, request.address_destination());
-        self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
-        self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
-        lane.clock += size;
-        Some(Job {
-            lane: id,
-            seq,
-            request,
-            into,
-            staging,
-            queued,
-        })
-    }
-
-    fn release_staging(&mut self, job: &mut Job) {
-        self.staged -= std::mem::take(&mut job.staging);
-    }
-
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
-        self.staged -= job.staging;
-        if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
-            if let Err(hr) = result {
-                lane.failures.insert(job.seq, hr);
-            }
-            lane.flush();
-        }
-    }
-
-    /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
-        let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
-        };
-        // A class that had nothing waiting starts from now, not from the
-        // credit it left behind.
-        if !self
-            .lanes
-            .values()
-            .any(|l| l.class == class && !l.reads.is_empty())
-        {
-            self.clock[class] = self.clock[class].max(self.now);
-        }
-        let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
-        };
-        if lane.reads.is_empty() {
-            lane.clock = lane.clock.max(self.lane_now[class]);
-        }
-        let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
-                Command::Status(mut status) => {
-                    status.submitted = now;
-                    lane.statuses.push_back((seq, status));
-                }
-            }
-        }
-        lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+fn win32_error_to_hr(err: &IoError) -> HRESULT {
+    match err.raw_os_error() {
+        Some(code) => (0x8007_0000u32 | (code as u32 & 0xFFFF)) as HRESULT,
+        None => E_INVALIDARG,
     }
 }
 
-impl Lane {
-    fn new(priority: i8, capacity: u16) -> Lane {
-        Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
-            capacity: usize::from(capacity),
-            clock: 0,
-            unsubmitted: Vec::new(),
-            reads: VecDeque::new(),
-            statuses: VecDeque::new(),
-            running: BTreeMap::new(),
-            failures: BTreeMap::new(),
-            closed: false,
-        }
-    }
+// === Public entry points & module export ===
 
-    /// Requests and status entries held, submitted or not.
-    fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
-    }
+static FACTORY_SINGLETON: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
-    /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
-                return;
-            }
-            let Some((_, status)) = self.statuses.pop_front() else {
-                return;
-            };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: ComOut) -> HRESULT {
+    // SAFETY: title passes a GUID pointer (null tolerated).
+    match unsafe { iid.as_ref() } {
+        Some(&requested) if requested == FACTORY_IID => put(
+            out,
+            std::ptr::from_ref(&FACTORY_SINGLETON).cast_mut().cast(),
+        ),
+        other => {
+            tracing::warn!(
+                iid = ?other.map(Guid::to_string),
+                "DStorageGetFactory: unsupported interface"
+            );
+            E_NOINTERFACE
         }
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Plain file reads have a bounce buffer too;
-/// zlib before BCPack also holds the inflated source alongside the input.
-fn staging_bytes(request: &Request) -> u64 {
-    let file = request.options & MEMORY_SOURCE == 0;
-    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
-    u64::from(file) * u64::from(request.source_size)
-        + u64::from(two_stages) * u64::from(request.intermediate_size)
+/// Configures the persistent directory used to cache decoded BCPack payloads.
+pub fn use_cache(dir: PathBuf) {
+    disk_cache::open(dir);
 }
 
-/// Notifies `pegasus_gpu::mips` that an unrun read's transient mip buffer failed
-/// so its buffer and open mip-change counter are released. Must be called
-/// without holding the scheduler lock.
-fn drop_unrun(command: Command) {
-    if let Command::Read(_, Some(into)) = command {
-        pegasus_gpu::mips::landed(into, false);
-    }
-}
-
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
-fn close_lane(id: u64) {
-    let Some(scheduler) = scheduler() else {
-        return;
-    };
-    let mut dropped = Vec::new();
-    let mut lanes = scheduler.lock();
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
-        return;
-    };
-    lane.closed = true;
-    for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, into) = command {
-            destinations.remove(r.address_destination());
-            if let Some(into) = into {
-                dropped.push(into);
-            }
-        }
-    }
-    for (_, r, _, into) in lane.reads.drain(..) {
-        destinations.remove(r.address_destination());
-        if let Some(into) = into {
-            dropped.push(into);
-        }
-    }
-    lane.statuses.clear(); // releases their arrays
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
-    }
-    lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
-    drop(lanes);
-    for into in dropped {
-        pegasus_gpu::mips::landed(into, false);
-    }
-}
-
-/// A read request as the title builds it, 0x48 bytes.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Request {
-    options: u64,
-    /// An address, or with `PAGE_DESTINATION` an array of 64 KiB page
-    /// numbers (such a request fails, [`execute`]).
-    destination: *mut c_void,
-    /// With `PAGE_DESTINATION`, the low 16 bits are where in the first page
-    /// the destination starts.
-    _page_offset: u64,
-    destination_size: u32,
-    /// Our file object, or with `MEMORY_SOURCE` an address.
-    source: *const c_void,
-    offset: u64,
-    source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
-    intermediate_size: u32,
-    /// Matched by cancellation; the title leaves it 0.
-    tag: u64,
-    name: *const c_char,
-}
-
-impl Request {
-    /// The range of title memory the read writes, if it names it by address
-    /// (not with `PAGE_DESTINATION`).
-    fn address_destination(&self) -> Option<(usize, usize)> {
-        (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
-    }
-}
-
-/// Whether a read the layer serves, enqueued and not finished or dropped,
-/// writes title memory in `[at, at + len)` by address: the streaming
-/// allocator's question before it hands a released block out again
-/// (`pegasus_gpu::pager` `install`).
-pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    let Some(scheduler) = scheduler() else {
+/// Reports whether any enqueued or running address-destination DirectStorage
+/// read overlaps `[base_addr, base_addr + byte_len)`. Used by the streaming
+/// pager allocator before reusing a released memory block.
+pub fn destination_in_flight(base_addr: usize, byte_len: usize) -> bool {
+    let Some(pool) = worker_pool() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    pool.lock_sched().dest_index.meets(base_addr, byte_len)
 }
 
-// Request options.
-/// Inflate zlib (RFC 1950) data.
-const ZLIB: u64 = 1;
-/// Bits 1-4: decode BCPack data of this BC format number (0: none).
-const BCPACK: u64 = 0xf << 1;
-/// The destination is physical pages: the title's streaming pager's pool
-/// named its pages so, and it does not run (`pegasus_gpu::pager`), so every
-/// read names its destination by address. A request with it fails, said
-/// once ([`execute`]).
-const PAGE_DESTINATION: u64 = 1 << 21;
-const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
-
-enum Command {
-    /// A read, with where its address destination lies, asked at its
-    /// enqueue (`pegasus_gpu::mips::destination`; none for page
-    /// destinations): from then on the request names that memory, and one
-    /// in a mip handle's transient buffer holds the buffer's memory until
-    /// the request has run (`pegasus_gpu::mips::landed`) or is dropped
-    /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
-    Status(Status),
+#[cfg(feature = "diagnostics")]
+pub(super) fn queue_depth_snapshot() -> (usize, usize) {
+    worker_pool().map_or((0, 0), |pool| pool.lock_sched().queue_depths())
 }
-
-
-/// A status entry to write, holding a reference on its array.
-struct Status {
-    array: Array,
-    index: u32,
-    /// When the title submitted it.
-    submitted: Stamp,
-}
-
-impl Drop for Status {
-    fn drop(&mut self) {
-        release(self.array);
-    }
-}
-
-impl Status {
-    fn entry(&self) -> &AtomicI32 {
-        // SAFETY: we hold a reference; the index was checked when enqueued.
-        &unsafe { &*self.array }.state.entries[self.index as usize]
-    }
-}
-
-extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
-    // SAFETY: the title passes its request (null tolerated).
-    let Some(&request) = (unsafe { request.as_ref() }) else {
-        return;
-    };
-    let into = request
-        .address_destination()
-        .map(|(at, len)| pegasus_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
-}
-
-extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
-    // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
-        return;
-    };
-    let Some(entry) = entries.get(index as usize) else {
-        tracing::warn!(index, "dstorage: status entry out of range");
-        return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
-    add_ref_instance(array);
-    queue(
-        this,
-        Command::Status(Status {
-            array,
-            index,
-            submitted: Stamp::now(),
-        }),
-    );
-}
-
-/// Adds a command to the queue; blocks while the queue is full. A queue's
-/// requests start at the title's Submit and not before.
-///
-/// The title fills a batch of up to 4,095 requests into a queue of 4,159
-/// (`g_xmem_stream_batch_request_limit` 4095, set by sub_1428CB7D0; the
-/// queue line in the log says its capacity) and only at its own Submit
-/// (`xmem_pager_submit_vfn` 0x1400E88F0) makes their destinations: first
-/// `xmem_pager_flush` 0x140F2C470 maps the batch's pages in its CPU window
-/// (`XMemMapPhysicalPagesScatter`) and its GPU window (the page-mapping
-/// copies) and writes each mapped page's physical frame into
-/// `g_xmem_pager_page_frames` (`xmem_pager_set_page_frame` 0x1455AA6A0,
-/// called only there), the array a page-destination request names; then
-/// it enqueues the status entry and submits. A request started before
-/// that reads the page array of the last mapping of those pages (no code
-/// clears an entry when a page is unmapped: `xmem_pager_take_page_frame`
-/// 0x14221BA60 leaves it) or zeros (`filled`), and an address destination
-/// in the CPU window is written before its pages are mapped there: the
-/// bytes go to the pages of the range's previous owner, and the pages the
-/// title's resource gets keep what they held. The title sees the request
-/// complete all the same and places the resource.
-///
-/// A queue submits on its own only when it is full and the title could
-/// otherwise wait for room forever (never with the title's batches, which
-/// fit).
-fn queue(this: QueueRef, command: Command) {
-    // SAFETY: a queue we created and the title still holds.
-    let id = unsafe { &*this }.state.id;
-    let Some(scheduler) = scheduler() else {
-        drop_unrun(command);
-        return;
-    };
-    let mut lanes = scheduler.lock();
-    loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            drop(lanes);
-            drop_unrun(command);
-            return; // closed: dropped (a status releases its array; mip reads land failed)
-        };
-        // One slot stays free, as the console's count of empty slots says.
-        if lane.entries() + 1 < lane.capacity.max(2) {
-            break;
-        }
-        // Full with commands the title has not submitted: nothing would
-        // ever make room. They go now.
-        if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
-            continue;
-        }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
-    }
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
-        drop(lanes);
-        drop_unrun(command);
-        return;
-    };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
-    lane.unsubmitted.push(command);
-}
-
-extern "system" fn submit(this: QueueRef) {
-    let _zone = pegasus_tracy::zone!("dstorage: the title submits");
-    // SAFETY: as above.
-    let id = unsafe { &*this }.state.id;
-    let Some(scheduler) = scheduler() else {
-        return;
-    };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
-}
-
-/// Ends the queue whatever its reference count: what was not started never
-/// completes, and this returns once the reads already running have
-/// finished. The title calls this, not `Release`.
-extern "system" fn close(this: QueueRef) {
-    // SAFETY: as above.
-    close_lane(unsafe { &*this }.state.id);
-}
-
-/// Says why a request failed; its result.
-fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
-    tracing::warn!(
-        options = format_args!("{:#x}", request.options),
-        offset = request.offset,
-        source_size = request.source_size,
-        destination_size = request.destination_size,
-        intermediate_size = request.intermediate_size,
-        tag = request.tag,
-        name = text(request.name),
-        hr = format_args!("{:#010x}", hr as u32),
-        "dstorage: request failed: {why}"
-    );
-    hr
-}
-
-/// Reads, inflates and/or unpacks, and writes one request; how it was
-/// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
-    let _zone = pegasus_tracy::zone!("dstorage: request", "{} B", request.destination_size);
-    let options = request.options;
-    let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
-    if options & PAGE_DESTINATION != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                options = format_args!("{options:#x}"),
-                destination_size = request.destination_size,
-                name = text(request.name),
-                "dstorage: requests that name their destination by physical pages are not supported: they fail \
-                 with their destinations unwritten"
-            );
-        });
-        return Err(E_NOTIMPL);
-    }
-    if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
-        return Err(fail(E_NOTIMPL, "unsupported options"));
-    }
-    if request.source.is_null() || request.destination.is_null() {
-        return Err(fail(E_INVALIDARG, "no source or destination"));
-    }
-    let bc = ((options & BCPACK) >> 1) as u8;
-    let size = request.destination_size as usize;
-    if options & (ZLIB | BCPACK) == 0 {
-        if request.source_size > request.destination_size {
-            return Err(fail(E_INVALIDARG, "source larger than destination"));
-        }
-        let size = request.source_size as usize;
-        if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
-            return Err(fail(E_INVALIDARG, "copying"));
-        }
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
-        // Opening title pages before file I/O leaves them exposed throughout
-        // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else {
-            None
-        };
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes {
-                    out.copy_from_slice(data);
-                } else {
-                    read_into(request, out)?;
-                }
-                Ok(size)
-            })
-        })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
-    }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
-        }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
-    }
-    let source = unpacked_source(request, bc)?;
-    let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
-        })
-    })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
-    }
-    tracing::trace!(
-        options = format_args!("{options:#x}"),
-        offset = request.offset,
-        size,
-        "dstorage: request done"
-    );
-    Ok(Served::Decoded)
-}
-
-/// The store's name for a request's file (none for a memory source).
-fn file_id(request: &Request) -> Option<&store::FileId> {
-    if request.options & MEMORY_SOURCE != 0 {
-        return None;
-    }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
-    unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .id
-        .as_ref()
-}
-
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
-    }
-    Ok(source)
-}
-
-/// The last stage into `out` (the destination's size): BCPack with
-/// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
-    }
-}
-
-/// Inflates a zlib stream into `out`, returning the bytes written. A stream
-/// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
-fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    let _zone = pegasus_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
-}
-
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
-    }
-    INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
-        }
-    })
-}
-
-/// The BCPack format's constant tables, parsed once for the process. If
-/// they do not parse every BCPack request fails: one warning, then debug.
-fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    match TABLES.get_or_init(load_bcpack_tables) {
-        Ok(tables) => Ok(tables),
-        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why}");
-            Err(E_NOTIMPL)
-        }
-        Err(_) => {
-            tracing::trace!("dstorage: BCPack request failed: no tables");
-            Err(E_NOTIMPL)
-        }
-    }
-}
-
-/// The tables larp ships with.
-fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
-}
-
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = pegasus_tracy::zone!("dstorage: read the source");
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
-}
-
-/// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    let _zone = pegasus_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
-}
-
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
-        return Ok(());
-    }
-    // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
-    let mut done = 0;
-    loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    }
-}
-
-/// Runs `fill` on the destination's first `len` bytes; `fill` returns how
-/// many it produced. GPU-visible destinations are host memory like the
-/// rest (GPU address = CPU address), so the address is written in place.
-/// `into` is where the destination lies, asked at the request's enqueue
-/// ([`Command::Read`]). One inside a mip handle's transient buffer
-/// (`pegasus_gpu::mips::read_into`) is the layer's own memory: written
-/// there, with nothing announced. One that is a handle, or that runs past
-/// such a buffer, is no memory to write: the request fails.
-fn into_destination(
-    request: &Request,
-    into: Option<&Destination>,
-    len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
-    let _zone = pegasus_tracy::zone!("dstorage: into the destination");
-    match into {
-        Some(Destination::Title) => {}
-        Some(Destination::Buffer(_)) => {
-            // SAFETY: the buffer holds the request's `destination_size`
-            // bytes, at least `len`, and the request's hold keeps them until
-            // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
-        }
-        // (None: a page destination, which `execute` fails before.)
-        Some(Destination::Refused) | None => return Err(E_INVALIDARG),
-    }
-    // Opens the guarded blocks. `fill` writes from user mode (a file read is
-    // read beside first, see `execute`), so a block guarded again meanwhile
-    // faults into the guard instead of failing the write.
-    pegasus_gpu::kernel_write_begins(request.destination as usize, len);
-    // SAFETY: the title's destination holds `destination_size` bytes, at
-    // least `len`, and nothing else writes it until completion.
-    let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
-    // The GPU side is told the bytes changed once they are in: `fill` reads
-    // the file and decodes, and told before it a submission or a texture
-    // drain that began meanwhile took the destination half written, with
-    // nothing to tell it again. (After a failure too: part may be written.)
-    pegasus_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
-}
-
-/// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
-    missing::<0> as *const (),
-    add_ref_instance::<Queue> as *const (),
-    release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
-]);
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -1394,425 +287,1819 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-#[cfg(test)]
-mod queue_tests {
-    use super::*;
+// === IDStorageFactoryX ===
 
-    #[test]
-    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
-        let base = Request {
-            options: 0,
-            destination: std::ptr::null_mut(),
-            _page_offset: 0,
-            destination_size: 64 << 20,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size: 8 << 20,
-            intermediate_size: 24 << 20,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        let size = |options| staging_bytes(&Request { options, ..base });
-        assert_eq!(size(0) * 4, STAGING);
-        assert_eq!(size(MEMORY_SOURCE), 0);
-        assert_eq!(size(ZLIB), 8 << 20);
-        assert_eq!(size(ZLIB | 2), STAGING);
-        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+type FactoryPtr = *const Object;
+
+extern "system" fn factory_open_file(
+    _: FactoryPtr,
+    path: *const u16,
+    iid: *const Guid,
+    out: ComOut,
+) -> HRESULT {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+
+    if path.is_null() || out.is_null() {
+        return E_INVALIDARG;
     }
 
-    fn queue_for_test() -> *mut Instance<Queue> {
-        let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
+    // Route through virtual-drive HLE so console paths (`G:\...`, etc.) resolve.
+    let raw_handle = super::files::CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        0,
+        std::ptr::null_mut(),
+    );
+    let path_str = decode_wide_path(path);
+    if raw_handle as isize == -1 {
+        let err = IoError::last_os_error();
+        tracing::warn!(path = %path_str, error = %err, "dstorage: failed to open file");
+        return win32_error_to_hr(&err);
+    }
+
+    tracing::debug!(path = %path_str, iid = %format_guid(iid), "dstorage: opened file");
+    // SAFETY: `CreateFileW` returned a fresh handle owned exclusively by this object.
+    let file = unsafe { File::from_raw_handle(raw_handle) };
+    let file_tag = disk_cache::SourceFileTag::from_open_file(&path_str, &file);
+    let obj = ComObject::alloc("dstorage file", &FILE_VTABLE, OpenFile { file, file_tag });
+    put(out, obj)
+}
+
+extern "system" fn factory_create_status_array(
+    _: FactoryPtr,
+    capacity: u32,
+    name: *const c_char,
+    iid: *const Guid,
+    out: ComOut,
+) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    tracing::debug!(
+        capacity,
+        name = %decode_cstr(name),
+        iid = %format_guid(iid),
+        "dstorage: create status array"
+    );
+    let slots = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let obj = ComObject::alloc(
+        "dstorage status array",
+        &STATUS_VTABLE,
+        StatusArrayState { slots },
+    );
+    put(out, obj)
+}
+
+extern "system" fn factory_create_queue(
+    _: FactoryPtr,
+    desc: *const QueueDesc,
+    iid: *const Guid,
+    out: ComOut,
+) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: title supplies `QueueDesc` pointer (null tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let label = decode_cstr(desc.name);
+    tracing::debug!(
+        source_type = desc.source_type,
+        capacity = desc.capacity,
+        priority = desc.priority,
+        name = %label,
+        extra_flags = desc.extra_flags,
+        iid = %format_guid(iid),
+        "dstorage: create queue"
+    );
+
+    let Some(pool) = worker_pool() else {
+        return E_OUTOFMEMORY;
+    };
+    let queue_id = pool
+        .lock_sched()
+        .register_queue(desc.priority, desc.capacity);
+    let obj = ComObject::alloc("dstorage queue", &QUEUE_VTABLE, QueueObject { queue_id });
+    put(out, obj)
+}
+
+extern "system" fn factory_set_staging_buffer_size(_: FactoryPtr, requested: u32) -> HRESULT {
+    let effective = staging_env_override().unwrap_or_else(|| u64::from(requested));
+    tracing::debug!(requested, effective, "dstorage: set staging buffer size");
+    if let Some(pool) = worker_pool() {
+        pool.lock_sched().staging_limit = effective;
+    }
+    S_OK
+}
+
+static FACTORY_VTABLE: Methods<16> = Methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    missing::<3> as *const (),                // 0x18 (legacy CreateQueue)
+    factory_open_file as *const (),           // 0x20
+    factory_create_status_array as *const (), // 0x28
+    missing::<6> as *const (),                // 0x30 (SetCpuAffinity)
+    missing::<7> as *const (),                // 0x38 (SetDebugFlags)
+    factory_set_staging_buffer_size as *const (), // 0x40
+    missing::<9> as *const (),                // 0x48
+    factory_create_queue as *const (),        // 0x50
+    missing::<11> as *const (),
+    missing::<12> as *const (),
+    missing::<13> as *const (),
+    missing::<14> as *const (),
+    missing::<15> as *const (),
+]);
+
+// === IDStorageFileX ===
+
+struct OpenFile {
+    file: File,
+    file_tag: Option<disk_cache::SourceFileTag>,
+}
+
+static FILE_VTABLE: Methods<8> = Methods([
+    missing::<0> as *const (),
+    com_add_ref::<OpenFile> as *const (),
+    com_release::<OpenFile> as *const (),
+    missing::<3> as *const (),
+    missing::<4> as *const (),
+    missing::<5> as *const (),
+    missing::<6> as *const (),
+    missing::<7> as *const (),
+]);
+
+// === IDStorageStatusArrayX ===
+
+struct StatusArrayState {
+    slots: Box<[AtomicI32]>,
+}
+
+type StatusArrayPtr = *mut ComObject<StatusArrayState>;
+
+extern "system" fn status_get_hresult(this: StatusArrayPtr, index: u32) -> HRESULT {
+    // SAFETY: valid `StatusArrayState` COM object held by the title.
+    let slots = &unsafe { &*this }.inner.slots;
+    slots
+        .get(index as usize)
+        .map_or(E_INVALIDARG, |slot| slot.load(atomic::Ordering::Acquire))
+}
+
+extern "system" fn status_is_complete(this: StatusArrayPtr, index: u32) -> bool {
+    status_get_hresult(this, index) != E_PENDING
+}
+
+static STATUS_VTABLE: Methods<5> = Methods([
+    missing::<0> as *const (),
+    com_add_ref::<StatusArrayState> as *const (),
+    com_release::<StatusArrayState> as *const (),
+    status_is_complete as *const (), // 0x18
+    status_get_hresult as *const (), // 0x20
+]);
+
+// === IDStorageQueueX ===
+
+struct QueueObject {
+    queue_id: u64,
+}
+
+impl Drop for QueueObject {
+    fn drop(&mut self) {
+        shutdown_queue(self.queue_id);
+    }
+}
+
+type QueuePtr = *const ComObject<QueueObject>;
+
+extern "system" fn queue_enqueue_request(this: QueuePtr, req_ptr: *const RawRequest) {
+    // SAFETY: title supplies `RawRequest` pointer (null tolerated).
+    let Some(&request) = (unsafe { req_ptr.as_ref() }) else {
+        return;
+    };
+    let target = request
+        .address_range()
+        .map(|(addr, len)| gpu_mips::destination(addr, len));
+    enqueue_command(this, PendingCommand::Read { request, target });
+}
+
+extern "system" fn queue_enqueue_status(this: QueuePtr, array: StatusArrayPtr, index: u32) {
+    // SAFETY: title passes a status array created by our factory (null tolerated).
+    let Some(slots) = (unsafe { array.as_ref() }).map(|obj| &obj.inner.slots) else {
+        return;
+    };
+    let Some(slot) = slots.get(index as usize) else {
+        tracing::warn!(index, "dstorage: enqueue_status index out of bounds");
+        return;
+    };
+    slot.store(E_PENDING, atomic::Ordering::Release);
+    com_add_ref(array);
+    enqueue_command(
+        this,
+        PendingCommand::Status(StatusMarker {
+            array_ptr: array,
+            index,
+            submitted_at: SubmitMark::capture(),
+        }),
+    );
+}
+
+extern "system" fn queue_submit(this: QueuePtr) {
+    let _zone = pegasus_tracy::zone!("dstorage: queue submit");
+    // SAFETY: valid queue object held by the title.
+    let queue_id = unsafe { &*this }.inner.queue_id;
+    let Some(pool) = worker_pool() else {
+        return;
+    };
+    let mut sched = pool.lock_sched();
+    let count = sched
+        .queues
+        .get(&queue_id)
+        .map_or(0, |q| q.staged_cmds.len());
+    tracing::trace!(queue_id, commands = count, "dstorage: submit");
+    sched.submit_queue(queue_id);
+    pool.work_ready.notify_all();
+}
+
+extern "system" fn queue_close(this: QueuePtr) {
+    // SAFETY: valid queue object held by the title.
+    shutdown_queue(unsafe { &*this }.inner.queue_id);
+}
+
+static QUEUE_VTABLE: Methods<12> = Methods([
+    missing::<0> as *const (),
+    com_add_ref::<QueueObject> as *const (),
+    com_release::<QueueObject> as *const (),
+    queue_enqueue_request as *const (), // 0x18
+    queue_enqueue_status as *const (),  // 0x20
+    missing::<5> as *const (),          // 0x28 (EnqueueSignal)
+    queue_submit as *const (),          // 0x30
+    missing::<7> as *const (),          // 0x38 (CancelRequestsWithTag)
+    queue_close as *const (),           // 0x40
+    missing::<9> as *const (),          // 0x48 (GetErrorEvent)
+    missing::<10> as *const (),         // 0x50 (RetrieveErrorRecord)
+    missing::<11> as *const (),         // 0x58 (Query)
+]);
+
+// === Priority WFQ scheduler & staging fairness ===
+
+/// Relative virtual-time multipliers for Low, Normal, and High/Realtime tiers.
+const TIER_WEIGHTS: [u64; 3] = [100, 10, 1];
+/// Default console DirectStorage staging budget (32 MiB).
+const DEFAULT_STAGING_BYTES: u64 = 32 << 20;
+/// Cap on smaller requests allowed to bypass a staging-blocked front winner
+/// before pausing bypasses to let in-flight staging drain.
+const HOL_BYPASS_CAP: usize = 4;
+
+fn priority_to_tier(priority: i8) -> usize {
+    if priority < 0 {
+        0
+    } else if priority == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Lexicographic ordering key for weighted fair queueing selection.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FairKey {
+    tier_clock: u64,
+    tier: usize,
+    queue_clock: u64,
+    seq: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FrontCandidate {
+    key: FairKey,
+    queue_id: u64,
+    seq: u64,
+    staging_need: u64,
+}
+
+/// Tracks a minimum-virtual-time front read waiting on staging capacity so
+/// bounded HoL bypassing cannot starve large or high-priority reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StalledFront {
+    queue_id: u64,
+    seq_no: u64,
+    bypass_runs: usize,
+}
+
+/// Held reference to a status array slot waiting for prior reads to complete.
+struct StatusMarker {
+    array_ptr: StatusArrayPtr,
+    index: u32,
+    submitted_at: SubmitMark,
+}
+
+impl Drop for StatusMarker {
+    fn drop(&mut self) {
+        com_release(self.array_ptr);
+    }
+}
+
+impl StatusMarker {
+    fn signal(&self, hr: HRESULT) {
+        // SAFETY: `StatusMarker` owns a COM reference and `index` was bounds-checked on enqueue.
+        let slot = &unsafe { &*self.array_ptr }.inner.slots[self.index as usize];
+        slot.store(hr, atomic::Ordering::Release);
+        telemetry::record_status_signal(self.submitted_at);
+    }
+}
+
+enum PendingCommand {
+    Read {
+        request: RawRequest,
+        target: Option<ReadTarget>,
+    },
+    Status(StatusMarker),
+}
+
+struct QueuedRead {
+    seq: u64,
+    request: RawRequest,
+    submitted_at: SubmitMark,
+    target: Option<ReadTarget>,
+}
+
+struct WorkItem {
+    queue_id: u64,
+    seq: u64,
+    request: RawRequest,
+    target: Option<ReadTarget>,
+    staging_bytes: u64,
+    submitted_at: SubmitMark,
+}
+
+// SAFETY: `RawRequest` pointers target title memory and COM file objects kept
+// valid until completion; `StatusMarker` ref-counts its array atomically.
+unsafe impl Send for QueueState {}
+unsafe impl Send for WorkItem {}
+
+struct QueueState {
+    tier: usize,
+    capacity: usize,
+    queue_vclock: u64,
+    staged_cmds: Vec<PendingCommand>,
+    ready_reads: VecDeque<QueuedRead>,
+    pending_statuses: VecDeque<(u64, StatusMarker)>,
+    active_reads: BTreeMap<u64, Option<(usize, usize)>>,
+    failed_reads: BTreeMap<u64, HRESULT>,
+    is_closed: bool,
+}
+
+impl QueueState {
+    fn new(priority: i8, capacity: u16) -> Self {
+        Self {
+            tier: priority_to_tier(priority),
+            capacity: usize::from(capacity),
+            queue_vclock: 0,
+            staged_cmds: Vec::new(),
+            ready_reads: VecDeque::new(),
+            pending_statuses: VecDeque::new(),
+            active_reads: BTreeMap::new(),
+            failed_reads: BTreeMap::new(),
+            is_closed: false,
+        }
+    }
+
+    #[inline]
+    fn occupied_slots(&self) -> usize {
+        self.staged_cmds.len()
+            + self.ready_reads.len()
+            + self.pending_statuses.len()
+            + self.active_reads.len()
+    }
+
+    #[inline]
+    fn has_enqueue_room(&self) -> bool {
+        // Retain one sentinel slot free per console ring-buffer semantics.
+        self.occupied_slots() + 1 < self.capacity.max(2)
+    }
+
+    /// Signals every status marker whose preceding reads on this queue have finished.
+    fn drain_ready_statuses(&mut self) {
+        while let Some(&(status_seq, _)) = self.pending_statuses.front() {
+            let earliest_waiting = self.ready_reads.front().map(|r| r.seq);
+            let earliest_active = self.active_reads.keys().next().copied();
+            let blocked_by_earlier = earliest_waiting.is_some_and(|s| s < status_seq)
+                || earliest_active.is_some_and(|s| s < status_seq);
+            if blocked_by_earlier {
+                break;
+            }
+
+            let Some((_, marker)) = self.pending_statuses.pop_front() else {
+                break;
+            };
+            let remaining_errors = self.failed_reads.split_off(&status_seq);
+            let earlier_errors = std::mem::replace(&mut self.failed_reads, remaining_errors);
+            let first_error = earlier_errors.into_values().next().unwrap_or(S_OK);
+            marker.signal(first_error);
+        }
+    }
+}
+
+struct IoScheduler {
+    queues: HashMap<u64, QueueState>,
+    dest_index: destinations::Destinations,
+    next_queue_id: u64,
+    next_seq: u64,
+    staging_used: u64,
+    staging_limit: u64,
+    staging_starved: bool,
+    stalled_front: Option<StalledFront>,
+    tier_vclock: [u64; 3],
+    global_vclock: u64,
+    tier_queue_vclock: [u64; 3],
+}
+
+impl IoScheduler {
+    fn new(staging_limit: u64) -> Self {
+        Self {
+            queues: HashMap::new(),
+            dest_index: destinations::Destinations::default(),
+            next_queue_id: 0,
+            next_seq: 0,
+            staging_used: 0,
+            staging_limit,
+            staging_starved: false,
+            stalled_front: None,
+            tier_vclock: [0; 3],
+            global_vclock: 0,
+            tier_queue_vclock: [0; 3],
+        }
+    }
+
+    fn register_queue(&mut self, priority: i8, capacity: u16) -> u64 {
+        let id = self.next_queue_id;
+        self.next_queue_id += 1;
+        self.queues.insert(id, QueueState::new(priority, capacity));
+        id
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn queue_depths(&self) -> (usize, usize) {
+        self.queues
+            .values()
+            .fold((0usize, 0usize), |(wait, run), q| {
+                (wait + q.ready_reads.len(), run + q.active_reads.len())
+            })
+    }
+
+    /// Moves all staged commands for `queue_id` into the executable ready queue.
+    fn submit_queue(&mut self, queue_id: u64) {
+        let Some(tier) = self.queues.get(&queue_id).map(|q| q.tier) else {
+            return;
+        };
+
+        // Prevent idle tiers from banking historical virtual-time credit.
+        let tier_was_idle = !self
+            .queues
+            .values()
+            .any(|q| q.tier == tier && !q.ready_reads.is_empty());
+        if tier_was_idle {
+            self.tier_vclock[tier] = self.tier_vclock[tier].max(self.global_vclock);
+        }
+
+        let Some(queue) = self.queues.get_mut(&queue_id) else {
+            return;
+        };
+        if queue.ready_reads.is_empty() {
+            queue.queue_vclock = queue.queue_vclock.max(self.tier_queue_vclock[tier]);
+        }
+
+        let mark = SubmitMark::capture();
+        let batch = std::mem::take(&mut queue.staged_cmds);
+        for cmd in batch {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            match cmd {
+                PendingCommand::Read { request, target } => {
+                    queue.ready_reads.push_back(QueuedRead {
+                        seq,
+                        request,
+                        submitted_at: mark,
+                        target,
+                    });
+                }
+                PendingCommand::Status(mut marker) => {
+                    marker.submitted_at = mark;
+                    queue.pending_statuses.push_back((seq, marker));
+                }
+            }
+        }
+        queue.drain_ready_statuses();
+
+        let total_waiting: usize = self.queues.values().map(|q| q.ready_reads.len()).sum();
+        telemetry::record_queue_backlog(total_waiting);
+    }
+
+    #[inline]
+    fn staging_fits(&self, bytes: u64) -> bool {
+        self.staging_used == 0 || self.staging_used.saturating_add(bytes) <= self.staging_limit
+    }
+
+    fn prune_stale_stall(&mut self) {
+        if let Some(stalled) = self.stalled_front {
+            let still_head = self
+                .queues
+                .get(&stalled.queue_id)
+                .and_then(|q| q.ready_reads.front())
+                .is_some_and(|head| head.seq == stalled.seq_no);
+            if !still_head {
+                self.stalled_front = None;
+            }
+        }
+    }
+
+    fn candidate_for(&self, queue_id: u64, queue: &QueueState) -> Option<FrontCandidate> {
+        let front = queue.ready_reads.front()?;
+        Some(FrontCandidate {
+            key: FairKey {
+                tier_clock: self.tier_vclock[queue.tier],
+                tier: queue.tier,
+                queue_clock: queue.queue_vclock,
+                seq: front.seq,
+            },
+            queue_id,
+            seq: front.seq,
+            staging_need: front.request.staging_footprint(),
+        })
+    }
+
+    /// Selects and starts the next runnable read according to WFQ priority and
+    /// bounded head-of-line staging bypass rules.
+    fn dispatch_next(&mut self) -> Option<WorkItem> {
+        self.prune_stale_stall();
+
+        let winner = self
+            .queues
+            .iter()
+            .filter_map(|(&qid, q)| self.candidate_for(qid, q))
+            .min_by_key(|cand| cand.key)?;
+
+        let chosen_qid = if self.staging_fits(winner.staging_need) {
+            if self.stalled_front.is_some_and(|s| s.seq_no == winner.seq) {
+                self.stalled_front = None;
+            }
+            winner.queue_id
+        } else {
+            let prior_bypasses = self.stalled_front.map_or(0, |s| s.bypass_runs);
+            if self.stalled_front.is_none_or(|s| s.seq_no != winner.seq) {
+                self.stalled_front = Some(StalledFront {
+                    queue_id: winner.queue_id,
+                    seq_no: winner.seq,
+                    bypass_runs: prior_bypasses,
+                });
+            }
+            if prior_bypasses >= HOL_BYPASS_CAP {
+                self.staging_starved = true;
+                telemetry::record_staging_stall();
+                return None;
+            }
+
+            let bypass = self
+                .queues
+                .iter()
+                .filter_map(|(&qid, q)| self.candidate_for(qid, q))
+                .filter(|cand| self.staging_fits(cand.staging_need))
+                .min_by_key(|cand| cand.key);
+
+            let Some(chosen) = bypass else {
+                self.staging_starved = true;
+                telemetry::record_staging_stall();
+                return None;
+            };
+            if let Some(stalled) = &mut self.stalled_front {
+                stalled.bypass_runs += 1;
+            }
+            chosen.queue_id
+        };
+
+        let queue = self.queues.get_mut(&chosen_qid)?;
+        let tier = queue.tier;
+        let read = queue.ready_reads.pop_front()?;
+        let staging_bytes = read.request.staging_footprint();
+        let fair_bytes = read.request.fair_bytes();
+
+        queue
+            .active_reads
+            .insert(read.seq, read.request.address_range());
+        self.staging_used += staging_bytes;
+        self.global_vclock = self.tier_vclock[tier];
+        self.tier_vclock[tier] += fair_bytes * TIER_WEIGHTS[tier];
+        self.tier_queue_vclock[tier] = queue.queue_vclock;
+        queue.queue_vclock += fair_bytes;
+
+        Some(WorkItem {
+            queue_id: chosen_qid,
+            seq: read.seq,
+            request: read.request,
+            target: read.target,
+            staging_bytes,
+            submitted_at: read.submitted_at,
+        })
+    }
+
+    /// Releases staging capacity held by `item` early (e.g., before synchronous
+    /// mip detiling/upload scheduling). Returns `true` if workers were waiting.
+    fn release_staging_early(&mut self, item: &mut WorkItem) -> bool {
+        self.staging_used -= std::mem::take(&mut item.staging_bytes);
+        std::mem::take(&mut self.staging_starved)
+    }
+
+    /// Records completion of `item`, updates destination tracking, flushes any
+    /// unblocked status entries, and returns whether workers were staging-starved.
+    fn complete_work(&mut self, item: &WorkItem, result: Result<(), HRESULT>) -> bool {
+        self.staging_used -= item.staging_bytes;
+        if let Some(queue) = self.queues.get_mut(&item.queue_id) {
+            if let Some(range) = queue.active_reads.remove(&item.seq) {
+                self.dest_index.remove(range);
+            }
+            if let Err(hr) = result {
+                queue.failed_reads.insert(item.seq, hr);
+            }
+            queue.drain_ready_statuses();
+        }
+        std::mem::take(&mut self.staging_starved)
+    }
+}
+
+// === Worker pool, hardware sizing & queue operations ===
+
+struct WorkerPool {
+    sched: Mutex<IoScheduler>,
+    work_ready: Condvar,
+    work_done: Condvar,
+}
+
+impl WorkerPool {
+    fn lock_sched(&self) -> MutexGuard<'_, IoScheduler> {
+        self.sched
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+fn staging_env_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        pegasus_core::env::var("PEGASUS_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|val| parse_staging_mb(&val))
+    })
+}
+
+fn parse_staging_mb(raw: &str) -> Option<u64> {
+    let mb: u64 = raw.trim().parse().ok()?;
+    Some(mb.clamp(16, 512) << 20)
+}
+
+#[cfg(windows)]
+fn installed_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    const STRUCT_BYTES: u32 = size_of::<MEMORYSTATUSEX>() as u32;
+    let mut info = MEMORYSTATUSEX {
+        dwLength: STRUCT_BYTES,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: `dwLength` equals `size_of::<MEMORYSTATUSEX>()` per Win32 API contract.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut info) } != 0;
+    ok.then_some(info.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn installed_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Hardware-portable worker ceiling scaled by installed physical RAM so
+/// 16 GiB systems avoid over-committing decompression scratch buffers while
+/// high-memory machines saturate multi-core decode bandwidth.
+fn ram_tiered_worker_limit(ram_gib: Option<u64>) -> usize {
+    const RAM_TIERS: [(u64, usize); 4] = [(16, 4), (24, 6), (32, 12), (64, 16)];
+    let Some(installed_gb) = ram_gib else {
+        return 8;
+    };
+    RAM_TIERS
+        .iter()
+        .find_map(|&(max_gb, cap)| (installed_gb <= max_gb).then_some(cap))
+        .unwrap_or(24)
+}
+
+fn resolve_worker_count(ram_gib: Option<u64>, logical_cpus: usize) -> usize {
+    logical_cpus.max(1).min(ram_tiered_worker_limit(ram_gib))
+}
+
+fn worker_pool() -> Option<&'static WorkerPool> {
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
+    static LAUNCHED: Once = Once::new();
+
+    let pool = POOL.get_or_init(|| {
+        let initial_staging = staging_env_override().unwrap_or(DEFAULT_STAGING_BYTES);
+        WorkerPool {
+            sched: Mutex::new(IoScheduler::new(initial_staging)),
+            work_ready: Condvar::new(),
+            work_done: Condvar::new(),
+        }
+    });
+
+    LAUNCHED.call_once(|| {
+        let hw_threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let auto_count = resolve_worker_count(installed_ram_gib(), hw_threads);
+        let count = pegasus_core::env::var("PEGASUS_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|val| val.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(auto_count);
+
+        let mut spawned = 0usize;
+        for idx in 0..count {
+            let res = std::thread::Builder::new()
+                .name(format!("pegasus-ds-{idx}"))
+                .spawn(move || worker_main(pool));
+            if res.is_ok() {
+                spawned += 1;
+            }
+        }
+        tracing::debug!(workers = spawned, auto_count, "dstorage: worker pool ready");
+
+        #[cfg(feature = "diagnostics")]
+        pegasus_gpu::on_report(telemetry::emit_report);
+    });
+
+    Some(pool)
+}
+
+fn cancel_mip_destination(cmd: PendingCommand) {
+    if let PendingCommand::Read {
+        target: Some(dest), ..
+    } = cmd
+    {
+        gpu_mips::landed(dest, false);
+    }
+}
+
+fn enqueue_command(this: QueuePtr, cmd: PendingCommand) {
+    // SAFETY: valid queue object held by the title.
+    let queue_id = unsafe { &*this }.inner.queue_id;
+    let Some(pool) = worker_pool() else {
+        cancel_mip_destination(cmd);
+        return;
+    };
+
+    let mut sched = pool.lock_sched();
+    loop {
+        let Some(queue) = sched.queues.get(&queue_id).filter(|q| !q.is_closed) else {
+            drop(sched);
+            cancel_mip_destination(cmd);
+            return;
+        };
+        if queue.has_enqueue_room() {
+            break;
+        }
+        // Auto-submit only when the queue is full of unsubmitted commands to avoid
+        // deadlocking the calling thread; normal title batches fit comfortably.
+        if !queue.staged_cmds.is_empty() {
+            sched.submit_queue(queue_id);
+            pool.work_ready.notify_all();
+            continue;
+        }
+        sched = pool
+            .work_done
+            .wait(sched)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+
+    let IoScheduler {
+        queues, dest_index, ..
+    } = &mut *sched;
+    let Some(queue) = queues.get_mut(&queue_id) else {
+        drop(sched);
+        cancel_mip_destination(cmd);
+        return;
+    };
+    if let PendingCommand::Read { request, .. } = &cmd {
+        dest_index.add(request.address_range());
+    }
+    queue.staged_cmds.push(cmd);
+}
+
+fn shutdown_queue(queue_id: u64) {
+    let Some(pool) = worker_pool() else {
+        return;
+    };
+
+    let mut aborted_mips = Vec::new();
+    let mut sched = pool.lock_sched();
+    {
+        let IoScheduler {
+            queues, dest_index, ..
+        } = &mut *sched;
+        let Some(queue) = queues.get_mut(&queue_id) else {
+            return;
+        };
+        queue.is_closed = true;
+
+        for cmd in queue.staged_cmds.drain(..) {
+            if let PendingCommand::Read { request, target } = cmd {
+                dest_index.remove(request.address_range());
+                if let Some(d) = target {
+                    aborted_mips.push(d);
+                }
+            }
+        }
+        for read in queue.ready_reads.drain(..) {
+            dest_index.remove(read.request.address_range());
+            if let Some(d) = read.target {
+                aborted_mips.push(d);
+            }
+        }
+        // Drops every `StatusMarker`, releasing held COM references.
+        queue.pending_statuses.clear();
+    }
+
+    // Wait for reads already executing on workers before returning, because they
+    // still hold destination pointers into title memory.
+    while sched
+        .queues
+        .get(&queue_id)
+        .is_some_and(|q| !q.active_reads.is_empty())
+    {
+        sched = pool
+            .work_done
+            .wait(sched)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+    sched.queues.remove(&queue_id);
+    pool.work_done.notify_all();
+    drop(sched);
+
+    // Notify GPU mip tracker outside the scheduler lock to avoid lock inversion.
+    for dest in aborted_mips {
+        gpu_mips::landed(dest, false);
+    }
+}
+
+fn worker_main(pool: &'static WorkerPool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading as win_threading;
+        // SAFETY: pseudo-handle is always valid for the current worker thread;
+        // lowering priority keeps streaming decode from starving title threads.
+        unsafe {
+            win_threading::SetThreadPriority(
+                win_threading::GetCurrentThread(),
+                win_threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+    }
+
+    let mut sched = pool.lock_sched();
+    loop {
+        let Some(mut item) = sched.dispatch_next() else {
+            sched = pool
+                .work_ready
+                .wait(sched)
+                .unwrap_or_else(|poison| poison.into_inner());
+            continue;
+        };
+        drop(sched);
+
+        telemetry::record_dispatch(item.submitted_at);
+        let result = execute_request(&item.request, item.target.as_ref());
+
+        // Free source staging capacity prior to synchronous mip detile/upload
+        // queuing so waiting reads can enter staging without stalling on GPU work.
+        if matches!(item.target, Some(ReadTarget::Buffer(_))) && item.staging_bytes > 0 {
+            let mut guard = pool.lock_sched();
+            if guard.release_staging_early(&mut item) {
+                pool.work_ready.notify_all();
+            }
+        }
+
+        // Complete transient mip-buffer landing strictly BEFORE writing any
+        // subsequent status entry so title texture views see queued uploads.
+        if let Some(dest) = item.target.take() {
+            gpu_mips::landed(dest, result.is_ok());
+        }
+
+        let outcome = result.unwrap_or(Outcome::Errored);
+        telemetry::record_completion(&item.request, outcome);
+
+        sched = pool.lock_sched();
+        let wake_workers = sched.complete_work(&item, result.map(|_| ()));
+        if wake_workers {
+            pool.work_ready.notify_all();
+        }
+        pool.work_done.notify_all();
+    }
+}
+
+// === Request execution, decompression & destination transfer ===
+
+fn report_request_error(req: &RawRequest, hr: HRESULT, detail: &str) -> HRESULT {
+    tracing::warn!(
+        options = format_args!("{:#x}", req.options),
+        offset = req.offset,
+        source_size = req.source_size,
+        destination_size = req.destination_size,
+        intermediate_size = req.intermediate_size,
+        tag = req.tag,
+        name = %decode_cstr(req.name),
+        hr = format_args!("{:#010x}", hr as u32),
+        "dstorage: request error: {detail}"
+    );
+    hr
+}
+
+fn reject_page_destination(req: &RawRequest) -> HRESULT {
+    static LOGGED_ONCE: Once = Once::new();
+    LOGGED_ONCE.call_once(|| {
+        tracing::error!(
+            options = format_args!("{:#x}", req.options),
+            destination_size = req.destination_size,
+            name = %decode_cstr(req.name),
+            "dstorage: physical-page destinations are unsupported; failing request"
+        );
+    });
+    E_NOTIMPL
+}
+
+fn execute_request(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcome, HRESULT> {
+    let _zone = pegasus_tracy::zone!("dstorage: execute", "{} B", req.destination_size);
+
+    if (req.options & OPT_DEST_PAGES) != 0 {
+        return Err(reject_page_destination(req));
+    }
+
+    if (req.options & !OPT_SUPPORTED_MASK) != 0 {
+        return Err(report_request_error(
+            req,
+            E_NOTIMPL,
+            "unsupported request option bits",
+        ));
+    }
+
+    if req.source.is_null() || req.destination.is_null() {
+        return Err(report_request_error(
+            req,
+            E_INVALIDARG,
+            "null source or destination pointer",
+        ));
+    }
+
+    let bc_fmt = req.bc_format();
+    let dst_len = req.destination_size as usize;
+
+    // Path 1: Uncompressed direct transfer.
+    if bc_fmt == 0 && !req.uses_zlib() {
+        return execute_direct_copy(req, dest);
+    }
+
+    // Path 2: Compressed transfer (zlib, BCPack, or zlib -> BCPack).
+    let tables = if bc_fmt != 0 {
+        Some(builtin_bcpack_tables()?)
+    } else {
+        None
+    };
+
+    let cache_lookup = disk_cache::probe(req, open_file_tag(req));
+    let cached = cache_lookup
+        .as_ref()
+        .and_then(|lookup| telemetry::measure_stage(Stage::CacheIo, || lookup.fetch()));
+
+    if let (Some(lookup), Some(payload)) = (&cache_lookup, cached) {
+        let cached_bytes = payload.as_slice();
+        if disk_cache::verify_mode() {
+            let mut verify_buf = vec![0u8; dst_len];
+            let fresh_len = load_decode_input(req, bc_fmt)
+                .and_then(|src| run_final_codec(req, bc_fmt, tables, &src, &mut verify_buf))
+                .ok();
+            lookup.verify_against_decode(req, cached_bytes, fresh_len.map(|n| &verify_buf[..n]));
+        }
+
+        let copy_len = cached_bytes.len().min(dst_len);
+        telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, dst_len, |out| {
+                out[..copy_len].copy_from_slice(&cached_bytes[..copy_len]);
+                Ok(copy_len)
+            })
+        })?;
+        return Ok(Outcome::CacheHit);
+    }
+
+    let decode_input = load_decode_input(req, bc_fmt)?;
+    let mut write_ticket = None;
+    telemetry::measure_stage(Stage::DestWrite, || {
+        write_destination(req, dest, dst_len, |out| {
+            let produced = run_final_codec(req, bc_fmt, tables, &decode_input, out)?;
+            if let Some(lookup) = &cache_lookup {
+                write_ticket = telemetry::measure_stage(Stage::CacheIo, || {
+                    lookup.reserve_write(&out[..produced])
+                });
+            }
+            Ok(produced)
+        })
+    })?;
+
+    if let (Some(lookup), Some(ticket)) = (cache_lookup, write_ticket) {
+        lookup.enqueue_write(ticket);
+    }
+
+    tracing::trace!(
+        options = format_args!("{:#x}", req.options),
+        offset = req.offset,
+        dst_len,
+        "dstorage: compressed request complete"
+    );
+    Ok(Outcome::Decompressed)
+}
+
+fn execute_direct_copy(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcome, HRESULT> {
+    if req.source_size > req.destination_size {
+        return Err(report_request_error(
+            req,
+            E_INVALIDARG,
+            "source_size exceeds destination_size",
+        ));
+    }
+    if !matches!(dest, Some(ReadTarget::TitleMemory | ReadTarget::Buffer(_))) {
+        return Err(report_request_error(
+            req,
+            E_INVALIDARG,
+            "invalid destination for direct copy",
+        ));
+    }
+
+    let copy_len = req.source_size as usize;
+    // Stage file reads into a bounce buffer before touching title memory:
+    // kernel `ReadFile` fails with ERROR_INVALID_USER_BUFFER on guarded GPU
+    // pages, whereas a user-mode copy faults cleanly through the guard handler.
+    let staged_file = if req.is_memory_source() {
+        None
+    } else {
+        let mut buf = vec![0u8; copy_len];
+        read_source_into(req, &mut buf)
+            .map_err(|hr| report_request_error(req, hr, "direct file read failed"))?;
+        Some(buf)
+    };
+
+    telemetry::measure_stage(Stage::DestWrite, || {
+        write_destination(req, dest, copy_len, |out| {
+            if let Some(ref bytes) = staged_file {
+                out.copy_from_slice(bytes);
+            } else {
+                read_source_into(req, out)?;
+            }
+            Ok(copy_len)
+        })
+    })
+    .map(|()| Outcome::DirectCopy)
+    .map_err(|hr| report_request_error(req, hr, "direct destination write failed"))
+}
+
+fn open_file_tag(req: &RawRequest) -> Option<&disk_cache::SourceFileTag> {
+    if req.is_memory_source() {
+        return None;
+    }
+    // SAFETY: non-memory request source is a live `ComObject<OpenFile>` kept
+    // alive by the title until completion.
+    unsafe { &*req.source.cast::<ComObject<OpenFile>>() }
+        .inner
+        .file_tag
+        .as_ref()
+}
+
+/// Reads the compressed source and, when both zlib and BCPack are enabled,
+/// executes the first-stage zlib inflate into an intermediate buffer.
+fn load_decode_input(req: &RawRequest, bc_fmt: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+    let raw_src = fetch_source_bytes(req)
+        .map_err(|hr| report_request_error(req, hr, "reading compressed source"))?;
+    if bc_fmt != 0 && req.uses_zlib() {
+        let mut inflated = vec![0u8; req.intermediate_size as usize];
+        let written = inflate_zlib(&raw_src, &mut inflated)
+            .map_err(|hr| report_request_error(req, hr, "stage-1 zlib inflate"))?;
+        inflated.truncate(written);
+        return Ok(Cow::Owned(inflated));
+    }
+    Ok(raw_src)
+}
+
+/// Executes the terminal decompression stage directly into `dst`.
+fn run_final_codec(
+    req: &RawRequest,
+    bc_fmt: u8,
+    tables: Option<&Tables>,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<usize, HRESULT> {
+    if let Some(tbl) = tables {
+        telemetry::measure_stage(Stage::BcpackDecode, || {
+            bcpack::decode(bc_fmt, src, dst, tbl)
+        })
+        .map(|()| dst.len())
+        .map_err(|err| report_request_error(req, HRESULT_INVALID_DATA, &err.to_string()))
+    } else {
+        inflate_zlib(src, dst).map_err(|hr| report_request_error(req, hr, "zlib inflate"))
+    }
+}
+
+fn fetch_source_bytes(req: &RawRequest) -> Result<Cow<'static, [u8]>, HRESULT> {
+    let _zone = pegasus_tracy::zone!("dstorage: fetch source");
+    let src_len = req.source_size as usize;
+    if req.is_memory_source() {
+        // SAFETY: title guarantees source memory stays valid through completion.
+        let slice = unsafe { std::slice::from_raw_parts(req.source.cast::<u8>(), src_len) };
+        return Ok(Cow::Borrowed(slice));
+    }
+    let mut owned = vec![0u8; src_len];
+    read_source_into(req, &mut owned)?;
+    Ok(Cow::Owned(owned))
+}
+
+fn read_source_into(req: &RawRequest, dst: &mut [u8]) -> Result<(), HRESULT> {
+    let _zone = pegasus_tracy::zone!("dstorage: source io");
+    telemetry::measure_stage(Stage::SourceRead, || read_source_raw(req, dst))
+}
+
+fn read_source_raw(req: &RawRequest, dst: &mut [u8]) -> Result<(), HRESULT> {
+    if req.is_memory_source() {
+        // SAFETY: title guarantees source memory spans `dst.len()` bytes until completion.
+        let src = unsafe { std::slice::from_raw_parts(req.source.cast::<u8>(), dst.len()) };
+        dst.copy_from_slice(src);
+        return Ok(());
+    }
+    // SAFETY: file source points to a valid `ComObject<OpenFile>` held open by the title.
+    let opened = unsafe { &*req.source.cast::<ComObject<OpenFile>>() };
+    let file_handle = &opened.inner.file;
+
+    let mut copied = 0usize;
+    while copied < dst.len() {
+        match file_handle.seek_read(&mut dst[copied..], req.offset + copied as u64) {
+            Ok(0) => return Err(HRESULT_HANDLE_EOF),
+            Ok(n) => copied += n,
+            Err(err) => return Err(win32_error_to_hr(&err)),
+        }
+    }
+    Ok(())
+}
+
+/// Inflates an RFC 1950 zlib stream into `dst`, returning bytes produced.
+fn inflate_zlib(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
+    let _zone = pegasus_tracy::zone!("dstorage: zlib inflate");
+    telemetry::measure_stage(Stage::ZlibInflate, || inflate_zlib_impl(src, dst))
+}
+
+fn inflate_zlib_impl(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static ZLIB_STATE: RefCell<zlib_rs::Inflate> =
+            RefCell::new(zlib_rs::Inflate::new(true, 15));
+    }
+
+    ZLIB_STATE.with_borrow_mut(|inflater| {
+        inflater.reset(true);
+
+        // `zlib_rs::Inflate::decompress` cannot distinguish a valid empty stream
+        // from output exhaustion when given a 0-byte slice, so substitute a
+        // 1-byte stack scratch buffer and verify `written <= dst_cap`.
+        let dst_cap = dst.len();
+        let mut zero_scratch = [0u8; 1];
+        let target = if dst_cap == 0 {
+            &mut zero_scratch[..]
+        } else {
+            dst
+        };
+
+        let mut src_cursor = 0usize;
+        let mut dst_cursor = 0usize;
+        let outcome = loop {
+            match inflater.decompress(
+                &src[src_cursor..],
+                &mut target[dst_cursor..],
+                zlib_rs::InflateFlush::NoFlush,
+            ) {
+                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                Ok(zlib_rs::Status::Ok) => {
+                    let next_in = inflater.total_in() as usize;
+                    let next_out = inflater.total_out() as usize;
+                    if next_in == src_cursor && next_out == dst_cursor {
+                        break Ok(zlib_rs::Status::BufError);
+                    }
+                    src_cursor = next_in;
+                    dst_cursor = next_out;
+                }
+                other => break other,
+            }
+        };
+
+        let written = inflater.total_out() as usize;
+        match outcome {
+            Ok(zlib_rs::Status::StreamEnd) if written <= dst_cap => Ok(written),
+            other => {
+                tracing::debug!(status = ?other, written, dst_cap, "dstorage: zlib inflate failed");
+                Err(HRESULT_INVALID_DATA)
+            }
+        }
+    })
+}
+
+fn builtin_bcpack_tables() -> Result<&'static Tables, HRESULT> {
+    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    match TABLES.get_or_init(|| {
+        Tables::builtin().map_err(|err| format!("built-in BCPack tables failed to load: {err}"))
+    }) {
+        Ok(tbl) => Ok(tbl),
+        Err(reason) => {
+            if !WARNED.swap(true, atomic::Ordering::Relaxed) {
+                tracing::warn!("dstorage: BCPack decoding unavailable: {reason}");
+            } else {
+                tracing::trace!("dstorage: BCPack decode skipped (tables unavailable)");
+            }
+            Err(E_NOTIMPL)
+        }
+    }
+}
+
+/// Executes `writer` against the destination slice (`len` bytes), coordinating
+/// GPU page guards for title-memory targets while writing directly into
+/// transient mip-streaming buffers.
+fn write_destination(
+    req: &RawRequest,
+    dest: Option<&ReadTarget>,
+    len: usize,
+    writer: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let _zone = pegasus_tracy::zone!("dstorage: write destination");
+    match dest {
+        Some(ReadTarget::Buffer(_hold)) => {
+            // SAFETY: the held mip buffer covers `destination_size >= len` bytes
+            // for the entire lifetime of this request.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), len) };
+            writer(slice).map(|_| ())
+        }
+        Some(ReadTarget::TitleMemory) => {
+            let addr = req.destination as usize;
+            pegasus_gpu::kernel_write_begins(addr, len);
+            // SAFETY: title owns `[addr, addr + destination_size)` until status completes.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), len) };
+            let write_res = writer(slice);
+            // Always notify the GPU layer after the user-mode write finishes
+            // (even on partial failure) so dirty pages are never missed.
+            pegasus_gpu::kernel_wrote(addr, len);
+            write_res.map(|_| ())
+        }
+        Some(ReadTarget::Declined) | None => Err(E_INVALIDARG),
+    }
+}
+
+// === Unit tests ===
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zero_request(options: u64, src_size: u32, inter_size: u32, dst_size: u32) -> RawRequest {
+        let null_dst = std::ptr::null_mut();
+        let null_src = std::ptr::null();
+        RawRequest {
+            options,
+            destination: null_dst,
+            page_offset: 0,
+            destination_size: dst_size,
+            source: null_src,
+            offset: 0,
+            source_size: src_size,
+            intermediate_size: inter_size,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn mip_read_request(ptr: *mut u8, options: u64, src_size: u32, dst_size: u32) -> RawRequest {
+        let mut req = zero_request(options, src_size, 0, dst_size);
+        req.destination = ptr.cast();
+        req
+    }
+
+    fn alloc_test_queue() -> *mut ComObject<QueueObject> {
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 8,
+            priority: 0,
+            name: std::ptr::null(),
+            extra_flags: 1,
+        };
         let mut raw = std::ptr::null_mut();
-        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
+        assert_eq!(
+            factory_create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw),
+            S_OK
+        );
         raw.cast()
     }
 
-    #[test]
-    fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
-        let (a, b) = (queue_for_test(), queue_for_test());
-        let mut bytes = [0u8; 96];
-        let source = [1u8; 32];
-        let at = bytes.as_ptr() as usize;
-        let r = Request {
-            options: MEMORY_SOURCE, destination: bytes.as_mut_ptr().cast(), _page_offset: 0, destination_size: 32,
-            source: source.as_ptr().cast(), offset: 0, source_size: 32, intermediate_size: 0, tag: 0, name: std::ptr::null(),
-        };
-        enqueue_request(a, &r);
-        enqueue_request(b, &r);
-        enqueue_request(b, &Request { destination: bytes[64..].as_mut_ptr().cast(), ..r });
-        assert!(destination_in_flight(at + 64, 32));
-
-        let scheduler = scheduler().unwrap();
-        let job = {
-            let mut lanes = scheduler.lock();
-            // SAFETY: the test holds its newly created queue until `release`.
-            let id = unsafe { (*a).state.id };
-            lanes.submit(id);
-            assert!(lanes.destinations.meets(at, 32));
-            let job = lanes.start().expect("the submitted read");
-            assert_eq!(job.lane, id);
-            job
-        };
-        close(b);
-        assert!(!destination_in_flight(at + 64, 32));
-        assert!(destination_in_flight(at + 31, 1));
-        scheduler.lock().finish(&job, Err(E_INVALIDARG));
-        assert!(!destination_in_flight(at, 32));
-        release(a);
-        release(b);
+    fn alloc_test_status(capacity: u32) -> StatusArrayPtr {
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(
+            factory_create_status_array(
+                std::ptr::null(),
+                capacity,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut raw,
+            ),
+            S_OK
+        );
+        raw.cast()
     }
 
-    #[test]
-    fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        assert_eq!(dstorage_workers_for(None, 12), 8);
-        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    fn enqueue_sched_read(sched: &mut IoScheduler, qid: u64, src_size: u32) {
+        sched
+            .queues
+            .get_mut(&qid)
+            .expect("queue exists")
+            .staged_cmds
+            .push(PendingCommand::Read {
+                request: zero_request(0, src_size, 0, src_size),
+                target: None,
+            });
+        sched.submit_queue(qid);
     }
 
-    fn test_lanes(staging: u64) -> Lanes {
-        Lanes {
-            lanes: HashMap::new(),
-            destinations: Default::default(),
-            next_id: 0,
-            next_seq: 0,
-            staged: 0,
-            staging,
-            starved: false,
-            blocked: None,
-            clock: [0; 3],
-            now: 0,
-            lane_now: [0; 3],
-        }
-    }
-
-    fn test_req(source_size: u32, options: u64) -> Request {
-        Request {
-            options,
-            destination: std::ptr::null_mut(),
-            _page_offset: 0,
-            destination_size: source_size,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        }
-    }
-
-    fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
-        lanes
-            .lanes
-            .get_mut(&id)
-            .unwrap()
-            .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
-        lanes.submit(id);
-    }
-
-    #[test]
-    fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
-        let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 8));
-        lanes.lanes.insert(2, Lane::new(0, 8));
-
-        push_read(&mut lanes, 1, 20 << 20);
-        let mut large = lanes.start().expect("first large request allowed");
-        assert_eq!(large.lane, 1);
-        assert_eq!(lanes.staged, 20 << 20);
-        lanes.release_staging(&mut large);
-        assert_eq!(lanes.staged, 0);
-        assert_eq!(large.staging, 0);
-        lanes.finish(&large, Ok(()));
-        assert_eq!(lanes.staged, 0);
-
-        push_read(&mut lanes, 2, 10 << 20);
-        let hold = lanes.start().expect("10 MiB request fits");
-        assert_eq!(lanes.staged, 10 << 20);
-
-        push_read(&mut lanes, 1, 12 << 20);
-        push_read(&mut lanes, 2, 4 << 20);
-
-        let small = lanes.start().expect("smaller lane 2 request bypasses HoL");
-        assert_eq!(small.lane, 2);
-        assert_eq!(lanes.staged, 14 << 20);
-        assert!(!lanes.starved);
-
-        assert!(lanes.start().is_none());
-        assert!(lanes.starved);
-
-        lanes.finish(&hold, Ok(()));
-        lanes.finish(&small, Ok(()));
-        assert_eq!(lanes.staged, 0);
-        let now_fits = lanes.start().expect("lane 1 fits once staging freed");
-        assert_eq!(now_fits.lane, 1);
-        lanes.finish(&now_fits, Ok(()));
-    }
-
-    #[test]
-    fn start_prevents_hol_starvation_under_sustained_small_requests() {
-        let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 32));
-        lanes.lanes.insert(2, Lane::new(0, 64));
-
-        push_read(&mut lanes, 2, 10 << 20);
-        let hold = lanes.start().expect("10 MiB hold starts");
-        assert_eq!(lanes.staged, 10 << 20);
-
-        push_read(&mut lanes, 1, 12 << 20);
-        for _ in 0..8 {
-            push_read(&mut lanes, 2, 2 << 20);
-        }
-
-        let mut bypasses = 0usize;
-        for _ in 0..(MAX_HOL_BYPASS + 4) {
-            if let Some(job) = lanes.start() {
-                assert_eq!(job.lane, 2, "only small fitting requests may bypass hold");
-                bypasses += 1;
-                lanes.finish(&job, Ok(()));
-                push_read(&mut lanes, 2, 2 << 20);
-            } else {
-                assert!(lanes.starved);
-                break;
-            }
-        }
-        assert_eq!(bypasses, MAX_HOL_BYPASS);
-
-        lanes.finish(&hold, Ok(()));
-        assert_eq!(lanes.staged, 0);
-        let large = lanes
-            .start()
-            .expect("blocked large winner starts immediately after drain");
-        assert_eq!(large.lane, 1);
-        assert_eq!(large.staging, 12 << 20);
-        lanes.finish(&large, Ok(()));
-
-        let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 32));
-        lanes.lanes.insert(2, Lane::new(0, 64));
-
-        push_read(&mut lanes, 2, 8 << 20);
-        let hold = lanes.start().expect("8 MiB hold starts");
-        push_read(&mut lanes, 1, 12 << 20);
-        push_read(&mut lanes, 2, 6 << 20);
-        push_read(&mut lanes, 2, 6 << 20);
-
-        let mut in_flight = lanes.start().expect("first 6 MiB bypasses hold");
-        assert_eq!(in_flight.lane, 2);
-        lanes.finish(&hold, Ok(()));
-        assert_eq!(lanes.staged, 6 << 20);
-
-        let mut total_bypasses = 1usize;
-        for _ in 0..MAX_HOL_BYPASS {
-            push_read(&mut lanes, 2, 6 << 20);
-            if let Some(next) = lanes.start() {
-                assert_eq!(next.lane, 2);
-                total_bypasses += 1;
-                lanes.finish(&in_flight, Ok(()));
-                in_flight = next;
-            } else {
-                assert!(lanes.starved);
-                break;
-            }
-        }
-        assert_eq!(total_bypasses, MAX_HOL_BYPASS);
-        assert!(lanes.start().is_none());
-        assert!(lanes.starved);
-
-        lanes.finish(&in_flight, Ok(()));
-        assert_eq!(lanes.staged, 0);
-        let large = lanes
-            .start()
-            .expect("12 MiB winner starts once remaining bypass drains");
-        assert_eq!(large.lane, 1);
-        lanes.finish(&large, Ok(()));
-
-        let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 32));
-        lanes.lanes.insert(2, Lane::new(0, 64));
-
-        push_read(&mut lanes, 2, 10 << 20);
-        let hold = lanes.start().expect("10 MiB hold starts");
-        push_read(&mut lanes, 1, 20 << 20);
-        for _ in 0..8 {
-            push_read(&mut lanes, 2, 2 << 20);
-        }
-
-        for _ in 0..MAX_HOL_BYPASS {
-            let job = lanes.start().expect("bypass within budget");
-            assert_eq!(job.lane, 2);
-            lanes.finish(&job, Ok(()));
-            push_read(&mut lanes, 2, 2 << 20);
-        }
-        assert!(lanes.start().is_none());
-        assert!(lanes.starved);
-
-        lanes.finish(&hold, Ok(()));
-        assert_eq!(lanes.staged, 0);
-        let oversized = lanes
-            .start()
-            .expect("oversized request starts when staged == 0");
-        assert_eq!(oversized.lane, 1);
-        assert_eq!(lanes.staged, 20 << 20);
-        lanes.finish(&oversized, Ok(()));
-
-        let resumed = lanes
-            .start()
-            .expect("small stream resumes once oversized finishes");
-        assert_eq!(resumed.lane, 2);
-        lanes.finish(&resumed, Ok(()));
-    }
-
-    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
-        let handle = pegasus_gpu::mips::hand_out(&pegasus_gpu::mips::Range {
-            kind: pegasus_gpu::mips::Kind::Whole,
-            texinfo: 0x1000,
-            class: 0,
-            desc: [0; 14],
-            first: 0,
+    fn create_mip_buffer(len: u64) -> (u64, *mut u8) {
+        let allow_cpu_read = true;
+        let is_shifted = false;
+        let range = gpu_mips::RangeAsk {
+            kind: gpu_mips::RangeKind::Whole,
+            texinfo_label: 0x2000,
+            class_key: 0u64,
+            console_desc: [0u32; 14],
+            first_level: 0,
             size: len,
-            cpu_read: true,
-            shifted: false,
-            content: None,
+            cpu_reads_level0: allow_cpu_read,
+            starts_at_first: is_shifted,
+            content_name: Option::None,
+        };
+        let mip_id = gpu_mips::hand_out(&range);
+        let buf_ptr = gpu_mips::read_into(mip_id, 0, len);
+        gpu_mips::issued(mip_id);
+        assert!(gpu_mips::reads_pending(mip_id));
+        let queried = gpu_mips::destination(buf_ptr as usize, len as usize);
+        assert!(matches!(queried, ReadTarget::Buffer(_hold)));
+        (mip_id, buf_ptr)
+    }
+
+    #[test]
+    fn factory_entry_validates_iid_and_output_pointer() {
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(&FACTORY_IID, &mut ptr), S_OK);
+        assert!(!ptr.is_null());
+
+        let bogus = Guid::new(1, 2, 3, [4; 8]);
+        let mut bad = std::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(&bogus, &mut bad), E_NOINTERFACE);
+        assert_eq!(
+            DStorageGetFactory(std::ptr::null(), &mut bad),
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            DStorageGetFactory(&FACTORY_IID, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn staging_footprint_accounts_for_file_and_two_stage_buffers() {
+        let src = 8 << 20;
+        let inter = 24 << 20;
+        let dst = 64 << 20;
+
+        assert_eq!(
+            zero_request(0, src, inter, dst).staging_footprint() * 4,
+            DEFAULT_STAGING_BYTES
+        );
+        assert_eq!(
+            zero_request(OPT_SRC_MEMORY, src, inter, dst).staging_footprint(),
+            0
+        );
+        assert_eq!(
+            zero_request(OPT_ZLIB, src, inter, dst).staging_footprint(),
+            u64::from(src)
+        );
+        assert_eq!(
+            zero_request(OPT_ZLIB | (1 << 1), src, inter, dst).staging_footprint(),
+            DEFAULT_STAGING_BYTES
+        );
+        assert_eq!(
+            zero_request(OPT_SRC_MEMORY | OPT_ZLIB | (1 << 1), src, inter, dst).staging_footprint(),
+            u64::from(inter)
+        );
+    }
+
+    #[test]
+    fn worker_count_scales_by_ram_tier_and_cpu_count() {
+        let cases = [
+            (Some(15), 16, 4),
+            (Some(16), 16, 4),
+            (Some(17), 16, 6),
+            (Some(23), 16, 6),
+            (Some(24), 16, 6),
+            (Some(25), 16, 12),
+            (Some(31), 24, 12),
+            (Some(32), 16, 12),
+            (Some(33), 32, 16),
+            (Some(63), 32, 16),
+            (Some(64), 32, 16),
+            (Some(65), 32, 24),
+            (Some(128), 32, 24),
+            (None, 12, 8),
+            (Some(32), 4, 4),
+            (Some(16), 0, 1),
+        ];
+        for (ram, cpus, expected) in cases {
+            assert_eq!(resolve_worker_count(ram, cpus), expected);
+        }
+        assert_eq!(parse_staging_mb("8"), Some(16 << 20));
+        assert_eq!(parse_staging_mb("64"), Some(64 << 20));
+        assert_eq!(parse_staging_mb("2048"), Some(512 << 20));
+        assert_eq!(parse_staging_mb("bad"), None);
+    }
+
+    #[test]
+    fn scheduler_allows_oversized_when_idle_and_bypasses_hol_with_early_release() {
+        let mut sched = IoScheduler::new(16 << 20);
+        let hi = sched.register_queue(1, 8);
+        let norm = sched.register_queue(0, 8);
+
+        // Oversized single read runs when staging_used == 0 and releases early cleanly.
+        enqueue_sched_read(&mut sched, hi, 20 << 20);
+        let mut oversized = sched.dispatch_next().expect("oversized starts when idle");
+        assert_eq!(oversized.queue_id, hi);
+        assert_eq!(sched.staging_used, 20 << 20);
+        let _ = sched.release_staging_early(&mut oversized);
+        assert_eq!(sched.staging_used, 0);
+        assert_eq!(oversized.staging_bytes, 0);
+        sched.complete_work(&oversized, Ok(()));
+        assert_eq!(sched.staging_used, 0);
+
+        // Hold 10 MiB, enqueue blocked 12 MiB on hi and fitting 4 MiB on norm.
+        enqueue_sched_read(&mut sched, norm, 10 << 20);
+        let hold = sched.dispatch_next().expect("10 MiB hold");
+        assert_eq!(sched.staging_used, 10 << 20);
+        enqueue_sched_read(&mut sched, hi, 12 << 20);
+        enqueue_sched_read(&mut sched, norm, 4 << 20);
+
+        let small = sched.dispatch_next().expect("4 MiB bypasses HoL");
+        assert_eq!(small.queue_id, norm);
+        assert_eq!(sched.staging_used, 14 << 20);
+        assert!(!sched.staging_starved);
+
+        assert!(sched.dispatch_next().is_none());
+        assert!(sched.staging_starved);
+
+        sched.complete_work(&hold, Ok(()));
+        sched.complete_work(&small, Ok(()));
+        assert_eq!(sched.staging_used, 0);
+        let unblocked = sched.dispatch_next().expect("12 MiB runs after drain");
+        assert_eq!(unblocked.queue_id, hi);
+        sched.complete_work(&unblocked, Ok(()));
+    }
+
+    #[test]
+    fn scheduler_caps_hol_bypasses_to_prevent_starvation() {
+        // Case A: continuous small-read stream cannot starve a blocked 12 MiB winner.
+        let mut sched = IoScheduler::new(16 << 20);
+        let hi = sched.register_queue(1, 32);
+        let norm = sched.register_queue(0, 64);
+
+        enqueue_sched_read(&mut sched, norm, 10 << 20);
+        let hold = sched.dispatch_next().expect("hold");
+        assert_eq!(sched.staging_used, 10 << 20);
+        enqueue_sched_read(&mut sched, hi, 12 << 20);
+        for _ in 0..8 {
+            enqueue_sched_read(&mut sched, norm, 2 << 20);
+        }
+
+        let mut bypass_count = 0usize;
+        for _ in 0..(HOL_BYPASS_CAP + 4) {
+            if let Some(job) = sched.dispatch_next() {
+                assert_eq!(job.queue_id, norm);
+                bypass_count += 1;
+                sched.complete_work(&job, Ok(()));
+                enqueue_sched_read(&mut sched, norm, 2 << 20);
+            } else {
+                assert!(sched.staging_starved);
+                break;
+            }
+        }
+        assert_eq!(bypass_count, HOL_BYPASS_CAP);
+
+        sched.complete_work(&hold, Ok(()));
+        assert_eq!(sched.staging_used, 0);
+        let big = sched.dispatch_next().expect("blocked winner drains next");
+        assert_eq!(big.queue_id, hi);
+        assert_eq!(big.staging_bytes, 12 << 20);
+        sched.complete_work(&big, Ok(()));
+
+        // Case B: staggered bypasses keeping partial staging occupied still hit cap.
+        let mut sched = IoScheduler::new(16 << 20);
+        let hi = sched.register_queue(1, 32);
+        let norm = sched.register_queue(0, 64);
+
+        enqueue_sched_read(&mut sched, norm, 8 << 20);
+        let hold = sched.dispatch_next().expect("8 MiB hold");
+        enqueue_sched_read(&mut sched, hi, 12 << 20);
+        enqueue_sched_read(&mut sched, norm, 6 << 20);
+        enqueue_sched_read(&mut sched, norm, 6 << 20);
+
+        let mut active = sched.dispatch_next().expect("first 6 MiB bypass");
+        assert_eq!(active.queue_id, norm);
+        sched.complete_work(&hold, Ok(()));
+        assert_eq!(sched.staging_used, 6 << 20);
+        let mut staggered_bypasses = 1usize;
+        for _ in 0..HOL_BYPASS_CAP {
+            enqueue_sched_read(&mut sched, norm, 6 << 20);
+            if let Some(next) = sched.dispatch_next() {
+                assert_eq!(next.queue_id, norm);
+                staggered_bypasses += 1;
+                sched.complete_work(&active, Ok(()));
+                active = next;
+            } else {
+                assert!(sched.staging_starved);
+                break;
+            }
+        }
+        assert_eq!(staggered_bypasses, HOL_BYPASS_CAP);
+        assert!(sched.dispatch_next().is_none());
+        assert!(sched.staging_starved);
+        sched.complete_work(&active, Ok(()));
+        assert_eq!(sched.staging_used, 0);
+        let big = sched
+            .dispatch_next()
+            .expect("12 MiB runs once staging clears");
+        assert_eq!(big.queue_id, hi);
+        sched.complete_work(&big, Ok(()));
+
+        // Case C: oversized (> staging limit) winner runs once in-flight reaches 0.
+        let mut sched = IoScheduler::new(16 << 20);
+        let hi = sched.register_queue(1, 32);
+        let norm = sched.register_queue(0, 64);
+        enqueue_sched_read(&mut sched, norm, 10 << 20);
+        let hold = sched.dispatch_next().expect("hold");
+        enqueue_sched_read(&mut sched, hi, 20 << 20);
+        for _ in 0..8 {
+            enqueue_sched_read(&mut sched, norm, 2 << 20);
+        }
+        for _ in 0..HOL_BYPASS_CAP {
+            let job = sched.dispatch_next().expect("bypass within cap");
+            assert_eq!(job.queue_id, norm);
+            sched.complete_work(&job, Ok(()));
+            enqueue_sched_read(&mut sched, norm, 2 << 20);
+        }
+        assert!(sched.dispatch_next().is_none());
+        assert!(sched.staging_starved);
+        sched.complete_work(&hold, Ok(()));
+        assert_eq!(sched.staging_used, 0);
+        let huge = sched
+            .dispatch_next()
+            .expect("oversized runs at staged == 0");
+        assert_eq!(huge.queue_id, hi);
+        assert_eq!(sched.staging_used, 20 << 20);
+        sched.complete_work(&huge, Ok(()));
+        let resumed = sched.dispatch_next().expect("small stream resumes");
+        assert_eq!(resumed.queue_id, norm);
+        sched.complete_work(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn status_entries_complete_strictly_in_order_with_first_error() {
+        let status_arr = alloc_test_status(2);
+        let mut sched = IoScheduler::new(16 << 20);
+        let qid = sched.register_queue(0, 16);
+
+        let q = sched.queues.get_mut(&qid).unwrap();
+        q.staged_cmds.push(PendingCommand::Read {
+            request: zero_request(OPT_SRC_MEMORY, 16, 0, 16),
+            target: None,
         });
-        let ptr = pegasus_gpu::mips::read_into(handle, 0, len);
-        pegasus_gpu::mips::issued(handle);
-        assert!(pegasus_gpu::mips::reads_pending(handle));
+        q.staged_cmds.push(PendingCommand::Read {
+            request: zero_request(OPT_SRC_MEMORY, 16, 0, 16),
+            target: None,
+        });
+        // SAFETY: `status_arr` has capacity 2.
+        unsafe { &*status_arr }.inner.slots[0].store(E_PENDING, atomic::Ordering::Release);
+        com_add_ref(status_arr);
+        q.staged_cmds.push(PendingCommand::Status(StatusMarker {
+            array_ptr: status_arr,
+            index: 0,
+            submitted_at: SubmitMark::capture(),
+        }));
+        q.staged_cmds.push(PendingCommand::Read {
+            request: zero_request(OPT_SRC_MEMORY, 16, 0, 16),
+            target: None,
+        });
+        // SAFETY: `status_arr` has capacity 2.
+        unsafe { &*status_arr }.inner.slots[1].store(E_PENDING, atomic::Ordering::Release);
+        com_add_ref(status_arr);
+        q.staged_cmds.push(PendingCommand::Status(StatusMarker {
+            array_ptr: status_arr,
+            index: 1,
+            submitted_at: SubmitMark::capture(),
+        }));
+
+        sched.submit_queue(qid);
+        let j0 = sched.dispatch_next().unwrap();
+        let j1 = sched.dispatch_next().unwrap();
+        let j2 = sched.dispatch_next().unwrap();
+
+        assert!(!status_is_complete(status_arr, 0));
+        assert!(!status_is_complete(status_arr, 1));
+
+        // Finish out of order: j2 succeeds, j1 fails with INVALID_DATA, then j0 fails with EOF.
+        sched.complete_work(&j2, Ok(()));
+        assert!(!status_is_complete(status_arr, 0));
+        assert!(!status_is_complete(status_arr, 1));
+
+        sched.complete_work(&j1, Err(HRESULT_INVALID_DATA));
+        assert!(!status_is_complete(status_arr, 0));
+
+        sched.complete_work(&j0, Err(HRESULT_HANDLE_EOF));
+        // Status 0 must report j0's error (first in submission order), and status 1 S_OK.
+        assert!(status_is_complete(status_arr, 0));
+        assert_eq!(status_get_hresult(status_arr, 0), HRESULT_HANDLE_EOF);
+        assert!(status_is_complete(status_arr, 1));
+        assert_eq!(status_get_hresult(status_arr, 1), S_OK);
+        assert_eq!(status_get_hresult(status_arr, 99), E_INVALIDARG);
+
+        com_release(status_arr);
+    }
+
+    #[test]
+    fn closing_one_queue_keeps_overlapping_running_destination_protected() {
+        let qa = alloc_test_queue();
+        let qb = alloc_test_queue();
+        let mut target = [0u8; 96];
+        let src = [7u8; 32];
+        let base_addr = target.as_ptr() as usize;
+
+        let req_a = RawRequest {
+            options: OPT_SRC_MEMORY,
+            destination: target.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: 32,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let req_b_tail = RawRequest {
+            destination: target[64..].as_mut_ptr().cast(),
+            ..req_a
+        };
+
+        queue_enqueue_request(qa, &req_a);
+        queue_enqueue_request(qb, &req_a);
+        queue_enqueue_request(qb, &req_b_tail);
+        assert!(destination_in_flight(base_addr + 64, 32));
+
+        let pool = worker_pool().unwrap();
+        let item = {
+            let mut sched = pool.lock_sched();
+            // SAFETY: `qa` is alive until `com_release(qa)`.
+            let qid = unsafe { (*qa).inner.queue_id };
+            sched.submit_queue(qid);
+            assert!(sched.dest_index.meets(base_addr, 32));
+            let dispatched = sched.dispatch_next().expect("submitted read dispatches");
+            assert_eq!(dispatched.queue_id, qid);
+            dispatched
+        };
+
+        queue_close(qb);
+        assert!(!destination_in_flight(base_addr + 64, 32));
+        assert!(destination_in_flight(base_addr + 31, 1));
+
+        pool.lock_sched().complete_work(&item, Err(E_INVALIDARG));
+        assert!(!destination_in_flight(base_addr, 32));
+
+        com_release(qa);
+        com_release(qb);
+    }
+
+    #[test]
+    fn closing_or_enqueueing_closed_queue_lands_mip_buffers_failed() {
+        // 1. Unsubmitted mip read dropped on queue close.
+        let q1 = alloc_test_queue();
+        let (h1, p1) = create_mip_buffer(64);
+        let r1 = mip_read_request(p1, OPT_SRC_MEMORY, 64, 64);
+        queue_enqueue_request(q1, &r1);
+        queue_close(q1);
+        assert!(!gpu_mips::reads_pending(h1));
         assert!(matches!(
-            pegasus_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
+            gpu_mips::destination(p1 as usize, 64),
+            ReadTarget::TitleMemory
         ));
-        (handle, ptr)
-    }
+        gpu_mips::release(h1);
+        com_release(q1);
 
-    #[test]
-    fn close_lane_releases_unsubmitted_mip_destinations() {
-        let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
-        let req = Request {
-            options: MEMORY_SOURCE,
-            destination: ptr.cast(),
-            _page_offset: 0,
-            destination_size: 64,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size: 64,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
+        // 2. Submitted-but-unstarted mip read dropped on queue close.
+        let q2 = alloc_test_queue();
+        let (h2, p2) = create_mip_buffer(64);
+        let pool = worker_pool().unwrap();
+        let blocking_size = {
+            let mut sched = pool.lock_sched();
+            sched.staging_used += 1;
+            u32::try_from(sched.staging_limit.max(1)).unwrap_or(u32::MAX)
         };
-        enqueue_request(q, &req);
-        close(q);
-
-        assert!(
-            !pegasus_gpu::mips::reads_pending(handle),
-            "closing a queue with an unsubmitted mip read must land it failed"
-        );
-        assert!(
-            matches!(pegasus_gpu::mips::destination(ptr as usize, 64), Destination::Title),
-            "transient mip buffer must be removed after unsubmitted read is dropped"
-        );
-        pegasus_gpu::mips::release(handle);
-        release(q);
-    }
-
-    #[test]
-    fn close_lane_releases_submitted_unstarted_mip_destinations() {
-        let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
-        let scheduler = scheduler().unwrap();
-
-        // Reserve 1 byte of staging while submitting a read whose staging size
-        // equals `lanes.staging`, so workers cannot start it before `close(q)`
-        // drains `lane.reads` (without blocking other tests' 0-staging reads).
-        let source_size = {
-            let mut lanes = scheduler.lock();
-            lanes.staged += 1;
-            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
-        };
-
-        let req = Request {
-            options: 0,
-            destination: ptr.cast(),
-            _page_offset: 0,
-            destination_size: 64,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        enqueue_request(q, &req);
+        let r2 = mip_read_request(p2, 0, blocking_size, 64);
+        queue_enqueue_request(q2, &r2);
         {
-            let mut lanes = scheduler.lock();
-            // SAFETY: test holds `q` until `release(q)`.
-            let q_id = unsafe { (*q).state.id };
-            lanes.submit(q_id);
-            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+            let mut sched = pool.lock_sched();
+            // SAFETY: `q2` is valid until `com_release(q2)`.
+            let qid = unsafe { (*q2).inner.queue_id };
+            sched.submit_queue(qid);
+            assert_eq!(sched.queues[&qid].ready_reads.len(), 1);
         }
-
-        close(q);
+        queue_close(q2);
         {
-            let mut lanes = scheduler.lock();
-            lanes.staged -= 1;
-            scheduler.work.notify_all();
+            let mut sched = pool.lock_sched();
+            sched.staging_used -= 1;
+            pool.work_ready.notify_all();
         }
+        assert!(!gpu_mips::reads_pending(h2));
+        assert!(matches!(
+            gpu_mips::destination(p2 as usize, 64),
+            ReadTarget::TitleMemory
+        ));
+        gpu_mips::release(h2);
+        com_release(q2);
 
-        assert!(
-            !pegasus_gpu::mips::reads_pending(handle),
-            "closing a queue with a submitted unstarted mip read must land it failed"
-        );
-        assert!(
-            matches!(pegasus_gpu::mips::destination(ptr as usize, 64), Destination::Title),
-            "transient mip buffer must be removed after queued read is dropped"
-        );
-        pegasus_gpu::mips::release(handle);
-        release(q);
+        // 3. Enqueue onto an already-closed queue lands mip destination failed immediately.
+        let q3 = alloc_test_queue();
+        queue_close(q3);
+        let (h3, p3) = create_mip_buffer(64);
+        let r3 = mip_read_request(p3, OPT_SRC_MEMORY, 64, 64);
+        queue_enqueue_request(q3, &r3);
+        assert!(!gpu_mips::reads_pending(h3));
+        assert!(matches!(
+            gpu_mips::destination(p3 as usize, 64),
+            ReadTarget::TitleMemory
+        ));
+        gpu_mips::release(h3);
+        com_release(q3);
     }
 
     #[test]
-    fn enqueue_on_closed_queue_releases_mip_destination() {
-        let q = queue_for_test();
-        close(q);
+    fn zlib_inflate_handles_normal_empty_and_invalid_streams() {
+        let plain = b"PegasusVI DirectStorage round-trip zlib verification payload 0123456789";
+        let mut comp_buf = vec![0u8; zlib_rs::compress_bound(plain.len())];
+        let (compressed, rc) =
+            zlib_rs::compress_slice(&mut comp_buf, plain, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
-        let req = Request {
-            options: MEMORY_SOURCE,
-            destination: ptr.cast(),
-            _page_offset: 0,
-            destination_size: 64,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size: 64,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        enqueue_request(q, &req);
+        // Exact and larger output buffers succeed.
+        let mut out = vec![0u8; plain.len() + 16];
+        let written = inflate_zlib_impl(compressed, &mut out).expect("valid inflate");
+        assert_eq!(written, plain.len());
+        assert_eq!(&out[..written], plain);
 
-        assert!(
-            !pegasus_gpu::mips::reads_pending(handle),
-            "enqueueing onto an already-closed queue must land the mip destination failed"
+        // Undersized output buffer fails cleanly with HRESULT_INVALID_DATA.
+        let mut tiny = vec![0u8; 4];
+        assert_eq!(
+            inflate_zlib_impl(compressed, &mut tiny),
+            Err(HRESULT_INVALID_DATA)
         );
-        assert!(
-            matches!(pegasus_gpu::mips::destination(ptr as usize, 64), Destination::Title),
-            "transient mip buffer must be removed when enqueue drops a read on a closed queue"
+
+        // Valid empty stream into 0-byte destination succeeds.
+        let mut empty_comp_buf = vec![0u8; zlib_rs::compress_bound(0)];
+        let (empty_comp, rc2) =
+            zlib_rs::compress_slice(&mut empty_comp_buf, &[], zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc2, zlib_rs::ReturnCode::Ok);
+        let mut zero_dst = [0u8; 0];
+        assert_eq!(inflate_zlib_impl(empty_comp, &mut zero_dst), Ok(0));
+
+        // Non-empty stream into 0-byte destination fails.
+        assert_eq!(
+            inflate_zlib_impl(compressed, &mut zero_dst),
+            Err(HRESULT_INVALID_DATA)
         );
-        pegasus_gpu::mips::release(handle);
-        release(q);
+
+        // Corrupt bytes fail with HRESULT_INVALID_DATA.
+        assert_eq!(
+            inflate_zlib_impl(&[0xDE, 0xAD, 0xBE, 0xEF], &mut out),
+            Err(HRESULT_INVALID_DATA)
+        );
     }
 }

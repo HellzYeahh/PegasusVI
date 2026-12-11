@@ -13,7 +13,7 @@ pub const ROOT_MARKER: &str = ".pegasus-root";
 pub enum PolicyError {
     #[error(
         "refusing to use {path} for game-derived data: it is inside the PegasusVI source tree \
-         ({root}). Keep game files, caches and outputs outside the repository"
+         ({root}); place game files, caches, and outputs outside the source checkout"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
     #[error("cannot resolve {path}: {source}")]

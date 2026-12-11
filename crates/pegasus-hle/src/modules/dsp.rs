@@ -9,21 +9,20 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
-//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
-//! channel counts, or block sizes output silence.
+//! Mono 1024-sample convolution streams run on the CPU through our radix-4
+//! real FFT ([`fft`]) and runtime-dispatched AVX-512/AVX2/scalar partitioned
+//! convolver ([`convolution`]). Other modes write silence and publish completion.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-mod convolution;
-mod fft;
+mod convolution; // partitioned overlap-save reverb
+mod fft; // 2048-point real / 1024-point radix-4 FFT
 
-use convolution::ConvolutionState;
+use self::convolution::PartitionedReverb;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -69,16 +68,16 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    reverb: Option<PartitionedReverb>,
 }
 
-/// One block of work.
+/// Single DSP block submission descriptor (`XDspCommand`).
 #[repr(C)]
 pub struct Command {
     gains: [f32; 2],
     input: *const f32,
     output: *mut f32,
-    reserved: u64,
+    reserved_tail: u64,
 }
 
 pub extern "system" fn XDspConnectWithMaximumStreamLimit(
@@ -105,7 +104,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
         ir_seconds,
         max_streams,
         max_channels,
-        "audio DSP: connected"
+        "chad DSP instance connected"
     );
     let dsp = Box::new(Dsp {
         max_streams,
@@ -156,13 +155,7 @@ pub extern "system" fn XDspActivate(
         return E_INVALIDARG;
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
-    tracing::trace!(
-        kind,
-        options,
-        frames,
-        channels,
-        "audio DSP stream: activated"
-    );
+    tracing::trace!(kind, options, frames, channels, "chad DSP stream activated");
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
@@ -182,7 +175,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        reverb: PartitionedReverb::try_from_desc(desc),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -204,8 +197,10 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// Runs one DSP command synchronously and publishes the completion ticket.
+/// Mono 1024-sample convolution runs via [`PartitionedReverb`] in two phases
+/// so in-place submissions (`input == output`) never violate Rust aliasing;
+/// unsupported stream configurations emit zeroed silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -217,18 +212,22 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
+        if let Some(reverb) = stream.reverb.as_mut()
             && !command.input.is_null()
         {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            conv.process(input, output, command.gains);
+            // Phase 1: ingest input into the FDL and convolve before creating
+            // any `&mut` reference to `output` (safe even when `input == output`).
+            {
+                // SAFETY: mono 1024-sample convolution; title supplies `BLOCK_SIZE` floats.
+                let in_blk = unsafe { &*command.input.cast::<[f32; BLOCK_SIZE]>() };
+                reverb.ingest_and_convolve(in_blk);
+            }
+            // Phase 2: inverse FFT and linear gain ramp directly into `output`.
+            {
+                // SAFETY: `input` borrow has ended; title supplies `BLOCK_SIZE` output floats.
+                let out_blk = unsafe { &mut *command.output.cast::<[f32; BLOCK_SIZE]>() };
+                reverb.synthesize_output(out_blk, command.gains);
+            }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
@@ -237,13 +236,13 @@ pub extern "system" fn XDspSubmitCommand(
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads; the
-    // release fence ensures output samples are visible before `completed`.
+    // SAFETY: `status` is `#[repr(C)]` and polled by title threads; writing
+    // `submitted`/`result` before a Release atomic store to `completed` makes
+    // all output PCM samples visible before the title observes completion.
     unsafe {
         std::ptr::write_volatile(&mut status.submitted, next);
         std::ptr::write_volatile(&mut status.result, S_OK);
-        fence(Ordering::Release);
-        std::ptr::write_volatile(&mut status.completed, next);
+        AtomicU32::from_ptr(&raw mut status.completed).store(next, Ordering::Release);
     }
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
@@ -267,168 +266,248 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
-    StreamDesc {
+pub(super) fn make_stream_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
+    // An empty response is passed as a null pointer, not a dangling one.
+    let ir_ptr = (!ir.is_empty())
+        .then(|| ir.as_ptr())
+        .unwrap_or(std::ptr::null());
+    let ir_len = ir.len() as u32;
+    let desc = StreamDesc {
         kind,
         options: 0,
         frames,
         channels,
-        ir_floats: ir.len() as u32,
-        ir: if ir.is_empty() {
-            std::ptr::null()
-        } else {
-            ir.as_ptr()
-        },
-    }
+        ir_floats: ir_len,
+        ir: ir_ptr,
+    };
+    desc
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fft::{FFT_SIZE, IFFT_SCALE};
+    use std::f64::consts::TAU;
+
+    use super::fft::{CONSOLE_IFFT_GAIN, TRANSFORM_LEN};
     use super::*;
 
-    #[test]
-    fn unsupported_modes_output_silence_and_publish_completion() {
-        let mut dsp_mem = vec![0u8; 0x1_0000];
-        let mut dsp = std::ptr::null_mut();
+    fn connect_test_dsp(backing: &mut [u8], max_streams: u32) -> *mut Dsp {
+        let mut dsp_handle = std::ptr::null_mut();
         let hr = XDspConnectWithMaximumStreamLimit(
-            dsp_mem.as_mut_ptr().cast(),
-            dsp_mem.len() as u32,
-            1,
-            4,
+            backing.as_mut_ptr().cast(),
+            backing.len() as u32,
             2,
-            &mut dsp,
+            max_streams,
+            2,
+            &mut dsp_handle,
         );
         assert_eq!(hr, S_OK);
-        assert!(!dsp.is_null());
+        assert!(!dsp_handle.is_null());
+        dsp_handle
+    }
 
-        let dummy_ir = vec![1.0f32; FFT_SIZE];
-        for (kind, frames, channels, ir) in [
-            (CONVOLUTION, BLOCK_SIZE as u32, 2, &[][..]),
-            (CONVOLUTION, 0x200, 1, dummy_ir.as_slice()),
-            (2, BLOCK_SIZE as u32, 1, &[][..]),
-        ] {
-            let desc = test_desc(kind, frames, channels, ir);
-            let mut status_ptr = std::ptr::null();
-            let mut stream = std::ptr::null_mut();
-            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
-            assert!(!status_ptr.is_null());
-            assert!(!stream.is_null());
+    #[test]
+    fn connect_and_activate_validate_limits_and_shapes() {
+        let mut backing = vec![0u8; 0x2_0000];
+        let mut handle = std::ptr::null_mut();
+        // Null output pointer rejected with E_POINTER.
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                backing.as_mut_ptr().cast(),
+                backing.len() as u32,
+                1,
+                2,
+                2,
+                std::ptr::null_mut(),
+            ),
+            E_POINTER
+        );
+        // Too-small memory region rejected with E_INVALIDARG.
+        let too_small: u32 = 0x8000;
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                backing.as_mut_ptr().cast(),
+                too_small,
+                1,
+                2,
+                2,
+                &mut handle
+            ),
+            E_INVALIDARG
+        );
 
-            let samples = (frames * channels) as usize;
-            let input = vec![1.0f32; samples];
-            let mut output = vec![1.0f32; samples + 16];
-            let cmd = Command {
-                gains: [1.0, 1.0],
-                input: input.as_ptr(),
-                output: output.as_mut_ptr(),
-                reserved: 0,
-            };
-            let mut ticket = 0u32;
-            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
-            assert_eq!(ticket, 1);
-            assert!(output[..samples].iter().all(|&s| s == 0.0));
-            assert!(output[samples..].iter().all(|&s| s == 1.0));
+        let dsp = connect_test_dsp(&mut backing, 1);
+        // Option bit 4 (`NOT_FOR_CONVOLUTION`) rejected on convolution stream.
+        let bad_desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: NOT_FOR_CONVOLUTION,
+            frames: BLOCK_SIZE as u32,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let mut st_ptr = std::ptr::null();
+        let mut stream_a = std::ptr::null_mut();
+        assert_eq!(
+            XDspActivate(dsp, &bad_desc, &mut st_ptr, &mut stream_a),
+            E_INVALIDARG
+        );
 
-            // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
-            let status = unsafe { &*status_ptr };
-            assert_eq!(status.submitted, 1);
-            assert_eq!(status.completed, 1);
-            assert_eq!(status.result, S_OK);
+        // First valid stream occupies the single slot; second hits E_OUTOFMEMORY.
+        let ok_desc = make_stream_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &[]);
+        assert_eq!(
+            XDspActivate(dsp, &ok_desc, &mut st_ptr, &mut stream_a),
+            S_OK
+        );
+        let mut stream_b = std::ptr::null_mut();
+        assert_eq!(
+            XDspActivate(dsp, &ok_desc, &mut st_ptr, &mut stream_b),
+            E_OUTOFMEMORY
+        );
 
-            assert_eq!(XDspDeactivate(stream), S_OK);
-        }
-
+        assert_eq!(XDspDeactivate(stream_a), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
     #[test]
-    fn active_mono_convolution_runs_through_submit_command() {
-        let mut dsp_mem = vec![0u8; 0x1_0000];
-        let mut dsp = std::ptr::null_mut();
-        assert_eq!(
-            XDspConnectWithMaximumStreamLimit(
-                dsp_mem.as_mut_ptr().cast(),
-                dsp_mem.len() as u32,
-                1,
-                4,
-                2,
-                &mut dsp,
-            ),
-            S_OK
-        );
+    fn non_mono_or_non_1024_modes_emit_silence_with_guard_intact() {
+        // The smallest memory the connection accepts with the pre-rewrite arguments
+        // and values, then a larger connection with other fill values.
+        let setups = [
+            (0x1_0000usize, 1u32, 1.0f32, 1.0f32),
+            (0x2_0000, 2, 0.75, 0.5),
+        ];
+        for (mem_len, third_arg, fill_in, fill_out) in setups {
+            let mut backing = vec![0u8; mem_len];
+            let mut dsp = std::ptr::null_mut();
+            let base = backing.as_mut_ptr().cast();
+            let hr =
+                XDspConnectWithMaximumStreamLimit(base, mem_len as u32, third_arg, 4, 2, &mut dsp);
+            assert_eq!(hr, S_OK, "memory {mem_len:#x}");
+            assert!(!dsp.is_null());
 
-        let mut ir = vec![0.0f32; FFT_SIZE];
-        ir[2 * 4] = 1.0;
-        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut status_ptr = std::ptr::null();
-        let mut stream = std::ptr::null_mut();
-        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            let ir_placeholder = vec![1.0f32; TRANSFORM_LEN];
+            let configs = [
+                (CONVOLUTION, BLOCK_SIZE as u32, 2u32, &[][..]),
+                (CONVOLUTION, 512u32, 1u32, ir_placeholder.as_slice()),
+                (2u32, BLOCK_SIZE as u32, 1u32, &[][..]),
+            ];
+            for (kind, frames, channels, ir) in configs {
+                let desc = make_stream_desc(kind, frames, channels, ir);
+                let mut st_ptr = std::ptr::null();
+                let mut stream_handle = std::ptr::null_mut();
+                assert_eq!(
+                    XDspActivate(dsp, &desc, &mut st_ptr, &mut stream_handle),
+                    S_OK
+                );
+                assert!(!st_ptr.is_null(), "activation handed back no status block");
+                assert!(!stream_handle.is_null(), "activation handed back no stream");
 
-        let mut input = vec![0.0f32; BLOCK_SIZE];
-        input[0] = 1.0;
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-        let cmd = Command {
-            gains: [0.25, 0.75],
-            input: input.as_ptr(),
-            output: output.as_mut_ptr(),
-            reserved: 0,
-        };
-        let mut ticket = 0u32;
-        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
-        assert_eq!(ticket, 1);
+                let count = (frames * channels) as usize;
+                let src = vec![fill_in; count];
+                let mut dst = vec![fill_out; count + 32];
+                let submission = Command {
+                    gains: [1.0, 1.0],
+                    input: src.as_ptr(),
+                    output: dst.as_mut_ptr(),
+                    reserved_tail: 0,
+                };
+                let mut seq = 0u32;
+                assert_eq!(
+                    XDspSubmitCommand(stream_handle, &submission, &mut seq),
+                    S_OK
+                );
+                assert_eq!(seq, 1);
+                assert!(dst[..count].iter().all(|&v| v == 0.0));
+                assert!(dst[count..].iter().all(|&v| v == fill_out));
 
-        // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
-        let status = unsafe { &*status_ptr };
-        assert_eq!(
-            (status.submitted, status.completed, status.result),
-            (1, 1, S_OK)
-        );
-
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-            let expected = 2.0
-                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                * IFFT_SCALE
-                * gain;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "sample {i}: {sample} vs {expected}"
-            );
+                // SAFETY: `st_ptr` remains valid while `stream_handle` is active.
+                let st = unsafe { &*st_ptr };
+                assert_eq!((st.submitted, st.completed, st.result), (1, 1, S_OK));
+                assert_eq!(XDspDeactivate(stream_handle), S_OK);
+            }
+            assert_eq!(XDspDisconnect(dsp), S_OK);
         }
+    }
 
-        assert_eq!(XDspDeactivate(stream), S_OK);
+    #[test]
+    fn mono_convolution_supports_out_of_place_and_in_place_commands() {
+        let mut backing = vec![0u8; 0x2_0000];
+        let dsp = connect_test_dsp(&mut backing, 4);
+
+        let mut ir = vec![0.0f32; TRANSFORM_LEN];
+        ir[8] = 1.0; // bin 4 = 1 + 0i
+        let desc = make_stream_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+
+        let ramp = [0.25f32, 0.75f32];
+        for in_place in [false, true] {
+            let mut st_ptr = std::ptr::null();
+            let mut stream_handle = std::ptr::null_mut();
+            assert_eq!(
+                XDspActivate(dsp, &desc, &mut st_ptr, &mut stream_handle),
+                S_OK
+            );
+
+            let mut buf_a = vec![0.0f32; BLOCK_SIZE];
+            buf_a[0] = 1.0;
+            let mut buf_b = vec![0.0f32; BLOCK_SIZE];
+            let a_ptr = buf_a.as_mut_ptr();
+            let out_ptr = if in_place { a_ptr } else { buf_b.as_mut_ptr() };
+            let submission = Command {
+                gains: ramp,
+                input: a_ptr.cast_const(),
+                output: out_ptr,
+                reserved_tail: 0,
+            };
+            let mut seq = 0u32;
+            assert_eq!(
+                XDspSubmitCommand(stream_handle, &submission, &mut seq),
+                S_OK
+            );
+            assert_eq!(seq, 1);
+
+            // SAFETY: `st_ptr` remains live until `XDspDeactivate`.
+            let st = unsafe { &*st_ptr };
+            assert_eq!((st.submitted, st.completed, st.result), (1, 1, S_OK));
+
+            let rendered = if in_place { &buf_a } else { &buf_b };
+            for (idx, &got) in rendered.iter().enumerate() {
+                let n = (BLOCK_SIZE + idx) as f64;
+                let gain = f64::from(ramp[0])
+                    + f64::from(ramp[1] - ramp[0]) * (idx as f64 / BLOCK_SIZE as f64);
+                let tone = (TAU * 4.0 * n / TRANSFORM_LEN as f64).cos();
+                let want = (2.0 * tone * f64::from(CONSOLE_IFFT_GAIN) * gain) as f32;
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "in_place={in_place} sample {idx}: got {got}, expected {want}"
+                );
+            }
+            assert_eq!(XDspDeactivate(stream_handle), S_OK);
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
 
-/// Sizes and offsets matching GDK `xdspaudio.h`.
+/// Verifies GDK `xdspaudio.h` binary structure layouts.
 #[cfg(test)]
-mod abi {
+mod console_abi {
     use super::*;
 
     #[test]
-    fn layouts_match_the_console() {
-        assert_layout!(StreamDesc, 28, {
-            kind: 0,
-            options: 4,
-            frames: 8,
-            channels: 12,
-            ir_floats: 16,
-            ir: 20,
-        });
-        assert_layout!(Status, 16, {
-            submitted: 0,
-            completed: 4,
-            reserved: 8,
-            result: 12,
-        });
-        assert_layout!(Command, 32, {
-            gains: 0,
-            input: 8,
-            output: 16,
-            reserved: 24,
-        });
+    fn verify_console_dsp_struct_layouts() {
+        assert_layout!(
+            StreamDesc,
+            28,
+            { kind: 0, options: 4, frames: 8, channels: 12, ir_floats: 16, ir: 20 }
+        );
+        assert_layout!(
+            Status,
+            16,
+            { submitted: 0, completed: 4, reserved: 8, result: 12 }
+        );
+        assert_layout!(
+            Command,
+            32,
+            { gains: 0, input: 8, output: 16, reserved_tail: 24 }
+        );
     }
 }

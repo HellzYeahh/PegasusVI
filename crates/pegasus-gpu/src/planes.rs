@@ -1,313 +1,314 @@
-//! The display planes of a present, drawn into the window's back buffer.
+//! PegasusVI multi-plane presentation compositor.
 //!
-//! The title hands the display one or two planes with each present
-//! (`frame_end`): its back buffer, and, where its video settings ask for a
-//! user interface of its own size (its Series S preset does), a second
-//! back buffer that its HUD phase draws the whole interface into: start
-//! screen, menus, map, HUD (`pass_rphase_hud_postfx_q`; with one plane it
-//! draws the interface into a target of its own and lays that over its
-//! back buffer itself). Each plane covers the whole screen (the placement
-//! it passes is the constant 0, 0, 1, 1) whatever its size, and the
-//! console's display lays them over each other.
-//!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
-//!
-//! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! Draws one or more guest display planes (scene back buffer plus optional
+//! premultiplied HUD plane) onto the host swap-chain back buffer with optional
+//! HDR10 PQ / SDR-UI-over-HDR color-space mapping, live EV exposure offset,
+//! and aspect-preserving letterbox/pillarbox viewports for ultrawide / 16:10 displays.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{self, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, ID3DBlob};
+use windows::Win32::Graphics::Direct3D12 as d3d12;
+use windows::Win32::Graphics::Dxgi::Common as dxgi;
+use windows::core::s;
 
-const SOURCE: &str = r#"
-Texture2D<float4> plane : register(t0);
-SamplerState stretch : register(s0);
-cbuffer Params : register(b0) {
-    float exposure_mul;
-    float paper_white_nits;
-    uint flags;
+const COMPOSITE_HLSL: &str = r#"
+Texture2D<float4> src_plane : register(t0);
+SamplerState linear_clamp : register(s0);
+cbuffer CompositeParams : register(b0) {
+    float exposure_gain;
+    float ui_paper_white;
+    uint  mode_bits;
 };
-struct Corner {
-    float4 at : SV_Position;
-    float2 uv : TEXCOORD0;
+struct FullscreenVert {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
 };
-Corner corner(uint i : SV_VertexID) {
-    Corner c;
-    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
-    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
-    return c;
+FullscreenVert vs_fullscreen(uint vid : SV_VertexID) {
+    FullscreenVert o;
+    o.uv = float2(float(vid & 1u), float(vid >> 1u)) * 2.0;
+    o.pos = float4(o.uv.x * 2.0 - 1.0, 1.0 - o.uv.y * 2.0, 0.0, 1.0);
+    return o;
 }
-float3 pq_to_linear(float3 pq) {
+float3 decode_pq_nits(float3 pq) {
     float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
     float3 num = max(p - 0.8359375, 0.0);
     float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
     return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
 }
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
+float3 encode_pq_nits(float3 nits) {
+    float3 norm = saturate(nits / 10000.0);
+    float3 p = pow(norm, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
-    if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+float4 ps_composite(FullscreenVert v) : SV_Target {
+    float4 rgba = src_plane.Sample(linear_clamp, v.uv);
+    // Bit 1: SDR UI overlay composited onto an HDR10 PQ back buffer.
+    if ((mode_bits & 2u) != 0u) {
+        float3 lin709 = pow(saturate(rgba.rgb), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
+        rgba.rgb = encode_pq_nits(lin2020 * ui_paper_white);
+        return rgba;
     }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
+    if (exposure_gain != 1.0) {
+        if ((mode_bits & 1u) != 0u) {
+            rgba.rgb = encode_pq_nits(decode_pq_nits(rgba.rgb) * exposure_gain);
         } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
+            float3 linear_sdr = pow(max(rgba.rgb, 0.0), 2.2) * exposure_gain;
+            rgba.rgb = pow(saturate(linear_sdr), 1.0 / 2.2);
         }
     }
-    return col;
+    return rgba;
 }
 "#;
 
-/// Live exposure offset in EV (`PEGASUS_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+static EXPOSURE_EV_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
+/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, `0.0` = neutral).
 pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+    let clamped = if ev.is_finite() {
+        (ev as f32).clamp(-2.0, 2.0)
+    } else {
+        0.0
+    };
+    EXPOSURE_EV_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
-/// Current exposure offset in EV.
+/// Returns the current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+    f32::from_bits(EXPOSURE_EV_BITS.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// Returns whether a non-zero exposure offset is currently active.
 pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
 }
 
-/// Status string for the F10 settings menu.
+/// Formats the localized status text for the settings overlay.
 pub fn exposure_status() -> String {
     let ev = exposure_ev();
     if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        pegasus_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+        return String::new();
     }
+    let sign_ev = format!("{ev:+.2}");
+    let gain = format!("{:.2}", ev.exp2());
+    pegasus_core::i18n::format("status.exposure_active", &[&sign_ev, &gain])
 }
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+const SRV_RING_SLOTS: u32 = 64;
 
-/// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
-struct Pass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
-    step: u32,
-    next: AtomicU32,
-    root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+struct Compositor {
+    srv_heap: d3d12::ID3D12DescriptorHeap,
+    cpu_base: usize,
+    gpu_base: u64,
+    srv_stride: u32,
+    ring_idx: atomic::AtomicU32,
+    root_sig: d3d12::ID3D12RootSignature,
+    pso_cache: Mutex<Vec<(i32, bool, Option<d3d12::ID3D12PipelineState>)>>,
 }
 
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Pass {}
-// SAFETY: as above.
-unsafe impl Sync for Pass {}
+// SAFETY: D3D12 COM objects and synchronized caches are thread-safe.
+unsafe impl Send for Compositor {}
+unsafe impl Sync for Compositor {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
-        Ok(pass) => Some(pass),
-        Err(e) => {
-            tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
-            None
-        }
-    })
-    .as_ref()
+fn acquire_compositor(device: &d3d12::ID3D12Device) -> Option<&'static Compositor> {
+    static INSTANCE: OnceLock<Option<Compositor>> = OnceLock::new();
+    INSTANCE
+        .get_or_init(|| match Compositor::create(device) {
+            Ok(comp) => Some(comp),
+            Err(err) => {
+                tracing::warn!(error = %err, "pegasus plane compositor init failed; falling back to single-plane copy");
+                None
+            }
+        })
+        .as_ref()
 }
 
-impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = D3D12_DESCRIPTOR_RANGE {
-            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+impl Compositor {
+    fn create(device: &d3d12::ID3D12Device) -> windows::core::Result<Self> {
+        let heap_ty = d3d12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let srv_range = d3d12::D3D12_DESCRIPTOR_RANGE {
+            RangeType: d3d12::D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 1,
-            BaseShaderRegister: 0,
+            BaseShaderRegister: 0u32,
             RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+            OffsetInDescriptorsFromTableStart: d3d12::D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
-        let params = [
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+        let root_params = [
+            d3d12::D3D12_ROOT_PARAMETER {
+                ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: d3d12::D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &srv_range,
+                    },
                 },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
             },
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
+            d3d12::D3D12_ROOT_PARAMETER {
+                ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
+                    Constants: d3d12::D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
                         Num32BitValues: 3,
                     },
                 },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
             },
         ];
-        let sampler = D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        let static_sampler = d3d12::D3D12_STATIC_SAMPLER_DESC {
+            Filter: d3d12::D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: d3d12::D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: d3d12::D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: d3d12::D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: d3d12::D3D12_COMPARISON_FUNC_NEVER,
             MaxLOD: f32::MAX,
             ShaderRegister: 0,
             RegisterSpace: 0,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
             ..Default::default()
         };
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 1,
-            pStaticSamplers: &sampler,
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        let sig_desc = d3d12::D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: root_params.len() as u32,
+            pParameters: root_params.as_ptr(),
+            NumStaticSamplers: 1u32,
+            pStaticSamplers: &static_sampler,
+            Flags: d3d12::D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        // SAFETY: the description points at the live parameter, range and
-        // sampler; the blob's bytes are used before it is dropped; plain
-        // heap creation and queries.
+        // SAFETY: valid device and live root-signature descriptor tables.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let mut blob: Option<ID3DBlob> = None;
+            d3d12::D3D12SerializeRootSignature(
+                &sig_desc,
+                d3d12::D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                None,
+            )?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: VIEWS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            let sig_bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root_sig: d3d12::ID3D12RootSignature = device.CreateRootSignature(0, sig_bytes)?;
+            let heap_desc = d3d12::D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: heap_ty,
+                NumDescriptors: SRV_RING_SLOTS,
+                Flags: d3d12::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
-            })?;
-            Ok(Pass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                root,
-                made: Mutex::default(),
+            };
+            let srv_heap: d3d12::ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap_desc)?;
+            Ok(Compositor {
+                cpu_base: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu_base: srv_heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                srv_stride: device.GetDescriptorHandleIncrementSize(heap_ty),
+                srv_heap,
+                ring_idx: atomic::AtomicU32::new(0),
+                root_sig,
+                pso_cache: Mutex::new(Vec::new()),
             })
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
-            return pipeline.clone();
+    fn pso_for(
+        &self,
+        device: &d3d12::ID3D12Device,
+        target_fmt: dxgi::DXGI_FORMAT,
+        blend_alpha: bool,
+    ) -> Option<d3d12::ID3D12PipelineState> {
+        let mut cache = self.pso_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, _, hit)) = cache
+            .iter()
+            .find(|item| item.0 == target_fmt.0 && item.1 == blend_alpha)
+        {
+            return hit.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
-            Ok(pipeline) => Some(pipeline),
-            Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+        let built = match self.compile_pso(device, target_fmt, blend_alpha) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                tracing::warn!(error = %err, format = target_fmt.0, blend = blend_alpha, "pegasus plane PSO build failed");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
-        pipeline
+        cache.push((target_fmt.0, blend_alpha, built.clone()));
+        built
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
-        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
-        let mut blending = D3D12_BLEND_DESC::default();
-        blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: blend.into(),
-            SrcBlend: D3D12_BLEND_ONE,
-            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ONE,
-            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: D3D12_LOGIC_OP_NOOP,
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    fn compile_pso(
+        &self,
+        device: &d3d12::ID3D12Device,
+        target_fmt: dxgi::DXGI_FORMAT,
+        blend_alpha: bool,
+    ) -> windows::core::Result<d3d12::ID3D12PipelineState> {
+        let vs_bin = crate::host::compile(COMPOSITE_HLSL, s!("vs_fullscreen"), s!("vs_5_1"))?;
+        let ps_bin = crate::host::compile(COMPOSITE_HLSL, s!("ps_composite"), s!("ps_5_1"))?;
+        let mut blend_state = d3d12::D3D12_BLEND_DESC::default();
+        blend_state.RenderTarget[0] = d3d12::D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: blend_alpha.into(),
+            SrcBlend: d3d12::D3D12_BLEND_ONE,
+            DestBlend: d3d12::D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: d3d12::D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: d3d12::D3D12_BLEND_ONE,
+            DestBlendAlpha: d3d12::D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: d3d12::D3D12_BLEND_OP_ADD,
+            LogicOp: d3d12::D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: d3d12::D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
             ..Default::default()
         };
-        let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
-        targets[0] = format;
-        // SAFETY: the description points at live data through the call.
+        let mut rtv_formats = [dxgi::DXGI_FORMAT_UNKNOWN; 8];
+        rtv_formats[0] = target_fmt;
+        // SAFETY: live bytecode buffers and root signature during CreateGraphicsPipelineState.
         unsafe {
-            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
-                VS: code(&vs[..]),
-                PS: code(&ps[..]),
-                BlendState: blending,
+            let pso_desc = d3d12::D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root_sig),
+                VS: d3d12::D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs_bin.as_ptr().cast(),
+                    BytecodeLength: vs_bin.len(),
+                },
+                PS: d3d12::D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: ps_bin.as_ptr().cast(),
+                    BytecodeLength: ps_bin.len(),
+                },
+                BlendState: blend_state,
                 SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
+                RasterizerState: d3d12::D3D12_RASTERIZER_DESC {
+                    FillMode: d3d12::D3D12_FILL_MODE_SOLID,
+                    CullMode: d3d12::D3D12_CULL_MODE_NONE,
                     DepthClipEnable: true.into(),
                     ..Default::default()
                 },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                PrimitiveTopologyType: d3d12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
-                RTVFormats: targets,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                RTVFormats: rtv_formats,
+                SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 ..Default::default()
             };
-            device.CreateGraphicsPipelineState(&desc)
+            device.CreateGraphicsPipelineState(&pso_desc)
         }
     }
 }
 
-/// Records into `list`, a list of the layer's own, the draw of `plane`
-/// over all of `back`: `back` a render target of `size` and `format`,
-/// `plane` readable by pixel shaders and viewed as `viewed`; blended over
-/// what `back` holds (`blend`) or in place of it. The draw sets the list's
-/// descriptor heap, root signature, pipeline, target, viewport, scissor
-/// and topology and puts none of them back. False if nothing was drawn.
 fn is_approx_16_9(w: u32, h: u32) -> bool {
     if w == 0 || h == 0 {
         return false;
     }
-    let ar = w as f32 / h as f32;
-    let target = 16.0f32 / 9.0;
-    (ar - target).abs() / target < 0.01
+    let ratio = w as f32 / h as f32;
+    let sixteen_nine = 16.0f32 / 9.0;
+    (ratio - sixteen_nine).abs() / sixteen_nine < 0.01
 }
 
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors), when `win` is tiny (`< 320px`) or a
-/// bogus `1:1` square rect, or when `PEGASUS_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+/// Computes an aspect-preserving letterbox/pillarbox viewport inside `buf` for
+/// client area `win` on non-16:9 displays (e.g. 16:10, 21:9, 32:9).
+fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
     if buf[0] == 0 || buf[1] == 0 || win[0] < 320 || win[1] < 320 {
         return None;
     }
@@ -318,15 +319,13 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     }
     let (bw, bh) = (buf[0] as f32, buf[1] as f32);
     let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
-        (0.0, (bh - h) * 0.5, bw, h)
+        let vh = bh * (win_ar / buf_ar);
+        (0.0, (bh - vh) * 0.5, bw, vh)
     } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
-        ((bw - w) * 0.5, 0.0, w, bh)
+        let vw = bw * (buf_ar / win_ar);
+        ((bw - vw) * 0.5, 0.0, vw, bh)
     };
-    Some(D3D12_VIEWPORT {
+    Some(d3d12::D3D12_VIEWPORT {
         TopLeftX: x,
         TopLeftY: y,
         Width: w,
@@ -336,9 +335,12 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| pegasus_core::env::var("PEGASUS_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+/// Returns the active aspect-preserving viewport for `buf`, unless `PEGASUS_STRETCH=1` or 16:9.
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
+    static STRETCH_ENABLED: OnceLock<bool> = OnceLock::new();
+    if *STRETCH_ENABLED
+        .get_or_init(|| pegasus_core::env::var("PEGASUS_STRETCH").is_ok_and(|s| s.trim() == "1"))
+    {
         return None;
     }
     if let Some(mon) = crate::host::shown_monitor_size()
@@ -347,72 +349,104 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     {
         return None;
     }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
+    let client = crate::host::shown_client_size()?;
+    aspect_viewport_for(buf, client)
 }
 
-pub(crate) fn record(
+/// Composites `plane` onto swap-chain `back` buffer using `cmd_list`.
+pub(crate) use record_plane_composite as record;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_plane_composite(
     host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    plane: &ID3D12Resource,
-    viewed: DXGI_FORMAT,
-    blend: bool,
+    cmd_list: &d3d12::ID3D12GraphicsCommandList,
+    back: &d3d12::ID3D12Resource,
+    dims: [u32; 2],
+    target_fmt: dxgi::DXGI_FORMAT,
+    plane: &d3d12::ID3D12Resource,
+    plane_srv_fmt: dxgi::DXGI_FORMAT,
+    blend_alpha: bool,
 ) -> bool {
-    let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: viewed,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+    let Some(comp) = acquire_compositor(&host.device) else {
+        return false;
+    };
+    let Some(pso) = comp.pso_for(&host.device, target_fmt, blend_alpha) else {
+        return false;
+    };
+
+    let slot = comp.ring_idx.fetch_add(1, Ordering::Relaxed) % SRV_RING_SLOTS;
+    let srv_desc = d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: plane_srv_fmt,
+        ViewDimension: d3d12::D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: d3d12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: d3d12::D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
+    let cpu_srv = d3d12::D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: comp.cpu_base + (slot * comp.srv_stride) as usize,
+    };
+    let gpu_srv = d3d12::D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: comp.gpu_base + u64::from(slot * comp.srv_stride),
+    };
+    let rtv_handle = host.rtv(0, Some(back), None);
+
+    let hdr_on = crate::hdr::hdr_active();
+    let gain = if blend_alpha {
+        1.0f32
+    } else {
+        exposure_ev().exp2()
+    };
+    let paper_white = crate::hdr::paper_white();
+    let mode_bits: u32 = match (hdr_on, blend_alpha) {
+        (true, true) => 2,
+        (true, false) => 1,
+        (false, _) => 0,
+    };
+    let root_consts = [gain.to_bits(), paper_white.to_bits(), mode_bits];
+    let letterbox_vp = aspect_viewport(dims);
+    let viewport = letterbox_vp.unwrap_or(d3d12::D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: dims[0] as f32,
+        Height: dims[1] as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    });
+    let scissor = RECT {
+        left: 0,
+        top: 0,
+        right: dims[0] as i32,
+        bottom: dims[1] as i32,
+    };
+
+    // SAFETY: open command list, live back-buffer RTV and plane SRV, static compositor heap/PSO.
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
-        list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let aspect_vp = aspect_viewport(size);
-        let vp = aspect_vp.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        if !blend && aspect_vp.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+        host.device
+            .CreateShaderResourceView(plane, Some(&srv_desc), cpu_srv);
+        crate::shows::wrote(cpu_srv, Some(plane), "pegasus plane composite SRV");
+        cmd_list.SetDescriptorHeaps(&[Some(comp.srv_heap.clone())]);
+        cmd_list.SetGraphicsRootSignature(&comp.root_sig);
+        cmd_list.SetPipelineState(&pso);
+        cmd_list.SetGraphicsRootDescriptorTable(0, gpu_srv);
+        cmd_list.SetGraphicsRoot32BitConstants(
+            1,
+            root_consts.len() as u32,
+            root_consts.as_ptr().cast(),
+            0,
+        );
+        if !blend_alpha && letterbox_vp.is_some() {
+            cmd_list.ClearRenderTargetView(rtv_handle, &[0.0, 0.0, 0.0, 1.0], None);
         }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
+        cmd_list.OMSetRenderTargets(1, Some(&rtv_handle), false, None);
+        cmd_list.RSSetViewports(&[viewport]);
+        cmd_list.RSSetScissorRects(&[scissor]);
+        cmd_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+        cmd_list.DrawInstanced(3, 1, 0, 0);
     }
     true
 }
@@ -425,40 +459,40 @@ mod tests {
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
         assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
-        // 5120x1440 (32:9): pillarboxed horizontally
-        let suw = aspect_viewport_for([2560, 1440], [5120, 1440]).unwrap();
-        assert_eq!(suw.TopLeftY, 0.0);
-        assert!((suw.Width - 1280.0).abs() < 0.5);
-        assert!((suw.TopLeftX - 640.0).abs() < 0.5);
+        let vp_16_10 = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
+        assert_eq!(vp_16_10.TopLeftX, 0.0);
+        assert!((vp_16_10.Height - 1944.0).abs() < 0.5);
+        assert!((vp_16_10.TopLeftY - 108.0).abs() < 0.5);
+        let vp_21_9 = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
+        assert_eq!(vp_21_9.TopLeftY, 0.0);
+        assert!((vp_21_9.Width - 2857.67).abs() < 1.0);
+        let vp_32_9 = aspect_viewport_for([2560, 1440], [5120, 1440]).unwrap();
+        assert_eq!(vp_32_9.TopLeftY, 0.0);
+        assert!((vp_32_9.Width - 1280.0).abs() < 0.5);
+        assert!((vp_32_9.TopLeftX - 640.0).abs() < 0.5);
     }
 
     #[test]
     fn aspect_viewport_skips_bogus_square_and_tiny_rects() {
-        assert!(aspect_viewport_for([2560, 1440], [1024, 1024]).is_none());
-        assert!(aspect_viewport_for([2560, 1440], [1440, 1440]).is_none());
-        assert!(aspect_viewport_for([2560, 1440], [1010, 1000]).is_none());
-        assert!(aspect_viewport_for([2560, 1440], [256, 144]).is_none());
-        assert!(aspect_viewport_for([2560, 1440], [319, 600]).is_none());
-        assert!(aspect_viewport_for([2560, 1440], [600, 319]).is_none());
-        assert!(aspect_viewport_for([2560, 1440], [0, 0]).is_none());
+        for bogus in [
+            [1024, 1024],
+            [1440, 1440],
+            [1010, 1000],
+            [256, 144],
+            [319, 600],
+            [600, 319],
+            [0, 0],
+        ] {
+            assert!(aspect_viewport_for([2560, 1440], bogus).is_none());
+        }
     }
 
     #[test]
     fn plane_shaders_compile_cleanly_via_d3dcompile() {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))
-            .expect("planes::SOURCE corner (vs_5_1) must compile cleanly");
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))
-            .expect("planes::SOURCE texel (ps_5_1) must compile cleanly");
+        let vs = crate::host::compile(COMPOSITE_HLSL, s!("vs_fullscreen"), s!("vs_5_1"))
+            .expect("planes::COMPOSITE_HLSL vs_fullscreen (vs_5_1) must compile cleanly");
+        let ps = crate::host::compile(COMPOSITE_HLSL, s!("ps_composite"), s!("ps_5_1"))
+            .expect("planes::COMPOSITE_HLSL ps_composite (ps_5_1) must compile cleanly");
         assert!(vs.starts_with(b"DXBC"), "vs bytecode must be DXBC");
         assert!(ps.starts_with(b"DXBC"), "ps bytecode must be DXBC");
         assert!(vs.len() > 64 && ps.len() > 64);

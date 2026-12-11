@@ -2,7 +2,7 @@
 //!
 //! Adding an API: write an `extern "system"` function named exactly like
 //! the import, then list it with `hle_export!` in the module's `module()`.
-//! Run `larp census` over your titles to see what is still missing.
+//! Run `pegasus census` over a title package to inspect unresolved imports.
 //!
 //! Planned areas (driven by census results, not by completeness):
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
@@ -20,11 +20,11 @@ pub mod kernel;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
-pub mod placement;
+pub mod placement; // thread-affinity and CCD placement
 pub mod speech;
 pub mod storage;
 pub mod theme;
-pub mod waits;
+pub mod waits; // instrumented Sleep bridge
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -41,25 +41,26 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    vec![
-        kernel::module(),
-        xgameruntime::module(),
-        gameinput::module(),
-        d3d12x::module(),
-        audio::module(),
-        dsp::module(),
-        xg::module(),
-        apu::module(),
-        media::module(),
-        dstorage::module(),
-        files::module(),
-        lifecycle::module(),
-        net::module(),
-        placement::module(),
-        waits::module(),
-        xmem::module(),
-        xsystem::module(),
-    ]
+    let builders: &[fn() -> HleModule] = &[
+        kernel::module,
+        xgameruntime::module,
+        gameinput::module,
+        d3d12x::module,
+        audio::module,
+        dsp::module,
+        xg::module,
+        apu::module,
+        media::module,
+        dstorage::module,
+        files::module,
+        lifecycle::module,
+        net::module,
+        placement::module,
+        waits::module,
+        xmem::module,
+        xsystem::module,
+    ];
+    builders.iter().map(|build| build()).collect()
 }
 
 /// `PEGASUS_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`

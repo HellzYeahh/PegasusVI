@@ -1,460 +1,530 @@
-//! Diagnostics: our calls into the system's virtual-memory functions (the
-//! write watch, protection changes, queries, reads and writes of our own
-//! process) and the phases of a submission they are made in.
+//! Timing of the layer's virtual-memory calls, split by submission phase.
 //!
-//! Under Wine every one of these calls takes the process's one lock over
-//! its memory map, which the title's changes of mapping hold across their
-//! wineserver requests (2,400 changes a frame while the world streams, 1.9 s
-//! a frame "under way" in one run). A call that walks a handful of pages
-//! then waits a millisecond or more. What a submission costs is then the
-//! number of such calls rather than the bytes copied: in that run the process ran
-//! 1.5 s of processor time in a 3.6 s frame. These counters say how much of
-//! each phase of a submission is spent in those calls, and how many there
-//! are, so that what an engine hook would spare can be counted in calls.
-//!
-//! Without the `diagnostics` feature [`timed`] is the call alone and the
-//! phases are nothing.
+//! Instruments OS memory-map transitions (`GetWriteWatch`, `VirtualProtect`,
+//! `VirtualQuery`, kernel title reads and writes, placeholder
+//! splits, view mappings, and VEH in-place reads) partitioned by submission
+//! execution phase when built with `--features diagnostics`. Compiles to
+//! zero-overhead passthrough calls in standard release builds.
 
-/// The calls counted.
+/// Category of virtual-memory or in-place memory operation tracked by [`timed`].
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) enum Vm {
-    /// `GetWriteWatch` that answered (with or without reset).
-    Watch,
-    /// `GetWriteWatch` that failed: the range is not write-watched memory
-    /// of one reservation (a view, or across reservations).
+pub(crate) enum VmCall {
+    /// Successful `GetWriteWatch` query.
+    WriteWatch,
+    /// `GetWriteWatch` call rejected (range not write-watched or spanning reservations).
     WatchFailed,
-    /// `VirtualProtect` (guarding, opening).
-    Protect,
-    /// `VirtualQuery`.
-    Query,
-    /// `ReadProcessMemory` of our own process.
-    Read,
-    /// `NtWriteVirtualMemory` / `WriteProcessMemory`.
-    Write,
-    /// The runtime's changes of mapping (`larp-hle` xmem): mapping a view
-    /// into a placeholder (the split before it is [`Vm::Split`]).
-    Map,
-    /// Taking a view away (back to a placeholder).
-    Unmap,
-    /// Splitting a placeholder around the range of a view about to be
-    /// mapped, that succeeded.
-    Split,
-    /// A split that failed: the range was one placeholder already, or lay
-    /// over several.
-    SplitFailed,
-    /// A read of title memory in place (`crate::safecopy`): no call into
-    /// the system, counted beside the kernel's reads it spares.
-    ReadInPlace,
+    /// `VirtualProtect` guard or unguard transition.
+    ProtectCall,
+    /// `VirtualQuery` address-space probe.
+    QueryCall,
+    /// Kernel `ReadProcessMemory` fallback read.
+    KernelRead,
+    /// Kernel `WriteProcessMemory` / `NtWriteVirtualMemory` write.
+    KernelWrite,
+    /// Runtime (`pegasus-hle` xmem) view mapping into a placeholder.
+    ViewMap,
+    /// Runtime view unmapping back to a placeholder.
+    ViewUnmap,
+    /// Successful placeholder split or coalesce.
+    PlaceholderSplit,
+    /// Rejected placeholder split (range already single or spanning views).
+    PlaceholderSplitFailed,
+    /// Direct VEH-guarded in-place read (`crate::safecopy`), avoiding a kernel call.
+    InPlaceRead,
 }
-#[cfg(feature = "diagnostics")]
-const KINDS: usize = 11;
-#[cfg(feature = "diagnostics")]
-const KIND_NAMES: [&str; KINDS] = [
-    "write watch",
-    "write watch failing",
-    "protect",
-    "query",
-    "read",
-    "write",
-    "map (runtime)",
-    "unmap (runtime)",
-    "placeholder split (runtime)",
-    "placeholder split failing (runtime)",
-    "read in place (no call)",
-];
 
-/// Where a call is made: the phase of a submission on the submitting
-/// thread, or anything else.
+/// Active execution phase on a submission or recording thread.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) enum Phase {
-    /// Not in a submission (the title's threads, recording, guard faults,
-    /// the pass over the heap's views, the submitting thread between
-    /// submissions). Never entered: it is where a thread stands at first.
+pub(crate) enum SubmitPhase {
     #[allow(dead_code)]
-    Outside,
-    /// A submission before its preparing: flights settled, the sweep, slots
-    /// made.
-    Begin,
-    /// The one write-watch asking for the submission (`crate::watch::ask_once`).
-    AskOnce,
-    /// The lists' deferred steps and the refreshes of host copies (what is
-    /// not counted under the phases below).
-    Refresh,
-    /// Snapshots of ranges shaders may write.
-    Snapshot,
-    /// Sending changed ranges of card copies up, and settles for it.
-    CardBefore,
-    /// Waiting for the card.
-    Card,
-    /// Copying back what shaders wrote, read backs, writes at the bottom of
-    /// the pipe.
-    Back,
-    /// The pass over the view heap's buffers and textures for shaders that
-    /// pick them by index (`draw::State::heap_buffers`), on a thread that
-    /// records the frame.
-    HeapPass,
-    /// A submission waiting for the relay thread to land what is in the
-    /// air (every settle).
-    RelayWait,
-    /// The relay thread landing flights: copy-back, read backs,
-    /// bottom-of-pipe writes.
-    RelayLand,
-    /// Inside [`Phase::Refresh`]: the refresh of one copy before ranges of
-    /// it are declared written by shaders (`Batch::flush_one` at a
-    /// `Step::GpuWrite`), on the submitting thread.
-    RefreshOne,
-    /// Inside [`Phase::Refresh`]: flushes of fewer than four copies' refreshes
-    /// on the submitting
-    /// thread, with their write-watch asking.
-    RefreshSmall,
-    /// Inside [`Phase::Refresh`]: flushes spread over the kept threads (wall
-    /// time; the calls are the submitting thread's own jobs), with their
-    /// write-watch asking.
-    RefreshWide,
-    /// Inside [`Phase::Refresh`]: steps of ours (`Step::Run`, `Step::Host`,
-    /// `Step::HostRead`), the title's buffer copies and fills done on the
-    /// CPU.
-    Steps,
-    /// Inside [`Phase::Snapshot`]: ranges declared written by shaders
-    /// (`Shadow::writing`), as the lists' steps come; [`Phase::Snapshot`]
-    /// is then the taking of the snapshots alone.
-    Declare,
+    NotSubmitting,
+    Start,
+    Prefetch,
+    Refreshing,
+    Snapshotting,
+    BeforeCard,
+    CardRun,
+    CardBack,
+    HeapPassing,
+    RelayWaiting,
+    RelayLanding,
+    RefreshSingle,
+    RefreshFew,
+    RefreshMany,
+    StepRun,
+    Declaring,
 }
-#[cfg(feature = "diagnostics")]
-const PHASES: usize = 16;
-#[cfg(feature = "diagnostics")]
-const PHASE_NAMES: [&str; PHASES] = [
-    "outside submissions (all threads)",
-    "submission: before preparing",
-    "submission: one asking",
-    "submission: refreshes and other steps",
-    "submission: snapshots",
-    "submission: card copies sent up",
-    "submission: waiting for the card",
-    "submission: copying back",
-    "the pass over the heap's views (a recording thread)",
-    "submission: waiting for the relay to land flights",
-    "the relay thread landing flights",
-    "submission: refreshes, of one copy before shader-written ranges of it are declared",
-    "submission: refreshes, flushes of fewer than four copies",
-    "submission: refreshes, flushes spread over threads",
-    "submission: steps of ours, title buffer copies and fills on the CPU",
-    "submission: shader-written ranges declared",
-];
 
 #[cfg(feature = "diagnostics")]
-mod stats {
-    use super::{KINDS, PHASES};
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
-    /// Per phase and kind: calls, microseconds, calls of a millisecond or
-    /// more, their microseconds.
-    pub(super) static CALLS: [[[AtomicU64; 4]; KINDS]; PHASES] =
-        [const { [const { [const { AtomicU64::new(0) }; 4] }; KINDS] }; PHASES];
-    /// Per phase: wall microseconds on the submitting thread (exclusive of
-    /// the phases entered inside it).
-    pub(super) static WALL: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
-    /// Per phase: write-watch askings not made because the memory is a
-    /// known view.
-    pub(super) static SPARED: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
-    /// The runtime's reports of views mapped or unmapped
-    /// (`crate::watch::title_memory_remapped`, one per view a change of
-    /// mapping takes away or maps): reports, bytes, microseconds of our
-    /// bookkeeping in them.
-    pub(super) static REMAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    /// The runtime's scattered mappings: calls, pages, runs; pages mapped
-    /// where they were shown already; splits not made as the range was a
-    /// known placeholder, those mappings failing (`crate::mapping_note`).
-    pub(super) static MAPPINGS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-    /// Return addresses of the title's direct `XMemMapPhysicalPages`
-    /// calls counted apart, claimed in turn (0 free); the title's image.
-    pub(super) static CALLERS: [AtomicUsize; super::CALLERS] = [const { AtomicUsize::new(0) }; super::CALLERS];
-    pub(super) static IMAGE: AtomicUsize = AtomicUsize::new(0);
-    /// Changes of mapping by origin (`crate::mapping_change`): scattered
-    /// mappings, the title's direct calls from each of `CALLERS`, from
-    /// elsewhere. Each: map calls, pages mapped, clear calls, pages cleared.
-    pub(super) static ORIGINS: [[AtomicU64; 4]; super::CALLERS + 2] =
-        [const { [const { AtomicU64::new(0) }; 4] }; super::CALLERS + 2];
-    /// In `crate::watch::title_memory_remapped`: guarded blocks whose
-    /// aliases were released, protection changes that gave aliases write
-    /// access back.
-    pub(super) static ALIASES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    /// The longest call since the last report, microseconds, and its kind.
-    pub(super) static LONGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+mod telemetry {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    pub(super) const VM_KIND_COUNT: usize = 11;
+    pub(super) const PHASE_COUNT: usize = 16;
+    pub(super) const TRACKED_CALLER_SLOTS: usize = 4;
+    pub(super) const SLOW_CALL_THRESHOLD_US: u64 = 1_000;
+
+    pub(super) const VM_LABELS: [&str; VM_KIND_COUNT] = [
+        "write-watch ok",
+        "write-watch miss",
+        "virtual-protect",
+        "virtual-query",
+        "kernel-read",
+        "kernel-write",
+        "xmem-map",
+        "xmem-unmap",
+        "placeholder-split",
+        "placeholder-split-miss",
+        "in-place-read",
+    ];
+
+    pub(super) const PHASE_LABELS: [&str; PHASE_COUNT] = [
+        "outside-submission",
+        "submit:begin",
+        "submit:ask-once",
+        "submit:refresh",
+        "submit:snapshot",
+        "submit:card-upload",
+        "submit:card-wait",
+        "submit:copyback",
+        "record:heap-pass",
+        "submit:relay-wait",
+        "relay:land",
+        "submit:refresh-single",
+        "submit:refresh-small",
+        "submit:refresh-wide",
+        "submit:cpu-steps",
+        "submit:declare-writes",
+    ];
+
+    pub(super) struct CallBucket {
+        invocations: AtomicU64,
+        total_us: AtomicU64,
+        slow_invocations: AtomicU64,
+        slow_us: AtomicU64,
+    }
+
+    impl CallBucket {
+        const fn zero() -> Self {
+            Self {
+                invocations: AtomicU64::new(0),
+                total_us: AtomicU64::new(0),
+                slow_invocations: AtomicU64::new(0),
+                slow_us: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn add(&self, elapsed_us: u64) {
+            self.invocations.fetch_add(1, Ordering::Relaxed);
+            self.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            if elapsed_us >= SLOW_CALL_THRESHOLD_US {
+                self.slow_invocations.fetch_add(1, Ordering::Relaxed);
+                self.slow_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+        }
+
+        pub(super) fn take(&self) -> (u64, u64, u64, u64) {
+            (
+                self.invocations.swap(0, Ordering::Relaxed),
+                self.total_us.swap(0, Ordering::Relaxed),
+                self.slow_invocations.swap(0, Ordering::Relaxed),
+                self.slow_us.swap(0, Ordering::Relaxed),
+            )
+        }
+    }
+
+    pub(super) struct OriginCounters {
+        map_calls: AtomicU64,
+        mapped_pages: AtomicU64,
+        clear_calls: AtomicU64,
+        cleared_pages: AtomicU64,
+    }
+
+    impl OriginCounters {
+        const fn zero() -> Self {
+            Self {
+                map_calls: AtomicU64::new(0),
+                mapped_pages: AtomicU64::new(0),
+                clear_calls: AtomicU64::new(0),
+                cleared_pages: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn record(&self, is_map: bool, pages: u64) {
+            if is_map {
+                self.map_calls.fetch_add(1, Ordering::Relaxed);
+                self.mapped_pages.fetch_add(pages, Ordering::Relaxed);
+            } else {
+                self.clear_calls.fetch_add(1, Ordering::Relaxed);
+                self.cleared_pages.fetch_add(pages, Ordering::Relaxed);
+            }
+        }
+
+        pub(super) fn take(&self) -> (u64, u64, u64, u64) {
+            (
+                self.map_calls.swap(0, Ordering::Relaxed),
+                self.mapped_pages.swap(0, Ordering::Relaxed),
+                self.clear_calls.swap(0, Ordering::Relaxed),
+                self.cleared_pages.swap(0, Ordering::Relaxed),
+            )
+        }
+    }
+
+    pub(super) struct VmTelemetry {
+        pub(super) matrix: [[CallBucket; VM_KIND_COUNT]; PHASE_COUNT],
+        pub(super) phase_wall_us: [AtomicU64; PHASE_COUNT],
+        pub(super) watch_spared: [AtomicU64; PHASE_COUNT],
+        pub(super) remap_views: AtomicU64,
+        pub(super) remap_bytes: AtomicU64,
+        pub(super) remap_us: AtomicU64,
+        pub(super) map_notes: [AtomicU64; 6],
+        pub(super) direct_callers: [AtomicUsize; TRACKED_CALLER_SLOTS],
+        pub(super) title_image_base: AtomicUsize,
+        pub(super) origins: [OriginCounters; TRACKED_CALLER_SLOTS + 2],
+        pub(super) alias_blocks_released: AtomicU64,
+        pub(super) alias_protects_opened: AtomicU64,
+        pub(super) peak_call_us: AtomicU64,
+        pub(super) peak_call_kind: AtomicU64,
+    }
+
+    impl VmTelemetry {
+        const fn new() -> Self {
+            Self {
+                matrix: [const { [const { CallBucket::zero() }; VM_KIND_COUNT] }; PHASE_COUNT],
+                phase_wall_us: [const { AtomicU64::new(0) }; PHASE_COUNT],
+                watch_spared: [const { AtomicU64::new(0) }; PHASE_COUNT],
+                remap_views: AtomicU64::new(0),
+                remap_bytes: AtomicU64::new(0),
+                remap_us: AtomicU64::new(0),
+                map_notes: [const { AtomicU64::new(0) }; 6],
+                direct_callers: [const { AtomicUsize::new(0) }; TRACKED_CALLER_SLOTS],
+                title_image_base: AtomicUsize::new(0),
+                origins: [const { OriginCounters::zero() }; TRACKED_CALLER_SLOTS + 2],
+                alias_blocks_released: AtomicU64::new(0),
+                alias_protects_opened: AtomicU64::new(0),
+                peak_call_us: AtomicU64::new(0),
+                peak_call_kind: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn intern_caller(&self, ret_addr: usize) -> usize {
+            if ret_addr == 0 {
+                return TRACKED_CALLER_SLOTS;
+            }
+            // The first slot that is free or already holds this caller.
+            let claimed = self.direct_callers.iter().position(|slot| {
+                let won = slot.compare_exchange(0, ret_addr, Ordering::Relaxed, Ordering::Relaxed);
+                won.unwrap_or_else(|held| held) == ret_addr || won.is_ok()
+            });
+            claimed.unwrap_or(TRACKED_CALLER_SLOTS)
+        }
+    }
+
+    pub(super) static TELEMETRY: VmTelemetry = VmTelemetry::new();
+
+    #[derive(Clone, Copy)]
+    pub(super) struct ThreadPhaseState {
+        pub(super) active: u8,
+        pub(super) entered_at: Option<Instant>,
+    }
+
     thread_local! {
-        /// The thread's phase and since when.
-        pub(super) static NOW: std::cell::Cell<(u8, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+        pub(super) static THREAD_PHASE: Cell<ThreadPhaseState> = const {
+            Cell::new(ThreadPhaseState { active: 0, entered_at: None })
+        };
+    }
+
+    pub(super) fn transition_phase(next_phase: u8) -> u8 {
+        let now = Instant::now();
+        THREAD_PHASE.with(|cell| {
+            let prev = cell.get();
+            if prev.active != 0 {
+                if let Some(started) = prev.entered_at {
+                    let delta_us = now.saturating_duration_since(started).as_micros() as u64;
+                    TELEMETRY.phase_wall_us[usize::from(prev.active)]
+                        .fetch_add(delta_us, Ordering::Relaxed);
+                }
+            }
+            cell.set(ThreadPhaseState {
+                active: next_phase,
+                entered_at: Some(now),
+            });
+            prev.active
+        })
     }
 }
 
-/// `f`, a call of kind `kind(&result)`, timed and counted in the thread's
-/// phase.
+/// Runs `op`, classifying and timing it under the current thread's [`SubmitPhase`] in diagnostics builds.
 #[inline]
-pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T {
+pub(crate) fn timed<T>(op: impl FnOnce() -> T, classify: impl FnOnce(&T) -> VmCall) -> T {
     #[cfg(feature = "diagnostics")]
     {
-        use std::sync::atomic::Ordering::Relaxed;
-        let started = std::time::Instant::now();
-        let r = f();
-        let us = started.elapsed().as_micros() as u64;
-        let k = kind(&r) as usize;
-        let phase = stats::NOW.with(|n| n.get().0) as usize;
-        let c = &stats::CALLS[phase][k];
-        c[0].fetch_add(1, Relaxed);
-        c[1].fetch_add(us, Relaxed);
-        if us >= 1000 {
-            c[2].fetch_add(1, Relaxed);
-            c[3].fetch_add(us, Relaxed);
+        use std::sync::atomic::Ordering;
+        let t0 = std::time::Instant::now();
+        let output = op();
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let kind_idx = classify(&output) as usize;
+        let phase_idx = telemetry::THREAD_PHASE.with(|cell| usize::from(cell.get().active));
+        telemetry::TELEMETRY.matrix[phase_idx][kind_idx].add(elapsed_us);
+        if telemetry::TELEMETRY
+            .peak_call_us
+            .fetch_max(elapsed_us, Ordering::Relaxed)
+            < elapsed_us
+        {
+            telemetry::TELEMETRY
+                .peak_call_kind
+                .store(kind_idx as u64, Ordering::Relaxed);
         }
-        if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
-            stats::LONGEST[1].store(k as u64, Relaxed);
-        }
-        r
+        output
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = kind;
-        f()
+        let _ = classify;
+        op()
     }
 }
 
-/// A write-watch asking was not made: the memory is a known view
-/// (`crate::watch::known_view`).
+/// Counts a skipped `GetWriteWatch` call for a range already known to belong to a mapped view.
 #[inline]
-pub(crate) fn spared() {
+pub(crate) fn watch_call_spared() {
     #[cfg(feature = "diagnostics")]
     {
-        let phase = stats::NOW.with(|n| n.get().0) as usize;
-        stats::SPARED[phase].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let phase_idx = telemetry::THREAD_PHASE.with(|cell| usize::from(cell.get().active));
+        telemetry::TELEMETRY.watch_spared[phase_idx]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// Counts a view of `len` bytes mapped or unmapped by the runtime, and the
-/// time of our bookkeeping for it (until the result is dropped).
+/// Records a remapped view event and measures bookkeeping duration until the returned guard drops.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn remapped(len: usize) -> impl Drop {
-    struct Counted(std::time::Instant);
-    impl Drop for Counted {
+pub(crate) fn remapped(byte_len: usize) -> impl Drop {
+    use std::sync::atomic::Ordering;
+    struct RemapTimer(std::time::Instant);
+    impl Drop for RemapTimer {
         fn drop(&mut self) {
-            stats::REMAPPED[2].fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            telemetry::TELEMETRY
+                .remap_us
+                .fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
-    use std::sync::atomic::Ordering::Relaxed;
-    stats::REMAPPED[0].fetch_add(1, Relaxed);
-    stats::REMAPPED[1].fetch_add(len as u64, Relaxed);
-    Counted(std::time::Instant::now())
+    telemetry::TELEMETRY
+        .remap_views
+        .fetch_add(1, Ordering::Relaxed);
+    telemetry::TELEMETRY
+        .remap_bytes
+        .fetch_add(byte_len as u64, Ordering::Relaxed);
+    RemapTimer(std::time::Instant::now())
 }
 
-/// [`crate::mapping_note`].
+/// Records runtime mapping telemetry counters forwarded from `crate::mapping_note`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn mapping_note(what: usize, n: u64) {
-    if let Some(c) = stats::MAPPINGS.get(what) {
-        c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn mapping_note(bucket: usize, delta: u64) {
+    if let Some(counter) = telemetry::TELEMETRY.map_notes.get(bucket) {
+        counter.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// How many return addresses of the title's direct `XMemMapPhysicalPages`
-/// calls are counted apart; the others are counted together.
+/// Records an `XMemMapPhysicalPages` / scatter mapping change by caller origin.
 #[cfg(feature = "diagnostics")]
-const CALLERS: usize = 4;
-
-/// [`crate::mapping_change`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn mapping_change(origin: crate::MappingOrigin, map: bool, pages: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let o = match origin {
-        crate::MappingOrigin::Scatter => 0,
-        crate::MappingOrigin::Title { at, image } => {
-            stats::IMAGE.store(image, Relaxed);
-            // The first `CALLERS` addresses seen keep a slot each.
-            let slot = (at != 0)
-                .then(|| {
-                    stats::CALLERS.iter().position(|c| match c.compare_exchange(0, at, Relaxed, Relaxed) {
-                        Ok(_) => true,
-                        Err(held) => held == at,
-                    })
-                })
-                .flatten();
-            1 + slot.unwrap_or(CALLERS)
+pub(crate) fn mapping_change(origin: crate::MappingSource, is_map: bool, page_count: u64) {
+    use std::sync::atomic::Ordering;
+    let slot_idx = match origin {
+        crate::MappingSource::ScatterPages => 0,
+        crate::MappingSource::TitleDirect {
+            return_at: call_site,
+            image_base,
+        } => {
+            telemetry::TELEMETRY
+                .title_image_base
+                .store(image_base, Ordering::Relaxed);
+            1 + telemetry::TELEMETRY.intern_caller(call_site)
         }
     };
-    let c = &stats::ORIGINS[o];
-    let i = if map { 0 } else { 2 };
-    c[i].fetch_add(1, Relaxed);
-    c[i + 1].fetch_add(pages, Relaxed);
+    telemetry::TELEMETRY.origins[slot_idx].record(is_map, page_count);
 }
 
-/// In `crate::watch::title_memory_remapped`: a guarded block's aliases
-/// released, `opened` of them given write access back.
+/// Records guarded-block alias teardown performed during `title_memory_remapped`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn aliases_released(opened: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    stats::ALIASES[0].fetch_add(1, Relaxed);
-    stats::ALIASES[1].fetch_add(opened as u64, Relaxed);
+pub(crate) fn aliases_released(protects_opened: usize) {
+    use std::sync::atomic::Ordering;
+    telemetry::TELEMETRY
+        .alias_blocks_released
+        .fetch_add(1, Ordering::Relaxed);
+    telemetry::TELEMETRY
+        .alias_protects_opened
+        .fetch_add(protects_opened as u64, Ordering::Relaxed);
 }
 
-/// The phase entered by [`enter`]; the one before it again when dropped.
-pub(crate) struct Entered(#[cfg(feature = "diagnostics")] u8);
+/// RAII phase token that restores the thread's previous [`SubmitPhase`] on drop.
+pub(crate) struct PhaseScope(#[cfg(feature = "diagnostics")] u8);
 
-#[cfg(feature = "diagnostics")]
-fn switch_to(p: u8) -> u8 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let now = std::time::Instant::now();
-    stats::NOW.with(|n| {
-        let (was, since) = n.get();
-        if let Some(since) = since
-            && was != 0
-        {
-            stats::WALL[was as usize].fetch_add((now - since).as_micros() as u64, Relaxed);
-        }
-        n.set((p, Some(now)));
-        was
-    })
-}
-
-/// The submitting thread enters phase `p` until the result is dropped.
+/// Enters `phase` on the current thread until the returned [`PhaseScope`] token is dropped.
 #[inline]
-pub(crate) fn enter(p: Phase) -> Entered {
+pub(crate) fn enter(phase: SubmitPhase) -> PhaseScope {
     #[cfg(feature = "diagnostics")]
     {
-        Entered(switch_to(p as u8))
+        PhaseScope(telemetry::transition_phase(phase as u8))
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = p;
-        Entered()
+        let _ = phase;
+        PhaseScope()
     }
 }
 
-/// The submitting thread goes on to phase `p` (in place of the one it is in).
+/// Replaces the current thread's active [`SubmitPhase`] without pushing a nested scope.
 #[inline]
-pub(crate) fn set(p: Phase) {
+pub(crate) fn set(phase: SubmitPhase) {
     #[cfg(feature = "diagnostics")]
-    switch_to(p as u8);
+    {
+        let _ = telemetry::transition_phase(phase as u8);
+    }
     #[cfg(not(feature = "diagnostics"))]
-    let _ = p;
+    let _ = phase;
 }
 
-impl Drop for Entered {
+impl Drop for PhaseScope {
     fn drop(&mut self) {
         #[cfg(feature = "diagnostics")]
-        switch_to(self.0);
+        {
+            let _ = telemetry::transition_phase(self.0);
+        }
     }
 }
 
-/// The report, with the copy statistics.
+/// Emits a per-frame summary of VM call counts, latencies, and xmem mapping activity.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    #[cfg(feature = "diagnostics")]
-    crate::watch::calls::report(frames);
-    use std::sync::atomic::Ordering::Relaxed;
-    let per = |v: u64| v as f64 / frames;
-    let mut all = [0u64; 4];
-    for (p, name) in PHASE_NAMES.iter().enumerate() {
-        let wall = stats::WALL[p].swap(0, Relaxed);
-        let spared = stats::SPARED[p].swap(0, Relaxed);
-        let mut text = Vec::new();
-        let mut inside = 0;
-        for (k, kind) in KIND_NAMES.iter().enumerate() {
-            let [n, us, slow, slow_us] = [0, 1, 2, 3].map(|i| stats::CALLS[p][k][i].swap(0, Relaxed));
-            if n == 0 {
+pub(crate) fn report(frame_count: f64) {
+    use std::sync::atomic::Ordering;
+    crate::watch::calls::report(frame_count);
+
+    let per_frame = |raw: u64| raw as f64 / frame_count;
+    let mut grand = [0u64; 4];
+
+    for (phase_idx, phase_name) in telemetry::PHASE_LABELS.iter().enumerate() {
+        let wall_us = telemetry::TELEMETRY.phase_wall_us[phase_idx].swap(0, Ordering::Relaxed);
+        let spared_cnt = telemetry::TELEMETRY.watch_spared[phase_idx].swap(0, Ordering::Relaxed);
+        let mut parts: Vec<String> = Vec::new();
+        let mut call_us_sum = 0u64;
+
+        for (kind_idx, kind_name) in telemetry::VM_LABELS.iter().enumerate() {
+            let (calls, us, slow, slow_us) =
+                telemetry::TELEMETRY.matrix[phase_idx][kind_idx].take();
+            if calls == 0 {
                 continue;
             }
-            inside += us;
-            for (a, v) in all.iter_mut().zip([n, us, slow, slow_us]) {
-                *a += v;
-            }
-            text.push(format!(
-                "{kind} {:.0} calls {:.1} ms ({:.1} of a ms or more, {:.1} ms)",
-                per(n),
-                per(us) / 1e3,
-                per(slow),
-                per(slow_us) / 1e3
+            call_us_sum += us;
+            grand[0] += calls;
+            grand[1] += us;
+            grand[2] += slow;
+            grand[3] += slow_us;
+            parts.push(format!(
+                "{kind_name} {:.0} ({:.1} ms; >=1ms {:.1} / {:.1} ms)",
+                per_frame(calls),
+                per_frame(us) / 1e3,
+                per_frame(slow),
+                per_frame(slow_us) / 1e3,
             ));
         }
-        if spared > 0 {
-            text.push(format!("write-watch askings spared as known views {:.0}", per(spared)));
+        if spared_cnt > 0 {
+            parts.push(format!("watch-spared {:.0}", per_frame(spared_cnt)));
         }
-        if wall == 0 && text.is_empty() {
+        if wall_us == 0 && parts.is_empty() {
             continue;
         }
-        tracing::debug!(
-            "  memory-map calls per frame, {name}: {} {:.1} ms in the calls; {}",
-            if p == 0 { "(no wall time counted),".to_owned() } else { format!("{:.1} ms on the submitting thread,", per(wall) / 1e3) },
-            per(inside) / 1e3,
-            if text.is_empty() { "none".to_owned() } else { text.join(", ") }
-        );
-    }
-    let [views, bytes, us] = [0, 1, 2].map(|i| stats::REMAPPED[i].swap(0, Relaxed));
-    tracing::debug!(
-        "  views mapped or unmapped by the runtime per frame: {:.0} ({:.1} MB), our bookkeeping in them {:.1} ms \
-         (with \"changes of title memory's mapping\": views per change)",
-        per(views),
-        per(bytes) / 1e6,
-        per(us) / 1e3
-    );
-    let [scatters, pages, runs, same, known, known_failed] =
-        [0, 1, 2, 3, 4, 5].map(|i| stats::MAPPINGS[i].swap(0, Relaxed));
-    tracing::debug!(
-        "  the runtime's mappings per frame: {:.0} scattered mappings of {:.0} pages in {:.0} runs of addresses that \
-         follow one another (a run goes to the system as one change); {:.0} pages mapped where they were shown \
-         already (left as they are)",
-        per(scatters),
-        per(pages),
-        per(runs),
-        per(same)
-    );
-    tracing::debug!(
-        "  placeholder splits per frame: {:.0} not made because the range was known to be exactly one placeholder \
-         (the view mapped with no split: one call, not two); {:.0} of those mappings failed all the same and were \
-         split and mapped again (a wrong belief; expected near 0); the splits made are \"placeholder split \
-         (runtime)\" above, \"failing\" where the range was one placeholder already or lay over several",
-        per(known),
-        per(known_failed)
-    );
-    let image = stats::IMAGE.load(Relaxed);
-    let callers = stats::CALLERS.each_ref().map(|c| c.load(Relaxed));
-    for (o, c) in stats::ORIGINS.iter().enumerate() {
-        let [maps, mapped, clears, cleared] = [0, 1, 2, 3].map(|i| c[i].swap(0, Relaxed));
-        if maps + clears == 0 {
-            continue;
-        }
-        let from = match o {
-            0 => "XMemMapPhysicalPages called by XMemMapPhysicalPagesScatter (one call per page)".to_owned(),
-            _ => match callers.get(o - 1) {
-                Some(&at) if image != 0 && at >= image => {
-                    format!("XMemMapPhysicalPages called by the title, returning to title+{:#x}", at - image)
-                }
-                Some(&at) => format!("XMemMapPhysicalPages called by the title, returning to {at:#x}"),
-                None => format!("XMemMapPhysicalPages called by the title from other places (past the first {CALLERS})"),
-            },
+        let wall_text = if phase_idx == 0 {
+            "wall n/a".to_owned()
+        } else {
+            format!("wall {:.1} ms", per_frame(wall_us) / 1e3)
+        };
+        let detail = if parts.is_empty() {
+            String::from("none")
+        } else {
+            parts.join(", ")
         };
         tracing::debug!(
-            "  changes of title memory's mapping per frame, from {from}: {:.0} calls mapping {:.0} pages, {:.0} calls \
-             clearing {:.0} pages",
-            per(maps),
-            per(mapped),
-            per(clears),
-            per(cleared)
+            "  vmcalls/frame [{phase_name}]: {wall_text}, calls {:.1} ms | {detail}",
+            per_frame(call_us_sum) / 1e3,
         );
     }
-    let [released, opened] = [0, 1].map(|i| stats::ALIASES[i].swap(0, Relaxed));
+
+    let r_views = telemetry::TELEMETRY.remap_views.swap(0, Ordering::Relaxed);
+    let r_bytes = telemetry::TELEMETRY.remap_bytes.swap(0, Ordering::Relaxed);
+    let r_us = telemetry::TELEMETRY.remap_us.swap(0, Ordering::Relaxed);
     tracing::debug!(
-        "  guards given up because the runtime remapped title memory (title_memory_remapped) per frame: {:.0} guarded \
-         blocks whose aliases were released (release_aliases), {:.0} protection changes giving those aliases write \
-         access back",
-        per(released),
-        per(opened)
+        "  vmcalls/frame remaps: {:.0} views ({:.1} MB), bookkeeping {:.1} ms",
+        per_frame(r_views),
+        per_frame(r_bytes) / 1e6,
+        per_frame(r_us) / 1e3,
     );
-    let longest = stats::LONGEST[0].swap(0, Relaxed);
-    let kind = KIND_NAMES.get(stats::LONGEST[1].load(Relaxed) as usize).copied().unwrap_or("?");
+
+    let notes: [u64; 6] =
+        std::array::from_fn(|i| telemetry::TELEMETRY.map_notes[i].swap(0, Ordering::Relaxed));
     tracing::debug!(
-        "  memory-map calls per frame, all: {:.0} calls {:.1} ms, {:.1} of a ms or more ({:.1} ms); the longest {:.1} ms ({kind})",
-        per(all[0]),
-        per(all[1]) / 1e3,
-        per(all[2]),
-        per(all[3]) / 1e3,
-        longest as f64 / 1e3
+        "  vmcalls/frame xmem scatter: {:.0} calls, {:.0} pages in {:.0} runs, {:.0} unchanged | splits avoided {:.0} (fallback {:.0})",
+        per_frame(notes[0]),
+        per_frame(notes[1]),
+        per_frame(notes[2]),
+        per_frame(notes[3]),
+        per_frame(notes[4]),
+        per_frame(notes[5]),
+    );
+
+    let img_base = telemetry::TELEMETRY
+        .title_image_base
+        .load(Ordering::Relaxed);
+    let caller_addrs: [usize; telemetry::TRACKED_CALLER_SLOTS] =
+        std::array::from_fn(|i| telemetry::TELEMETRY.direct_callers[i].load(Ordering::Relaxed));
+    for (idx, origin_ctr) in telemetry::TELEMETRY.origins.iter().enumerate() {
+        let (maps, mapped_pg, clears, cleared_pg) = origin_ctr.take();
+        let idle = maps == 0 && clears == 0;
+        if idle {
+            continue;
+        }
+        let origin_label = if idx == 0 {
+            String::from("XMemMapPhysicalPagesScatter")
+        } else if let Some(&addr) = caller_addrs.get(idx - 1) {
+            if img_base != 0 && addr >= img_base {
+                format!("title+{:#x}", addr - img_base)
+            } else {
+                format!("{addr:#x}")
+            }
+        } else {
+            format!("other title callers (>{})", telemetry::TRACKED_CALLER_SLOTS)
+        };
+        tracing::debug!(
+            "  vmcalls/frame map-origin [{origin_label}]: map {:.0} ({:.0} pg), clear {:.0} ({:.0} pg)",
+            per_frame(maps),
+            per_frame(mapped_pg),
+            per_frame(clears),
+            per_frame(cleared_pg),
+        );
+    }
+
+    let rel_blocks = telemetry::TELEMETRY
+        .alias_blocks_released
+        .swap(0, Ordering::Relaxed);
+    let rel_opens = telemetry::TELEMETRY
+        .alias_protects_opened
+        .swap(0, Ordering::Relaxed);
+    let peak_us = telemetry::TELEMETRY.peak_call_us.swap(0, Ordering::Relaxed);
+    let peak_idx = telemetry::TELEMETRY.peak_call_kind.load(Ordering::Relaxed) as usize;
+    let peak_label = telemetry::VM_LABELS
+        .get(peak_idx)
+        .copied()
+        .unwrap_or("unknown");
+    tracing::debug!(
+        "  vmcalls/frame aliases released {:.0} blocks ({:.0} protects) | total {:.0} calls {:.1} ms (>=1ms {:.1} / {:.1} ms), peak {:.1} ms ({peak_label})",
+        per_frame(rel_blocks),
+        per_frame(rel_opens),
+        per_frame(grand[0]),
+        per_frame(grand[1]) / 1e3,
+        per_frame(grand[2]),
+        per_frame(grand[3]) / 1e3,
+        peak_us as f64 / 1e3,
     );
 }

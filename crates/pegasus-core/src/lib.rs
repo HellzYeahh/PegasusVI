@@ -8,11 +8,12 @@
 pub mod config;
 pub mod crash_context;
 pub mod env;
+pub mod env_switch;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;
-pub mod switch;
 
 pub use config::Config;
+pub use env_switch as switch;
 pub use policy::{PolicyError, ensure_outside_repo};

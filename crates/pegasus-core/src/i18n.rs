@@ -15,7 +15,10 @@ struct Catalog {
 
 impl Catalog {
     fn message(&self, key: &str) -> Option<&'static str> {
-        let index = self.messages.binary_search_by_key(&key, |&(key, _)| key).ok()?;
+        let index = self
+            .messages
+            .binary_search_by_key(&key, |&(key, _)| key)
+            .ok()?;
         Some(self.messages[index].1)
     }
 }
@@ -27,17 +30,21 @@ static SELECTED: AtomicUsize = AtomicUsize::new(UNSET);
 
 fn find_index(tag: &str) -> Option<usize> {
     let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
-    let tag = if tag.contains('_') { Cow::Owned(tag.replace('_', "-")) } else { Cow::Borrowed(tag) };
+    let tag = if tag.contains('_') {
+        Cow::Owned(tag.replace('_', "-"))
+    } else {
+        Cow::Borrowed(tag)
+    };
     let mut candidate = tag.as_ref();
     loop {
-        if let Some(index) = CATALOGS
-            .iter()
-            .position(|locale| {
-                locale.tag.eq_ignore_ascii_case(candidate)
-                    || locale.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(candidate))
-            })
-        {
-            return Some(index);
+        if let Some(found_idx) = CATALOGS.iter().position(|locale| {
+            locale.tag.eq_ignore_ascii_case(candidate)
+                || locale
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(candidate))
+        }) {
+            return Some(found_idx);
         }
         (candidate, _) = candidate.rsplit_once('-')?;
     }
@@ -64,7 +71,9 @@ fn select_index<T: AsRef<str>>(
         s.map(str::trim).filter(|tag| !tag.is_empty())
     }
     let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
-        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find_index(tag),
+        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => {
+            find_index(tag)
+        }
         _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
     };
     idx.unwrap_or(ENGLISH)
@@ -72,7 +81,10 @@ fn select_index<T: AsRef<str>>(
 
 pub fn initialize(explicit: Option<&str>) {
     let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-    let env = specified.is_none().then(|| crate::env::var(LANGUAGE).ok()).flatten();
+    let env = specified
+        .is_none()
+        .then(|| crate::env::var(LANGUAGE).ok())
+        .flatten();
     let system = std::iter::once_with(system_languages).flatten();
     let idx = select_index(specified, env.as_deref(), system);
     SELECTED.store(idx, Ordering::Release);
@@ -85,7 +97,10 @@ pub fn set_language(tag: Option<&str>) {
         Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
             find_index(t).unwrap_or(ENGLISH)
         }
-        _ => system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH),
+        _ => system_languages()
+            .into_iter()
+            .find_map(|t| find_index(&t))
+            .unwrap_or(ENGLISH),
     };
     SELECTED.store(idx, Ordering::Release);
 }
@@ -94,18 +109,34 @@ pub fn set_language(tag: Option<&str>) {
 fn system_languages() -> Vec<String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, names: *mut u16, size: *mut u32) -> i32;
+        fn GetUserPreferredUILanguages(
+            flags: u32,
+            count: *mut u32,
+            names: *mut u16,
+            size: *mut u32,
+        ) -> i32;
     }
 
     const MUI_LANGUAGE_NAME: u32 = 8;
     let (mut count, mut size) = (0, 0);
     // SAFETY: a null buffer queries the required count of UTF-16 units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut size) } == 0 {
+    if unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    } == 0
+    {
         return Vec::new();
     }
     let mut names = vec![0; size as usize];
     // SAFETY: the UTF-16 output buffer contains size units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size) } == 0 {
+    if unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size)
+    } == 0
+    {
         return Vec::new();
     }
     names
@@ -151,7 +182,9 @@ pub fn text(key: &str) -> &str {
 }
 
 fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
-    selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
+    selected
+        .message(key)
+        .or_else(|| CATALOGS[ENGLISH].message(key))
 }
 
 fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
@@ -232,15 +265,28 @@ mod tests {
     fn explicit_overrides_environment_and_system_while_auto_uses_system() {
         let tag = |idx: usize| CATALOGS[idx].tag;
 
-        assert_eq!(tag(select_index(Some("en"), Some("zh-CN"), ["zh-CN"])), "en");
-        assert_eq!(tag(select_index(Some("   "), Some("zh-CN"), ["en"])), "zh-CN");
         assert_eq!(
-            tag(select_index(Some("auto"), Some("en"), ["xx_YY.UTF-8", "zh_CN.UTF-8"])),
+            tag(select_index(Some("en"), Some("zh-CN"), ["zh-CN"])),
+            "en"
+        );
+        assert_eq!(
+            tag(select_index(Some("   "), Some("zh-CN"), ["en"])),
+            "zh-CN"
+        );
+        assert_eq!(
+            tag(select_index(
+                Some("auto"),
+                Some("en"),
+                ["xx_YY.UTF-8", "zh_CN.UTF-8"]
+            )),
             "zh-CN"
         );
         assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "de");
         // An unknown explicit tag falls back to English rather than picking a different language.
-        assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
+        assert_eq!(
+            tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])),
+            "en"
+        );
     }
 
     #[test]
@@ -264,17 +310,17 @@ mod tests {
     }
 
     fn placeholders(text: &str) -> BTreeSet<&str> {
-        let mut set = BTreeSet::new();
+        let mut tokens = BTreeSet::new();
         let mut rest = text;
         while let Some((_, after_open)) = rest.split_once('{') {
             if let Some((token, after_close)) = after_open.split_once('}') {
-                set.insert(token);
+                tokens.insert(token);
                 rest = after_close;
             } else {
                 break;
             }
         }
-        set
+        tokens
     }
 
     #[test]

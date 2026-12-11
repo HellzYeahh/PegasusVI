@@ -1,0 +1,237 @@
+//! What a host list is made of: the command list itself and everything it
+//! gathers while recorded, for its submission, for after it has run, and
+//! for reports. Its methods live in the `list_*` modules beside this one;
+//! the fields are open to the `host` module and its children.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(feature = "diagnostics")]
+use windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap;
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+};
+
+use super::steps::Deferred;
+use super::{Counted, FastMap, Scratch};
+use crate::resource::{HostTexture, Twin};
+use crate::shadow::Shadow;
+
+/// How many places `HostList::held_lately` has.
+pub(super) const HELD_LATELY: usize = 64;
+
+/// Where in `HostList::leases` the lease of the list itself, of its
+/// prelude and of its list behind are kept.
+pub(super) const LIST_SLOT: usize = 0;
+pub(super) const PRELUDE_SLOT: usize = 1;
+pub(super) const BEHIND_SLOT: usize = 2;
+
+/// With diagnostics, the timestamps a list has room for; commands after
+/// the last are not timed.
+#[cfg(feature = "diagnostics")]
+pub(crate) const TIMESTAMP_SLOTS: u32 = 4096;
+
+/// A closed command list with an allocator of its own (the lists of the
+/// card copies, `Host::own_pair`).
+pub(super) type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A marker's text, with the host GPU range (address, bytes) the marked
+/// command reads when it is a copy.
+pub(super) type Note = (String, Option<(u64, u64)>);
+
+/// A fill done on the card in a list's prelude: the scratch chunk and the
+/// offset there, the host copy read and the offset in its buffer, bytes.
+type CardFill = (ID3D12Resource, u64, Arc<Shadow>, u64, u64);
+
+/// A host command list. Whichever thread opens it records it from one of
+/// that thread's allocators (`crate::allocators`).
+pub(crate) struct HostList {
+    pub(crate) list: ID3D12GraphicsCommandList,
+    /// `list` cast once, when it is made, to the interface that records
+    /// enhanced barriers (`Barrier`, `crate::barriers`).
+    pub(crate) list_v7: ID3D12GraphicsCommandList7,
+    /// Recorded from `allocators::COMPUTE` for host queue `queues::COMPUTE`
+    /// (else the direct ones).
+    pub(super) compute: bool,
+    /// What the submission and the time after the run have to do, in the
+    /// order recorded.
+    pub(super) deferred: Mutex<Deferred>,
+    /// A direct-mapped cache of the host copies held in
+    /// `Deferred::copies_held`, by address (0 for an empty place), so that
+    /// holding one again takes no lock. Written and emptied only with
+    /// `deferred` locked: a copy found here is held.
+    pub(super) held_lately: [AtomicUsize; HELD_LATELY],
+    /// Chunks of upload memory the list's draws fill (expanded vertices and
+    /// the like), kept for the next recording.
+    pub(super) scratch: Mutex<Scratch>,
+    /// By host copy, the title textures the list names: through a command
+    /// of the title's (`HostList::uses`) or a barrier of the title's
+    /// (`HostList::stated`). The list moves none of them itself
+    /// (`crate::barriers`); what it reads and writes orders the host queues
+    /// (`QueueReach`). Holding the copies keeps every named texture alive until
+    /// the reset, even when the title releases the resource first.
+    pub(super) named: Mutex<FastMap<usize, TextureUse>>,
+    /// In recorded order, the layouts the title's barriers in the list
+    /// leave textures in: host copy, subresource range, host layout; given
+    /// to the textures at the submission (`HostList::layouts_submitted`).
+    pub(super) entries: Mutex<Vec<(Arc<HostTexture>, [u32; 6], u32)>>,
+    /// The layer's own textures the list holds away from their resting
+    /// state, with the state each is in now (`HostList::move_own`); sent
+    /// back before the close.
+    pub(super) away: Mutex<Vec<(Arc<HostTexture>, u32)>>,
+    /// Set when `away` may hold anything, so that a list that never moved
+    /// a texture of the layer's does not lock it at the close.
+    pub(super) any_moved: AtomicBool,
+    /// Set once a barrier of a buffer, or a global one, is recorded: the
+    /// submission must not leave such a list out
+    /// (`HostList::skippable_after_steps`).
+    pub(super) has_barrier: AtomicBool,
+    /// The list belongs to a title command list (`crate::list`). The
+    /// layer's own lists (`present`, `rt`, `capture`, `passrec`) record
+    /// straight into the command list, with nothing deferred.
+    pub(super) for_title: bool,
+    /// Set from the opening of a recording until `forget_recording`, so that a reset
+    /// does not clear again a list its release already cleared.
+    pub(super) recorded_into: AtomicBool,
+    /// By twin, the twins of depth textures the list's commands name
+    /// (`HostList::keep_twin`).
+    pub(super) twins: Mutex<FastMap<usize, Arc<Twin>>>,
+    /// Set when the pass drawing a depth plane's twin into the plane was
+    /// recorded, leaving its own heap, graphics root signature, pipeline,
+    /// target, viewport, scissor and topology bound on the list, as
+    /// `HostList::plane_pass_state_left` reports.
+    pub(super) plane_pass_left: AtomicBool,
+    /// Counts for reports: how often the last use of a named texture
+    /// changed (`HostList::texture_use_key`), and how often to a writing one
+    /// (`HostList::texture_write_turns`).
+    pub(super) use_changes: AtomicU64,
+    pub(super) writes_begun: AtomicU64,
+    /// The list run right before this one for the fills done on the card
+    /// (`fills_on_card`), made only when the list first has such fills.
+    pub(super) prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// The list `crate::copyback` has run right after the submission this
+    /// list ends, copying out the textures it wrote that are read through
+    /// readback buffers; made when first needed.
+    pub(super) behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// The allocator leases the last recordings of the list, its prelude
+    /// and its list behind were made from (`LIST_SLOT`, `PRELUDE_SLOT`,
+    /// `BEHIND_SLOT`), each held until that recording is done with: opened
+    /// again, given back (`HostList::release`) or dropped. `None` in the
+    /// list's own place once it was given back: nothing in it may run.
+    pub(super) leases: Mutex<[Option<crate::allocators::AllocatorLease>; 3]>,
+    /// The names of the pipelines the list binds, which a slow
+    /// submission's report lists.
+    pub(super) pipelines: Mutex<Vec<Arc<str>>>,
+    /// The indirect work the list's executions may still do
+    /// (`crate::indirect`), in memory the CPU maps: a word shaders charge,
+    /// zeroed at each submission, then the clamp's notes on mesh records.
+    /// The buffer and its CPU address.
+    pub(super) budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// The same words in device-local memory (`HostList::budget`), used by
+    /// the clamp when the list can zero them itself; copied out to
+    /// `budget` at the close.
+    pub(super) card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// The device-local buffer clamped indirect arguments are written to
+    /// (`crate::indirect`), with its size; grown to the most one recording
+    /// needs.
+    pub(super) indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// The device-local buffer of constants the list copies on the card
+    /// (`HostList::card_constants`): the buffer, the bytes handed out, and
+    /// whether it is in its read state (it decays to common once a
+    /// submission has run).
+    pub(super) card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// What those copies read, for the order of the host queues (`QueueReach`):
+    /// the host copy's address and the title range (start, end).
+    pub(super) card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// The `ResubmitMarks` marks the submission that took the list set
+    /// (`HostList::mark`), packed.
+    pub(super) repeat_bits: AtomicU8,
+    /// The hudless copy recorded into the list (`crate::hudless`), 0 for
+    /// none; taken at the submission.
+    pub(super) hudless_copy: AtomicU64,
+    /// With `fills_on_card`: this submission's fills done on the card, in its
+    /// prelude.
+    pub(super) card_fills: Mutex<Vec<CardFill>>,
+    /// With `copies_on_card`: what this submission's card copies write of host
+    /// copies (copy, address, bytes), declared as a shader's writes are
+    /// (`Step::GpuWrite`) so that the landing of the flight puts it into
+    /// title memory. Made anew at each submission.
+    pub(super) card_declared: Mutex<Vec<(Arc<Shadow>, usize, usize)>>,
+    /// With `refreshes_on_card`: what this submission's card copies write of
+    /// host copies from another copy (copy, address, bytes, the other
+    /// copy), closed until the flight lands (`Closed`). Each submission
+    /// fills it anew.
+    pub(super) card_closed: Mutex<Vec<(Arc<Shadow>, usize, usize, Arc<Shadow>)>>,
+    /// The list's number (`next_unique_id`), new at every reset: equal numbers
+    /// mean the same list with no reset between.
+    pub(super) id: AtomicU64,
+    /// Moved each time `Deferred::refreshed` is emptied during a recording;
+    /// with the number, `HostList::refresh_epoch_key`.
+    pub(super) refresh_epoch: AtomicU64,
+    /// Keeps the list counted in `ALIVE` while it lives.
+    pub(super) _alive: Counted,
+    /// The title's occlusion queries recorded into the list (`crate::query`).
+    pub(super) occlusion: crate::query::ListQueryState,
+    /// The list's readings of the card's clock that the profiler's zones
+    /// are drawn from (`crate::cardzones`).
+    pub(crate) card_zones: crate::cardzones::OnList,
+    /// The texts of the markers set for device-removed data, in order
+    /// (`HostList::note_op`, `HostList::note_program`, the title's PIX
+    /// markers).
+    pub(super) notes: Mutex<Vec<Note>>,
+    /// How many of the title's PIX events are open on the list; the close
+    /// ends them.
+    pub(super) open_events: AtomicU32,
+    /// With `PEGASUS_GPU_TIMING`: a timestamp before each noted command
+    /// and one at the end, and the buffer they are resolved into.
+    #[cfg(feature = "diagnostics")]
+    pub(super) stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// The marks `crate::barriers` leaves of the list's draws and of its
+    /// barrier calls.
+    #[cfg(feature = "diagnostics")]
+    pub(super) barrier_marks: Mutex<crate::barriers::BarrierMarks>,
+}
+
+/// What a submitted title list holds that its host list does not show;
+/// `crate::list` works it out as it takes the list.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ResubmitMarks {
+    /// The title recorded a wait for earlier work into it (pipeline sync
+    /// 0x420), as its setup lists do before a list that reuses a transient
+    /// page that another queue, or this one earlier in the frame, let go.
+    /// The submission goes behind all that was submitted before it on
+    /// both host queues.
+    pub(crate) waits_first: bool,
+    /// It is submitted again with no reset since: its host list was given
+    /// back and is not run, and the wait is recorded anew.
+    pub(crate) resubmitted: bool,
+    /// Its first submission did work besides the waits, which is not run
+    /// again.
+    pub(crate) did_work: bool,
+}
+
+/// A title texture a list names (`HostList::named`).
+pub(super) struct TextureUse {
+    /// The host copy, held until the reset.
+    pub(super) _copy: Arc<HostTexture>,
+    /// The list's last use of the texture (`HostList::uses`): the legacy
+    /// state of a writing use, `TEXTURE_READ` for any reading one, 0
+    /// before the first; and all states used since it last changed.
+    pub(super) last: u32,
+    pub(super) seen: u32,
+    /// A command of the list writes the texture, or a barrier of the
+    /// title's in it moves the texture to a layout the title writes in.
+    pub(super) write: bool,
+}
+
+impl TextureUse {
+    /// A texture first named by the list: no use recorded yet.
+    pub(super) fn of(copy: &Arc<HostTexture>) -> TextureUse {
+        TextureUse {
+            _copy: Arc::clone(copy),
+            seen: 0,
+            last: 0,
+            write: false,
+        }
+    }
+}

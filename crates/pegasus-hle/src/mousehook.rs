@@ -46,8 +46,8 @@ const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
-/// The mapped title image base once the look hook is installed (`0` = not hooked).
-static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Mapped title image base once the look hook is installed (`0` = not hooked).
+static HOOK_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Live toggle between `Direct 1:1` (`true`) and `Stick` (`false`).
 static DIRECT_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -69,7 +69,10 @@ pub fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
         None => true,
         Some(v) if v.is_empty() => true,
-        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
+        Some(v) => !matches!(
+            v.as_str(),
+            "0" | "off" | "false" | "no" | "stick" | "emulated"
+        ),
     }
 }
 
@@ -77,7 +80,9 @@ pub fn parse_direct_camera(value: Option<&str>) -> bool {
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     pegasus_core::env::var("PEGASUS_MOUSE_CAMERA_SENS")
         .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
+        .as_deref()
+        .map(str::trim)
+        .and_then(|text| text.parse::<f32>().ok())
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
@@ -95,18 +100,8 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// The mapped image's size, from its PE headers.
-fn image_size(base: usize) -> usize {
-    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
-    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
-    unsafe {
-        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-        ((nt + 0x50) as *const u32).read_unaligned() as usize
-    }
-}
-
 fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
-    if rva.saturating_add(n) > image_size(base) {
+    if rva.saturating_add(n) > crate::runtime::image_size(base) {
         return Vec::new();
     }
     // SAFETY: inside the mapped image, whose headers gave its size.
@@ -115,12 +110,12 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 
 /// Whether the direct 1:1 look hook is installed in the title image.
 pub fn hook_installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    HOOK_IMAGE_BASE.load(Ordering::Acquire) != 0
 }
 
 /// Whether direct 1:1 mouse camera is currently active (`PEGASUS_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
-    BASE.load(Ordering::Acquire) != 0 && DIRECT_ENABLED.load(Ordering::Relaxed)
+    HOOK_IMAGE_BASE.load(Ordering::Acquire) != 0 && DIRECT_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Updates the live direct-camera mode (`Direct 1:1` vs `Stick`) from `F1 -> Controls`.
@@ -138,10 +133,10 @@ pub fn set_direct_enabled(enabled: bool) {
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+    let radial_open = is_radial_wheel_active();
+    RADIAL_WHEEL_CACHED.store(radial_open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    radial_open
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -192,7 +187,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        (0, 0)
+        (0i32, 0i32)
     } else {
         (dx, dy)
     };
@@ -219,7 +214,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
-    unsafe { *slot = ret };
+    unsafe { slot.write(ret) };
 
     if !DIRECT_ENABLED.load(Ordering::Relaxed) || !mouse::mouse_captured() {
         clear_motion();
@@ -235,14 +230,15 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
+        let img_base = HOOK_IMAGE_BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        // filled `+0x00..+0x38`; `img_base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
-            let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
-            let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+            let zooms = (block as *const u8).add(0x30);
+            let zoom_x = std::ptr::read_unaligned(zooms.cast::<f32>());
+            let zoom_y = std::ptr::read_unaligned(zooms.add(4).cast::<f32>());
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
                 zoom_x
             } else {
@@ -264,9 +260,15 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, matching an active stick look.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+            let now_ms = ((img_base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+            (block as *mut u8)
+                .add(0x8c)
+                .cast::<f32>()
+                .write_unaligned(1.0);
+            (block as *mut u8)
+                .add(0x90)
+                .cast::<u32>()
+                .write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
         }
     });
@@ -275,15 +277,15 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
 unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
-    let (mut lo, mut hi) = (0usize, count);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+    let (mut low, mut high) = (0usize, count);
+    while low < high {
+        let mid = low + (high - low) / 2;
         let entry = entries + (mid * 16) as u64;
         // SAFETY: the caller checked `entries` points at a table of `count` entries.
         let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
         match entry_hash.cmp(&hash) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
             std::cmp::Ordering::Equal => {
                 // SAFETY: each pointer is checked before it is read through.
                 unsafe {
@@ -330,27 +332,27 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
+    let img_base = HOOK_IMAGE_BASE.load(Ordering::Acquire);
+    if img_base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `HOOK_IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        if *((img_base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((img_base + USER_PAUSE) as *const u8) != 0
+            || *((img_base + MENU_PAUSE) as *const u8) != 0
+            || *((img_base + SYS_PAUSE) as *const u8) != 0
+            || ((img_base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
         {
             return false;
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+        if let Some((entries, count)) = hud_table(img_base) {
+            if hud_comp_visible(img_base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(img_base, entries, count, HUD_SHOP_MENU)
             {
                 return false;
             }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            return hud_comp_visible(img_base, entries, count, HUD_QUICK_SELECT);
         }
     }
     false
@@ -384,7 +386,7 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    BASE.store(base, Ordering::Release);
+    HOOK_IMAGE_BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -402,7 +404,7 @@ pub unsafe fn install(base: usize) {
             );
         }
         Err(e) => {
-            BASE.store(0, Ordering::Release);
+            HOOK_IMAGE_BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; mouse stays on the right stick");
         }
     }

@@ -110,7 +110,10 @@ pub extern "system" fn XGCreateTextureComputer(
         return E_INVALIDARG;
     };
     let Some(texture) = texture(&desc) else {
-        tracing::warn!(?desc, "texture computer: no layout for the description");
+        tracing::warn!(
+            ?desc,
+            "xg texture computer: unsupported resource descriptor"
+        );
         return E_INVALIDARG;
     };
     tracing::trace!(
@@ -119,7 +122,7 @@ pub extern "system" fn XGCreateTextureComputer(
         format = desc.format,
         layout = format_args!("{:#x}", desc.layout),
         size = texture.size,
-        "texture computer: made"
+        "xg texture computer created"
     );
     let mips = texture.planes[0].layout.mips.len() as u32;
     let computer = Box::new(Computer {
@@ -400,7 +403,7 @@ extern "system" fn copy_into(
         .layout
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy into a texture failed");
+        tracing::warn!(err = ?r, desc = ?c.desc, subresource, "xg texture tile copy failed");
     }
     result(r)
 }
@@ -437,7 +440,7 @@ extern "system" fn copy_from(
         .layout
         .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy out of a texture failed");
+        tracing::warn!(err = ?r, desc = ?c.desc, subresource, "xg texture detile copy failed");
     }
     result(r)
 }
@@ -562,8 +565,8 @@ extern "system" fn element_offset(
     let x = u32::try_from(x).unwrap_or(u32::MAX);
     match p.layout.offset(mip, x, y, z) {
         Ok(at) => p.offset + at,
-        Err(e) => {
-            tracing::warn!(?e, mip, x, y, z, "texture computer: texel outside its texture");
+        Err(err) => {
+            tracing::warn!(?err, mip, x, y, z, "xg element_offset out of bounds");
             0
         }
     }
@@ -572,7 +575,7 @@ extern "system" fn element_offset(
 /// Slots the title does not call: size, alignment, offsets, coordinates,
 /// view descriptor, tiled-resource query.
 extern "system" fn unused(this: This) -> HRESULT {
-    tracing::warn!(desc = ?computer(this).desc, "texture computer: method not implemented");
+    tracing::warn!(desc = ?computer(this).desc, "xg texture computer unimplemented vtable slot");
     E_NOTIMPL
 }
 
@@ -582,19 +585,19 @@ struct Vtable([*const (); 13]);
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),   // 0x00
-    release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
+    add_ref as *const (),        // 0x00
+    release as *const (),        // 0x08
+    layout as *const (),         // 0x10
+    unused as *const (),         // 0x18 size
+    unused as *const (),         // 0x20 alignment
+    unused as *const (),         // 0x28 mip offset
     element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    unused as *const (),         // 0x38 element coordinate
+    copy_into as *const (),      // 0x40
+    copy_from as *const (),      // 0x48
+    tiling as *const (),         // 0x50
+    unused as *const (),         // 0x58 view descriptor
+    unused as *const (),         // 0x60 tiled resource?
 ]);
 
 pub(crate) fn module() -> HleModule {

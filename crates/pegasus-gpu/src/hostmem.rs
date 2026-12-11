@@ -1,471 +1,619 @@
-//! The memory the layer takes on the host device, by pool: what each pool
-//! holds now, in every build, for a log line ([`second`]) and the
-//! performance panel (`crate::overlay::perf`).
+//! Ledger of the host D3D12 memory the layer holds.
 //!
-//! A pool is a purpose, as one tuning memory names it ([`Pool`]); the
-//! maker of a resource names the pool, as a parameter of the function that
-//! makes it (`Host::uav_buffer` and its kin, `crate::heaps::buffer`). Each
-//! count says where the memory lies ([`Place`], from the heap's
-//! properties): the card's own memory (heap types DEFAULT and GPU_UPLOAD,
-//! a custom heap in pool L1) or the PC's (UPLOAD, READBACK, the custom
-//! write-back heap of `Host::shared_buffer`).
-//!
-//! What is counted, and its bytes:
-//! - A committed resource ([`committed`]): a buffer's width on 64 KiB (the
-//!   step D3D12 places a buffer on), a texture's `GetResourceAllocationInfo`
-//!   size.
-//! - A heap used whole by one maker ([`heap`]): its size. A resource placed
-//!   in it takes nothing more (`Host::uav_buffer_from`).
-//! - A piece of a heap of `crate::heaps`' ([`piece`]): the piece's length,
-//!   in the maker's pool; the heaps themselves ([`heap_of_pieces`]) are
-//!   counted apart, and what pieces do not take of them is their free
-//!   space.
-//! - The textures the title places (`crate::texheap`): D3D12 Memory
-//!   Allocator's own counts of its heaps and of the pieces taken, read when
-//!   the account is read; the pieces are [`Pool::Streamed`], the rest of
-//!   those heaps is free space.
-//!
-//! What is done with the account, the card's budget and what each pool
-//! gives up for it, is `crate::cardmem`; its figures end the line.
-//!
-//! So the pools on the card and the free space of the layer's heaps there
-//! are the card's memory the layer took. The system's count of the card's
-//! memory in use (`Host::video_memory_groups`) less that is memory nothing
-//! here names: the runtime's and the driver's own, DLSS's, the swap chain,
-//! pipelines, descriptor and query heaps (not counted: small, and their
-//! memory is the host's to lay out).
-//!
-//! A count ends when the host destroys the object: a private-data object of
-//! the resource's or the heap's ([`Tag`]), which the host releases then, as
-//! `crate::host`'s `Gone` and `crate::heaps`' pieces are; no release path
-//! has to know of the account. A piece of `crate::heaps` is taken out by
-//! that module's own private data, so a piece costs two atomic adds and
-//! nothing else. The counts are atomics, read without a lock of the
-//! layer's by the panel four times a second ([`now`]).
+//! Live VRAM (`MemoryPlace::Vram`) and system RAM (`MemoryPlace::Pc`) are counted per
+//! [`HostPool`] without a lock on the create or destroy path. Committed resources
+//! and whole heaps carry a small COM object as private data
+//! (`AccountingSentinel`); D3D12 releases it when the object dies, and its
+//! last release takes the object's bytes off the ledger.
 
-use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::{
+    ffi::c_void,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use windows::{
+    Win32::{
+        Foundation::{E_NOINTERFACE, E_POINTER, S_OK},
+        Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_L1, D3D12_RESOURCE_DIMENSION_BUFFER,
+            ID3D12Heap, ID3D12Object, ID3D12Resource,
+        },
+    },
+    core::{GUID, HRESULT, IUnknown, Interface},
+};
 
-/// What memory is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-pub(crate) enum Pool {
-    /// The textures the title places in its memory and streams: pieces of
-    /// D3D12 Memory Allocator's heaps (`crate::texheap`), the kept mip
-    /// textures among them (`crate::mips`).
-    Streamed = 0,
-    /// The title's texture objects (its render targets and the other
-    /// textures it makes as objects, `crate::resource` `host_texture`),
-    /// their depth twins and the buffers copies between twins and aliased
-    /// textures go through.
-    Textures,
-    /// Host copies of title memory (`crate::shadow`): buffers on the card,
-    /// windows mapped on the card or in the PC's memory, buffer objects'
-    /// copies, the hashes of copies' pieces on the card.
-    Copies,
-    /// The title's graphics heap fed on the card (`crate::heapfeed`,
-    /// `Host::uav_buffer_in_heap`).
-    FedHeap,
-    /// The buffers streamed geometry is cut from (`crate::pieces`).
-    Geometry,
-    /// Ray tracing (`crate::rt`): structures, scratch, the positions' pool,
-    /// decoded inputs, instance arrays, counts.
-    RayTracing,
-    /// What binding takes: the lists' scratch chunks and constants on the
-    /// card, indirect work's budget and arguments, the shift table
-    /// (`crate::descriptor::host`), the walks' directory and tables
-    /// (`crate::memory`), buffers a list's copy goes through.
-    Bind,
-    /// Frame generation's own textures (`crate::dlssfg`).
-    FrameGen,
-    /// What our passes around the upscaler keep: the sharpening pass's copy of the
-    /// upscaled picture (`crate::sharpen`), Ray Reconstruction's guides (`crate::rr`).
-    Sharpen,
-    /// Upload and staging memory the CPU fills for the card to read.
-    Upload,
-    /// Memory the card writes for the CPU to read: read-back buffers,
-    /// textures' read-back buffers (`crate::copyback`), what shaders wrote
-    /// to copies fetched back, occlusion query results.
-    ReadBack,
-    /// Diagnostics and timing: time stamps, the pass recorder, captures.
-    Diagnostics,
-    /// The heaps the title's alias pool's host copies share
-    /// (`crate::poolheap`); without sharing those copies are with the
-    /// texture objects and the title memory copies.
-    AliasPool,
-}
-
-/// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
-    Pool::Streamed,
-    Pool::Textures,
-    Pool::Copies,
-    Pool::FedHeap,
-    Pool::Geometry,
-    Pool::RayTracing,
-    Pool::Bind,
-    Pool::FrameGen,
-    Pool::Sharpen,
-    Pool::Upload,
-    Pool::ReadBack,
-    Pool::Diagnostics,
-    Pool::AliasPool,
-];
-const N: usize = POOLS.len();
-
-impl Pool {
-    /// Its name in the log line and on the panel (20 characters at most).
-    pub(crate) fn name(self) -> &'static str {
-        let (key, fallback) = match self {
-            Pool::Streamed => ("pool.streamed", "streamed textures"),
-            Pool::Textures => ("pool.textures", "texture objects"),
-            Pool::Copies => ("pool.copies", "title memory copies"),
-            Pool::FedHeap => ("pool.fed_heap", "fed graphics heap"),
-            Pool::Geometry => ("pool.geometry", "geometry pieces"),
-            Pool::RayTracing => ("pool.ray_tracing", "ray tracing"),
-            Pool::Bind => ("pool.bind", "bind scratch, tables"),
-            Pool::FrameGen => ("pool.frame_gen", "frame generation"),
-            Pool::Sharpen => ("pool.sharpen", "sharpening"),
-            Pool::Upload => ("pool.upload", "upload, staging"),
-            Pool::ReadBack => ("pool.read_back", "read-backs"),
-            Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
-            Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
-        };
-        pegasus_core::i18n::lookup(key).unwrap_or(fallback)
-    }
-}
-
-/// Where memory lies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-pub(crate) enum Place {
-    /// The card's own memory.
-    Card = 0,
-    /// The PC's memory.
-    Pc = 1,
-}
-
-/// Where a heap of `heap`'s properties lies.
-pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
-    match heap.Type {
-        D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Place::Card,
-        D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
-        _ => Place::Pc,
-    }
-}
-
-/// Bytes alive by pool and place: committed resources, heaps used whole,
-/// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
-/// [`now`]).
-static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
-/// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
-static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Objects that took no private data, so are not counted (said once).
-static UNTAGGED: AtomicU64 = AtomicU64::new(0);
-
-fn add(pool: Pool, place: Place, bytes: u64) {
-    BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
-}
-
-fn sub(pool: usize, place: usize, bytes: u64) {
-    BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
-}
-
-/// `resource`, made committed in a heap of `heap`'s properties, is counted
-/// into `pool` until the host destroys it.
-pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
-    // SAFETY: a plain query of a live resource.
-    let desc = unsafe { resource.GetDesc() };
-    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        desc.Width.next_multiple_of(64 << 10)
-    } else {
-        let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
-    };
-    tag(resource, pool, place_of(heap), bytes);
-}
-
-/// `heap`, made for `pool` and used whole by it, is counted into it until
-/// the host destroys it.
-pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
-    // SAFETY: a plain query of a live heap.
-    let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
-}
-
-/// A heap of `crate::heaps`' of `bytes` was made at `place`;
-/// [`heap_of_pieces_gone`] when it is released.
-pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
-}
-
-/// A heap [`heap_of_pieces`] counted was released.
-pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
-}
-
-/// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
-/// `pool`; [`piece_back`] when it is given back.
-pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
-    add(pool, place, bytes);
-    IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
-}
-
-/// A piece [`piece`] counted was given back.
-pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
-    sub(pool as usize, place as usize, bytes);
-    IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
-}
-
-/// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
-    // Counted first: the host may release the tag at once on a refusal.
-    add(pool, place, bytes);
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own and releases it when it destroys the object.
-    if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
-        // `unknown` goes here and takes the bytes out again.
-        if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
+/// One table defines the pools: their order (the ledger index), the list
+/// `POOLS` and the text each shows in logs and the HUD.
+macro_rules! pool_table {
+    ($($variant:ident: $key:literal, $label:literal;)*) => {
+        /// What a host D3D12 allocation is for.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(usize)]
+        pub(crate) enum HostPool {
+            $($variant,)*
         }
-    }
-}
 
-/// A counted object's pool, place and bytes: private data of the object, a
-/// minimal COM object (its first field the table of `IUnknown`'s three
-/// methods) whose last release takes the bytes out.
-#[repr(C)]
-struct Tag {
-    methods: &'static Methods,
-    refs: AtomicU32,
-    pool: Pool,
-    place: Place,
-    bytes: u64,
-}
+        /// Every [`HostPool`], in ledger order.
+        pub(crate) const POOLS: [HostPool; 13] = [$(HostPool::$variant,)*];
 
-#[repr(C)]
-struct Methods {
-    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, release: Tag::release };
-
-/// The key of a [`Tag`] in an object's private data.
-const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
-
-impl Tag {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
-        if out.is_null() {
-            return windows::Win32::Foundation::E_POINTER;
-        }
-        // SAFETY: the caller's pointers; `this` is a live `Tag`.
-        unsafe {
-            if !iid.is_null() && *iid == IUnknown::IID {
-                Tag::add_ref(this);
-                *out = this;
-                return windows::Win32::Foundation::S_OK;
+        impl HostPool {
+            /// Locale key and English fallback of the pool's label.
+            fn label_texts(self) -> (&'static str, &'static str) {
+                match self {
+                    $(HostPool::$variant => ($key, $label),)*
+                }
             }
-            *out = std::ptr::null_mut();
         }
-        windows::Win32::Foundation::E_NOINTERFACE
-    }
+    };
+}
 
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        // SAFETY: a live `Tag`.
-        unsafe { &*this.cast::<Tag>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
-    }
+pool_table! {
+    Streamed: "pool.streamed", "streamed textures";
+    Textures: "pool.textures", "texture objects";
+    Copies: "pool.copies", "title memory copies";
+    FedHeap: "pool.fed_heap", "fed graphics heap";
+    Geometry: "pool.geometry", "geometry pieces";
+    RayTracing: "pool.ray_tracing", "ray tracing";
+    Bind: "pool.bind", "bind scratch, tables";
+    FrameGen: "pool.frame_gen", "frame generation";
+    Sharpen: "pool.sharpen", "sharpening";
+    Upload: "pool.upload", "upload, staging";
+    ReadBack: "pool.read_back", "read-backs";
+    Diagnostics: "pool.diagnostics", "diagnostics";
+    AliasPool: "pool.alias_pool", "alias pool, shared";
+}
 
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        // SAFETY: a live `Tag`.
-        let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-        if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
-            let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+const POOL_COUNT: usize = POOLS.len();
+const BUFFER_PLACEMENT_GRANULARITY: u64 = 64 << 10;
+
+impl HostPool {
+    /// Label for logs and the performance HUD, in the user's language when known.
+    pub(crate) fn label(self) -> &'static str {
+        let (key, english) = self.label_texts();
+        pegasus_core::i18n::lookup(key).unwrap_or(english)
+    }
+}
+
+/// Where a host D3D12 heap lives. The value indexes the two-entry arrays below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum MemoryPlace {
+    /// Video memory: `DEFAULT`, `GPU_UPLOAD`, or `CUSTOM` in pool `L1`.
+    Vram,
+    /// System memory: `UPLOAD`, `READBACK`, or `CUSTOM` in pool `L0`.
+    Pc,
+}
+
+/// Sorts a heap's properties into video memory (`MemoryPlace::Vram`) or system memory (`MemoryPlace::Pc`).
+pub(crate) fn place_of(props: &D3D12_HEAP_PROPERTIES) -> MemoryPlace {
+    let kind = props.Type;
+    let card_type = kind == D3D12_HEAP_TYPE_DEFAULT || kind == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    let card_custom =
+        kind == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L1;
+    if card_type || card_custom {
+        MemoryPlace::Vram
+    } else {
+        MemoryPlace::Pc
+    }
+}
+
+struct MemoryLedger {
+    live_by_pool: [[AtomicU64; 2]; POOL_COUNT],
+    suballoc_heap_bytes: [AtomicU64; 2],
+    suballoc_used_bytes: [AtomicU64; 2],
+    untagged_objects: AtomicU64,
+    title_wc_allocator: AtomicU64,
+}
+
+impl MemoryLedger {
+    const fn zero() -> Self {
+        Self {
+            live_by_pool: [const { [const { AtomicU64::new(0) }; 2] }; POOL_COUNT],
+            suballoc_heap_bytes: [const { AtomicU64::new(0) }; 2],
+            suballoc_used_bytes: [const { AtomicU64::new(0) }; 2],
+            untagged_objects: AtomicU64::new(0),
+            title_wc_allocator: AtomicU64::new(0),
         }
-        left
+    }
+
+    #[inline]
+    fn cell(&self, bucket: HostPool, domain: MemoryPlace) -> &AtomicU64 {
+        &self.live_by_pool[bucket as usize][domain as usize]
+    }
+
+    #[inline]
+    fn credit(&self, bucket: HostPool, domain: MemoryPlace, amount: u64) {
+        self.cell(bucket, domain)
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn debit(&self, bucket: HostPool, domain: MemoryPlace, amount: u64) {
+        self.cell(bucket, domain)
+            .fetch_sub(amount, Ordering::Relaxed);
     }
 }
 
-/// The account as it stands.
-pub(crate) struct Account {
-    /// Bytes by pool and place.
-    pub(crate) pools: [[u64; 2]; N],
-    /// The free space of the layer's heaps by place, and of it what is in
-    /// the streamed textures' heaps (on the card).
-    pub(crate) free: [u64; 2],
-    pub(crate) streamed_free: u64,
+static LEDGER: MemoryLedger = MemoryLedger::zero();
+
+/// Accounts for a committed D3D12 resource under `pool` until D3D12 destroys it.
+pub(crate) fn committed(
+    bucket: HostPool,
+    heap_props: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+) {
+    // SAFETY: the resource is alive; GetDesc only reads it.
+    let described = unsafe { resource.GetDesc() };
+    let byte_size = if described.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        // Buffers take whole 64 KiB placement units.
+        described
+            .Width
+            .next_multiple_of(BUFFER_PLACEMENT_GRANULARITY)
+    } else {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // SAFETY: the device is alive; the call only reads the description.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[described]) };
+        info.SizeInBytes
+    };
+    attach_sentinel(resource, bucket, place_of(heap_props), byte_size);
 }
 
-impl Account {
-    /// What the layer took at `place`: its pools and its heaps' free space.
-    pub(crate) fn total(&self, place: Place) -> u64 {
-        self.pools.iter().map(|p| p[place as usize]).sum::<u64>() + self.free[place as usize]
+/// Accounts for an entire standalone D3D12 heap under `pool` until D3D12 destroys it.
+pub(crate) fn heap(bucket: HostPool, d3d_heap: &ID3D12Heap) {
+    // SAFETY: the heap is alive; GetDesc only reads it.
+    let described = unsafe { d3d_heap.GetDesc() };
+    attach_sentinel(
+        d3d_heap,
+        bucket,
+        place_of(&described.Properties),
+        described.SizeInBytes,
+    );
+}
+
+/// Records creation of a sub-allocated backing heap (`crate::heaps`).
+pub(crate) fn heap_of_pieces(domain: MemoryPlace, amount: u64) {
+    LEDGER.suballoc_heap_bytes[domain as usize].fetch_add(amount, Ordering::Relaxed);
+}
+
+/// Records destruction of a sub-allocated backing heap (`crate::heaps`).
+pub(crate) fn heap_of_pieces_gone(domain: MemoryPlace, amount: u64) {
+    LEDGER.suballoc_heap_bytes[domain as usize].fetch_sub(amount, Ordering::Relaxed);
+}
+
+/// Records checkout of a placed slice from a sub-allocated heap.
+pub(crate) fn piece(bucket: HostPool, domain: MemoryPlace, amount: u64) {
+    LEDGER.credit(bucket, domain, amount);
+    LEDGER.suballoc_used_bytes[domain as usize].fetch_add(amount, Ordering::Relaxed);
+}
+
+/// Records return of a placed slice to its sub-allocated heap.
+pub(crate) fn piece_back(bucket: HostPool, domain: MemoryPlace, amount: u64) {
+    LEDGER.debit(bucket, domain, amount);
+    LEDGER.suballoc_used_bytes[domain as usize].fetch_sub(amount, Ordering::Relaxed);
+}
+
+/// Private-data GUID tagging resources/heaps with an [`AccountingSentinel`].
+const SENTINEL_GUID: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
+
+/// The three `IUnknown` entries, in COM order.
+#[repr(C)]
+struct SentinelVtbl {
+    query_interface_fn:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref_fn: unsafe extern "system" fn(*mut c_void) -> u32,
+    release_fn: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+/// A COM object with nothing but a reference count and the bytes it stands for.
+/// The table pointer must stay the first field.
+#[repr(C)]
+struct AccountingSentinel {
+    vtbl: &'static SentinelVtbl,
+    ref_count: AtomicU32,
+    bucket: HostPool,
+    domain: MemoryPlace,
+    amount: u64,
+}
+
+static SENTINEL_VTBL: SentinelVtbl = SentinelVtbl {
+    query_interface_fn: AccountingSentinel::qi,
+    add_ref_fn: AccountingSentinel::inc,
+    release_fn: AccountingSentinel::dec,
+};
+
+impl AccountingSentinel {
+    fn into_unknown(bucket: HostPool, domain: MemoryPlace, amount: u64) -> IUnknown {
+        let boxed = Box::new(AccountingSentinel {
+            vtbl: &SENTINEL_VTBL,
+            ref_count: AtomicU32::new(1),
+            bucket,
+            domain,
+            amount,
+        });
+        // SAFETY: the table pointer sits at offset 0 as `IUnknown` expects; the
+        // one reference the box starts with moves into the returned interface.
+        unsafe { IUnknown::from_raw(Box::into_raw(boxed).cast()) }
     }
 
-    /// The pools at `place` with bytes, largest first.
-    pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
-        let mut pools: Vec<(Pool, u64)> =
-            POOLS.iter().map(|&p| (p, self.pools[p as usize][place as usize])).filter(|&(_, b)| b > 0).collect();
-        pools.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
-        pools
+    unsafe extern "system" fn qi(
+        this: *mut c_void,
+        iid: *const GUID,
+        out_ptr: *mut *mut c_void,
+    ) -> HRESULT {
+        if out_ptr.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: COM hands valid pointers; `this` is a live sentinel.
+        let wants_unknown = !iid.is_null() && unsafe { *iid } == IUnknown::IID;
+        // SAFETY: `out_ptr` was checked above.
+        unsafe {
+            if wants_unknown {
+                Self::inc(this);
+                out_ptr.write(this);
+                return S_OK;
+            }
+            out_ptr.write(std::ptr::null_mut());
+        }
+        E_NOINTERFACE
+    }
+
+    /// The live sentinel behind a COM `this` pointer.
+    ///
+    /// # Safety
+    /// `this` must point to a sentinel made by `into_unknown` that is still alive.
+    unsafe fn counter<'a>(this: *mut c_void) -> &'a AtomicU32 {
+        // SAFETY: guaranteed by the caller.
+        unsafe { &(*this.cast::<AccountingSentinel>()).ref_count }
+    }
+
+    unsafe extern "system" fn inc(this: *mut c_void) -> u32 {
+        // SAFETY: COM only calls this on a live sentinel.
+        let count = unsafe { Self::counter(this) };
+        count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn dec(this: *mut c_void) -> u32 {
+        // SAFETY: COM only calls this on a live sentinel. AcqRel orders every
+        // earlier use before the free below.
+        let count = unsafe { Self::counter(this) };
+        let before = count.fetch_sub(1, Ordering::AcqRel);
+        if before == 1 {
+            // SAFETY: the last release; the box from `into_unknown` is freed here.
+            let last = unsafe { Box::from_raw(this.cast::<AccountingSentinel>()) };
+            LEDGER.debit(last.bucket, last.domain, last.amount);
+        }
+        before - 1
     }
 }
 
-/// Reads the account: atomics, and D3D12 Memory Allocator's own counts
-/// (`crate::texheap::bytes`, under the allocator's budget lock, which it
-/// writes only when it asks the system for the budget; no lock of the
-/// layer's).
-pub(crate) fn now() -> Account {
-    let mut pools = [[0u64; 2]; N];
-    for (p, bytes) in pools.iter_mut().zip(&BYTES) {
-        *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
+fn attach_sentinel(object: &ID3D12Object, bucket: HostPool, domain: MemoryPlace, amount: u64) {
+    let sentinel = AccountingSentinel::into_unknown(bucket, domain, amount);
+    // Credit first: if D3D12 refuses the sentinel, dropping it debits the same amount.
+    LEDGER.credit(bucket, domain, amount);
+    // SAFETY: live D3D12 object; D3D12 AddRefs `sentinel` and releases it upon object destruction.
+    if let Err(err) = unsafe { object.SetPrivateDataInterface(&SENTINEL_GUID, &sentinel) } {
+        if LEDGER.untagged_objects.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                error = %err,
+                pool = bucket.label(),
+                bytes = amount,
+                "hostmem: SetPrivateDataInterface rejected (logged once)"
+            );
+        }
     }
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
-    let mut free = [free_of(0), free_of(1)];
-    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
-    let streamed_free = heaps.saturating_sub(taken);
-    pools[Pool::Streamed as usize][Place::Card as usize] += taken;
-    free[Place::Card as usize] += streamed_free;
-    Account { pools, free, streamed_free }
 }
 
-/// The title's write-combined heap's allocator object, 0 until named
-/// ([`title_wc_heap`]).
-static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);
-
-/// Names the title's write-combined heap's allocator (the object's address;
-/// `pegasus_game::hooks::Capacities::wc_heap_allocator`), for the line's
-/// reading of how full that heap is: the title stops at a break when an
-/// allocation finds no room in it.
-pub fn title_wc_heap(allocator: usize) {
-    TITLE_WC_HEAP.store(allocator as u64, Ordering::Relaxed);
+/// Point-in-time snapshot of host D3D12 memory grouped by [`HostPool`] and [`MemoryPlace`].
+pub(crate) struct HostAccount {
+    pub(crate) pools: [[u64; 2]; POOL_COUNT],
+    pub(crate) free_bytes: [u64; 2],
+    pub(crate) streamed_spare: u64,
 }
 
-/// The title's write-combined heap as its allocator counts it: bytes
-/// handed out, the heap's size, and the largest allocation made so far.
-/// Zeros before the title made the heap.
-fn title_wc_heap_use() -> Option<[u64; 3]> {
-    let allocator = TITLE_WC_HEAP.load(Ordering::Relaxed) as usize;
-    if allocator == 0 {
-        return None;
+impl HostAccount {
+    /// Total bytes held in `domain` across all named pools plus unallocated heap headroom.
+    pub(crate) fn total(&self, domain: MemoryPlace) -> u64 {
+        let column = domain as usize;
+        let held: u64 = self.pools.iter().map(|per_place| per_place[column]).sum();
+        held + self.free_bytes[column]
     }
-    // SAFETY: a static object of the title's image, named by the build's
-    // table; three aligned u64 fields the title writes under its own lock,
-    // read here as figures for a log line.
-    Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
+
+    /// Non-empty pools in `domain`, largest first.
+    pub(crate) fn largest(&self, domain: MemoryPlace) -> Vec<(HostPool, u64)> {
+        let column = domain as usize;
+        let mut used: Vec<(HostPool, u64)> = POOLS
+            .into_iter()
+            .map(|bucket| (bucket, self.pools[bucket as usize][column]))
+            .filter(|&(_, amount)| amount != 0)
+            .collect();
+        used.sort_by_key(|&(_, amount)| std::cmp::Reverse(amount));
+        used
+    }
 }
 
-/// How often the line is written.
-const EVERY: Duration = Duration::from_secs(30);
+/// Reads the ledger now, with the streamed-texture heaps from D3D12MA added in.
+pub(crate) fn read_ledger() -> HostAccount {
+    const CARD: usize = MemoryPlace::Vram as usize;
+    let mut held = [[0u64; 2]; POOL_COUNT];
+    for (row, cells) in held.iter_mut().zip(&LEDGER.live_by_pool) {
+        *row = [0, 1].map(|column| cells[column].load(Ordering::Relaxed));
+    }
+    let headroom = [0, 1].map(|column| {
+        let made = LEDGER.suballoc_heap_bytes[column].load(Ordering::Relaxed);
+        made.saturating_sub(LEDGER.suballoc_used_bytes[column].load(Ordering::Relaxed))
+    });
+    let [tex_heaps, tex_used] = crate::texheap::pool_bytes().unwrap_or_default();
+    let tex_headroom = tex_heaps.saturating_sub(tex_used);
+    held[HostPool::Streamed as usize][CARD] += tex_used;
+    let mut spare = headroom;
+    spare[CARD] += tex_headroom;
+    HostAccount {
+        pools: held,
+        free_bytes: spare,
+        streamed_spare: tex_headroom,
+    }
+}
 
-/// When the line was last written, in milliseconds from [`START`]; whether
-/// the card's use was above its budget at the last look.
-static START: OnceLock<Instant> = OnceLock::new();
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
-static OVER: AtomicBool = AtomicBool::new(false);
+/// Registers the title's write-combined external-heap allocator address for diagnostic sampling.
+pub fn note_title_wc_allocator(allocator_addr: usize) {
+    LEDGER
+        .title_wc_allocator
+        .store(allocator_addr as u64, Ordering::Relaxed);
+}
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
-pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    let was_over = OVER.swap(over, Ordering::Relaxed);
-    let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+/// Reads `(allocated_bytes, total_capacity, largest_alloc)` from the title's WC heap allocator.
+fn read_title_wc_stats() -> Option<[u64; 3]> {
+    // Byte offsets of the three counters inside the allocator object.
+    const OFF_USED: usize = 88;
+    const OFF_CAPACITY: usize = 48;
+    const OFF_LARGEST: usize = 128;
+    let raw = LEDGER.title_wc_allocator.load(Ordering::Relaxed) as usize;
+    let allocator = std::num::NonZeroUsize::new(raw)?.get();
+    // SAFETY: the allocator is a static object in the loaded title image and
+    // its u64 counters are 8-byte aligned.
+    let counter = |off: usize| unsafe { ((allocator + off) as *const u64).read_volatile() };
+    Some([
+        counter(OFF_USED),
+        counter(OFF_CAPACITY),
+        counter(OFF_LARGEST),
+    ])
+}
+
+const REPORT_INTERVAL_MS: u64 = Duration::from_secs(30).as_millis() as u64;
+
+struct ReportClock {
+    origin: OnceLock<Instant>,
+    last_emit_ms: AtomicU64,
+    prev_over_budget: AtomicBool,
+}
+
+impl ReportClock {
+    const fn new() -> Self {
+        Self {
+            origin: OnceLock::new(),
+            last_emit_ms: AtomicU64::new(0),
+            prev_over_budget: AtomicBool::new(false),
+        }
+    }
+}
+
+static REPORT_CLOCK: ReportClock = ReportClock::new();
+
+/// Whether the card's use has just gone over its budget: `over_now`, and
+/// not over at the last look. The look is stored every time, so the next
+/// time it goes over says so again.
+fn just_crossed(was_over: &AtomicBool, over_now: bool) -> bool {
+    let before = was_over.swap(over_now, Ordering::Relaxed);
+    over_now && !before
+}
+
+/// Invoked once per second; logs a structured host-memory breakdown every 30s or
+/// immediately when dedicated VRAM consumption crosses the DXGI budget.
+pub(crate) fn per_second() {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
-    WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    let epoch = *REPORT_CLOCK.origin.get_or_init(Instant::now);
+    let elapsed_ms = epoch.elapsed().as_millis() as u64;
+    let mem_groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let over_now = mem_groups.is_some_and(|[local, _]| local[1] > local[0]);
+    let crossed_over = just_crossed(&REPORT_CLOCK.prev_over_budget, over_now);
+    let last_ms = REPORT_CLOCK.last_emit_ms.load(Ordering::Relaxed);
+    if !crossed_over && elapsed_ms < last_ms + REPORT_INTERVAL_MS {
+        return;
+    }
+    REPORT_CLOCK
+        .last_emit_ms
+        .store(elapsed_ms, Ordering::Relaxed);
+    emit_summary_line(mem_groups, crossed_over);
 }
 
-/// The account's line. The kept mip textures' bytes in it are read under
-/// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
-/// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
-    let mb = |b: u64| b >> 20;
-    let a = now();
-    let kept = crate::mips::kept_bytes();
-    let list = |place: Place| {
-        a.largest(place)
-            .iter()
-            .map(|&(p, b)| {
-                if p == Pool::Streamed {
-                    format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
-                } else {
-                    format!("{} {}", p.name(), mb(b))
-                }
+fn emit_summary_line(groups: Option<[[u64; 4]; 2]>, crossed_budget: bool) {
+    let to_mb = |b: u64| b >> 20;
+    let acct = read_ledger();
+    let kept_mips = crate::mips::store_idle_bytes();
+
+    let format_pools = |place: MemoryPlace| -> String {
+        acct.largest(place)
+            .into_iter()
+            .map(|(bucket, amount)| {
+                let mips_note = match bucket {
+                    HostPool::Streamed => format!(" (kept mips {}MB)", to_mb(kept_mips)),
+                    _ => String::new(),
+                };
+                format!("{} {}MB{mips_note}", bucket.label(), to_mb(amount))
             })
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let card = a.total(Place::Card);
-    let system = groups.map_or_else(
-        || "the system reports no figures".to_owned(),
-        |[own, shared]| {
+
+    let card_total = acct.total(MemoryPlace::Vram);
+    let dxgi_summary = match groups {
+        Some([local, shared]) => {
+            let untracked_mb = (local[1] as i64 - card_total as i64) / (1 << 20);
             format!(
-                "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
-                 use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
-                 pipelines, descriptor heaps): {}",
-                mb(own[1]),
-                mb(own[0]),
-                mb(shared[1]),
-                mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                "dxgi local {}MB/{}MB, shared {}MB/{}MB, runtime/driver/other {}MB",
+                to_mb(local[1]),
+                to_mb(local[0]),
+                to_mb(shared[1]),
+                to_mb(shared[0]),
+                untracked_mb,
             )
-        },
-    );
+        }
+        None => String::from("dxgi memory figures unavailable"),
+    };
+
+    let wc_summary = match read_title_wc_stats() {
+        Some([used, cap, largest]) if cap > 0 => {
+            let demand_part = match crate::wcdemand::demand_figures() {
+                Some(([cur, peak, veh_pg, refused], [c_n, c_ms, d_n, d_ms])) => format!(
+                    " | demand commit {}MB (peak {}MB, veh_faults {veh_pg}, refused {refused}, {c_n:.1}c/{c_ms:.3}ms, {d_n:.1}d/{d_ms:.3}ms)",
+                    to_mb(cur),
+                    to_mb(peak),
+                ),
+                None => String::from(" | committed whole"),
+            };
+            format!(
+                "; title WC heap {}MB/{}MB (max alloc {}MB){demand_part}",
+                to_mb(used),
+                to_mb(cap),
+                to_mb(largest),
+            )
+        }
+        _ => String::new(),
+    };
+
+    let untagged = LEDGER.untagged_objects.load(Ordering::Relaxed);
+    let untagged_note = if untagged == 0 {
+        String::new()
+    } else {
+        format!("; {untagged} untagged objects")
+    };
+
     tracing::debug!(
-        "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
-        if passed { ", as the card's use passes its budget" } else { "" },
-        mb(card),
-        list(Place::Card),
-        mb(a.free[0]),
-        mb(a.streamed_free),
-        mb(a.total(Place::Pc)),
-        list(Place::Pc),
-        mb(a.free[1]),
-        system,
-        match title_wc_heap_use() {
-            Some([used, size, largest]) if size > 0 => format!(
-                "; the title's write-combined heap: {} of {} handed out, its largest allocation {}{}",
-                mb(used),
-                mb(size),
-                mb(largest),
-                match crate::wcdemand::figures() {
-                    Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
-                        ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
-                         allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
-                         {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
-                        mb(now),
-                        mb(most)
-                    ),
-                    None => ", committed whole".to_owned(),
-                }
-            ),
-            _ => String::new(),
-        },
-        match UNTAGGED.load(Ordering::Relaxed) {
-            0 => String::new(),
-            n => format!("; {n} objects not counted (they took no private data)"),
-        },
-        crate::cardmem::line(&a, kept)
+        "hostmem{}: VRAM {}MB [{}] (free {}MB, streamed_free {}MB) | RAM {}MB [{}] (free {}MB) | {dxgi_summary}{wc_summary}{untagged_note}{}",
+        if crossed_budget { " [OVER BUDGET]" } else { "" },
+        to_mb(card_total),
+        format_pools(MemoryPlace::Vram),
+        to_mb(acct.free_bytes[MemoryPlace::Vram as usize]),
+        to_mb(acct.streamed_spare),
+        to_mb(acct.total(MemoryPlace::Pc)),
+        format_pools(MemoryPlace::Pc),
+        to_mb(acct.free_bytes[MemoryPlace::Pc as usize]),
+        crate::cardmem::line(&acct, kept_mips),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL,
+        D3D12_MEMORY_POOL_L0,
+    };
+
+    fn props_of(kind: D3D12_HEAP_TYPE, pool: D3D12_MEMORY_POOL) -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: kind,
+            MemoryPoolPreference: pool,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn heap_types_sort_into_card_and_system_memory() {
+        let unset = D3D12_MEMORY_POOL::default();
+        let expected = [
+            (D3D12_HEAP_TYPE_DEFAULT, unset, MemoryPlace::Vram),
+            (D3D12_HEAP_TYPE_GPU_UPLOAD, unset, MemoryPlace::Vram),
+            (
+                D3D12_HEAP_TYPE_CUSTOM,
+                D3D12_MEMORY_POOL_L1,
+                MemoryPlace::Vram,
+            ),
+            (
+                D3D12_HEAP_TYPE_CUSTOM,
+                D3D12_MEMORY_POOL_L0,
+                MemoryPlace::Pc,
+            ),
+            (D3D12_HEAP_TYPE_UPLOAD, unset, MemoryPlace::Pc),
+            (D3D12_HEAP_TYPE_READBACK, unset, MemoryPlace::Pc),
+        ];
+        for (kind, pool, home) in expected {
+            assert_eq!(
+                place_of(&props_of(kind, pool)),
+                home,
+                "{kind:?} in {pool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn totals_add_headroom_and_largest_lists_biggest_first() {
+        let card = MemoryPlace::Vram as usize;
+        let system = MemoryPlace::Pc as usize;
+        let mut held = [[0u64; 2]; POOL_COUNT];
+        held[HostPool::Textures as usize][card] = 300;
+        held[HostPool::RayTracing as usize][card] = 900;
+        held[HostPool::Upload as usize][system] = 512;
+        let snapshot = HostAccount {
+            pools: held,
+            free_bytes: [100, 64],
+            streamed_spare: 40,
+        };
+
+        assert_eq!(snapshot.total(MemoryPlace::Vram), 900 + 300 + 100);
+        assert_eq!(snapshot.total(MemoryPlace::Pc), 512 + 64);
+        assert_eq!(
+            snapshot.largest(MemoryPlace::Vram),
+            [(HostPool::RayTracing, 900), (HostPool::Textures, 300)]
+        );
+        assert_eq!(snapshot.largest(MemoryPlace::Pc), [(HostPool::Upload, 512)]);
+    }
+
+    #[test]
+    fn last_release_of_the_sentinel_takes_its_bytes_off() {
+        let live = || {
+            LEDGER
+                .cell(HostPool::Diagnostics, MemoryPlace::Pc)
+                .load(Ordering::Relaxed)
+        };
+        let start = live();
+        LEDGER.credit(HostPool::Diagnostics, MemoryPlace::Pc, 4096);
+        let first = AccountingSentinel::into_unknown(HostPool::Diagnostics, MemoryPlace::Pc, 4096);
+        let other = first.clone();
+        drop(first);
+        // One reference left: still counted.
+        assert_eq!(live(), start + 4096);
+        drop(other);
+        assert_eq!(live(), start);
+    }
+}
+
+#[cfg(test)]
+mod crossing {
+    use super::*;
+
+    /// As the old code (read): the last look is swapped in every second,
+    /// so going over, back under and over again says so twice.
+    #[test]
+    fn going_over_the_budget_again_is_said_again() {
+        let was_over = AtomicBool::new(false);
+        let looks = [false, true, true, false, true, true, false, false, true];
+        let said: Vec<bool> = looks
+            .iter()
+            .map(|&over| just_crossed(&was_over, over))
+            .collect();
+        assert_eq!(
+            said,
+            [false, true, false, false, true, false, false, false, true]
+        );
+    }
 }

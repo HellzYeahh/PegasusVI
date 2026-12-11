@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 /// Maximum breadcrumb length in bytes stored per thread.
 pub const MAX_LEN: usize = 128;
 
-struct Slot {
+struct BreadcrumbSlot {
     len: AtomicUsize,
     buf: UnsafeCell<[u8; MAX_LEN]>,
 }
 
 thread_local! {
-    static SLOT: Slot = const {
-        Slot {
+    static SLOT: BreadcrumbSlot = const {
+        BreadcrumbSlot {
             len: AtomicUsize::new(0),
             buf: UnsafeCell::new([0u8; MAX_LEN]),
         }
@@ -91,27 +91,29 @@ pub fn current(out: &mut [u8; MAX_LEN]) -> Option<&str> {
     if len == 0 {
         return None;
     }
-    std::str::from_utf8(&out[..len]).ok().filter(|s| !s.is_empty())
+    std::str::from_utf8(&out[..len])
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// Fixed-capacity stack writer that silently truncates on UTF-8 boundaries.
 struct StackBuf {
     buf: [u8; MAX_LEN],
-    len: usize,
+    used: usize,
 }
 
 impl StackBuf {
     const fn new() -> Self {
         Self {
             buf: [0u8; MAX_LEN],
-            len: 0,
+            used: 0,
         }
     }
 }
 
 impl fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let rem = MAX_LEN.saturating_sub(self.len);
+        let rem = MAX_LEN.saturating_sub(self.used);
         if rem == 0 {
             return Ok(());
         }
@@ -125,8 +127,8 @@ impl fmt::Write for StackBuf {
             end
         };
         if take > 0 {
-            self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-            self.len += take;
+            self.buf[self.used..self.used + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.used += take;
         }
         Ok(())
     }
@@ -156,7 +158,7 @@ impl ContextGuard {
     pub fn enter_fmt(args: fmt::Arguments<'_>) -> Self {
         let mut stack = StackBuf::new();
         let _ = fmt::write(&mut stack, args);
-        let (prev, prev_len) = swap_slot(&stack.buf[..stack.len]);
+        let (prev, prev_len) = swap_slot(&stack.buf[..stack.used]);
         Self {
             prev,
             prev_len,
@@ -213,7 +215,7 @@ mod tests {
             assert_eq!(current(&mut inner_buf), Some("inner panicking context"));
             panic!("simulated failure");
         });
-        assert!(panicked.is_err());
+        assert_eq!(panicked.is_err(), true);
         assert_eq!(current(&mut buf), Some("outer context"));
         drop(_outer);
         assert_eq!(current(&mut buf), None);

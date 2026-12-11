@@ -1,62 +1,62 @@
-//! Runs a title's original x86-64 code natively, inside our process.
+//! Native in-process PE32+ loader and runtime instrumentation layer for Xbox Series titles.
 //!
-//! Xbox Series X|S executables are x86-64 PE32+ images built for a Zen 2
-//! CPU, so the machine code needs no translation. What differs is the
-//! platform underneath, so the loader's job is to:
+//! Xbox Series X|S binaries are standard x86-64 PE32+ executables compiled for
+//! Zen 2. This crate handles:
 //!
-//! 1. [`prepare()`] a lightly patched copy of the image (pure): mark
-//!    it as a DLL, remove its entry point and import directory, and detach
-//!    its TLS callbacks, so the Windows loader maps it, relocates it,
-//!    allocates its static TLS and registers its unwind tables, but runs
-//!    none of its code and resolves none of its imports;
-//! 2. load that copy as a real module (debuggers, profilers, crash dumps
-//!    and stack walks all see it);
-//! 3. map the DLLs the title ships beside it the same way
-//!    (`load_title_dlls`);
-//! 4. bind every import ourselves through an [`ImportResolver`], our
-//!    runtime (`larp-hle`), the host or the title's DLLs, and route
-//!    anything unresolved to a generated stub that reports exactly what
-//!    was called;
-//! 5. initialise the title's DLLs, then run TLS callbacks and the entry
-//!    point on a thread with the stack size the image asks for; from then
-//!    on, pass every thread start and end on to the attached images.
+//! 1. [`prepare()`] creating a DLL-flagged copy stripped of its entry point,
+//!    import directory, and TLS callbacks so Windows maps, relocates, sets up
+//!    static TLS, and registers `.pdata` unwind tables without running title code;
+//! 2. loading the prepared image and any companion title DLLs (`load_title_dlls`);
+//! 3. resolving every import through an [`ImportResolver`] (`pegasus-hle`, host
+//!    system DLLs, or companion DLLs) and routing missing exports to diagnostic thunks;
+//! 4. redirecting static TLS loads, installing runtime detours/data relocations,
+//!    and executing TLS callbacks plus the original entry point on a properly sized stack.
 
-pub mod callhook;
-mod console_insn;
+mod build_addrs;
+pub mod call_intercept;
 mod crash;
-mod detour;
-mod hooks;
+mod data_reloc;
+pub mod dualsense_notch;
+pub mod dualsense_rumble;
+mod epilogue_hook;
+mod isa_emu;
+mod patch_replay;
+mod patcher;
 pub mod prepare;
-pub mod ps5_rumble;
-mod after;
-mod relocate;
-mod replay;
 pub mod resolve;
 mod stacks;
 mod threads;
 mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
-mod tls_watch;
-pub mod vehicle_notch;
+mod tls_guard;
 mod windows;
 
+pub use crate::thunks::UnimplementedPolicy;
+pub use crate::tls::active_tls_slot as title_tls_index;
+#[cfg(feature = "diagnostics")]
+pub use crate::tls_guard::{
+    TlsWatchSnapshot as TlsWatchCounts, snapshot_counts as tls_watch_counts,
+};
+pub use build_addrs::watchdog_heartbeat;
+pub use call_intercept as callhook;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
-pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use data_reloc::{MoveError, Moved, function_ends, move_data};
+pub use dualsense_notch as vehicle_notch;
+pub use dualsense_rumble as ps5_rumble;
+pub use epilogue_hook::call_after;
+pub use patch_replay::{
+    MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replays_done,
+};
+pub use patcher::{
+    DetourError, call_site, call_stub, install_detour as detour, near_data, patch, replace,
+};
 pub use prepare::{PrepareError, PreparedImage, prepare};
-pub use relocate::{MoveError, Moved, function_ends, move_data};
-pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
-pub use thunks::UnimplementedPolicy;
-pub use tls::title_tls_index;
-#[cfg(feature = "diagnostics")]
-pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
     load_title_dlls,

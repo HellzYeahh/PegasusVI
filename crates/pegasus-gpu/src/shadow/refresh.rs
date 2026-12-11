@@ -1,0 +1,585 @@
+//! Bringing a mirrored copy up to date from title memory.
+//!
+//! Each copy keeps a page book (`copied`): per 64 KiB page of title memory,
+//! the write-watch stamp at which the page was last taken whole, 0 if never.
+//! A refresh asks the watch (`crate::watch::writes`) which pages the title
+//! wrote and when, takes the pages written after their stamp, and stamps
+//! the pages it took whole. Bytes of a page outside the asked range are not
+//! taken, so such a page keeps its old stamp and is looked at again. Memory
+//! the watch cannot answer for is taken whole every time.
+//!
+//! Declared ranges (shaders may be writing them) are never refreshed: the
+//! refresh works on the gaps between them, and [`Shadow::merge_under_writes`]
+//! puts in only the bytes the title changed there.
+//!
+//! The only store into the copy on this path is `crate::host::copy_mapped`;
+//! the copy is never read here (it may be write-combined card memory).
+
+use std::sync::atomic::Ordering;
+
+#[cfg(feature = "diagnostics")]
+use super::GAPS;
+use super::bytes::changed_runs;
+use super::facts::tally;
+use super::spans::{joined, outside};
+use super::{MERGE_SETTLES, MERGED, NOT_WATCHED, Shadow};
+use crate::{regions::ReadReason, watch::PAGE};
+
+/// The watch answered for the copy's memory at least once.
+const WATCHED: u8 = 1;
+
+/// Why [`Shadow::stale_why`] says a refresh would leave title bytes behind.
+const UNWATCHED: usize = 0;
+const NOT_ASKED: usize = 1;
+const WRITTEN: usize = 2;
+
+/// Whether `page`, last written at `stamp`, is newer than what the page
+/// book (whose entry 0 is page `first_page`) says the copy took. A page the
+/// book does not hold, or that was never taken whole, counts as newer.
+fn behind(book: &[u64], first_page: usize, page: usize, stamp: u64) -> bool {
+    page >= first_page
+        && book
+            .get(page - first_page)
+            .is_none_or(|&taken| taken == 0 || stamp > taken)
+}
+
+/// What became of one page in [`Shadow::merge_under_writes`].
+enum PageMerge {
+    /// Title memory was not there; the page is looked at next time.
+    NotThere,
+    /// The title's changes are in.
+    Done,
+    /// The caller has to settle the flights instead.
+    Settle,
+}
+
+impl Shadow {
+    /// At submission: takes from title memory what changed in `len` bytes
+    /// at `address` since they were last taken (all of them where the
+    /// memory is not watched). Returns the bytes copied.
+    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let _profiled = pegasus_tracy::zone_fine!("mirror: bring a range up to date");
+        // Memory the GPU owns: the copy is where its bytes live.
+        if !self.mirrored() {
+            return 0;
+        }
+        let Some((from, to)) = self.clip(address, address + len) else {
+            return 0;
+        };
+        let declared = self.declared_over(from, to, true);
+        // Diagnostics: the bytes left to shader writes (`crate::askwhy`), and
+        // the write-combined heap's bytes asked about (`crate::wcheap`).
+        #[cfg(feature = "diagnostics")]
+        {
+            if !declared.is_empty() && crate::askwhy::on() {
+                let free: usize = outside(from, to, declared.clone())
+                    .iter()
+                    .map(|r| r.1 - r.0)
+                    .sum();
+                crate::askwhy::busy(to - from - free);
+            }
+            let in_wc_heap = crate::regions::meets_wc_heap(from, to - from);
+            in_wc_heap.then(|| {
+                crate::wcheap::refresh(&self.finals, &outside(from, to, declared.clone()))
+            });
+        }
+        // Final ranges (`crate::finals`) are taken once per generation and
+        // never asked about.
+        if crate::finals::touches(from, to)
+            && let Some(taken) = self.refresh_with_finals(&outside(from, to, declared.clone()))
+        {
+            return taken;
+        }
+        if declared.is_empty() {
+            return self.update_free(from, to);
+        }
+        // Each gap between declared ranges on its own: in the world most
+        // submissions have some, and taking the gaps whole cost about a
+        // second a frame.
+        let gaps = outside(from, to, declared);
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(&GAPS[0], 1);
+            tally(&GAPS[1], gaps.len() as u64);
+        }
+        gaps.into_iter()
+            .map(|(lo, hi)| self.update_free(lo, hi))
+            .sum()
+    }
+
+    /// [`Shadow::update`] of `gaps` (ascending, apart, free of declared
+    /// ranges) when final ranges may lie there (`crate::finals::refresh_finals`):
+    /// a final part the copy does not hold at its generation is taken, the
+    /// others are left alone, and what is not final is refreshed by the
+    /// page book ([`Shadow::refresh_plain`]). `None`, with nothing done, when
+    /// no final range meets any gap.
+    fn refresh_with_finals(&self, gaps: &[(usize, usize)]) -> Option<usize> {
+        let mut met_final = false;
+        let mut taken = 0;
+        // What is not final, each with the gap it came from.
+        let mut plain: Vec<(usize, usize, (usize, usize))> = Vec::new();
+        for &gap in gaps {
+            let take_final = |lo: usize, hi: usize| {
+                #[cfg(feature = "diagnostics")]
+                crate::regions::why(lo, hi, ReadReason::FinalRange);
+                self.copy(lo, hi)
+            };
+            match crate::finals::refresh_finals(
+                &self.finals,
+                gap.0,
+                gap.1,
+                crate::finals::RefreshPath::SubmitRefresh,
+                take_final,
+            ) {
+                None => plain.push((gap.0, gap.1, gap)),
+                Some((rest, bytes)) => {
+                    met_final = true;
+                    taken += bytes;
+                    plain.extend(rest.into_iter().map(|(a, b)| (a, b, gap)));
+                }
+            }
+        }
+        if !met_final {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        Self::said_final(gaps, &plain);
+        Some(taken + self.refresh_plain(&plain))
+    }
+
+    /// Diagnostics (`crate::askwhy`): the bytes of `gaps` that were final.
+    #[cfg(feature = "diagnostics")]
+    fn said_final(gaps: &[(usize, usize)], plain: &[(usize, usize, (usize, usize))]) {
+        if !crate::askwhy::on() {
+            return;
+        }
+        let asked: usize = gaps.iter().map(|g| g.1 - g.0).sum();
+        let not_final: usize = plain.iter().map(|p| p.1 - p.0).sum();
+        crate::askwhy::finals(asked - not_final);
+    }
+
+    /// Refreshes `pieces` (ascending, apart, each with its gap of
+    /// [`Shadow::update`]) where the rest of their gaps is final and just
+    /// taken. Neighbouring pieces of one gap whose pages meet or touch are
+    /// answered by one ask of the watch; a final range covering a whole page
+    /// between two pieces keeps them apart, so its pages are never asked
+    /// about. A page is stamped when its gap holds all of the page that is
+    /// in the copy: the bytes outside the pieces are final and current.
+    fn refresh_plain(&self, parts: &[(usize, usize, (usize, usize))]) -> usize {
+        let mut total = 0;
+        let mut rest = parts;
+        while let Some(&(_, _, gap)) = rest.first() {
+            let mut count = 1;
+            while let Some(&(next, _, its_gap)) = rest.get(count) {
+                let reach = (rest[count - 1].1 - 1) / PAGE + 1;
+                if its_gap != gap || next / PAGE > reach {
+                    break;
+                }
+                count += 1;
+            }
+            let group: Vec<(usize, usize)> = rest[..count].iter().map(|p| (p.0, p.1)).collect();
+            // An unanswered ask leaves each piece to its own refresh, which
+            // looks at the watched flag again: another thread's refresh of
+            // this copy may have had an answer from the watch meanwhile.
+            total += self
+                .refresh_group(&group, gap)
+                .unwrap_or_else(|| group.iter().map(|&(a, b)| self.update_free(a, b)).sum());
+            rest = &rest[count..];
+        }
+        total
+    }
+
+    /// [`Shadow::update`] of `[from, to)`, inside the copy and free of
+    /// declared ranges.
+    fn update_free(&self, from: usize, to: usize) -> usize {
+        self.refresh_group(&[(from, to)], (from, to))
+            .unwrap_or_else(|| self.take_whole(from, to))
+    }
+
+    /// Refreshes `pieces` (ascending, apart, all inside `span`) with one
+    /// ask of the watch over their whole extent. `None` when the copy is
+    /// unwatched or the watch cannot answer (the copy is then marked
+    /// unwatched): nothing was taken, and the caller decides how to go on.
+    fn refresh_group(&self, pieces: &[(usize, usize)], span: (usize, usize)) -> Option<usize> {
+        let (lo, hi) = (pieces[0].0, pieces[pieces.len() - 1].1);
+        if !self.unwatched() {
+            #[cfg(feature = "diagnostics")]
+            let asked_at = std::time::Instant::now();
+            if let Some((now, written)) = crate::watch::writes(lo, hi) {
+                self.watched.store(WATCHED, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::watch::observe(lo, hi);
+                    let micros = asked_at.elapsed().as_micros() as u64;
+                    crate::regions::asked(lo, micros);
+                    crate::askwhy::asked(lo, hi, micros);
+                }
+                let copied = self.take_stale(pieces, span, now, &written);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let asked: usize = pieces.iter().map(|p| p.1 - p.0).sum();
+                    crate::copystat::add(crate::copystat::C::Checked, asked as u64);
+                    crate::copystat::add(
+                        crate::copystat::C::Unchanged,
+                        asked.saturating_sub(copied) as u64,
+                    );
+                }
+                return Some(copied);
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        None
+    }
+
+    /// Takes `[from, to)` whole: the watch has nothing to say about it.
+    fn take_whole(&self, lo: usize, hi: usize) -> usize {
+        let bytes = hi - lo;
+        #[cfg(feature = "diagnostics")]
+        let began = {
+            crate::copystat::add(crate::copystat::C::WholeBytes, bytes as u64);
+            crate::askwhy::whole(bytes);
+            crate::regions::why(lo, hi, ReadReason::NotWatched);
+            std::time::Instant::now()
+        };
+        self.copy(lo, hi);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::whole(lo, bytes, began.elapsed().as_micros() as u64);
+        bytes
+    }
+
+    /// One answer of the watch applied to `pieces` (ascending, apart): the
+    /// pages they touch that the title wrote after the page book's stamp, or
+    /// that were never taken whole, are stale. All pages are judged before
+    /// any is stamped, so a page two pieces share is taken for both. A stale
+    /// page is stamped `now` when `span` holds all of it that is in the copy.
+    /// Then each maximal run of stale pages is taken, cut to every piece it
+    /// meets: next to a piece shaders may be writing the copy. `written` is
+    /// the watch's last write per page, ascending.
+    pub(super) fn take_stale(
+        &self,
+        pieces: &[(usize, usize)],
+        span: (usize, usize),
+        now: u64,
+        written: &[(usize, u64)],
+    ) -> usize {
+        let (copy_lo, copy_hi) = self.ends();
+        let book_base = copy_lo / PAGE;
+        let first_page = pieces[0].0 / PAGE;
+        let last_page = (pieces[pieces.len() - 1].1 - 1) / PAGE;
+        let mut book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writes = written
+            .iter()
+            .copied()
+            .filter(|&(page, _)| page >= first_page)
+            .peekable();
+        let mut taken_bytes = 0;
+        // The first page of the stale run being gathered, and the first
+        // piece a run may still meet.
+        let mut run_from: Option<usize> = None;
+        let mut next_piece = 0;
+        for page in first_page..=last_page + 1 {
+            let stale = page <= last_page && {
+                let stamp = writes
+                    .next_if(|&(at, _)| at == page)
+                    .map_or(0, |(_, when)| when);
+                let taken = &mut book[page - book_base];
+                let stale = *taken == 0 || stamp > *taken;
+                if stale {
+                    #[cfg(feature = "diagnostics")]
+                    self.why_stale(pieces, page, *taken == 0);
+                    let (page_lo, page_hi) =
+                        ((page * PAGE).max(copy_lo), ((page + 1) * PAGE).min(copy_hi));
+                    if page_lo >= span.0 && page_hi <= span.1 {
+                        *taken = now;
+                    }
+                }
+                stale
+            };
+            match (stale, run_from) {
+                (true, None) => run_from = Some(page),
+                (false, Some(from_page)) => {
+                    run_from = None;
+                    taken_bytes +=
+                        self.take_run(pieces, &mut next_piece, from_page * PAGE, page * PAGE);
+                }
+                _ => {}
+            }
+        }
+        taken_bytes
+    }
+
+    /// Takes title memory `[lo, hi)` (a run of stale pages) where it meets
+    /// `pieces`, from piece `*next` on; leaves `*next` at the first piece a
+    /// later run may still meet.
+    fn take_run(&self, pieces: &[(usize, usize)], next: &mut usize, lo: usize, hi: usize) -> usize {
+        while pieces.get(*next).is_some_and(|piece| piece.1 <= lo) {
+            *next += 1;
+        }
+        let meeting = pieces[*next..].iter().take_while(|piece| piece.0 < hi);
+        meeting.map(|&(a, b)| self.copy(a.max(lo), b.min(hi))).sum()
+    }
+
+    /// Diagnostics: a stale `page` is said for each piece it meets, as first
+    /// taken or as written.
+    #[cfg(feature = "diagnostics")]
+    fn why_stale(&self, pieces: &[(usize, usize)], page: usize, never: bool) {
+        let (page_lo, page_hi) = (page * PAGE, (page + 1) * PAGE);
+        let reason = if never {
+            ReadReason::First
+        } else {
+            ReadReason::OurWrite
+        };
+        for &(a, b) in pieces
+            .iter()
+            .filter(|piece| piece.0 < page_hi && piece.1 > page_lo)
+        {
+            let (lo, hi) = (a.max(page_lo), b.min(page_hi));
+            crate::regions::why(lo, hi, reason);
+            crate::askwhy::said(hi - lo);
+        }
+    }
+
+    /// Copies title memory `[from, to)`, cut to the copy, into the copy and
+    /// notes it for the card side. Returns the bytes copied.
+    fn copy(&self, from: usize, to: usize) -> usize {
+        let (copy_lo, copy_hi) = self.ends();
+        let (lo, hi) = (from.max(copy_lo), to.min(copy_hi));
+        #[cfg(feature = "diagnostics")]
+        if lo < hi {
+            crate::regions::read(lo, hi);
+        }
+        let (at, end) = (lo - copy_lo, hi - copy_lo);
+        // SAFETY: `at` lies within the copy's mapping.
+        let into = unsafe { self.data.add(at) };
+        crate::host::copy_mapped(into, lo as *const u8, hi - lo, false);
+        self.card_changed(at, end);
+        hi - lo
+    }
+
+    /// At submission: title memory a submission's lists read through views
+    /// of the engine's size (`crate::rootsize`), `ranges` in any order. Each
+    /// is taken whole, except where shaders not yet merged back may be
+    /// writing (left as [`Shadow::update`] leaves them) and where final
+    /// ranges the copy holds lie (`crate::finals`). Returns the ranges after
+    /// joining, the bytes copied and the bytes left to shader writes.
+    pub(crate) fn take_exact(&self, asked: &[(usize, usize)]) -> (usize, usize, usize) {
+        match self.mirrored() {
+            true => self.exact_takes(asked).unwrap_or_default(),
+            false => Default::default(),
+        }
+    }
+
+    /// [`Shadow::take_exact`] of a mirrored copy; `None` when nothing asked
+    /// lies in it.
+    fn exact_takes(&self, asked: &[(usize, usize)]) -> Option<(usize, usize, usize)> {
+        let cut = joined(asked.iter().filter_map(|&(a, b)| self.clip(a, b)).collect());
+        let (&(lo, _), &(_, hi)) = (cut.first()?, cut.last()?);
+        let declared = self.declared_over(lo, hi, true);
+        let (mut taken, mut left_alone) = (0, 0);
+        for &(a, b) in &cut {
+            let free = outside(a, b, declared.clone());
+            left_alone += (b - a) - free.iter().map(|f| f.1 - f.0).sum::<usize>();
+            taken += free
+                .into_iter()
+                .map(|(x, y)| self.take_sized(x, y))
+                .sum::<usize>();
+        }
+        Some((cut.len(), taken, left_alone))
+    }
+
+    /// Takes `[from, to)` for [`Shadow::take_exact`]: final parts once per
+    /// generation, the rest whole.
+    fn take_sized(&self, from: usize, to: usize) -> usize {
+        let take_final = |lo: usize, hi: usize| {
+            crate::regions::why(lo, hi, ReadReason::FinalRange);
+            self.copy(lo, hi)
+        };
+        let finals = crate::finals::refresh_finals(
+            &self.finals,
+            from,
+            to,
+            crate::finals::RefreshPath::RootViewBySize,
+            take_final,
+        );
+        let (plain, final_bytes) = finals.unwrap_or_else(|| (vec![(from, to)], 0));
+        let plain_bytes: usize = plain
+            .into_iter()
+            .map(|(lo, hi)| {
+                crate::regions::why(lo, hi, ReadReason::RootViewBySize);
+                self.copy(lo, hi)
+            })
+            .sum();
+        final_bytes + plain_bytes
+    }
+
+    /// Whether [`Shadow::update`] of `len` bytes at `address` would leave
+    /// title bytes behind, and why: a declared range there holds a page the
+    /// title wrote since the copy took it. Asked of the journal alone, as
+    /// the submission's one ask left it (`crate::watch::asked`); where it
+    /// cannot say, the answer is yes. A page never taken whole counts as
+    /// written if the title ever wrote it. The reason: 0 the memory is not
+    /// watched, 1 the submission's ask did not cover the range (guarded view
+    /// memory the kernel does not watch), 2 the journal has a write there
+    /// after the copy's stamp (whole pages: the title may have written other
+    /// bytes of the page than the declared ones).
+    pub(crate) fn stale_why(&self, at: usize, bytes: usize) -> Option<usize> {
+        let (from, to) = self.clip(at, at + bytes)?;
+        let declared = self.declared_over(from, to, true);
+        if declared.is_empty() {
+            return None;
+        }
+        if self.unwatched() {
+            return Some(UNWATCHED);
+        }
+        let book_base = self.start as usize / PAGE;
+        let book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        declared.into_iter().find_map(|(lo, hi)| {
+            let Some((_, written)) = crate::watch::asked(lo, hi) else {
+                return Some(NOT_ASKED);
+            };
+            written
+                .into_iter()
+                .any(|(page, stamp)| behind(&book, book_base, page, stamp))
+                .then_some(WRITTEN)
+        })
+    }
+
+    /// Where [`Shadow::stale_why`] says yes: puts into the copy the bytes the
+    /// title changed in declared ranges, and no others, so what shaders
+    /// write beside them survives (`crate::host::late`). Closed ranges are
+    /// left out: a card copy of the flight lands on them anyway.
+    ///
+    /// For each page the title wrote since the copy took it, title memory is
+    /// compared with the copy's reference from when the range went to the
+    /// shaders. A copy in the card's memory compares with its CPU side and
+    /// sends each changed run up before the next submission (`runs_left` of
+    /// them at most); other copies compare with the snapshot and put each
+    /// change into both copy and snapshot, so the compare after the card ran
+    /// counts it as the title's, not the shaders'.
+    ///
+    /// Returns whether the caller must settle the flights instead: the
+    /// memory is not watched, the watch cannot answer, a snapshot is missing
+    /// or `runs_left` ran out. Pages done before that stay done.
+    pub(crate) fn merge_under_writes(
+        &self,
+        address: usize,
+        len: usize,
+        runs_left: &mut usize,
+    ) -> bool {
+        // Memory the GPU owns never takes the title's bytes.
+        if !self.mirrored() {
+            return false;
+        }
+        let Some((from, to)) = self.clip(address, address + len) else {
+            return false;
+        };
+        let declared = self.declared_over(from, to, false);
+        if declared.is_empty() {
+            return false;
+        }
+        if self.unwatched() {
+            tally(&MERGE_SETTLES[0], 1);
+            return true;
+        }
+        let (copy_lo, copy_hi) = self.ends();
+        let book_base = copy_lo / PAGE;
+        let mut scratch = vec![0u8; PAGE];
+        for (lo, hi) in declared {
+            // Asked as a refresh asks (journal, kernel, then guards): the
+            // journal alone knew nothing of guarded view memory, which was
+            // every case in one run, and settled the flights 4-5 times a
+            // frame with no page to look at.
+            let Some((now, written)) = crate::watch::writes(lo, hi) else {
+                tally(&MERGE_SETTLES[1], 1);
+                return true;
+            };
+            let newer_pages: Vec<usize> = {
+                let book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                written
+                    .into_iter()
+                    .filter(|&(page, stamp)| behind(&book, book_base, page, stamp))
+                    .map(|w| w.0)
+                    .collect()
+            };
+            for page in newer_pages {
+                let (a, b) = ((page * PAGE).max(lo), ((page + 1) * PAGE).min(hi));
+                if a >= b {
+                    continue;
+                }
+                match self.merge_page(a, &mut scratch[..b - a], runs_left) {
+                    PageMerge::NotThere => continue,
+                    PageMerge::Settle => return true,
+                    PageMerge::Done => {}
+                }
+                // Stamped when the range holds all of the page in the copy;
+                // the rest of a page is the refresh's, which stamps whole
+                // pages only, so the page is looked at again.
+                if (page * PAGE).max(copy_lo) >= lo && ((page + 1) * PAGE).min(copy_hi) <= hi {
+                    let mut book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(taken) = book.get_mut(page - book_base) {
+                        *taken = now;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Puts the title's changes of title memory `[at, at + title.len())`
+    /// into the copy, for [`Shadow::merge_under_writes`]. The reference's
+    /// lock is held from before title memory is read until its changes are
+    /// in: the relay stores what the card wrote into title memory and the
+    /// reference under the same lock, and a page read before such a merge
+    /// and compared after it would take the card's bytes for the title's.
+    fn merge_page(&self, at: usize, title: &mut [u8], runs_left: &mut usize) -> PageMerge {
+        let mut reference = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::host::read_into(at as *const u8, title) {
+            return PageMerge::NotThere;
+        }
+        tally(&MERGED[0], 1);
+        let offset = at - self.start as usize;
+        let count = |bytes: usize| {
+            tally(&MERGED[1], 1);
+            tally(&MERGED[2], bytes as u64);
+        };
+        if self.card.is_some() {
+            // SAFETY: inside the mapping of the CPU side, in the PC's memory,
+            // which only the submitting thread writes.
+            let side =
+                unsafe { std::slice::from_raw_parts_mut(self.data.add(offset), title.len()) };
+            let changes = changed_runs(title, side);
+            if changes.len() > *runs_left {
+                tally(&MERGE_SETTLES[3], 1);
+                return PageMerge::Settle;
+            }
+            *runs_left -= changes.len();
+            for (r, n) in changes {
+                side[r..r + n].copy_from_slice(&title[r..r + n]);
+                self.card_changed(offset + r, offset + r + n);
+                count(n);
+            }
+            return PageMerge::Done;
+        }
+        let Some(snapshot) = reference.as_mut() else {
+            tally(&MERGE_SETTLES[2], 1);
+            return PageMerge::Settle;
+        };
+        // SAFETY: the snapshot has room for the whole copy and holds this
+        // declared range's bytes at the copy's offsets (`writing`).
+        let held = unsafe {
+            std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(offset), title.len())
+        };
+        for (r, n) in changed_runs(title, held) {
+            // SAFETY: inside the copy's mapping. The card may be writing
+            // beside these bytes; only these are stored, never read.
+            unsafe {
+                self.data
+                    .add(offset + r)
+                    .copy_from_nonoverlapping(title.as_ptr().add(r), n)
+            };
+            held[r..r + n].copy_from_slice(&title[r..r + n]);
+            count(n);
+        }
+        PageMerge::Done
+    }
+}

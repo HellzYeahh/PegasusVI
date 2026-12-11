@@ -73,7 +73,7 @@ pad_controls!(
 
 /// The virtual key that drives `control` on the keyboard's stand-in gamepad;
 /// README lists them.
-#[must_use]
+#[must_use = "returns the Windows virtual key for this control"]
 pub const fn fallback_key(control: PadControl) -> u8 {
     match control {
         PadControl::Menu => VK_ESCAPE,
@@ -128,15 +128,18 @@ pub const LETTER_POSITIONS: [(u32, u8); 17] = [
 ];
 
 /// The scan code of the stand-in pad's letter `vk` on a US layout.
-#[must_use]
+#[must_use = "returns the US Set-1 scan code if mapped"]
 pub fn letter_position(vk: u8) -> Option<u32> {
-    LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map(|&(scan, _)| scan)
+    LETTER_POSITIONS
+        .iter()
+        .find(|(_, letter)| *letter == vk)
+        .map(|&(scan, _)| scan)
 }
 
 /// The key a layout has where the US layout has `letter`, for the letters read by their
 /// place ([`LETTER_POSITIONS`]); `scan_to_vk` is the layout's scan code to virtual key
 /// (`MapVirtualKeyExW`). Any other key, or a place where the layout has no letter: `letter`.
-#[must_use]
+#[must_use = "returns the layout-mapped letter virtual key"]
 pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
     match letter_position(letter).map(scan_to_vk) {
         Some(vk @ 0x41..=0x5A) => vk as u8,
@@ -173,8 +176,17 @@ mod tests {
         assert_eq!(shown(b'M'), b'M');
         assert_eq!(letter_in_layout(b'E', |_| 0), b'E');
         // A US layout changes nothing.
-        let us = |scan| super::LETTER_POSITIONS.iter().find(|(s, _)| *s == scan).map_or(0, |&(_, l)| u32::from(l));
-        assert!(super::LETTER_POSITIONS.iter().all(|&(_, l)| letter_in_layout(l, us) == l));
+        let us = |scan| {
+            super::LETTER_POSITIONS
+                .iter()
+                .find(|(s, _)| *s == scan)
+                .map_or(0, |&(_, l)| u32::from(l))
+        };
+        assert!(
+            super::LETTER_POSITIONS
+                .iter()
+                .all(|&(_, l)| letter_in_layout(l, us) == l)
+        );
     }
 
     #[test]

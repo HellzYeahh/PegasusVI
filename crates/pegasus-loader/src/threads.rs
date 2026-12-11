@@ -164,8 +164,8 @@ fn end_other_threads(keep: &[u32]) {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_TERMINATE, TerminateThread,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -258,10 +258,10 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // thread's id, which our logging asks for when title code calls us).
     // That state is put back as the thread started.
     let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
-    // Ahead of the title's notices, which may write the watched words.
+    // Arm diagnostic TLS write watches before notifying title DLL/TLS hooks.
     #[cfg(feature = "diagnostics")]
     if reason == DLL_THREAD_ATTACH {
-        crate::tls_watch::arm_this_thread();
+        crate::tls_guard::arm_current_thread();
     }
     // Starts in load order, ends in reverse, as the Windows loader does.
     let notify_one = |(image, dll_main): &(Arc<LoadedImage>, bool)| {
@@ -328,7 +328,10 @@ impl OwnTls {
 /// title callbacks.
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
-    starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
+    starts_in(
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() },
+        c"",
+    )
 }
 
 /// Whether `thread`'s start routine lies in the module named `module`

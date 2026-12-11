@@ -24,16 +24,14 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
-/// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
-static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// OS-assigned TLS slot index for the mapped title (`u32::MAX` until initialized).
+static MAPPED_TLS_SLOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
-/// The slot of the thread's TLS array that holds the title's static TLS
-/// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
-/// reads once its loads are redirected. `None` before the image is mapped,
-/// or if it has no static TLS.
-pub fn title_tls_index() -> Option<u32> {
-    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
-    (index != u32::MAX).then_some(index)
+/// Returns the host Windows TLS array index allocated for the mapped title
+/// (`gs:[0x58][index]`), or `None` if not mapped or no static TLS exists.
+pub fn active_tls_slot() -> Option<u32> {
+    let slot = MAPPED_TLS_SLOT.load(std::sync::atomic::Ordering::Relaxed);
+    (slot != u32::MAX).then_some(slot)
 }
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
@@ -50,7 +48,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
-    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+    MAPPED_TLS_SLOT.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }
@@ -73,26 +71,29 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        let patched_here = patch(code, start, thunks);
+        let section_hits = patch_tls_loads(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
-        patched += patched_here?;
+        patched += section_hits?;
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::debug!(index, patched, "static TLS: redirected");
+    tracing::debug!(
+        tls_slot = index,
+        sites = patched,
+        "redirected static TLS loads"
+    );
     Ok(patched)
 }
 
-/// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`; if a
-/// thunk is out of `rel32` reach, bails before writing that site's bytes
-/// (sites patched earlier in `code` stay patched).
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
-    let mut count = 0;
+/// Scans `code` mapped at `base_va` and rewrites every `mov r64, gs:[0x58]`
+/// into `call thunks[reg]; nop4`. Errors without modifying a site if its
+/// relative call displacement exceeds signed 32-bit reach.
+fn patch_tls_loads(code: &mut [u8], base_va: usize, thunks_base: usize) -> Result<usize> {
+    let mut patched_sites = 0usize;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
         let c = &code[i..i + LOAD_LEN];
@@ -108,20 +109,19 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
             && c[4..] == [0x25, 0x58, 0, 0, 0]
             && reg != 4
         {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
-            let Ok(rel) = i32::try_from(rel) else {
-                bail!("TLS thunk out of rel32 reach");
-            };
+            let rel = (thunks_base + reg * THUNK_SIZE) as i64 - (base_va + i + 5) as i64;
+            let disp32 = i32::try_from(rel)
+                .map_err(|_| anyhow::anyhow!("TLS redirect thunk out of +/-2 GiB rel32 range"))?;
             code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
+            code[i + 1..i + 5].copy_from_slice(&disp32.to_le_bytes());
             code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
-            count += 1;
+            patched_sites += 1;
             i += LOAD_LEN;
         } else {
             i += 1;
         }
     }
-    Ok(count)
+    Ok(patched_sites)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -154,32 +154,30 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
-    // The block now contains executable code; flush it before the first call.
+    // Flush the newly emitted executable thunks from the CPU instruction cache.
     unsafe {
-        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
+        FlushInstructionCache(GetCurrentProcess(), block.cast(), 4096);
     }
     Ok(block as usize)
 }
 
-/// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
-/// title code calls into it for the life of the process (these thunks, and
-/// the blocks of `crate::detour`).
-pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
-    near_block(base, size, 4096)
+/// Allocates a leaked writable 4 KiB page within `rel32` distance of `[anchor_va, anchor_va + span)`.
+pub(crate) fn near(anchor_va: usize, span: usize) -> Result<*mut u8> {
+    alloc_near_region(anchor_va, span, 4096)
 }
 
-/// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
-/// size)`, leaked like [`near`]'s page.
-pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
+/// Allocates a leaked zero-filled `byte_len` block within +/-2 GiB of `[base, base + size)`.
+pub(crate) fn alloc_near_region(base: usize, size: usize, byte_len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
-        bail!("image too large for a page of ours within rel32 reach");
+        bail!("mapped image exceeds 1 GiB proximity budget for rel32 allocations");
     }
+    let aligned_len = byte_len.next_multiple_of(GRANULE);
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
+            base.checked_sub(aligned_len + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };
@@ -187,7 +185,7 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    len,
+                    byte_len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
@@ -197,43 +195,42 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
             }
         }
     }
-    bail!("no free page near the image")
+    bail!("unable to reserve virtual memory within rel32 reach of image")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `mov rax, gs:[0x58]` (REX.W), the load `patch` rewrites.
-    const LOAD: [u8; LOAD_LEN] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+    const MOV_RAX_GS58: [u8; LOAD_LEN] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
 
-    fn buffer() -> Vec<u8> {
-        let mut code = vec![0xCC; 16];
-        code[..LOAD_LEN].copy_from_slice(&LOAD);
-        code
+    fn make_probe_page() -> Vec<u8> {
+        let mut buf = vec![0x90u8; 16];
+        buf[..LOAD_LEN].copy_from_slice(&MOV_RAX_GS58);
+        buf
     }
 
     #[test]
-    fn patch_rewrites_load_within_reach() {
-        let at = 0x0000_7FF6_8000_0000;
-        let thunks = 0x0000_7FF6_9000_0000;
-        let mut code = buffer();
-        let count = patch(&mut code, at, thunks).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(code[0], 0xE8);
-        let rel = (thunks + 0 * THUNK_SIZE) as i64 - (at + 5) as i64;
-        assert_eq!(code[1..5], i32::try_from(rel).unwrap().to_le_bytes());
-        assert_eq!(code[5..9], [0x0F, 0x1F, 0x40, 0x00]);
+    fn rewrites_in_range_tls_load_to_call_and_nop4() {
+        let site_va = 0x0000_7FF7_4000_0000usize;
+        let thunk_va = 0x0000_7FF7_5000_0000usize;
+        let mut page = make_probe_page();
+        let patched = patch_tls_loads(&mut page, site_va, thunk_va).unwrap();
+        assert_eq!(patched, 1);
+        assert_eq!(page[0], 0xE8);
+        let expected_disp = i32::try_from(thunk_va as i64 - (site_va + 5) as i64).unwrap();
+        assert_eq!(&page[1..5], &expected_disp.to_le_bytes());
+        assert_eq!(&page[5..9], &[0x0F, 0x1F, 0x40, 0x00]);
     }
 
     #[test]
-    fn patch_bails_without_writing_when_thunk_out_of_reach() {
-        let at = 0x0000_7FF6_8000_0000;
-        let thunks = 0x0000_01A0_0000_0000; // |rel| > 2^31
-        let mut code = buffer();
-        let before = code.clone();
-        let err = patch(&mut code, at, thunks).unwrap_err();
-        assert!(err.to_string().contains("rel32"), "{err}");
-        assert_eq!(code, before, "code must be untouched on bail");
+    fn leaves_bytes_unchanged_when_thunk_exceeds_rel32_range() {
+        let site_va = 0x0000_7FF7_4000_0000usize;
+        let far_va = 0x0000_0100_0000_0000usize;
+        let mut page = make_probe_page();
+        let snapshot = page.clone();
+        let err = patch_tls_loads(&mut page, site_va, far_va).unwrap_err();
+        assert!(err.to_string().contains("rel32"), "unexpected error: {err}");
+        assert_eq!(page, snapshot);
     }
 }

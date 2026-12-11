@@ -1,68 +1,83 @@
-//! `pegasus_shader::sources` (part of what identifies the translator, and so
-//! of every kept translation's key) holds every source of the crate but the
-//! data entries of the rules by hash, each exactly once.
-//!
-//! Here, not in `src/`: `lib.rs` is among the sources, and a test added to
-//! it would change the key of every kept translation.
+//! Verifies that `pegasus_shader::sources()` tracks every compiler source file
+//! exactly once and excludes static per-program data tables (`emit/by_hash/*`
+//! and `emit/sites/table.rs`). Kept as an integration test so edits here do
+//! not churn `lib.rs` and invalidate on-disk shader caches.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// What a file of data entries begins with (`emit/by_hash/`, and
-/// `emit/sites/table.rs`): each program's key takes its own entries, not
-/// the translator's.
-const DATA_ENTRIES: &str = "// The entries of ";
+/// Prefix required on line 1 of static per-shader rule data tables so they
+/// remain excluded from the global compiler fingerprint.
+const DATA_FILE_TAG: &str = "// @pegasus-shader-data";
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
+fn collect_rs_paths(root: &Path, acc: &mut Vec<PathBuf>) {
+    for item in std::fs::read_dir(root).expect("read crate src directory") {
+        let entry_path = item.expect("directory entry").path();
+        if entry_path.is_dir() {
+            collect_rs_paths(&entry_path, acc);
+        } else if entry_path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            acc.push(entry_path);
         }
     }
 }
 
 #[test]
-fn sources_holds_every_source_but_the_data_entries_once() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
-    files.sort();
-    let sources = pegasus_shader::sources();
-    let mut code = 0;
-    let mut missing = Vec::new();
-    for path in &files {
-        let text = std::fs::read_to_string(path).unwrap();
-        let name = path
-            .strip_prefix(&src)
-            .unwrap()
+fn sources_tracks_compiler_files_and_skips_rule_tables() {
+    let crate_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut rs_files = Vec::new();
+    collect_rs_paths(&crate_src, &mut rs_files);
+    rs_files.sort();
+
+    let registered = pegasus_shader::sources();
+    let registered_set: BTreeSet<&str> = registered.iter().copied().collect();
+    assert_eq!(
+        registered_set.len(),
+        registered.len(),
+        "duplicate entry detected inside pegasus_shader::sources()"
+    );
+
+    let mut compiler_file_count = 0usize;
+    let mut unlisted = Vec::new();
+
+    for file_path in &rs_files {
+        let content = std::fs::read_to_string(file_path).expect("read source file");
+        let rel_path: String = file_path
+            .strip_prefix(&crate_src)
+            .expect("path inside src/")
             .to_string_lossy()
-            .replace('\\', "/");
-        let listed = sources.iter().any(|s| *s == text);
-        if text.starts_with(DATA_ENTRIES) {
+            .chars()
+            .map(|ch| if ch == '\\' { '/' } else { ch })
+            .collect();
+
+        let is_registered = registered_set.contains(content.as_str());
+        let is_data_table = content.starts_with(DATA_FILE_TAG);
+
+        if is_data_table {
+            let allowed_loc =
+                rel_path.starts_with("emit/by_hash/") || rel_path == "emit/sites/table.rs";
             assert!(
-                name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
-                "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
+                allowed_loc,
+                "{rel_path}: rule data header found outside emit/by_hash/ or emit/sites/table.rs"
             );
             assert!(
-                !listed,
-                "{name}: data entries are not the translator's sources"
+                !is_registered,
+                "{rel_path}: rule data table must not appear in pegasus_shader::sources()"
             );
         } else {
-            code += 1;
-            if !listed {
-                missing.push(name);
+            compiler_file_count += 1;
+            if !is_registered {
+                unlisted.push(rel_path);
             }
         }
     }
+
     assert!(
-        missing.is_empty(),
-        "sources not in `pegasus_shader::sources`: {missing:?}"
+        unlisted.is_empty(),
+        "compiler files missing from pegasus_shader::sources(): {unlisted:?}"
     );
     assert_eq!(
-        code,
-        sources.len(),
-        "`pegasus_shader::sources` holds an entry twice"
+        compiler_file_count,
+        registered.len(),
+        "pegasus_shader::sources() count does not match compiler file count"
     );
 }

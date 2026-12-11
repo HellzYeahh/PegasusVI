@@ -1,126 +1,126 @@
-//! Diagnostics: the peds' sun-tan textures as a run shows them.
+//! PegasusVI ped sun-tan texture read/write diagnostic tracker.
 //!
-//! The title keeps a pool of two 256x256 R10G10B10A2 textures with
-//! unordered access, created with no contents.
-//! A ped that takes one has it cleared by one compute pass
-//! (later passes update it), and the ped's skin draws read it; a ped with
-//! none reads a fallback texture. A texture read before any pass wrote it
-//! shows whatever the host made it with.
-//!
-//! Counted here per such texture: draws that read it and commands that
-//! write it through unordered access, per frame; when each began (by
-//! frame, to set beside saved frames); reads before any write.
+//! Monitors 256x256 single-mip R10G10B10A2 UAV-capable textures used by the
+//! title's character skin pipeline to verify writes occur before SRV reads.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-};
+use windows::Win32::Graphics::Direct3D12 as d3d12;
+
+const REOPEN_FRAME_GAP: u64 = 16;
 
 #[derive(Default)]
-struct Seen {
-    /// Since the last line.
-    reads: u64,
-    writes: u64,
-    /// Since the texture was first seen.
-    all_reads: u64,
-    all_writes: u64,
-    unwritten_reads: u64,
-    first_read: Option<u64>,
-    first_write: Option<u64>,
-    last_read: u64,
-    last_write: u64,
+struct SkinTextureLog {
+    interval_reads: u64,
+    interval_writes: u64,
+    total_reads: u64,
+    total_writes: u64,
+    reads_prior_to_write: u64,
+    first_read_frame: Option<u64>,
+    first_write_frame: Option<u64>,
+    last_read_frame: u64,
+    last_write_frame: u64,
 }
 
-static SEEN: Mutex<Option<HashMap<usize, Seen>>> = Mutex::new(None);
-
-/// A stretch of frames with no read (or no write) after which the next one
-/// is logged as beginning again.
-const GAP: u64 = 16;
-
-/// Whether `desc` is a sun-tan texture's: 256x256, one mip, a 10:10:10:2
-/// format (typeless, unorm or uint), unordered access allowed.
-fn is(desc: &D3D12_RESOURCE_DESC) -> bool {
-    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.Width == 256
-        && desc.Height == 256
-        && desc.MipLevels == 1
-        && (23..=25).contains(&desc.Format.0)
-        && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+fn tracker() -> &'static Mutex<HashMap<usize, SkinTextureLog>> {
+    static TRACKER: OnceLock<Mutex<HashMap<usize, SkinTextureLog>>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with(resource: usize, desc: &D3D12_RESOURCE_DESC, f: impl FnOnce(&mut Seen, u64)) {
-    if !is(desc) {
+fn matches_skin_tan_desc(desc: &d3d12::D3D12_RESOURCE_DESC) -> bool {
+    let is_r10g10b10a2 = matches!(desc.Format.0, 23..=25);
+    let has_uav = (desc.Flags.0 & d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
+    let is_256_sq = desc.Width == 256 && desc.Height == 256 && desc.MipLevels == 1;
+    desc.Dimension == d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && is_256_sq
+        && is_r10g10b10a2
+        && has_uav
+}
+
+fn update_entry(
+    res_id: usize,
+    desc: &d3d12::D3D12_RESOURCE_DESC,
+    update: impl FnOnce(&mut SkinTextureLog, u64),
+) {
+    if !matches_skin_tan_desc(desc) {
         return;
     }
-    let frame = crate::frame::current();
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    f(seen.get_or_insert_with(HashMap::new).entry(resource).or_default(), frame);
+    let current_frame = crate::frame::frame_index();
+    let mut guard = tracker().lock().unwrap_or_else(|p| p.into_inner());
+    let entry = guard.entry(res_id).or_default();
+    update(entry, current_frame);
 }
 
-/// A draw or dispatch reads texture `resource` (the title's object) through
-/// a shader resource view.
-pub(crate) fn read(resource: usize, desc: &D3D12_RESOURCE_DESC) {
-    with(resource, desc, |s, frame| {
-        if s.first_read.is_none() || frame > s.last_read + GAP {
+/// Records an SRV read of a candidate skin-tan texture.
+pub(crate) fn read(res_id: usize, desc: &d3d12::D3D12_RESOURCE_DESC) {
+    update_entry(res_id, desc, |log, frame| {
+        let reopened = log.first_read_frame.is_none()
+            || frame > log.last_read_frame.saturating_add(REOPEN_FRAME_GAP);
+        if reopened {
             tracing::debug!(
-                texture = format_args!("{resource:#x}"),
+                resource = format_args!("{res_id:#x}"),
                 frame,
-                frames_since_last_read = s.first_read.map(|_| frame - s.last_read),
-                writes_so_far = s.all_writes,
-                last_write_frame = s.first_write.map(|_| s.last_write),
-                "sun-tan texture: read begins"
+                gap = log
+                    .first_read_frame
+                    .map(|_| frame.saturating_sub(log.last_read_frame)),
+                total_writes = log.total_writes,
+                last_write = log.first_write_frame.map(|_| log.last_write_frame),
+                "skin-tan texture SRV read span opened"
             );
         }
-        if s.all_writes == 0 {
-            s.unwritten_reads += 1;
+        if log.total_writes == 0 {
+            log.reads_prior_to_write += 1;
         }
-        s.first_read.get_or_insert(frame);
-        s.last_read = frame;
-        s.reads += 1;
-        s.all_reads += 1;
+        log.first_read_frame.get_or_insert(frame);
+        log.last_read_frame = frame;
+        log.interval_reads += 1;
+        log.total_reads += 1;
     });
 }
 
-/// A command writes texture `resource` through an unordered access view.
-pub(crate) fn written(resource: usize, desc: &D3D12_RESOURCE_DESC) {
-    with(resource, desc, |s, frame| {
-        if s.first_write.is_none() || frame > s.last_write + GAP {
+/// Records a UAV write to a candidate skin-tan texture.
+pub(crate) fn written(res_id: usize, desc: &d3d12::D3D12_RESOURCE_DESC) {
+    update_entry(res_id, desc, |log, frame| {
+        let reopened = log.first_write_frame.is_none()
+            || frame > log.last_write_frame.saturating_add(REOPEN_FRAME_GAP);
+        if reopened {
             tracing::debug!(
-                texture = format_args!("{resource:#x}"),
+                resource = format_args!("{res_id:#x}"),
                 frame,
-                frames_since_last_write = s.first_write.map(|_| frame - s.last_write),
-                reads_so_far = s.all_reads,
-                reads_before_any_write = s.unwritten_reads,
-                "sun-tan texture: writes begin"
+                gap = log
+                    .first_write_frame
+                    .map(|_| frame.saturating_sub(log.last_write_frame)),
+                total_reads = log.total_reads,
+                reads_prior_to_write = log.reads_prior_to_write,
+                "skin-tan texture UAV write span opened"
             );
         }
-        s.first_write.get_or_insert(frame);
-        s.last_write = frame;
-        s.writes += 1;
-        s.all_writes += 1;
+        log.first_write_frame.get_or_insert(frame);
+        log.last_write_frame = frame;
+        log.interval_writes += 1;
+        log.total_writes += 1;
     });
 }
 
-/// The lines, per frame: one per texture seen.
-pub(crate) fn line(frames: f64) {
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(seen) = seen.as_mut() else {
-        return;
-    };
-    for (resource, s) in seen.iter_mut() {
+/// Logs per-frame read/write counts for every observed skin-tan texture.
+pub(crate) fn line(frame_count: f64) {
+    let denom = frame_count.max(1.0);
+    let mut guard = tracker().lock().unwrap_or_else(|p| p.into_inner());
+    for (&resource, log) in guard.iter_mut() {
+        let reads_f = std::mem::take(&mut log.interval_reads) as f64 / denom;
+        let writes_f = std::mem::take(&mut log.interval_writes) as f64 / denom;
         tracing::debug!(
-            "  sun-tan texture {resource:#x} per frame: read by {:.1} draws, written by {:.2} commands; since it was first seen {} reads and {} writes, {} \
-             reads before any write; first read at frame {:?}, first write at frame {:?}, last write at frame {}",
-            std::mem::take(&mut s.reads) as f64 / frames,
-            std::mem::take(&mut s.writes) as f64 / frames,
-            s.all_reads,
-            s.all_writes,
-            s.unwritten_reads,
-            s.first_read,
-            s.first_write,
-            s.last_write,
+            resource = format_args!("{resource:#x}"),
+            reads_per_frame = format_args!("{reads_f:.1}"),
+            writes_per_frame = format_args!("{writes_f:.2}"),
+            total_reads = log.total_reads,
+            total_writes = log.total_writes,
+            reads_prior_to_write = log.reads_prior_to_write,
+            first_read = ?log.first_read_frame,
+            first_write = ?log.first_write_frame,
+            last_write = log.last_write_frame,
+            "skin-tan texture activity"
         );
     }
 }

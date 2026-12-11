@@ -1,113 +1,123 @@
-//! The loop report (diagnostics builds, `PEGASUS_LOOP_REPORT=1`): which
-//! translated loops end at the translator's iteration limit and not by
-//! their own test (`pegasus_shader::emit::loop_report`).
+//! PegasusVI translated shader loop-limit ring reader (`PEGASUS_LOOP_REPORT=1`).
 //!
-//! A translation made with the switch stores, where the limit stops a
-//! lane, its program's hash and the loop header's console offset into a
-//! buffer every view heap shows at one slot
-//! (`pegasus_shader::emit::loop_report_slot`, [`show`]). The buffer lies in
-//! memory the CPU maps: [`report`], with the diagnostics report, says each
-//! loop the first time its entry is found, and clears what it read, so an
-//! entry two loops share shows both in turn.
+//! When loop-limit instrumentation is active in `pegasus-shader`, shaders write
+//! 4-dword records into a shared host-mapped UAV buffer whenever a loop exits
+//! via the translator's iteration guard. This module binds that buffer into the
+//! reserved heap slot and periodically drains records into diagnostics logs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::host;
-use crate::hostmem::Pool;
+use crate::descriptor::host::HostHeap;
+use crate::host::{host, name};
+use crate::hostmem;
 
-/// The buffer's dwords: four an entry.
-const DWORDS: usize = pegasus_shader::emit::LOOP_REPORT_ENTRIES as usize * 4;
+const RECORD_DWORDS: usize = 4;
+const ENTRY_COUNT: usize = pegasus_shader::emit::LOOP_REPORT_ENTRIES as usize;
+const BUFFER_BYTES: u64 = (ENTRY_COUNT * RECORD_DWORDS * std::mem::size_of::<u32>()) as u64;
 
-struct Made {
-    buffer: ID3D12Resource,
-    data: usize,
+struct LoopReportRing {
+    backing: ID3D12Resource,
+    mapped_ptr: usize,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping.
-unsafe impl Send for Made {}
-// SAFETY: as above.
-unsafe impl Sync for Made {}
+// SAFETY: D3D12 resources are thread-safe COM objects and `mapped_ptr` points to
+// a persistent host mapping owned by `resource` for the lifetime of the static.
+unsafe impl Send for LoopReportRing {}
+// SAFETY: concurrent GPU writes and CPU volatile drains are tolerated via the
+// record checksum tag verified by `pegasus_shader::emit::loop_report_read`.
+unsafe impl Sync for LoopReportRing {}
 
-static MADE: OnceLock<Option<Made>> = OnceLock::new();
+static RING: OnceLock<Option<LoopReportRing>> = OnceLock::new();
+static HIT_COUNTS: OnceLock<Mutex<BTreeMap<(u64, u32), u64>>> = OnceLock::new();
 
-fn made() -> Option<&'static Made> {
-    MADE.get_or_init(|| {
-        let (buffer, data) = host()?.shared_buffer(Pool::Diagnostics, DWORDS as u64 * 4)?;
-        crate::host::name(&buffer, || "loop report".into());
+fn acquire_ring() -> Option<&'static LoopReportRing> {
+    RING.get_or_init(|| {
+        let (backing, ptr) = host()?.shared_buffer(hostmem::HostPool::Diagnostics, BUFFER_BYTES)?;
+        name(&backing, || String::from("pegasus-loop-report"));
         tracing::debug!(
-            slot = pegasus_shader::emit::loop_report_slot(),
-            "loop report: translated loops stopped by the iteration limit are named (PEGASUS_LOOP_REPORT)"
+            uav_slot = pegasus_shader::emit::loop_report_slot(),
+            entries = ENTRY_COUNT,
+            "pegasus loop-limit diagnostic ring allocated"
         );
-        Some(Made { buffer, data: data as usize })
+        Some(LoopReportRing {
+            backing,
+            mapped_ptr: ptr as usize,
+        })
     })
     .as_ref()
 }
 
-/// Shows the report's buffer in view heap `heap` at the slot shaders store
-/// through, if the switch is on and `first_dynamic`, the heap's first
-/// dynamic slot, puts that slot where shaders know it.
-pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32) {
-    if !pegasus_shader::emit::loop_report() {
+/// Binds the loop-limit diagnostic UAV into `heap` if instrumentation is active
+/// and the dynamic slot layout matches `pegasus_shader::emit::loop_report_slot`.
+pub(crate) fn show(heap: &HostHeap, first_dynamic: u32) {
+    let instrumentation_active = pegasus_shader::emit::loop_report();
+    if !instrumentation_active {
         return;
     }
-    let slot = pegasus_shader::emit::loop_report_slot();
-    if first_dynamic + 1 != slot {
-        tracing::warn!(first_dynamic, slot, "loop report: not shown in a view heap whose slots lie elsewhere");
+    let expected_slot = pegasus_shader::emit::loop_report_slot();
+    if first_dynamic.saturating_add(1) != expected_slot {
+        tracing::warn!(
+            first_dynamic,
+            expected_slot,
+            "loop-report skipped: view heap dynamic base does not match shader slot"
+        );
         return;
     }
-    if let Some(made) = made() {
-        heap.raw_uav_at(slot, &made.buffer, 0, DWORDS as u64 * 4);
+    if let Some(ring) = acquire_ring() {
+        heap.raw_uav_at(expected_slot, &ring.backing, 0, BUFFER_BYTES);
     }
 }
 
-/// The loops found so far, by program and loop offset: the reports that
-/// found each.
-static FOUND: Mutex<BTreeMap<(u64, u32), u64>> = Mutex::new(BTreeMap::new());
+/// Drains the shared ring and logs newly observed shader loop-limit exits.
+pub(crate) fn emit_loop_report() {
+    let Some(ring) = RING.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let base = ring.mapped_ptr as *mut u32;
+    let table_lock = HIT_COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut table = table_lock.lock().unwrap_or_else(|p| p.into_inner());
 
-/// Says the loops stopped by the limit since the last report.
-pub(crate) fn report() {
-    let Some(Some(made)) = MADE.get() else { return };
-    let data = made.data as *mut u32;
-    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut again, mut torn) = (0u64, 0u64);
-    for entry in 0..DWORDS / 4 {
-        // SAFETY: the mapping of DWORDS dwords. Shaders store into it while it is read and
-        // cleared: an entry read or cleared in the middle of a store is told by its mark, and
-        // its loop stores again on its next stop.
-        let d: [u32; 4] = std::array::from_fn(|i| unsafe { data.add(entry * 4 + i).read_volatile() });
-        if d == [0; 4] {
+    let mut repeat_hits = 0u64;
+    let mut torn_reads = 0u64;
+
+    for idx in 0..ENTRY_COUNT {
+        let words: [u32; RECORD_DWORDS] = std::array::from_fn(|lane| {
+            // SAFETY: `base` covers `ENTRY_COUNT * RECORD_DWORDS` u32 elements.
+            unsafe { base.add(idx * RECORD_DWORDS + lane).read_volatile() }
+        });
+        if words == [0; RECORD_DWORDS] {
             continue;
         }
-        for i in 0..4 {
-            // SAFETY: as above.
-            unsafe { data.add(entry * 4 + i).write_volatile(0) };
+        for lane in 0..RECORD_DWORDS {
+            // SAFETY: clear slot after snapshot so subsequent hits reuse it.
+            unsafe { base.add(idx * RECORD_DWORDS + lane).write_volatile(0) };
         }
-        let Some((hash, offset)) = pegasus_shader::emit::loop_report_read(d) else {
-            torn += 1;
+        let Some((shader_hash, loop_offset)) = pegasus_shader::emit::loop_report_read(words) else {
+            torn_reads += 1;
             continue;
         };
-        let reports = found.entry((hash, offset)).or_insert(0);
-        *reports += 1;
-        if *reports == 1 {
+        let count = table.entry((shader_hash, loop_offset)).or_insert(0);
+        *count += 1;
+        if *count == 1 {
             tracing::warn!(
-                hash = format_args!("{hash:016x}"),
-                loop_at = format_args!("{offset:#x}"),
-                "loop report: a translated loop was stopped by the iteration limit (said once per loop)"
+                shader = format_args!("{shader_hash:016x}"),
+                offset = format_args!("{loop_offset:#x}"),
+                "shader loop hit translator iteration cap"
             );
         } else {
-            again += 1;
+            repeat_hits += 1;
         }
     }
-    let programs = found.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>().len();
+
+    let unique_shaders: BTreeSet<u64> = table.keys().map(|&(h, _)| h).collect();
     tracing::debug!(
-        loops = found.len(),
-        programs,
-        stopped_again = again,
-        torn_entries = torn,
-        "  loop report: loops stopped by the iteration limit since the start, their programs, those found again \
-         since the last report, entries read in the middle of a store"
+        unique_loops = table.len(),
+        unique_shaders = unique_shaders.len(),
+        repeat_hits,
+        torn_reads,
+        "loop-report summary"
     );
 }

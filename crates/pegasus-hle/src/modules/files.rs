@@ -13,12 +13,17 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU32, AtomicU64, Ordering},
+};
 
+use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
@@ -38,177 +43,299 @@ macro_rules! host {
 }
 pub(crate) use host;
 
-/// Mounted drives indexed by `letter - b'A'` (`0..26`): host root (UTF-16,
-/// no trailing separator except for a bare drive root, no NUL).
-static DRIVES: RwLock<[Option<Vec<u16>>; 26]> = RwLock::new([const { None }; 26]);
-/// Bitmask of mounted drive letters (`1 << (letter - b'A')`), checked without
-/// locking so non-virtual host paths (`C:\...`) take zero locks and zero
-/// ANSI-to-UTF-16 conversions.
-static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
+const UTF16_BACKSLASH: u16 = b'\\' as u16;
+const UTF16_SLASH: u16 = b'/' as u16;
+const UTF16_COLON: u16 = b':' as u16;
+const UTF16_DOT: u16 = b'.' as u16;
+const VERBATIM_WIDE_PREFIX: [u16; 4] = [
+    UTF16_BACKSLASH,
+    UTF16_BACKSLASH,
+    b'?' as u16,
+    UTF16_BACKSLASH,
+];
+/// Win32 directory `MAX_PATH` threshold (`248` UTF-16 code units); paths reaching
+/// this length are emitted in `\\?\` verbatim form.
+const MAX_STANDARD_PATH_LEN: usize = 248;
 
-fn drives_read() -> RwLockReadGuard<'static, [Option<Vec<u16>>; 26]> {
-    DRIVES.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn drives_write() -> RwLockWriteGuard<'static, [Option<Vec<u16>>; 26]> {
-    DRIVES.write().unwrap_or_else(|e| e.into_inner())
+#[inline]
+fn is_wide_sep(ch: u16) -> bool {
+    ch == UTF16_BACKSLASH || ch == UTF16_SLASH
 }
 
 #[inline]
-fn drive_index(letter: u8) -> Option<usize> {
-    letter
-        .is_ascii_alphabetic()
-        .then(|| usize::from(letter.to_ascii_uppercase() - b'A'))
-}
-
-#[inline]
-fn is_mounted(index: usize) -> bool {
-    MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << index) != 0
-}
-
-/// Gives the host folder `root` a drive letter (the same one if it already
-/// has one): the highest letter neither the host nor another mount uses.
-pub fn mount(root: &Path) -> Option<char> {
-    let wide = root_wide(root);
-    let mut drives = drives_write();
-    if let Some(idx) = drives.iter().position(|r| r.as_ref() == Some(&wide)) {
-        return Some((b'A' + idx as u8) as char);
-    }
-    // SAFETY: no arguments.
-    let host = unsafe { GetLogicalDrives() };
-    let letter = (b'D'..=b'Z').rev().find(|&l| {
-        let idx = usize::from(l - b'A');
-        host >> idx & 1 == 0 && drives[idx].is_none()
-    })?;
-    let idx = usize::from(letter - b'A');
-    tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
-    drives[idx] = Some(wide);
-    MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
-    Some(letter.into())
-}
-
-/// Gives the host folder `root` a drive letter the console fixes (titles
-/// open their package as `G:\..` and temporary files as `T:\..`). A host
-/// drive of that letter is hidden from the title.
-pub fn mount_at(letter: char, root: &Path) {
-    let letter = letter.to_ascii_uppercase();
-    let Some(index) = u32::from(letter)
-        .checked_sub(u32::from('A'))
-        .filter(|i| *i < 26)
-    else {
-        return;
-    };
-    // SAFETY: no arguments.
-    let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
-    tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
-    let mut drives = drives_write();
-    drives[index as usize] = Some(root_wide(root));
-    MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
-}
-
-/// `root` as UTF-16, absolute, without trailing separators (a drive root
-/// keeps its own).
-fn root_wide(root: &Path) -> Vec<u16> {
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        wide.pop();
-    }
-    wide
-}
-
-const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
-const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-
-/// Host paths from this length on take the `\\?\` form, which lifts the
-/// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
-const LONG: usize = 248;
-
-/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
-/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
-fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
-    let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
+fn ascii_drive_slot(ch: u8) -> Option<usize> {
+    if ch.is_ascii_alphabetic() {
+        Some(usize::from(ch.to_ascii_uppercase() - b'A'))
     } else {
-        [&VERBATIM[..], root].concat()
-    };
-    while out.last() == Some(&backslash) {
-        out.pop();
+        None
     }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+}
+
+/// Pre-normalized host folder backing a virtual console drive letter.
+#[derive(Debug)]
+struct MountRoot {
+    /// Absolute UTF-16 host root without trailing separator (except bare drive roots like `C:\`).
+    canonical: Box<[u16]>,
+    /// Pre-formatted `\\?\...` or `\\?\UNC\...` base without trailing separator.
+    verbatim_base: Box<[u16]>,
+    /// Cached check for whether `canonical` already ends with a path separator.
+    ends_with_sep: bool,
+}
+
+impl MountRoot {
+    fn from_host_path(path: &Path) -> Self {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let mut units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        while units.len() > 3 && units.last().copied().is_some_and(is_wide_sep) {
+            units.pop();
+        }
+        Self::from_utf16_units(units)
+    }
+
+    fn from_utf16_units(canonical: Vec<u16>) -> Self {
+        let ends_with_sep = canonical.last().copied().is_some_and(is_wide_sep);
+        let mut verbatim_base = if canonical.starts_with(&VERBATIM_WIDE_PREFIX) {
+            canonical.clone()
+        } else if let Some(unc_body) = canonical.strip_prefix(&[UTF16_BACKSLASH, UTF16_BACKSLASH]) {
+            let mut v = Vec::with_capacity(8 + unc_body.len());
+            v.extend_from_slice(&VERBATIM_WIDE_PREFIX);
+            v.extend("UNC\\".encode_utf16());
+            v.extend_from_slice(unc_body);
+            v
+        } else {
+            let mut v = Vec::with_capacity(VERBATIM_WIDE_PREFIX.len() + canonical.len());
+            v.extend_from_slice(&VERBATIM_WIDE_PREFIX);
+            v.extend_from_slice(&canonical);
+            v
+        };
+        while verbatim_base.last() == Some(&UTF16_BACKSLASH) {
+            verbatim_base.pop();
+        }
+        Self {
+            canonical: canonical.into_boxed_slice(),
+            verbatim_base: verbatim_base.into_boxed_slice(),
+            ends_with_sep,
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
-        out.push(backslash);
-    }
-    out
-}
 
-/// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
-fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
+    /// Assembles a NUL-terminated UTF-16 host path from this mount root and the
+    /// drive-relative `remainder` (everything following `X:`).
+    fn assemble_zutf16(&self, force_verbatim: bool, remainder: &[u16]) -> Vec<u16> {
+        let remainder_has_sep = remainder.first().copied().is_some_and(is_wide_sep);
+        let insert_sep = !remainder_has_sep && !self.ends_with_sep;
+        let standard_len = self.canonical.len() + usize::from(insert_sep) + remainder.len();
+        if force_verbatim || standard_len >= MAX_STANDARD_PATH_LEN {
+            return self.assemble_verbatim_zutf16(remainder);
+        }
+        let mut assembled = Vec::with_capacity(standard_len + 1);
+        assembled.extend_from_slice(&self.canonical);
+        if insert_sep {
+            assembled.push(UTF16_BACKSLASH);
+        }
+        if self.ends_with_sep && remainder_has_sep {
+            assembled.extend_from_slice(&remainder[1..]);
+        } else {
+            assembled.extend_from_slice(remainder);
+        }
+        assembled.push(0);
+        assembled
+    }
+
+    /// Resolves `/`, `.`, and `..` (clamped at the mount root) under `\\?\` prefix.
+    fn assemble_verbatim_zutf16(&self, remainder: &[u16]) -> Vec<u16> {
+        let mut stack: Vec<&[u16]> = Vec::new();
+        for segment in remainder.split(|&c| is_wide_sep(c)) {
+            if segment.is_empty() || segment == [UTF16_DOT] {
+                continue;
+            }
+            if segment == [UTF16_DOT, UTF16_DOT] {
+                stack.pop();
+                continue;
+            }
+            stack.push(segment);
+        }
+        let extra: usize = stack.iter().map(|s| 1 + s.len()).sum();
+        let mut out = Vec::with_capacity(self.verbatim_base.len() + extra + 2);
+        out.extend_from_slice(&self.verbatim_base);
+        for segment in stack {
+            out.push(UTF16_BACKSLASH);
+            out.extend_from_slice(segment);
+        }
+        // Windows interprets `\\?\C:` as a raw volume device; append `\` for the root directory.
+        if out.last() == Some(&UTF16_COLON) {
+            out.push(UTF16_BACKSLASH);
+        }
         out.push(0);
-        return out;
+        out
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    out.extend_from_slice(tail);
-    out.push(0);
-    out
 }
 
-/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
+/// Concurrent virtual-drive mount table with lock-free unmounted-drive rejection.
+struct VirtualDriveRegistry {
+    active_mask: AtomicU32,
+    slots: RwLock<[Option<Arc<MountRoot>>; 26]>,
+}
+
+static REGISTRY: VirtualDriveRegistry = VirtualDriveRegistry {
+    active_mask: AtomicU32::new(0),
+    slots: RwLock::new([const { None }; 26]),
+};
+
+impl VirtualDriveRegistry {
+    #[inline]
+    fn slot_active(&self, slot: usize) -> bool {
+        (self.active_mask.load(Ordering::Acquire) & (1u32 << slot)) != 0
+    }
+
+    fn mount_auto(&self, root: &Path) -> Option<char> {
+        let candidate = MountRoot::from_host_path(root);
+        let mut table = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_slot) = table.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|m| m.canonical == candidate.canonical)
+        }) {
+            return Some(char::from(b'A' + existing_slot as u8));
+        }
+        // SAFETY: Win32 `GetLogicalDrives` takes no arguments.
+        let host_drives = unsafe { GetLogicalDrives() };
+        let chosen = (b'D'..=b'Z').rev().find(|&ch| {
+            let slot = usize::from(ch - b'A');
+            ((host_drives >> slot) & 1) == 0 && table[slot].is_none()
+        })?;
+        let slot = usize::from(chosen - b'A');
+        tracing::debug!(
+            drive = %char::from(chosen),
+            root = %root.display(),
+            "files: assigned virtual drive"
+        );
+        table[slot] = Some(Arc::new(candidate));
+        self.active_mask.fetch_or(1u32 << slot, Ordering::Release);
+        Some(char::from(chosen))
+    }
+
+    fn mount_fixed(&self, letter: char, root: &Path) {
+        let upper = letter.to_ascii_uppercase();
+        let Some(slot) = u32::from(upper)
+            .checked_sub(u32::from('A'))
+            .filter(|&s| s < 26)
+            .map(|s| s as usize)
+        else {
+            return;
+        };
+        let entry = Arc::new(MountRoot::from_host_path(root));
+        // SAFETY: Win32 `GetLogicalDrives` takes no arguments.
+        let shadows_host = ((unsafe { GetLogicalDrives() } >> slot) & 1) != 0;
+        tracing::debug!(
+            drive = %upper,
+            root = %root.display(),
+            shadows_host,
+            "files: mounted fixed virtual drive"
+        );
+        let mut table = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        table[slot] = Some(entry);
+        self.active_mask.fetch_or(1u32 << slot, Ordering::Release);
+    }
+
+    fn resolve_utf16(&self, raw: &[u16]) -> Option<Vec<u16>> {
+        let (force_verbatim, body) = match raw.strip_prefix(&VERBATIM_WIDE_PREFIX) {
+            Some(stripped) => (true, stripped),
+            None => (false, raw),
+        };
+        let &[drive_unit, colon_unit, ..] = body else {
+            return None;
+        };
+        if colon_unit != UTF16_COLON {
+            return None;
+        }
+        let slot = u8::try_from(drive_unit).ok().and_then(ascii_drive_slot)?;
+        if !self.slot_active(slot) {
+            return None;
+        }
+        let mount = {
+            let table = self.slots.read().unwrap_or_else(|e| e.into_inner());
+            table[slot].as_ref().map(Arc::clone)?
+        };
+        Some(mount.assemble_zutf16(force_verbatim, &body[2..]))
+    }
+
+    fn resolve_ansi(&self, raw_cstr: *const c_char) -> Option<Vec<u16>> {
+        if raw_cstr.is_null() {
+            return None;
+        }
+        // SAFETY: title supplies a NUL-terminated ANSI path string.
+        let raw_bytes = unsafe { CStr::from_ptr(raw_cstr) }.to_bytes();
+        // ASCII drive letters are invariant across ANSI code pages; bypass
+        // MultiByteToWideChar completely for unmounted host paths.
+        let trimmed = raw_bytes.strip_prefix(br"\\?\").unwrap_or(raw_bytes);
+        let mounted_drive = matches!(
+            trimmed,
+            [drive, b':', ..] if ascii_drive_slot(*drive).is_some_and(|s| self.slot_active(s))
+        );
+        if !mounted_drive {
+            tracing::trace!(
+                path = %String::from_utf8_lossy(raw_bytes),
+                "files: pass-through narrow path"
+            );
+            return None;
+        }
+        let byte_len = i32::try_from(raw_bytes.len()).ok()?;
+        // SAFETY: two-pass Win32 CP_ACP -> UTF-16 conversion into exact-sized Vec.
+        let wide_units = unsafe {
+            let needed = MultiByteToWideChar(
+                CP_ACP,
+                0,
+                raw_bytes.as_ptr(),
+                byte_len,
+                std::ptr::null_mut(),
+                0,
+            );
+            let count = usize::try_from(needed).ok().filter(|&c| c > 0)?;
+            let mut buf = vec![0u16; count];
+            MultiByteToWideChar(
+                CP_ACP,
+                0,
+                raw_bytes.as_ptr(),
+                byte_len,
+                buf.as_mut_ptr(),
+                needed,
+            );
+            buf
+        };
+        let translated = self.resolve_utf16(&wide_units);
+        log_path_translation(&wide_units, translated.as_deref());
+        translated
+    }
+}
+
+/// Assigns a free drive letter (scanning down from `Z:` to `D:`) to `root`,
+/// reusing the existing letter if `root` is already mounted.
+pub fn mount(root: &Path) -> Option<char> {
+    REGISTRY.mount_auto(root)
+}
+
+/// Mounts `root` at an explicit console drive letter (`G:`, `T:`, etc.).
+pub fn mount_at(letter: char, root: &Path) {
+    REGISTRY.mount_fixed(letter, root);
+}
+
+/// Translates a UTF-16 path (without trailing NUL) on a mounted virtual drive
+/// into a NUL-terminated UTF-16 host path.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
-    let (is_verbatim, rest) = match path.strip_prefix(&VERBATIM[..]) {
-        Some(rest) => (true, rest),
-        None => (false, path),
-    };
-    let &[letter, colon, ..] = rest else {
-        return None;
-    };
-    if colon != u16::from(b':') {
-        return None;
-    }
-    let index = u8::try_from(letter).ok().and_then(drive_index)?;
-    if !is_mounted(index) {
-        return None;
-    }
-    let drives = drives_read();
-    let root = drives[index].as_deref()?;
-    let tail = &rest[2..];
-    Some(rewrite_with_root(root, is_verbatim, tail))
+    REGISTRY.resolve_utf16(path)
 }
 
-/// A title's wide path: the host path when it is on a virtual drive, else
-/// the title's own pointer.
+/// Extracts a NUL-terminated volume root (`X:\`) from a translated host path.
+fn extract_volume_root(zpath: &[u16]) -> Option<[u16; 4]> {
+    let trimmed = zpath.strip_prefix(&VERBATIM_WIDE_PREFIX).unwrap_or(zpath);
+    match trimmed {
+        &[drive, colon, sep, ..] if colon == UTF16_COLON && is_wide_sep(sep) => {
+            Some([drive, colon, sep, 0])
+        }
+        _ => None,
+    }
+}
+
+/// Holds either the title's original UTF-16 pointer or an owned rewritten path.
 struct Wide(*const u16, Option<Vec<u16>>);
 
 impl Wide {
@@ -226,48 +353,21 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
-    trace(path_slice, host.as_deref());
-    Wide(path, host)
+    let resolved = translate(path_slice);
+    log_path_translation(path_slice, resolved.as_deref());
+    Wide(path, resolved)
 }
 
-/// Every title path at trace level, with the host path if rewritten.
-fn trace(path: &[u16], host: Option<&[u16]>) {
+fn log_path_translation(source: &[u16], rewritten: Option<&[u16]>) {
     tracing::trace!(
-        path = %String::from_utf16_lossy(path),
-        host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
-        "title path: passed to the host"
+        source = %String::from_utf16_lossy(source),
+        rewritten = rewritten.map(|h| String::from_utf16_lossy(&h[..h.len().saturating_sub(1)])),
+        "files: wide path lookup"
     );
 }
 
-/// A narrow path (ANSI code page, as the host decodes it) on a virtual
-/// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
-    if path.is_null() {
-        return None;
-    }
-    // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive part is ASCII in every code page; skip Win32 conversion and
-    // allocation unless the drive letter is actually mounted.
-    match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if drive_index(*letter).is_some_and(is_mounted) => {}
-        _ => {
-            tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
-            return None;
-        }
-    }
-    let len = i32::try_from(bytes.len()).ok()?;
-    // SAFETY: sizing call, then a call with room for `n` units.
-    let wide = unsafe {
-        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-        let mut wide = vec![0u16; usize::try_from(n).ok()?];
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-        wide
-    };
-    let host = translate(&wide);
-    trace(&wide, host.as_deref());
-    host
+    REGISTRY.resolve_ansi(path)
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -454,14 +554,11 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
-    if let Some(host) = &mut p.1 {
-        let slice = host.strip_prefix(&VERBATIM[..]).unwrap_or(&host[..]);
-        if let [letter, colon, sep, ..] = *slice
-            && colon == u16::from(b':')
-            && SEPARATORS.contains(&sep)
-        {
-            *host = vec![letter, colon, sep, 0];
-        }
+    if let Some(rewritten) = p.1.as_mut()
+        && let Some(vol) = extract_volume_root(rewritten)
+    {
+        rewritten.clear();
+        rewritten.extend_from_slice(&vol);
     }
     host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
         p.ptr(),
@@ -558,6 +655,8 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // threads) fails that `ReadFile`, and the title's retry opens it again;
 // `fread` has no such retry and reads beside instead (see there).
 
+/// Synchronous kernel reads targeting title GPU memory must lift page guards
+/// beforehand and pin virtual views against concurrent `xmem` remaps.
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -565,103 +664,110 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
-    // Opened before the read; the consumers of the bytes are told once they
-    // are in, whether the read succeeded or failed (part may be written).
-    pegasus_gpu::kernel_write_begins(buffer as usize, len as usize);
-    let (done, error) = {
-        // The kernel's write into a page that is not mapped fails the read
-        // with no fault a handler could wait out: no change of the runtime's
-        // takes a view under these bytes away meanwhile (a view is taken
-        // away whole and mapped again to change one page of it, `xmem.rs`).
-        // A read that completes later (overlapped) is not held.
-        let _held = pegasus_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
+    let dst_addr = buffer as usize;
+    let dst_len = len as usize;
+    pegasus_gpu::kernel_write_begins(dst_addr, dst_len);
+    let (ok, win32_err) = {
+        let _pin_views = pegasus_gpu::title_memory_reading(dst_addr, dst_len);
+        let host_read = host!(
+            "kernel32.dll",
+            "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32
         );
-        // SAFETY: plain call.
-        (done, unsafe { GetLastError() })
+        let ok = host_read(file, buffer, len, read, overlapped);
+        // SAFETY: reads calling thread's Win32 last-error code.
+        let win32_err = unsafe { GetLastError() };
+        (ok, win32_err)
     };
-    // An overlapped read still under way gets its bytes later, and nothing
-    // here sees it end: its consumers are told now, before the bytes are in.
-    // The title's callers read synchronously, so any such read says that
-    // premise is wrong (said with their count, at each power of two).
-    if done == 0 && error == ERROR_IO_PENDING {
-        static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
+    if ok == 0 && win32_err == ERROR_IO_PENDING {
+        static OVERLAPPED_COUNT: AtomicU64 = AtomicU64::new(0);
+        let seen = OVERLAPPED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen.is_power_of_two() {
             tracing::warn!(
-                n,
+                overlapped_reads = seen,
                 len,
-                buffer = format_args!("{:#x}", buffer as usize),
-                "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
+                dst = format_args!("{dst_addr:#x}"),
+                "files: overlapped ReadFile returned ERROR_IO_PENDING; GPU dirty notification ran before completion"
             );
         }
     }
-    pegasus_gpu::kernel_wrote(buffer as usize, len as usize);
-    // The title reads the read's own error, not one of the telling's.
-    // SAFETY: plain call.
-    unsafe { SetLastError(error) };
-    done
+    pegasus_gpu::kernel_wrote(dst_addr, dst_len);
+    // SAFETY: restores the exact Win32 last-error code produced by `ReadFile`.
+    unsafe { SetLastError(win32_err) };
+    ok
 }
 
-/// The host CRT reads large requests straight into the caller's buffer
-/// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+const FREAD_STAGING_LIMIT: usize = 1 << 20;
+
+fn copy_staged_fread(
+    host_fread: extern "C" fn(*mut u8, usize, usize, File) -> usize,
+    dst: *mut u8,
+    elem_size: usize,
+    total_bytes: usize,
+    stream: File,
+    staging: &mut Vec<u8>,
+) -> usize {
+    let chunk_cap = total_bytes.min(FREAD_STAGING_LIMIT);
+    if staging.len() < chunk_cap {
+        let needed = chunk_cap - staging.len();
+        if staging.capacity() < chunk_cap {
+            staging.reserve_exact(needed);
+        }
+        staging.resize(chunk_cap, 0);
+    }
+    let mut copied = 0usize;
+    while copied < total_bytes {
+        let chunk_len = (total_bytes - copied).min(FREAD_STAGING_LIMIT);
+        let bytes_read = host_fread(staging.as_mut_ptr(), 1, chunk_len, stream);
+        if bytes_read != 0 {
+            let target_addr = (dst as usize).wrapping_add(copied);
+            pegasus_gpu::kernel_write_begins(target_addr, bytes_read);
+            // SAFETY: caller owns `total_bytes` writable bytes starting at `dst`, and `copied + bytes_read <= total_bytes`.
+            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst.add(copied), bytes_read) };
+            pegasus_gpu::kernel_wrote(target_addr, bytes_read);
+            copied += bytes_read;
+        }
+        if bytes_read < chunk_len {
+            break;
+        }
+    }
+    if staging.capacity() > FREAD_STAGING_LIMIT {
+        staging.clear();
+        staging.shrink_to(FREAD_STAGING_LIMIT);
+    }
+    copied / elem_size
+}
+
+/// Routes UCRT `fread` through a reusable per-thread staging buffer so writes
+/// into guarded GPU-watched memory happen from user mode rather than failing
+/// inside kernel `ReadFile`.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
-    if buffer.is_null() || total == 0 {
-        // The CRT's own checks and answer (EINVAL, or nothing to read).
-        return read(buffer, size, count, stream);
+    let host_fread =
+        host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let total_bytes = size.saturating_mul(count);
+    if buffer.is_null() || total_bytes == 0 {
+        return host_fread(buffer, size, count, stream);
     }
-    const CHUNK: usize = 1 << 20;
     thread_local! {
-        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        static FREAD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
-    let cap = total.min(CHUNK);
-    let read_into = |beside: &mut Vec<u8>| {
-        if beside.len() < cap {
-            if beside.capacity() < cap {
-                let extra = cap - beside.len();
-                beside.reserve_exact(extra);
-            }
-            beside.resize(cap, 0);
-        }
-        let mut done = 0;
-        while done < total {
-            let want = (total - done).min(CHUNK);
-            let n = read(beside.as_mut_ptr(), 1, want, stream);
-            if n > 0 {
-                // Opened before the copy; the consumers are told once the bytes
-                // are in.
-                pegasus_gpu::kernel_write_begins(buffer as usize + done, n);
-                // SAFETY: the caller's buffer holds `size * count` bytes, and
-                // `done + n` is at most that.
-                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-                pegasus_gpu::kernel_wrote(buffer as usize + done, n);
-                done += n;
-            }
-            if n < want {
-                break;
-            }
-        }
-        if beside.capacity() > CHUNK {
-            beside.clear();
-            beside.shrink_to(CHUNK);
-        }
-        done / size
+    let run_fallback = || {
+        let mut temp = vec![0u8; total_bytes.min(FREAD_STAGING_LIMIT)];
+        copy_staged_fread(host_fread, buffer, size, total_bytes, stream, &mut temp)
     };
-    BESIDE
-        .try_with(|cell| match cell.try_borrow_mut() {
-            Ok(mut beside) => read_into(&mut beside),
-            Err(_) => read_into(&mut vec![0u8; cap]),
-        })
-        .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
+    match FREAD_SCRATCH.try_with(|slot| match slot.try_borrow_mut() {
+        Ok(mut staging_buf) => Some(copy_staged_fread(
+            host_fread,
+            buffer,
+            size,
+            total_bytes,
+            stream,
+            &mut staging_buf,
+        )),
+        Err(_) => None,
+    }) {
+        Ok(Some(items)) => items,
+        _ => run_fallback(),
+    }
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -856,192 +962,142 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    fn utf16(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
+    fn encode_wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
     }
 
-    fn from_zutf16(w: &[u16]) -> String {
-        assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
-        String::from_utf16_lossy(&w[..w.len() - 1])
-    }
-
-    #[test]
-    fn rewrite_normal_and_relative_paths() {
-        let root = utf16(r"C:\Games\Title");
+    fn decode_zwide(units: &[u16]) -> String {
         assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, false, &utf16(r"\data\foo.rpf"))),
-            r"C:\Games\Title\data\foo.rpf"
+            units.last().copied(),
+            Some(0),
+            "output must be NUL-terminated"
         );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, false, &utf16("foo.rpf"))),
-            r"C:\Games\Title\foo.rpf"
-        );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, false, &utf16(""))),
-            r"C:\Games\Title\"
-        );
-        // Bare drive root already ends with `\`, so relative `G:foo` must not double it.
-        let drive_root = utf16(r"C:\");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&drive_root, false, &utf16("foo.rpf"))),
-            r"C:\foo.rpf"
-        );
+        String::from_utf16_lossy(&units[..units.len() - 1])
     }
 
     #[test]
-    fn rewrite_verbatim_and_unc_roots_without_double_prefix() {
-        // Already-verbatim host root must not become `\\?\\\?\C:\...`.
-        let vroot = utf16(r"\\?\C:\Games\Title");
+    fn standard_and_relative_drive_assembly() {
+        let folder = MountRoot::from_utf16_units(encode_wide(r"D:\PegasusTitle\Game"));
         assert_eq!(
-            from_zutf16(&rewrite_with_root(&vroot, true, &utf16(r"\data/sub\file.bin"))),
-            r"\\?\C:\Games\Title\data\sub\file.bin"
+            decode_zwide(&folder.assemble_zutf16(false, &encode_wide(r"\assets\world.rpf"))),
+            r"D:\PegasusTitle\Game\assets\world.rpf"
+        );
+        assert_eq!(
+            decode_zwide(&folder.assemble_zutf16(false, &encode_wide("world.rpf"))),
+            r"D:\PegasusTitle\Game\world.rpf"
+        );
+        assert_eq!(
+            decode_zwide(&folder.assemble_zutf16(false, &encode_wide(""))),
+            r"D:\PegasusTitle\Game\"
         );
 
-        // UNC host root must become `\\?\UNC\server\share\...`, not `\\?\\\server\...`.
-        let unc_root = utf16(r"\\server\share\Title");
+        let drive_only = MountRoot::from_utf16_units(encode_wide(r"E:\"));
         assert_eq!(
-            from_zutf16(&rewrite_with_root(&unc_root, true, &utf16(r"\data\file.bin"))),
-            r"\\?\UNC\server\share\Title\data\file.bin"
-        );
-
-        // Bare drive root in verbatim mode must preserve the trailing `\` so it names
-        // the root directory rather than the raw volume device `\\?\C:`.
-        let drive_root = utf16(r"C:\");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(""))),
-            r"\\?\C:\"
+            decode_zwide(&drive_only.assemble_zutf16(false, &encode_wide("boot.bin"))),
+            r"E:\boot.bin"
         );
         assert_eq!(
-            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(r"\"))),
-            r"\\?\C:\"
-        );
-
-        // `..` resolves inside the virtual drive root without escaping above it.
-        let root = utf16(r"C:\Games\Title");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\a\..\b/./c"))),
-            r"\\?\C:\Games\Title\b\c"
-        );
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\..\..\escape"))),
-            r"\\?\C:\Games\Title\escape"
+            decode_zwide(&drive_only.assemble_zutf16(false, &encode_wide(r"\boot.bin"))),
+            r"E:\boot.bin"
         );
     }
 
     #[test]
-    fn long_path_boundary_accounts_for_inserted_separator() {
-        let root = utf16(r"C:\Games\Title");
-        // Without a leading separator, rewriting inserts `\`, reaching exactly `LONG`.
-        let tail_len = LONG - root.len() - 1;
-        let tail_str = "a".repeat(tail_len);
-        let rewritten = from_zutf16(&rewrite_with_root(&root, false, &utf16(&tail_str)));
+    fn verbatim_unc_bare_drive_and_dotdot_clamping() {
+        let already_verbatim = MountRoot::from_utf16_units(encode_wide(r"\\?\D:\Title"));
+        assert_eq!(
+            decode_zwide(&already_verbatim.assemble_zutf16(true, &encode_wide(r"\x/y\z.dat"))),
+            r"\\?\D:\Title\x\y\z.dat"
+        );
+
+        let unc_share = MountRoot::from_utf16_units(encode_wide(r"\\nas\games\Title"));
+        assert_eq!(
+            decode_zwide(&unc_share.assemble_zutf16(true, &encode_wide(r"\pack\0.rpf"))),
+            r"\\?\UNC\nas\games\Title\pack\0.rpf"
+        );
+
+        let bare_drive = MountRoot::from_utf16_units(encode_wide(r"F:\"));
+        assert_eq!(
+            decode_zwide(&bare_drive.assemble_zutf16(true, &encode_wide(""))),
+            r"\\?\F:\"
+        );
+        assert_eq!(
+            decode_zwide(&bare_drive.assemble_zutf16(true, &encode_wide(r"\"))),
+            r"\\?\F:\"
+        );
+
+        let base = MountRoot::from_utf16_units(encode_wide(r"C:\Root\Pkg"));
+        assert_eq!(
+            decode_zwide(&base.assemble_zutf16(true, &encode_wide(r"\one\..\two/./three"))),
+            r"\\?\C:\Root\Pkg\two\three"
+        );
+        assert_eq!(
+            decode_zwide(&base.assemble_zutf16(true, &encode_wide(r"\..\..\..\clamped"))),
+            r"\\?\C:\Root\Pkg\clamped"
+        );
+    }
+
+    #[test]
+    fn verbatim_promotion_triggers_at_exact_max_path_boundary() {
+        let base = MountRoot::from_utf16_units(encode_wide(r"C:\Games\Title"));
+        let sep_len = 1usize;
+        let fill_len = MAX_STANDARD_PATH_LEN - base.canonical.len() - sep_len;
+        let leaf = "x".repeat(fill_len);
+        let at_limit = decode_zwide(&base.assemble_zutf16(false, &encode_wide(&leaf)));
+        assert_eq!(at_limit, format!(r"\\?\C:\Games\Title\{leaf}"));
+
+        let below_leaf = "x".repeat(fill_len - 1);
+        let below_limit = decode_zwide(&base.assemble_zutf16(false, &encode_wide(&below_leaf)));
+        assert_eq!(below_limit, format!(r"C:\Games\Title\{below_leaf}"));
+    }
+
+    #[test]
+    fn volume_root_extraction_handles_standard_and_verbatim_paths() {
+        let std_z = encode_wide("C:\\Games\\Title\0");
+        assert_eq!(
+            extract_volume_root(&std_z).map(|v| decode_zwide(&v)),
+            Some(r"C:\".to_owned())
+        );
+        let verb_z = encode_wide("\\\\?\\E:\\Folder\\Sub\0");
+        assert_eq!(
+            extract_volume_root(&verb_z).map(|v| decode_zwide(&v)),
+            Some(r"E:\".to_owned())
+        );
+        let unc_z = encode_wide("\\\\?\\UNC\\srv\\share\0");
+        assert_eq!(extract_volume_root(&unc_z), None);
+    }
+
+    #[test]
+    fn registry_mount_fixed_resolves_wide_and_narrow_and_skips_unmounted() {
+        let local = VirtualDriveRegistry {
+            active_mask: AtomicU32::new(0),
+            slots: RwLock::new([const { None }; 26]),
+        };
+        local.mount_fixed('Q', Path::new(r"C:\PegasusSandbox"));
+
         assert!(
-            rewritten.starts_with(r"\\?\"),
-            "expected verbatim prefix at length {}, got {rewritten}",
-            root.len() + 1 + tail_len
+            local
+                .resolve_utf16(&encode_wide(r"A:\Windows\win.ini"))
+                .is_none()
         );
-        assert_eq!(rewritten, format!(r"\\?\C:\Games\Title\{tail_str}"));
-    }
+        let wide_res = local
+            .resolve_utf16(&encode_wide(r"q:\content\data.rpf"))
+            .expect("lowercase virtual drive resolves");
+        assert_eq!(
+            decode_zwide(&wide_res),
+            r"C:\PegasusSandbox\content\data.rpf"
+        );
 
-    #[test]
-    fn mount_at_translates_wide_and_narrow_and_skips_unmounted() {
-        // Use a dedicated drive letter unlikely to collide with host drives.
-        mount_at('Q', Path::new(r"C:\PegasusTestRoot"));
-        assert!(translate(&utf16(r"A:\windows\win.ini")).is_none());
-        let wide_out = translate(&utf16(r"q:\data\pack.rpf")).expect("mounted Q:");
-        assert_eq!(from_zutf16(&wide_out), r"C:\PegasusTestRoot\data\pack.rpf");
+        let host_cstr = std::ffi::CString::new(r"A:\Windows\win.ini").unwrap();
+        assert!(local.resolve_ansi(host_cstr.as_ptr()).is_none());
 
-        let unmounted = std::ffi::CString::new(r"A:\windows\win.ini").unwrap();
-        assert!(narrow(unmounted.as_ptr()).is_none());
-        let mounted = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
-        let narrow_out = narrow(mounted.as_ptr()).expect("narrow Q:");
-        assert_eq!(from_zutf16(&narrow_out), r"C:\PegasusTestRoot\data\pack.rpf");
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_translate_and_narrow_fast_path() {
-        use std::sync::Mutex;
-        use std::time::Instant;
-
-        mount_at('Q', Path::new(r"C:\PegasusTestRoot"));
-        let threads = 8usize;
-        let iters = 200_000usize;
-        let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
-        let mounted_w = utf16(r"Q:\data\levels\world\textures.rpf");
-        let unmounted_a = std::ffi::CString::new(r"A:\Windows\System32\kernel32.dll").unwrap();
-
-        // Simulate previous Mutex<Vec<(u16, Vec<u16>)>> lookup for baseline comparison.
-        let old_drives: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(vec![
-            (u16::from(b'G'), utf16(r"C:\PegasusGame")),
-            (u16::from(b'T'), utf16(r"C:\PegasusTemp")),
-            (u16::from(b'Q'), utf16(r"C:\PegasusTestRoot")),
-        ]);
-        let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
-            let &[letter, colon, ..] = path else { return None };
-            if colon != u16::from(b':') {
-                return None;
-            }
-            let letter = u16::from(u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?.to_ascii_uppercase());
-            let drives = old_drives.lock().unwrap();
-            let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-            Some(rewrite_with_root(root, false, &path[2..]))
-        };
-        let old_narrow = |cstr: *const c_char| -> Option<Vec<u16>> {
-            let bytes = unsafe { CStr::from_ptr(cstr) }.to_bytes();
-            match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-                [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
-                _ => return None,
-            }
-            let len = i32::try_from(bytes.len()).ok()?;
-            let wide = unsafe {
-                let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-                let mut wide = vec![0u16; usize::try_from(n).ok()?];
-                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-                wide
-            };
-            old_translate(&wide)
-        };
-
-        let run_mt = |f: &(dyn Fn() -> usize + Sync)| -> std::time::Duration {
-            let t0 = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut acc = 0usize;
-                        for _ in 0..iters {
-                            acc = acc.wrapping_add(f());
-                        }
-                        std::hint::black_box(acc);
-                    });
-                }
-            });
-            t0.elapsed()
-        };
-
-        let old_unmounted_w = run_mt(&|| usize::from(old_translate(&unmounted_w).is_some()));
-        let new_unmounted_w = run_mt(&|| usize::from(translate(&unmounted_w).is_some()));
-
-        let old_mounted_w = run_mt(&|| old_translate(&mounted_w).map_or(0, |v| v.len()));
-        let new_mounted_w = run_mt(&|| translate(&mounted_w).map_or(0, |v| v.len()));
-
-        let old_unmounted_a = run_mt(&|| usize::from(old_narrow(unmounted_a.as_ptr()).is_some()));
-        let new_unmounted_a = run_mt(&|| usize::from(narrow(unmounted_a.as_ptr()).is_some()));
-
-        eprintln!(
-            "8T x {iters} calls:\n\
-             wide   unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             wide   mounted:   old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             narrow unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
-            old_unmounted_w.as_secs_f64() * 1e3,
-            new_unmounted_w.as_secs_f64() * 1e3,
-            old_unmounted_w.as_secs_f64() / new_unmounted_w.as_secs_f64(),
-            old_mounted_w.as_secs_f64() * 1e3,
-            new_mounted_w.as_secs_f64() * 1e3,
-            old_mounted_w.as_secs_f64() / new_mounted_w.as_secs_f64(),
-            old_unmounted_a.as_secs_f64() * 1e3,
-            new_unmounted_a.as_secs_f64() * 1e3,
-            old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
+        let virt_cstr = std::ffi::CString::new(r"Q:\content\data.rpf").unwrap();
+        let narrow_res = local
+            .resolve_ansi(virt_cstr.as_ptr())
+            .expect("mounted narrow path resolves");
+        assert_eq!(
+            decode_zwide(&narrow_res),
+            r"C:\PegasusSandbox\content\data.rpf"
         );
     }
 }

@@ -1,0 +1,221 @@
+//! What a host list holds alive until its reset, and what it has already
+//! seen since then: host copies its commands read, batches of them, COM
+//! objects, anything else handed over, buffer objects used under an open
+//! write lock, ids and texture keys asked about once. Also its number and
+//! the other small things it is asked for by key.
+
+use std::any::Any;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+#[cfg(feature = "diagnostics")]
+use std::sync::MutexGuard;
+use std::sync::atomic::Ordering::Relaxed;
+
+use windows::core::{IUnknown, Interface};
+
+#[cfg(feature = "diagnostics")]
+use super::list_notes::locked;
+use super::steps::Deferred;
+use super::{HELD_LATELY, HostList};
+#[cfg(feature = "diagnostics")]
+use crate::bufobj;
+use crate::bufobj::BufferObject;
+use crate::query::ListQueryState;
+use crate::shadow::{HeldBatch, Shadow};
+
+/// A host copy's key: where it lives.
+fn key_of(copy: &Arc<Shadow>) -> usize {
+    Arc::as_ptr(copy) as usize
+}
+
+/// Holds `object` in `work` unless it is held already (by its address).
+fn keep_once(work: &mut Deferred, object: &impl Interface) {
+    let fresh = work.kept_ids.insert(object.as_raw() as usize);
+    if !fresh {
+        return;
+    }
+    if let Ok(unknown) = object.cast::<IUnknown>() {
+        work.objects.push(unknown);
+    }
+}
+
+impl HostList {
+    /// The list uses buffer object `object` (`crate::bufobj`) while a
+    /// write lock on it is open: noted, and counted, once per object.
+    /// Whether this was the first such use in the list.
+    pub(crate) fn note_open_use(&self, object: &Arc<BufferObject>) -> bool {
+        {
+            let mut work = self.deferred();
+            if work
+                .open_uses
+                .iter()
+                .any(|known| Arc::ptr_eq(known, object))
+            {
+                return false;
+            }
+            work.open_uses.push(Arc::clone(object));
+        }
+        #[cfg(feature = "diagnostics")]
+        bufobj::used_open(object);
+        true
+    }
+
+    /// Diagnostics (the repeat check): whether a use of `object` under an
+    /// open write lock is noted ([`HostList::note_open_use`]) and not yet
+    /// taken.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn noted_open_use(&self, object: &Arc<BufferObject>) -> bool {
+        let work = self.deferred();
+        work.open_uses
+            .iter()
+            .any(|known| Arc::ptr_eq(known, object))
+    }
+
+    /// The buffer objects [`HostList::note_open_use`] noted since the
+    /// reset, taken from the list at its submission.
+    pub(crate) fn take_open_uses(&self) -> Vec<Arc<BufferObject>> {
+        let mut work = self.deferred();
+        std::mem::take(&mut work.open_uses)
+    }
+
+    /// The state of the list's refreshes: its number and how often the
+    /// set of ranges refreshed was emptied since. As long as it reads the
+    /// same, a refresh the list asked for is still in that set.
+    pub(crate) fn refresh_epoch_key(&self) -> (u64, u64) {
+        let number = self.id();
+        (number, self.refresh_epoch.load(Relaxed))
+    }
+
+    /// Diagnostics (the repeat check): whether the list asked to refresh
+    /// `bytes` bytes at `at` of `copy` since the set of ranges refreshed
+    /// was last emptied.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn refresh_asked(&self, copy: &Arc<Shadow>, at: usize, bytes: usize) -> bool {
+        let work = self.deferred();
+        work.refreshed.contains(&(key_of(copy), at, bytes))
+    }
+
+    /// Holds host copy `copy` (one whose card buffer is the layer's,
+    /// `crate::shadow::Shadow::only_held`) until the reset, however often
+    /// it is asked: the copy keeps its buffer alive, and the submission's
+    /// plan counts it as read by the list. Whether this was the first
+    /// hold. A copy found at its place in `held_lately` is held already
+    /// and costs no lock: a table's entries ask once per list and view
+    /// (`crate::draw`'s `Seen`), but root views, vertex buffers and the
+    /// heap pass ask at every use.
+    pub(crate) fn hold_copy(&self, copy: &Arc<Shadow>) -> bool {
+        let key = key_of(copy);
+        // A copy takes at least a cache line: its key's low 6 bits say
+        // nothing.
+        let place = &self.held_lately[(key >> 6) % HELD_LATELY];
+        let first = place.load(Relaxed) != key && {
+            let mut work = self.deferred();
+            let inserted = match work.copies_held.entry(key) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(slot) => {
+                    slot.insert(Arc::clone(copy));
+                    true
+                }
+            };
+            // Stored while `deferred` is locked: the reset empties both
+            // under that lock.
+            place.store(key, Relaxed);
+            inserted
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat::{COPIES_HELD, COPIES_HELD_AGAIN, add};
+            let held_as = [COPIES_HELD_AGAIN, COPIES_HELD][usize::from(first)];
+            add(held_as, 1);
+        }
+        first
+    }
+
+    /// Holds a whole batch of copies that need nothing but holding, from a
+    /// bindless descriptor heap (`crate::draw::State::heap_buffers`): one
+    /// lock and one reference, once per batch. An empty batch is not held.
+    pub(crate) fn hold_copy_batch(&self, batch: &Arc<HeldBatch>) {
+        if batch.held_keys.is_empty() {
+            return;
+        }
+        let mut work = self.deferred();
+        let known = work
+            .held_batches
+            .iter()
+            .any(|held| Arc::ptr_eq(held, batch));
+        if !known {
+            work.held_batches.push(Arc::clone(batch));
+        }
+    }
+
+    /// Diagnostics (the repeat check): whether the list holds `copy`, by
+    /// itself or in a batch.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn holds_copy(&self, copy: &Arc<Shadow>) -> bool {
+        let key = key_of(copy);
+        let work = self.deferred();
+        work.copies_held.contains_key(&key)
+            || work
+                .held_batches
+                .iter()
+                .any(|held| held.held_keys.contains(&key))
+    }
+
+    /// Holds COM object `object` until the reset, once per list: a pipeline
+    /// and its root signature are named at every change of pipeline.
+    pub(crate) fn keep(&self, object: &impl Interface) {
+        keep_once(&mut self.deferred(), object);
+    }
+
+    /// [`HostList::keep`] of two objects (a pipeline and its root
+    /// signature) under one lock.
+    pub(crate) fn keep_pair(&self, one: &impl Interface, other: &impl Interface) {
+        let mut work = self.deferred();
+        keep_once(&mut work, one);
+        keep_once(&mut work, other);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, thing: &impl Interface) -> bool {
+        let work = self.deferred();
+        work.kept_ids.contains(&(thing.as_raw() as usize))
+    }
+
+    /// Whether the list sees `thing` (the address of something alive that
+    /// it then holds, [`HostList::hold`]) for the first time since its
+    /// reset; the addresses of objects it keeps ([`HostList::keep`]) count.
+    pub(crate) fn first(&self, thing: usize) -> bool {
+        let mut work = self.deferred();
+        work.kept_ids.insert(thing)
+    }
+
+    /// Holds `kept` until the reset, whether the list ran or not.
+    pub(crate) fn hold(&self, kept: Box<dyn Any + Send>) {
+        let mut work = self.deferred();
+        work.held.push(kept);
+    }
+
+    /// The title's occlusion queries recorded into the list (`crate::query`).
+    pub(crate) fn queries(&self) -> &ListQueryState {
+        &self.occlusion
+    }
+
+    /// The list's number, taken anew at every reset.
+    pub(crate) fn id(&self) -> u64 {
+        self.id.load(Relaxed)
+    }
+
+    /// What `crate::barriers` keeps of the list's draws and barrier calls,
+    /// locked.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn barrier_marks(&self) -> MutexGuard<'_, crate::barriers::BarrierMarks> {
+        locked(&self.barrier_marks)
+    }
+
+    /// Whether the list asks about texture `key` (to bring it up to date)
+    /// for the first time since its reset.
+    pub(crate) fn first_use(&self, key: usize) -> bool {
+        let mut work = self.deferred();
+        work.textures.insert(key)
+    }
+}

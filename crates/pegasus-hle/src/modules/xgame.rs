@@ -65,7 +65,7 @@ extern "system" fn title_id(_: This, out: *mut u32) -> HRESULT {
 /// As documented: the title ends (suspended first, as on any end) and the
 /// game starts again in a new process; this never returns.
 /// The title relaunches itself (its own path from `GetModuleFileNameA`) with
-/// arguments from its configuration. The new `larp run` gets the same
+/// arguments from its configuration. The replacement `pegasus run` keeps the same
 /// options, the new executable, and the title's arguments after `--`
 /// (the title reads the whole command line).
 extern "system" fn launch_new_game(
@@ -74,8 +74,11 @@ extern "system" fn launch_new_game(
     args: *const c_char,
     _user: *const c_void,
 ) {
-    let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
-    tracing::info!(exe, args, "XLaunchNewGame: relaunching");
+    let (exe, args) = (
+        text(exe).unwrap_or_default(),
+        text(args).unwrap_or_default(),
+    );
+    tracing::info!(exe, args, "xgame XLaunchNewGame relaunch requested");
     let current = runtime::main_image()
         .and_then(runtime::image_path)
         .unwrap_or_default();
@@ -153,7 +156,7 @@ extern "system" fn write_event(
     if !name.is_null() {
         // SAFETY: a non-null name is a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        tracing::trace!(%name, "game event: dropped");
+        tracing::trace!(event = %name, "xgame telemetry event ignored offline");
     }
     S_OK
 }

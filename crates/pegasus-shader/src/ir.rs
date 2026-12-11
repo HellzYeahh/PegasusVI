@@ -15,6 +15,9 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
+use std::cmp::Ordering;
+use std::ops::Deref;
+
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
@@ -79,45 +82,87 @@ pub enum Exit {
     Indirect,
 }
 
-/// Inline successor list for a basic block's [`Exit`] (0..=2 edges),
-/// avoiding heap `Vec` allocations during CFG traversals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Successors {
-    items: [usize; 2],
-    len: u8,
+/// Fixed-capacity inline list of a block's CFG successors (0, 1, or 2 edges).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockSuccessors {
+    // 0..=2 inline CFG edge targets
+    edges: [usize; 2],
+    head: u8,
+    tail: u8,
 }
 
-impl Successors {
+impl BlockSuccessors {
+    // inline edge constructors
     #[inline]
-    fn one(b: usize) -> Self {
-        Self { items: [b, 0], len: 1 }
+    fn empty() -> Self {
+        Self {
+            edges: [0, 0],
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    #[inline]
+    fn single(target: usize) -> Self {
+        Self {
+            edges: [target, 0],
+            head: 0,
+            tail: 1,
+        }
+    }
+
+    #[inline]
+    fn pair(first: usize, second: usize) -> Self {
+        Self {
+            edges: [first, second],
+            head: 0,
+            tail: 2,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        &self.edges[usize::from(self.head)..usize::from(self.tail)]
     }
 }
 
-impl std::ops::Deref for Successors {
+impl Deref for BlockSuccessors {
     type Target = [usize];
+
     #[inline]
     fn deref(&self) -> &[usize] {
-        &self.items[..usize::from(self.len)]
+        self.as_slice()
     }
 }
 
-impl IntoIterator for Successors {
-    type Item = usize;
-    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+impl Iterator for BlockSuccessors {
+    type Item = usize; // successor block index
+
     #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.into_iter().take(usize::from(self.len))
+    fn next(&mut self) -> Option<usize> {
+        if self.head < self.tail {
+            let edge = self.edges[usize::from(self.head)];
+            self.head += 1;
+            Some(edge)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = usize::from(self.tail - self.head);
+        (rem, Some(rem))
     }
 }
 
 impl Exit {
     #[inline]
-    pub fn successors(&self) -> Successors {
+    pub fn successors(&self) -> BlockSuccessors {
         match *self {
-            Exit::Jump(b) => Successors { items: [b, 0], len: 1 },
-            Exit::Branch { taken, not_taken } => Successors { items: [taken, not_taken], len: 2 },
-            Exit::End | Exit::Indirect => Successors { items: [0, 0], len: 0 },
+            Exit::Jump(target) => BlockSuccessors::single(target),
+            Exit::Branch { taken, not_taken } => BlockSuccessors::pair(taken, not_taken),
+            Exit::End | Exit::Indirect => BlockSuccessors::empty(),
         }
     }
 }
@@ -212,7 +257,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
         // codes may be ones the machine word cannot hold.
         if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
-            && let Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } = &mut fields
+            && let Fields::Sop {
+                dst: Some(Operand::Scalar { code: to, .. }),
+                src,
+                ..
+            } = &mut fields
             && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
         {
             (*to, *from) = (parked[k].1, parked[k].2);
@@ -277,8 +326,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// wave, or not running).
 /// A register pair parked in two neighbouring lanes (a lane mask, a 64-bit
 /// address) moves as a pair (`s_mov_b64`) when every save and every restore
-/// of the two lanes come together, so a parked lane mask comes back as the
-/// mask it is; otherwise its halves come back as two scalars.
+/// of the two lanes come together so lane-mask semantics stay intact;
+/// otherwise each half is restored as an independent 32-bit scalar.
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
@@ -289,7 +338,14 @@ fn unspill(
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
-        if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+        if v.abs != 0
+            || v.neg != 0
+            || v.opsel != 0
+            || v.clamp
+            || v.omod != 0
+            || v.sdwa.is_some()
+            || v.dpp.is_some()
+        {
             return None;
         }
         let lane = |op: &Operand| match *op {
@@ -297,22 +353,25 @@ fn unspill(
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
-            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k]) if *code < 105 => {
+            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k])
+                if *code < 105 =>
+            {
                 Some((true, reg, *code, lane(k)?))
             }
-            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k]) if code < 105 => {
+            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k])
+                if code < 105 =>
+            {
                 Some((false, *reg, code, lane(k)?))
             }
             _ => None,
         }
     }
-    // Fast path: scalar parking only ever matches `v_writelane_b32` or
-    // `v_readlane_b32`. Skip the full `fields()` + `effects()` pass for the
-    // common case where no lane spill/reload exists.
-    if !list
+    // Skip decoding operand fields and register effects when the program has no
+    // lane-spill instructions (`v_writelane_b32` / `v_readlane_b32`).
+    let has_lane_ops = list
         .iter()
-        .any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32")))
-    {
+        .any(|op| matches!(op.name(), Some("v_writelane_b32") | Some("v_readlane_b32")));
+    if !has_lane_ops {
         return Vec::new();
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
@@ -324,7 +383,9 @@ fn unspill(
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
-        let Some(name) = inst.name() else { return Vec::new() };
+        let Some(name) = inst.name() else {
+            return Vec::new();
+        };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
@@ -429,16 +490,25 @@ fn unspill(
     };
     let mut pairs: Vec<(u8, u32)> = Vec::new();
     for &(reg, lane) in &slots {
-        if !wave64 || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane) || !slots.contains(&(reg, lane + 1)) {
+        if !wave64
+            || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane)
+            || !slots.contains(&(reg, lane + 1))
+        {
             continue;
         }
-        let lower: Vec<usize> = (0..list.len()).filter(|&i| parks[i].is_some_and(|p| (p.1, p.3) == (reg, lane))).collect();
-        let upper = parks.iter().flatten().filter(|p| (p.1, p.3) == (reg, lane + 1)).count();
-        let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
-        let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        if partners.iter().all(Option::is_some) && distinct.len() == lower.len() && upper == lower.len() {
+        let lower: Vec<usize> = (0..list.len())
+            .filter(|&i| parks[i].is_some_and(|p| (p.1, p.3) == (reg, lane)))
+            .collect();
+        let upper = parks
+            .iter()
+            .flatten()
+            .filter(|p| (p.1, p.3) == (reg, lane + 1))
+            .count();
+        let mut matched_partners = std::collections::HashSet::with_capacity(lower.len());
+        let fully_paired = lower
+            .iter()
+            .all(|&idx| partner(idx).is_some_and(|p_idx| matched_partners.insert(p_idx)));
+        if fully_paired && matched_partners.len() == upper {
             pairs.push((reg, lane));
         }
     }
@@ -455,7 +525,10 @@ fn unspill(
     free[past..255].fill(true);
     let mut codes: Vec<((u8, u32), u8)> = Vec::new();
     for &(reg, lane) in &pairs {
-        let at = (108..123).chain((0..104).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
+        let at = (108..123)
+            .chain((0..104).rev())
+            .chain(past..254)
+            .find(|&c| free[c] && free[c + 1]);
         // Not enough spare codes: leave the program as it is.
         let Some(c) = at else { return Vec::new() };
         (free[c], free[c + 1]) = (false, false);
@@ -466,7 +539,11 @@ fn unspill(
         if codes.iter().any(|c| c.0 == slot) {
             continue;
         }
-        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c]) else {
+        let Some(c) = (108..=123)
+            .chain((0..105).rev())
+            .chain(past..255)
+            .find(|&c| free[c])
+        else {
             return Vec::new();
         };
         free[c] = false;
@@ -484,23 +561,30 @@ fn unspill(
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
     // from `PARKED` up does not fit the word: s0 stands in for it there.
     let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
-    let mov = |wide: bool, dst: u8, src: u8| 0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src);
+    let mov = |wide: bool, dst: u8, src: u8| {
+        0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src)
+    };
     const NOP: u32 = 0xBF80_0000;
     let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> = Vec::new();
     for i in 0..list.len() {
         let Some((save, reg, code, lane)) = parks[i] else {
             continue;
         };
-        let Some(slot) = code_of(reg, lane) else { return Vec::new() };
-        if pairs.contains(&(reg, lane)) {
-            let Some(j) = partner(i) else { return Vec::new() };
+        let Some(slot) = code_of(reg, lane) else {
+            return Vec::new();
+        };
+        let is_pair_start = |r: u8, l: u32| pairs.iter().any(|&(pr, pl)| pr == r && pl == l);
+        if is_pair_start(reg, lane) {
+            let Some(j) = partner(i) else {
+                return Vec::new();
+            };
             // A save moves the pair where its second half is saved; a
             // restore where its first half is restored.
             let (at, gone) = if save { (j, i) } else { (i, j) };
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
             edits.push((at, Some((true, dst, src))));
             edits.push((gone, None));
-        } else if lane > 0 && pairs.contains(&(reg, lane - 1)) {
+        } else if lane != 0 && is_pair_start(reg, lane - 1) {
             // the upper half of a pair: moved with the lower
         } else {
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
@@ -511,7 +595,13 @@ fn unspill(
     for (i, edit) in edits {
         match edit {
             Some((wide, dst, src)) => {
-                put(list, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
+                put(
+                    list,
+                    i,
+                    gfx10::Encoding::Sop1,
+                    3 + u16::from(wide),
+                    mov(wide, dst, src),
+                );
                 moves.push((i, dst, src));
             }
             None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
@@ -589,48 +679,58 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     }
 }
 
-/// `p` with its blocks changed by `edit` (`crate::emit::sites`), in SSA form anew: `edit` sees
-/// the blocks without phis, their instructions' registers as before (the values are
-/// renamed afterwards) and may change instructions and exits; the predecessors are
-/// recomputed.
-pub(crate) fn rebuilt(
-    p: &Program,
-    edit: impl FnOnce(&mut Vec<Block>) -> Result<(), &'static str>,
+/// Reconstructs SSA form after `mutate` edits a phi-stripped clone of `program`'s blocks.
+/// Predecessors are relinked and any newly introduced irreducible loops are split before renaming.
+pub(crate) fn rebuilt<F: FnOnce(&mut Vec<Block>) -> Result<(), &'static str>>(
+    program: &Program,
+    mutate: F,
 ) -> Result<Program, ShaderError> {
-    let mut blocks = p.blocks.clone();
-    for block in &mut blocks {
-        block.phis.clear();
+    let mut cfg = program.blocks.clone();
+    for blk in &mut cfg {
+        blk.phis.clear();
     }
-    edit(&mut blocks).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
-    link(&mut blocks);
-    split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    if let Err(reason) = mutate(&mut cfg) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: reason,
+        });
+    }
+    link(&mut cfg);
+    split_irreducible(&mut cfg)?;
+    Ok(rename(cfg, program.wave64, program.vgprs))
 }
 
-/// The IR instruction of `machine`, as [`build`] makes it (values unset); `None` if the IR
-/// drops it.
-pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<Option<Inst>, ShaderError> {
-    let lanes = 1 + u8::from(wave64);
-    let name = machine.name().ok_or(ShaderError::Unsupported {
-        offset: machine.offset,
+/// Lowers a single decoded GFX10 instruction into an un-renamed IR [`Inst`], returning
+/// `Ok(None)` when the opcode is dropped as a non-semantic scheduling/hint operation.
+pub(crate) fn inst_of(
+    op: Instruction,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<Option<Inst>, ShaderError> {
+    let mask_dwords = 1 + u8::from(wave64);
+    let mnemonic = op.name().ok_or(ShaderError::Unsupported {
+        offset: op.offset,
         what: "unknown opcode",
     })?;
-    let fields = machine.fields(wave64);
-    let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? else {
+    let decoded_fields = op.fields(wave64);
+    let Some((mut reg_reads, reg_writes)) =
+        effects(&op, &decoded_fields, mnemonic, mask_dwords, vgprs)?
+    else {
         return Ok(None);
     };
-    for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-        if !reads.contains(w) {
-            reads.push(*w);
+    for &written in &reg_writes {
+        if matches!(written, Reg::V(_)) && !reg_reads.contains(&written) {
+            reg_reads.push(written);
         }
     }
-    let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
-    Ok(Some(Inst {
-        machine,
-        fields,
-        reads: unset(reads),
-        writes: unset(writes),
-    }))
+    let placeholder = |regs: Vec<Reg>| regs.into_iter().map(|reg| (reg, NONE)).collect();
+    let built = Inst {
+        machine: op,
+        fields: decoded_fields,
+        reads: placeholder(reg_reads),
+        writes: placeholder(reg_writes),
+    };
+    Ok(Some(built))
 }
 
 /// Duplicate a join for each proven (predecessor, join, destination) edge.
@@ -669,291 +769,327 @@ pub(crate) fn thread_edges(
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
 /// only ends the program (`if (!inBounds) return;`, the outermost branch of
 /// most compute programs) is left out, so the lanes that would have left
-/// walk the body with EXEC clear. The body is then code every lane runs,
-/// which a console wave run as two host waves needs for the barriers of its
-/// exchanges and LDS accesses.
-/// Vector instructions and every effect are masked by EXEC, as on the
-/// console. Scalar code is not: the console takes the branch when no lane of
-/// the wave is left and then runs none of the body, while here such a wave
-/// would walk the body's scalar loads and loops on whatever its registers
-/// hold. So the branch instruction stays where it was, as the last of a
-/// block that only goes on ([`left`]): the lowering asks there whether the
-/// wave has a lane left, and a wave that has none loads and stores nothing
-/// behind it and leaves every loop at its next test ([`ways`]). A branch
-/// whose region that cannot be done for is not left out ([`unfit`]).
-/// `None` if the program has no such branch.
+/// Removes early-exit `s_cbranch_execz` branches targeting trivial `s_endpgm` blocks so
+/// all lanes walk the shader body uniformly (required when emulating Wave64 as paired
+/// host Wave32 groups across barriers and LDS).
+///
+/// While vector ops are naturally EXEC-masked, scalar loads and loop tests are not; when
+/// [`empty_waves_tracked`] is active, stripped branches remain as sentinel instructions at block end
+/// ([`left`]) so lowering can suppress scalar memory/loop hazards for empty waves via
+/// [`ways`]. Branches whose post-branch region fails dominance or acyclicity checks are
+/// restored automatically. Returns `None` if no branch can be stripped.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+    let is_end_only = |blk_idx: usize| {
+        let blk = &p.blocks[blk_idx];
+        blk.exit == Exit::End
+            && blk
+                .insts
+                .iter()
+                .all(|ins| matches!(ins.fields, crate::gfx10::Fields::Sopp { .. }))
     };
-    let which = (0..p.blocks.len())
-        .filter(|&b| {
-            matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if ends(taken))
-                && p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+    let candidates: Vec<usize> = (0..p.blocks.len())
+        .filter(|&blk_idx| {
+            let Exit::Branch { taken, .. } = p.blocks[blk_idx].exit else {
+                return false;
+            };
+            is_end_only(taken)
+                && p.blocks[blk_idx]
+                    .insts
+                    .last()
+                    .is_some_and(|ins| ins.name() == "s_cbranch_execz")
         })
         .collect();
-    strip(p, which)
+    strip_execz_branches(p, candidates)
 }
 
-/// `p` with the branches closing the blocks of `which` (all `s_cbranch_execz`) left out:
-/// each block goes on to what followed the branch, and keeps the instruction as the mark
-/// of where a wave would have left ([`left`]). Branches that turn out [`unfit`] are put
-/// back, until none is. `None` if no branch is left out.
-fn strip(p: &Program, mut which: Vec<usize>) -> Option<Program> {
-    loop {
-        if which.is_empty() {
-            return None;
-        }
-        let mut blocks = p.blocks.clone();
-        for &b in &which {
-            if let Exit::Branch { not_taken, .. } = blocks[b].exit {
-                blocks[b].exit = Exit::Jump(not_taken);
-                // (without the repair the instruction goes, as it always did)
-                if !gone_on() {
-                    blocks[b].insts.pop();
+/// Converts every `s_cbranch_execz` block in `candidates` into an unconditional jump to
+/// its fallthrough successor, iteratively restoring any site rejected by
+/// [`reject_unsafe_stripped`] when empty-wave tracking ([`empty_waves_tracked`]) is enabled.
+fn strip_execz_branches(p: &Program, mut candidates: Vec<usize>) -> Option<Program> {
+    let keep_sentinels = empty_waves_tracked();
+    while !candidates.is_empty() {
+        let mut cfg = p.blocks.clone();
+        for &blk_idx in &candidates {
+            if let Exit::Branch { not_taken, .. } = cfg[blk_idx].exit {
+                cfg[blk_idx].exit = Exit::Jump(not_taken);
+                if !keep_sentinels {
+                    cfg[blk_idx].insts.pop();
                 }
             }
         }
-        for block in &mut blocks {
-            block.phis.clear();
+        for blk in &mut cfg {
+            blk.phis.clear();
         }
-        link(&mut blocks);
-        split_irreducible(&mut blocks).ok()?;
-        let stripped = rename(blocks, p.wave64, p.vgprs);
-        if !gone_on() {
-            return Some(stripped);
+        link(&mut cfg);
+        split_irreducible(&mut cfg).ok()?;
+        let candidate_ir = rename(cfg, p.wave64, p.vgprs);
+        if !keep_sentinels {
+            return Some(candidate_ir);
         }
-        let bad = unfit(&stripped);
-        if bad.is_empty() {
-            return Some(stripped);
+        let rejected_offsets = reject_unsafe_stripped(&candidate_ir);
+        if rejected_offsets.is_empty() {
+            return Some(candidate_ir);
         }
-        let mark = |b: usize| p.blocks[b].insts.last().map(|i| i.machine.offset);
-        let before = which.len();
-        which.retain(|&b| mark(b).is_none_or(|m| !bad.contains(&m)));
-        if which.len() == before {
+        let prev_count = candidates.len();
+        candidates.retain(|&blk_idx| {
+            let off = p.blocks[blk_idx].insts.last().map(|ins| ins.machine.offset);
+            off.is_none_or(|addr| !rejected_offsets.contains(&addr))
+        });
+        if candidates.len() == prev_count {
             return None;
         }
     }
+    None
 }
 
-/// Whether the stripped forms of the program being translated keep the branches they leave
-/// out as marks and keep a wave with no lane left there from the region behind them: for the
-/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
-/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
-/// whatever its registers hold).
-pub(crate) fn gone_on() -> bool {
-    GONE.get()
+/// Reports whether the active thread preserves stripped `s_cbranch_execz` instructions as
+/// empty-wave guard markers (controlled by [`with_gone`] for hashes in
+/// `emit::by_hash::STRIPPED_GONE`).
+#[inline]
+pub(crate) fn empty_waves_tracked() -> bool {
+    TRACK_STRIPPED.get()
 }
 
 thread_local! {
-    /// See [`gone_on`].
-    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-thread toggle queried by [`empty_waves_tracked`].
+    static TRACK_STRIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with [`gone_on`] for the program being translated on this thread.
-pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+/// Executes `body` with [`empty_waves_tracked`] temporarily set to `enabled` on the current thread.
+pub(crate) fn with_gone<R>(enabled: bool, body: impl FnOnce() -> R) -> R {
+    let prior = TRACK_STRIPPED.replace(enabled);
+    let result = body();
+    TRACK_STRIPPED.set(prior);
+    result
 }
 
-/// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
-/// and every block that reaches one of its back edges without passing it).
-fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
-    let n = blocks.len();
-    let order = reverse_postorder(blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
-    }
-    let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
-    for &q in &order {
-        for h in blocks[q].exit.successors() {
-            if index[h] > index[q] {
+/// A reducible natural loop identified by its header block and membership bitmask.
+struct NaturalLoop {
+    entry_block: usize,
+    members: Vec<bool>,
+    member_count: usize,
+}
+
+/// Collects every natural loop in a reducible CFG from back edges in reverse postorder.
+fn find_natural_loops(blocks: &[Block], rpo: &[usize], rpo_idx: &[usize]) -> Vec<NaturalLoop> {
+    let block_count = blocks.len();
+    let mut found: Vec<NaturalLoop> = Vec::new();
+    for &src in rpo {
+        for dst in blocks[src].exit.successors() {
+            if rpo_idx[dst] > rpo_idx[src] {
                 continue;
             }
-            let k = match out.iter().position(|l| l.0 == h) {
-                Some(k) => k,
-                None => {
-                    let mut body = vec![false; n];
-                    body[h] = true;
-                    out.push((h, body));
-                    out.len() - 1
-                }
+            let pos = if let Some(existing) = found.iter().position(|lp| lp.entry_block == dst) {
+                existing
+            } else {
+                let mut members = vec![false; block_count];
+                members[dst] = true;
+                found.push(NaturalLoop {
+                    entry_block: dst,
+                    members,
+                    member_count: 1,
+                });
+                found.len() - 1
             };
-            let body = &mut out[k].1;
-            let mut stack = vec![q];
-            while let Some(x) = stack.pop() {
-                if body[x] || index[x] == usize::MAX {
+            let lp = &mut found[pos];
+            let mut worklist = vec![src];
+            while let Some(cur) = worklist.pop() {
+                if lp.members[cur] || rpo_idx[cur] == usize::MAX {
                     continue;
                 }
-                body[x] = true;
-                stack.extend(blocks[x].preds.iter().copied());
+                lp.members[cur] = true;
+                lp.member_count += 1;
+                worklist.extend(blocks[cur].preds.iter().copied());
             }
         }
     }
-    out
+    found
 }
 
-/// The way out of a loop for a lane that has no part in it: see [`ways`].
+/// Escape direction out of a natural loop for a wave that had no active lanes at an
+/// earlier stripped `s_cbranch_execz` ([`ways`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Way {
-    /// The successor to take.
-    pub to: usize,
-    /// The header of the innermost loop around the block.
-    pub header: usize,
-    /// The branch tests a lane mask and this is not the way of a lane outside the mask:
-    /// the only way out of the loop lies behind code for lanes in the mask (a loop kept
-    /// going while "no lane has found its end", whose exit test comes after the body).
-    pub against: bool,
+pub(crate) struct BranchWay {
+    // loop escape route
+    /// Target successor block leading out of the loop.
+    pub to: usize, // chosen loop-exit successor
+    /// Header block of the innermost enclosing loop.
+    pub header: usize, // innermost enclosing loop header
+    /// Set when a lane-mask branch only escapes the loop along the active-lane edge.
+    pub against: bool, // true when exiting opposite the empty-mask side
 }
 
-/// Per block closed by a conditional branch inside a loop: the successor a lane takes that
-/// was out of EXEC at a branch a stripped form left out ([`left`]), whatever the branch
-/// tests - so that it leaves every loop of the region at the loop's next test, having run
-/// none of its body twice. Distances count blocks along edges that go on (a back edge
-/// never leads out):
-/// - a test of a lane mask (`execz`, `vccz`, ...): the way of a lane outside the mask, if
-///   that leads out of the loop; the other one if only that does ([`Way::against`]);
-/// - any other test (a scalar's; SCC of a mask operation): the way from which the loop's
-///   end is nearer.
-///
-/// `None` where neither way leads out without a back edge or both are as long (the lane
-/// may take either: it does nothing on the way), or the block is in no loop.
-pub(crate) fn ways(p: &Program) -> Vec<Option<Way>> {
-    let n = p.blocks.len();
-    let all = loops(&p.blocks);
-    let order = reverse_postorder(&p.blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
+/// Computes, for each conditional branch inside a loop, the successor an empty wave must
+/// follow to exit every loop behind a stripped [`left`] branch without repeating a back edge.
+pub(crate) fn ways(program: &Program) -> Vec<Option<BranchWay>> {
+    let block_count = program.blocks.len();
+    let rpo = reverse_postorder(&program.blocks);
+    let mut rpo_idx = vec![usize::MAX; block_count];
+    for (pos, &blk) in rpo.iter().enumerate() {
+        rpo_idx[blk] = pos;
     }
-    let size = |l: &(usize, Vec<bool>)| l.1.iter().filter(|&&x| x).count();
-    // per block: its innermost loop
-    let inner: Vec<Option<usize>> =
-        (0..n).map(|b| (0..all.len()).filter(|&l| all[l].1[b]).min_by_key(|&l| size(&all[l]))).collect();
-    const NEVER: usize = usize::MAX;
-    let mut out = vec![None; n];
-    for (l, (header, body)) in all.iter().enumerate() {
-        // blocks to the nearest block outside the loop, along edges that go on
-        let mut far = vec![NEVER; n];
-        let step = |far: &[usize], from: usize, to: usize| {
-            if !body[to] {
+    let nat_loops = find_natural_loops(&program.blocks, &rpo, &rpo_idx);
+    // Map each block to its tightest enclosing loop (first minimum breaks ties deterministically).
+    let mut innermost: Vec<Option<usize>> = vec![None; block_count];
+    for (blk, slot) in innermost.iter_mut().enumerate() {
+        *slot = nat_loops
+            .iter()
+            .enumerate()
+            .filter(|(_, lp)| lp.members[blk])
+            .min_by_key(|(_, lp)| lp.member_count)
+            .map(|(id, _)| id);
+    }
+
+    const INF_DIST: usize = usize::MAX;
+    let mut escape_map = vec![None; block_count];
+    for (loop_id, lp) in nat_loops.iter().enumerate() {
+        let mut exit_dist = vec![INF_DIST; block_count];
+        let edge_dist = |dist: &[usize], src: usize, dst: usize| -> usize {
+            if !lp.members[dst] {
                 0
-            } else if index[to] <= index[from] {
-                NEVER
+            } else if rpo_idx[dst] <= rpo_idx[src] {
+                INF_DIST
             } else {
-                far[to]
+                dist[dst]
             }
         };
-        for &b in order.iter().rev().filter(|&&b| body[b]) {
-            let nearest = p.blocks[b].exit.successors().into_iter().map(|t| step(&far, b, t)).min();
-            far[b] = nearest.map_or(NEVER, |d| d.saturating_add(1));
+        for &blk in rpo.iter().rev() {
+            if !lp.members[blk] {
+                continue;
+            }
+            let best = program.blocks[blk]
+                .exit
+                .successors()
+                .map(|succ| edge_dist(&exit_dist, blk, succ))
+                .min();
+            exit_dist[blk] = best.map_or(INF_DIST, |hops| hops.saturating_add(1));
         }
-        for b in (0..n).filter(|&b| inner[b] == Some(l)) {
-            let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+
+        for blk in 0..block_count {
+            if innermost[blk] != Some(loop_id) {
+                continue;
+            }
+            let Exit::Branch { taken, not_taken } = program.blocks[blk].exit else {
                 continue;
             };
-            let (t, f) = (step(&far, b, taken), step(&far, b, not_taken));
-            let way = |to: usize, against: bool| Some(Way { to, header: *header, against });
-            // the way of a lane that is in no mask
-            let masked = match p.blocks[b].insts.last().map(Inst::name) {
-                Some("s_cbranch_execz" | "s_cbranch_vccz") => Some((taken, t, not_taken, f)),
-                Some("s_cbranch_execnz" | "s_cbranch_vccnz") => Some((not_taken, f, taken, t)),
+            let dist_taken = edge_dist(&exit_dist, blk, taken);
+            let dist_fall = edge_dist(&exit_dist, blk, not_taken);
+            let make_way = |dst: usize, inverted: bool| {
+                Some(BranchWay {
+                    to: dst,
+                    header: lp.entry_block,
+                    against: inverted,
+                })
+            };
+            let mask_polarity = match program.blocks[blk].insts.last().map(Inst::name) {
+                Some("s_cbranch_execz") | Some("s_cbranch_vccz") => {
+                    Some(((taken, dist_taken), (not_taken, dist_fall)))
+                }
+                Some("s_cbranch_execnz") | Some("s_cbranch_vccnz") => {
+                    Some(((not_taken, dist_fall), (taken, dist_taken)))
+                }
                 _ => None,
             };
-            out[b] = match masked {
-                Some((own, d, _, _)) if d != NEVER => way(own, false),
-                Some((_, _, other, d)) if d != NEVER => way(other, true),
+            escape_map[blk] = match mask_polarity {
+                Some(((empty_edge, d_empty), _)) if d_empty != INF_DIST => {
+                    make_way(empty_edge, false)
+                }
+                Some((_, (active_edge, d_active))) if d_active != INF_DIST => {
+                    make_way(active_edge, true)
+                }
                 Some(_) => None,
-                None => match t.cmp(&f) {
-                    std::cmp::Ordering::Less => way(taken, false),
-                    std::cmp::Ordering::Greater => way(not_taken, false),
-                    std::cmp::Ordering::Equal => None,
+                None => match dist_taken.cmp(&dist_fall) {
+                    Ordering::Less => make_way(taken, false),
+                    Ordering::Greater => make_way(not_taken, false),
+                    Ordering::Equal => None,
                 },
             };
         }
     }
-    out
+    escape_map
 }
 
-/// The branches a stripped form left out ([`left`], by the offset of the instruction) that
-/// must stay branches after all:
-/// - one whose region is not all behind it (some block of the region is reached by a way
-///   that does not pass the branch: the answer to "has the wave a lane left" taken at the
-///   branch would not be known there);
-/// - one whose region holds a loop a wave with no lane left could go round ([`ways`] sends
-///   it out of the region's loops at conditional branches; a way round a loop that passes
-///   none of those would be walked to the iteration limit).
-fn unfit(p: &Program) -> Vec<usize> {
-    let n = p.blocks.len();
-    let sites = left(p);
-    if sites.is_empty() {
+/// Identifies stripped [`left`] sites whose post-branch region either is not fully
+/// dominated by the stripped branch block or retains a cycle under empty-wave [`ways`]
+/// routing; returns their closing instruction offsets so [`strip_execz_branches`] restores them.
+fn reject_unsafe_stripped(program: &Program) -> Vec<usize> {
+    let block_count = program.blocks.len();
+    let stripped_sites = left(program);
+    if stripped_sites.is_empty() {
         return Vec::new();
     }
-    let order = reverse_postorder(&p.blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
+    let rpo = reverse_postorder(&program.blocks);
+    let mut rpo_idx = vec![usize::MAX; block_count];
+    for (pos, &blk) in rpo.iter().enumerate() {
+        rpo_idx[blk] = pos;
     }
-    let idom = idoms(&p.blocks, &order, &index);
-    let ways = ways(p);
-    let mut bad = Vec::new();
-    for site in &sites {
-        let behind = (0..n).filter(|&x| site.region[x]).all(|mut x| {
-            loop {
-                if x == site.block {
-                    return true;
+    let dom = idoms(&program.blocks, &rpo, &rpo_idx);
+    let escape_ways = ways(program);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit {
+        Unseen,
+        OnStack,
+        Finished,
+    }
+
+    let mut rejected = Vec::new();
+    for site in &stripped_sites {
+        let strictly_dominated = (0..block_count)
+            .filter(|&blk| site.region[blk])
+            .all(|mut cur| {
+                loop {
+                    if cur == site.block {
+                        return true;
+                    }
+                    let parent = dom[cur];
+                    if parent == cur || parent == usize::MAX {
+                        return false;
+                    }
+                    cur = parent;
                 }
-                if idom[x] == x || idom[x] == usize::MAX {
-                    return false;
-                }
-                x = idom[x];
-            }
-        });
-        // the ways a wave with no lane left may go, inside the region: no cycle
-        let next = |x: usize| -> Vec<usize> {
-            let all = match ways[x] {
-                Some(w) if site.region[w.header] => Successors::one(w.to),
-                _ => p.blocks[x].exit.successors(),
-            };
-            all.into_iter().filter(|&t| site.region[t]).collect()
-        };
-        // (0 new, 1 on the stack, 2 done)
-        let mut state = vec![0u8; n];
-        let mut round = false;
-        for start in (0..n).filter(|&x| site.region[x]) {
-            if state[start] != 0 {
+            });
+
+        let mut marks = vec![Visit::Unseen; block_count];
+        let mut has_cycle = false;
+        for entry in 0..block_count {
+            if !site.region[entry] || marks[entry] != Visit::Unseen {
                 continue;
             }
-            let mut stack = vec![(start, 0usize)];
-            state[start] = 1;
-            while let Some(top) = stack.last_mut() {
-                let (x, k) = *top;
-                top.1 += 1;
-                match next(x).get(k) {
-                    Some(&t) if state[t] == 1 => round = true,
-                    Some(&t) if state[t] == 0 => {
-                        state[t] = 1;
-                        stack.push((t, 0));
+            let mut frames: Vec<(usize, usize)> = vec![(entry, 0)];
+            marks[entry] = Visit::OnStack;
+            while let Some(frame) = frames.last_mut() {
+                let (node, edge_idx) = *frame;
+                frame.1 += 1;
+                let outgoing = match escape_ways[node] {
+                    Some(way) if site.region[way.header] => BlockSuccessors::single(way.to),
+                    _ => program.blocks[node].exit.successors(),
+                };
+                let next_in_region = outgoing.filter(|&succ| site.region[succ]).nth(edge_idx);
+                match next_in_region {
+                    Some(succ) if marks[succ] == Visit::OnStack => {
+                        has_cycle = true;
+                    }
+                    Some(succ) if marks[succ] == Visit::Unseen => {
+                        marks[succ] = Visit::OnStack;
+                        frames.push((succ, 0));
                     }
                     Some(_) => {}
                     None => {
-                        state[x] = 2;
-                        stack.pop();
+                        marks[node] = Visit::Finished;
+                        frames.pop();
                     }
                 }
             }
         }
-        if (!behind || round)
-            && let Some(mark) = p.blocks[site.block].insts.last()
+
+        if (!strictly_dominated || has_cycle)
+            && let Some(sentinel) = program.blocks[site.block].insts.last()
         {
-            bad.push(mark.machine.offset);
+            rejected.push(sentinel.machine.offset);
         }
     }
-    bad
+    rejected
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -965,10 +1101,10 @@ fn unfit(p: &Program) -> Vec<usize> {
 /// The console takes such a branch only when no lane of the wave is left,
 /// and then its scalar code does not run: a branch is kept if the code
 /// after it could see that (a scalar register or SCC that the region
-/// changes and the join merges with the value from before; EXEC aside,
-/// which is empty either way). What the region itself would do on such a
-/// wave's registers is kept from happening as for the early-outs: the
-/// instruction stays as the mark ([`left`]). `None` if nothing changes.
+/// changes and the join merges with the value from before; EXEC aside
+/// (empty on both paths). Preserved sentinel instructions ([`left`]) allow
+/// lowering to guard empty waves through the skipped body. Returns `None` if
+/// no branch is stripped.
 ///
 /// `deep` looks closer at what the code after the branch can see. A scalar the region moves
 /// away and back (the compiler parks scalars in VGPR lanes around a branch and takes them
@@ -981,7 +1117,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+            && p.blocks[b]
+                .insts
+                .iter()
+                .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1005,7 +1144,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for inst in &block.insts {
             if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
                 && inst.reads.len() == inst.writes.len()
-                && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                && inst
+                    .reads
+                    .iter()
+                    .chain(&inst.writes)
+                    .all(|r| matches!(r.0, Reg::S(_)))
             {
                 copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
             }
@@ -1058,7 +1201,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return false;
         };
         let mut facts: Facts = Default::default();
-        facts.0.extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
+        facts
+            .0
+            .extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
         if facts.0.is_empty() {
             return false;
         }
@@ -1073,8 +1218,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     None => (phi.value, false, None),
                 })
                 .collect();
-            let set = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
-                if empty {
+            let set = |facts: &mut Facts, v: Value, is_empty: bool, scc: Option<bool>| {
+                if is_empty {
                     facts.0.insert(v);
                 } else {
                     facts.0.remove(&v);
@@ -1098,13 +1243,18 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 let mut scc = None;
                 if matches!(name, "s_mov_b32" | "s_mov_b64")
                     && inst.reads.len() == inst.writes.len()
-                    && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                    && inst
+                        .reads
+                        .iter()
+                        .chain(&inst.writes)
+                        .all(|r| matches!(r.0, Reg::S(_)))
                 {
                     for (e, r) in empty.iter_mut().zip(&inst.reads) {
                         *e = facts.0.contains(&r.1);
                     }
                 } else if none && name.contains("saveexec") {
-                    let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                    let narrows =
+                        name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
                     for (e, w) in empty.iter_mut().zip(&inst.writes) {
                         *e = match w.0 {
                             Reg::S(_) if exec(w) => narrows,
@@ -1129,17 +1279,25 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                         "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
                         "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
                         "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
-                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
-                            .read(Reg::Scc)
-                            .and_then(|v| facts.1.get(&v))
-                            .map(|&s| if s == (name == "s_cbranch_scc1") { taken } else { not_taken }),
+                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                            last.read(Reg::Scc).and_then(|v| facts.1.get(&v)).map(|&s| {
+                                if s == (name == "s_cbranch_scc1") {
+                                    taken
+                                } else {
+                                    not_taken
+                                }
+                            })
+                        }
                         _ => None,
                     });
                     match decided {
                         Some(t) => (true, on(t, facts).into_iter().collect()),
                         None => (
                             false,
-                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
+                            on(taken, facts.clone())
+                                .into_iter()
+                                .chain(on(not_taken, facts))
+                                .collect(),
                         ),
                     }
                 }
@@ -1205,12 +1363,16 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             false
         };
-        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
-            p.blocks[x]
-                .insts
-                .iter()
-                .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
-        });
+        let reads_lanes = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| inside[idx])
+            .any(|(_, blk)| {
+                blk.insts.iter().any(|i| {
+                    i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane")
+                })
+            });
         let start: State = (first, b, facts);
         decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
     };
@@ -1249,9 +1411,19 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             if !scalar || deep && !live.contains(&phi.value) {
                 continue;
             }
-            let before: Vec<Value> =
-                join.preds.iter().zip(&phi.args).filter(|(q, _)| **q == b).map(|(_, a)| root(*a)).collect();
-            let within = join.preds.iter().zip(&phi.args).filter(|(q, _)| inside[**q]).map(|(_, a)| root(*a));
+            let before: Vec<Value> = join
+                .preds
+                .iter()
+                .zip(&phi.args)
+                .filter(|(q, _)| **q == b)
+                .map(|(_, a)| root(*a))
+                .collect();
+            let within = join
+                .preds
+                .iter()
+                .zip(&phi.args)
+                .filter(|(q, _)| inside[**q])
+                .map(|(_, a)| root(*a));
             if within.into_iter().any(|a| !before.contains(&a)) {
                 return None;
             }
@@ -1267,68 +1439,80 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
-    let which = (0..n)
-        .filter(|&b| {
-            let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+    let candidates: Vec<usize> = (0..n)
+        .filter(|&blk_idx| {
+            let Exit::Branch { taken, not_taken } = p.blocks[blk_idx].exit else {
                 return false;
             };
-            p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
-                && (ends(taken) || skipped(b, taken, not_taken).is_some())
+            let is_execz = p.blocks[blk_idx]
+                .insts
+                .last()
+                .is_some_and(|ins| ins.name() == "s_cbranch_execz");
+            is_execz && (ends(taken) || skipped(blk_idx, taken, not_taken).is_some())
         })
         .collect();
-    strip(p, which)
+    strip_execz_branches(p, candidates)
 }
 
-/// An `s_cbranch_execz` that [`without_early_outs`] or [`without_skips`] left out: the
-/// instruction is still the last of its block, which now only goes on.
+/// Metadata for an `s_cbranch_execz` removed by [`without_early_outs`] or [`without_skips`],
+/// whose closing instruction remains in place while the block unconditionally falls through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Left {
-    /// The block the branch closed.
-    pub block: usize,
-    /// The blocks the console runs only when some lane of the wave is left at the branch:
-    /// what is reachable from the block without passing the branch's target.
-    pub region: Vec<bool>,
-    /// The branch went to the end of the program (an early-out); else to where the region
-    /// ends up anyway (a skip).
-    pub ends: bool,
-    /// The block the branch went to.
-    pub to: Option<usize>,
+    // stripped execz site
+    /// Block index owning the stripped branch sentinel.
+    pub block: usize, // sentinel block index
+    /// Membership mask of blocks strictly behind the branch up to its original target.
+    pub region: Vec<bool>, // skipped or guarded CFG region
+    /// True when the stripped branch originally targeted an `Exit::End` block.
+    pub ends: bool, // early-out vs. rejoin skip
+    /// First block matching the branch's original byte target, if present.
+    pub to: Option<usize>, // target block index
 }
 
-/// The branches a stripped form of the program left out ([`Left`]), in block order. A block
-/// that ends in `s_cbranch_execz` and only goes on is such a branch: [`build`] gives every
-/// conditional branch two ways out.
-pub(crate) fn left(p: &Program) -> Vec<Left> {
-    let n = p.blocks.len();
-    let mut out = Vec::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        let (Exit::Jump(first), Some(last)) = (block.exit, block.insts.last()) else {
+/// Scans `program` in block order for blocks ending in a sentinel `s_cbranch_execz` whose
+/// exit was rewritten to an unconditional fallthrough jump.
+pub(crate) fn left(program: &Program) -> Vec<Left> {
+    let block_count = program.blocks.len();
+    let mut found_sites = Vec::new();
+    for (blk_idx, blk) in program.blocks.iter().enumerate() {
+        let Exit::Jump(fallthrough) = blk.exit else {
             continue;
         };
-        if last.name() != "s_cbranch_execz" {
+        let Some(sentinel) = blk.insts.last() else {
+            continue;
+        };
+        if sentinel.name() != "s_cbranch_execz" {
             continue;
         }
-        let next = last.machine.offset as i64 + 4 * last.machine.words.len() as i64;
-        let target = next + 4 * i64::from(last.machine.words[0] as u16 as i16);
-        let at_target = |x: usize| p.blocks[x].offset as i64 == target;
-        let mut region = vec![false; n];
-        let mut stack = vec![first];
-        while let Some(x) = stack.pop() {
-            if at_target(x) || region[x] {
+        let next_pc = sentinel.machine.offset as i64 + (sentinel.machine.words.len() as i64) * 4;
+        let disp = i64::from(sentinel.machine.words[0] as u16 as i16) * 4;
+        let target_pc = next_pc + disp;
+        let matches_target = |idx: usize| program.blocks[idx].offset as i64 == target_pc;
+
+        let mut region = vec![false; block_count];
+        let mut worklist = vec![fallthrough];
+        while let Some(cur) = worklist.pop() {
+            if matches_target(cur) || region[cur] {
                 continue;
             }
-            region[x] = true;
-            stack.extend(p.blocks[x].exit.successors());
+            region[cur] = true;
+            worklist.extend(program.blocks[cur].exit.successors());
         }
-        let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
-        let to = (0..n).find(|&x| at_target(x));
-        out.push(Left { block: b, region, ends, to });
+        let ends = (0..block_count)
+            .any(|idx| matches_target(idx) && program.blocks[idx].exit == Exit::End);
+        let to = (0..block_count).find(|&idx| matches_target(idx));
+        found_sites.push(Left {
+            block: blk_idx,
+            region,
+            ends,
+            to,
+        });
     }
-    out
+    found_sites
 }
 
-/// Placeholder before renaming.
-pub(crate) const NONE: Value = Value(u32::MAX);
+/// Sentinel SSA value used before register renaming assigns real IDs.
+pub(crate) const NONE: Value = Value(!0u32);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
 const REGS: usize = 256 + 1 + 256;
 type RegSet = [u64; REGS.div_ceil(64)];
@@ -1557,12 +1741,16 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let succs = blocks[b].exit.successors();
-            let next: &[usize] = if forward { &succs } else { &blocks[b].preds };
-            for &n in next {
-                if inside[n] && !seen[n] {
-                    seen[n] = true;
-                    stack.push(n);
+            let out_edges = blocks[b].exit.successors();
+            let neighbors: &[usize] = if forward {
+                &out_edges
+            } else {
+                &blocks[b].preds
+            };
+            for &nbr in neighbors {
+                if inside[nbr] && !seen[nbr] {
+                    seen[nbr] = true;
+                    stack.push(nbr);
                 }
             }
         }
@@ -1719,14 +1907,20 @@ type Effects = (Vec<Reg>, Vec<Reg>);
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
-    let lanes = 1 + u8::from(p.wave64);
-    if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
-        return s.operand_reads(lanes);
+    let lane_words = 1 + u8::from(p.wave64);
+    if let Some(synth) = crate::emit::sites::Synthetic::of(&inst.machine) {
+        return synth.operand_reads(lane_words);
     }
-    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
-        .ok()
-        .flatten()
-        .map_or_else(Vec::new, |e| e.0)
+    effects(
+        &inst.machine,
+        &inst.fields,
+        inst.name(),
+        lane_words,
+        p.vgprs,
+    )
+    .ok()
+    .flatten()
+    .map_or_else(Vec::new, |e| e.0)
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if

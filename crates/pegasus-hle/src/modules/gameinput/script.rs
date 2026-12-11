@@ -1,341 +1,643 @@
-//! Scripted gamepad input, `PEGASUS_INPUT_SCRIPT=<path>`: timed steps that
-//! press host pad slot 0's buttons, sticks and triggers, for runs nobody
-//! plays. Slot 0 is then always connected: the script's state on top of the
-//! host pad there (buttons added, a stick or trigger the script sets taking
-//! its value), or the script's alone with none there. The steps run in the
-//! poll thread, so a reading is made per change of the merged state.
+//! Deterministic scripted gamepad playback for automated PegasusVI runs.
 //!
-//! One step a line, `#` starts a comment:
+//! Configured via `PEGASUS_INPUT_SCRIPT=<path>`. When loaded, host pad slot 0
+//! is guaranteed connected and overlays timed or frame-indexed script actions
+//! onto whatever physical pad (if any) occupies slot 0.
 //!
-//! ```text
-//! <when> <what>
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
-//! <what>: press <button> [<ms>]   down, held <ms> (150), up
-//!         down <button> | up <button>
-//!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
-//!                                 next; 0 0 hands it back to the host
-//!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
-//! ```
+//! Script grammar (one directive per line, `#` starts a comment):
+//! - `<seconds>s` or `f<frame>` specifies when the directive fires.
+//! - `press <button> [<ms>]`: press and release after `<ms>` (default 150 ms).
+//! - `down <button>` / `up <button>`: latch or release a button bit.
+//! - `stick <l|r> <x> <y>`: override stick axes in `[-1.0, 1.0]` (`0 0` restores host).
+//! - `trigger <l|r> <v>`: override trigger in `[0.0, 1.0]` (`0` restores host).
 //!
-//! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
-//! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
-//! once, at the first poll at or after its moment; steps due at the same
-//! poll happen in file order. A bad line refuses the whole script.
+//! Directives that come due at the same poll run in file order.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, Source, UP, VIEW, X, Y,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, RumbleSink, Source, UP, VIEW, X, Y,
 };
 
-const BUTTONS: [(&str, u32); 14] = [
-    ("A", A),
-    ("B", B),
-    ("X", X),
-    ("Y", Y),
-    ("MENU", MENU),
-    ("VIEW", VIEW),
-    ("UP", UP),
-    ("DOWN", DOWN),
-    ("LEFT", LEFT),
-    ("RIGHT", RIGHT),
-    ("LEFT_SHOULDER", LEFT_SHOULDER),
-    ("RIGHT_SHOULDER", RIGHT_SHOULDER),
-    ("LEFT_STICK", LEFT_STICK),
-    ("RIGHT_STICK", RIGHT_STICK),
-];
+const DEFAULT_PULSE_MS: u64 = 150;
+const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
 
-const PRESS: Duration = Duration::from_millis(150);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandSide {
+    Left,
+    Right,
+}
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum When {
-    Seconds(Duration),
-    Frame(u64),
+impl HandSide {
+    fn from_token(token: &str) -> Result<Self, String> {
+        match token.as_bytes() {
+            [b'l' | b'L'] => Ok(Self::Left),
+            [b'r' | b'R'] => Ok(Self::Right),
+            _ => Err(format!("invalid side `{token}` (expected `l` or `r`)")),
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Left => "l",
+            Self::Right => "r",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerPoint {
+    AtElapsed(Duration),
+    AtFrame(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum What {
-    Press(u32, Duration),
-    Down(u32),
-    Up(u32),
-    /// Left (0) or right (1), x, y.
-    Stick(usize, f32, f32),
-    Trigger(usize, f32),
+enum ScriptAction {
+    Pulse { mask: u32, hold: Duration },
+    Hold(u32),
+    Release(u32),
+    Stick { side: HandSide, x: f32, y: f32 },
+    Trigger { side: HandSide, value: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Step {
-    when: When,
-    what: What,
+struct ScriptEntry {
+    trigger: TriggerPoint,
+    action: ScriptAction,
 }
 
-fn button_name(bit: u32) -> &'static str {
-    BUTTONS.iter().find(|b| b.1 == bit).map_or("?", |b| b.0)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptParseError {
+    line: usize,
+    reason: String,
 }
 
-fn side_name(side: usize) -> &'static str {
-    if side == 0 { "l" } else { "r" }
+impl fmt::Display for ScriptParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.reason)
+    }
 }
 
-impl fmt::Display for What {
+fn resolve_button_mask(token: &str) -> Result<u32, String> {
+    match token.to_ascii_uppercase().as_str() {
+        "A" => Ok(A),
+        "B" => Ok(B),
+        "X" => Ok(X),
+        "Y" => Ok(Y),
+        "MENU" => Ok(MENU),
+        "VIEW" => Ok(VIEW),
+        "UP" => Ok(UP),
+        "DOWN" => Ok(DOWN),
+        "LEFT" => Ok(LEFT),
+        "RIGHT" => Ok(RIGHT),
+        "LEFT_SHOULDER" => Ok(LEFT_SHOULDER),
+        "RIGHT_SHOULDER" => Ok(RIGHT_SHOULDER),
+        "LEFT_STICK" => Ok(LEFT_STICK),
+        "RIGHT_STICK" => Ok(RIGHT_STICK),
+        _ => Err(format!("unrecognized gamepad button `{token}`")),
+    }
+}
+
+fn format_button_mask(mask: u32) -> &'static str {
+    match mask {
+        A => "A",
+        B => "B",
+        X => "X",
+        Y => "Y",
+        MENU => "MENU",
+        VIEW => "VIEW",
+        UP => "UP",
+        DOWN => "DOWN",
+        LEFT => "LEFT",
+        RIGHT => "RIGHT",
+        LEFT_SHOULDER => "LEFT_SHOULDER",
+        RIGHT_SHOULDER => "RIGHT_SHOULDER",
+        LEFT_STICK => "LEFT_STICK",
+        RIGHT_STICK => "RIGHT_STICK",
+        _ => "UNKNOWN",
+    }
+}
+
+impl fmt::Display for ScriptAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            What::Press(b, held) => write!(f, "press {} {} ms", button_name(b), held.as_millis()),
-            What::Down(b) => write!(f, "down {}", button_name(b)),
-            What::Up(b) => write!(f, "up {}", button_name(b)),
-            What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
-            What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            Self::Pulse { mask, hold } => {
+                write!(
+                    f,
+                    "press {} ({} ms)",
+                    format_button_mask(mask),
+                    hold.as_millis()
+                )
+            }
+            Self::Hold(mask) => write!(f, "down {}", format_button_mask(mask)),
+            Self::Release(mask) => write!(f, "up {}", format_button_mask(mask)),
+            Self::Stick { side, x, y } => write!(f, "stick {} {x} {y}", side.tag()),
+            Self::Trigger { side, value } => write!(f, "trigger {} {value}", side.tag()),
         }
     }
 }
 
-fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
-        frame
-            .parse()
-            .map(When::Frame)
-            .map_err(|_| format!("bad frame `{word}`"))
-    } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
-            .parse::<f64>()
+fn parse_trigger_token(token: &str) -> Result<TriggerPoint, String> {
+    if let Some(frame_str) = token.strip_prefix('f') {
+        let frame =
+            str::parse::<u64>(frame_str).map_err(|_| format!("invalid frame index `{token}`"))?;
+        return Ok(TriggerPoint::AtFrame(frame));
+    }
+    if let Some(secs_str) = token.strip_suffix('s') {
+        let secs = str::parse::<f64>(secs_str)
             .ok()
-            .filter(|s| *s >= 0.0)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
-            .ok_or_else(|| format!("bad time `{word}`"))
-    } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .and_then(|v| Duration::try_from_secs_f64(v).ok())
+            .ok_or_else(|| format!("invalid timestamp `{token}`"))?;
+        return Ok(TriggerPoint::AtElapsed(secs));
     }
+    Err(format!(
+        "invalid trigger `{token}` (expected `<sec>s` or `f<frame>`)"
+    ))
 }
 
-fn button(word: &str) -> Result<u32, String> {
-    BUTTONS
-        .iter()
-        .find(|b| b.0.eq_ignore_ascii_case(word))
-        .map(|b| b.1)
-        .ok_or_else(|| format!("unknown button `{word}`"))
-}
-
-fn side(word: &str) -> Result<usize, String> {
-    match word {
-        "l" | "L" => Ok(0),
-        "r" | "R" => Ok(1),
-        _ => Err(format!("`{word}` is neither l nor r")),
-    }
-}
-
-fn level(word: &str, low: f32) -> Result<f32, String> {
-    word.parse::<f32>()
+fn parse_bounded_axis(token: &str, min_val: f32) -> Result<f32, String> {
+    token
+        .parse::<f32>()
         .ok()
-        .filter(|v| (low..=1.0).contains(v))
-        .ok_or_else(|| format!("`{word}` is not a number from {low} to 1"))
+        .filter(|v| v.is_finite() && *v >= min_val && *v <= 1.0)
+        .ok_or_else(|| format!("axis value `{token}` outside [{min_val}, 1.0]"))
 }
 
-fn what(words: &[&str]) -> Result<What, String> {
-    Ok(match words {
-        ["press", b] => What::Press(button(b)?, PRESS),
-        ["press", b, ms] => {
-            let ms = ms
-                .parse::<u64>()
+fn parse_action_tokens(tokens: &[&str]) -> Result<ScriptAction, String> {
+    match tokens {
+        ["press", btn] => Ok(ScriptAction::Pulse {
+            mask: resolve_button_mask(btn)?,
+            hold: Duration::from_millis(DEFAULT_PULSE_MS),
+        }),
+        ["press", btn, duration_ms] => {
+            let ms = str::parse::<u64>(duration_ms)
                 .ok()
-                .filter(|&ms| ms > 0)
-                .ok_or_else(|| format!("`{ms}` is no hold in milliseconds"))?;
-            What::Press(button(b)?, Duration::from_millis(ms))
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid hold duration `{duration_ms}` ms"))?;
+            Ok(ScriptAction::Pulse {
+                mask: resolve_button_mask(btn)?,
+                hold: Duration::from_millis(ms),
+            })
         }
-        ["down", b] => What::Down(button(b)?),
-        ["up", b] => What::Up(button(b)?),
-        ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
-        ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["down", btn] => Ok(ScriptAction::Hold(resolve_button_mask(btn)?)),
+        ["up", btn] => Ok(ScriptAction::Release(resolve_button_mask(btn)?)),
+        ["stick", side, x, y] => Ok(ScriptAction::Stick {
+            side: HandSide::from_token(side)?,
+            x: parse_bounded_axis(x, -1.0)?,
+            y: parse_bounded_axis(y, -1.0)?,
+        }),
+        ["trigger", side, val] => Ok(ScriptAction::Trigger {
+            side: HandSide::from_token(side)?,
+            value: parse_bounded_axis(val, 0.0)?,
+        }),
+        _ => Err("unknown directive (supported: press, down, up, stick, trigger)".to_owned()),
+    }
+}
+
+fn parse_script(content: &str) -> Result<Vec<ScriptEntry>, ScriptParseError> {
+    let mut entries = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let stripped = raw_line.split('#').next().unwrap_or("");
+        let mut iter = stripped.split_whitespace();
+        let Some(head) = iter.next() else {
+            continue;
+        };
+        let tail: Vec<&str> = iter.collect();
+        let line = idx + 1;
+        let trigger =
+            parse_trigger_token(head).map_err(|reason| ScriptParseError { line, reason })?;
+        let action =
+            parse_action_tokens(&tail).map_err(|reason| ScriptParseError { line, reason })?;
+        entries.push(ScriptEntry { trigger, action });
+    }
+    Ok(entries)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActivePulse {
+    release_at: Instant,
+    mask: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OverlayPad {
+    held_buttons: u32,
+    left_stick: Option<(f32, f32)>,
+    right_stick: Option<(f32, f32)>,
+    left_trigger: Option<f32>,
+    right_trigger: Option<f32>,
+}
+
+impl OverlayPad {
+    fn compose(&self, host: PadState) -> PadState {
+        let (lx, ly) = self.left_stick.unwrap_or((host.left_x, host.left_y));
+        let (rx, ry) = self.right_stick.unwrap_or((host.right_x, host.right_y));
+        PadState {
+            buttons: host.buttons | self.held_buttons,
+            left_trigger: self.left_trigger.unwrap_or(host.left_trigger),
+            right_trigger: self.right_trigger.unwrap_or(host.right_trigger),
+            left_x: lx,
+            left_y: ly,
+            right_x: rx,
+            right_y: ry,
+        }
+    }
+}
+
+/// Zero-allocation dual-queue scheduler separating wall-clock directives from
+/// frame-indexed directives while preserving exact file order on ties.
+struct ScriptTimeline {
+    origin: Instant,
+    timed_queue: VecDeque<(Duration, usize, ScriptAction)>,
+    frame_queue: VecDeque<(u64, usize, ScriptAction)>,
+    pulses: Vec<ActivePulse>,
+    overlay: OverlayPad,
+}
+
+impl ScriptTimeline {
+    fn new(origin: Instant, entries: Vec<ScriptEntry>) -> Self {
+        let mut timed = Vec::new();
+        let mut framed = Vec::new();
+        for (seq, entry) in entries.into_iter().enumerate() {
+            match entry.trigger {
+                TriggerPoint::AtElapsed(at) => timed.push((at, seq, entry.action)),
+                TriggerPoint::AtFrame(frame) => framed.push((frame, seq, entry.action)),
+            }
+        }
+        timed.sort_by_key(|&(at, seq, _)| (at, seq));
+        framed.sort_by_key(|&(frame, seq, _)| (frame, seq));
+        Self {
+            origin,
+            timed_queue: timed.into(),
+            frame_queue: framed.into(),
+            pulses: Vec::new(),
+            overlay: OverlayPad::default(),
+        }
+    }
+
+    fn advance_at(&mut self, now: Instant, current_frame: u64) {
+        // Release expired pulses before firing newly due directives so a pulse
+        // triggered during this tick always survives at least one reading.
+        let held = &mut self.overlay.held_buttons;
+        self.pulses.retain(|pulse| {
+            if pulse.release_at <= now {
+                *held &= !pulse.mask;
+                false
+            } else {
+                true
+            }
+        });
+
+        let elapsed = now.saturating_duration_since(self.origin);
+        // Every directive that has come due by this poll runs in file order,
+        // whatever its timestamp or frame: both queues are sorted by their own
+        // key, so their due entries are prefixes, merged here by line.
+        let mut due: Vec<(usize, ScriptAction)> = Vec::new();
+        while let Some(&(at, _, _)) = self.timed_queue.front() {
+            if elapsed < at {
+                break;
+            }
+            if let Some((_, seq, action)) = self.timed_queue.pop_front() {
+                due.push((seq, action));
+            }
+        }
+        while let Some(&(frame, _, _)) = self.frame_queue.front() {
+            if current_frame < frame {
+                break;
+            }
+            if let Some((_, seq, action)) = self.frame_queue.pop_front() {
+                due.push((seq, action));
+            }
+        }
+        due.sort_unstable_by_key(|&(seq, _)| seq);
+        for (_, action) in due {
+            tracing::debug!(
+                frame = current_frame,
+                elapsed_s = format_args!("{:.2}", elapsed.as_secs_f64()),
+                %action,
+                "scripted input: executing directive"
+            );
+            self.apply_action(action, now);
+        }
+    }
+
+    fn apply_action(&mut self, action: ScriptAction, now: Instant) {
+        match action {
+            ScriptAction::Pulse { mask, hold } => {
+                self.overlay.held_buttons |= mask;
+                self.pulses.push(ActivePulse {
+                    release_at: now + hold,
+                    mask,
+                });
+            }
+            ScriptAction::Hold(mask) => {
+                self.overlay.held_buttons |= mask;
+            }
+            ScriptAction::Release(mask) => {
+                self.overlay.held_buttons &= !mask;
+            }
+            ScriptAction::Stick { side, x, y } => {
+                let target = if x == 0.0 && y == 0.0 {
+                    None
+                } else {
+                    Some((x, y))
+                };
+                match side {
+                    HandSide::Left => self.overlay.left_stick = target,
+                    HandSide::Right => self.overlay.right_stick = target,
+                }
+            }
+            ScriptAction::Trigger { side, value } => {
+                let target = if value == 0.0 { None } else { Some(value) };
+                match side {
+                    HandSide::Left => self.overlay.left_trigger = target,
+                    HandSide::Right => self.overlay.right_trigger = target,
+                }
+            }
+        }
+    }
+
+    fn compose(&self, host: PadState) -> PadState {
+        self.overlay.compose(host)
+    }
+}
+
+struct ScriptSource {
+    inner: Box<dyn Source>,
+    timeline: ScriptTimeline,
+}
+
+impl Source for ScriptSource {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let physical = self.inner.pad(slot);
+        if slot == 0 {
+            self.timeline
+                .advance_at(Instant::now(), pegasus_gpu::frame::frame_index());
+            Some(self.timeline.compose(physical.unwrap_or_default()))
+        } else {
+            physical
+        }
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        self.inner.keys()
+    }
+
+    fn create_rumble_sink(&self) -> RumbleSink {
+        self.inner.create_rumble_sink()
+    }
+}
+
+#[cfg(windows)]
+fn resolve_process_origin() -> Instant {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle; all four FILETIME pointers are valid.
+    let succeeded = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) != 0
+    };
+    let anchor = Instant::now();
+    if !succeeded {
+        tracing::warn!("scripted input: GetProcessTimes failed; anchoring script clock to now");
+        return anchor;
+    }
+
+    let ticks_100ns =
+        (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    if ticks_100ns == 0 {
+        tracing::warn!("scripted input: zero creation FILETIME; anchoring script clock to now");
+        return anchor;
+    }
+    let created_since_1601 = Duration::from_nanos(ticks_100ns.saturating_mul(100));
+    let unix_elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let wall_since_1601 =
+        unix_elapsed.saturating_add(Duration::from_secs(WINDOWS_TO_UNIX_EPOCH_SECS));
+
+    match wall_since_1601
+        .checked_sub(created_since_1601)
+        .and_then(|age| anchor.checked_sub(age))
+    {
+        Some(origin) => origin,
+        None => {
+            tracing::warn!("scripted input: clock skew computing process age; anchoring to now");
+            anchor
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_process_origin() -> Instant {
+    Instant::now()
+}
+
+/// Wraps `inner` with scripted playback on slot 0 when `PEGASUS_INPUT_SCRIPT`
+/// points to a valid script file; returns `inner` unchanged otherwise.
+pub(super) fn attach(inner: Box<dyn Source>) -> Box<dyn Source> {
+    let Some(raw_path) =
+        pegasus_core::env::var_os("PEGASUS_INPUT_SCRIPT").filter(|v| !v.is_empty())
+    else {
+        return inner;
+    };
+    let script_path = PathBuf::from(raw_path);
+    let content = match std::fs::read_to_string(&script_path) {
+        Ok(raw_script) => raw_script,
+        Err(err) => {
+            tracing::warn!(
+                path = %script_path.display(),
+                error = %err,
+                "scripted input: unable to read script file; running live input only"
+            );
+            return inner;
+        }
+    };
+    let entries = match parse_script(&content) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(
+                path = %script_path.display(),
+                %err,
+                "scripted input: rejected malformed script; running live input only"
+            );
+            return inner;
+        }
+    };
+    let origin = resolve_process_origin();
+    tracing::info!(
+        path = %script_path.display(),
+        directives = entries.len(),
+        process_age_s = format_args!("{:.1}", origin.elapsed().as_secs_f64()),
+        "scripted input: active on host pad slot 0"
+    );
+    Box::new(ScriptSource {
+        inner,
+        timeline: ScriptTimeline::new(origin, entries),
     })
 }
 
-/// The steps of a script, or the first bad line (from 1) and what is wrong.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
-    let mut steps = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or_default();
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let Some((first, rest)) = words.split_first() else {
-            continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directives_due_at_one_poll_run_in_file_order() {
+        // Expected values from the scripted input before the rewrite.
+        let poll_once = |text: &str, age: Duration, frame: u64| {
+            let now = Instant::now();
+            let mut timeline = ScriptTimeline::new(now - age, parse_script(text).unwrap());
+            timeline.advance_at(now, frame);
+            timeline.compose(PadState::default())
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
-        steps.push(step.map_err(|e| (i + 1, e))?);
+        // `down a` comes later in time but earlier in the file: `up a` wins.
+        let pad = poll_once("2s down a\n1s up a\n", Duration::from_secs(3), 0);
+        assert_eq!(pad.buttons, 0);
+        let pad = poll_once("1s up a\n2s down a\n", Duration::from_secs(3), 0);
+        assert_eq!(pad.buttons, A);
+        // Frame and time directives interleave by line, not by queue.
+        let mixed = "0s press b 100\n0.5s trigger r 0.75\nf0 down a\n0s down a\n0s down x\nf0 up x\n0s trigger r 0\n";
+        let pad = poll_once(mixed, Duration::from_millis(1250), 0);
+        assert_eq!(pad.buttons, A | B);
+        assert_eq!(pad.right_trigger, 0.0);
+        // Only due directives run; the rest wait for their moment.
+        let late = "1s down up\n1.5s stick l 0 0\n9s up a\nf999999 stick l 0.5 0.5\n0.5s up up\n1.5s up x\n";
+        let pad = poll_once(late, Duration::from_secs(3), 0);
+        assert_eq!(pad.buttons, 0);
     }
-    Ok(steps)
-}
 
-/// The host's input with the script's pad on host slot 0.
-struct Scripted {
-    host: Box<dyn Source>,
-    started: Instant,
-    /// Steps still to happen, in file order.
-    pending: Vec<Step>,
-    buttons: u32,
-    /// A press's release: when, and the button.
-    releases: Vec<(Instant, u32)>,
-    sticks: [Option<(f32, f32)>; 2],
-    triggers: [Option<f32>; 2],
-}
-
-impl Scripted {
-    /// Brings the script up to now: releases first, so a press made in this
-    /// poll is seen down by at least one reading.
-    fn advance(&mut self) {
-        let now = Instant::now();
-        let buttons = &mut self.buttons;
-        self.releases.retain(|&(at, bit)| {
-            let due = at <= now;
-            if due {
-                *buttons &= !bit;
+    #[test]
+    fn parses_all_directives_comments_and_case_insensitivity() {
+        let text = "\
+            # header comment\n\
+            \n\
+            1.5s press a\n\
+            f10 press menu 250 # custom hold\n\
+            2s down left_shoulder\n\
+            3s up LEFT_SHOULDER\n\
+            f20 stick L -0.5 0.75\n\
+            f30 trigger R 0.9\n";
+        let entries = parse_script(text).expect("valid script");
+        assert_eq!(entries.len(), 6);
+        assert_eq!(
+            entries[0],
+            ScriptEntry {
+                trigger: TriggerPoint::AtElapsed(Duration::from_millis(1500)),
+                action: ScriptAction::Pulse {
+                    mask: A,
+                    hold: Duration::from_millis(DEFAULT_PULSE_MS),
+                },
             }
-            !due
-        });
-        if self.pending.is_empty() {
-            return;
-        }
-        let elapsed = now.saturating_duration_since(self.started);
-        let frame = pegasus_gpu::frame::current();
-        let due = |s: &Step| match s.when {
-            When::Seconds(at) => elapsed >= at,
-            When::Frame(at) => frame >= at,
+        );
+        assert_eq!(
+            entries[1],
+            ScriptEntry {
+                trigger: TriggerPoint::AtFrame(10),
+                action: ScriptAction::Pulse {
+                    mask: MENU,
+                    hold: Duration::from_millis(250),
+                },
+            }
+        );
+        assert_eq!(entries[2].action, ScriptAction::Hold(LEFT_SHOULDER));
+        assert_eq!(entries[3].action, ScriptAction::Release(LEFT_SHOULDER));
+        assert_eq!(
+            entries[4].action,
+            ScriptAction::Stick {
+                side: HandSide::Left,
+                x: -0.5,
+                y: 0.75,
+            }
+        );
+        assert_eq!(
+            entries[5].action,
+            ScriptAction::Trigger {
+                side: HandSide::Right,
+                value: 0.9,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_lines_with_exact_line_number() {
+        let bad_btn = parse_script("1s press A\n2s down NOPE\n").unwrap_err();
+        assert_eq!(bad_btn.line, 2);
+
+        let bad_hold = parse_script("1s press A 0\n").unwrap_err();
+        assert_eq!(bad_hold.line, 1);
+
+        let bad_trigger_range = parse_script("# ok\n\n0.5s trigger l -0.1\n").unwrap_err();
+        assert_eq!(bad_trigger_range.line, 3);
+
+        let bad_time = parse_script("-1s down A\n").unwrap_err();
+        assert_eq!(bad_time.line, 1);
+    }
+
+    #[test]
+    fn timeline_preserves_file_order_across_mixed_time_and_frame_triggers() {
+        // Directive 1 (frame 5) sets A down; Directive 2 (1s) sets A up.
+        // If both become due on the same poll, file order must leave A up.
+        let entries = parse_script("f5 down A\n1s up A\n").expect("valid");
+        let t0 = Instant::now();
+        let mut tl = ScriptTimeline::new(t0, entries);
+        tl.advance_at(t0 + Duration::from_secs(2), 10);
+        assert_eq!(tl.compose(PadState::default()).buttons, 0);
+
+        // Reversed order: up then down leaves A down.
+        let entries_rev = parse_script("1s up A\nf5 down A\n").expect("valid");
+        let mut tl_rev = ScriptTimeline::new(t0, entries_rev);
+        tl_rev.advance_at(t0 + Duration::from_secs(2), 10);
+        assert_eq!(tl_rev.compose(PadState::default()).buttons, A);
+    }
+
+    #[test]
+    fn pulse_expires_and_stick_or_trigger_zero_restores_host() {
+        let text = "\
+            0.1s press B 100\n\
+            0.1s stick l 0.8 -0.4\n\
+            0.1s trigger r 0.6\n\
+            0.3s stick l 0 0\n\
+            0.3s trigger r 0\n";
+        let t0 = Instant::now();
+        let mut tl = ScriptTimeline::new(t0, parse_script(text).expect("valid"));
+
+        let host = PadState {
+            buttons: X,
+            left_x: -0.25,
+            left_y: 0.5,
+            right_trigger: 0.2,
+            ..Default::default()
         };
-        let (due, left): (Vec<Step>, Vec<Step>) =
-            std::mem::take(&mut self.pending).into_iter().partition(due);
-        self.pending = left;
-        for step in due {
-            tracing::debug!(
-                "input script: frame {frame}, {:.1} s: {}",
-                elapsed.as_secs_f64(),
-                step.what
-            );
-            match step.what {
-                What::Press(bit, held) => {
-                    self.buttons |= bit;
-                    self.releases.push((now + held, bit));
-                }
-                What::Down(bit) => self.buttons |= bit,
-                What::Up(bit) => self.buttons &= !bit,
-                What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
-                What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
-            }
-        }
-    }
 
-    /// The host pad with the script's state on top.
-    fn over(&self, pad: PadState) -> PadState {
-        let [(left_x, left_y), (right_x, right_y)] = [
-            self.sticks[0].unwrap_or((pad.left_x, pad.left_y)),
-            self.sticks[1].unwrap_or((pad.right_x, pad.right_y)),
-        ];
-        PadState {
-            buttons: pad.buttons | self.buttons,
-            left_trigger: self.triggers[0].unwrap_or(pad.left_trigger),
-            right_trigger: self.triggers[1].unwrap_or(pad.right_trigger),
-            left_x,
-            left_y,
-            right_x,
-            right_y,
-        }
-    }
-}
+        tl.advance_at(t0 + Duration::from_millis(100), 1);
+        let merged = tl.compose(host);
+        assert_eq!(merged.buttons, X | B);
+        assert_eq!((merged.left_x, merged.left_y), (0.8, -0.4));
+        assert_eq!(merged.right_trigger, 0.6);
 
-impl Source for Scripted {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let host = self.host.pad(slot);
-        if slot != 0 {
-            return host;
-        }
-        self.advance();
-        Some(self.over(host.unwrap_or_default()))
-    }
-    fn keys(&mut self) -> Vec<super::KeyState> {
-        self.host.keys()
-    }
-    fn rumbler(&self) -> super::Rumbler {
-        self.host.rumbler()
-    }
-}
+        // Pulse expires at t0 + 200ms.
+        tl.advance_at(t0 + Duration::from_millis(200), 2);
+        assert_eq!(tl.compose(host).buttons, X);
 
-/// When the process was created; the script's seconds count from it.
-fn process_start() -> Instant {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own process and four valid out pointers.
-    let ok = unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    let now = Instant::now();
-    // FILETIME: 100 ns units since 1601, 11,644,473,600 s before 1970.
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    let created = Duration::from_nanos(created.saturating_mul(100));
-    let since_1601 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        + Duration::from_secs(11_644_473_600);
-    let start = since_1601
-        .checked_sub(created)
-        .filter(|_| ok != 0 && created != Duration::ZERO)
-        .and_then(|age| now.checked_sub(age));
-    match start {
-        Some(start) => start,
-        None => {
-            tracing::warn!("input script: no process start time; seconds count from now");
-            now
-        }
-    }
-}
-
-/// The host's input, with the script `PEGASUS_INPUT_SCRIPT` names played on
-/// slot 0; the host's alone when it is unset, unreadable or has a bad line.
-pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
-    let Some(path) = pegasus_core::env::var_os("PEGASUS_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
-        return host;
-    };
-    let path = std::path::PathBuf::from(path);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "input script: not read, none is played");
-            return host;
-        }
-    };
-    match parse(&text) {
-        Ok(steps) => {
-            let started = process_start();
-            tracing::info!(
-                path = %path.display(),
-                steps = steps.len(),
-                process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-                "input script: played on pad slot 0, which is connected from now on"
-            );
-            Box::new(Scripted {
-                host,
-                started,
-                pending: steps,
-                buttons: 0,
-                releases: Vec::new(),
-                sticks: [None; 2],
-                triggers: [None; 2],
-            })
-        }
-        Err((line, e)) => {
-            tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
-            host
-        }
+        // Zero stick and zero trigger restore host axes at t0 + 300ms.
+        tl.advance_at(t0 + Duration::from_millis(300), 3);
+        let restored = tl.compose(host);
+        assert_eq!((restored.left_x, restored.left_y), (-0.25, 0.5));
+        assert_eq!(restored.right_trigger, 0.2);
     }
 }

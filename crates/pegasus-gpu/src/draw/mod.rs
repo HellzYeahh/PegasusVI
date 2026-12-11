@@ -1,0 +1,424 @@
+//! Draws on the host GPU (decision 0007, step 3). A list keeps the state
+//! the title sets for its draws (pipeline, descriptor heaps, root
+//! arguments, vertex and index buffers, targets); each draw then brings the
+//! host list up to date: the host pipeline and our root signature, the
+//! user data the translated shaders read, the host copies of the buffers
+//! and descriptors they read, and the states of the textures involved.
+//! State the host keeps across draws (viewports, scissors, blend factor,
+//! stencil reference, topology, targets) is set on the host list as the
+//! title sets it.
+
+use std::cell::Cell;
+use std::cell::RefCell;
+
+use pegasus_shader::ResourceType;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::descriptor::stage::ListLife;
+use crate::host::{ClearKeepingRoom, FastMap, FastSet, HostList};
+use crate::object::This;
+
+/// Logs a warning the first time this call site is reached.
+macro_rules! once {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!($($arg)*));
+    }};
+}
+
+mod bake;
+mod bind;
+mod copies;
+mod counts;
+mod fixed;
+mod indirect_exec;
+mod inputs;
+mod issue;
+mod picks;
+#[cfg(test)]
+mod pin_tests;
+#[cfg(feature = "diagnostics")]
+mod probe;
+mod quad;
+mod report;
+mod roots;
+mod sent;
+mod tables;
+mod targets;
+#[cfg(feature = "diagnostics")]
+mod views;
+
+use bind::view_bias;
+#[cfg(test)]
+use copies::memo_slot;
+use copies::{FindAnswers, Seeker, UploadBlock};
+#[cfg(feature = "diagnostics")]
+use copies::{kept_check, repeat_differs};
+use inputs::{Feed, HeldInput};
+use roots::Root;
+use sent::HeldArgs;
+use tables::CastTextures;
+
+pub(crate) use bake::BAKED_PIXEL_HASHES;
+pub(crate) use counts::{dispatched, drawn, drops_so_far, take_dropped};
+#[cfg(feature = "diagnostics")]
+pub(crate) use counts::{input_report, take_frame, window_report};
+
+#[cfg(feature = "diagnostics")]
+pub(crate) use quad::{quad_variant_made, quad_variant_translated};
+
+#[cfg(feature = "diagnostics")]
+use indirect_exec::split_report;
+#[cfg(test)]
+use indirect_exec::{Indirect, Shape, first_triangle_only, runs_kind};
+#[cfg(test)]
+use issue::{drawn_span, groups_for, sliced, slices};
+pub(crate) use picks::{
+    HEAP_BUFFER_MICROS, HEAP_BUFFER_PASSES, HEAP_PASS_VIEWS, HEAP_PASS_WHY, forget_heap,
+};
+#[cfg(feature = "diagnostics")]
+pub(crate) use picks::{HEAP_SWEEP_FOUND, HEAP_VIEWS_ELSEWHERE};
+#[cfg(test)]
+use picks::{HeapPicks, Picked, joined, meets};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VertexView {
+    address: u64,
+    size: u32,
+    stride: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IndexView {
+    address: u64,
+    size: u32,
+    format: u32,
+}
+
+thread_local! {
+    /// Whether the program of the stage whose tables `State::bind` is
+    /// walking can store to buffers (`Translated::stores`). Only then is a
+    /// buffer range it names through an unordered access view handed to
+    /// shaders as written: copied before the submission, compared and
+    /// written back after. The title binds such views to buffers its
+    /// shaders only read, and each range costs that copy and compare of its
+    /// bytes (3.97 GB a frame over 31 submissions once: 0.49 s copying and
+    /// 0.28 s comparing).
+    static PROGRAM_STORES: Cell<bool> = const { Cell::new(true) };
+    /// For the draw or dispatch `State::bind` is preparing: the title's
+    /// textures its views turn to unordered access, and those it reads
+    /// through a view of the texture itself in another format, which
+    /// `crate::formatviews` is told of.
+    static CAST_USE: RefCell<CastTextures> = const { RefCell::new(CastTextures::new()) };
+    /// Set once `CAST_USE` holds anything, so that `State::bind` and
+    /// `readable` leave its `RefCell` alone on the draws (about 98 %) that
+    /// write no texture through an unordered access view.
+    static CAST_DIRTY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What one title list has set, and what its host list was last given.
+#[derive(Default)]
+pub(crate) struct State {
+    pipeline: usize,
+    /// View heap, sampler heap.
+    heaps: [usize; 2],
+    graphics: Vec<Root>,
+    compute: Vec<Root>,
+    vertex: [VertexView; 32],
+    index: IndexView,
+    /// Render and depth targets ([`targets::Targets`]).
+    targets: targets::Targets,
+    /// Topology, viewports, scissors, blend factor, stencil reference and
+    /// depth bounds, as the title set them ([`fixed::Fixed`]).
+    fixed: fixed::Fixed,
+    /// The quad sample mask ([`quad::QuadMask`]). A host list that continues
+    /// this one after a cut needs nothing of it: every draw picks its
+    /// pipeline and the variant's word afresh.
+    quad: quad::QuadMask,
+    /// Diagnostics: the unordered access views bound so far in the host
+    /// list ([`views::UavLog`]).
+    #[cfg(feature = "diagnostics")]
+    uav_log: views::UavLog,
+    /// What is set on the host list itself, so a bind skips what stands:
+    /// the pipeline, the root signatures (graphics first, then compute),
+    /// the arguments under them and the descriptor heaps.
+    host_pipeline: usize,
+    host_roots: [usize; 2],
+    on_list: HeldArgs,
+    host_heaps: [usize; 2],
+    /// For [`State::heap_buffers`] (first) and [`State::view_shifts`]
+    /// (second): the host list id, the bound heaps and the table's GPU
+    /// address they last asked the list about. Asking again for the same
+    /// takes none of the list's locks.
+    asked_tables: [(u64, [usize; 2], u64); 2],
+    /// Per-`HostList` set of `p.pso.as_raw()` already kept on `kept_list_id`,
+    /// avoiding repeated `list.pipelines` and `list.deferred` mutex locks on
+    /// repeat pipeline binds within the same command list.
+    kept_list_id: u64,
+    kept_pipelines: FastSet<usize>,
+    /// Dynamic descriptor slots the list borrowed, as (title heap, first
+    /// slot, count), given back once it has run or at its reset or release.
+    dynamic: Vec<(usize, u32, u32)>,
+    /// Resources behind views the list made in single slots of its own for
+    /// its tables' lists (unstaged views, unsigned twins), kept alive until
+    /// the list has run.
+    alive: Vec<KeptAlive>,
+    /// This list's entry among the live lists
+    /// (`crate::descriptor::stage::ListLife`), from its first table bound through
+    /// a list until it has run or is reset: the staged slots its lists name
+    /// keep showing what they showed, without the list holding them.
+    staged_hold: ListLife,
+    /// Root unordered access views this list binds as tables of one view,
+    /// keyed by title heap and title address (0 and 0 for none): their
+    /// dynamic slot and the host copy shown there. Later draws refresh that
+    /// copy, even if the address would find another one by then
+    /// (`shadow.rs` `tails`).
+    root_uav_slots: FastMap<(usize, u64, u64), RootSlot>,
+    /// The view tables the title bound and their lists ([`tables::Tables`]).
+    tables: tables::Tables,
+    /// The list ran and its dynamic slots were given back.
+    tables_gone: bool,
+    /// Upload memory the list gave the title since its reset ([`UploadBlock`],
+    /// `list.rs` `allocate_upload`).
+    handed_uploads: Vec<UploadBlock>,
+    /// How many times the recording moved on to a new host list (a cut at a
+    /// wait).
+    cuts: u64,
+    /// Reused working vectors of a bind ([`BindScratch`]).
+    scratch: BindScratch,
+    /// The answers of host-copy finds for this list ([`FindAnswers`]).
+    finds: FindAnswers,
+    /// The keys the recorded vertex buffer views and index buffer view stand
+    /// on ([`InputStand`]); None makes the next draw that reads them record
+    /// them again.
+    vertex_key: Option<InputStand>,
+    index_key: Option<InputStand>,
+    /// The host copies behind those views; a draw that finds the views
+    /// standing still notes its use of each one
+    /// ([`crate::shadow::Shadow::used_by`]).
+    inputs_held: Vec<HeldInput>,
+    /// Draws and dispatches not yet added to the totals ([`counts`]).
+    counts: counts::ListCounts,
+}
+
+/// The conditions an input buffer recording holds under, besides no new set
+/// call by the title (which drops it): the host list and its refresh round
+/// ([`HostList::refresh_epoch_key`]; a new host list has nothing bound, and copies
+/// are asked again once its refreshes were emptied), the change count and
+/// frame the copies were found in (the same rule as [`FindAnswers`]), and the
+/// layout's vertex slot mask (0 for the index buffer).
+type InputStand = ((u64, u64), u64, u64, u32);
+
+/// A resource kept alive for a view in one of the list's own slots
+/// ([`State::alive`]); only dropping it matters.
+struct KeptAlive(#[allow(dead_code)] ID3D12Resource);
+// SAFETY: a D3D12 resource may be used and released from any thread.
+unsafe impl Send for KeptAlive {}
+
+/// Working vectors of a bind, kept in the list's state so binds stop
+/// allocating once they have grown (allocation was 6% of the recording
+/// threads' time in one profile). Whoever fills one empties it first;
+/// nothing is read from one across binds.
+#[derive(Default)]
+struct BindScratch {
+    /// [`State::bind`]: the user-data words of a stage.
+    user_words: Vec<u32>,
+    /// [`State::table_lists`]: per root parameter, the table words of a
+    /// stage that reads its tables through lists.
+    table_dwords: Vec<(u8, u32)>,
+    /// [`State::memory_ready`]: root view addresses, then root constants.
+    root_addresses: Vec<u64>,
+    root_constants: Vec<u32>,
+    /// [`State::table_lists`]: the stage's own list words, where each
+    /// table's list sits in them, and the entries a single table picks.
+    own_words: Vec<u32>,
+    placed: Vec<tables::Placed>,
+    table_picks: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
+}
+
+impl BindScratch {
+    /// Empties every vector, keeping its room ([`ClearKeepingRoom`]).
+    fn empty(&mut self) {
+        let Self {
+            user_words,
+            table_dwords,
+            root_addresses,
+            root_constants,
+            own_words,
+            placed,
+            table_picks,
+            viewed,
+        } = self;
+        user_words.clear_keeping_room();
+        table_dwords.clear_keeping_room();
+        root_addresses.clear_keeping_room();
+        root_constants.clear_keeping_room();
+        own_words.clear_keeping_room();
+        placed.clear_keeping_room();
+        table_picks.clear_keeping_room();
+        viewed.clear_keeping_room();
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.flush_counts();
+        for &(heap, first, n) in &self.dynamic {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+    }
+}
+
+/// A root SRV's dynamic slot in a list, and the host copy it shows.
+type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+impl State {
+    pub(crate) fn reset(&mut self, pipeline: This) {
+        self.wipe();
+        self.pipeline = pipeline as usize;
+    }
+
+    /// Brings the state back to `State::default()` as a drop and a fresh
+    /// state would, but keeps every container's capacity
+    /// (`crate::host::ClearKeepingRoom`). As in [`Drop`], the dynamic slots go back
+    /// first; then the fields are reset in declaration order, which is the
+    /// order a drop releases them in, so what the slots showed (`held`, the
+    /// live entry, the root slots' copies) is let go after the slots.
+    /// Destructured so that a new field cannot be forgotten here.
+    pub(crate) fn wipe(&mut self) {
+        let Self {
+            pipeline: title_pso,
+            heaps: title_heaps,
+            graphics: graphics_roots,
+            compute: compute_roots,
+            vertex: vertex_views,
+            index: index_view,
+            targets,
+            fixed,
+            quad: quad_mask,
+            #[cfg(feature = "diagnostics")]
+            uav_log,
+            host_pipeline: pso_set,
+            host_roots: signatures_set,
+            on_list: _,
+            host_heaps: heaps_set,
+            asked_tables,
+            dynamic: borrowed_slots,
+            alive,
+            staged_hold,
+            root_uav_slots: root_uavs,
+            tables,
+            tables_gone: slots_returned,
+            handed_uploads,
+            cuts,
+            scratch,
+            finds,
+            vertex_key,
+            index_key,
+            inputs_held,
+            counts: unsent_counts,
+            kept_list_id,
+            kept_pipelines,
+        } = self;
+        *kept_list_id = 0;
+        kept_pipelines.clear();
+        unsent_counts.flush();
+        for &(title_heap, from, slots) in borrowed_slots.iter() {
+            crate::descriptor::release_dynamic(title_heap, from, slots);
+        }
+        *title_pso = 0;
+        *title_heaps = [0; 2];
+        graphics_roots.clear_keeping_room();
+        compute_roots.clear_keeping_room();
+        *vertex_views = [VertexView::default(); 32];
+        *index_view = IndexView::default();
+        targets.forget();
+        fixed.forget();
+        *quad_mask = quad::QuadMask::default();
+        #[cfg(feature = "diagnostics")]
+        uav_log.clear_keeping_room();
+        *pso_set = 0;
+        *signatures_set = [0; 2];
+        *heaps_set = [0; 2];
+        *asked_tables = Default::default();
+        borrowed_slots.clear_keeping_room();
+        alive.clear_keeping_room();
+        staged_hold.finish();
+        root_uavs.clear_keeping_room();
+        // (Lists keep bounded room: a reset forgets what they hold.)
+        tables.forget();
+        *slots_returned = false;
+        handed_uploads.clear_keeping_room();
+        *cuts = 0;
+        scratch.empty();
+        finds.empty();
+        *vertex_key = None;
+        *index_key = None;
+        inputs_held.clear_keeping_room();
+    }
+
+    pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        self.pipeline = pipeline as usize;
+        self.quad.pipeline_set();
+    }
+
+    pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.heaps = [0; 2];
+        self.asked_tables = [(0, [0; 2], 0); 2];
+        for &h in heaps {
+            if !h.is_null() {
+                let samplers = crate::descriptor::heap(h).samplers();
+                self.heaps[usize::from(samplers)] = h as usize;
+            }
+        }
+    }
+
+    /// The layer recorded work of its own into the host list under its own
+    /// compute root signature and pipeline (`crate::rt`): the title's are
+    /// set again at its next dispatch.
+    pub(crate) fn compute_state_taken(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+    }
+
+    /// `next` is a new host list that continues the title's list (it was
+    /// cut at a wait for a memory value, `crate::list::cut`): a new host
+    /// list has nothing set, so what the title set so far is set again.
+    /// The pipeline, the root signatures and the heaps are set by the next
+    /// draw or dispatch (`bind`, which is told here that the host list has
+    /// none); root arguments, vertex and index buffers are set by every
+    /// draw in any case. Dynamic descriptor slots, and the lists naming
+    /// them, are kept: the parts before the cut are yet to run, and the
+    /// slots return once the title's list has run or is reset.
+    pub(crate) fn replay(&mut self, next: &HostList) {
+        crate::cardzones::own(next, crate::cardzones::LIST_OPEN_ZONE);
+        self.cuts += 1;
+        for handed in &mut self.handed_uploads {
+            handed.copy = None;
+        }
+        self.forget_host_state(next);
+    }
+
+    /// Code not of ours (NGX, `crate::dlss`) recorded into `foreign` and
+    /// left its own state set there. As on a new list ([`Self::replay`]),
+    /// the next draw or dispatch sets heaps, root signatures and pipeline,
+    /// and the fixed-function state the title set goes on again now.
+    pub(crate) fn after_foreign(&mut self, foreign: &HostList) {
+        self.forget_host_state(foreign);
+    }
+
+    /// The host list holds none of what the title set: what each command
+    /// sets is set again at the next one, and the fixed-function state now.
+    fn forget_host_state(&mut self, fresh: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.vertex_key = None;
+        self.index_key = None;
+        self.targets_again(fresh);
+        self.fixed.resend(fresh);
+    }
+}

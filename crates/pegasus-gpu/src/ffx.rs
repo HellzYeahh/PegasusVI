@@ -1,367 +1,408 @@
-//! AMD's FidelityFX runtime on the host: the loader
-//! `amd_fidelityfx_loader_dx12.dll` and the effect libraries beside it
-//! (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`),
-//! from the folder `PEGASUS_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
-//! and FSR frame generation ([`crate::dlssfg`]) call it through [`api`].
+//! PegasusVI dynamic loader and C-ABI bridge for AMD FidelityFX (`amd_fidelityfx_loader_dx12.dll`).
 //!
-//! The runtime is loaded and called by function pointer, not linked:
-//! nothing of AMD's is part of this program. Its API is the public one of
-//! the SDK's headers (`ffx_api.h`, `dx12/ffx_api_dx12.h`, `ffx_upscale.h`,
-//! `ffx_framegeneration.h`): five calls taking chains of descriptions, each
-//! headed by its type and the next in the chain. The loader picks, for each
-//! effect, the newest version the device has (FSR 4 on the AMD cards that
-//! have it, else FSR 3.1); [`prepare`] says which versions it offers.
+//! Dynamically resolves the five FidelityFX API entry points from `PEGASUS_FSR_PATH`
+//! without static linking, enabling FSR 3.1 / FSR 4 upscaling (`crate::fsr`) and
+//! frame interpolation (`crate::fsrfg`) across AMD, NVIDIA, and Intel GPUs.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
 
+use windows::Win32::Graphics::Direct3D12 as d3d12;
+use windows::Win32::Graphics::Dxgi::Common as dxgi;
 use windows::core::Interface;
+use windows_sys::Win32::System::LibraryLoader as loader;
 
-/// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
-pub const OK: u32 = 0;
-pub const ERROR: u32 = 1;
-pub const UNKNOWN_DESCTYPE: u32 = 2;
-pub const PARAMETER: u32 = 6;
+/// FidelityFX return codes (`FfxApiReturnCodes`).
+pub const OK: u32 = 0; // FFX_API_RETURN_OK
+pub const ERROR: u32 = 1; // FFX_API_RETURN_ERROR
+pub const UNKNOWN_DESCTYPE: u32 = 2; // FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE
+pub const PARAMETER: u32 = 6; // FFX_API_RETURN_ERROR_PARAMETER
 
-/// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
-/// `ffx_framegeneration.h`).
-pub const QUERY_GET_VERSIONS: u64 = 4;
-pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
-pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
-pub const CREATE_UPSCALE: u64 = 0x0001_0000;
-pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
-pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
-pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005;
-pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008;
-pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
-pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
-pub const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
-pub const DISPATCH_FRAMEGENERATION: u64 = 0x0002_0003;
-pub const DISPATCH_FRAMEGENERATION_PREPARE: u64 = 0x0002_0004;
-pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
-pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
-pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
-pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// FidelityFX chained descriptor structure identifiers (`ffx_api.h` & effect headers).
+pub const QUERY_GET_VERSIONS: u64 = 4u64;
+pub const QUERY_GET_PROVIDER_VERSION: u64 = 6u64;
+pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002u64;
+pub const CREATE_UPSCALE: u64 = 0x0001_0000u64;
+pub const DISPATCH_UPSCALE: u64 = 0x0001_0001u64;
+pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004u64;
+pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005u64;
+pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008u64;
+pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000Bu64;
+pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001u64;
+pub const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002u64;
+pub const DISPATCH_FRAMEGENERATION: u64 = 0x0002_0003u64;
+pub const DISPATCH_FRAMEGENERATION_PREPARE: u64 = 0x0002_0004u64;
+pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007u64;
+pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000Au64;
+pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000Cu64;
+pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000Eu64;
 
-/// `FfxApiResourceState`: the state a resource named in a description is
-/// in, and is left in, around the call that records with it.
-pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
-pub const STATE_COMPUTE_READ: u32 = 1 << 2;
-pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+/// FidelityFX resource state bitmasks (`FfxApiResourceState`).
+pub const STATE_UNORDERED_ACCESS: u32 = 0x02;
+pub const STATE_COMPUTE_READ: u32 = 0x04;
+pub const STATE_PIXEL_COMPUTE_READ: u32 = 0x0C;
 
-/// `FfxApiResourceDescription`.
+/// C-ABI `FfxApiResourceDescription`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct ResourceDescription {
-    pub kind: u32,
-    pub format: u32,
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-    pub mip_count: u32,
-    pub flags: u32,
-    pub usage: u32,
+pub struct FfxResourceDesc {
+    // FFX texture/buffer metadata
+    pub kind: u32,      // FfxApiResourceType
+    pub format: u32,    // FfxApiSurfaceFormat
+    pub width: u32,     // texel width
+    pub height: u32,    // texel height
+    pub depth: u32,     // array size or 3D depth
+    pub mip_count: u32, // mip level count
+    pub flags: u32,     // resource flags
+    pub usage: u32,     // FfxApiResourceUsage
 }
 
-/// `FfxApiResource`: a resource named in a description.
+/// C-ABI `FfxApiResource`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Resource {
-    pub resource: *mut c_void,
-    pub description: ResourceDescription,
-    pub state: u32,
+pub struct FfxResource {
+    // FFX resource binding
+    pub resource: *mut c_void,        // underlying ID3D12Resource*
+    pub description: FfxResourceDesc, // surface shape metadata
+    pub state: u32,                   // FfxApiResourceState
 }
 
-impl Resource {
-    /// None named.
-    pub const NONE: Resource = Resource {
-        resource: std::ptr::null_mut(),
-        description: ResourceDescription { kind: 0, format: 0, width: 0, height: 0, depth: 0, mip_count: 0, flags: 0, usage: 0 },
+impl FfxResource {
+    /// Null / unbound FidelityFX resource sentinel.
+    pub const NONE: Self = Self {
+        resource: std::ptr::null_mut::<c_void>(),
+        description: FfxResourceDesc {
+            // zeroed metadata
+            kind: 0,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            mip_count: 0,
+            flags: 0,
+            usage: 0,
+        },
         state: 0,
     };
 }
 
-/// `ffxApiGetSurfaceFormatDX12`: a DXGI format as the runtime names it
-/// (0, unknown, for the ones it has none for).
-pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u32 {
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    match format {
-        DXGI_FORMAT_R32G32B32A32_TYPELESS => 1,
-        DXGI_FORMAT_R32G32B32A32_UINT => 2,
-        DXGI_FORMAT_R32G32B32A32_FLOAT => 3,
-        DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
-        DXGI_FORMAT_R32G32_FLOAT => 6,
-        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT | DXGI_FORMAT_R8_UINT => 7,
-        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24_UNORM_X8_TYPELESS | DXGI_FORMAT_R32_UINT => 8,
-        DXGI_FORMAT_R8G8B8A8_TYPELESS => 9,
-        DXGI_FORMAT_R8G8B8A8_UNORM => 10,
-        DXGI_FORMAT_R8G8B8A8_SNORM => 11,
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 12,
-        DXGI_FORMAT_B8G8R8A8_TYPELESS => 13,
-        DXGI_FORMAT_B8G8R8A8_UNORM => 14,
-        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 15,
-        DXGI_FORMAT_R11G11B10_FLOAT => 16,
-        DXGI_FORMAT_R10G10B10A2_UNORM => 17,
-        DXGI_FORMAT_R16G16_FLOAT => 18,
-        DXGI_FORMAT_R16G16_UINT => 19,
-        DXGI_FORMAT_R16_FLOAT => 21,
-        DXGI_FORMAT_R16_UINT => 22,
-        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => 23,
-        DXGI_FORMAT_R16_SNORM => 24,
-        DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_A8_UNORM => 25,
-        DXGI_FORMAT_R8G8_UNORM => 26,
-        DXGI_FORMAT_R8G8_UINT => 27,
-        DXGI_FORMAT_R32G8X24_TYPELESS
-        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
-        | DXGI_FORMAT_D32_FLOAT
-        | DXGI_FORMAT_R32_FLOAT => 28,
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP => 29,
-        DXGI_FORMAT_R16G16B16A16_TYPELESS => 30,
-        DXGI_FORMAT_R32G32_TYPELESS => 31,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS => 32,
-        DXGI_FORMAT_R16G16_TYPELESS => 33,
-        DXGI_FORMAT_R16_TYPELESS => 34,
-        DXGI_FORMAT_R8_TYPELESS => 35,
-        DXGI_FORMAT_R8G8_TYPELESS => 36,
-        DXGI_FORMAT_R32_TYPELESS => 37,
-        DXGI_FORMAT_R8_SNORM => 39,
+/// Translates a `DXGI_FORMAT` into the corresponding `FfxApiSurfaceFormat` code.
+pub fn surface_format(fmt: dxgi::DXGI_FORMAT) -> u32 {
+    match fmt {
+        dxgi::DXGI_FORMAT_R32G32B32A32_TYPELESS => 1,
+        dxgi::DXGI_FORMAT_R32G32B32A32_UINT => 2,
+        dxgi::DXGI_FORMAT_R32G32B32A32_FLOAT => 3,
+        dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
+        dxgi::DXGI_FORMAT_R32G32_FLOAT => 6,
+        dxgi::DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        | dxgi::DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        | dxgi::DXGI_FORMAT_R8_UINT => 7,
+        dxgi::DXGI_FORMAT_R24G8_TYPELESS
+        | dxgi::DXGI_FORMAT_D24_UNORM_S8_UINT
+        | dxgi::DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        | dxgi::DXGI_FORMAT_R32_UINT => 8,
+        dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS => 9,
+        dxgi::DXGI_FORMAT_R8G8B8A8_UNORM => 10,
+        dxgi::DXGI_FORMAT_R8G8B8A8_SNORM => 11,
+        dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 12,
+        dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS => 13,
+        dxgi::DXGI_FORMAT_B8G8R8A8_UNORM => 14,
+        dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 15,
+        dxgi::DXGI_FORMAT_R11G11B10_FLOAT => 16,
+        dxgi::DXGI_FORMAT_R10G10B10A2_UNORM => 17,
+        dxgi::DXGI_FORMAT_R16G16_FLOAT => 18,
+        dxgi::DXGI_FORMAT_R16G16_UINT => 19,
+        dxgi::DXGI_FORMAT_R16_FLOAT => 21,
+        dxgi::DXGI_FORMAT_R16_UINT => 22,
+        dxgi::DXGI_FORMAT_D16_UNORM | dxgi::DXGI_FORMAT_R16_UNORM => 23,
+        dxgi::DXGI_FORMAT_R16_SNORM => 24,
+        dxgi::DXGI_FORMAT_R8_UNORM | dxgi::DXGI_FORMAT_A8_UNORM => 25,
+        dxgi::DXGI_FORMAT_R8G8_UNORM => 26,
+        dxgi::DXGI_FORMAT_R8G8_UINT => 27,
+        dxgi::DXGI_FORMAT_R32G8X24_TYPELESS
+        | dxgi::DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | dxgi::DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        | dxgi::DXGI_FORMAT_D32_FLOAT
+        | dxgi::DXGI_FORMAT_R32_FLOAT => 28,
+        dxgi::DXGI_FORMAT_R9G9B9E5_SHAREDEXP => 29,
+        dxgi::DXGI_FORMAT_R16G16B16A16_TYPELESS => 30,
+        dxgi::DXGI_FORMAT_R32G32_TYPELESS => 31,
+        dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS => 32,
+        dxgi::DXGI_FORMAT_R16G16_TYPELESS => 33,
+        dxgi::DXGI_FORMAT_R16_TYPELESS => 34,
+        dxgi::DXGI_FORMAT_R8_TYPELESS => 35,
+        dxgi::DXGI_FORMAT_R8G8_TYPELESS => 36,
+        dxgi::DXGI_FORMAT_R32_TYPELESS => 37,
+        dxgi::DXGI_FORMAT_R8_SNORM => 39,
         _ => 0,
     }
 }
 
-/// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
-/// description names it.
-pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    // SAFETY: a live resource.
-    let desc = unsafe { texture.GetDesc() };
-    /// `FfxApiResourceUsage`.
-    const DEPTH_TARGET: u32 = 1 << 2;
-    const STENCIL_TARGET: u32 = 1 << 5;
-    const UAV: u32 = 1 << 1;
-    let mut usage = match desc.Format {
-        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
-        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
+/// Wraps a host `ID3D12Resource` into an `FfxApiResource` with its current `state`.
+pub fn resource(tex: &d3d12::ID3D12Resource, state: u32) -> FfxResource {
+    const USAGE_UAV: u32 = 1 << 1;
+    const USAGE_DEPTH: u32 = 1 << 2;
+    const USAGE_STENCIL: u32 = 1 << 5;
+
+    // SAFETY: live D3D12 resource reference.
+    let d3d = unsafe { tex.GetDesc() };
+    let mut usage = match d3d.Format {
+        dxgi::DXGI_FORMAT_D16_UNORM | dxgi::DXGI_FORMAT_D32_FLOAT => USAGE_DEPTH,
+        dxgi::DXGI_FORMAT_D24_UNORM_S8_UINT | dxgi::DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+            USAGE_DEPTH | USAGE_STENCIL
+        }
         _ => 0,
     };
-    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-        usage |= UAV;
+    if d3d
+        .Flags
+        .contains(d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
+        usage |= USAGE_UAV;
     }
-    // `FfxApiResourceType` (`ffxApiGetResourceDX12`): buffer 0, 1D 1, 2D 2,
-    // cube 3 (a 2D texture of six layers), 3D 4.
-    let kind = match (desc.Dimension, desc.DepthOrArraySize) {
-        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _) => 1,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6) => 3,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, _) => 2,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => 4,
+
+    let kind = match (d3d.Dimension, d3d.DepthOrArraySize) {
+        (d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE1D, _) => 1,
+        (d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6) => 3,
+        (d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D, _) => 2,
+        (d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => 4,
         _ => 0,
     };
-    Resource {
-        resource: texture.as_raw(),
-        description: ResourceDescription {
-            kind,
-            format: surface_format(desc.Format),
-            width: desc.Width as u32,
-            height: desc.Height,
-            depth: u32::from(desc.DepthOrArraySize),
-            mip_count: u32::from(desc.MipLevels),
-            flags: 0,
-            usage,
-        },
+    let meta = FfxResourceDesc {
+        kind,
+        format: surface_format(d3d.Format),
+        width: d3d.Width as u32,
+        height: d3d.Height,
+        depth: u32::from(d3d.DepthOrArraySize),
+        mip_count: u32::from(d3d.MipLevels),
+        flags: 0,
+        usage,
+    };
+    FfxResource {
+        resource: tex.as_raw(),
+        description: meta,
         state,
     }
 }
 
-/// `ffxApiHeader`: every description starts with one.
+/// C-ABI `ffxApiHeader` chaining link.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct Header {
-    pub kind: u64,
-    pub next: *mut Header,
+pub struct FfxHeader {
+    // chained descriptor header
+    pub kind: u64,            // FFX descriptor type id
+    pub next: *mut FfxHeader, // next chained descriptor
 }
 
-impl Header {
-    pub const fn new(kind: u64) -> Self {
-        Self { kind, next: std::ptr::null_mut() }
+impl FfxHeader {
+    // descriptor header helpers
+    pub const fn of_kind(kind: u64) -> Self {
+        Self {
+            kind,
+            next: std::ptr::null_mut(),
+        }
     }
 }
 
-/// `ffxCreateBackendDX12Desc`: chained to an effect's creation, the device
-/// it runs on.
+/// C-ABI `ffxCreateBackendDX12Desc`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct BackendDx12 {
-    pub header: Header,
-    pub device: *mut c_void,
+pub struct FfxDx12Backend {
+    // DX12 backend chain node
+    pub header: FfxHeader,   // CREATE_BACKEND_DX12 header
+    pub device: *mut c_void, // ID3D12Device*
 }
 
-/// `ffxQueryDescGetVersions`.
 #[repr(C)]
-struct GetVersions {
-    header: Header,
-    create_desc_type: u64,
-    device: *mut c_void,
-    count: *mut u64,
-    ids: *mut u64,
-    names: *mut *const u8,
+struct VersionsQueryDesc {
+    hdr: FfxHeader,
+    effect_desc_kind: u64,
+    d3d_device: *mut c_void,
+    out_count: *mut u64,
+    out_ids: *mut u64,
+    out_names: *mut *const u8,
 }
 
-/// `ffxQueryGetProviderVersion`.
+/// C-ABI `ffxQueryGetProviderVersion`.
 #[repr(C)]
-pub struct ProviderVersion {
-    pub header: Header,
-    pub id: u64,
-    pub name: *const u8,
+pub struct FfxProviderVersion {
+    // provider version query node
+    pub header: FfxHeader, // QUERY_GET_PROVIDER_VERSION header
+    pub id: u64,           // provider numeric ID
+    pub name: *const u8,   // static C string owned by runtime
 }
 
-pub type Context = *mut c_void;
-type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
-type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
-type Configure = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
-type Query = unsafe extern "C" fn(*mut Context, *mut Header) -> u32;
-type Dispatch = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
+pub type Context = *mut c_void; // opaque FFX context pointer
+type FnCreate = unsafe extern "C" fn(*mut Context, *mut FfxHeader, *const c_void) -> u32;
+type FnDestroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
+type FnConfigure = unsafe extern "C" fn(*mut Context, *const FfxHeader) -> u32;
+type FnQuery = unsafe extern "C" fn(*mut Context, *mut FfxHeader) -> u32;
+type FnDispatch = unsafe extern "C" fn(*mut Context, *const FfxHeader) -> u32;
 
-/// The runtime's five calls. A context is not thread-safe
-/// (`frame-interpolation-api.md`, "Thread safety"): each is used under a
-/// lock of its own.
-pub struct Api {
-    pub create: Create,
-    pub destroy: Destroy,
-    pub configure: Configure,
-    pub query: Query,
-    pub dispatch: Dispatch,
+/// Dynamically loaded FidelityFX C function table.
+pub struct FfxTable {
+    // FFX loader exports
+    pub create: FnCreate,
+    pub destroy: FnDestroy,
+    pub configure: FnConfigure,
+    pub query: FnQuery,
+    pub dispatch: FnDispatch,
 }
 
-static API: OnceLock<Api> = OnceLock::new();
+static LOADED_API: OnceLock<FfxTable> = OnceLock::new();
 
-/// The runtime, once [`prepare`] loaded it.
-pub fn api() -> Option<&'static Api> {
-    API.get()
+/// Returns the loaded FidelityFX function table if [`load_once`] succeeded.
+pub fn table() -> Option<&'static FfxTable> {
+    LOADED_API.get()
 }
 
-/// A [`BackendDx12`] for the host device; `None` before the device is made.
-pub fn backend() -> Option<BackendDx12> {
-    let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+/// Constructs a DX12 backend descriptor pointing at the host D3D12 device.
+pub fn dx12_backend() -> Option<FfxDx12Backend> {
+    // host device backend desc
+    let gpu = crate::host::host()?;
+    let hdr = FfxHeader::of_kind(CREATE_BACKEND_DX12);
+    Some(FfxDx12Backend {
+        header: hdr,
+        device: gpu.device.as_raw(),
+    })
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
+fn resolve_symbol(module_handle: usize, symbol: &CStr) -> Result<usize, String> {
+    // SAFETY: valid DLL handle and NUL-terminated ASCII symbol name.
+    unsafe { loader::GetProcAddress(module_handle as _, symbol.as_ptr().cast()) }
+        .map(|addr| addr as usize)
+        .ok_or_else(|| format!("missing FidelityFX export {}", symbol.to_string_lossy()))
 }
 
-fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
-    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-    // SAFETY: a loaded module and a terminated name.
-    match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
-        Some(f) => Ok(f as usize),
-        None => Err(format!("the FidelityFX loader has no {}", name.to_string_lossy())),
-    }
-}
-
-/// The versions the runtime offers on the host device for an effect,
-/// newest first as the runtime lists them: (id, name).
-pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
-    let mut count = 0u64;
-    let mut q = GetVersions {
-        header: Header::new(QUERY_GET_VERSIONS),
-        create_desc_type,
-        device: host.device.as_raw(),
-        count: &mut count,
-        ids: std::ptr::null_mut(),
-        names: std::ptr::null_mut(),
+/// Enumerates `(version_id, name)` pairs offered by the FidelityFX loader for `effect_desc_kind`.
+pub fn versions(effect_desc_kind: u64) -> Vec<(u64, String)> {
+    let (Some(table), Some(host)) = (table(), crate::host::host()) else {
+        return Vec::new();
     };
-    // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    let mut num_versions = 0u64;
+    let mut query = VersionsQueryDesc {
+        hdr: FfxHeader::of_kind(QUERY_GET_VERSIONS),
+        effect_desc_kind,
+        d3d_device: host.device.as_raw(),
+        out_count: &mut num_versions,
+        out_ids: std::ptr::null_mut(),
+        out_names: std::ptr::null_mut(),
+    };
+    // SAFETY: valid query struct with null output arrays to read version count.
+    if unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) } != OK || num_versions == 0 {
         return Vec::new();
     }
-    let mut ids = vec![0u64; count as usize];
-    let mut names = vec![std::ptr::null::<u8>(); count as usize];
-    q.ids = ids.as_mut_ptr();
-    q.names = names.as_mut_ptr();
-    // SAFETY: arrays of `count` entries, as the first call said.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK {
+    let cap = num_versions as usize;
+    let mut id_buf = vec![0u64; cap];
+    let mut name_buf = vec![std::ptr::null::<u8>(); cap];
+    query.out_ids = id_buf.as_mut_ptr();
+    query.out_names = name_buf.as_mut_ptr();
+    // SAFETY: `id_buf` and `name_buf` have capacity `num_versions`.
+    if unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) } != OK {
         return Vec::new();
     }
-    ids.iter()
-        .zip(&names)
-        .take(count as usize)
-        .map(|(&id, &name)| {
-            let text = if name.is_null() {
-                String::from("?")
-            } else {
-                // SAFETY: a terminated string the runtime keeps.
-                unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned()
-            };
-            (id, text)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(cap);
+    for idx in 0..cap {
+        let label = if name_buf[idx].is_null() {
+            // A missing name reads "?", as the prepare line and fsr::runtime_version() showed it.
+            "?".to_owned()
+        } else {
+            // SAFETY: runtime-owned NUL-terminated ASCII provider version string.
+            unsafe { CStr::from_ptr(name_buf[idx].cast()) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        out.push((id_buf[idx], label));
+    }
+    out
 }
 
-/// The version a made context runs, as the runtime names it.
-pub fn provider(context: &mut Context) -> Option<String> {
-    let api = api()?;
-    let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
-    // SAFETY: a context the runtime made; it writes the name's pointer.
-    if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
+/// Queries the active provider version name bound to an initialized FidelityFX context.
+pub fn provider(ctx: &mut Context) -> Option<String> {
+    let table = table()?;
+    let mut query = FfxProviderVersion {
+        header: FfxHeader::of_kind(QUERY_GET_PROVIDER_VERSION),
+        id: 0,
+        name: std::ptr::null(),
+    };
+    // SAFETY: valid initialized context pointer and writable query descriptor.
+    if unsafe { (table.query)(ctx, &mut query.header) } != OK || query.name.is_null() {
         return None;
     }
-    // SAFETY: a terminated string the runtime keeps.
-    Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
+    // SAFETY: runtime-owned NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(query.name.cast()) };
+    Some(name.to_string_lossy().into_owned())
 }
 
-/// Loads the runtime from `PEGASUS_FSR_PATH` once the host device is made.
-/// Ok: the line to print, with the versions offered on this device; Err:
-/// why FSR is not there. Calling again returns the first answer.
-pub fn prepare() -> Result<String, String> {
-    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
-    ANSWER.get_or_init(load).clone()
+/// Loads `amd_fidelityfx_loader_dx12.dll` from `PEGASUS_FSR_PATH` (cached once per run).
+pub fn load_once() -> Result<String, String> {
+    // one-time loader init
+    static INIT_STATUS: OnceLock<Result<String, String>> = OnceLock::new();
+    INIT_STATUS.get_or_init(load_runtime).clone()
 }
 
-fn load() -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = pegasus_core::env::var("PEGASUS_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("PEGASUS_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-    let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
-    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-    if module.is_null() {
-        return Err(format!("no FidelityFX loader at {path}"));
+fn load_runtime() -> Result<String, String> {
+    if crate::host::host().is_none() {
+        return Err(String::from("no host D3D12 device"));
     }
-    let module = module as usize;
-    let (create, destroy, configure, query, dispatch) = (
-        export(module, c"ffxCreateContext")?,
-        export(module, c"ffxDestroyContext")?,
-        export(module, c"ffxConfigure")?,
-        export(module, c"ffxQuery")?,
-        export(module, c"ffxDispatch")?,
+    let dir = pegasus_core::env::var("PEGASUS_FSR_PATH")
+        .ok()
+        .filter(|val| !val.trim().is_empty())
+        .ok_or_else(|| {
+            String::from(
+                "PEGASUS_FSR_PATH unset (folder containing amd_fidelityfx_loader_dx12.dll)",
+            )
+        })?;
+    let dll_path = format!(
+        r"{}\amd_fidelityfx_loader_dx12.dll",
+        dir.trim_end_matches(['\\', '/'])
     );
-    // SAFETY: the loader's exports, of these signatures (`ffx_api.h`).
-    let api = unsafe {
-        Api {
-            create: std::mem::transmute::<usize, Create>(create),
-            destroy: std::mem::transmute::<usize, Destroy>(destroy),
-            configure: std::mem::transmute::<usize, Configure>(configure),
-            query: std::mem::transmute::<usize, Query>(query),
-            dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
+    let wide_path: Vec<u16> = dll_path.encode_utf16().chain([0]).collect();
+
+    // SAFETY: NUL-terminated UTF-16 DLL path loaded with altered search path to resolve sibling effect DLLs.
+    let hmod = unsafe {
+        loader::LoadLibraryExW(
+            wide_path.as_ptr(),
+            std::ptr::null_mut(),
+            loader::LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+    };
+    if hmod.is_null() {
+        return Err(format!("could not load FidelityFX loader at {dll_path}"));
+    }
+    let handle_num = hmod as usize;
+    let fn_create = resolve_symbol(handle_num, c"ffxCreateContext")?;
+    let fn_destroy = resolve_symbol(handle_num, c"ffxDestroyContext")?;
+    let fn_configure = resolve_symbol(handle_num, c"ffxConfigure")?;
+    let fn_query = resolve_symbol(handle_num, c"ffxQuery")?;
+    let fn_dispatch = resolve_symbol(handle_num, c"ffxDispatch")?;
+
+    // SAFETY: exported symbol addresses match `ffx_api.h` C ABI function signatures.
+    let table = unsafe {
+        FfxTable {
+            // resolved FFX vtable
+            create: std::mem::transmute::<usize, FnCreate>(fn_create),
+            destroy: std::mem::transmute::<usize, FnDestroy>(fn_destroy),
+            configure: std::mem::transmute::<usize, FnConfigure>(fn_configure),
+            query: std::mem::transmute::<usize, FnQuery>(fn_query),
+            dispatch: std::mem::transmute::<usize, FnDispatch>(fn_dispatch),
         }
     };
-    let _ = API.set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
+    let _ = LOADED_API.set(table);
+
+    let join_names = |desc_ty: u64| -> String {
+        let list: Vec<String> = versions(desc_ty)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect();
+        if list.is_empty() {
+            String::from("none")
+        } else {
+            list.join(", ")
+        }
     };
-    let upscaler = names(CREATE_UPSCALE);
-    let framegeneration = names(CREATE_FRAMEGENERATION);
-    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+    let sr_list = join_names(CREATE_UPSCALE);
+    let fg_list = join_names(CREATE_FRAMEGENERATION);
+    let summary =
+        format!("FidelityFX loader {dll_path}; upscalers [{sr_list}]; frame-gen [{fg_list}]");
+    Ok(summary)
 }

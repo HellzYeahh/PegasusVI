@@ -98,18 +98,18 @@ pub fn ellipsize(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Stri
         return String::new();
     }
     let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0usize, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
+    let (mut lo_idx, mut hi_idx) = (0usize, chars.len());
+    while lo_idx < hi_idx {
+        let mid = (lo_idx + hi_idx).div_ceil(2);
         let cand: String = chars[..mid].iter().collect();
         let w = measure_text(role, px_height, &cand).0;
         if w + ell_w <= max_w {
-            lo = mid;
+            lo_idx = mid;
         } else {
-            hi = mid - 1;
+            hi_idx = mid - 1;
         }
     }
-    let mut out: String = chars[..lo].iter().collect();
+    let mut out: String = chars[..lo_idx].iter().collect();
     while out.ends_with(' ') {
         out.pop();
     }
@@ -124,7 +124,10 @@ fn wide(c: char) -> bool {
 
 /// A closing mark of Chinese, Japanese or Korean text, which starts no line.
 fn closes(c: char) -> bool {
-    matches!(c, '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '”' | '’')
+    matches!(
+        c,
+        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '”' | '’'
+    )
 }
 
 /// Where the line `current` breaks when `ch` no longer fits it: the byte index from
@@ -142,7 +145,11 @@ fn break_before(current: &str, ch: char) -> usize {
         first = prev;
     }
     // Nothing would be left of the line: it breaks where it is full.
-    if current[..at].trim_end().is_empty() { current.len() } else { at }
+    if current[..at].trim_end().is_empty() {
+        current.len()
+    } else {
+        at
+    }
 }
 
 /// Wraps `text` into pixel-accurate lines no wider than `max_w` pixels.
@@ -153,7 +160,8 @@ pub fn wrap_text(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Vec<
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
 
-    for word in text.split_whitespace() {
+    for token in text.split_whitespace() {
+        let word = token;
         let candidate = if current.is_empty() {
             word.to_owned()
         } else {
@@ -173,7 +181,8 @@ pub fn wrap_text(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Vec<
             for ch in word.chars() {
                 let mut next = current.clone();
                 next.push(ch);
-                if !current.trim_end().is_empty() && measure_text(role, px_height, &next).0 > max_w {
+                if !current.trim_end().is_empty() && measure_text(role, px_height, &next).0 > max_w
+                {
                     let tail = current.split_off(break_before(&current, ch));
                     lines.push(current.trim_end().to_owned());
                     current = tail;
@@ -263,13 +272,18 @@ pub fn blit_alpha(
     let copy_h = (max_y as u32) - dst_y0;
     let rw = run.width as usize;
     let cw_usize = canvas_w as usize;
-    let [fr, fg, fb] = [u32::from(colour[0]), u32::from(colour[1]), u32::from(colour[2])];
+    let [fr, fg, fb] = [
+        u32::from(colour[0]),
+        u32::from(colour[1]),
+        u32::from(colour[2]),
+    ];
 
     for row in 0..copy_h {
         let sy = (src_y0 + row) as usize;
         let dy = (dst_y0 + row) as usize;
         let src_row = &run.alpha[sy * rw + src_x0 as usize..sy * rw + (src_x0 + copy_w) as usize];
-        let dst_row = &mut pixels[dy * cw_usize + dst_x0 as usize..dy * cw_usize + (dst_x0 + copy_w) as usize];
+        let dst_row = &mut pixels
+            [dy * cw_usize + dst_x0 as usize..dy * cw_usize + (dst_x0 + copy_w) as usize];
         for (dst, &a) in dst_row.iter_mut().zip(src_row.iter()) {
             if a == 0 {
                 continue;
@@ -358,7 +372,12 @@ mod windows_gdi {
         fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
         fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
         fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
-        fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
+        fn GetTextExtentPoint32W(
+            hdc: *mut c_void,
+            text: *const u16,
+            count: i32,
+            size: *mut GdiSize,
+        ) -> i32;
         fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
         fn GdiFlush() -> i32;
     }
@@ -382,7 +401,7 @@ mod windows_gdi {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct FontKey {
-        role: FontRole,
+        face: FontRole,
         px_height: u32,
         script: Script,
     }
@@ -443,7 +462,9 @@ mod windows_gdi {
                     let actual = String::from_utf16_lossy(&got[..len]);
                     let actual = actual.trim_end_matches('\0');
                     actual.eq_ignore_ascii_case(family)
-                        || actual.to_ascii_lowercase().starts_with(&family.to_ascii_lowercase())
+                        || actual
+                            .to_ascii_lowercase()
+                            .starts_with(&family.to_ascii_lowercase())
                 });
                 DeleteDC(dc);
                 found
@@ -473,7 +494,13 @@ mod windows_gdi {
 
     fn cjk_tc_face() -> &'static ResolvedFace {
         static FACE: OnceLock<ResolvedFace> = OnceLock::new();
-        FACE.get_or_init(|| probe_installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
+        FACE.get_or_init(|| {
+            probe_installed(&[
+                "Microsoft JhengHei UI",
+                "Microsoft JhengHei",
+                "Microsoft YaHei UI",
+            ])
+        })
     }
 
     pub(super) fn ui_face_name() -> &'static str {
@@ -557,7 +584,8 @@ mod windows_gdi {
             // SAFETY: valid memory DC and top-down 32-bit DIB header.
             unsafe {
                 let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-                let bmp = CreateDIBSection(self.dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
+                let bmp =
+                    CreateDIBSection(self.dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
                 if bmp.is_null() || bits_ptr.is_null() {
                     if !bmp.is_null() {
                         DeleteObject(bmp);
@@ -628,12 +656,20 @@ mod windows_gdi {
             if let Some(&(h, _)) = self.fonts.get(&key) {
                 return h;
             }
-            let (face, weight) = match (key.script, key.role) {
-                (Script::CjkSimplified, FontRole::UiBold | FontRole::MonoBold) => (cjk_sc_face(), FW_BOLD),
-                (Script::CjkSimplified, FontRole::UiSemibold | FontRole::MonoSemibold) => (cjk_sc_face(), FW_SEMIBOLD),
+            let (face, weight) = match (key.script, key.face) {
+                (Script::CjkSimplified, FontRole::UiBold | FontRole::MonoBold) => {
+                    (cjk_sc_face(), FW_BOLD)
+                }
+                (Script::CjkSimplified, FontRole::UiSemibold | FontRole::MonoSemibold) => {
+                    (cjk_sc_face(), FW_SEMIBOLD)
+                }
                 (Script::CjkSimplified, _) => (cjk_sc_face(), FW_NORMAL),
-                (Script::CjkTraditional, FontRole::UiBold | FontRole::MonoBold) => (cjk_tc_face(), FW_BOLD),
-                (Script::CjkTraditional, FontRole::UiSemibold | FontRole::MonoSemibold) => (cjk_tc_face(), FW_SEMIBOLD),
+                (Script::CjkTraditional, FontRole::UiBold | FontRole::MonoBold) => {
+                    (cjk_tc_face(), FW_BOLD)
+                }
+                (Script::CjkTraditional, FontRole::UiSemibold | FontRole::MonoSemibold) => {
+                    (cjk_tc_face(), FW_SEMIBOLD)
+                }
                 (Script::CjkTraditional, _) => (cjk_tc_face(), FW_NORMAL),
                 (Script::Latin, FontRole::UiRegular) => (ui_face(), FW_NORMAL),
                 (Script::Latin, FontRole::UiSemibold) => (ui_face(), FW_SEMIBOLD),
@@ -670,7 +706,13 @@ mod windows_gdi {
             hfont
         }
 
-        fn rasterize(&mut self, role: FontRole, px_height: u32, text: &str, traditional_cjk: bool) -> RasterRun {
+        fn rasterize(
+            &mut self,
+            role: FontRole,
+            px_height: u32,
+            text: &str,
+            traditional_cjk: bool,
+        ) -> RasterRun {
             let has_cjk = text.chars().any(|c| pegasus_core::i18n::char_width(c) == 2);
             let script = if has_cjk {
                 if traditional_cjk {
@@ -682,7 +724,7 @@ mod windows_gdi {
                 Script::Latin
             };
             let font_key = FontKey {
-                role,
+                face: role,
                 px_height,
                 script,
             };
@@ -773,13 +815,20 @@ mod windows_gdi {
         }
     }
 
-    pub(super) fn rasterize(role: FontRole, px_height: u32, text: &str, traditional_cjk: bool) -> RasterRun {
+    pub(super) fn rasterize(
+        face_role: FontRole,
+        px_height: u32,
+        text: &str,
+        traditional_cjk: bool,
+    ) -> RasterRun {
         static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
         let mutex = ENGINE.get_or_init(|| Mutex::new(Engine::new()));
-        mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rasterize(role, px_height, text, traditional_cjk)
+        mutex.lock().unwrap_or_else(|e| e.into_inner()).rasterize(
+            face_role,
+            px_height,
+            text,
+            traditional_cjk,
+        )
     }
 }
 
@@ -795,7 +844,10 @@ mod tests {
         let non_zero = ui.alpha.iter().filter(|&&a| a > 0).count();
         let partial = ui.alpha.iter().filter(|&&a| a > 0 && a < 255).count();
         assert!(non_zero > 100, "glyph bitmap should contain ink");
-        assert!(partial > 20, "TrueType output must be anti-aliased (partial alpha pixels)");
+        assert!(
+            partial > 20,
+            "TrueType output must be anti-aliased (partial alpha pixels)"
+        );
 
         let mono = rasterize_text(FontRole::MonoSemibold, 18, "120.5 FPS");
         assert!(mono.width >= 50);
@@ -806,21 +858,29 @@ mod tests {
     fn mono_digits_have_tabular_constant_width() {
         let w1 = measure_text(FontRole::MonoRegular, 16, "111.1").0;
         let w8 = measure_text(FontRole::MonoRegular, 16, "888.8").0;
-        assert_eq!(w1, w8, "monospace telemetry numerals must not jitter horizontally");
+        assert_eq!(
+            w1, w8,
+            "monospace telemetry numerals must not jitter horizontally"
+        );
     }
 
     #[test]
     fn unicode_and_cjk_rasterize_cleanly() {
-        for sample in ["Français", "Türkçe", "Łódź", "简体中文设置", "繁體中文設定"] {
+        for sample in ["Français", "Türkçe", "Łódź", "简体中文设置", "繁體中文設定"]
+        {
             let run = rasterize_text(FontRole::UiRegular, 18, sample);
             assert!(run.width > 20, "sample {sample:?} width {}", run.width);
-            assert!(run.alpha.iter().any(|&a| a > 128), "sample {sample:?} produced blank bitmap");
+            assert!(
+                run.alpha.iter().any(|&a| a > 128),
+                "sample {sample:?} produced blank bitmap"
+            );
         }
     }
 
     #[test]
     fn ellipsize_and_wrap_respect_pixel_budget() {
-        let long = "Global illumination quality setting controls bounce light precision across the world";
+        let long =
+            "Global illumination quality setting controls bounce light precision across the world";
         let cut = ellipsize(FontRole::UiRegular, 16, long, 180);
         assert!(cut.ends_with("..."));
         assert!(measure_text(FontRole::UiRegular, 16, &cut).0 <= 180);
@@ -842,23 +902,54 @@ mod tests {
         for (i, line) in lines.iter().enumerate() {
             let width = measure_text(FontRole::UiRegular, 14, line).0;
             assert!(width <= room, "{line:?} is {width} wide");
-            assert!(!line.starts_with(closes) && !line.starts_with(' ') && !line.ends_with(' '), "{line:?}");
+            assert!(
+                !line.starts_with(closes) && !line.starts_with(' ') && !line.ends_with(' '),
+                "{line:?}"
+            );
             // Every line but the last is filled to within two characters of its room.
-            assert!(i + 1 == lines.len() || width + 2 * 14 + 8 > room, "{line:?} is only {width} wide");
+            assert!(
+                i + 1 == lines.len() || width + 2 * 14 + 8 > room,
+                "{line:?} is only {width} wide"
+            );
         }
         // Nothing is lost or added but the spaces at the breaks.
-        let joined: String = lines.concat().chars().filter(|c| *c != ' ').collect();
-        assert_eq!(joined, text.chars().filter(|c| *c != ' ').collect::<String>());
+        let squeezed: String = lines.concat().chars().filter(|c| *c != ' ').collect();
+        assert_eq!(
+            squeezed,
+            text.chars().filter(|c| *c != ' ').collect::<String>()
+        );
         // A Latin part inside a run stays whole, and a closing mark takes what stands before it along.
         for room in (120..=260).step_by(7) {
-            let lines = wrap_text(FontRole::UiRegular, 14, "并在模型旁放置nvngx_dlssd.dll；实时生效（见面板）。关闭时与之前一致。", room);
+            let lines = wrap_text(
+                FontRole::UiRegular,
+                14,
+                "并在模型旁放置nvngx_dlssd.dll；实时生效（见面板）。关闭时与之前一致。",
+                room,
+            );
             let name_whole = lines.iter().any(|l| l.contains("nvngx_dlssd.dll"));
             assert!(name_whole, "{room}: {lines:?}");
-            assert!(lines.iter().all(|l| !l.starts_with(closes)), "{room}: {lines:?}");
-            assert!(lines.iter().all(|l| measure_text(FontRole::UiRegular, 14, l).0 <= room), "{room}: {lines:?}");
+            assert!(
+                lines.iter().all(|l| !l.starts_with(closes)),
+                "{room}: {lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| measure_text(FontRole::UiRegular, 14, l).0 <= room),
+                "{room}: {lines:?}"
+            );
         }
         // Latin text wraps by its words as before.
-        let latin = wrap_text(FontRole::UiRegular, 14, "Render scale while DLSS or FSR upscales the picture", 160);
-        assert!(latin.iter().all(|l| !l.ends_with(' ') && l.split(' ').all(|w| "Render scale while DLSS or FSR upscales the picture".contains(w))));
+        let latin = wrap_text(
+            FontRole::UiRegular,
+            14,
+            "Render scale while DLSS or FSR upscales the picture",
+            160,
+        );
+        assert!(latin.iter().all(|l| {
+            !l.ends_with(' ')
+                && l.split(' ')
+                    .all(|w| "Render scale while DLSS or FSR upscales the picture".contains(w))
+        }));
     }
 }

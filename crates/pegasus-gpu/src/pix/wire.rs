@@ -1,855 +1,839 @@
-use super::format::format_pix_string;
+//! PegasusVI PIX3 binary wire protocol decoder.
+//!
+//! Decodes `WINPIX_EVENT_PIX3BLOB_VERSION` (V1/V2), `D3D12_EVENT_METADATA`,
+//! plain UTF-16LE/ANSI marker strings, and Xbox `InsertGpuMarker` payloads into
+//! bounded [`DecodedMarker`] values without ever panicking on malformed input.
 
-/// D3D12 / PIX metadata versions.
-pub(crate) const METADATA_UNICODE: u32 = 0; // PIX_EVENT_UNICODE_VERSION / D3D12_EVENT_METADATA
-pub(crate) const METADATA_ANSI: u32 = 1; // PIX_EVENT_ANSI_VERSION
-pub(crate) const METADATA_PIX3BLOB: u32 = 2; // WINPIX_EVENT_PIX3BLOB_VERSION
-pub(crate) const METADATA_PIX3BLOB_V2: u32 = 6_345_127; // WINPIX_EVENT_PIX3BLOB_V2
+use std::ffi::c_void;
 
-/// `PIXEventType` wire opcodes.
-pub(crate) const EVENT_END: u8 = 0x00;
-pub(crate) const EVENT_BEGIN: u8 = 0x01;
-pub(crate) const EVENT_MARKER: u8 = 0x02;
+use super::format::render_pix_format;
 
-/// `PIXEncodeEventInfo` bitfields.
-const EVENT_SIZE_MASK: u64 = 0x7F; // bits 00..06 (size in QWORDs)
-const EVENT_TYPE_SHIFT: u32 = 7;
-const EVENT_TYPE_MASK: u64 = 0x1F; // bits 07..11
-const EVENT_META_SHIFT: u32 = 12;
-const EVENT_META_MASK: u64 = 0xFF; // bits 12..19
-const EVENT_TIMESTAMP_SHIFT: u32 = 20;
-const EVENT_TIMESTAMP_MASK: u64 = 0x0000_0FFF_FFFF_FFFF; // bits 20..63
+/// D3D12 / PIX metadata format discriminators.
+pub(crate) const META_UTF16: u32 = 0;
+pub(crate) const META_ANSI: u32 = 1;
+pub(crate) const META_BLOB: u32 = 2;
+pub(crate) const META_BLOB_V2: u32 = 6_345_127;
 
-/// `PIX_EVENT_METADATA_*` flags.
-const META_ON_CONTEXT: u8 = 0x01;
-const META_STRING_IS_ANSI: u8 = 0x02;
-const META_HAS_COLOR: u8 = 0xF0;
+/// Xbox `PIXEventType` wire opcodes.
+pub(crate) const OPCODE_END: u8 = 0x00;
+pub(crate) const OPCODE_BEGIN: u8 = 0x01;
+pub(crate) const OPCODE_MARKER: u8 = 0x02;
 
-/// `PIXEncodeStringInfo` bitfields.
-pub(super) const STRING_ALIGNMENT_SHIFT: u32 = 60;
-pub(super) const STRING_ALIGNMENT_MASK: u64 = 0x0F; // bits 60..63
-pub(super) const STRING_CHUNK_SIZE_SHIFT: u32 = 55;
-pub(super) const STRING_CHUNK_SIZE_MASK: u64 = 0x1F; // bits 55..59
-pub(super) const STRING_IS_ANSI_BIT: u64 = 1 << 54; // bit 54
-pub(super) const STRING_IS_SHORTCUT_BIT: u64 = 1 << 53; // bit 53
+/// `PIXEncodeEventInfo` 64-bit header bit layout.
+const HDR_QWORD_COUNT_MASK: u64 = 0x7F;
+const HDR_TYPE_SHIFT: u32 = 7;
+const HDR_TYPE_MASK: u64 = 0x1F;
+const HDR_META_SHIFT: u32 = 12;
+const HDR_META_MASK: u64 = 0xFF;
+const HDR_TS_SHIFT: u32 = 20;
+const HDR_TS_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
 
-/// Upper bounds for fuzz-safe decoding and formatting.
-pub(crate) const MAX_WIRE_BYTES: usize = 16 * 1024;
-pub(super) const MAX_OUTPUT_CHARS: usize = 1024;
+/// `PIX_EVENT_METADATA_*` header byte flags.
+const FLAG_ON_CONTEXT: u8 = 0x01;
+const FLAG_ANSI_FORMAT: u8 = 0x02;
+const FLAG_EXPLICIT_ARGB: u8 = 0xF0;
 
-/// Kind of decoded PIX marker event.
+/// `PIXEncodeStringInfo` descriptor word layout.
+pub(super) const STR_ALIGN_SHIFT: u32 = 60;
+pub(super) const STR_ALIGN_MASK: u64 = 0x0F;
+pub(super) const STR_CHUNK_SHIFT: u32 = 55;
+pub(super) const STR_CHUNK_MASK: u64 = 0x1F;
+pub(super) const STR_ANSI_FLAG: u64 = 1u64 << 54;
+pub(super) const STR_SHORTCUT_FLAG: u64 = 1u64 << 53;
+
+/// Defensive decode limits against corrupted or adversarial guest payloads.
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+pub(super) const OUTPUT_CHAR_LIMIT: usize = 1024;
+
+/// Decoded PIX event classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EventKind {
-    EndEvent,
-    BeginEvent,
-    SetMarker,
+pub(crate) enum PixEventKind {
+    EndEvent = 0,
+    BeginEvent = 1,
+    SetMarker = 2,
 }
 
-/// Color encoded inside a PIX3 blob.
+/// Color attribute attached to a PIX3 event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MarkerColor {
+pub(crate) enum PixColor {
     None,
-    Indexed(u8),
-    Argb(u64),
+    Indexed(u8), // palette index 1..=7
+    Argb(u64),   // explicit 64-bit ARGB word
 }
 
-/// Decoded PIX event/marker payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DecodedMarker {
-    pub(crate) kind: EventKind,
+/// Fully decoded PIX marker ready for host forwarding or tracing output.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct DecodedPixMarker {
+    pub(crate) kind: PixEventKind,
     pub(crate) name: String,
-    pub(crate) color: MarkerColor,
-    pub(crate) timestamp: u64,
+    pub(crate) color: PixColor,
+    pub(crate) timestamp: u64, // raw 44-bit PIX3 timestamp
 }
 
-impl DecodedMarker {
-    /// Constructs an `EndEvent` marker with empty metadata.
-    pub(crate) fn end_event() -> Self {
+impl DecodedPixMarker {
+    /// Creates an empty `EndEvent` marker.
+    pub(crate) fn closing() -> Self {
+        Self::empty(PixEventKind::EndEvent, 0)
+    }
+
+    fn empty(kind: PixEventKind, timestamp: u64) -> Self {
+        Self::bare(kind, String::new(), timestamp)
+    }
+
+    /// A marker with a name and no colour.
+    fn bare(kind: PixEventKind, name: String, timestamp: u64) -> Self {
         Self {
-            kind: EventKind::EndEvent,
-            name: String::new(),
-            color: MarkerColor::None,
-            timestamp: 0,
+            kind,
+            name,
+            color: PixColor::None,
+            timestamp,
         }
     }
 }
 
-/// Returns a bounded slice from a D3D12/PIX `(pData, Size)` payload.
+/// Converts a guest `(pData, Size)` pair into a bounded byte slice.
 ///
 /// # Safety
-/// If `data` is non-null and `size > 0`, `data` must point to at least
-/// `min(size as usize, MAX_WIRE_BYTES)` readable bytes.
-pub(crate) unsafe fn wire_bytes<'a>(data: *const std::ffi::c_void, size: u32) -> &'a [u8] {
-    let len = (size as usize).min(MAX_WIRE_BYTES);
-    if data.is_null() || len == 0 {
+/// If `ptr` is non-null and `byte_len > 0`, `ptr` must be valid for reads of
+/// `min(byte_len as usize, MAX_PAYLOAD_BYTES)` bytes.
+pub(crate) unsafe fn wire_bytes<'a>(ptr: *const c_void, byte_len: u32) -> &'a [u8] {
+    let clamped = (byte_len as usize).min(MAX_PAYLOAD_BYTES);
+    if ptr.is_null() || clamped == 0 {
         return &[];
     }
-    // SAFETY: caller guarantees `data` is readable for `len` bytes.
-    unsafe { std::slice::from_raw_parts(data.cast(), len) }
+    // SAFETY: caller guarantees readable memory over `clamped` bytes.
+    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), clamped) }
 }
 
-/// Decodes a `SetMarker` or `BeginEvent` payload (`Metadata, pData, Size`).
-///
-/// The API entry point (`SetMarker` vs `BeginEvent`) always decides the
-/// resulting [`DecodedMarker::kind`], even if a PIX3 blob's internal event
-/// type header differs.
-pub(crate) fn decode_marker(
-    default_kind: EventKind,
-    metadata: u32,
-    data: &[u8],
-) -> Option<DecodedMarker> {
-    if data.is_empty() {
-        return (default_kind != EventKind::SetMarker).then(|| DecodedMarker {
-            kind: default_kind,
-            name: String::new(),
-            color: MarkerColor::None,
-            timestamp: 0,
-        });
-    }
-    match metadata {
-        METADATA_PIX3BLOB | METADATA_PIX3BLOB_V2 => decode_pix3_blob(data)
-            .map(|m| DecodedMarker {
-                kind: default_kind,
-                ..m
-            })
-            .or_else(|| {
-                (default_kind == EventKind::BeginEvent).then(|| DecodedMarker {
-                    kind: EventKind::BeginEvent,
-                    name: String::new(),
-                    color: MarkerColor::None,
-                    timestamp: 0,
-                })
-            }),
-        METADATA_ANSI => Some(DecodedMarker {
-            kind: default_kind,
-            name: decode_plain_ansi(data),
-            color: MarkerColor::None,
-            timestamp: 0,
-        }),
-        // METADATA_UNICODE (0 / D3D12_EVENT_METADATA) and custom metadata values.
-        _ => {
-            if looks_like_pix3_gpu_blob(data)
-                && let Some(decoded) = decode_pix3_blob(data).map(|m| DecodedMarker {
-                    kind: default_kind,
-                    ..m
-                })
-            {
-                return Some(decoded);
-            }
-            Some(DecodedMarker {
-                kind: default_kind,
-                name: decode_plain_unicode_or_ascii(data),
-                color: MarkerColor::None,
-                timestamp: 0,
-            })
+/// Little-endian 64-bit word stream cursor over a bounded PIX3 blob slice.
+pub(super) struct BlobCursor<'a> {
+    raw: &'a [u8],
+    byte_cap: usize,
+    qword_cap: usize,
+    pos: usize,
+}
+
+impl<'a> BlobCursor<'a> {
+    pub(super) fn new(raw: &'a [u8], byte_cap: usize) -> Self {
+        let clamped_bytes = byte_cap.min(raw.len());
+        Self {
+            raw,
+            byte_cap: clamped_bytes,
+            qword_cap: clamped_bytes / 8,
+            pos: 0,
         }
     }
-}
 
-/// Decodes an Xbox `InsertGpuMarker(opcode, pData, Size)` payload.
-///
-/// The `opcode` (`PIXEventType`) determines [`DecodedMarker::kind`]; unknown
-/// opcodes return `None`.
-pub(crate) fn decode_gpu_marker(opcode: u8, data: &[u8]) -> Option<DecodedMarker> {
-    let default_kind = match opcode {
-        EVENT_END => {
-            let timestamp = decode_pix3_blob(data).map_or(0, |m| m.timestamp);
-            return Some(DecodedMarker {
-                kind: EventKind::EndEvent,
-                name: String::new(),
-                color: MarkerColor::None,
-                timestamp,
-            });
-        }
-        EVENT_BEGIN => EventKind::BeginEvent,
-        EVENT_MARKER => EventKind::SetMarker,
-        _ => return None,
-    };
-    if let Some(decoded) = decode_pix3_blob(data).map(|m| DecodedMarker {
-        kind: default_kind,
-        ..m
-    }) {
-        return Some(decoded);
-    }
-    if !data.is_empty() {
-        return Some(DecodedMarker {
-            kind: default_kind,
-            name: decode_plain_unicode_or_ascii(data),
-            color: MarkerColor::None,
-            timestamp: 0,
-        });
-    }
-    (default_kind == EventKind::BeginEvent).then(|| DecodedMarker {
-        kind: EventKind::BeginEvent,
-        name: String::new(),
-        color: MarkerColor::None,
-        timestamp: 0,
-    })
-}
-
-/// Heuristic to recognize a PIX3 GPU blob passed with `D3D12_EVENT_METADATA (0)`,
-/// without misidentifying plain UTF-16LE strings.
-fn looks_like_pix3_gpu_blob(data: &[u8]) -> bool {
-    if data.len() < 8 || !data.len().is_multiple_of(8) {
-        return false;
-    }
-    let Some(header) = read_le_u64(data, 0) else {
-        return false;
-    };
-    let event_size = (header & EVENT_SIZE_MASK) as usize;
-    let event_type = ((header >> EVENT_TYPE_SHIFT) & EVENT_TYPE_MASK) as u8;
-    let event_meta = ((header >> EVENT_META_SHIFT) & EVENT_META_MASK) as u8;
-    let timestamp = (header >> EVENT_TIMESTAMP_SHIFT) & EVENT_TIMESTAMP_MASK;
-
-    let qwords = data.len() / 8;
-    event_size == qwords
-        && event_size >= 1
-        && event_type <= EVENT_MARKER
-        && (event_meta & 0x0C) == 0
-        && ((event_meta & META_HAS_COLOR) == META_HAS_COLOR || (event_meta & 0x80) == 0)
-        && timestamp == 0
-}
-
-pub(super) fn read_le_u64(data: &[u8], qword_index: usize) -> Option<u64> {
-    let offset = qword_index.checked_mul(8)?;
-    let bytes = data.get(offset..offset.checked_add(8)?)?;
-    Some(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
-}
-
-fn decode_plain_ansi(data: &[u8]) -> String {
-    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-    let capped = &data[..end.min(MAX_OUTPUT_CHARS * 4)];
-    let mut out = String::new();
-    let mut out_chars = 0usize;
-    for ch in String::from_utf8_lossy(capped).chars() {
-        if out_chars >= MAX_OUTPUT_CHARS {
-            break;
-        }
-        if ch != '\0' {
-            out.push(ch);
-            out_chars += 1;
-        }
-    }
-    out
-}
-
-fn decode_plain_utf16le(data: &[u8]) -> String {
-    let mut units = Vec::with_capacity((data.len() / 2).min(MAX_OUTPUT_CHARS));
-    for chunk in data.chunks_exact(2) {
-        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if unit == 0 {
-            break;
-        }
-        units.push(unit);
-        if units.len() >= MAX_OUTPUT_CHARS {
-            break;
-        }
-    }
-    String::from_utf16_lossy(&units)
-}
-
-fn decode_plain_unicode_or_ascii(data: &[u8]) -> String {
-    if data.len() >= 2 && data.len().is_multiple_of(2) {
-        // UTF-16LE strings of ASCII text have 0x00 in odd bytes, and any
-        // NUL-terminated UTF-16LE string ends with a 0x0000 code unit.
-        let has_zero_high_byte = data.chunks_exact(2).any(|c| c[1] == 0);
-        let looks_ascii_bytes = data
-            .iter()
-            .all(|&b| b == 0 || (0x20..=0x7E).contains(&b) || b == b'\t');
-        if has_zero_high_byte || !looks_ascii_bytes {
-            return decode_plain_utf16le(data);
-        }
-    }
-    decode_plain_ansi(data)
-}
-
-/// Decodes a PIX3 binary event blob.
-pub(crate) fn decode_pix3_blob(data: &[u8]) -> Option<DecodedMarker> {
-    let header = read_le_u64(data, 0)?;
-    let event_size = (header & EVENT_SIZE_MASK) as usize;
-    let raw_type = ((header >> EVENT_TYPE_SHIFT) & EVENT_TYPE_MASK) as u8;
-    let event_meta = ((header >> EVENT_META_SHIFT) & EVENT_META_MASK) as u8;
-    let timestamp = (header >> EVENT_TIMESTAMP_SHIFT) & EVENT_TIMESTAMP_MASK;
-
-    let kind = match raw_type {
-        EVENT_END => EventKind::EndEvent,
-        EVENT_BEGIN => EventKind::BeginEvent,
-        EVENT_MARKER => EventKind::SetMarker,
-        _ => return None,
-    };
-
-    if event_size == 0 {
-        return None;
+    pub(super) fn has_bytes(&self) -> bool {
+        self.pos.saturating_mul(8) < self.byte_cap
     }
 
-    if kind == EventKind::EndEvent {
-        return Some(DecodedMarker {
-            kind,
-            name: String::new(),
-            color: MarkerColor::None,
-            timestamp,
-        });
-    }
-
-    let max_bytes = event_size.saturating_mul(8).min(data.len());
-    let qword_limit = max_bytes / 8;
-    if qword_limit == 0 {
-        return None;
-    }
-
-    let mut cursor = 1usize;
-    let color = if (event_meta & META_HAS_COLOR) == META_HAS_COLOR {
-        if cursor >= qword_limit {
+    pub(super) fn next_qword(&mut self) -> Option<u64> {
+        if self.pos >= self.qword_cap {
             return None;
         }
-        let argb = read_le_u64(data, cursor)?;
-        cursor += 1;
-        MarkerColor::Argb(argb)
-    } else {
-        let index = (event_meta >> 4) & 0x07;
-        if index == 0 {
-            MarkerColor::None
+        let off = self.pos.checked_mul(8)?;
+        let chunk: [u8; 8] = self.raw.get(off..off.checked_add(8)?)?.try_into().ok()?;
+        self.pos += 1;
+        Some(u64::from_le_bytes(chunk))
+    }
+
+    /// Reads an inline NUL-terminated ANSI or UTF-16LE string and advances across aligned chunks.
+    pub(super) fn read_string(
+        &mut self,
+        ansi: bool,
+        lead_align: usize,
+        chunk_granularity: usize,
+    ) -> String {
+        let start_byte = self.pos.saturating_mul(8);
+        if start_byte >= self.byte_cap {
+            self.pos = self.pos.min(self.qword_cap);
+            return String::new();
+        }
+        let window = &self.raw[start_byte..self.byte_cap];
+        if lead_align >= window.len() {
+            self.pos = self.qword_cap;
+            return String::new();
+        }
+        let body = &window[lead_align..];
+
+        let (decoded, consumed_bytes) = if ansi {
+            let nul_idx = body.iter().position(|&b| b == 0);
+            let str_end = nul_idx.unwrap_or(body.len());
+            let step = nul_idx.map_or(body.len(), |idx| idx + 1);
+            (decode_ansi_bounded(&body[..str_end]), step)
         } else {
-            MarkerColor::Indexed(index)
+            let mut units = Vec::with_capacity((body.len() / 2).min(OUTPUT_CHAR_LIMIT));
+            let mut step = body.len();
+            for (idx, pair) in body.chunks_exact(2).enumerate() {
+                let cu = u16::from_le_bytes([pair[0], pair[1]]);
+                if cu == 0 {
+                    step = (idx + 1) * 2;
+                    break;
+                }
+                if units.len() < OUTPUT_CHAR_LIMIT {
+                    units.push(cu);
+                }
+            }
+            (String::from_utf16_lossy(&units), step)
+        };
+
+        let span = lead_align.saturating_add(consumed_bytes);
+        let step_chunk = chunk_granularity.max(8);
+        let padded = span.div_ceil(step_chunk).saturating_mul(step_chunk);
+        let qwords_advanced = padded.div_ceil(8).max(1);
+        self.pos = self.pos.saturating_add(qwords_advanced).min(self.qword_cap);
+        decoded
+    }
+}
+
+fn read_header_u64(raw: &[u8]) -> Option<u64> {
+    let head: [u8; 8] = raw.get(0..8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(head))
+}
+
+/// Decodes a `SetMarker` or `BeginEvent` payload; `entry_kind` always wins over internal blob kind.
+pub(crate) fn decode_payload(
+    entry_kind: PixEventKind,
+    meta_ver: u32,
+    raw: &[u8],
+) -> Option<DecodedPixMarker> {
+    if raw.is_empty() {
+        return (entry_kind != PixEventKind::SetMarker)
+            .then(|| DecodedPixMarker::empty(entry_kind, 0));
+    }
+    match meta_ver {
+        META_BLOB | META_BLOB_V2 => {
+            if let Some(mut parsed) = parse_pix3_blob(raw) {
+                parsed.kind = entry_kind;
+                return Some(parsed);
+            }
+            (entry_kind == PixEventKind::BeginEvent)
+                .then(|| DecodedPixMarker::empty(PixEventKind::BeginEvent, 0))
+        }
+        META_ANSI => Some(DecodedPixMarker::bare(
+            entry_kind,
+            decode_ansi_bounded(raw),
+            0,
+        )),
+        _ => {
+            if is_probable_gpu_pix3_blob(raw)
+                && let Some(mut parsed) = parse_pix3_blob(raw)
+            {
+                parsed.kind = entry_kind;
+                return Some(parsed);
+            }
+            Some(DecodedPixMarker::bare(
+                entry_kind,
+                decode_unicode_or_ansi(raw),
+                0,
+            ))
+        }
+    }
+}
+
+/// Decodes a guest `InsertGpuMarker(opcode, pData, Size)` command packet.
+pub(crate) fn decode_gpu_marker(opcode: u8, raw: &[u8]) -> Option<DecodedPixMarker> {
+    let forced_kind = match opcode {
+        OPCODE_END => {
+            let ts = parse_pix3_blob(raw).map_or(0, |m| m.timestamp);
+            return Some(DecodedPixMarker::empty(PixEventKind::EndEvent, ts));
+        }
+        OPCODE_BEGIN => PixEventKind::BeginEvent,
+        OPCODE_MARKER => PixEventKind::SetMarker,
+        _ => return None,
+    };
+
+    if let Some(mut parsed) = parse_pix3_blob(raw) {
+        parsed.kind = forced_kind;
+        return Some(parsed);
+    }
+    if !raw.is_empty() {
+        return Some(DecodedPixMarker::bare(
+            forced_kind,
+            decode_unicode_or_ansi(raw),
+            0,
+        ));
+    }
+    (forced_kind == PixEventKind::BeginEvent)
+        .then(|| DecodedPixMarker::empty(PixEventKind::BeginEvent, 0))
+}
+
+fn is_probable_gpu_pix3_blob(raw: &[u8]) -> bool {
+    if raw.len() < 8 || !raw.len().is_multiple_of(8) {
+        return false;
+    }
+    let Some(hdr) = read_header_u64(raw) else {
+        return false;
+    };
+    let qwords_declared = (hdr & HDR_QWORD_COUNT_MASK) as usize;
+    let op_type = ((hdr >> HDR_TYPE_SHIFT) & HDR_TYPE_MASK) as u8;
+    let meta = ((hdr >> HDR_META_SHIFT) & HDR_META_MASK) as u8;
+    let ts = (hdr >> HDR_TS_SHIFT) & HDR_TS_MASK;
+
+    let actual_qwords = raw.len() / 8;
+    let valid_color_bits = (meta & FLAG_EXPLICIT_ARGB) == FLAG_EXPLICIT_ARGB || (meta & 0x80) == 0;
+    qwords_declared == actual_qwords
+        && qwords_declared >= 1
+        && op_type <= OPCODE_MARKER
+        && (meta & 0x0C) == 0
+        && valid_color_bits
+        && ts == 0
+}
+
+fn decode_ansi_bounded(raw: &[u8]) -> String {
+    let stop = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..stop.min(OUTPUT_CHAR_LIMIT * 4)];
+    let mut text = String::new();
+    let mut char_count = 0usize;
+    for ch in String::from_utf8_lossy(slice).chars() {
+        if char_count >= OUTPUT_CHAR_LIMIT {
+            break;
+        }
+        if ch > '\0' {
+            text.push(ch);
+            char_count += 1;
+        }
+    }
+    text
+}
+
+fn decode_utf16le_bounded(raw: &[u8]) -> String {
+    let mut units = Vec::with_capacity((raw.len() / 2).min(OUTPUT_CHAR_LIMIT));
+    for pair in raw.chunks_exact(2) {
+        let cu = u16::from_le_bytes([pair[0], pair[1]]);
+        if cu == 0 || units.len() >= OUTPUT_CHAR_LIMIT {
+            break;
+        }
+        units.push(cu);
+    }
+    String::from_utf16_lossy(units.as_slice())
+}
+
+fn decode_unicode_or_ansi(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw.len().is_multiple_of(2) {
+        let zero_hi = raw.chunks_exact(2).any(|pair| pair[1] == 0);
+        let pure_ascii = raw
+            .iter()
+            .all(|&b| b == 0 || b == b'\t' || (0x20..=0x7E).contains(&b));
+        if zero_hi || !pure_ascii {
+            return decode_utf16le_bounded(raw);
+        }
+    }
+    decode_ansi_bounded(raw)
+}
+
+/// Parses a binary PIX3 event blob header, color, format string, and varargs.
+pub(crate) fn parse_pix3_blob(raw: &[u8]) -> Option<DecodedPixMarker> {
+    let hdr = read_header_u64(raw)?;
+    let declared_qwords = (hdr & HDR_QWORD_COUNT_MASK) as usize;
+    let raw_op = ((hdr >> HDR_TYPE_SHIFT) & HDR_TYPE_MASK) as u8;
+    let meta = ((hdr >> HDR_META_SHIFT) & HDR_META_MASK) as u8;
+    let timestamp = (hdr >> HDR_TS_SHIFT) & HDR_TS_MASK;
+
+    let kind = match raw_op {
+        OPCODE_END => PixEventKind::EndEvent,
+        OPCODE_BEGIN => PixEventKind::BeginEvent,
+        OPCODE_MARKER => PixEventKind::SetMarker,
+        _ => return None,
+    };
+    if declared_qwords == 0 {
+        return None;
+    }
+    if kind == PixEventKind::EndEvent {
+        return Some(DecodedPixMarker::empty(kind, timestamp));
+    }
+
+    let byte_cap = declared_qwords.saturating_mul(8).min(raw.len());
+    let mut cursor = BlobCursor::new(raw, byte_cap);
+    let _hdr_consumed = cursor.next_qword()?;
+
+    let shade = if (meta & FLAG_EXPLICIT_ARGB) == FLAG_EXPLICIT_ARGB {
+        PixColor::Argb(cursor.next_qword()?)
+    } else {
+        let idx = (meta >> 4) & 0x07;
+        if idx == 0 {
+            PixColor::None
+        } else {
+            PixColor::Indexed(idx)
         }
     };
 
-    // Note: on Xbox targets, `PIX_EVENT_METADATA_ON_CONTEXT`
-    // is set in `event_meta` while no context pointer precedes the format string.
-    let _on_context = (event_meta & META_ON_CONTEXT) != 0;
-    let fmt_is_ansi = (event_meta & META_STRING_IS_ANSI) != 0;
-
-    if cursor.saturating_mul(8) >= max_bytes {
+    let _on_context = (meta & FLAG_ON_CONTEXT) != 0;
+    let ansi_fmt = (meta & FLAG_ANSI_FORMAT) != 0;
+    if !cursor.has_bytes() {
         return None;
     }
 
-    let fmt = read_blob_string(data, &mut cursor, qword_limit, max_bytes, fmt_is_ansi, 0, 8);
-    let name = format_pix_string(&fmt, data, cursor, qword_limit, max_bytes);
-
-    Some(DecodedMarker {
+    let fmt_str = cursor.read_string(ansi_fmt, 0, 8);
+    let rendered = render_pix_format(&fmt_str, &mut cursor);
+    Some(DecodedPixMarker {
         kind,
-        name,
-        color,
+        name: rendered,
+        color: shade,
         timestamp,
     })
-}
-
-/// Reads a NUL-terminated ANSI or UTF-16LE string from a PIX3 blob and advances
-/// `qword_cursor` past the chunks it occupied.
-pub(super) fn read_blob_string(
-    data: &[u8],
-    qword_cursor: &mut usize,
-    qword_limit: usize,
-    max_bytes: usize,
-    is_ansi: bool,
-    alignment: usize,
-    chunk_size: usize,
-) -> String {
-    let byte_start = (*qword_cursor).saturating_mul(8);
-    let byte_end = max_bytes.min(data.len());
-    if byte_start >= byte_end {
-        *qword_cursor = (*qword_cursor).min(qword_limit);
-        return String::new();
-    }
-    let slice = &data[byte_start..byte_end];
-    if alignment >= slice.len() {
-        *qword_cursor = qword_limit;
-        return String::new();
-    }
-    let str_slice = &slice[alignment..];
-
-    let (text, consumed_str_bytes) = if is_ansi {
-        let nul = str_slice.iter().position(|&b| b == 0);
-        let text_len = nul.unwrap_or(str_slice.len());
-        let consumed = nul.map_or(str_slice.len(), |n| n + 1);
-        let s = decode_plain_ansi(&str_slice[..text_len]);
-        (s, consumed)
-    } else {
-        let mut units = Vec::with_capacity((str_slice.len() / 2).min(MAX_OUTPUT_CHARS));
-        let mut consumed = str_slice.len();
-        for (idx, pair) in str_slice.chunks_exact(2).enumerate() {
-            let unit = u16::from_le_bytes([pair[0], pair[1]]);
-            if unit == 0 {
-                consumed = (idx + 1) * 2;
-                break;
-            }
-            if units.len() < MAX_OUTPUT_CHARS {
-                units.push(unit);
-            }
-        }
-        (String::from_utf16_lossy(&units), consumed)
-    };
-
-    let total_bytes = alignment.saturating_add(consumed_str_bytes);
-    let chunk = chunk_size.max(8);
-    let aligned_bytes = total_bytes.div_ceil(chunk).saturating_mul(chunk);
-    let qwords_used = aligned_bytes.div_ceil(8).max(1);
-    *qword_cursor = (*qword_cursor).saturating_add(qwords_used).min(qword_limit);
-    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Literal golden PIX3 V2 byte vectors verifying the documented wire bit
-    /// layouts (`WINPIX_EVENT_PIX3BLOB_VERSION = 2`,
-    /// `WINPIX_EVENT_PIX3BLOB_V2 = 6345127`, `D3D12_EVENT_METADATA = 0`,
-    /// `PIXEventType`, `PIXEncodeEventInfo`, `PIXEncodeStringInfo`) without
-    /// calling any test encoder helper.
-    #[rustfmt::skip]
-    const GOLDEN_PIX3_BEGIN_ANSI_V2: [u8; 72] = [
-        // QWORD 0: PIXEncodeEventInfo(ts=0x0123_4567_89AB, PIXEvent_BeginEvent=1, size=9, meta=0xF3)
-        //   (0x0123_4567_89AB << 20) | (0xF3 << 12) | (0x01 << 7) | 0x09 = 0x1234_5678_9ABF_3089
-        0x89, 0x30, 0xBF, 0x9A, 0x78, 0x56, 0x34, 0x12,
-        // QWORD 1: 64-bit ARGB color = 0x0000_0000_FF11_2233
-        0x33, 0x22, 0x11, 0xFF, 0x00, 0x00, 0x00, 0x00,
-        // QWORDs 2..=4: ANSI format string "Pass %s #%d %.1f\0" (17 bytes -> 3 QWORDs)
-        b'P', b'a', b's', b's', b' ', b'%', b's', b' ',
-        b'#', b'%', b'd', b' ', b'%', b'.', b'1', b'f',
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // QWORD 5: PIXEncodeStringInfo(isANSI=TRUE): (8 << 55) | (1 << 54) = 0x0440_0000_0000_0000
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x04,
-        // QWORD 6: ANSI string argument "Sky\0"
-        b'S', b'k', b'y', 0x00, 0x00, 0x00, 0x00, 0x00,
-        // QWORD 7: PIXCopyEventArgument<INT32>(-7) sign-extended to INT64 = 0xFFFF_FFFF_FFFF_FFF9
-        0xF9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        // QWORD 8: PIXCopyEventArgument<float>(2.5f) promoted to IEEE-754 double = 0x4004_0000_0000_0000
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
-    ];
-
-    /// Literal golden UTF-16LE GPU-context `PIXEvent_SetMarker` V2 image:
-    /// `timestamp = 0`, `PIXEvent_SetMarker = 2`, `size = 5` QWORDs,
-    /// `metadata = PIX_EVENT_METADATA_ON_CONTEXT (0x01) | IndexedColor(3) (0x30) = 0x31`.
-    #[rustfmt::skip]
-    const GOLDEN_PIX3_MARKER_UTF16_INDEXED: [u8; 40] = [
-        // QWORD 0: (0 << 20) | (0x31 << 12) | (0x02 << 7) | 0x05 = 0x0000_0000_0003_1105
-        0x05, 0x11, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // QWORDs 1..=2: UTF-16LE format string L"Cue:%ls\0" (8 u16 units = 16 bytes)
-        b'C', 0x00, b'u', 0x00, b'e', 0x00, b':', 0x00,
-        b'%', 0x00, b'l', 0x00, b's', 0x00, 0x00, 0x00,
-        // QWORD 3: PIXEncodeStringInfo(isANSI=FALSE): (8 << 55) = 0x0400_0000_0000_0000
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
-        // QWORD 4: UTF-16LE string argument L"Sun\0"
-        b'S', 0x00, b'u', 0x00, b'n', 0x00, 0x00, 0x00,
-    ];
-
-    /// Literal golden `PIXEvent_EndEvent` V2 image:
-    /// `timestamp = 0x42`, `PIXEvent_EndEvent = 0`, `size = 1` QWORD, `metadata = 0`.
-    #[rustfmt::skip]
-    const GOLDEN_PIX3_END_V2: [u8; 8] = [
-        // (0x42 << 20) | 0x01 = 0x0000_0000_0420_0001
-        0x01, 0x00, 0x20, 0x04, 0x00, 0x00, 0x00, 0x00,
-    ];
-
-    /// Literal golden GPU-context `PIXEvent_EndEvent` (`timestamp = 0`, `size = 1`, `type = 0`).
-    #[rustfmt::skip]
-    const GOLDEN_PIX3_GPU_END_V2: [u8; 8] = [
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-
-    /// Encodes a `PIXEncodeEventInfo` header.
-    fn encode_event_info(timestamp: u64, event_type: u8, event_size: u8, event_meta: u8) -> u64 {
-        ((timestamp & EVENT_TIMESTAMP_MASK) << EVENT_TIMESTAMP_SHIFT)
-            | ((u64::from(event_type) & EVENT_TYPE_MASK) << EVENT_TYPE_SHIFT)
-            | ((u64::from(event_meta) & EVENT_META_MASK) << EVENT_META_SHIFT)
-            | (u64::from(event_size) & EVENT_SIZE_MASK)
+    fn pack_event_hdr(ts: u64, op: u8, qwords: u8, meta: u8) -> u64 {
+        ((ts & HDR_TS_MASK) << HDR_TS_SHIFT)
+            | ((u64::from(meta) & HDR_META_MASK) << HDR_META_SHIFT)
+            | ((u64::from(op) & HDR_TYPE_MASK) << HDR_TYPE_SHIFT)
+            | (u64::from(qwords) & HDR_QWORD_COUNT_MASK)
     }
 
-    /// Encodes `PIXEncodeStringInfo`.
-    fn encode_string_info(is_ansi: bool, chunk_size: u8, alignment: u8) -> u64 {
-        ((u64::from(alignment) & STRING_ALIGNMENT_MASK) << STRING_ALIGNMENT_SHIFT)
-            | ((u64::from(chunk_size) & STRING_CHUNK_SIZE_MASK) << STRING_CHUNK_SIZE_SHIFT)
-            | if is_ansi { STRING_IS_ANSI_BIT } else { 0 }
+    fn pack_str_info(ansi: bool, chunk_sz: u8, align: u8) -> u64 {
+        ((u64::from(align) & STR_ALIGN_MASK) << STR_ALIGN_SHIFT)
+            | ((u64::from(chunk_sz) & STR_CHUNK_MASK) << STR_CHUNK_SHIFT)
+            | if ansi { STR_ANSI_FLAG } else { 0 }
     }
 
-    fn push_ansi_qwords(qwords: &mut Vec<u64>, s: &str) {
-        let mut bytes = s.as_bytes().to_vec();
-        bytes.push(0);
-        while !bytes.len().is_multiple_of(8) {
-            bytes.push(0);
+    fn append_padded_bytes(words: &mut Vec<u64>, payload: &[u8]) {
+        let mut padded = payload.to_vec();
+        let rem = padded.len() % 8;
+        if rem > 0 {
+            padded.resize(padded.len() + (8 - rem), 0u8);
         }
-        for chunk in bytes.chunks_exact(8) {
-            qwords.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        for c in padded.chunks_exact(8) {
+            words.push(u64::from_le_bytes([
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+            ]));
         }
     }
 
-    fn push_utf16_qwords(qwords: &mut Vec<u64>, s: &str) {
-        let mut bytes = Vec::new();
-        for u in s.encode_utf16().chain(Some(0)) {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        while !bytes.len().is_multiple_of(8) {
-            bytes.push(0);
-        }
-        for chunk in bytes.chunks_exact(8) {
-            qwords.push(u64::from_le_bytes(chunk.try_into().unwrap()));
-        }
+    fn append_ansi_str(words: &mut Vec<u64>, s: &str) {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0u8);
+        append_padded_bytes(words, &b);
     }
 
-    fn to_wire_bytes(qwords: &[u64]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(qwords.len() * 8);
-        for &q in qwords {
-            out.extend_from_slice(&q.to_le_bytes());
-        }
-        out
-    }
-
-    #[test]
-    fn golden_pix3_v2_vectors_and_trailing_bytes_positive_control() {
-        assert_eq!(METADATA_PIX3BLOB, 2);
-        assert_eq!(METADATA_PIX3BLOB_V2, 6_345_127);
-
-        let begin = decode_marker(
-            EventKind::BeginEvent,
-            METADATA_PIX3BLOB_V2,
-            &GOLDEN_PIX3_BEGIN_ANSI_V2,
-        )
-        .unwrap();
-        assert_eq!(begin.kind, EventKind::BeginEvent);
-        assert_eq!(begin.name, "Pass Sky #-7 2.5");
-        assert_eq!(begin.color, MarkerColor::Argb(0xFF11_2233));
-        assert_eq!(begin.timestamp, 0x0123_4567_89AB);
-
-        let marker_v1 = decode_marker(
-            EventKind::SetMarker,
-            METADATA_PIX3BLOB,
-            &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
-        )
-        .unwrap();
-        assert_eq!(marker_v1.kind, EventKind::SetMarker);
-        assert_eq!(marker_v1.name, "Cue:Sun");
-        assert_eq!(marker_v1.color, MarkerColor::Indexed(3));
-        assert_eq!(marker_v1.timestamp, 0);
-
-        // Same GPU-context V2 blob passed via D3D12_EVENT_METADATA (0).
-        let marker_d3d12_meta0 = decode_marker(
-            EventKind::SetMarker,
-            METADATA_UNICODE,
-            &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
-        )
-        .unwrap();
-        assert_eq!(marker_d3d12_meta0, marker_v1);
-
-        let end = decode_gpu_marker(EVENT_END, &GOLDEN_PIX3_END_V2).unwrap();
-        assert_eq!(end.kind, EventKind::EndEvent);
-        assert!(end.name.is_empty());
-        assert_eq!(end.timestamp, 0x42);
-
-        // Positive control: valid PIX3 V2 blob followed by `PIXEventsBlockEndMarker`
-        // (`0x0000_0000_000F_FF80`) and arbitrary trailing bytes stops strictly at
-        // `eventSize` QWORDs and still decodes cleanly.
-        let mut with_trailing = GOLDEN_PIX3_BEGIN_ANSI_V2.to_vec();
-        with_trailing.extend_from_slice(&[0x80, 0xFF, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        with_trailing.extend_from_slice(&[0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x13, 0x37]);
-        assert_eq!(
-            decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB_V2, &with_trailing).unwrap(),
-            begin
-        );
-        assert_eq!(
-            decode_gpu_marker(EVENT_BEGIN, &with_trailing).unwrap(),
-            begin
-        );
-    }
-
-    #[test]
-    fn call_decides_kind_overriding_mismatched_blob_type_and_rejecting_unknown_gpu_opcodes() {
-        // SetMarker with an END blob -> SetMarker (never emits a host EndEvent!).
-        for meta in [
-            METADATA_PIX3BLOB,
-            METADATA_PIX3BLOB_V2,
-            METADATA_UNICODE,
-            999,
-        ] {
-            let m = decode_marker(EventKind::SetMarker, meta, &GOLDEN_PIX3_GPU_END_V2).unwrap();
-            assert_eq!(m.kind, EventKind::SetMarker, "meta={meta}");
-        }
-        let gpu_set_with_end = decode_gpu_marker(EVENT_MARKER, &GOLDEN_PIX3_END_V2).unwrap();
-        assert_eq!(gpu_set_with_end.kind, EventKind::SetMarker);
-        assert_eq!(gpu_set_with_end.timestamp, 0x42);
-
-        // BeginEvent with a MARKER blob -> BeginEvent (never skips opening a scope!).
-        for meta in [
-            METADATA_PIX3BLOB,
-            METADATA_PIX3BLOB_V2,
-            METADATA_UNICODE,
-            999,
-        ] {
-            let m = decode_marker(
-                EventKind::BeginEvent,
-                meta,
-                &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
-            )
-            .unwrap();
-            assert_eq!(m.kind, EventKind::BeginEvent, "meta={meta}");
-            assert_eq!(m.name, "Cue:Sun", "meta={meta}");
-            assert_eq!(m.color, MarkerColor::Indexed(3), "meta={meta}");
-        }
-        let gpu_begin_with_marker =
-            decode_gpu_marker(EVENT_BEGIN, &GOLDEN_PIX3_MARKER_UTF16_INDEXED).unwrap();
-        assert_eq!(gpu_begin_with_marker.kind, EventKind::BeginEvent);
-        assert_eq!(gpu_begin_with_marker.name, "Cue:Sun");
-
-        // Unknown GPU-marker opcodes -> None (even when payload is a valid PIX3 blob or text).
-        for bad_opcode in [3u8, 4, 7, 0x7F, 0xFF] {
-            assert_eq!(
-                decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_BEGIN_ANSI_V2),
-                None
-            );
-            assert_eq!(
-                decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_MARKER_UTF16_INDEXED),
-                None
-            );
-            assert_eq!(decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_END_V2), None);
-            assert_eq!(decode_gpu_marker(bad_opcode, b"PlainLabel\0"), None);
-            assert_eq!(decode_gpu_marker(bad_opcode, &[]), None);
-        }
-    }
-
-    #[test]
-    fn plain_unicode_and_ansi_metadata_decode_cleanly() {
-        let wide: Vec<u8> = "ShadowPass\0"
+    fn append_wide_str(words: &mut Vec<u64>, s: &str) {
+        let b: Vec<u8> = s
             .encode_utf16()
-            .flat_map(u16::to_le_bytes)
+            .chain(Some(0))
+            .flat_map(|unit| unit.to_le_bytes())
             .collect();
-        let m = decode_marker(EventKind::BeginEvent, METADATA_UNICODE, &wide).unwrap();
-        assert_eq!(m.kind, EventKind::BeginEvent);
-        assert_eq!(m.name, "ShadowPass");
-        assert_eq!(m.color, MarkerColor::None);
-
-        let ansi = b"GBufferResolve\0garbage";
-        let m = decode_marker(EventKind::SetMarker, METADATA_ANSI, ansi).unwrap();
-        assert_eq!(m.kind, EventKind::SetMarker);
-        assert_eq!(m.name, "GBufferResolve");
+        append_padded_bytes(words, &b);
     }
 
+    fn words_to_bytes(words: &[u64]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// Hand-assembled V2 BeginEvent: timestamp 0x0123_4567_89AB, 9 QWORDs, metadata 0xF3
+    /// (explicit ARGB, ANSI format, on-context), format "Pass %s #%d %.1f" with "Sky", -7, 2.5.
+    fn golden_begin_ansi() -> Vec<u8> {
+        words_to_bytes(&[
+            0x1234_5678_9ABF_3089u64,
+            0x0000_0000_FF11_2233u64,
+            u64::from_le_bytes(*b"Pass %s "),
+            u64::from_le_bytes(*b"#%d %.1f"),
+            0u64,
+            0x0440_0000_0000_0000u64,
+            u64::from_le_bytes(*b"Sky\0\0\0\0\0"),
+            (-7i64) as u64,
+            2.5f64.to_bits(),
+        ])
+    }
+
+    /// Hand-assembled GPU-context SetMarker: 5 QWORDs, metadata 0x31 (palette colour 3,
+    /// on-context), UTF-16 format "Cue:%ls" with the wide argument "Sun".
+    fn golden_marker_utf16() -> Vec<u8> {
+        words_to_bytes(&[
+            0x0000_0000_0003_1105u64,
+            u64::from_le_bytes([b'C', 0, b'u', 0, b'e', 0, b':', 0]),
+            u64::from_le_bytes([b'%', 0, b'l', 0, b's', 0, 0, 0]),
+            0x0400_0000_0000_0000u64,
+            u64::from_le_bytes([b'S', 0, b'u', 0, b'n', 0, 0, 0]),
+        ])
+    }
+
+    /// One-QWORD EndEvent carrying timestamp 0x42.
+    fn golden_end_ts42() -> [u8; 8] {
+        0x0000_0000_0420_0001u64.to_le_bytes()
+    }
+
+    /// One-QWORD EndEvent with a zero timestamp, as a GPU context writes it.
+    fn gpu_end_ts0() -> [u8; 8] {
+        1u64.to_le_bytes()
+    }
+
+    /// Block-end marker followed by junk, the bytes that may sit behind an event in a buffer.
+    const LONG_TAIL: [u8; 15] = [
+        0x80, 0xFF, 0x0F, 0, 0, 0, 0, 0, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x13, 0x37,
+    ];
+
     #[test]
-    fn pix3_ansi_and_utf16_with_explicit_and_indexed_colors() {
-        // Explicit ARGB color + ANSI format string (PIX3BLOB).
-        let mut q = vec![0u64, 0xFF11_2233];
-        push_ansi_qwords(&mut q, "OpaquePass");
-        q[0] = encode_event_info(
-            0x1234,
-            EVENT_BEGIN,
-            q.len() as u8,
-            META_ON_CONTEXT | META_STRING_IS_ANSI | META_HAS_COLOR,
+    fn golden_pix3_v2_wire_vectors_and_trailing_garbage() {
+        // The two blob metadata discriminators are wire facts the title writes.
+        assert_eq!(META_BLOB, 2);
+        assert_eq!(META_BLOB_V2, 6_345_127);
+
+        let begin_ansi = golden_begin_ansi();
+        let parsed = decode_payload(PixEventKind::BeginEvent, META_BLOB_V2, &begin_ansi).unwrap();
+        assert_eq!(parsed.kind, PixEventKind::BeginEvent);
+        assert_eq!(parsed.name, "Pass Sky #-7 2.5");
+        assert_eq!(parsed.color, PixColor::Argb(0xFF11_2233));
+        assert_eq!(parsed.timestamp, 0x0123_4567_89AB);
+
+        // Bytes past the declared QWORD count must be ignored by both entry points.
+        let mut extended = begin_ansi.clone();
+        extended.extend_from_slice(&[0x80, 0xFF, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xAD]);
+        assert_eq!(decode_gpu_marker(OPCODE_BEGIN, &extended).unwrap(), parsed);
+        assert_eq!(
+            decode_payload(PixEventKind::BeginEvent, META_BLOB_V2, &extended).unwrap(),
+            parsed
         );
-        let wire = to_wire_bytes(&q);
-        let decoded = decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB, &wire).unwrap();
-        assert_eq!(decoded.kind, EventKind::BeginEvent);
-        assert_eq!(decoded.name, "OpaquePass");
-        assert_eq!(decoded.color, MarkerColor::Argb(0xFF11_2233));
-        assert_eq!(decoded.timestamp, 0x1234);
+        let mut long_tailed = begin_ansi.clone();
+        long_tailed.extend_from_slice(&LONG_TAIL);
+        assert_eq!(
+            decode_payload(PixEventKind::BeginEvent, META_BLOB_V2, &long_tailed).unwrap(),
+            parsed
+        );
+        assert_eq!(
+            decode_gpu_marker(OPCODE_BEGIN, &long_tailed).unwrap(),
+            parsed
+        );
 
-        // Indexed color 5 + UTF-16LE format string + V2 metadata (6345127).
-        let mut q2 = vec![0u64];
-        push_utf16_qwords(&mut q2, "LightingPass");
-        q2[0] = encode_event_info(0, EVENT_MARKER, q2.len() as u8, META_ON_CONTEXT | (5 << 4));
-        let wire2 = to_wire_bytes(&q2);
-        let decoded2 = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &wire2).unwrap();
-        assert_eq!(decoded2.kind, EventKind::SetMarker);
-        assert_eq!(decoded2.name, "LightingPass");
-        assert_eq!(decoded2.color, MarkerColor::Indexed(5));
+        let marker_utf16 = golden_marker_utf16();
+        let m_v1 = decode_payload(PixEventKind::SetMarker, META_BLOB, &marker_utf16).unwrap();
+        assert_eq!(m_v1.kind, PixEventKind::SetMarker);
+        assert_eq!(m_v1.name, "Cue:Sun");
+        assert_eq!(m_v1.color, PixColor::Indexed(3));
+        assert_eq!(m_v1.timestamp, 0);
+        assert_eq!(
+            decode_payload(PixEventKind::SetMarker, META_UTF16, &marker_utf16).unwrap(),
+            m_v1
+        );
 
-        // Same V2 GPU blob passed under D3D12_EVENT_METADATA (0) via Xbox PIXSetGPUMarkerOnContext.
-        let decoded0 = decode_marker(EventKind::SetMarker, METADATA_UNICODE, &wire2).unwrap();
-        assert_eq!(decoded0.name, "LightingPass");
-        assert_eq!(decoded0.color, MarkerColor::Indexed(5));
+        let end_ev = decode_gpu_marker(OPCODE_END, &golden_end_ts42()).unwrap();
+        assert_eq!(end_ev.kind, PixEventKind::EndEvent);
+        assert!(end_ev.name.is_empty());
+        assert_eq!(end_ev.timestamp, 0x42);
     }
 
     #[test]
-    fn pix3_fast_copy_ignores_garbage_after_nul_terminator() {
-        // Simulate PIXCopyEventStringArgumentFast reading past NUL in the same QWORD.
-        let mut q = vec![0u64];
-        let mut raw = *b"Hi\0XXXXX";
-        raw[3..8].copy_from_slice(b"TRASH");
-        q.push(u64::from_le_bytes(raw));
-        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_STRING_IS_ANSI);
-        let wire = to_wire_bytes(&q);
-        let decoded = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB, &wire).unwrap();
-        assert_eq!(decoded.name, "Hi");
+    fn entrypoint_overrides_blob_kind_and_rejects_unknown_gpu_opcodes() {
+        let end_blob = gpu_end_ts0();
+        let metas = [META_BLOB, META_BLOB_V2, META_UTF16, 42, 999];
 
-        // Same for UTF-16LE: garbage u16s after 0x0000 in the same QWORD.
-        let mut q2 = vec![0u64];
-        let units: [u16; 4] = [u16::from(b'A'), 0, 0xBEEF, 0xCAFE];
-        let mut bytes = [0u8; 8];
-        for (i, u) in units.iter().enumerate() {
-            bytes[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        // A SetMarker call carrying an END blob stays a marker; it must never close a scope.
+        for meta in metas {
+            let m = decode_payload(PixEventKind::SetMarker, meta, &end_blob).unwrap();
+            assert_eq!(m.kind, PixEventKind::SetMarker, "meta={meta}");
         }
-        q2.push(u64::from_le_bytes(bytes));
-        q2[0] = encode_event_info(0, EVENT_BEGIN, q2.len() as u8, 0);
-        let wire2 = to_wire_bytes(&q2);
-        let decoded2 = decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB, &wire2).unwrap();
-        assert_eq!(decoded2.name, "A");
+        let gpu_marker_end = decode_gpu_marker(OPCODE_MARKER, &golden_end_ts42()).unwrap();
+        assert_eq!(gpu_marker_end.kind, PixEventKind::SetMarker);
+        assert_eq!(gpu_marker_end.timestamp, 0x42);
+
+        // A BeginEvent call carrying a MARKER blob still opens a scope, with the blob's text.
+        let marker = golden_marker_utf16();
+        for meta in metas {
+            let opened = decode_payload(PixEventKind::BeginEvent, meta, &marker).unwrap();
+            assert_eq!(opened.kind, PixEventKind::BeginEvent, "meta={meta}");
+            assert_eq!(opened.name, "Cue:Sun", "meta={meta}");
+            assert_eq!(opened.color, PixColor::Indexed(3), "meta={meta}");
+        }
+        let gpu_begin_marker = decode_gpu_marker(OPCODE_BEGIN, &marker).unwrap();
+        assert_eq!(gpu_begin_marker.kind, PixEventKind::BeginEvent);
+        assert_eq!(gpu_begin_marker.name, "Cue:Sun");
+
+        // Opcodes outside END/BEGIN/MARKER are refused whatever the payload holds.
+        let begin = golden_begin_ansi();
+        let end42 = golden_end_ts42();
+        let payloads: [&[u8]; 7] = [
+            &begin,
+            &marker,
+            &end42,
+            &end_blob,
+            b"PlainLabel\0",
+            b"Label\0",
+            &[],
+        ];
+        for invalid_op in [3u8, 4, 5, 7, 0x7F, 0xFF] {
+            for (i, payload) in payloads.iter().enumerate() {
+                assert!(
+                    decode_gpu_marker(invalid_op, payload).is_none(),
+                    "op={invalid_op:#x} payload #{i}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn pix3_formatted_varargs_ints_floats_strings_pointers_chars() {
-        let mut q = vec![0u64, 0xFFAA_BBCC];
-        push_ansi_qwords(
-            &mut q,
+    fn plain_strings_keep_entry_kind_and_carry_no_colour() {
+        let shadow: Vec<u8> = "ShadowPass\0"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let wide = decode_payload(PixEventKind::BeginEvent, META_UTF16, &shadow).unwrap();
+        assert_eq!(wide.kind, PixEventKind::BeginEvent);
+        assert_eq!(wide.name, "ShadowPass");
+        assert_eq!(wide.color, PixColor::None);
+
+        let narrow = decode_payload(
+            PixEventKind::SetMarker,
+            META_ANSI,
+            b"GBufferResolve\0garbage",
+        )
+        .unwrap();
+        assert_eq!(narrow.kind, PixEventKind::SetMarker);
+        assert_eq!(narrow.name, "GBufferResolve");
+    }
+
+    #[test]
+    fn pix3_blobs_carry_explicit_and_palette_colours() {
+        // ANSI format with an explicit ARGB word and a non-zero timestamp.
+        let mut argb = vec![0u64, 0xFF11_2233];
+        append_ansi_str(&mut argb, "OpaquePass");
+        argb[0] = pack_event_hdr(
+            0x1234,
+            OPCODE_BEGIN,
+            argb.len() as u8,
+            FLAG_ON_CONTEXT | FLAG_ANSI_FORMAT | FLAG_EXPLICIT_ARGB,
+        );
+        let got =
+            decode_payload(PixEventKind::BeginEvent, META_BLOB, &words_to_bytes(&argb)).unwrap();
+        assert_eq!(got.kind, PixEventKind::BeginEvent);
+        assert_eq!(got.name, "OpaquePass");
+        assert_eq!(got.color, PixColor::Argb(0xFF11_2233));
+        assert_eq!(got.timestamp, 0x1234);
+
+        // UTF-16 format with palette entry 5, sent once as V2 and once under metadata 0,
+        // where the decoder has to recognise the blob by its shape.
+        let mut palette = vec![0u64];
+        append_wide_str(&mut palette, "LightingPass");
+        palette[0] = pack_event_hdr(
+            0,
+            OPCODE_MARKER,
+            palette.len() as u8,
+            FLAG_ON_CONTEXT | (5 << 4),
+        );
+        let bytes = words_to_bytes(&palette);
+        let v2 = decode_payload(PixEventKind::SetMarker, META_BLOB_V2, &bytes).unwrap();
+        assert_eq!(v2.kind, PixEventKind::SetMarker);
+        assert_eq!(v2.name, "LightingPass");
+        assert_eq!(v2.color, PixColor::Indexed(5));
+        let sniffed = decode_payload(PixEventKind::SetMarker, META_UTF16, &bytes).unwrap();
+        assert_eq!(sniffed.name, "LightingPass");
+        assert_eq!(sniffed.color, PixColor::Indexed(5));
+    }
+
+    #[test]
+    fn format_string_stops_at_nul_even_with_junk_in_the_same_qword() {
+        // The title's fast string copy writes whole QWORDs, so bytes after the NUL are junk.
+        let ansi = vec![
+            pack_event_hdr(0, OPCODE_MARKER, 2, FLAG_ANSI_FORMAT),
+            u64::from_le_bytes(*b"Hi\0TRASH"),
+        ];
+        let got =
+            decode_payload(PixEventKind::SetMarker, META_BLOB, &words_to_bytes(&ansi)).unwrap();
+        assert_eq!(got.name, "Hi");
+
+        let mut wide_word = [0u8; 8];
+        for (slot, unit) in wide_word
+            .chunks_exact_mut(2)
+            .zip([u16::from(b'A'), 0, 0xBEEF, 0xCAFE])
+        {
+            slot.copy_from_slice(&unit.to_le_bytes());
+        }
+        let wide = vec![
+            pack_event_hdr(0, OPCODE_BEGIN, 2, 0),
+            u64::from_le_bytes(wide_word),
+        ];
+        let got =
+            decode_payload(PixEventKind::BeginEvent, META_BLOB, &words_to_bytes(&wide)).unwrap();
+        assert_eq!(got.name, "A");
+    }
+
+    #[test]
+    fn gpu_end_from_encoder_and_blob_at_odd_address() {
+        let end = words_to_bytes(&[pack_event_hdr(0, OPCODE_END, 1, 0)]);
+        assert_eq!(
+            decode_gpu_marker(OPCODE_END, &end).unwrap().kind,
+            PixEventKind::EndEvent
+        );
+
+        // The blob starts one byte into the buffer, so it is not 8-byte aligned in memory.
+        let mut words = vec![0u64];
+        append_ansi_str(&mut words, "Unaligned");
+        words[0] = pack_event_hdr(0, OPCODE_MARKER, words.len() as u8, FLAG_ANSI_FORMAT);
+        let mut shifted = vec![0xAAu8];
+        shifted.extend_from_slice(&words_to_bytes(&words));
+        let got = decode_gpu_marker(OPCODE_MARKER, &shifted[1..]).unwrap();
+        assert_eq!(got.name, "Unaligned");
+    }
+
+    #[test]
+    fn formats_varargs_positional_alignment_and_plain_strings() {
+        let wide: Vec<u8> = "GBuffer\0"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let plain_wide = decode_payload(PixEventKind::BeginEvent, META_UTF16, &wide).unwrap();
+        assert_eq!(plain_wide.name, "GBuffer");
+        assert_eq!(plain_wide.kind, PixEventKind::BeginEvent);
+        assert_eq!(plain_wide.color, PixColor::None);
+        let plain_ansi = decode_payload(PixEventKind::SetMarker, META_ANSI, b"Sky\0junk").unwrap();
+        assert_eq!(plain_ansi.name, "Sky");
+        assert_eq!(plain_ansi.kind, PixEventKind::SetMarker);
+
+        let mut w = vec![0u64, 0xFFAA_BBCC];
+        append_ansi_str(
+            &mut w,
+            "Draw %s %S %ls d=%d u=%u hex=%#06x ptr=%p f=%.2f c=%c %%",
+        );
+        w.push(pack_str_info(true, 8, 0));
+        append_ansi_str(&mut w, "Mesh");
+        w.push(pack_str_info(false, 8, 0));
+        append_wide_str(&mut w, "LOD0");
+        w.push(0);
+        w.push((-42i64) as u64);
+        w.push(99u64);
+        w.push(0x2au64);
+        w.push(0x0000_0001_4000_1000u64);
+        w.push(3.5f64.to_bits());
+        w.push(u64::from(b'Z'));
+        w[0] = pack_event_hdr(
+            0,
+            OPCODE_BEGIN,
+            w.len() as u8,
+            FLAG_ON_CONTEXT | FLAG_ANSI_FORMAT | FLAG_EXPLICIT_ARGB,
+        );
+        let decoded_ev = decode_gpu_marker(OPCODE_BEGIN, &words_to_bytes(&w)).unwrap();
+        assert_eq!(
+            decoded_ev.name,
+            "Draw Mesh LOD0 (null) d=-42 u=99 hex=0x002a ptr=0x0000000140001000 f=3.50 c=Z %"
+        );
+
+        // The same pass with `%i` (a 64-bit 17) and upper-case `%X` (0xDEADBEEF) in the mix.
+        let mut x = vec![0u64, 0xFFAA_BBCC];
+        append_ansi_str(
+            &mut x,
             "Draw %s %S %ls d=%d i=%i u=%u hex=%#06x HEX=%X ptr=%p f=%.2f c=%c %%",
         );
-        // %s -> ANSI string arg
-        q.push(encode_string_info(true, 8, 0));
-        push_ansi_qwords(&mut q, "Mesh");
-        // %S -> UTF-16LE string arg
-        q.push(encode_string_info(false, 8, 0));
-        push_utf16_qwords(&mut q, "LOD0");
-        // %ls -> NULL pointer (0ull)
-        q.push(0);
-        // %d -> INT32(-42) sign-extended to INT64
-        q.push((-42_i64) as u64);
-        // %i -> INT64(17)
-        q.push(17_u64);
-        // %u -> UINT32(99)
-        q.push(99_u64);
-        // %#06x -> 0x002a
-        q.push(0x2a_u64);
-        // %X -> DEADBEEF
-        q.push(0xDEAD_BEEF_u64);
-        // %p -> 0x0000000140001000
-        q.push(0x0000_0001_4000_1000_u64);
-        // %f -> f64 (3.5f32 as f64)
-        q.push((3.5_f64).to_bits());
-        // %c -> 'Z'
-        q.push(u64::from(b'Z'));
-
-        q[0] = encode_event_info(
+        x.push(pack_str_info(true, 8, 0));
+        append_ansi_str(&mut x, "Mesh");
+        x.push(pack_str_info(false, 8, 0));
+        append_wide_str(&mut x, "LOD0");
+        x.extend([
             0,
-            EVENT_BEGIN,
-            q.len() as u8,
-            META_ON_CONTEXT | META_STRING_IS_ANSI | META_HAS_COLOR,
+            (-42i64) as u64,
+            17,
+            99,
+            0x2a,
+            0xDEAD_BEEF,
+            0x0000_0001_4000_1000,
+            3.5f64.to_bits(),
+            u64::from(b'Z'),
+        ]);
+        x[0] = pack_event_hdr(
+            0,
+            OPCODE_BEGIN,
+            x.len() as u8,
+            FLAG_ON_CONTEXT | FLAG_ANSI_FORMAT | FLAG_EXPLICIT_ARGB,
         );
-        let wire = to_wire_bytes(&q);
-        let decoded = decode_gpu_marker(EVENT_BEGIN, &wire).unwrap();
-        assert_eq!(decoded.kind, EventKind::BeginEvent);
+        let full = decode_gpu_marker(OPCODE_BEGIN, &words_to_bytes(&x)).unwrap();
+        assert_eq!(full.kind, PixEventKind::BeginEvent);
         assert_eq!(
-            decoded.name,
-            "Draw Mesh LOD0 (null) d=-42 i=17 u=99 hex=0x002a HEX=DEADBEEF ptr=0x0000000140001000 f=3.50 c=Z %"
+            full.name,
+            "Draw Mesh LOD0 (null) d=-42 i=17 u=99 hex=0x002a HEX=DEADBEEF \
+             ptr=0x0000000140001000 f=3.50 c=Z %"
         );
+
+        let mut p = vec![0u64];
+        append_wide_str(&mut p, "P %2$04d: %1$.4s (%3$lld)");
+        p.push(pack_str_info(true, 16, 3));
+        let mut blk = [0xEEu8; 16];
+        blk[3..10].copy_from_slice(b"Shadows");
+        blk[10] = 0;
+        p.push(u64::from_le_bytes(blk[0..8].try_into().unwrap()));
+        p.push(u64::from_le_bytes(blk[8..16].try_into().unwrap()));
+        p.push(7);
+        p.push(5_000_000_000);
+        p[0] = pack_event_hdr(0, OPCODE_MARKER, p.len() as u8, FLAG_ON_CONTEXT);
+        let pos_dec =
+            decode_payload(PixEventKind::SetMarker, META_BLOB_V2, &words_to_bytes(&p)).unwrap();
+        assert_eq!(pos_dec.name, "P 0007: Shad (5000000000)");
     }
 
     #[test]
-    fn pix3_positional_width_precision_and_string_alignment() {
-        let mut q = vec![0u64];
-        push_utf16_qwords(&mut q, "Pass %2$04d: %1$.4s (%3$lld)");
-        // Arg 1: string with alignment = 3 bytes and chunk_size = 16.
-        q.push(encode_string_info(true, 16, 3));
-        let mut aligned_chunk = [0xEEu8; 16];
-        aligned_chunk[3..10].copy_from_slice(b"Shadows");
-        aligned_chunk[10] = 0;
-        q.push(u64::from_le_bytes(aligned_chunk[0..8].try_into().unwrap()));
-        q.push(u64::from_le_bytes(aligned_chunk[8..16].try_into().unwrap()));
-        // Arg 2: 7
-        q.push(7);
-        // Arg 3: 5_000_000_000
-        q.push(5_000_000_000);
-
-        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_ON_CONTEXT);
-        let wire = to_wire_bytes(&q);
-        let decoded = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &wire).unwrap();
-        assert_eq!(decoded.name, "Pass 0007: Shad (5000000000)");
-    }
-
-    #[test]
-    fn insert_gpu_marker_end_event_and_unaligned_buffers() {
-        let end_q = [encode_event_info(0, EVENT_END, 1, 0)];
-        let end_wire = to_wire_bytes(&end_q);
-        let end = decode_gpu_marker(EVENT_END, &end_wire).unwrap();
-        assert_eq!(end.kind, EventKind::EndEvent);
-
-        // Unaligned byte slice offset by +1 byte.
-        let mut unaligned = vec![0xAAu8];
-        let mut q = vec![0u64];
-        push_ansi_qwords(&mut q, "Unaligned");
-        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_STRING_IS_ANSI);
-        unaligned.extend_from_slice(&to_wire_bytes(&q));
-        let m = decode_gpu_marker(EVENT_MARKER, &unaligned[1..]).unwrap();
-        assert_eq!(m.name, "Unaligned");
-    }
-
-    #[test]
-    fn fuzz_and_adversarial_inputs_never_panic_and_stay_bounded() {
-        // Empty and tiny truncated buffers.
-        assert!(decode_marker(EventKind::SetMarker, METADATA_UNICODE, &[]).is_none());
+    fn fuzz_and_adversarial_payloads_stay_bounded_and_never_panic() {
+        assert!(decode_payload(PixEventKind::SetMarker, META_UTF16, &[]).is_none());
+        let opened = decode_payload(PixEventKind::BeginEvent, META_UTF16, &[]).unwrap();
+        assert_eq!(opened.kind, PixEventKind::BeginEvent);
         assert_eq!(
-            decode_marker(EventKind::BeginEvent, METADATA_UNICODE, &[])
-                .unwrap()
-                .kind,
-            EventKind::BeginEvent
+            decode_gpu_marker(OPCODE_END, &[]).unwrap().kind,
+            PixEventKind::EndEvent
         );
-        assert_eq!(
-            decode_gpu_marker(EVENT_END, &[]).unwrap().kind,
-            EventKind::EndEvent
-        );
-        for len in 0..16 {
-            let buf = vec![0xFFu8; len];
-            let _ = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB, &buf);
-            let _ = decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB_V2, &buf);
-            let _ = decode_marker(EventKind::SetMarker, METADATA_UNICODE, &buf);
-            let _ = decode_marker(EventKind::SetMarker, METADATA_ANSI, &buf);
-            let _ = decode_gpu_marker(EVENT_BEGIN, &buf);
+
+        // Short all-ones buffers: every path must cope with fewer bytes than a header.
+        for short in 0..16 {
+            let ones = vec![0xFFu8; short];
+            let _ = decode_payload(PixEventKind::SetMarker, META_BLOB, &ones);
+            let _ = decode_payload(PixEventKind::BeginEvent, META_BLOB_V2, &ones);
+            let _ = decode_payload(PixEventKind::SetMarker, META_UTF16, &ones);
+            let _ = decode_payload(PixEventKind::SetMarker, META_ANSI, &ones);
+            let _ = decode_gpu_marker(OPCODE_BEGIN, &ones);
         }
 
-        // Format string missing varargs, invalid specifiers, huge widths, %n safety.
-        let mut q = vec![0u64];
-        push_ansi_qwords(&mut q, "%99999999d %n %s %d %q %");
-        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_STRING_IS_ANSI);
-        let wire = to_wire_bytes(&q);
-        let d = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB, &wire).unwrap();
-        assert!(d.name.chars().count() <= MAX_OUTPUT_CHARS);
-        assert!(d.name.contains("<missing>"));
+        let mut bad_fmt = vec![0u64];
+        append_ansi_str(&mut bad_fmt, "%99999999d %n %s %d %q %");
+        bad_fmt[0] = pack_event_hdr(0, OPCODE_MARKER, bad_fmt.len() as u8, FLAG_ANSI_FORMAT);
+        let res = decode_payload(
+            PixEventKind::SetMarker,
+            META_BLOB,
+            &words_to_bytes(&bad_fmt),
+        )
+        .unwrap();
+        assert!(res.name.chars().count() <= OUTPUT_CHAR_LIMIT);
+        assert!(res.name.contains("<missing>"));
 
-        // Deterministic pseudo-random fuzz over arbitrary bytes and metadata versions,
-        // paired with a positive control appending each fuzz payload as trailing bytes
-        // behind a valid golden PIX3 V2 blob.
-        let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABE;
-        let mut next_u64 = || -> u64 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for iter in 0..2000 {
-            let len = (next_u64() % 160) as usize;
-            let mut bytes = Vec::with_capacity(len);
-            while bytes.len() < len {
-                bytes.extend_from_slice(&next_u64().to_le_bytes());
-            }
-            bytes.truncate(len);
-            for meta in [
-                METADATA_UNICODE,
-                METADATA_ANSI,
-                METADATA_PIX3BLOB,
-                METADATA_PIX3BLOB_V2,
-                999,
-            ] {
-                if let Some(m) = decode_marker(EventKind::SetMarker, meta, &bytes) {
-                    assert_eq!(m.kind, EventKind::SetMarker);
-                    assert!(m.name.chars().count() <= MAX_OUTPUT_CHARS);
+        let marker = golden_marker_utf16();
+        // Two independent xorshift streams, 2000 payloads each.
+        for seed in [0x9E37_79B9_7F4A_7C15u64, 0xDEAD_BEEF_CAFE_BABE] {
+            let mut word = seed;
+            let mut next_word = || {
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
+                word
+            };
+            for round in 0..2000 {
+                let len = (next_word() % 160) as usize;
+                let mut buf = Vec::with_capacity(len);
+                while buf.len() < len {
+                    buf.extend_from_slice(&next_word().to_le_bytes());
                 }
-            }
-            for op in [EVENT_END, EVENT_BEGIN, EVENT_MARKER] {
-                if let Some(m) = decode_gpu_marker(op, &bytes) {
-                    assert!(m.name.chars().count() <= MAX_OUTPUT_CHARS);
+                buf.truncate(len);
+                for discriminator in [META_UTF16, META_ANSI, META_BLOB, META_BLOB_V2, 777, 999] {
+                    if let Some(m) = decode_payload(PixEventKind::SetMarker, discriminator, &buf) {
+                        assert_eq!(m.kind, PixEventKind::SetMarker);
+                        assert!(m.name.chars().count() <= OUTPUT_CHAR_LIMIT);
+                    }
                 }
-            }
-            assert!(decode_gpu_marker(7, &bytes).is_none());
+                for op in [OPCODE_END, OPCODE_BEGIN, OPCODE_MARKER] {
+                    if let Some(m) = decode_gpu_marker(op, &buf) {
+                        assert!(m.name.chars().count() <= OUTPUT_CHAR_LIMIT);
+                    }
+                }
+                assert!(decode_gpu_marker(7, &buf).is_none());
 
-            // Positive control every 32 iterations: arbitrary fuzzed trailing bytes
-            // appended after GOLDEN_PIX3_MARKER_UTF16_INDEXED never corrupt decoding.
-            if iter % 32 == 0 {
-                let mut valid_plus_tail = GOLDEN_PIX3_MARKER_UTF16_INDEXED.to_vec();
-                valid_plus_tail.extend_from_slice(&bytes);
-                let ok =
-                    decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &valid_plus_tail)
-                        .unwrap();
-                assert_eq!(ok.kind, EventKind::SetMarker);
-                assert_eq!(ok.name, "Cue:Sun");
-                assert_eq!(ok.color, MarkerColor::Indexed(3));
+                // Every 32nd payload rides behind a valid blob; the blob must still decode.
+                if round % 32 == 0 {
+                    let mut valid_then_noise = marker.clone();
+                    valid_then_noise.extend_from_slice(&buf);
+                    let decoded =
+                        decode_payload(PixEventKind::SetMarker, META_BLOB_V2, &valid_then_noise)
+                            .unwrap();
+                    assert_eq!(decoded.kind, PixEventKind::SetMarker);
+                    assert_eq!(decoded.name, "Cue:Sun");
+                    assert_eq!(decoded.color, PixColor::Indexed(3));
+                }
             }
         }
     }

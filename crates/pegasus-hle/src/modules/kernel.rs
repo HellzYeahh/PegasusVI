@@ -156,15 +156,15 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
-    // Values below 0x10000 are ordinals; we export by name only. A miss
-    // fails as the host's does, with the last error set.
+    // Ordinal lookups (< 0x10000) are rejected with ERROR_PROC_NOT_FOUND because
+    // HLE modules bind exports strictly by ASCII name.
     if (name as usize) < 0x1_0000 {
         tracing::warn!(
             module = m.name,
             ordinal = name as usize,
-            "GetProcAddress: by ordinal, not supported"
+            "HLE GetProcAddress does not resolve ordinals"
         );
-        host::set_last_error(ERROR_PROC_NOT_FOUND);
+        host::set_last_error(WIN32_PROC_NOT_FOUND);
         return std::ptr::null_mut();
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
@@ -173,7 +173,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         Some(e) => e.address as *mut c_void,
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
-            host::set_last_error(ERROR_PROC_NOT_FOUND);
+            host::set_last_error(WIN32_PROC_NOT_FOUND);
             std::ptr::null_mut()
         }
     }
@@ -236,64 +236,76 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
-    tracing::info!(code, from = %host::callers(), "title: exits");
-    super::gameinput::shutdown();
-    host::exit(code)
+    tracing::info!(exit_code = code, stack = %host::callers(), "title invoked CRT exit");
+    crate::modules::gameinput::shutdown();
+    host::exit(code);
 }
 
-/// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
+/// Logs CRT `abort()` with caller frames and winds down input devices before aborting.
 pub extern "C" fn abort() -> ! {
-    tracing::error!(from = %host::callers(), "title: aborts");
-    super::gameinput::shutdown();
+    tracing::error!(stack = %host::callers(), "title invoked CRT abort");
+    crate::modules::gameinput::shutdown();
     host::abort()
 }
 
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
-    tracing::error!(from = %host::callers(), "title: calls terminate");
-    super::gameinput::shutdown();
+    tracing::error!(stack = %host::callers(), "title invoked CRT terminate");
+    crate::modules::gameinput::shutdown();
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
-    tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
+    tracing::error!(stack = %host::callers(), "title hit CRT invalid-parameter handler");
     host::abort()
 }
 
-/// Logs where the host C runtime's `abort` was called from: an exit with
-/// code 3 that the title's own hooks above never see, from inside a host
-/// DLL the title passes through to (its C++ runtime terminating on an
-/// exception nothing catches, a library's own fatal check) or from ours.
-/// Under Proton the title vanished this way during its first load with
-/// nothing in any log. The handler returns, and the abort goes on.
-pub fn report_host_aborts() {
+/// Installs a `SIGABRT` handler so unexpected host-CRT aborts (exit code 3, including
+/// uncaught exceptions inside host DLLs or Wine/Proton layers) record a symbolized
+/// stack trace to the PegasusVI crash log before the process terminates.
+pub fn log_crt_aborts() {
+    // installs SIGABRT crash-log backtrace hook
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+
+    const CRT_SIGABRT: i32 = 22;
+    const MAX_ABORT_FRAMES: usize = 40;
+
     unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        #[link_name = "signal"]
+        fn crt_signal(signum: i32, callback: extern "C" fn(i32)) -> usize;
     }
-    extern "C" fn on_abort(_: i32) {
-        let mut frames = [std::ptr::null_mut(); 40];
-        // SAFETY: fills at most `frames.len()` return addresses.
-        let n = unsafe {
-            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+
+    extern "C" fn handle_sigabrt(_signum: i32) {
+        let mut addrs = [std::ptr::null_mut(); MAX_ABORT_FRAMES];
+        // SAFETY: `addrs` has capacity `MAX_ABORT_FRAMES` for stack return pointers.
+        let captured = unsafe {
+            RtlCaptureStackBackTrace(
+                0,
+                addrs.len() as u32,
+                addrs.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
         };
-        let stack: Vec<_> = frames[..usize::from(n)]
+        let trace = addrs[..usize::from(captured)]
             .iter()
-            .map(|&f| pegasus_loader::locate(f as usize))
-            .collect();
-        let thread = std::thread::current();
-        pegasus_loader::log_crash(&format!(
-            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
-            thread.id(),
-            thread.name().unwrap_or("unnamed"),
-            stack.join(" < ")
-        ));
+            .map(|&ptr| pegasus_loader::locate(ptr as usize))
+            .collect::<Vec<_>>()
+            .join(" < ");
+        let cur = std::thread::current();
+        let summary = format!(
+            "host SIGABRT (exit 3) on thread {:?} ({}): {trace}",
+            cur.id(),
+            cur.name().unwrap_or("unnamed"),
+        );
+        pegasus_loader::log_crash(&summary);
     }
-    const SIGABRT: i32 = 22;
-    // SAFETY: the C runtime's `signal` with a handler of the right type.
-    unsafe { signal(SIGABRT, on_abort) };
+
+    // SAFETY: Registers a C-ABI signal handler for `SIGABRT` in the host UCRT.
+    unsafe {
+        let _ = crt_signal(CRT_SIGABRT, handle_sigabrt);
+    }
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
@@ -321,8 +333,8 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
-        tracing::info!(code, from = %host::callers(), "title: terminates the process");
-        super::gameinput::shutdown();
+        tracing::info!(exit_code = code, stack = %host::callers(), "title invoked TerminateProcess on self");
+        crate::modules::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -352,7 +364,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
             Err(error) => {
-                tracing::error!(dll = file, %error, "title DLL: mapping failed");
+                tracing::error!(dll = file, %error, "failed to map title DLL");
                 host::set_last_error(ERROR_MOD_NOT_FOUND);
                 return Some(std::ptr::null_mut());
             }
@@ -365,7 +377,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     let host_dll = HostPolicy::default().allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
-            tracing::debug!(dll = file, "pseudo module: loaded");
+            tracing::debug!(dll = file, "resolved HLE pseudo-module");
         }
         return Some(handle(m));
     }
@@ -385,75 +397,82 @@ fn refuse(file: &str) {
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
-        tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        tracing::warn!(dll = file, "blocked host DLL outside allowlist policy");
         refused.push(file);
     }
 }
 
-/// The title's `main` arguments: the count and the vector the C runtime's
-/// `__argc` and `__argv` would hold in a process of the title's own.
-struct TitleArgs {
-    argc: usize,
-    argv: usize,
+/// Leaked process-lifetime C-ABI `argc`/`argv` storage exposed to the title's CRT.
+struct CrtArgVector {
+    argc_ptr: usize,
+    argv_ptr: usize,
 }
 
-static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
+static CRT_ARG_VECTOR: std::sync::OnceLock<CrtArgVector> = std::sync::OnceLock::new();
 
-/// The title's executable and the arguments given for it. Set once, before
-/// the title starts; without it the title reads ours from the host's C
-/// runtime, where its first argument is our subcommand (the title compares
-/// `argv[1]` alone with `-skipToIIS`, title+0x2216220).
-pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
-    let strings: Vec<*mut std::ffi::c_char> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .filter_map(|arg| std::ffi::CString::new(arg).ok())
-        .map(std::ffi::CString::into_raw)
-        .collect();
-    let argc = Box::leak(Box::new(strings.len() as i32));
-    // The vector ends with a null pointer, as the C runtime's does.
-    let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
-        strings
-            .into_iter()
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect(),
-    );
-    let argv = Box::leak(Box::new(vector.as_mut_ptr()));
-    let _ = TITLE_ARGS.set(TitleArgs {
-        argc: std::ptr::from_mut(argc) as usize,
-        argv: std::ptr::from_mut(argv) as usize,
-    });
-}
+impl CrtArgVector {
+    fn build(exe_path: &std::path::Path, extra_args: &[String]) -> Self {
+        let mut raw_ptrs: Vec<*mut std::ffi::c_char> = Vec::with_capacity(extra_args.len() + 2);
+        if let Ok(c_exe) = std::ffi::CString::new(exe_path.to_string_lossy().into_owned()) {
+            raw_ptrs.push(c_exe.into_raw());
+        }
+        for arg in extra_args {
+            if let Ok(c_arg) = std::ffi::CString::new(arg.as_str()) {
+                raw_ptrs.push(c_arg.into_raw());
+            }
+        }
+        let arg_count = raw_ptrs.len() as i32;
+        raw_ptrs.push(std::ptr::null_mut());
 
-/// `int* __p___argc()`: the address of the title's argument count.
-pub extern "C" fn __p___argc() -> *mut i32 {
-    match TITLE_ARGS.get() {
-        Some(args) => args.argc as *mut i32,
-        None => host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)(),
-    }
-}
+        let leaked_count: &'static mut i32 = Box::leak(Box::new(arg_count));
+        let leaked_slice: &'static mut [*mut std::ffi::c_char] =
+            Box::leak(raw_ptrs.into_boxed_slice());
+        let leaked_argv: &'static mut *mut *mut std::ffi::c_char =
+            Box::leak(Box::new(leaked_slice.as_mut_ptr()));
 
-/// `char*** __p___argv()`: the address of the title's argument vector.
-pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
-    match TITLE_ARGS.get() {
-        Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
-        None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+        Self {
+            argc_ptr: (leaked_count as *mut i32) as usize,
+            argv_ptr: (leaked_argv as *mut *mut *mut std::ffi::c_char) as usize,
         }
     }
 }
 
-/// `_register_thread_local_exe_atexit_callback`, which the title's C runtime
-/// calls at its start with what runs the destructors of its executable's
-/// thread-local objects: taken here and not handed to the host's C runtime.
-/// That one keeps a single callback for the process and ends the process
-/// at a second (`terminate`), and the host program's own start-up may have
-/// registered one first (the build with the Tracy client does). The
-/// title's is not called: it would run at the title's return from `main`,
-/// where the process ends.
-pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
+/// Configures the title executable path and command-line arguments returned by
+/// `__p___argc` / `__p___argv`, isolating title argument parsing (such as
+/// `-skipToIIS`) from `pegasus.exe`'s own CLI subcommand and flags.
+pub fn set_title_args(exe_path: &std::path::Path, extra_args: &[String]) {
+    let _ = CRT_ARG_VECTOR.set(CrtArgVector::build(exe_path, extra_args));
+}
+
+/// UCRT `__p___argc()` override returning the title's isolated argument count pointer.
+pub extern "C" fn __p___argc() -> *mut std::ffi::c_int {
+    if let Some(vec) = CRT_ARG_VECTOR.get() {
+        return vec.argc_ptr as *mut std::ffi::c_int;
+    }
+    let host_fn = host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut std::ffi::c_int);
+    host_fn()
+}
+
+/// UCRT `__p___argv()` override returning the title's isolated argument vector pointer.
+pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
+    // isolated title argv
+    if let Some(vec) = CRT_ARG_VECTOR.get() {
+        return vec.argv_ptr as *mut *mut *mut std::ffi::c_char;
+    }
+    let host_fn =
+        host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char);
+    host_fn()
+}
+
+/// Absorbs UCRT `_register_thread_local_exe_atexit_callback`.
+///
+/// The Windows UCRT allows only a single process-wide registration and calls
+/// `terminate()` if a second one is registered (e.g., when our host binary or Tracy
+/// already registered one). Swallowing the title's callback prevents premature aborts.
+pub extern "C" fn _register_thread_local_exe_atexit_callback(_cb: usize) {}
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
-const ERROR_PROC_NOT_FOUND: u32 = 127;
+const WIN32_PROC_NOT_FOUND: u32 = 127;
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -487,9 +506,18 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
-            hle_export!(__p___argc),
-            hle_export!(__p___argv),
-            hle_export!(_register_thread_local_exe_atexit_callback),
+            crate::HleExport {
+                name: "__p___argc",
+                address: __p___argc as *const () as usize,
+            },
+            crate::HleExport {
+                name: "__p___argv",
+                address: __p___argv as *const () as usize,
+            },
+            crate::HleExport {
+                name: "_register_thread_local_exe_atexit_callback",
+                address: _register_thread_local_exe_atexit_callback as *const () as usize,
+            },
         ],
     }
 }

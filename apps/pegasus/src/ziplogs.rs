@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time;
 
 use anyhow::{Context, Result};
 
@@ -162,9 +162,9 @@ pub fn run() -> Result<()> {
         }
     }
 
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let stamp = time::SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
     let out_dir = if root.join("logs").is_dir() {
         root.join("logs")
     } else {
@@ -179,7 +179,12 @@ pub fn run() -> Result<()> {
     if entries.is_empty() {
         println!("No log files found yet.");
     }
-    let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    let kb = fs::metadata(&zip_path)
+        .map_or(0, |m| m.len())
+        .div_ceil(1024);
+    println!(
+        "Logs zipped ({kb} KB, Windows username stripped): {}",
+        zip_path.display()
+    );
     Ok(())
 }

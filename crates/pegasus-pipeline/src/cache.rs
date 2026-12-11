@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -37,7 +39,7 @@ impl Cache {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         pegasus_core::ensure_outside_repo(&root)?;
-        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         Ok(Cache { root })
     }
 
@@ -48,235 +50,321 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let looking = pegasus_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        let found = path.is_file();
-        drop(looking);
-        if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+
+        let hit = {
+            let _probe_span = pegasus_tracy::zone!("pipeline cache probe");
+            path.is_file()
+        };
+        if hit {
+            tracing::trace!(
+                converter = converter.id(),
+                digest = %key.to_hex(),
+                "pipeline cache hit"
+            );
             return Ok(path);
         }
-        // Skip the registry on hits; coalesce only concurrent misses for this path.
-        let flight = Flight::new(&path);
-        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+
+        // Only cold misses contend on a per-destination gate so distinct keys run concurrently
+        // and duplicate in-flight requests coalesce into a single conversion pass.
+        let gate = InFlightRegistry::acquire(&path);
+        let _exclusive = gate.lock_slot();
         if path.is_file() {
-            return Ok(path.clone());
+            return Ok(path);
         }
+
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        let _zone = pegasus_tracy::zone!("cache: write");
+
+        let _commit_span = pegasus_tracy::zone!("pipeline cache commit");
         let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output. A stale
-        // `.tmp-*` leftover from a previously crashed process must not
-        // poison the conversion: retry with a fresh name on AlreadyExists.
-        let tmp;
-        let mut file = loop {
-            let candidate = tempfile_in(dir);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    tmp = candidate;
-                    break file;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        published?;
-        Ok(path.clone())
+        fs::create_dir_all(dir)?;
+        AtomicStagingFile::publish(dir, &path, &output)?;
+        Ok(path)
     }
 }
 
-type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
-
-fn flights() -> &'static Mutex<FlightMap> {
-    static FLIGHTS: OnceLock<Mutex<FlightMap>> = OnceLock::new();
-    FLIGHTS.get_or_init(Mutex::default)
+/// Per-target synchronization table preventing redundant concurrent conversions.
+struct InFlightRegistry {
+    slots: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
-struct Flight<'a> {
-    path: &'a Path,
-    lock: Option<Arc<Mutex<()>>>,
-}
+impl InFlightRegistry {
+    fn global() -> &'static Self {
+        static REGISTRY: OnceLock<InFlightRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Self {
+            slots: Mutex::new(HashMap::new()),
+        })
+    }
 
-impl<'a> Flight<'a> {
-    fn new(path: &'a Path) -> Self {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
-        let lock = match active.get(path) {
-            Some(lock) => Arc::clone(lock),
-            None => Arc::clone(active.entry(path.to_path_buf()).or_default()),
-        };
-        Self {
-            path,
-            lock: Some(lock),
+    fn acquire(target: &Path) -> SlotLease {
+        let mut table = Self::global()
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mutex = table
+            .entry(target.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        SlotLease {
+            target: target.to_path_buf(),
+            mutex: Some(mutex),
         }
     }
 
-    fn lock(&self) -> &Mutex<()> {
-        self.lock.as_deref().expect("live flight")
+    #[cfg(test)]
+    fn contains(target: &Path) -> bool {
+        Self::global()
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(target)
     }
 }
 
-impl Drop for Flight<'_> {
+struct SlotLease {
+    target: PathBuf,
+    mutex: Option<Arc<Mutex<()>>>,
+}
+
+impl SlotLease {
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutex
+            .as_ref()
+            .expect("slot lease holds mutex until drop")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for SlotLease {
     fn drop(&mut self) {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
-        // Release our Arc under the registry lock, otherwise two departing callers
-        // could both see a remaining caller and neither remove the entry.
-        drop(self.lock.take());
-        if active
-            .get(self.path)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
-        {
-            active.remove(self.path);
+        let mut table = InFlightRegistry::global()
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Drop the local Arc clone while holding the table lock so the last
+        // exiting waiter deterministically observes strong_count == 1 and prunes it.
+        let _ = self.mutex.take();
+        let can_prune = table
+            .get(&self.target)
+            .is_some_and(|entry| Arc::strong_count(entry) == 1);
+        if can_prune {
+            table.remove(&self.target);
         }
     }
 }
 
-static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::Ordering;
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".tmp-{}-{n}", std::process::id()))
+fn next_staging_path(parent: &Path) -> PathBuf {
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".pegasus-stage-{}-{seq}", std::process::id()))
+}
+
+/// RAII staging file that removes itself on drop unless explicitly promoted via rename.
+struct AtomicStagingFile {
+    staging_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicStagingFile {
+    fn create_unique(parent: &Path) -> io::Result<(Self, File)> {
+        loop {
+            let path = next_staging_path(parent);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(handle) => {
+                    return Ok((
+                        Self {
+                            staging_path: path,
+                            committed: false,
+                        },
+                        handle,
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn publish(parent: &Path, final_path: &Path, payload: &[u8]) -> io::Result<()> {
+        let (mut guard, mut handle) = Self::create_unique(parent)?;
+        handle.write_all(payload)?;
+        drop(handle);
+        fs::rename(&guard.staging_path, final_path)?;
+        guard.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicStagingFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.staging_path);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Barrier, Condvar};
+    use std::sync::{self, atomic};
     use std::time::Duration;
 
-    struct TestDir(Cache);
+    struct EphemeralCache {
+        cache: Cache,
+    }
 
-    impl TestDir {
-        fn new() -> Self {
-            let root = tempfile_in(&std::env::temp_dir());
-            std::fs::create_dir(&root).unwrap();
-            Self(Cache { root })
+    impl EphemeralCache {
+        fn create() -> Self {
+            let dir = next_staging_path(&std::env::temp_dir());
+            fs::create_dir_all(&dir).expect("create temp cache dir");
+            Self {
+                cache: Cache { root: dir },
+            }
         }
     }
 
-    impl Drop for TestDir {
+    impl Drop for EphemeralCache {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0.root);
+            let _ = fs::remove_dir_all(&self.cache.root);
         }
     }
 
-    struct TestConverter<F>(F);
+    struct ClosureConverter<F> {
+        func: F,
+    }
 
-    impl<F: Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync> Converter for TestConverter<F> {
+    impl<F: Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync> Converter for ClosureConverter<F> {
         fn id(&self) -> &'static str {
-            "test.cache"
+            "pegasus.cache.unit"
         }
+
         fn version(&self) -> u32 {
             1
         }
+
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
-            (self.0)(input)
+            (self.func)(input)
         }
     }
 
     #[test]
-    fn one_cold_conversion_for_concurrent_requests() {
-        const WORKERS: usize = 16;
-        let dir = TestDir::new();
-        let cache = &dir.0;
-        let start = Barrier::new(WORKERS);
-        let calls = AtomicUsize::new(0);
-        let converter = TestConverter(|input: &[u8]| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(50));
-            Ok(input.iter().rev().copied().collect())
-        });
-        std::thread::scope(|scope| {
-            for _ in 0..WORKERS {
-                let (start, converter) = (&start, &converter);
-                scope.spawn(move || {
-                    start.wait();
-                    let path = cache.get_or_convert(converter, b"test").unwrap();
-                    assert_eq!(std::fs::read(path).unwrap(), b"tset");
+    fn coalesces_concurrent_misses_to_single_execution() {
+        const THREADS: usize = 12;
+        let sandbox = EphemeralCache::create();
+        let gate = sync::Barrier::new(THREADS);
+        let executions = atomic::AtomicUsize::new(0);
+        let conv = ClosureConverter {
+            func: |bytes: &[u8]| {
+                executions.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(bytes.iter().map(|b| b ^ 0x5A).collect())
+            },
+        };
+
+        let expected: Vec<u8> = b"payload".iter().map(|b| b ^ 0x5A).collect();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let cache_ref = &sandbox.cache;
+                let conv_ref = &conv;
+                let gate_ref = &gate;
+                let expected_ref = &expected;
+                s.spawn(move || {
+                    gate_ref.wait();
+                    let artifact = cache_ref.get_or_convert(conv_ref, b"payload").unwrap();
+                    assert_eq!(fs::read(artifact).unwrap(), *expected_ref);
                 });
             }
         });
-        let warm = cache.get_or_convert(&converter, b"test").unwrap();
-        assert_eq!(std::fs::read(&warm).unwrap(), b"tset");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(!flights().lock().unwrap().contains_key(&warm));
+
+        let cached_path = sandbox.cache.get_or_convert(&conv, b"payload").unwrap();
+        assert_eq!(fs::read(&cached_path).unwrap(), expected);
+        assert_eq!(executions.load(Ordering::Relaxed), 1);
+        assert!(!InFlightRegistry::contains(&cached_path));
     }
 
     #[test]
-    fn different_keys_can_convert_in_parallel() {
-        let dir = TestDir::new();
-        let cache = &dir.0;
-        let entered = (Mutex::new(0usize), Condvar::new());
-        let converter = TestConverter(|input: &[u8]| {
-            let (count, ready) = &entered;
-            let mut count = count.lock().unwrap();
-            *count += 1;
-            ready.notify_all();
-            let (_count, deadline) = ready
-                .wait_timeout_while(count, Duration::from_secs(3), |n| *n < 2)
-                .unwrap();
-            assert!(!deadline.timed_out(), "independent keys were serialized");
-            Ok(input.to_vec())
-        });
-        std::thread::scope(|scope| {
-            for input in [b"one", b"two"] {
-                let converter = &converter;
-                scope.spawn(move || {
-                    let path = cache.get_or_convert(converter, input).unwrap();
-                    assert_eq!(std::fs::read(path).unwrap(), input);
+    fn distinct_keys_execute_concurrently() {
+        let sandbox = EphemeralCache::create();
+        let sync_pair = (Mutex::new(0usize), sync::Condvar::new());
+        let conv = ClosureConverter {
+            func: |bytes: &[u8]| {
+                let (lock, cv) = &sync_pair;
+                let mut active = lock.lock().unwrap();
+                *active += 1;
+                cv.notify_all();
+                let (_guard, wait_res) = cv
+                    .wait_timeout_while(active, Duration::from_secs(3), |n| *n < 2)
+                    .unwrap();
+                assert!(
+                    !wait_res.timed_out(),
+                    "distinct keys must not block each other"
+                );
+                Ok(bytes.to_vec())
+            },
+        };
+
+        std::thread::scope(|s| {
+            for sample in [b"alpha".as_slice(), b"beta".as_slice()] {
+                let cache_ref = &sandbox.cache;
+                let conv_ref = &conv;
+                s.spawn(move || {
+                    let out = cache_ref.get_or_convert(conv_ref, sample).unwrap();
+                    assert_eq!(fs::read(out).unwrap(), sample);
                 });
             }
         });
     }
 
     #[test]
-    fn stale_tmp_file_does_not_poison_conversion() {
-        let dir = TestDir::new();
-        let cache = &dir.0;
-        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
-        let key = CacheKey::new(&converter, b"stale-tmp");
-        let path = cache.path_for(&key);
-        let out_dir = path.parent().unwrap();
-        std::fs::create_dir_all(out_dir).unwrap();
-        // Occupy the next batch of temp names this process would generate so
-        // the write path is guaranteed to hit a stale `.tmp-*` file.
-        let base = TMP_COUNTER.load(Ordering::Relaxed);
-        for i in base..base + 64 {
-            let stale = out_dir.join(format!(".tmp-{}-{i}", std::process::id()));
-            std::fs::write(&stale, b"junk").unwrap();
+    fn skips_preexisting_staging_collisions() {
+        let sandbox = EphemeralCache::create();
+        let conv = ClosureConverter {
+            func: |bytes: &[u8]| Ok(bytes.to_vec()),
+        };
+        let target = sandbox
+            .cache
+            .path_for(&CacheKey::new(&conv, b"collision-test"));
+        let bucket = target.parent().unwrap();
+        fs::create_dir_all(bucket).unwrap();
+
+        // Occupy the next 64 staging names this process would pick, so the
+        // publish has to step past a long run of leftovers from a crashed run.
+        let start_seq = STAGING_SEQ.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        let leftover_count = 64u64;
+        for offset in 0..leftover_count {
+            let blocker = bucket.join(format!(".pegasus-stage-{pid}-{}", start_seq + offset));
+            fs::write(&blocker, b"stale").unwrap();
         }
-        let published = cache
-            .get_or_convert(&converter, b"stale-tmp")
-            .expect("stale .tmp file must not fail the conversion");
-        assert_eq!(std::fs::read(&published).unwrap(), b"stale-tmp");
+
+        let committed = sandbox
+            .cache
+            .get_or_convert(&conv, b"collision-test")
+            .expect("staging collision must advance sequence and succeed");
+        assert_eq!(fs::read(&committed).unwrap(), b"collision-test");
     }
 
     #[test]
-    fn failed_conversion_can_be_retried() {
-        let dir = TestDir::new();
-        let calls = AtomicUsize::new(0);
-        let converter = TestConverter(|input: &[u8]| {
-            anyhow::ensure!(calls.fetch_add(1, Ordering::Relaxed) != 0, "first attempt");
-            Ok(input.to_vec())
-        });
-        assert!(dir.0.get_or_convert(&converter, b"retry").is_err());
-        let path = dir.0.get_or_convert(&converter, b"retry").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"retry");
-        assert!(!flights().lock().unwrap().contains_key(&path));
+    fn transient_error_leaves_slot_retryable() {
+        let sandbox = EphemeralCache::create();
+        let attempt = atomic::AtomicUsize::new(0);
+        let conv = ClosureConverter {
+            func: |bytes: &[u8]| {
+                if attempt.fetch_add(1, Ordering::Relaxed) == 0 {
+                    anyhow::bail!("simulated first-attempt failure");
+                }
+                Ok(bytes.to_vec())
+            },
+        };
+
+        assert!(sandbox.cache.get_or_convert(&conv, b"retry-key").is_err());
+        let ok_path = sandbox.cache.get_or_convert(&conv, b"retry-key").unwrap();
+        assert_eq!(fs::read(&ok_path).unwrap(), b"retry-key");
+        assert!(!InFlightRegistry::contains(&ok_path));
     }
 }

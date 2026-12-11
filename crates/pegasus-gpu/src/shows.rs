@@ -1,312 +1,406 @@
-//! Diagnostics: what each host descriptor shows, and the descriptors that
-//! show a host object the host has destroyed.
+//! PegasusVI stale-descriptor lifetime diagnostic tracker.
 //!
-//! A descriptor holds no reference: a slot that shows a texture stays as
-//! it was written when the texture is destroyed, and a program that reads
-//! it then reads memory the card has unmapped, a page fault of the card.
-//! The layer keeps a slot's texture alive by a reference beside the slot
-//! (`crate::descriptor::host`, `HostHeap::kept`; a list's and a staged
-//! view's own). This record does not rest on those references: every
-//! write of a view descriptor tells it the object written ([`wrote`]), and
-//! the host tells it each such object's end (`crate::host::watch_shown`).
-//! A descriptor that shows the object then is one the references missed:
-//! it is said with the place that wrote it ([`gone`]), counted until it is
-//! written again, and said again when a stage's list of slots names it
-//! ([`listed`]): that stage's program reads the destroyed object.
-//!
-//! In a build without diagnostics the functions are empty.
+//! Tracks live resource pointers written into host D3D12 descriptor slots so
+//! any resource destroyed while still referenced by a descriptor is flagged
+//! immediately (and whenever a shader binding table subsequently references it).
+//! Compiles down to a no-op outside `feature = "diagnostics"`.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12 as d3d12;
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
+pub(crate) use tracker::{WHAT, gone, has_stale as stale_any, heap, listed, log_summary as line};
 
-/// The descriptor at `at` was written by `by`: a view of `object`, or one
-/// of no host object (a null view, a constant view, a structure's).
+/// Records a descriptor write at `handle` referencing `resource` (or null).
 #[inline]
-pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
+pub(crate) fn wrote(
+    handle: d3d12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: Option<&d3d12::ID3D12Resource>,
+    source: &'static str,
+) {
     #[cfg(feature = "diagnostics")]
-    on::wrote(at.ptr, object, by);
+    tracker::record_write(handle.ptr, resource, source);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (at, object, by);
+    let _ = (handle, resource, source);
 }
 
 #[cfg(feature = "diagnostics")]
-mod on {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+mod tracker {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
     use windows::core::Interface;
 
-    use crate::host::FastMap;
+    use crate::host;
 
-    /// What `crate::host`'s note of an object's end carries for this record.
-    pub(crate) const WHAT: &str = "an object a descriptor showed";
+    /// Private-data tag attached to watched host resources.
+    pub(crate) const WHAT: &str = "pegasus descriptor-referenced resource";
 
-    /// A descriptor's last write of an object.
+    const MAX_DIAG_LOGS: u64 = 600;
+
     #[derive(Clone, Copy)]
-    struct Shown {
-        object: usize,
-        by: &'static str,
-        frame: u64,
+    struct BindingEntry {
+        resource_ptr: usize,
+        writer_tag: &'static str,
+        written_frame: u64,
     }
 
-    /// A descriptor that shows a destroyed object.
-    struct Stale {
-        shape: std::sync::Arc<str>,
-        by: &'static str,
-        /// The frames of the write and of the object's end.
-        frames: [u64; 2],
-        /// Whether a list that names it was said.
-        said: bool,
+    struct StaleEntry {
+        desc_text: Arc<str>,
+        writer_tag: &'static str,
+        written_frame: u64,
+        destroyed_frame: u64,
+        reported_bound: bool,
     }
 
-    /// A host view heap's slots, for a descriptor's place: its first
-    /// handle, the handles' step, and where its title slots, its lists'
-    /// single slots and its staged views end.
     #[derive(Clone, Copy)]
-    struct Heap {
-        cpu: usize,
-        step: usize,
-        ends: [u32; 3],
+    struct HeapLayout {
+        base_cpu: usize,
+        stride: usize,
+        bounds: [u32; 3],
+    }
+
+    impl HeapLayout {
+        fn byte_range(&self) -> std::ops::Range<usize> {
+            let span = self.stride.saturating_mul(self.bounds[2] as usize);
+            self.base_cpu..self.base_cpu.saturating_add(span)
+        }
+
+        fn classify(&self, ptr: usize) -> Option<(u32, &'static str)> {
+            let delta = ptr.checked_sub(self.base_cpu)?;
+            let slot = delta / self.stride.max(1);
+            if slot >= self.bounds[2] as usize {
+                return None;
+            }
+            let idx = slot as u32;
+            let zone = if idx < self.bounds[0] {
+                "title slot"
+            } else if idx < self.bounds[1] {
+                "single-list slot"
+            } else {
+                "staged-view slot"
+            };
+            Some((idx, zone))
+        }
     }
 
     #[derive(Default)]
-    struct Record {
-        /// By descriptor handle.
-        shown: FastMap<usize, Shown>,
-        /// By object, from its first write into a descriptor to its end:
-        /// the descriptors that show it now.
-        objects: FastMap<usize, u32>,
-        stale: FastMap<usize, Stale>,
-        heaps: Vec<Heap>,
+    struct DescriptorLedger {
+        active_slots: host::FastMap<usize, BindingEntry>,
+        resource_refcount: host::FastMap<usize, u32>,
+        stale_slots: host::FastMap<usize, StaleEntry>,
+        heaps: Vec<HeapLayout>,
     }
 
-    static RECORD: Mutex<Option<Record>> = Mutex::new(None);
-    /// The stale descriptors now ([`Record::stale`]'s length).
-    static STALE: AtomicUsize = AtomicUsize::new(0);
-    /// Since the start: objects destroyed while a descriptor showed them,
-    /// those descriptors, the ones written again since, and binds whose
-    /// list named one.
-    static N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    const N_OBJECTS: usize = 0;
-    const N_SLOTS: usize = 1;
-    const N_REWRITTEN: usize = 2;
-    const N_LISTED: usize = 3;
-    /// The lines said of each kind.
-    const SAID_MOST: u64 = 600;
-
-    fn record() -> std::sync::MutexGuard<'static, Option<Record>> {
-        RECORD.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// A host view heap was made: its first handle, the handles' step, and
-    /// the ends of its title slots, single slots and staged views.
-    /// The heap starts null: what the record has of handles in its range
-    /// (a heap made before in the same memory) is dropped.
-    pub(crate) fn heap(cpu: usize, step: u32, ends: [u32; 3]) {
-        let mut guard = record();
-        let r = guard.get_or_insert_with(Default::default);
-        let range = cpu..cpu + step as usize * ends[2] as usize;
-        let Record { shown, objects, stale, heaps } = r;
-        shown.retain(|at, s| {
-            let out = !range.contains(at);
-            if !out && let Some(n) = objects.get_mut(&s.object) {
-                *n = n.saturating_sub(1);
+    impl DescriptorLedger {
+        fn describe_handle(&self, ptr: usize) -> String {
+            for h in &self.heaps {
+                if let Some((idx, zone)) = h.classify(ptr) {
+                    return format!("slot {idx} ({zone})");
+                }
             }
-            out
-        });
-        stale.retain(|at, _| !range.contains(at));
-        STALE.store(stale.len(), Relaxed);
-        heaps.retain(|h| !range.contains(&h.cpu));
-        heaps.push(Heap { cpu, step: step as usize, ends });
-    }
-
-    /// Where the descriptor at `at` is.
-    fn place(heaps: &[Heap], at: usize) -> String {
-        for h in heaps {
-            let Some(index) = at.checked_sub(h.cpu).map(|d| d / h.step.max(1)) else {
-                continue;
-            };
-            if index as u64 >= u64::from(h.ends[2]) {
-                continue;
-            }
-            let index = index as u32;
-            let region = match index {
-                i if i < h.ends[0] => "a title slot",
-                i if i < h.ends[1] => "a single slot of a list's",
-                _ => "a staged view's slot",
-            };
-            return format!("slot {index} ({region})");
+            format!("external descriptor {ptr:#x}")
         }
-        format!("a descriptor of another heap at {at:#x}")
     }
 
-    pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {
-        let frame = crate::frame::current();
-        let raw = object.map_or(0, |o| o.as_raw() as usize);
-        let first = {
-            let mut guard = record();
-            let r = guard.get_or_insert_with(Default::default);
-            if r.stale.remove(&at).is_some() {
-                STALE.store(r.stale.len(), Relaxed);
-                N[N_REWRITTEN].fetch_add(1, Relaxed);
-            }
-            let old = if raw == 0 { r.shown.remove(&at) } else { r.shown.insert(at, Shown { object: raw, by, frame }) };
-            if old.is_some_and(|o| o.object == raw) {
-                return;
-            }
-            if let Some(n) = old.and_then(|o| r.objects.get_mut(&o.object)) {
-                *n = n.saturating_sub(1);
-            }
-            if raw == 0 {
-                return;
-            }
-            match r.objects.get_mut(&raw) {
-                Some(n) => {
-                    *n += 1;
-                    false
-                }
-                None => {
-                    r.objects.insert(raw, 1);
-                    true
-                }
-            }
+    static STALE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static DESTROYED_OBJECTS: AtomicU64 = AtomicU64::new(0);
+    static STALE_SLOTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+    static OVERWRITTEN_STALE: AtomicU64 = AtomicU64::new(0);
+    static BOUND_STALE_HITS: AtomicU64 = AtomicU64::new(0);
+
+    fn ledger() -> &'static Mutex<DescriptorLedger> {
+        static LEDGER: OnceLock<Mutex<DescriptorLedger>> = OnceLock::new();
+        LEDGER.get_or_init(|| Mutex::new(DescriptorLedger::default()))
+    }
+
+    /// Registers a newly allocated host descriptor heap and clears any stale entries in its range.
+    pub(crate) fn heap(cpu_base: usize, descriptor_stride: u32, region_ends: [u32; 3]) {
+        let layout = HeapLayout {
+            base_cpu: cpu_base,
+            stride: descriptor_stride as usize,
+            bounds: region_ends,
         };
-        // The object's first descriptor: its end is told from here on. (The
-        // caller holds the object, so it does not end before this.)
-        if first && let Some(object) = object {
-            // SAFETY: a plain query of a live object.
-            let d = unsafe { object.GetDesc() };
-            crate::host::watch_shown(
-                object,
-                format!(
-                    "{}x{}x{} levels={} format={} flags={:#x} dimension={}, object {raw:#x}",
-                    d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, d.Dimension.0
-                ),
-            );
+        let range = layout.byte_range();
+        let mut state = ledger().lock().unwrap_or_else(|p| p.into_inner());
+        let DescriptorLedger {
+            active_slots,
+            resource_refcount,
+            stale_slots,
+            heaps: ledger_heaps,
+        } = &mut *state;
+
+        active_slots.retain(|addr, entry| {
+            if range.contains(addr) {
+                if let Some(rc) = resource_refcount.get_mut(&entry.resource_ptr) {
+                    *rc = rc.saturating_sub(1);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        stale_slots.retain(|addr, _| !range.contains(addr));
+        STALE_COUNT.store(stale_slots.len(), Ordering::Relaxed);
+
+        ledger_heaps.retain(|existing| !range.contains(&existing.base_cpu));
+        ledger_heaps.push(layout);
+    }
+
+    /// One more descriptor shows `object`; whether it was never seen before
+    /// and so needs its end watched. Watched once per object: one whose count
+    /// fell back to 0 stays in the map and is not watched again (watching it
+    /// twice would release the first watcher and report a live object as
+    /// gone).
+    fn count_showing(counts: &mut host::FastMap<usize, u32>, object: usize) -> bool {
+        match counts.get_mut(&object) {
+            Some(count) => {
+                *count += 1;
+                false
+            }
+            None => {
+                counts.insert(object, 1);
+                true
+            }
         }
     }
 
-    /// The host destroyed `object` (`shape`: what it was). Called from the
-    /// host's destruction of the object, on whatever thread let go of its
-    /// last reference: nothing of the layer's is locked here but the record.
-    pub(crate) fn gone(object: usize, shape: &str) {
-        let frame = crate::frame::current();
-        let mut said = Vec::new();
+    pub(super) fn record_write(
+        handle_ptr: usize,
+        resource: Option<&ID3D12Resource>,
+        writer_tag: &'static str,
+    ) {
+        let current_frame = crate::frame::frame_index();
+        let raw_ptr = resource.map_or(0usize, |res| res.as_raw() as usize);
+
+        let needs_watch = {
+            let mut state = ledger().lock().unwrap_or_else(|p| p.into_inner());
+            if state.stale_slots.remove(&handle_ptr).is_some() {
+                STALE_COUNT.store(state.stale_slots.len(), Ordering::Relaxed);
+                OVERWRITTEN_STALE.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let prev = if raw_ptr == 0 {
+                state.active_slots.remove(&handle_ptr)
+            } else {
+                state.active_slots.insert(
+                    handle_ptr,
+                    BindingEntry {
+                        resource_ptr: raw_ptr,
+                        writer_tag,
+                        written_frame: current_frame,
+                    },
+                )
+            };
+
+            if prev.is_some_and(|p| p.resource_ptr == raw_ptr) {
+                return;
+            }
+            if let Some(old_entry) = prev
+                && let Some(rc) = state.resource_refcount.get_mut(&old_entry.resource_ptr)
+            {
+                *rc = rc.saturating_sub(1);
+            }
+            if raw_ptr == 0 {
+                return;
+            }
+
+            count_showing(&mut state.resource_refcount, raw_ptr)
+        };
+
+        if needs_watch && let Some(res) = resource {
+            // SAFETY: `res` is a live COM `ID3D12Resource` owned by caller.
+            let desc = unsafe { res.GetDesc() };
+            let summary = format!(
+                "{}x{}x{} mips={} fmt={} flags={:#x} dim={} ptr={raw_ptr:#x}",
+                desc.Width,
+                desc.Height,
+                desc.DepthOrArraySize,
+                desc.MipLevels,
+                desc.Format.0,
+                desc.Flags.0,
+                desc.Dimension.0,
+            );
+            crate::host::watch_shown(res, summary);
+        }
+    }
+
+    /// Called by D3D12 object destruction callback when a watched resource is released.
+    pub(crate) fn gone(resource_ptr: usize, description: &str) {
+        let frame_now = crate::frame::frame_index();
+        let mut affected_descriptions = Vec::new();
         {
-            let mut guard = record();
-            let Some(r) = guard.as_mut() else { return };
-            if r.objects.remove(&object).is_none_or(|n| n == 0) {
+            let mut state = ledger().lock().unwrap_or_else(|p| p.into_inner());
+            let live_refs = state.resource_refcount.remove(&resource_ptr).unwrap_or(0);
+            if live_refs == 0 {
                 return;
             }
-            let at: Vec<(usize, Shown)> = r.shown.iter().filter(|(_, s)| s.object == object).map(|(&at, &s)| (at, s)).collect();
-            if at.is_empty() {
+            let matching_slots: Vec<(usize, BindingEntry)> = state
+                .active_slots
+                .iter()
+                .filter_map(|(&ptr, &entry)| {
+                    (entry.resource_ptr == resource_ptr).then_some((ptr, entry))
+                })
+                .collect();
+            if matching_slots.is_empty() {
                 return;
             }
-            N[N_OBJECTS].fetch_add(1, Relaxed);
-            N[N_SLOTS].fetch_add(at.len() as u64, Relaxed);
-            let shape: std::sync::Arc<str> = shape.into();
-            for (at, s) in at {
-                r.shown.remove(&at);
-                said.push(format!("{}, written {} in frame {}", place(&r.heaps, at), s.by, s.frame));
-                r.stale.insert(at, Stale { shape: shape.clone(), by: s.by, frames: [s.frame, frame], said: false });
+            DESTROYED_OBJECTS.fetch_add(1, Ordering::Relaxed);
+            STALE_SLOTS_TOTAL.fetch_add(matching_slots.len() as u64, Ordering::Relaxed);
+
+            let shared_desc: Arc<str> = Arc::from(description);
+            for (slot_ptr, entry) in matching_slots {
+                state.active_slots.remove(&slot_ptr);
+                let loc = state.describe_handle(slot_ptr);
+                affected_descriptions.push(format!(
+                    "{loc} by '{}' at frame {}",
+                    entry.writer_tag, entry.written_frame
+                ));
+                state.stale_slots.insert(
+                    slot_ptr,
+                    StaleEntry {
+                        desc_text: Arc::clone(&shared_desc),
+                        writer_tag: entry.writer_tag,
+                        written_frame: entry.written_frame,
+                        destroyed_frame: frame_now,
+                        reported_bound: false,
+                    },
+                );
             }
-            STALE.store(r.stale.len(), Relaxed);
+            STALE_COUNT.store(state.stale_slots.len(), Ordering::Relaxed);
         }
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < SAID_MOST {
-            let n = said.len();
-            said.truncate(12);
+
+        static LOGS: AtomicU64 = AtomicU64::new(0);
+        if LOGS.fetch_add(1, Ordering::Relaxed) < MAX_DIAG_LOGS {
+            let total = affected_descriptions.len();
+            affected_descriptions.truncate(12);
             tracing::error!(
-                "descriptors of destroyed objects: the host destroyed {shape} in frame {frame} while {n} descriptor(s) showed \
-                 it: {}",
-                said.join("; ")
+                frame = frame_now,
+                stale_slots = total,
+                resource = description,
+                slots = %affected_descriptions.join("; "),
+                "stale descriptor detected on resource destruction"
             );
         }
     }
 
-    /// Whether any descriptor shows a destroyed object now.
-    pub(crate) fn stale_any() -> bool {
-        STALE.load(Relaxed) != 0
+    /// Returns true if any descriptor slot currently points at a destroyed resource.
+    pub(crate) fn has_stale() -> bool {
+        STALE_COUNT.load(Ordering::Relaxed) > 0
     }
 
-    /// A bind of `program` reads the list of slots `words` (a word with its
-    /// top bit set is no slot); `cpu` gives a slot's handle. Said for each
-    /// stale descriptor a list names, once.
-    pub(crate) fn listed(words: &[u32], cpu: impl Fn(u32) -> usize, program: impl FnOnce() -> String) {
-        if !stale_any() {
+    /// Checks a shader's bound slot table for any references to stale descriptors.
+    pub(crate) fn listed(
+        slot_words: &[u32],
+        to_cpu: impl Fn(u32) -> usize,
+        shader_name: impl FnOnce() -> String,
+    ) {
+        if !has_stale() {
             return;
         }
-        let frame = crate::frame::current();
-        let mut said = Vec::new();
-        let mut named = 0;
+        let frame_now = crate::frame::frame_index();
+        let mut fresh_reports = Vec::new();
+        let mut stale_hits = 0usize;
         {
-            let mut guard = record();
-            let Some(r) = guard.as_mut() else { return };
-            for (k, &word) in words.iter().enumerate() {
-                if word & (1 << 31) != 0 {
+            let mut state = ledger().lock().unwrap_or_else(|p| p.into_inner());
+            // Split borrows: the heaps are read while a stale entry is marked,
+            // without copying them on every bind.
+            let DescriptorLedger {
+                stale_slots, heaps, ..
+            } = &mut *state;
+            for (idx, &word) in slot_words.iter().enumerate() {
+                if (word >> 31) != 0 {
                     continue;
                 }
-                let at = cpu(word);
-                let Some(s) = r.stale.get_mut(&at) else { continue };
-                named += 1;
-                if !s.said {
-                    s.said = true;
-                    said.push(format!(
-                        "entry {k}: {} shows {}, written {} in frame {}, destroyed in frame {}",
-                        place(&r.heaps, at),
-                        s.shape,
-                        s.by,
-                        s.frames[0],
-                        s.frames[1]
-                    ));
+                let cpu_ptr = to_cpu(word);
+                if let Some(stale) = stale_slots.get_mut(&cpu_ptr) {
+                    stale_hits += 1;
+                    if !stale.reported_bound {
+                        stale.reported_bound = true;
+                        let loc = heaps
+                            .iter()
+                            .find_map(|h| {
+                                h.classify(cpu_ptr).map(|(s, z)| format!("slot {s} ({z})"))
+                            })
+                            .unwrap_or_else(|| format!("external {cpu_ptr:#x}"));
+                        fresh_reports.push(format!(
+                            "table[{idx}]->{loc} ({}; written '{}' f{}, freed f{})",
+                            stale.desc_text,
+                            stale.writer_tag,
+                            stale.written_frame,
+                            stale.destroyed_frame
+                        ));
+                    }
                 }
             }
         }
-        if named == 0 {
+        if stale_hits == 0 {
             return;
         }
-        N[N_LISTED].fetch_add(1, Relaxed);
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if !said.is_empty() && SAID.fetch_add(1, Relaxed) < SAID_MOST {
+        BOUND_STALE_HITS.fetch_add(1, Ordering::Relaxed);
+        static BIND_LOGS: AtomicU64 = AtomicU64::new(0);
+        if !fresh_reports.is_empty() && BIND_LOGS.fetch_add(1, Ordering::Relaxed) < MAX_DIAG_LOGS {
             tracing::error!(
-                "descriptors of destroyed objects: in frame {frame} a bind of program {} reads a list of slots that names \
-                 {named} of them (each said at its first bind): {}",
-                program(),
-                said.join("; ")
+                frame = frame_now,
+                shader = %shader_name(),
+                stale_hits,
+                details = %fresh_reports.join("; "),
+                "shader binding references stale descriptor(s)"
             );
         }
     }
 
-    /// The report's line: the counts since the start and the stale
-    /// descriptors now, by where they are and what wrote them.
-    pub(crate) fn line() {
-        let n: [u64; 4] = std::array::from_fn(|i| N[i].load(Relaxed));
-        if n[N_OBJECTS] == 0 {
+    /// Emits a periodic summary of any stale-descriptor incidents observed.
+    pub(crate) fn log_summary() {
+        let destroyed = DESTROYED_OBJECTS.load(Ordering::Relaxed);
+        if destroyed == 0 {
             return;
         }
-        let (now, kinds) = {
-            let guard = record();
-            let Some(r) = guard.as_ref() else { return };
-            let mut kinds: std::collections::BTreeMap<(String, &'static str), u32> = std::collections::BTreeMap::new();
-            for (&at, s) in &r.stale {
-                let place = place(&r.heaps, at);
-                let region = place.split_once('(').map_or(place.as_str(), |p| p.1.trim_end_matches(')')).to_owned();
-                *kinds.entry((region, s.by)).or_default() += 1;
+        let (active_stale, breakdown) = {
+            let state = ledger().lock().unwrap_or_else(|p| p.into_inner());
+            let mut grouped: BTreeMap<(&'static str, &'static str), u32> = BTreeMap::new();
+            for (&ptr, entry) in &state.stale_slots {
+                let zone = state
+                    .heaps
+                    .iter()
+                    .find_map(|h| h.classify(ptr).map(|(_, z)| z))
+                    .unwrap_or("external");
+                *grouped.entry((zone, entry.writer_tag)).or_default() += 1;
             }
-            (r.stale.len(), kinds)
+            (state.stale_slots.len(), grouped)
         };
-        let kinds: Vec<String> = kinds.into_iter().map(|((region, by), n)| format!("{n} {region} written {by}")).collect();
+        let detail: Vec<String> = breakdown
+            .into_iter()
+            .map(|((zone, tag), count)| format!("{count} {zone} ({tag})"))
+            .collect();
         tracing::debug!(
-            "  descriptors of destroyed objects (must be 0): since the start {} objects destroyed while {} descriptors showed \
-             them, {} of those written again since, {} binds whose list of slots named one; now {now}: {}",
-            n[N_OBJECTS],
-            n[N_SLOTS],
-            n[N_REWRITTEN],
-            n[N_LISTED],
-            if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") }
+            destroyed_objects = destroyed,
+            total_stale_slots = STALE_SLOTS_TOTAL.load(Ordering::Relaxed),
+            overwritten_slots = OVERWRITTEN_STALE.load(Ordering::Relaxed),
+            stale_binds = BOUND_STALE_HITS.load(Ordering::Relaxed),
+            active_stale,
+            breakdown = %if detail.is_empty() { String::from("none") } else { detail.join(", ") },
+            "stale descriptor audit summary"
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The first descriptor of an object asks for its end to be watched;
+        /// later ones do not, even after every descriptor showing it was
+        /// rewritten and its count went back to 0.
+        #[test]
+        fn an_object_is_watched_once() {
+            let mut counts = host::FastMap::default();
+            assert!(count_showing(&mut counts, 0x5000));
+            assert!(!count_showing(&mut counts, 0x5000));
+            *counts.get_mut(&0x5000).unwrap() = 0;
+            assert!(!count_showing(&mut counts, 0x5000));
+            assert_eq!(counts[&0x5000], 1);
+            assert!(count_showing(&mut counts, 0x6000));
+        }
     }
 }

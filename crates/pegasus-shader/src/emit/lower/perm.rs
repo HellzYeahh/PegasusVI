@@ -1,357 +1,479 @@
-//! `v_perm_b32` and `v_movrels_b32` for the DXIL emitter.
+//! Lowering for RDNA2 byte-permute (`v_perm_b32`) and `M0`-indexed VGPR
+//! reads (`v_movrels_b32`) into pure 32-bit DXIL operations.
 //!
-//! For `v_perm_b32`, each result byte is a byte of `{src0, src1}` (`src1` the low dword) picked by
-//! the matching selector byte of `src2`; 8-11 repeat the sign of bytes 1 and 3 of `src1`, then of
-//! `src0`; 12 is `0x00`, higher `0xFF`.
+//! `v_perm_b32 dst, src0, src1, sel` builds each output byte `i` from a
+//! selector code `sel[i]`:
+//! - `0..=3`: byte `sel[i]` of `src1` (low word)
+//! - `4..=7`: byte `sel[i] - 4` of `src0` (high word)
+//! - `8..=11`: sign-extension fill of bit 15/31 of `src1` (`8, 9`) or `src0` (`10, 11`)
+//! - `12`: `0x00`
+//! - `13..=255`: `0xFF`
 //!
-//! For `v_movrels_b32`, `regs[m0]` (or `0` when `M0` names no register in `regs`) lowers as a
-//! `log2(regs.len())`-deep binary select tree instead of a linear chain of compares and selects.
+//! `v_movrels_b32` lowers as a balanced binary select tree over `M0`'s bits so
+//! dynamic register indexing has `O(log N)` depth instead of a linear chain.
 
-use super::{Attr, Bin, Lower, V, pred};
+use super::{Attr, Bin, Lower};
+use super::{V, pred};
 
-/// What one result byte of `v_perm_b32` is, for a constant selector byte.
+/// Source operand selector for `v_perm_b32` (low = `src1`, high = `src0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Byte {
-    /// Byte `j` of `src0` (`true`) or `src1` (`false`).
-    Data(bool, u32),
-    /// Sign of bit 15 (`false`) or bit 31 (`true`) of `src0` (`true`) or `src1` (`false`).
-    Sign(bool, bool),
-    Zero,
-    Ones,
+enum PermWord {
+    LoSrc,
+    HiSrc,
 }
 
-fn byte(pick: u32) -> Byte {
-    match pick {
-        0..=3 => Byte::Data(false, pick),
-        4..=7 => Byte::Data(true, pick - 4),
-        8..=11 => Byte::Sign(pick >= 10, pick % 2 == 1),
-        12 => Byte::Zero,
-        _ => Byte::Ones,
+/// Bit position sampled by sign-fill selector codes 8..=11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignSourceBit {
+    Bit15,
+    Bit31,
+}
+
+/// Decoded per-byte action for a single `v_perm_b32` selector byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermLane {
+    CopyByte { word: PermWord, src_lane: u8 },
+    FillSign { word: PermWord, bit: SignSourceBit },
+    ConstZero,
+    ConstOnes,
+}
+
+fn classify_selector_byte(code: u32) -> PermLane {
+    match code {
+        0..=3 => PermLane::CopyByte {
+            word: PermWord::LoSrc,
+            src_lane: code as u8,
+        },
+        4..=7 => PermLane::CopyByte {
+            word: PermWord::HiSrc,
+            src_lane: (code - 4) as u8,
+        },
+        8 => PermLane::FillSign {
+            word: PermWord::LoSrc,
+            bit: SignSourceBit::Bit15,
+        },
+        9 => PermLane::FillSign {
+            word: PermWord::LoSrc,
+            bit: SignSourceBit::Bit31,
+        },
+        10 => PermLane::FillSign {
+            word: PermWord::HiSrc,
+            bit: SignSourceBit::Bit15,
+        },
+        11 => PermLane::FillSign {
+            word: PermWord::HiSrc,
+            bit: SignSourceBit::Bit31,
+        },
+        12 => PermLane::ConstZero,
+        _ => PermLane::ConstOnes,
     }
+}
+
+/// Grouped shift/mask plan for a compile-time-constant `v_perm_b32` selector.
+#[derive(Default)]
+struct ConstPermPlan {
+    /// Merged byte extracts sharing `(source_word, signed_left_shift_bits)` -> output mask.
+    shifts: Vec<(PermWord, i8, u32)>,
+    /// Merged sign fills sharing `(source_word, sign_bit)` -> output mask.
+    sign_fills: Vec<(PermWord, SignSourceBit, u32)>,
+    /// Bitmask of output lanes forced to `0xFF`.
+    ones_mask: u32,
+}
+
+impl ConstPermPlan {
+    fn from_selector(selector: u32) -> Self {
+        let mut plan = Self::default();
+        for dst_lane in 0..4u8 {
+            let lane_mask = 0xFFu32 << (8 * u32::from(dst_lane));
+            let code = (selector >> (8 * u32::from(dst_lane))) & 0xFF;
+            match classify_selector_byte(code) {
+                PermLane::CopyByte { word, src_lane } => {
+                    let shift_bits = 8 * (dst_lane as i8 - src_lane as i8);
+                    if let Some(entry) = plan
+                        .shifts
+                        .iter_mut()
+                        .find(|e| e.0 == word && e.1 == shift_bits)
+                    {
+                        entry.2 |= lane_mask;
+                    } else {
+                        plan.shifts.push((word, shift_bits, lane_mask));
+                    }
+                }
+                PermLane::FillSign { word, bit } => {
+                    if let Some(entry) = plan
+                        .sign_fills
+                        .iter_mut()
+                        .find(|e| e.0 == word && e.1 == bit)
+                    {
+                        entry.2 |= lane_mask;
+                    } else {
+                        plan.sign_fills.push((word, bit, lane_mask));
+                    }
+                }
+                PermLane::ConstZero => {}
+                PermLane::ConstOnes => plan.ones_mask |= lane_mask,
+            }
+        }
+        plan
+    }
+
+    fn emit(&self, lower: &mut Lower<'_>, high_word: V, low_word: V) -> V {
+        let cur_blk = lower.cur;
+        let mut terms: Vec<V> = Vec::with_capacity(self.shifts.len() + self.sign_fills.len() + 1);
+
+        for &(word, shift_bits, lane_mask) in &self.shifts {
+            let raw = match word {
+                PermWord::HiSrc => high_word,
+                PermWord::LoSrc => low_word,
+            };
+            let (shifted, nonzero_bits) = if shift_bits == 0 {
+                (raw, u32::MAX)
+            } else if shift_bits > 0 {
+                let amt = lower.s.m.i32(shift_bits as u32);
+                (
+                    lower.s.m.bin(cur_blk, Bin::Shl, raw, amt),
+                    u32::MAX << (shift_bits as u32),
+                )
+            } else {
+                let rshift = (-shift_bits) as u32;
+                let amt = lower.s.m.i32(rshift);
+                (
+                    lower.s.m.bin(cur_blk, Bin::LShr, raw, amt),
+                    u32::MAX >> rshift,
+                )
+            };
+
+            if (nonzero_bits & !lane_mask) == 0 {
+                terms.push(shifted);
+            } else {
+                let mask_val = lower.s.m.i32(lane_mask);
+                terms.push(lower.s.m.bin(cur_blk, Bin::And, shifted, mask_val));
+            }
+        }
+
+        for &(word, bit, lane_mask) in &self.sign_fills {
+            let mut val = match word {
+                PermWord::HiSrc => high_word,
+                PermWord::LoSrc => low_word,
+            };
+            if bit == SignSourceBit::Bit15 {
+                let sh16 = lower.s.m.i32(16);
+                val = lower.s.m.bin(cur_blk, Bin::Shl, val, sh16);
+            }
+            let sh31 = lower.s.m.i32(31);
+            let filled = lower.s.m.bin(cur_blk, Bin::AShr, val, sh31);
+            if lane_mask == u32::MAX {
+                terms.push(filled);
+            } else {
+                let mask_val = lower.s.m.i32(lane_mask);
+                terms.push(lower.s.m.bin(cur_blk, Bin::And, filled, mask_val));
+            }
+        }
+
+        if self.ones_mask != 0 || terms.is_empty() {
+            terms.push(lower.s.m.i32(self.ones_mask));
+        }
+
+        let mut acc = terms[0];
+        for &term in &terms[1..] {
+            acc = lower.s.m.bin(cur_blk, Bin::Or, acc, term);
+        }
+        acc
+    }
+}
+
+/// Packs the 4 sign-fill bytes `[sign15(lo), sign31(lo), sign15(hi), sign31(hi)]`
+/// into one 32-bit word representing selector codes 8..=11.
+fn emit_sign_bank(lower: &mut Lower<'_>, cur_blk: usize, high_word: V, low_word: V) -> V {
+    let sign_specs = [
+        (low_word, SignSourceBit::Bit15, 0x0000_00FFu32),
+        (low_word, SignSourceBit::Bit31, 0x0000_FF00u32),
+        (high_word, SignSourceBit::Bit15, 0x00FF_0000u32),
+        (high_word, SignSourceBit::Bit31, 0xFF00_0000u32),
+    ];
+    let sh16 = lower.s.m.i32(16);
+    let sh31 = lower.s.m.i32(31);
+
+    let mut packed: Option<V> = None;
+    for (src, bit, byte_mask) in sign_specs {
+        let aligned = match bit {
+            SignSourceBit::Bit15 => lower.s.m.bin(cur_blk, Bin::Shl, src, sh16),
+            SignSourceBit::Bit31 => src,
+        };
+        let sign_all = lower.s.m.bin(cur_blk, Bin::AShr, aligned, sh31);
+        let mask_v = lower.s.m.i32(byte_mask);
+        let slice = lower.s.m.bin(cur_blk, Bin::And, sign_all, mask_v);
+        packed = Some(match packed {
+            None => slice,
+            Some(prev) => lower.s.m.bin(cur_blk, Bin::Or, prev, slice),
+        });
+    }
+    packed.unwrap()
 }
 
 impl Lower<'_> {
-    /// `v_perm_b32` with selector `sel` known at translation time: result bytes coming from the
-    /// same source moved by the same distance become one shift and one mask (omitted when the shift
-    /// already clears every other bit), sign bytes of one source become one arithmetic shift and
-    /// a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold into one constant.
-    pub(super) fn perm_constant(&mut self, a: V, b: V, sel: u32) -> V {
-        let c = self.cur;
-        // (source, left shift in bits, negative right) -> result bit mask
-        let mut moves: Vec<(bool, i32, u32)> = Vec::new();
-        let mut signs: Vec<(bool, bool, u32)> = Vec::new();
-        let mut ones = 0u32;
-        for i in 0..4u32 {
-            let at = 0xFFu32 << (8 * i);
-            match byte(sel >> (8 * i) & 0xFF) {
-                Byte::Data(src, j) => {
-                    let shift = 8 * (i as i32 - j as i32);
-                    match moves.iter_mut().find(|m| m.0 == src && m.1 == shift) {
-                        Some(m) => m.2 |= at,
-                        None => moves.push((src, shift, at)),
-                    }
-                }
-                Byte::Sign(src, high) => match signs.iter_mut().find(|s| s.0 == src && s.1 == high)
-                {
-                    Some(s) => s.2 |= at,
-                    None => signs.push((src, high, at)),
-                },
-                Byte::Zero => {}
-                Byte::Ones => ones |= at,
-            }
-        }
-        let mut parts = Vec::new();
-        for (src, shift, mask) in moves {
-            let x = if src { a } else { b };
-            let (x, live) = match shift {
-                0 => (x, u32::MAX),
-                s if s > 0 => {
-                    let k = self.s.m.i32(s as u32);
-                    (self.s.m.bin(c, Bin::Shl, x, k), u32::MAX << s)
-                }
-                s => {
-                    let k = self.s.m.i32((-s) as u32);
-                    (self.s.m.bin(c, Bin::LShr, x, k), u32::MAX >> -s)
-                }
-            };
-            parts.push(if live & !mask == 0 {
-                x
-            } else {
-                let m = self.s.m.i32(mask);
-                self.s.m.bin(c, Bin::And, x, m)
-            });
-        }
-        for (src, high, mask) in signs {
-            let mut x = if src { a } else { b };
-            if !high {
-                let k16 = self.s.m.i32(16);
-                x = self.s.m.bin(c, Bin::Shl, x, k16);
-            }
-            let k31 = self.s.m.i32(31);
-            let x = self.s.m.bin(c, Bin::AShr, x, k31);
-            parts.push(if mask == u32::MAX {
-                x
-            } else {
-                let m = self.s.m.i32(mask);
-                self.s.m.bin(c, Bin::And, x, m)
-            });
-        }
-        if ones != 0 || parts.is_empty() {
-            parts.push(self.s.m.i32(ones));
-        }
-        let mut r = parts[0];
-        for &p in &parts[1..] {
-            r = self.s.m.bin(c, Bin::Or, r, p);
-        }
-        r
+    /// Lowers `v_perm_b32` with a compile-time constant selector using merged
+    /// shift/mask/sign terms and zero 64-bit integer operations.
+    pub(super) fn perm_constant(&mut self, high_word: V, low_word: V, selector: u32) -> V {
+        ConstPermPlan::from_selector(selector).emit(self, high_word, low_word)
     }
 
-    /// `v_perm_b32` with a selector known only at run time. Selector bytes 0-15 index the 16 bytes
-    /// of four dwords: `src1`, `src0`, the sign bytes (8-11) and `0xFFFF_FF00` (12 is `0x00`,
-    /// 13-15 `0xFF`); a byte above 15 counts as 15. Per result byte: the selector byte, an
-    /// unsigned minimum (`UMin`), a choice of dword among the four, a shift and a mask.
-    pub(super) fn perm_dynamic(&mut self, a: V, b: V, sv: V) -> V {
-        let c = self.cur;
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        // The sign bytes: bit 15 then 31 of src1, then of src0.
-        let mut sx = None;
-        for (i, (src, high)) in [(b, false), (b, true), (a, false), (a, true)]
-            .into_iter()
-            .enumerate()
-        {
-            let mut x = src;
-            if !high {
-                let k16 = k(self, 16);
-                x = self.s.m.bin(c, Bin::Shl, x, k16);
+    /// Lowers `v_perm_b32` with a runtime selector via a 4-word 16-byte lookup
+    /// bank `[low_word, high_word, sign_bank, 0xFFFF_FF00]` using 32-bit ops.
+    pub(super) fn perm_dynamic(&mut self, high_word: V, low_word: V, selector_val: V) -> V {
+        let cur_blk = self.cur;
+        let sign_bank = emit_sign_bank(self, cur_blk, high_word, low_word);
+        let const_bank = self.s.m.i32(0xFFFF_FF00);
+
+        let c_byte_mask = self.s.m.i32(0xFF);
+        let c_max_idx = self.s.m.i32(15);
+        let c_half_split = self.s.m.i32(7);
+        let c_word_bit = self.s.m.i32(4);
+        let c_lane_mask = self.s.m.i32(3);
+        let c_zero = self.s.m.i32(0);
+        let i32_ty = self.s.t.i32;
+
+        let mut combined: Option<V> = None;
+        for out_lane in 0..4u32 {
+            let mut raw_code = selector_val;
+            if out_lane != 0 {
+                let shift_amt = self.s.m.i32(out_lane * 8);
+                raw_code = self.s.m.bin(cur_blk, Bin::LShr, raw_code, shift_amt);
             }
-            let k31 = k(self, 31);
-            let x = self.s.m.bin(c, Bin::AShr, x, k31);
-            let m = k(self, 0xFF << (8 * i));
-            let x = self.s.m.bin(c, Bin::And, x, m);
-            sx = Some(match sx {
-                None => x,
-                Some(s) => self.s.m.bin(c, Bin::Or, s, x),
-            });
-        }
-        let sx = sx.expect("four sign bytes");
-        let fixed = k(self, 0xFFFF_FF00);
-        let (ff, fifteen, seven, four, three, zero) = (
-            k(self, 0xFF),
-            k(self, 15),
-            k(self, 7),
-            k(self, 4),
-            k(self, 3),
-            k(self, 0),
-        );
-        let mut r = None;
-        for i in 0..4u32 {
-            let mut s = sv;
-            if i > 0 {
-                let at = k(self, 8 * i);
-                s = self.s.m.bin(c, Bin::LShr, s, at);
+            if out_lane != 3 {
+                raw_code = self.s.m.bin(cur_blk, Bin::And, raw_code, c_byte_mask);
             }
-            if i < 3 {
-                s = self.s.m.bin(c, Bin::And, s, ff);
-            }
-            let i32t = self.s.t.i32;
-            let s = self
+
+            // Clamp selector byte to [0..=15] via DXIL UMin (opcode 40).
+            let clamped = self.s.op(
+                cur_blk,
+                "binary.i32",
+                Attr::ReadNone,
+                i32_ty,
+                40,
+                &[raw_code, c_max_idx],
+            );
+
+            let use_upper_pair = self.s.m.cmp(cur_blk, pred::IUGT, clamped, c_half_split);
+            let odd_word_bits = self.s.m.bin(cur_blk, Bin::And, clamped, c_word_bit);
+            let pick_odd = self.s.m.cmp(cur_blk, pred::NE, odd_word_bits, c_zero);
+
+            let data_word = self.s.m.select(cur_blk, pick_odd, high_word, low_word);
+            let synth_word = self.s.m.select(cur_blk, pick_odd, const_bank, sign_bank);
+            let chosen_word = self
                 .s
-                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[s, fifteen]);
-            let high = self.s.m.cmp(c, pred::IUGT, s, seven);
-            let odd = self.s.m.bin(c, Bin::And, s, four);
-            let odd = self.s.m.cmp(c, pred::NE, odd, zero);
-            let low_word = self.s.m.select(c, odd, a, b);
-            let high_word = self.s.m.select(c, odd, fixed, sx);
-            let word = self.s.m.select(c, high, high_word, low_word);
-            let n = self.s.m.bin(c, Bin::And, s, three);
-            let n = self.s.m.bin(c, Bin::Shl, n, three);
-            let x = self.s.m.bin(c, Bin::LShr, word, n);
-            let mut x = self.s.m.bin(c, Bin::And, x, ff);
-            if i > 0 {
-                let at = k(self, 8 * i);
-                x = self.s.m.bin(c, Bin::Shl, x, at);
+                .m
+                .select(cur_blk, use_upper_pair, synth_word, data_word);
+
+            let byte_pos = self.s.m.bin(cur_blk, Bin::And, clamped, c_lane_mask);
+            let bit_shift = self.s.m.bin(cur_blk, Bin::Shl, byte_pos, c_lane_mask);
+            let extracted = self.s.m.bin(cur_blk, Bin::LShr, chosen_word, bit_shift);
+            let mut placed = self.s.m.bin(cur_blk, Bin::And, extracted, c_byte_mask);
+            if out_lane != 0 {
+                let shift_amt = self.s.m.i32(out_lane * 8);
+                placed = self.s.m.bin(cur_blk, Bin::Shl, placed, shift_amt);
             }
-            r = Some(match r {
-                None => x,
-                Some(r) => self.s.m.bin(c, Bin::Or, r, x),
+
+            combined = Some(match combined {
+                None => placed,
+                Some(acc) => self.s.m.bin(cur_blk, Bin::Or, acc, placed),
             });
         }
-        r.expect("four bytes")
+        combined.unwrap()
     }
 
-    /// `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
-    /// on `M0`'s bits, `log2(regs.len())` deep, rather than a linear compare-and-select chain.
-    pub(super) fn indexed_read(&mut self, c: usize, m0: V, regs: Vec<V>) -> V {
-        let zero = self.s.m.i32(0);
-        if regs.is_empty() {
-            return zero;
+    /// Lowers `v_movrels_b32` (`sources[m0_val]`, or `0` if out of bounds) as
+    /// a `ceil(log2(sources.len()))`-level binary mux tree on `m0_val`'s bits.
+    pub(in crate::emit::lower) fn indexed_read(
+        &mut self,
+        block_id: usize,
+        m0_val: V,
+        sources: Vec<V>,
+    ) -> V {
+        let zero_val = self.s.m.i32(0);
+        if sources.is_empty() {
+            return zero_val;
         }
-        let levels = regs.len().next_power_of_two().trailing_zeros();
-        let (mut level, one) = (regs, self.s.m.i32(1));
-        for bit in 0..levels {
-            let at = self.s.m.i32(bit);
-            let shifted = self.s.m.bin(c, Bin::LShr, m0, at);
-            let low = self.s.m.bin(c, Bin::And, shifted, one);
-            let set = self.s.m.cmp(c, pred::NE, low, zero);
-            level = level
-                .chunks(2)
-                .map(|pair| {
-                    let hi = pair.get(1).copied().unwrap_or(zero);
-                    self.s.m.select(c, set, hi, pair[0])
-                })
-                .collect();
+        let depth = sources.len().next_power_of_two().trailing_zeros();
+        let one = self.s.m.i32(1);
+        let mut layer = sources;
+
+        for bit_idx in 0..depth {
+            let bit_shift = self.s.m.i32(bit_idx);
+            let shifted = self.s.m.bin(block_id, Bin::LShr, m0_val, bit_shift);
+            let bit_val = self.s.m.bin(block_id, Bin::And, shifted, one);
+            let take_right = self.s.m.cmp(block_id, pred::NE, bit_val, zero_val);
+
+            let mut next_layer = Vec::with_capacity(layer.len().div_ceil(2));
+            let mut iter = layer.into_iter();
+            while let Some(left) = iter.next() {
+                let right = iter.next().unwrap_or(zero_val);
+                next_layer.push(self.s.m.select(block_id, take_right, right, left));
+            }
+            layer = next_layer;
         }
-        // Past the last power of two the tree covers: no register.
-        let span = self.s.m.i32(1 << levels);
-        let within = self.s.m.cmp(c, pred::IULT, m0, span);
-        self.s.m.select(c, within, level[0], zero)
+
+        let tree_span = self.s.m.i32(1u32 << depth);
+        let in_range = self.s.m.cmp(block_id, pred::IULT, m0_val, tree_span);
+        self.s.m.select(block_id, in_range, layer[0], zero_val)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Byte, byte};
+    use super::{PermLane, PermWord, SignSourceBit, classify_selector_byte};
 
     #[test]
-    fn byte_classification_covers_all_selector_codes() {
-        for j in 0..4u32 {
-            assert_eq!(byte(j), Byte::Data(false, j));
-            assert_eq!(byte(4 + j), Byte::Data(true, j));
+    fn every_selector_byte_has_a_class() {
+        for lane in 0..4u32 {
+            assert_eq!(
+                classify_selector_byte(lane),
+                PermLane::CopyByte {
+                    word: PermWord::LoSrc,
+                    src_lane: lane as u8,
+                }
+            );
+            assert_eq!(
+                classify_selector_byte(lane + 4),
+                PermLane::CopyByte {
+                    word: PermWord::HiSrc,
+                    src_lane: lane as u8,
+                }
+            );
         }
-        assert_eq!(byte(8), Byte::Sign(false, false));
-        assert_eq!(byte(9), Byte::Sign(false, true));
-        assert_eq!(byte(10), Byte::Sign(true, false));
-        assert_eq!(byte(11), Byte::Sign(true, true));
-        assert_eq!(byte(12), Byte::Zero);
-        for p in 13..=255u32 {
-            assert_eq!(byte(p), Byte::Ones);
+        assert_eq!(
+            classify_selector_byte(8),
+            PermLane::FillSign {
+                word: PermWord::LoSrc,
+                bit: SignSourceBit::Bit15,
+            }
+        );
+        assert_eq!(
+            classify_selector_byte(9),
+            PermLane::FillSign {
+                word: PermWord::LoSrc,
+                bit: SignSourceBit::Bit31,
+            }
+        );
+        assert_eq!(
+            classify_selector_byte(10),
+            PermLane::FillSign {
+                word: PermWord::HiSrc,
+                bit: SignSourceBit::Bit15,
+            }
+        );
+        assert_eq!(
+            classify_selector_byte(11),
+            PermLane::FillSign {
+                word: PermWord::HiSrc,
+                bit: SignSourceBit::Bit31,
+            }
+        );
+        assert_eq!(classify_selector_byte(12), PermLane::ConstZero);
+        for code in 13..=255u32 {
+            assert_eq!(classify_selector_byte(code), PermLane::ConstOnes);
         }
     }
 
     #[cfg(windows)]
-    mod gpu {
+    mod gpu_tests {
+        use std::mem::{ManuallyDrop, size_of_val, transmute_copy};
+        use std::ptr::null_mut;
+        use std::time::Instant;
+
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::Graphics::Direct3D12 as d3d12;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D_SHADER_MODEL_6_6, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAG_NONE,
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_BARRIER,
+            D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
+            D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12CreateDevice, ID3D12CommandAllocator,
+            ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence,
+        };
+        use windows::Win32::Graphics::Dxgi as dxgi;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIAdapter1,
+        };
         use windows::core::Interface;
 
-        use super::super::super::super::host::Host;
-        use super::super::super::super::{HostShader, validator};
         use crate::dxbc::{Container, FourCC};
-        use crate::native::{
-            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
-            UsedResource,
-        };
+        use crate::emit::host::Host;
+        use crate::emit::{HostShader, validator};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType};
+        use crate::native::{StageIo, UsedResource};
         use crate::{io, ir, resource, structure};
 
-        const S_ENDPGM: u32 = 0xBF81_0000;
+        const OP_ENDPGM: u32 = 0xBF81_0000;
 
-        const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
-            0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+        const fn enc_s_mov(dst_s: u8, src0: u8) -> u32 {
+            0xBE80_0000 | ((dst_s as u32) << 16) | (0x03 << 8) | (src0 as u32)
         }
 
-        const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        const fn enc_s_load_x4(dst_s: u8, base_s: u8) -> [u32; 2] {
             [
-                0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                (0x3D << 26) | (0x02 << 18) | ((dst_s as u32) << 6) | ((base_s as u32) >> 1),
                 125 << 25,
             ]
         }
 
-        const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
-            0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+        const fn vop1(opcode: u16, dst_v: u8, src0: u16) -> u32 {
+            0x7E00_0000 | ((dst_v as u32) << 17) | ((opcode as u32) << 9) | ((src0 as u32) & 0x1FF)
         }
 
-        const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-            (op as u32 & 0x3F) << 25
-                | (vdst as u32) << 17
-                | (vsrc1 as u32) << 9
-                | (src0 as u32 & 0x1FF)
+        const fn vop2(opcode: u8, dst_v: u8, src0: u16, src1_v: u8) -> u32 {
+            (((opcode as u32) & 0x3F) << 25)
+                | ((dst_v as u32) << 17)
+                | ((src1_v as u32) << 9)
+                | ((src0 as u32) & 0x1FF)
         }
 
-        const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        const fn vop3(opcode: u16, dst_v: u8, s0: u16, s1: u16, s2: u16) -> [u32; 2] {
             [
-                0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
-                (src0 as u32 & 0x1FF)
-                    | (src1 as u32 & 0x1FF) << 9
-                    | (src2 as u32 & 0x1FF) << 18,
+                (0x35 << 26) | (((opcode as u32) & 0x3FF) << 16) | (dst_v as u32),
+                ((s0 as u32) & 0x1FF)
+                    | (((s1 as u32) & 0x1FF) << 9)
+                    | (((s2 as u32) & 0x1FF) << 18),
             ]
         }
 
-        const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        const fn enc_buf_store_u32(data_v: u8, desc_s: u8, offset: u16) -> [u32; 2] {
             [
-                0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
-                0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+                (0x38 << 26) | (0x1C << 18) | ((offset as u32) & 0xFFF),
+                (0x80 << 24) | ((((desc_s as u32) >> 2) & 0x1F) << 16) | ((data_v as u32) << 8),
             ]
         }
 
-        const fn sgpr(n: u8) -> u16 {
-            n as u16
+        const fn sgpr(idx: u8) -> u16 {
+            idx as u16
         }
 
-        const fn vgpr(n: u8) -> u16 {
-            256 + n as u16
+        const fn vgpr(idx: u8) -> u16 {
+            256 + idx as u16
         }
 
-        fn lower_validated(native: NativeProgram) -> HostShader {
-            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            lower_ir_validated(native, p)
-        }
-
-        fn lower_ir_validated(native: NativeProgram, p: ir::Program) -> HostShader {
-            let st = structure::structure(&p).expect("structure");
-            let res =
-                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-            let io = io::raise(&p, &native).expect("io::raise");
-            let l = super::super::super::lower(&super::super::super::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            })
-            .expect("lower");
-            let mut dxil = l.dxil;
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
-                v.validate(&mut dxil).expect("DXIL validation failed");
-            }
-            HostShader {
-                stage: HwStage::Cs,
-                dxil,
-                user_data: l.user_data,
-                static_samplers: Vec::new(),
-                samplers: l.samplers,
-                root_cbvs: l.root_cbvs,
-                root_srvs: l.root_srvs,
-                root_uavs: l.root_uavs,
-                root_indexed_views: res.root_indexed_views.clone(),
-                half_views: l.half_views,
-                half_accesses: l.half_accesses,
-                lds_meetings: l.lds_meetings,
-                constant_reads: l.constant_reads,
-                slot_views: l.slot_views,
-            }
-        }
-
-        fn build_cs(body: &[u32]) -> HostShader {
-            let mut words = vec![s_mov_b32(5, 0x80)];
-            words.extend_from_slice(&s_load_dwordx4(8, 4));
-            for i in 0..4u8 {
-                words.push(vop1(0x001, i + 1, sgpr(i)));
-            }
-            words.extend_from_slice(body);
-            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
-            words.push(S_ENDPGM);
-            lower_validated(NativeProgram {
+        fn make_cs_native(
+            isa_words: &[u32],
+            vgpr_count: u16,
+            threads: [u32; 3],
+            table_slot: u8,
+        ) -> NativeProgram {
+            NativeProgram {
                 stage: HwStage::Cs,
                 wave64: false,
-                vgprs: 8,
+                vgprs: vgpr_count,
                 layout: vec![
                     RootParam {
                         root: RootType::Constants,
@@ -367,7 +489,7 @@ mod tests {
                         sgprs: 1,
                         base_register: 0,
                         user_data: 4,
-                        slot: 1,
+                        slot: table_slot,
                     },
                 ],
                 used: vec![UsedResource {
@@ -378,75 +500,144 @@ mod tests {
                     stride: 0,
                     dwords: 4,
                     user_data: 4,
-                    slot: 1,
+                    slot: table_slot,
                 }],
                 io: StageIo::Cs(ComputeIo {
                     rsrc2: 5 << 1,
-                    threads: [1, 1, 1],
+                    threads,
                 }),
-                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            })
-        }
-
-        fn sfi0_flags(dxil: &[u8]) -> u64 {
-            let parsed = Container::parse(dxil).expect("parse DXBC");
-            let sfi0 = parsed.part(FourCC::SFI0).expect("SFI0 part");
-            u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 len"))
-        }
-
-        fn device(warp: bool) -> Result<Host, String> {
-            let err = |e: windows::core::Error| e.message().to_string();
-            // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-            unsafe {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let mut device: Option<ID3D12Device> = None;
-                if warp {
-                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                } else {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                    if let Some(made) = &device
-                        && let Ok(adapter) =
-                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0
-                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
-                }
-                let device = device.ok_or("no device")?;
-                let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                    HighestShaderModel: D3D_SHADER_MODEL_6_6,
-                };
-                device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_SHADER_MODEL,
-                        (&raw mut sm).cast(),
-                        size_of_val(&sm) as u32,
-                    )
-                    .map_err(err)?;
-                if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                    return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
-                }
-                Ok(Host { device })
+                code: isa_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             }
         }
 
-        fn buffer(
-            device: &ID3D12Device,
-            bytes: u64,
-            heap: D3D12_HEAP_TYPE,
-            state: D3D12_RESOURCE_STATES,
-        ) -> ID3D12Resource {
-            let props = D3D12_HEAP_PROPERTIES {
-                Type: heap,
+        fn compile_ir_shader(native: NativeProgram, prog: ir::Program) -> HostShader {
+            let structured = structure::structure(&prog).expect("structure pass");
+            let res = resource::track(&prog, &native.layout, native.stage, Some(&structured))
+                .expect("resource tracking");
+            let raised_io = io::raise(&prog, &native).expect("io raise");
+            let lowered = super::super::super::lower(&super::super::super::Parts {
+                native: &native,
+                p: &prog,
+                st: &structured,
+                io: &raised_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("DXIL lowering");
+
+            let mut container = lowered.dxil;
+            if let Ok(mut val) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                val.validate(&mut container)
+                    .expect("DXIL validator rejected shader");
+            }
+            HostShader {
+                stage: HwStage::Cs,
+                dxil: container,
+                user_data: lowered.user_data,
+                static_samplers: Vec::new(),
+                samplers: lowered.samplers,
+                root_cbvs: lowered.root_cbvs,
+                root_srvs: lowered.root_srvs,
+                root_uavs: lowered.root_uavs,
+                root_indexed_views: res.root_indexed_views.clone(),
+                half_views: lowered.half_views,
+                half_accesses: lowered.half_accesses,
+                lds_meetings: lowered.lds_meetings,
+                constant_reads: lowered.constant_reads,
+                slot_views: lowered.slot_views,
+            }
+        }
+
+        fn compile_shader(native: NativeProgram) -> HostShader {
+            let prog = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+            compile_ir_shader(native, prog)
+        }
+
+        fn build_cs(isa_body: &[u32]) -> HostShader {
+            let mut isa = vec![enc_s_mov(5, 0x80)];
+            isa.extend_from_slice(&enc_s_load_x4(8, 4));
+            for idx in 0..4u8 {
+                isa.push(vop1(0x001, idx + 1, sgpr(idx)));
+            }
+            isa.extend_from_slice(isa_body);
+            isa.extend_from_slice(&enc_buf_store_u32(0, 8, 0));
+            isa.push(OP_ENDPGM);
+            compile_shader(make_cs_native(&isa, 8, [1, 1, 1], 1))
+        }
+
+        fn sfi0_flags(container_bytes: &[u8]) -> u64 {
+            let dxbc = Container::parse(container_bytes).expect("DXBC parse");
+            let chunk = dxbc.part(FourCC::SFI0).expect("missing SFI0");
+            u64::from_le_bytes(chunk.data.try_into().expect("SFI0 size != 8"))
+        }
+
+        fn open_sm66_host(use_warp: bool) -> Result<Host, String> {
+            let fmt_err = |err: windows::core::Error| err.message().to_string();
+            unsafe {
+                let factory: dxgi::IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(fmt_err)?;
+                let mut dev_out: Option<ID3D12Device> = None;
+                if use_warp {
+                    let warp_adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(fmt_err)?;
+                    D3D12CreateDevice(&warp_adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_out)
+                        .map_err(fmt_err)?;
+                } else {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev_out)
+                        .map_err(fmt_err)?;
+                    if let Some(created) = &dev_out
+                        && let Ok(hw_adapter) =
+                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(created.GetAdapterLuid())
+                        && let Ok(desc) = hw_adapter.GetDesc1()
+                    {
+                        let is_sw = (desc.Flags & 2) != 0
+                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8C);
+                        if is_sw {
+                            return Err("default adapter is software".into());
+                        }
+                    }
+                }
+                let dev = dev_out.ok_or_else(|| "D3D12CreateDevice returned null".to_owned())?;
+                let mut sm_query = D3D12_FEATURE_DATA_SHADER_MODEL {
+                    HighestShaderModel: D3D_SHADER_MODEL_6_6,
+                };
+                dev.CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut sm_query).cast(),
+                    size_of_val(&sm_query) as u32,
+                )
+                .map_err(fmt_err)?;
+                if sm_query.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+                    return Err(format!(
+                        "highest SM is {:#x}",
+                        sm_query.HighestShaderModel.0
+                    ));
+                }
+                Ok(Host { device: dev })
+            }
+        }
+
+        fn create_buf(
+            dev: &ID3D12Device,
+            size_bytes: u64,
+            heap_kind: D3D12_HEAP_TYPE,
+            init_state: D3D12_RESOURCE_STATES,
+        ) -> d3d12::ID3D12Resource {
+            let heap_props = D3D12_HEAP_PROPERTIES {
+                Type: heap_kind,
                 ..Default::default()
             };
-            let desc = D3D12_RESOURCE_DESC {
+            let res_flags = match heap_kind {
+                D3D12_HEAP_TYPE_DEFAULT => D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                _ => D3D12_RESOURCE_FLAG_NONE,
+            };
+            let res_desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
+                Width: size_bytes,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -455,266 +646,305 @@ mod tests {
                     Quality: 0,
                 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                } else {
-                    D3D12_RESOURCE_FLAG_NONE
-                },
+                Flags: res_flags,
                 ..Default::default()
             };
-            let mut r: Option<ID3D12Resource> = None;
-            // SAFETY: valid descriptions and out pointer.
+            let mut out_res: Option<d3d12::ID3D12Resource> = None;
             unsafe {
-                device.CreateCommittedResource(
-                    &props,
+                dev.CreateCommittedResource(
+                    &heap_props,
                     D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    state,
+                    &res_desc,
+                    init_state,
                     None,
-                    &mut r,
+                    &mut out_res,
                 )
             }
-            .expect("CreateCommittedResource");
-            r.expect("a buffer")
+            .expect("committed buffer creation");
+            out_res.expect("buffer object")
         }
 
-        fn transition(
-            r: &ID3D12Resource,
-            from: D3D12_RESOURCE_STATES,
-            to: D3D12_RESOURCE_STATES,
+        fn make_barrier(
+            res: &d3d12::ID3D12Resource,
+            before: D3D12_RESOURCE_STATES,
+            after: D3D12_RESOURCE_STATES,
         ) -> D3D12_RESOURCE_BARRIER {
+            let inner = D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { transmute_copy(res) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            };
             D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: a borrowed pointer the barrier never releases.
-                        pResource: unsafe { std::mem::transmute_copy(r) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: from,
-                        StateAfter: to,
-                    }),
+                    Transition: ManuallyDrop::new(inner),
                 },
             }
         }
 
-        fn run_dwords(
-            host: &Host,
+        fn dispatch_batch(
+            target: &Host,
             shader: &HostShader,
-            cases: &[[u32; 4]],
-            dwords_per_case: usize,
+            inputs: &[[u32; 4]],
+            words_per_run: usize,
         ) -> Result<Vec<Vec<u32>>, String> {
-            let (root, pso) = host.compute_pipeline(shader)?;
-            let device = &host.device;
-            let case_bytes = (4 * dwords_per_case) as u64;
-            let out_bytes = case_bytes * cases.len() as u64;
-            let target_bytes = case_bytes.max(256);
-            // SAFETY: valid D3D12 calls; buffers live until the fence completes.
+            let (root_sig, pipeline) = target.compute_pipeline(shader)?;
+            let dev = &target.device;
+            let stride_bytes = (words_per_run * 4) as u64;
+            let readback_bytes = (stride_bytes * inputs.len() as u64).max(256);
+            let scratch_bytes = stride_bytes.max(256);
+
             unsafe {
-                let queue: ID3D12CommandQueue = device
+                let queue: ID3D12CommandQueue = dev
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                         ..Default::default()
                     })
-                    .map_err(|e| e.to_string())?;
-                let alloc: ID3D12CommandAllocator = device
+                    .map_err(|err| err.to_string())?;
+                let cmd_alloc: ID3D12CommandAllocator = dev
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .map_err(|e| e.to_string())?;
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                    .map_err(|e| e.to_string())?;
-                let target = buffer(
-                    device,
-                    target_bytes,
+                    .map_err(|err| err.to_string())?;
+                let cmd_list: d3d12::ID3D12GraphicsCommandList = dev
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_alloc, None)
+                    .map_err(|err| err.to_string())?;
+
+                let dst_uav_buf = create_buf(
+                    dev,
+                    scratch_bytes,
                     D3D12_HEAP_TYPE_DEFAULT,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 );
-                let back = buffer(
-                    device,
-                    out_bytes.max(256),
+                let readback_buf = create_buf(
+                    dev,
+                    readback_bytes,
                     D3D12_HEAP_TYPE_READBACK,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
-                let zeros = buffer(
-                    device,
+                let null_buf = create_buf(
+                    dev,
                     256,
                     D3D12_HEAP_TYPE_DEFAULT,
                     D3D12_RESOURCE_STATE_COMMON,
                 );
-                let heap: ID3D12DescriptorHeap = device
+                let desc_heap: ID3D12DescriptorHeap = dev
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 16,
+                        NumDescriptors: 16u32,
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-                    .map_err(|e| e.to_string())?;
-                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    .map_err(|err| err.to_string())?;
+
+                let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D12_BUFFER_UAV {
                             FirstElement: 0,
-                            NumElements: (target_bytes / 4) as u32,
+                            NumElements: (scratch_bytes / 4) as u32,
                             Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                             ..Default::default()
                         },
                     },
                 };
-                device.CreateUnorderedAccessView(
-                    &target,
+                dev.CreateUnorderedAccessView(
+                    &dst_uav_buf,
                     None,
-                    Some(&uav),
-                    heap.GetCPUDescriptorHandleForHeapStart(),
+                    Some(&uav_desc),
+                    desc_heap.GetCPUDescriptorHandleForHeapStart(),
                 );
-                let tables = buffer(
-                    device,
+
+                let table_buf = create_buf(
+                    dev,
                     256,
                     D3D12_HEAP_TYPE_UPLOAD,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                 );
-                let mut p = std::ptr::null_mut();
-                tables.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-                tables.Unmap(0, None);
-                list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                list.SetComputeRootSignature(&root);
-                list.SetPipelineState(&pso);
-                let mut views: Vec<(u8, u8)> = shader
-                    .root_cbvs
-                    .iter()
-                    .map(|&r| (r, 0))
-                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                    .collect();
-                views.sort_unstable();
-                views.dedup();
-                let zero_va = zeros.GetGPUVirtualAddress();
-                for (k, &(slot, kind)) in views.iter().enumerate() {
-                    let param = 1 + k as u32;
-                    match kind {
-                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                        1 if slot == crate::emit::SLOT_STRIDES => {
-                            list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
-                        }
-                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                        _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                    }
+                let mut map_ptr = null_mut();
+                table_buf
+                    .Map(0, None, Some(&mut map_ptr))
+                    .map_err(|err| err.to_string())?;
+                std::ptr::write_bytes(map_ptr.cast::<u8>(), 0, 256);
+                table_buf.Unmap(0, None);
+
+                cmd_list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+                cmd_list.SetComputeRootSignature(&root_sig);
+                cmd_list.SetPipelineState(&pipeline);
+
+                let mut root_views: Vec<(u8, u8)> = Vec::new();
+                for &slot in &shader.root_cbvs {
+                    root_views.push((slot, 0));
                 }
-                let dwords = shader.user_data_dwords().max(1) as usize;
-                for (i, case) in cases.iter().enumerate() {
-                    let mut ud = vec![0u32; dwords];
-                    for u in &shader.user_data {
-                        ud[u.index as usize] = match (u.root, u.slot) {
-                            (RootType::Constants, 0) => case[u.dword as usize],
-                            (RootType::Table, _) => 0,
-                            other => return Err(format!("unexpected user data {other:?}")),
+                for &slot in &shader.root_srvs {
+                    root_views.push((slot, 1));
+                }
+                for &slot in &shader.root_uavs {
+                    root_views.push((slot, 2));
+                }
+                root_views.sort_unstable();
+                root_views.dedup();
+
+                let null_va = null_buf.GetGPUVirtualAddress();
+                let table_va = table_buf.GetGPUVirtualAddress();
+                for (offset, &(slot, binding_kind)) in root_views.iter().enumerate() {
+                    let root_param = 1 + offset as u32;
+                    if binding_kind == 0 {
+                        cmd_list.SetComputeRootConstantBufferView(root_param, null_va);
+                    } else if binding_kind == 1 {
+                        let srv_va = if slot == crate::emit::SLOT_STRIDES {
+                            table_va
+                        } else {
+                            null_va
                         };
+                        cmd_list.SetComputeRootShaderResourceView(root_param, srv_va);
+                    } else {
+                        cmd_list.SetComputeRootUnorderedAccessView(root_param, null_va);
                     }
-                    list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
-                    list.Dispatch(1, 1, 1);
-                    list.ResourceBarrier(&[transition(
-                        &target,
+                }
+
+                let ud_len = shader.user_data_dwords().max(1) as usize;
+                for (run_idx, args) in inputs.iter().enumerate() {
+                    let mut root_consts = vec![0u32; ud_len];
+                    for ud_entry in &shader.user_data {
+                        let value = match (ud_entry.root, ud_entry.slot) {
+                            (RootType::Constants, 0) => args[ud_entry.dword as usize],
+                            (RootType::Table, _) => 0u32,
+                            other => return Err(format!("unhandled root param {other:?}")),
+                        };
+                        root_consts[ud_entry.index as usize] = value;
+                    }
+                    cmd_list.SetComputeRoot32BitConstants(
+                        0,
+                        root_consts.len() as u32,
+                        root_consts.as_ptr().cast(),
+                        0,
+                    );
+                    cmd_list.Dispatch(1, 1, 1);
+                    cmd_list.ResourceBarrier(&[make_barrier(
+                        &dst_uav_buf,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
-                    list.CopyBufferRegion(&back, case_bytes * i as u64, &target, 0, case_bytes);
-                    list.ResourceBarrier(&[transition(
-                        &target,
+                    cmd_list.CopyBufferRegion(
+                        &readback_buf,
+                        stride_bytes * run_idx as u64,
+                        &dst_uav_buf,
+                        0,
+                        stride_bytes,
+                    );
+                    cmd_list.ResourceBarrier(&[make_barrier(
+                        &dst_uav_buf,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
                 }
-                list.Close().map_err(|e| e.to_string())?;
-                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
-                let fence: ID3D12Fence = device
+
+                cmd_list.Close().map_err(|err| err.to_string())?;
+                let exec_list = cmd_list.cast().map_err(|err| err.to_string())?;
+                queue.ExecuteCommandLists(&[Some(exec_list)]);
+
+                let sync_fence: ID3D12Fence = dev
                     .CreateFence(0, D3D12_FENCE_FLAG_NONE)
-                    .map_err(|e| e.to_string())?;
-                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
-                let start = std::time::Instant::now();
-                while fence.GetCompletedValue() < 1 {
-                    if let Err(e) = device.GetDeviceRemovedReason() {
-                        return Err(format!("device removed: {e}"));
+                    .map_err(|err| err.to_string())?;
+                queue
+                    .Signal(&sync_fence, 1)
+                    .map_err(|err| err.to_string())?;
+                let deadline = Instant::now();
+                while sync_fence.GetCompletedValue() < 1 {
+                    if let Err(err) = dev.GetDeviceRemovedReason() {
+                        return Err(format!("GPU device removed: {err}"));
                     }
-                    if start.elapsed().as_secs() > 60 {
-                        return Err("the dispatches did not complete".to_owned());
+                    if deadline.elapsed().as_secs() > 60 {
+                        return Err("GPU dispatch timed out".into());
                     }
                     std::thread::yield_now();
                 }
-                let mut out_ptr = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut out_ptr))
-                    .map_err(|e| e.to_string())?;
-                let flat = std::slice::from_raw_parts(
-                    out_ptr.cast::<u32>(),
-                    cases.len() * dwords_per_case,
+
+                let mut read_ptr = null_mut();
+                readback_buf
+                    .Map(0, None, Some(&mut read_ptr))
+                    .map_err(|err| err.to_string())?;
+                let raw_words = std::slice::from_raw_parts(
+                    read_ptr.cast::<u32>(),
+                    inputs.len() * words_per_run,
                 );
-                let out = flat.chunks(dwords_per_case).map(|c| c.to_vec()).collect();
-                back.Unmap(0, None);
-                Ok(out)
+                let results: Vec<Vec<u32>> = raw_words
+                    .chunks(words_per_run)
+                    .map(|slice| slice.to_vec())
+                    .collect();
+                readback_buf.Unmap(0, None);
+                Ok(results)
             }
         }
 
         fn run_cases(
             shader: &HostShader,
             cases: &[[u32; 4]],
-            dwords_per_case: usize,
-            mut check: impl FnMut(&str, usize, &[u32]),
+            words_per_case: usize,
+            mut verify: impl FnMut(&str, usize, &[u32]),
         ) {
-            let _one = crate::emit::host::GPU_TEST_LOCK
+            let _serial = crate::emit::host::GPU_TEST_LOCK
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut ran = 0;
-            for (label, warp) in [("hardware", false), ("warp", true)] {
-                let host = match device(warp) {
-                    Ok(host) => host,
-                    Err(e) => {
-                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut executed = 0usize;
+            for (tag, use_warp) in [("hardware", false), ("warp", true)] {
+                let host_dev = match open_sm66_host(use_warp) {
+                    Ok(found) => found,
+                    Err(msg) => {
+                        eprintln!("skipping {tag} SM 6.6 backend: {msg}");
                         continue;
                     }
                 };
-                let got = run_dwords(&host, shader, cases, dwords_per_case)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
-                for (idx, val) in got.iter().enumerate() {
-                    check(label, idx, val);
+                let outputs = dispatch_batch(&host_dev, shader, cases, words_per_case)
+                    .unwrap_or_else(|err| panic!("{tag} dispatch failed: {err}"));
+                for (case_idx, row) in outputs.iter().enumerate() {
+                    verify(tag, case_idx, row);
                 }
-                ran += 1;
+                executed += 1;
             }
-            assert!(ran > 0, "no SM 6.6 device");
+            assert!(executed > 0, "no SM 6.6 adapter available for GPU test");
+        }
+
+        fn ref_rdna2_perm(hi: u32, lo: u32, sel: u32) -> u32 {
+            let mut result = 0u32;
+            for lane in 0..4u32 {
+                let code = (sel >> (lane * 8)) & 0xFF;
+                let byte_val = match code {
+                    0..=3 => (lo >> (code * 8)) & 0xFF,
+                    4..=7 => (hi >> ((code - 4) * 8)) & 0xFF,
+                    8..=11 => {
+                        let word = if code < 10 { lo } else { hi };
+                        let bit_pos = if code.is_multiple_of(2) { 15 } else { 31 };
+                        if ((word >> bit_pos) & 1) != 0 {
+                            0xFF
+                        } else {
+                            0
+                        }
+                    }
+                    12 => 0x00u32,
+                    _ => 0xFFu32,
+                };
+                result |= byte_val << (lane * 8);
+            }
+            result
         }
 
         #[test]
-        fn perm_b32_constant_and_dynamic_selectors_match_rdna2() {
-            fn perm_model(a: u32, b: u32, sel: u32) -> u32 {
-                let mut out = 0;
-                for i in 0..4 {
-                    let s = sel >> (8 * i) & 0xFF;
-                    let byte = match s {
-                        0..=3 => b >> (8 * s) & 0xFF,
-                        4..=7 => a >> (8 * (s - 4)) & 0xFF,
-                        8..=11 => {
-                            let src = if s < 10 { b } else { a };
-                            let bit = if s.is_multiple_of(2) { 15 } else { 31 };
-                            if src >> bit & 1 != 0 { 0xFF } else { 0 }
-                        }
-                        12 => 0,
-                        _ => 0xFF,
-                    };
-                    out |= byte << (8 * i);
-                }
-                out
-            }
-
-            let dyn_shader = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
+        fn v_perm_selectors_give_the_console_bytes() {
+            const SFI0_INT64_BIT: u64 = 0x8000;
+            let dyn_prog = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
             assert_eq!(
-                sfi0_flags(&dyn_shader.dxil) & 0x8000,
+                sfi0_flags(&dyn_prog.dxil) & SFI0_INT64_BIT,
                 0,
-                "dynamic v_perm_b32 must not require INT64"
+                "dynamic v_perm_b32 unexpectedly set INT64 flag"
             );
 
-            let a = 0x81_42_F3_04u32;
-            let b = 0x11_99_22_FFu32;
-            let sels = [
-                0x0405_0607u32,
+            let word_a = 0x8142_F304u32;
+            let word_b = 0x1199_22FFu32;
+            let selector_suite: [u32; 9] = [
+                0x0405_0607,
                 0x0504_0100,
                 0x0302_0100,
                 0x0A0A_0504,
@@ -724,203 +954,169 @@ mod tests {
                 0x0C0D_0E0F,
                 0x80FF_0C03,
             ];
-            let inputs: Vec<[u32; 4]> = sels.iter().map(|&s| [a, b, s, 0]).collect();
-            run_cases(&dyn_shader, &inputs, 1, |backend, i, got| {
+            let dyn_inputs: Vec<[u32; 4]> = selector_suite
+                .iter()
+                .map(|&sel| [word_a, word_b, sel, 0])
+                .collect();
+            run_cases(&dyn_prog, &dyn_inputs, 1, |backend, idx, got| {
+                let expected = ref_rdna2_perm(word_a, word_b, selector_suite[idx]);
                 assert_eq!(
-                    got[0],
-                    perm_model(a, b, sels[i]),
-                    "{backend} dyn {:#010x}",
-                    sels[i]
+                    got[0], expected,
+                    "{backend} dynamic sel={:#010x}",
+                    selector_suite[idx]
                 );
             });
 
-            for &sel in &sels {
-                let mut lit_words = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
-                lit_words.push(sel);
-                let lit_shader = build_cs(&lit_words);
+            for &sel in &selector_suite {
+                let mut lit_isa = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
+                lit_isa.push(sel);
+                let lit_prog = build_cs(&lit_isa);
                 assert_eq!(
-                    sfi0_flags(&lit_shader.dxil) & 0x8000,
+                    sfi0_flags(&lit_prog.dxil) & SFI0_INT64_BIT,
                     0,
-                    "constant v_perm_b32 must not require INT64"
+                    "constant literal v_perm_b32 unexpectedly set INT64 flag"
                 );
-                run_cases(&lit_shader, &[[a, b, 0, 0]], 1, |backend, _, got| {
-                    assert_eq!(got[0], perm_model(a, b, sel), "{backend} lit {sel:#010x}");
-                });
+                let expected = ref_rdna2_perm(word_a, word_b, sel);
+                run_cases(
+                    &lit_prog,
+                    &[[word_a, word_b, 0, 0]],
+                    1,
+                    |backend, _, got| {
+                        assert_eq!(got[0], expected, "{backend} literal sel={sel:#010x}");
+                    },
+                );
 
-                // Constant selector moved into an SGPR so `s.m.int_k(sv)` triggers `perm_constant`.
-                let mut sgpr_words = vec![0xBE8C_03FF, sel]; // s_mov_b32 s12, sel
-                sgpr_words.extend_from_slice(&vop3(0x344, 0, vgpr(1), vgpr(2), sgpr(12)));
-                let sgpr_shader = build_cs(&sgpr_words);
-                assert_eq!(sfi0_flags(&sgpr_shader.dxil) & 0x8000, 0);
-                run_cases(&sgpr_shader, &[[a, b, 0, 0]], 1, |backend, _, got| {
-                    assert_eq!(got[0], perm_model(a, b, sel), "{backend} sgpr {sel:#010x}");
-                });
+                // Materialize constant selector in SGPR s12 so constant-fold lookup fires.
+                let mut s_isa = vec![0xBE8C_03FF, sel];
+                s_isa.extend_from_slice(&vop3(0x344, 0, vgpr(1), vgpr(2), sgpr(12)));
+                let sgpr_prog = build_cs(&s_isa);
+                assert_eq!(sfi0_flags(&sgpr_prog.dxil) & SFI0_INT64_BIT, 0);
+                run_cases(
+                    &sgpr_prog,
+                    &[[word_a, word_b, 0, 0]],
+                    1,
+                    |backend, _, got| {
+                        assert_eq!(got[0], expected, "{backend} sgpr sel={sel:#010x}");
+                    },
+                );
             }
         }
 
+        const MOVRELS_SENTINEL: u32 = 7777;
+
+        const fn enc_tid_byte_offset() -> u32 {
+            // v_lshlrev_b32 v1, 2, v0
+            vop2(0x1A, 1, 130, 0)
+        }
+
         #[test]
-        fn indexed_read_handles_non_power_of_two_ranges_and_oob() {
-            for vgprs in [10u32, 20, 130] {
-                let last = vgprs - 1;
-                let mut words = vec![s_mov_b32(5, 0x80)];
-                words.extend_from_slice(&s_load_dwordx4(8, 4));
-                for r in 1..last {
-                    if r <= 64 {
-                        words.push(vop2(0x25, r as u8, 128 + r as u16, 0));
+        fn movrels_reads_odd_sized_ranges_and_past_the_end() {
+            for total_vgprs in [10u32, 20, 130] {
+                let tail_reg = total_vgprs - 1;
+                let mut isa = vec![enc_s_mov(5, 0x80)];
+                isa.extend_from_slice(&enc_s_load_x4(8, 4));
+                for reg_idx in 1..tail_reg {
+                    if reg_idx <= 64 {
+                        isa.push(vop2(0x25, reg_idx as u8, 128 + reg_idx as u16, 0));
                     } else {
-                        words.extend([vop2(0x25, r as u8, 255, 0), r]);
+                        isa.extend([vop2(0x25, reg_idx as u8, 255, 0), reg_idx]);
                     }
                 }
-                words.extend([
-                    vop1(0x01, last as u8, 255),
-                    7777,
-                    0xBE80_0300 | (124u32 << 16) | 1, // s_mov_b32 m0, s1
-                    vop1(0x43, last as u8, vgpr(1)),
-                    vop2(0x1A, 1, 130, 0),
+                isa.extend([
+                    vop1(0x01, tail_reg as u8, 0xFF),
+                    MOVRELS_SENTINEL,
+                    0xBE80_0300 | (124u32 << 16) | 1,
+                    vop1(0x43, tail_reg as u8, vgpr(1)),
+                    enc_tid_byte_offset(),
                     0xE070_1000,
-                    0x8002_0000 | last << 8 | 1,
-                    S_ENDPGM,
+                    0x8002_0000 | (tail_reg << 8) | 1,
+                    OP_ENDPGM,
                 ]);
-                let shader = lower_validated(NativeProgram {
-                    stage: HwStage::Cs,
-                    wave64: false,
-                    vgprs: vgprs as u16,
-                    layout: vec![
-                        RootParam {
-                            root: RootType::Constants,
-                            table_offset_dwords: 0,
-                            sgprs: 4,
-                            base_register: 0,
-                            user_data: 0,
-                            slot: 0,
-                        },
-                        RootParam {
-                            root: RootType::Table,
-                            table_offset_dwords: 0,
-                            sgprs: 1,
-                            base_register: 0,
-                            user_data: 4,
-                            slot: 0,
-                        },
-                    ],
-                    used: vec![UsedResource {
-                        kind: ResourceType::Uav,
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 4,
-                        slot: 0,
-                    }],
-                    io: StageIo::Cs(ComputeIo {
-                        rsrc2: 5 << 1,
-                        threads: [64, 1, 1],
-                    }),
-                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                });
-                let pow2 = (vgprs - 1).next_power_of_two();
-                let m0_vals = [0u32, 1, vgprs - 3, vgprs - 2, vgprs - 1, pow2, u32::MAX];
-                let cases: Vec<[u32; 4]> = m0_vals.iter().map(|&m| [0, m, 0, 0]).collect();
-                run_cases(&shader, &cases, 64, |backend, i, got| {
-                    let m0 = m0_vals[i];
-                    let want: Vec<u32> = (0..64)
-                        .map(|t| match m0 {
-                            m if m < vgprs - 2 => t + 1 + m,
-                            m if m == vgprs - 2 => 7777,
-                            _ => 0,
+
+                let shader =
+                    compile_shader(make_cs_native(&isa, total_vgprs as u16, [64, 1, 1], 0));
+                let next_pow2 = (total_vgprs - 1).next_power_of_two();
+                let probes = [
+                    0u32,
+                    1,
+                    total_vgprs - 3,
+                    total_vgprs - 2,
+                    total_vgprs - 1,
+                    next_pow2,
+                    u32::MAX,
+                ];
+                let inputs: Vec<[u32; 4]> = probes.iter().map(|&m| [0, m, 0, 0]).collect();
+
+                run_cases(&shader, &inputs, 64, |backend, idx, got| {
+                    let m0 = probes[idx];
+                    let expected: Vec<u32> = (0..64)
+                        .map(|lane| {
+                            if m0 < total_vgprs - 2 {
+                                lane + 1 + m0
+                            } else if m0 == total_vgprs - 2 {
+                                MOVRELS_SENTINEL
+                            } else {
+                                0
+                            }
                         })
                         .collect();
-                    assert_eq!(got, want.as_slice(), "{backend} {vgprs} vgprs, m0={m0:#x}");
+                    assert_eq!(
+                        got,
+                        expected.as_slice(),
+                        "{backend} vgprs={total_vgprs} m0={m0:#x}"
+                    );
                 });
             }
         }
 
         #[test]
-        fn indexed_read_empty_range_for_unavailable_base_vgpr_returns_zero() {
-            let cs_program = |src_vgpr: u8, vgprs: u16| {
-                let mut words = vec![s_mov_b32(5, 0x80)];
-                words.extend_from_slice(&s_load_dwordx4(8, 4));
-                words.extend([
-                    vop1(0x01, 2, 255),
-                    7777,
-                    0xBE80_0300 | (124u32 << 16) | 1, // s_mov_b32 m0, s1
-                    vop1(0x43, 3, vgpr(src_vgpr)),   // v_movrels_b32 v3, v[src_vgpr]
-                    vop2(0x1A, 1, 130, 0),
+        fn movrels_from_a_missing_base_register_reads_zero() {
+            let build_movrels_prog = |base_reg: u8, total_vgprs: u16| {
+                let mut isa = vec![enc_s_mov(5, 0x80)];
+                isa.extend_from_slice(&enc_s_load_x4(8, 4));
+                isa.extend([
+                    vop1(0x01, 2, 0xFF),
+                    MOVRELS_SENTINEL,
+                    0xBE80_0300 | (124u32 << 16) | 1,
+                    vop1(0x43, 3, vgpr(base_reg)),
+                    enc_tid_byte_offset(),
                     0xE070_1000,
-                    0x8002_0000 | (3 << 8) | 1,
-                    S_ENDPGM,
+                    0x8002_0000 | (3u32 << 8) | 1,
+                    OP_ENDPGM,
                 ]);
-                NativeProgram {
-                    stage: HwStage::Cs,
-                    wave64: false,
-                    vgprs,
-                    layout: vec![
-                        RootParam {
-                            root: RootType::Constants,
-                            table_offset_dwords: 0,
-                            sgprs: 4,
-                            base_register: 0,
-                            user_data: 0,
-                            slot: 0,
-                        },
-                        RootParam {
-                            root: RootType::Table,
-                            table_offset_dwords: 0,
-                            sgprs: 1,
-                            base_register: 0,
-                            user_data: 4,
-                            slot: 0,
-                        },
-                    ],
-                    used: vec![UsedResource {
-                        kind: ResourceType::Uav,
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 4,
-                        slot: 0,
-                    }],
-                    io: StageIo::Cs(ComputeIo {
-                        rsrc2: 5 << 1,
-                        threads: [64, 1, 1],
-                    }),
-                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                }
+                make_cs_native(&isa, total_vgprs, [64, 1, 1], 0)
             };
 
-            // Out-of-range starting VGPR is rejected by IR build before lowering.
-            let oob = cs_program(4, 4);
-            let err = ir::build(&oob.code, oob.wave64, oob.vgprs)
-                .expect_err("v_movrels_b32 base >= vgprs must fail ir::build");
+            let oob_prog = build_movrels_prog(4, 4);
+            let build_err = ir::build(&oob_prog.code, oob_prog.wave64, oob_prog.vgprs)
+                .expect_err("out-of-range v_movrels_b32 base VGPR should fail IR construction");
             assert!(
-                matches!(err, crate::ShaderError::Isa { .. }),
-                "unexpected error for out-of-range base VGPR: {err:?}"
+                matches!(build_err, crate::ShaderError::Isa { .. }),
+                "expected ShaderError::Isa, got {build_err:?}"
             );
 
-            // Simulate an unavailable starting VGPR in IR (`inst.read(Reg::V(2)) == None`)
-            // so `lower` passes an empty source list to `indexed_read` and falls back to 0.
-            let native = cs_program(2, 4);
-            let mut p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            for block in &mut p.blocks {
-                for inst in &mut block.insts {
-                    if inst.name() == "v_movrels_b32" {
-                        inst.reads.retain(|(reg, _)| !matches!(reg, ir::Reg::V(_)));
-                        assert!(inst.read(ir::Reg::V(2)).is_none());
+            // Drop all VGPR reads from v_movrels_b32 to exercise empty-source fallback -> 0.
+            let native = build_movrels_prog(2, 4);
+            let mut prog = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+            for blk in &mut prog.blocks {
+                for inst in &mut blk.insts {
+                    if inst.name() != "v_movrels_b32" {
+                        continue;
                     }
+                    inst.reads.retain(|&(reg, _)| !matches!(reg, ir::Reg::V(_)));
+                    assert_eq!(inst.read(ir::Reg::V(2)), None);
                 }
             }
-            let shader = lower_ir_validated(native, p);
-            let m0_vals = [0u32, 1, 2, 3, 4, u32::MAX];
-            let cases: Vec<[u32; 4]> = m0_vals.iter().map(|&m| [0, m, 0, 0]).collect();
-            let want = [0u32; 64];
-            run_cases(&shader, &cases, 64, |backend, i, got| {
+
+            let shader = compile_ir_shader(native, prog);
+            let probes = [0u32, 1, 2, 3, 4, u32::MAX];
+            let inputs: Vec<[u32; 4]> = probes.iter().map(|&m| [0, m, 0, 0]).collect();
+            let zeros = [0u32; 64];
+            run_cases(&shader, &inputs, 64, |backend, idx, got| {
                 assert_eq!(
-                    got, &want,
-                    "{backend} empty indexed_read range, m0={:#x}",
-                    m0_vals[i]
+                    got, &zeros,
+                    "{backend} empty indexed_read m0={:#x}",
+                    probes[idx]
                 );
             });
         }
@@ -949,9 +1145,9 @@ mod tests {
             let cases: Vec<[u32; 4]> = vec![
                 [0xFEDC_BA98, 0, 8, 0],
                 [0xFEDC_BA98, 4, 12, 0],
-                [0xFEDC_BA98, 28, 8, 0], // off + w > 32!
-                [0x7EDC_BA98, 28, 8, 0], // off + w > 32 positive!
-                [0xFEDC_BA98, 13, 0, 0], // w == 0!
+                [0xFEDC_BA98, 28, 8, 0],  // off + w > 32!
+                [0x7EDC_BA98, 28, 8, 0],  // off + w > 32 positive!
+                [0xFEDC_BA98, 13, 0, 0],  // w == 0!
                 [0xFEDC_BA98, 37, 39, 0], // off >= 32, w >= 32!
                 [0x8000_0001, 0, 1, 0],
                 [0x8000_0001, 31, 1, 0],
@@ -976,8 +1172,22 @@ mod tests {
             }
             // Test f16 RNE (`fptrunc` bit 6) & RTZ (`legacyF32ToF16` bit 4) vs software `f16_bits`!
             let f_cases: Vec<[u32; 4]> = [
-                0.0f32, -0.0, 1.0, -1.0, 0.5, 65504.0, 65519.0, 65520.0, 1e10, -1e10,
-                f32::INFINITY, f32::NEG_INFINITY, 1e-6, -1e-6, 1e-40, 0.33333334,
+                0.0f32,
+                -0.0,
+                1.0,
+                -1.0,
+                0.5,
+                65504.0,
+                65519.0,
+                65520.0,
+                1e10,
+                -1e10,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1e-6,
+                -1e-6,
+                1e-40,
+                0.33333334,
             ]
             .into_iter()
             .map(|x| [x.to_bits(), (-x).to_bits(), 0, 0])
@@ -1007,6 +1217,174 @@ mod tests {
                             f_cases[i][0], got[0]
                         );
                     }
+                });
+            }
+        }
+
+        #[test]
+        fn compiler_2_0_native_f16_u24_and_int_minmax_match_rdna2_on_gpu() {
+            const fn vop3p(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+                // opsel_hi = 7 (bits 27..28 of w1 + bit 14 of w0) so high lanes read high halves.
+                [
+                    0x33 << 26 | (op as u32 & 0x7F) << 16 | (1 << 14) | vdst as u32,
+                    (3 << 27)
+                        | (src0 as u32 & 0x1FF)
+                        | (src1 as u32 & 0x1FF) << 9
+                        | (src2 as u32 & 0x1FF) << 18,
+                ]
+            }
+
+            // 1. Native SM 6.2 `half` ops (`0x200`) vs software (`0x0`) on a live NVIDIA GPU + WARP:
+            //    Pack representative IEEE half values (0, -0, 1.0, -1.0, 0.5, 2.5, -3.25, 100.0, 0.0001).
+            let pack = |lo: u16, hi: u16| -> u32 { u32::from(lo) | (u32::from(hi) << 16) };
+            let h0 = 0x0000u16; // +0.0
+            let h1 = 0x3C00u16; // 1.0
+            let hm1 = 0xBC00u16; // -1.0
+            let hhalf = 0x3800u16; // 0.5
+            let h2p5 = 0x4100u16; // 2.5
+            let hm3p25 = 0xC280u16; // -3.25
+            let h100 = 0x5640u16; // 100.0
+            let htiny = 0x0400u16; // 2^-14 (smallest normal half)
+            let h_cases: Vec<[u32; 4]> = vec![
+                [pack(h1, h2p5), pack(hhalf, hm1), pack(hm3p25, h100), 0],
+                [pack(h0, hm1), pack(h100, htiny), pack(h1, h0), 0],
+                [pack(hm3p25, h100), pack(h2p5, hhalf), pack(htiny, hm1), 0],
+                [pack(htiny, h0), pack(h1, hm3p25), pack(h2p5, hhalf), 0],
+            ];
+            let f16_tests: [(&str, Vec<u32>, bool); 10] = [
+                ("v_cvt_f32_f16_lo", vec![vop1(0x00B, 0, vgpr(1))], false),
+                (
+                    "v_cvt_f32_f16_hi",
+                    {
+                        let mut w = vop3(0x18B, 0, vgpr(1), 0, 0);
+                        w[0] |= 1 << 11; // opsel bit 0 = high half
+                        w.to_vec()
+                    },
+                    true,
+                ),
+                ("v_add_f16", vec![vop2(0x32, 0, vgpr(1), 2)], true),
+                ("v_mul_f16", vec![vop2(0x35, 0, vgpr(1), 2)], true),
+                ("v_max_f16", vec![vop2(0x39, 0, vgpr(1), 2)], true),
+                ("v_min_f16", vec![vop2(0x3A, 0, vgpr(1), 2)], true),
+                (
+                    "v_fma_f16",
+                    vop3(0x34B, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
+                    true,
+                ),
+                (
+                    "v_pk_add_f16",
+                    vop3p(0x0F, 0, vgpr(1), vgpr(2), 0x80).to_vec(),
+                    true,
+                ),
+                (
+                    "v_pk_mul_f16",
+                    vop3p(0x10, 0, vgpr(1), vgpr(2), 0x80).to_vec(),
+                    true,
+                ),
+                (
+                    "v_pk_fma_f16",
+                    vop3p(0x0E, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
+                    true,
+                ),
+            ];
+            for (name, body, expect_native_flag) in f16_tests {
+                let prev = crate::emit::lower::set_test_host_float_bits(Some(0));
+                let sw_shader = build_cs(&body);
+                assert_eq!(
+                    sfi0_flags(&sw_shader.dxil) & 0x4_0000,
+                    0,
+                    "{name} software path must not require NATIVE_16BIT"
+                );
+                crate::emit::lower::set_test_host_float_bits(Some(0x3F7));
+                let hw_shader = build_cs(&body);
+                crate::emit::lower::set_test_host_float_bits(prev);
+                if expect_native_flag {
+                    assert_ne!(
+                        sfi0_flags(&hw_shader.dxil) & 0x4_0000,
+                        0,
+                        "{name} 0x3F7 path should emit native SM 6.2 16-bit DXIL"
+                    );
+                }
+                let mut sw_out = Vec::new();
+                run_cases(&sw_shader, &h_cases, 1, |backend, i, got| {
+                    if backend == "hardware" {
+                        sw_out.push((i, got[0]));
+                    }
+                });
+                run_cases(&hw_shader, &h_cases, 1, |backend, i, got| {
+                    let want = sw_out.iter().find(|x| x.0 == i).unwrap().1;
+                    assert_eq!(
+                        got[0], want,
+                        "{backend} {name} case {i}: hw={:#010x} != sw={want:#010x}",
+                        got[0]
+                    );
+                });
+            }
+
+            // 2. 24-bit unsigned multiply/mad (`v_mul_u32_u24`, `v_mad_u32_u24`) &
+            //    1-op hardware int min/max/med3 (`v_min/max/med3_i32/u32`).
+            let int_cases: Vec<[u32; 4]> = vec![
+                [0, 0, 0, 0],
+                [1, 2, 3, 0],
+                [0xFF00_0007, 0xAB00_000B, 0x1234_5678, 0],
+                [0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 0],
+                [0x8000_0001, 0x7FFF_FFFE, 0xFFFF_FFFE, 0],
+                [0x00FF_FFFF, 0x00FF_FFFF, 0xFFFF_0000, 0],
+            ];
+            let int_tests: [(&str, Vec<u32>, fn(u32, u32, u32) -> u32); 8] = [
+                (
+                    "v_mul_u32_u24",
+                    vec![vop2(0x0B, 0, vgpr(1), 2)],
+                    |a, b, _| (a & 0xFF_FFFF).wrapping_mul(b & 0xFF_FFFF),
+                ),
+                (
+                    "v_mad_u32_u24",
+                    vop3(0x143, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
+                    |a, b, c| (a & 0xFF_FFFF).wrapping_mul(b & 0xFF_FFFF).wrapping_add(c),
+                ),
+                ("v_min_i32", vec![vop2(0x11, 0, vgpr(1), 2)], |a, b, _| {
+                    (a as i32).min(b as i32) as u32
+                }),
+                ("v_max_i32", vec![vop2(0x12, 0, vgpr(1), 2)], |a, b, _| {
+                    (a as i32).max(b as i32) as u32
+                }),
+                ("v_min_u32", vec![vop2(0x13, 0, vgpr(1), 2)], |a, b, _| {
+                    a.min(b)
+                }),
+                ("v_max_u32", vec![vop2(0x14, 0, vgpr(1), 2)], |a, b, _| {
+                    a.max(b)
+                }),
+                (
+                    "v_med3_i32",
+                    vop3(0x158, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
+                    |a, b, c| {
+                        let mut v = [a as i32, b as i32, c as i32];
+                        v.sort();
+                        v[1] as u32
+                    },
+                ),
+                (
+                    "v_med3_u32",
+                    vop3(0x159, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
+                    |a, b, c| {
+                        let mut v = [a, b, c];
+                        v.sort();
+                        v[1]
+                    },
+                ),
+            ];
+            for (name, body, model) in int_tests {
+                let prev = crate::emit::lower::set_test_host_float_bits(Some(0x3F7));
+                let shader = build_cs(&body);
+                crate::emit::lower::set_test_host_float_bits(prev);
+                run_cases(&shader, &int_cases, 1, |backend, i, got| {
+                    let [a, b, c, _] = int_cases[i];
+                    let want = model(a, b, c);
+                    assert_eq!(
+                        got[0], want,
+                        "{backend} {name} case {i} ({a:#x},{b:#x},{c:#x}): got={:#010x} want={want:#010x}",
+                        got[0]
+                    );
                 });
             }
         }

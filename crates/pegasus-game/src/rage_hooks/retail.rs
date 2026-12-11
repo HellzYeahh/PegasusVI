@@ -1,0 +1,687 @@
+//! Verified hook catalog for retail `game_scarlett_master.exe` (Xbox Series 1.0.2.1).
+//!
+//! All image RVAs are formatted as 8-digit hex offsets from image base (`0x0000_0000`)
+//! and every displaced prologue or byte rewrite is checked byte-for-byte before patching.
+
+use super::gameplay::{AudioMixUnlockSpec, RainHeightSpec, SettingsMgrSpec, SpeechDiagSpec};
+use super::memory::{
+    BufferPiecesCalls, BufferPiecesGlobals, BufferPiecesSpec, MemoryCapacitiesSpec,
+    PagerReadbackCalls, RangeAllocatorSpec, StreamPagerSpec, StreamedChunksSpec, WatchedRingSpec,
+    WcHeapSpec,
+};
+use super::render::{
+    CopyBackSpec, CopyBackTitleCalls, CopyBackTitleGlobals, DescriptorTablesSpec, FrameHeapSpec,
+    GlobalTablesSpec, HeapEventsSpec, MaterialInstSpec, MipCountersSpec, RecordPoolSpec,
+    RenderPhasesSpec, TransientPoolSpec, UpscalerModeSpec, VideoPlanesSpec, ViewItemsSpec,
+    ViewportTableSpec, WaterSetBSpec,
+};
+use super::{
+    BuildHookCatalog, ByteRewrite, CallSite, DetourTarget, byte_rewrite, fn_detour, fn_detour_rip,
+};
+
+// Shared canonical x86-64 Win64 prologue byte patterns verified across retail build.
+const PRO_R15_R14_R13_R12: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const PRO_R15_R14_R13: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const PRO_R15_R14_R12: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
+const PRO_R15_R14_RSI: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56];
+const PRO_R15_R14_RSI_RDI: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57];
+const PRO_R14_RSI_RDI_RBX: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53];
+const PRO_R14_RSI_RDI_RBP_RBX: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const PRO_RSI_SUB20: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20];
+const PRO_RSI_RDI_RBX_SUB20: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+const PRO_RSI_RDI_RBX_SUB30: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30];
+
+const CB_ALIGN_SITES: &[usize] = &[
+    0x04D9_F530,
+    0x04EE_CCD0,
+    0x0003_78DD,
+    0x0004_C11D,
+    0x0248_D6ED,
+    0x0248_D79D,
+];
+
+const RENDER_PHASE_NAMES: &[(u32, &str)] = &[
+    (1, "lighting"),
+    (2, "radar"),
+    (6, "video"),
+    (7, "script"),
+    (9, "trees"),
+    (10, "scene"),
+    (11, "scene, water"),
+    (15, "scene, post effects"),
+    (17, "water surface"),
+    (18, "reflection map"),
+    (19, "indirect lighting"),
+    (21, "paraboloid shadows"),
+    (22, "cascade shadows"),
+    (23, "cascade shadows 0"),
+    (24, "cascade shadows 1"),
+    (25, "cascade shadows 2"),
+    (26, "cascade shadows 3"),
+    (29, "phone"),
+    (30, "hud"),
+    (31, "front end"),
+    (32, "preamble"),
+    (33, "terrain virtual texture"),
+    (34, "height map"),
+    (35, "g-buffer"),
+    (38, "ped damage"),
+    (40, "rain update"),
+    (41, "rain collision map"),
+    (43, "mirror reflection"),
+    (44, "trail map"),
+    (45, "meshlet flush"),
+    (46, "ray-traced local shadows"),
+    (47, "ray-traced directional shadows"),
+    (48, "hair cascade shadows"),
+    (59, "lens distortion"),
+    (62, "begin of the frame's draws"),
+    (64, "end of the frame's draws"),
+    (65, "g-buffer, depth prepass"),
+    (66, "g-buffer, first"),
+    (69, "g-buffer, batch lod"),
+    (70, "g-buffer, lod"),
+    (73, "g-buffer, cutout"),
+    (74, "g-buffer, decals"),
+    (76, "g-buffer, trees"),
+    (77, "g-buffer, grass"),
+    (79, "g-buffer, hair"),
+    (82, "g-buffer, last"),
+];
+
+const PIECE_LOAD_REWRITES: &[ByteRewrite] = &[
+    byte_rewrite(
+        0x0003_3EF9,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+    byte_rewrite(
+        0x0003_433E,
+        &[0x49, 0x8B, 0x51, 0x18],
+        &[0x49, 0x8B, 0x51, 0x38],
+    ),
+    byte_rewrite(
+        0x009D_3995,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+    byte_rewrite(
+        0x00EF_5F6F,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+    byte_rewrite(
+        0x0142_01C5,
+        &[0x48, 0x8B, 0x56, 0x18],
+        &[0x48, 0x8B, 0x56, 0x38],
+    ),
+    byte_rewrite(
+        0x039D_B069,
+        &[0x49, 0x8B, 0x57, 0x18],
+        &[0x49, 0x8B, 0x57, 0x38],
+    ),
+    byte_rewrite(
+        0x039D_B2F6,
+        &[0x48, 0x8B, 0x57, 0x18],
+        &[0x48, 0x8B, 0x57, 0x38],
+    ),
+    byte_rewrite(
+        0x03A0_0EFC,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+    byte_rewrite(
+        0x043C_5937,
+        &[0x49, 0x8B, 0x54, 0x24, 0x18],
+        &[0x49, 0x8B, 0x54, 0x24, 0x38],
+    ),
+    byte_rewrite(
+        0x04B9_5C27,
+        &[0x48, 0x8B, 0x57, 0x18],
+        &[0x48, 0x8B, 0x57, 0x38],
+    ),
+    byte_rewrite(
+        0x04E9_6CBB,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+    byte_rewrite(
+        0x04F8_01C6,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+    byte_rewrite(
+        0x0325_A33B,
+        &[0x48, 0x8B, 0x50, 0x18],
+        &[0x48, 0x8B, 0x50, 0x38],
+    ),
+];
+
+const RETAIL_PIECES: BufferPiecesSpec = BufferPiecesSpec {
+    create: fn_detour(0x0006_DC20, PRO_R15_R14_RSI),
+    lock: fn_detour(0x0512_1690, PRO_R15_R14_R13),
+    graphics_root_view: fn_detour(0x04F8_0240, PRO_RSI_RDI_RBX_SUB20),
+    compute_root_view: fn_detour_rip(
+        0x0248_FF90,
+        &[0x4C, 0x8B, 0x0D, 0x29, 0xDB, 0x98, 0x07],
+        &[3],
+    ),
+    bvh_geometry: fn_detour(0x04EE_0430, PRO_R15_R14_RSI),
+    uav_alias: fn_detour(0x006E_B570, PRO_R14_RSI_RDI_RBX),
+    loads: PIECE_LOAD_REWRITES,
+    calls: BufferPiecesCalls {
+        alloc_gpu_memory: 0x0247_4690,
+        free_gpu_memory: 0x0010_86B0,
+        wants_d3d_resource: 0x055A_C2B0,
+        check_hresult: 0x04E9_B660,
+        view_pool_alloc: 0x0006_DE60,
+        transient_page_release: 0x04DA_9F50,
+        plane_layout: 0x0512_1980,
+        bits_per_element: 0x04D9_F3C0,
+        new_rw: 0x006E_BAA0,
+        alias_make_views: 0x006E_B6B0,
+        alias_views_release: 0x0119_0230,
+        buffer_release: 0x04FA_F600,
+    },
+    globals: BufferPiecesGlobals {
+        device: 0x075D_F048,
+        device_main: 0x0875_9D00,
+        resource_iid: 0x063F_A690,
+        buffer_desc: 0x0615_C080,
+        window_a: 0x09E1_DAC0,
+        window_size: 0x09E1_DAC8,
+        window_b: 0x09E1_DAD0,
+        placed_vtable: 0x061E_0350,
+        vertex_vtable: 0x065F_6FB0,
+    },
+    graphics_address_at: 0x0000_DA40,
+    graphics_size_at: 0x0000_DA60,
+    graphics_dirty_at: 0x0000_0024,
+    graphics_page_at: 0x0004_7A00,
+    compute_address_at: 0x0000_DAC0,
+    compute_size_at: 0x0000_DAE0,
+    compute_dirty_at: 0x0001_252C,
+};
+
+const VERTEX_COPY_HOOKS: [DetourTarget; 3] = [
+    fn_detour(0x009B_1CC0, PRO_R15_R14_R13_R12),
+    fn_detour(0x00F8_33E0, PRO_R15_R14_R13_R12),
+    fn_detour(0x0336_1680, PRO_R15_R14_R13_R12),
+];
+
+const RETAIL_STREAMED: StreamedChunksSpec = StreamedChunksSpec {
+    place: fn_detour_rip(
+        0x050F_75C0,
+        &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
+        &[3],
+    ),
+    release: fn_detour(0x04F8_EB60, &[0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00]),
+    release_map: fn_detour(0x04F8_EA40, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53]),
+    window_a: 0x09E1_DAC0,
+    window_size: 0x09E1_DAC8,
+    window_b: 0x09E1_DAD0,
+    vertex_copy_fills: VERTEX_COPY_HOOKS,
+};
+
+const RETAIL_PAGER: StreamPagerSpec = StreamPagerSpec {
+    init: fn_detour(0x01E6_C110, PRO_R15_R14_R13_R12),
+    alloc_map: fn_detour(0x0014_C640, PRO_R14_RSI_RDI_RBX),
+    free_map: fn_detour(0x04F8_ED40, PRO_R15_R14_R13),
+    span_encode: fn_detour(0x04FF_D920, PRO_R14_RSI_RDI_RBX),
+    readback_dest: fn_detour(
+        0x0097_99E0,
+        &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+    ),
+    readback_calls: PagerReadbackCalls {
+        substitute: 0x0248_4B20,
+        blocks: 0x0515_1F10,
+        bits: 0x04D9_F3C0,
+        getter: 0x0097_9BC0,
+        set_getter: 0x0019_C380,
+        copy_wanted: 0x04F6_68F0,
+        new16: 0x04F9_7130,
+        plain_size: 0x0097_9820,
+    },
+    lock: 0x071B_FAD8,
+    lock_fn: 0x0000_4B40,
+    unlock_fn: 0x04D9_DAB0,
+    used: 0x098D_26D8,
+    budget: 0x09C3_E060,
+    starved: 0x098D_26D0,
+    peak: 0x075D_DB98,
+    categories: 0x098D_26E0,
+    prereserved: 0x071B_F970,
+    prereserved_size: 0x071B_F980,
+    window_a: 0x09E1_DAC0,
+    window_size: 0x09E1_DAC8,
+    window_b: 0x09E1_DAD0,
+};
+
+const TAKEN_RING_HOOKS: [DetourTarget; 4] = [
+    fn_detour(
+        0x05D1_58A0,
+        &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00],
+    ),
+    fn_detour(0x0022_C990, PRO_R15_R14_R13_R12),
+    fn_detour(0x015E_1170, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60]),
+    fn_detour(0x00CB_C970, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50]),
+];
+
+const RETAIL_WCHEAP: WcHeapSpec = WcHeapSpec {
+    ring_lock: fn_detour(0x0512_1550, PRO_RSI_RDI_RBX_SUB20),
+    unlock: fn_detour(0x04E8_ABE0, &[0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10]),
+    release: fn_detour(0x04FA_FE10, PRO_RSI_SUB20),
+    ring_fill: fn_detour(0x0249_59D0, PRO_R15_R14_R12),
+    taken_rings: TAKEN_RING_HOOKS,
+    object_rings: [fn_detour(
+        0x00CB_BFE0,
+        &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58],
+    )],
+    buffer_release: fn_detour(0x04FA_FDB0, &[0x56, 0x48, 0x83, 0xEC, 0x40]),
+    watched_rings: WatchedRingSpec {
+        rings: &[0x07BE_0328, 0x0AB5_6208],
+        thread_flags: 0x0000_12D8,
+        thread_mask: 0x06,
+        live_counter: 0x0ABC_E29C,
+        snapshot_counter: 0x0ABC_E2A8,
+    },
+};
+
+const RETAIL_COPYBACK: CopyBackSpec = CopyBackSpec {
+    view_init: fn_detour(0x01FE_2E30, PRO_RSI_RDI_RBX_SUB20),
+    views_setup: fn_detour(
+        0x04F4_1850,
+        &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+    ),
+    target_create: fn_detour(0x0291_3410, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38]),
+    targets_a_clear: fn_detour(
+        0x05EB_EA10,
+        &[
+            0x48, 0x83, 0xEC, 0x28, 0x48, 0x63, 0x05, 0xBD, 0x57, 0x7F, 0x01,
+        ],
+    ),
+    copy_from_texture: fn_detour(0x0097_9650, PRO_RSI_RDI_RBX_SUB30),
+    free_copy_dest: fn_detour(0x01F7_9130, PRO_RSI_SUB20),
+    query_item_create: fn_detour(0x0292_60E0, PRO_RSI_RDI_RBX_SUB30),
+    query_read: CallSite {
+        rva: 0x0149_1356,
+        bytes: [0xE8, 0xE5, 0x15, 0xB4, 0x03],
+    },
+    calls: CopyBackTitleCalls {
+        bits_per_element: 0x04D9_F3C0,
+        thread_id: 0x0000_63F0,
+        uav_target_create: 0x0291_34E0,
+        uav_target_create_square: 0x0291_34B0,
+        query_item_buffer: 0x01FB_66C0,
+        fill_watersystemheightmap: 0x000B_4760,
+        fill_heightmap_bc7: 0x000B_46E0,
+        fill_rgba8_256x128: 0x000B_4670,
+        gpu_address: 0x04EC_C8F0,
+        cmdlist_begin: 0x0018_8430,
+        free: 0x04D9_C130,
+    },
+    globals: CopyBackTitleGlobals {
+        region_map_layout: 0x07EC_8940,
+        views: [0x07ED_03D0, 0x07EC_8950, 0x07ED_0410],
+        query_sampler: 0x07EC_8678,
+        query_scale: 0x0A91_D740,
+        context_list: 0x0001_27C8,
+        context_begin: 0x0001_2780,
+        tls_thread_id: 0x0000_1438,
+        tls_thread_id_set: 0x0000_1440,
+    },
+    region_sample: fn_detour(0x051D_CFF0, PRO_R15_R14_R13_R12),
+    set_b_sample: fn_detour(0x0004_7640, PRO_R14_RSI_RDI_RBP_RBX),
+    set_b: WaterSetBSpec {
+        slot: 0x07B9_9A38,
+        kinds: [
+            (0x07B9_96B0, 0x40, 1),
+            (0x07B9_9770, 0x78, 2),
+            (0x07B9_98D8, 0x40, 1),
+        ],
+        record: 0x0038,
+        pointers: [0x0010, 0x0028],
+        written: 0x0030,
+    },
+    set_a_sample: fn_detour(0x0124_E100, PRO_R15_R14_R13),
+    set_a_pointers: &[0x0020, 0x0038, 0x0060, 0x0078, 0x00A0, 0x00B8],
+};
+
+const RETAIL_MIP_COUNTS: MipCountersSpec = MipCountersSpec {
+    add_entry: fn_detour(0x000F_CFB0, PRO_R15_R14_R13),
+    eligible: fn_detour(
+        0x000F_CF00,
+        &[0x56, 0x57, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00],
+    ),
+    lower_caps: fn_detour(0x03E4_5000, PRO_R15_R14_R13),
+    expire: fn_detour(0x04E4_63F0, PRO_R15_R14_R13),
+    release: fn_detour(0x04E3_AF50, PRO_RSI_SUB20),
+    record_init: fn_detour(0x051A_C1F0, &[0x41, 0x56, 0x56, 0x57, 0x55]),
+    set_band: fn_detour(0x04DA_C230, PRO_R15_R14_RSI_RDI),
+    slots: 0x09C3_E108,
+    classes: 0x09C3_E1D0,
+    limits: 0x09C3_E1C0,
+    starved: 0x098D_26D0,
+    pressure: 0x098C_C2A6,
+    reserve: 0x098C_C298,
+    used: 0x098D_26D8,
+    budget: 0x09C3_E060,
+    step: 0x0AB5_D020,
+    view: 0x0712_8818,
+    scales: 0x0712_8834,
+    mip_bias: 0x075B_3120,
+    motion: 0x098D_7800,
+};
+
+const RETAIL_HEAP_EVENTS: HeapEventsSpec = HeapEventsSpec {
+    writeback: fn_detour(0x04E4_B670, &[0x48, 0x8D, 0x44, 0x0A, 0xFF]),
+    flip: fn_detour_rip(
+        0x0267_84B0,
+        &[0x0F, 0xB6, 0x05, 0x4D, 0x5E, 0x13, 0x05],
+        &[3],
+    ),
+    enqueue_lists: fn_detour(0x002A_42D0, PRO_R15_R14_R13),
+    enqueue_batch: fn_detour(0x0060_7530, PRO_R15_R14_R13),
+    discard_batch: fn_detour(0x001F_6130, PRO_R15_R14_R13),
+    kick: fn_detour(0x0005_7300, PRO_R15_R14_RSI),
+    kick_async: fn_detour(0x0009_4460, PRO_R15_R14_RSI),
+    end_phase_submit: fn_detour(0x0006_0780, &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28]),
+    material_create: fn_detour(0x04F9_66A0, PRO_R15_R14_R13),
+    material_set_param: fn_detour(0x04F9_6890, PRO_R15_R14_R13),
+    material_copy_param: fn_detour(0x0128_08C0, PRO_R15_R14_R12),
+    material_set_texture: fn_detour(0x04F6_69B0, PRO_R15_R14_R12),
+    material_rebuild_textures: fn_detour(0x0249_A790, &[0x55, 0x41, 0x57, 0x41, 0x56]),
+    material_bind: fn_detour(0x04DA_8BD0, PRO_R15_R14_R13),
+    hit_record: fn_detour(0x04EE_0570, PRO_R15_R14_R13),
+    hit_table_at: 0x0040,
+    record_rebuild: fn_detour(0x04F3_F640, PRO_R14_RSI_RDI_RBX),
+    drawpacket_build: fn_detour(0x035A_3B80, PRO_R15_R14_R13),
+    view_finish: fn_detour(0x0003_1890, PRO_R15_R14_R13),
+    view_items: ViewItemsSpec {
+        view_at: 0x0184,
+        lists: 0x0856_3F08,
+        list_stride: 0x0010,
+        count_at: 0x0004,
+        entries_at: 0x0008,
+        entry: 0x0018,
+        entry_entity_at: 0x0008,
+        skip_at: 0x033C,
+        skip_bit: 0x04,
+        item_count_at: 0x02B0,
+        items_at: 0x0160,
+        items_most: 0x0017,
+        item_key_at: 0x00A0,
+        view_shift: 25u32,
+        sub_shift: 23u32,
+        sub_mask: 0x3,
+        lod_lists_at: 0x0028,
+        lods: 0x0004,
+        list_entry: 0x0004,
+        record_count_at: 0x0020,
+        map: 0x0876_FC48,
+        map_group: 0x0090,
+        entry_object_at: 0x0000,
+        pool_at: 0x0030,
+        pools: 0x0ABB_E7C0,
+        pool_stride_at: 0x0008,
+        pool_generations_at: 0x0028,
+    },
+    frame_heaps: FrameHeapSpec {
+        base: 0x077A_E310,
+        state: 0x077A_E340,
+        buffers: 0x077A_E1D0,
+        buffer_stride: 0x0018,
+        buffer_slots: 0x0003,
+        sizes: 0x077A_E260,
+        counts: 0x077A_E280,
+        written_back: [1usize, 2, 3],
+        cards: [4usize],
+        gpupool: 0x077A_E390,
+        gpupool_size: 0x077A_E398,
+    },
+    transient: TransientPoolSpec {
+        pool_base: 0x075D_F1B8,
+        pool_size: 0x075D_F1D0,
+        page_count: 0x075D_F1C8,
+        page_size: 0x075D_F1CC,
+        batch_entries_at: 0x0058,
+        entry_next_at: 0x0070,
+        entry_freed_at: 0x0068,
+        page_next_at: 0x0038,
+        page_memory_at: 0x0010,
+        entry_taken_at: 0x0060,
+        page_next_taken_at: 0x0030,
+        page_at: 0x0088,
+        cursor_at: 0x0090,
+        left_at: 0x0098,
+        trim: 0x0080,
+        context_cmdbuf_at: 0x0001_2780,
+        submit_flag_at: 0x000C,
+        submit_flag: 0x01,
+    },
+    materials: MaterialInstSpec {
+        handles_at: 0x0030,
+        handle: 0x0010,
+        stamp_at: 0x0008,
+        block_count_at: 0x0000,
+        block_sizes_at: 0x0018,
+        params_at: 0x0050,
+        param_stride: 0x0010,
+        param_block_at: 0x0008,
+        param_kind_at: 0x000C,
+        param_constant: 0x03,
+        table_slots_at: 0x0CFD,
+        table_slot: 0x0004,
+        view_index_base: 0x0A94_3AA8,
+        bind_root_at: 0x0000,
+        bind_view_at: 0x0001,
+        bind_textures_at: 0x0002,
+        no_root_constant: 0xFFu8,
+    },
+    record_pool: RecordPoolSpec {
+        rebuild_at: 0x0010,
+        index_mask: 0x003F_FFFF,
+        pool: 0x08F2_37C8,
+        records_at: 0x0010,
+        stride_at: 0x0020,
+        record: 0x0030,
+    },
+    draw_record_at: 0x0060,
+    draw_record: 0x005C,
+};
+
+const GLOBAL_TABLE_BINDS: [DetourTarget; 2] = [
+    fn_detour(0x004D_5880, PRO_R15_R14_R13_R12),
+    fn_detour(0x0010_2830, PRO_R15_R14_R13_R12),
+];
+
+const DESC_TABLE_FILLS: [DetourTarget; 2] = [
+    fn_detour(0x04D9_EFD0, PRO_R15_R14_R13_R12),
+    fn_detour(0x04EE_C8E0, PRO_R15_R14_R13_R12),
+];
+
+const ALIAS_PAGE_TABLE_REFS: [(usize, [u8; 3]); 4] = [
+    (0x0247_3FA1, [0x4C, 0x8D, 0x1D]),
+    (0x0247_4079, [0x4C, 0x8D, 0x1D]),
+    (0x0247_40EC, [0x4C, 0x8D, 0x1D]),
+    (0x05EB_278D, [0x4C, 0x8D, 0x05]),
+];
+
+const RAIN_READ_CALLS: [CallSite; 2] = [
+    CallSite {
+        rva: 0x0359_DEFD,
+        bytes: [0xE8, 0x2E, 0xB5, 0xC0, 0xFD],
+    },
+    CallSite {
+        rva: 0x0359_DF10,
+        bytes: [0xE8, 0x1B, 0xB5, 0xC0, 0xFD],
+    },
+];
+
+const AUDIO_MIX_JE_ORIG: [u8; 6] = [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00];
+const AUDIO_MIX_UNLOCK_TAIL: [u8; 30] = [
+    0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C,
+    0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+];
+
+pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
+    blake3: crate::RETAIL_SCARLETT_BLAKE3,
+    constant_alignments: CB_ALIGN_SITES,
+    pieces: Some(RETAIL_PIECES),
+    streamed: Some(RETAIL_STREAMED),
+    stream_pager: Some(RETAIL_PAGER),
+    render_phases_create: Some(fn_detour(0x01D8_7EF0, PRO_R15_R14_RSI_RDI)),
+    ingame_tick: Some(fn_detour(0x0081_2620, &[0x56, 0x48, 0x83, 0xEC, 0x30])),
+    post_frame_token: Some(fn_detour_rip(
+        0x0248_44D0,
+        &[
+            0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04,
+        ],
+        &[7],
+    )),
+    render_phases: Some(RenderPhasesSpec {
+        invoke: fn_detour(0x043C_3890, &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08]),
+        id: 0x001C,
+        names: RENDER_PHASE_NAMES,
+    }),
+    global_tables: Some(GlobalTablesSpec {
+        binds: GLOBAL_TABLE_BINDS,
+        written: 0x0765_1190,
+        blocks: 0x3E,
+    }),
+    descriptor_tables: Some(DescriptorTablesSpec {
+        fills: DESC_TABLE_FILLS,
+        objects: 0x0765_0D90,
+        count: 0x7C,
+        made: 0x0765_118C,
+        layout_at: 0x0008,
+        table_at: 0x0010,
+    }),
+    wcheap: Some(RETAIL_WCHEAP),
+    viewports: Some(ViewportTableSpec {
+        table: 0x0A94_BBB0,
+        record: 0x0730,
+        index: [0x0A21_0D10, 0x0A21_0D14],
+        thread_flags: 0x0000_12D8,
+        thread_mask: 0x0026,
+        camera: 0x00C0,
+        perspective: 0x06D0,
+    }),
+    subrender: Some(&crate::worker_scaling::RETAIL_SUBRENDER),
+    capacities: Some(MemoryCapacitiesSpec {
+        wc_heap: [(0x0618_6268, 0x4FD0_0000), (0x0618_62B8, 0x8970_0000)],
+        wc_heap_allocator: 0x071C_2808,
+        wc_heap_alloc: fn_detour(
+            0x0221_A620,
+            &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        ),
+        wc_heap_free: fn_detour(0x053E_A000, PRO_RSI_RDI_RBX_SUB20),
+        alias_pages: [(0x01D4_88AC, 0xB8, 0x1290), (0x01D4_88B1, 0xBE, 0x2C60)],
+        alias_page_table: 0x075E_AEE0,
+        alias_page_table_uses: ALIAS_PAGE_TABLE_REFS,
+    }),
+    range_allocator: Some(RangeAllocatorSpec {
+        slot_ensure: fn_detour(
+            0x00BC_0380,
+            &[
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89,
+                0xC7,
+            ],
+        ),
+        lock_object: 0x076B_8E70,
+        lock: 0x0000_4B40,
+        unlock: 0x04D9_DAB0,
+        is_free_node_head: byte_rewrite(
+            0x00AD_52DB,
+            &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        ),
+        capacity: 0x0908_F01C,
+        watermark: 0x0908_F02E,
+        head_a: 0x0908_F030,
+        head_b: 0x0908_F032,
+    }),
+    upscaler_mode: Some(UpscalerModeSpec {
+        pick: fn_detour_rip(
+            0x007E_93F0,
+            &[
+                0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0x6D, 0xF0, 0x3A, 0x07, 0x00,
+            ],
+            &[6],
+        ),
+        caps: 0x07B9_846C,
+        render_size: fn_detour(0x028E_F680, PRO_R14_RSI_RDI_RBX),
+        reset_sizes: fn_detour(
+            0x0261_92A0,
+            &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
+        ),
+        reset_request: 0x075D_E420,
+    }),
+    bvh_alloc: Some(fn_detour(
+        0x056A_BF90,
+        &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01],
+    )),
+    bvh_free: Some(fn_detour(0x00BF_AFB0, PRO_RSI_SUB20)),
+    bvh_arena: Some(0x0842_0808),
+    bvh_alloc_fail: Some(0x0840_DB20),
+    view_pool_free: Some(fn_detour_rip(
+        0x04FB_0580,
+        &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
+        &[6],
+    )),
+    stream_band: Some(fn_detour(0x04F5_0520, &[0x45, 0x85, 0xC0, 0x74, 0x2C])),
+    settings: Some(SettingsMgrSpec {
+        apply: fn_detour(
+            0x01D7_0C40,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            ],
+        ),
+        update: fn_detour(0x00CA_B420, PRO_RSI_SUB20),
+        needs_update: fn_detour(
+            0x004F_6C90,
+            &[0x8B, 0x91, 0x40, 0x08, 0x00, 0x00, 0xB0, 0x01],
+        ),
+        target_fps: fn_detour(0x0224_1FD0, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28]),
+        current_at: 0x0000_0848,
+        pending_flag_at: 0x0000_2488,
+        restart_flag_at: 0x0000_248B,
+        set_slot: 0x0000_0040,
+    }),
+    copy_back: Some(RETAIL_COPYBACK),
+    mip_counts: Some(RETAIL_MIP_COUNTS),
+    video_planes: Some(VideoPlanesSpec {
+        writeback: fn_detour(0x0532_F140, PRO_RSI_RDI_RBX_SUB20),
+        no_textures_at: 0x0198,
+        state_at: 0x01C4,
+        playing: 0x09,
+        set_at: 0x006C,
+        sets_at: 0x0070,
+        set_stride: 0x0050,
+        plane_stride: 0x0010,
+        sets: 3u32,
+        planes: 5u32,
+    }),
+    heap_events: Some(RETAIL_HEAP_EVENTS),
+    rain_height_range: Some(RainHeightSpec {
+        prepare: fn_detour(0x0200_E050, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38]),
+        reads: RAIN_READ_CALLS,
+        range_at: 0x0000_0F50,
+    }),
+    speech: Some(SpeechDiagSpec {
+        line_play: fn_detour(0x01AA_9BB0, PRO_R15_R14_R13),
+        prepare_sound: fn_detour(0x02A9_B810, PRO_R15_R14_R12),
+        prepare_with_dsp: fn_detour(0x02A9_C100, PRO_R14_RSI_RDI_RBP_RBX),
+    }),
+    audio_mix_unlock: Some(AudioMixUnlockSpec {
+        rva: 0x0526_7747,
+        bytes: AUDIO_MIX_JE_ORIG,
+        tail: 0x0526_7C7F,
+        tail_bytes: AUDIO_MIX_UNLOCK_TAIL,
+        no_output: fn_detour(0x05A6_5430, PRO_RSI_RDI_RBX_SUB20),
+    }),
+    sphere_cull: Some(fn_detour(
+        0x054C_03E0,
+        &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48],
+    )),
+};

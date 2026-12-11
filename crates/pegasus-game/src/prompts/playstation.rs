@@ -494,12 +494,11 @@ fn lettering(
         ((room[2] - room[0]) / (own[2] - own[0])).min((room[3] - room[1]) / (own[3] - own[1]));
     let (to, from) = (middle(room), middle(own));
     let place = |[x, y]: EmPoint| [to[0] + (x - from[0]) * scale, to[1] + (y - from[1]) * scale];
-    Some(
-        characters
-            .iter()
-            .map(|contours| contours.iter().map(|contour| contour.map(place)).collect())
-            .collect(),
-    )
+    let mapped: Vec<Vec<Contour<Twips>>> = characters
+        .iter()
+        .map(|contours| contours.iter().map(|contour| contour.map(place)).collect())
+        .collect();
+    Some(mapped)
 }
 
 // Every point lies near the title's own icons, so the conversion keeps it.
@@ -673,7 +672,11 @@ fn redrawn(
             if let Some(&shape) = spare.next() {
                 bodies.push(gfx::shape(shape, rgba, &rounded(&outline))?);
             }
-            bodies.extend(spare.map(|&shape| gfx::shape(shape, rgba, &[])).collect::<Option<Vec<_>>>()?);
+            bodies.extend(
+                spare
+                    .map(|&shape| gfx::shape(shape, rgba, &[]))
+                    .collect::<Option<Vec<_>>>()?,
+            );
             bodies
         }
         Redraw::Trigger(text) => {
@@ -700,7 +703,11 @@ fn redrawn(
                 Some(&body) => {
                     let body_rgba = look(movie, body).map_or(frame_rgba, |(_, rgba)| rgba);
                     let fill = tag_fill(left_rgba, &[body_rgba, frame_rgba]);
-                    let edge = if fill == frame_rgba { body_rgba } else { frame_rgba };
+                    let edge = if fill == frame_rgba {
+                        body_rgba
+                    } else {
+                        frame_rgba
+                    };
                     vec![
                         gfx::shape(back, edge, &rounded(&[tag]))?,
                         gfx::shape(body, fill, &rounded(&[shrunk]))?,
@@ -714,12 +721,10 @@ fn redrawn(
             };
             bodies.push(gfx::shape(left, left_rgba, &rounded(&first))?);
             bodies.push(gfx::shape(right, right_rgba, &rounded(&second))?);
-            bodies.extend(
-                rest.iter()
-                    .skip(1)
-                    .map(|&shape| gfx::shape(shape, rgba, &[]))
-                    .collect::<Option<Vec<_>>>()?,
-            );
+            // The other body shapes are drawn in the symbol colour.
+            for &shape in rest.iter().skip(1) {
+                bodies.push(gfx::shape(shape, rgba, &[])?);
+            }
             bodies
         }
     })
@@ -757,7 +762,11 @@ pub(crate) fn playstation(
             let redraw = redraw(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
             // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
+            let colour = |shape: Option<&u16>| {
+                shape
+                    .and_then(|&shape| look(&movie, shape))
+                    .map(|(_, rgba)| rgba)
+            };
             tracing::info!(
                 icon = number,
                 ?redraw,
@@ -773,7 +782,9 @@ pub(crate) fn playstation(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    movie
+        .replace_shapes(&bodies)
+        .ok_or(Refusal::UnreadableStructure)
 }
 
 #[cfg(test)]
@@ -784,8 +795,8 @@ pub(super) mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
-        rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
+        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring, rounded,
+        rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -1175,8 +1186,14 @@ pub(super) mod tests {
 
         // The silhouette keeps the frame's colour; View's lines become a band
         // in their own colour along its inside edge.
-        assert_eq!((silhouette.rgba, outline.rgba), (Some(WHITE), Some(LETTERS)));
-        assert_eq!((outline.low, outline.high), (silhouette.low, silhouette.high));
+        assert_eq!(
+            (silhouette.rgba, outline.rgba),
+            (Some(WHITE), Some(LETTERS))
+        );
+        assert_eq!(
+            (outline.low, outline.high),
+            (silhouette.low, silhouette.high)
+        );
     }
 
     /// The points a contour runs through, its start first and last.
@@ -1394,7 +1411,9 @@ pub(super) mod tests {
         .map(|control| front(control) - 2)
         .to_vec();
         larger.push(front(PadControl::View));
-        larger.extend([PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1));
+        larger.extend(
+            [PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1),
+        );
         for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
             let after = after.unwrap();
             // A bumper's lettering grows with its tag.

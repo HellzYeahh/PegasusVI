@@ -19,7 +19,7 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
-    pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
+    pub(super) fn poll(&mut self, keys: PadState, active: bool, now: u64) -> PadState {
         if !active {
             self.previous = 0;
             self.pending = 0;
@@ -39,14 +39,20 @@ impl Taps {
                 self.pending &= !bit;
             }
         }
-        keys.buttons |= u32::from(self.pending & 0x3fff);
-        if self.pending & (1 << 14) != 0 {
-            keys.left_trigger = 1.0;
+        PadState {
+            buttons: keys.buttons | u32::from(self.pending & 0x3fff),
+            left_trigger: if self.pending & (1 << 14) != 0 {
+                1.0
+            } else {
+                keys.left_trigger
+            },
+            right_trigger: if self.pending & (1 << 15) != 0 {
+                1.0
+            } else {
+                keys.right_trigger
+            },
+            ..keys
         }
-        if self.pending & (1 << 15) != 0 {
-            keys.right_trigger = 1.0;
-        }
-        keys
     }
 
     pub(super) fn read(&mut self, pad: PadState) {

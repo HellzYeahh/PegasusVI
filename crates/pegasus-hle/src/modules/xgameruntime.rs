@@ -124,8 +124,8 @@ pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESUL
     let area = unsafe { (*this).area };
     tracing::warn!(
         area,
-        slot = format_args!("{:#x}", SLOT * 8),
-        "runtime: method not implemented"
+        vtable_offset = format_args!("{:#x}", SLOT * 8),
+        "xgameruntime unimplemented COM slot called"
     );
     xasync::E_NOTIMPL
 }
@@ -173,22 +173,22 @@ pub fn token() -> u64 {
 }
 
 pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
-    tracing::debug!("XGameRuntimeInitialize: called");
+    tracing::debug!("xgameruntime initialize");
     S_OK
 }
 
 pub extern "system" fn XGameRuntimeUninitialize() {
-    tracing::debug!("XGameRuntimeUninitialize: called");
+    tracing::debug!("xgameruntime uninitialize");
 }
 
 /// The arguments identify the title's build of the stub; not checked.
 pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
-    tracing::debug!(version, build, "InitializeApiImpl: called");
+    tracing::debug!(version, build, "xgameruntime InitializeApiImpl");
     S_OK
 }
 
 pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
-    tracing::debug!(version, build, flags, "InitializeApiImplEx: called");
+    tracing::debug!(version, build, flags, "xgameruntime InitializeApiImplEx");
     S_OK
 }
 
@@ -201,12 +201,18 @@ pub extern "system" fn InitializeApiImplEx2(
     flags: u64,
     options: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(version, build, flags, ?options, "InitializeApiImplEx2: called");
+    tracing::debug!(
+        version,
+        build,
+        flags,
+        ?options,
+        "xgameruntime InitializeApiImplEx2"
+    );
     S_OK
 }
 
 pub extern "system" fn UninitializeApiImpl() {
-    tracing::debug!("UninitializeApiImpl: called");
+    tracing::debug!("xgameruntime UninitializeApiImpl");
 }
 
 /// The object for an implemented (provider, interface id); others fail,
@@ -229,7 +235,7 @@ pub extern "system" fn QueryApiImpl(
         let from = super::kernel::callers();
         let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
         if !calls.contains(&from) {
-            tracing::debug!(%provider, %iid, %from, "runtime: QueryApiImpl from a new call site");
+            tracing::debug!(%provider, %iid, caller = %from, "xgameruntime QueryApiImpl new callsite");
             calls.push(from);
         }
     }
@@ -247,7 +253,7 @@ pub extern "system" fn QueryApiImpl(
     let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
     if !queried.contains(&(provider, iid)) {
         queried.push((provider, iid));
-        tracing::warn!(%provider, %iid, "runtime: API area not implemented");
+        tracing::warn!(%provider, %iid, "xgameruntime unsupported API provider/IID");
     }
     NOT_SUPPORTED
 }
@@ -259,7 +265,11 @@ pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
         // SAFETY: a non-null message is a NUL-terminated string.
         unsafe { CStr::from_ptr(message) }.to_string_lossy()
     };
-    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport: the title reports an error");
+    tracing::warn!(
+        hresult = format_args!("{:#010x}", hr as u32),
+        %message,
+        "title XErrorReport diagnostic"
+    );
 }
 
 pub(crate) fn module() -> HleModule {

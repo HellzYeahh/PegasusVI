@@ -19,13 +19,16 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
-/// The `SizeOfImage` of the image mapped at `base`.
-pub(crate) fn image_size(base: usize) -> usize {
-    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
-    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+/// Reads the PE64 optional header `SizeOfImage` field for a mapped module at `base`.
+pub(crate) fn image_size(image_base: usize) -> usize {
+    const DOS_LFANEW_OFF: usize = 0x3C;
+    const NT64_SIZE_OF_IMAGE_OFF: usize = 0x50;
+    // SAFETY: Caller supplies a mapped PE64 image base whose DOS/NT headers remain resident.
     unsafe {
-        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-        ((nt + 0x50) as *const u32).read_unaligned() as usize
+        let lfanew =
+            (image_base.wrapping_add(DOS_LFANEW_OFF) as *const u32).read_unaligned() as usize;
+        let nt_hdr = image_base.wrapping_add(lfanew);
+        (nt_hdr.wrapping_add(NT64_SIZE_OF_IMAGE_OFF) as *const u32).read_unaligned() as usize
     }
 }
 
@@ -121,10 +124,11 @@ impl Title {
         self.storage.with_file_name("saves")
     }
 
-    /// The layer's settings file for the title (`crate::settings`): beside
-    /// the saves.
-    pub fn settings_file(&self) -> PathBuf {
-        self.storage.with_file_name("settings.ini")
+    /// Path to PegasusVI's per-title `settings.ini`, located beside persistent storage and saves.
+    pub fn settings_file(&self) -> std::path::PathBuf {
+        let mut path = self.storage.clone();
+        path.set_file_name("settings.ini");
+        path
     }
 }
 
@@ -165,9 +169,15 @@ fn elements(text: &str) -> Vec<(String, String)> {
             .unwrap_or("");
         path.push(name);
         let body = rest[..rest.find('<').unwrap_or(rest.len())].trim();
-        let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
-            .iter()
-            .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
+        let body = [
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&amp;", "&"),
+        ]
+        .iter()
+        .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
         out.push((path.join("/"), body));
         if closed {
             path.pop();
@@ -199,21 +209,17 @@ pub fn title() -> Title {
 /// process opts out. Process-wide, for the whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
-    };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    use windows_sys::Win32::System::Threading as thr;
+    let keep = thr::PROCESS_POWER_THROTTLING_STATE {
+        Version: thr::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: thr::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
+        thr::SetProcessInformation(
+            thr::GetCurrentProcess(),
+            thr::ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
         );

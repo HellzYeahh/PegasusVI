@@ -1,191 +1,294 @@
-//! Host textures for the textures the title places, cut from heaps that
-//! stay.
+//! Sub-allocated host texture heaps backed by D3D12 Memory Allocator (`d3d12ma`).
 //!
-//! A committed texture is an allocation of the graphics kernel's on
-//! Microsoft's runtime, and the title places textures by the thousand a
-//! second while it streams: a capture of a drive had 171,774 of them in
-//! 150 s at 0.31 ms each on the title's render thread, 72% of the time of
-//! its long frames. A texture placed in a heap that
-//! is there already asks the kernel for nothing.
+//! Streaming workloads place thousands of transient textures per second.
+//! Creating a committed D3D12 texture per placement forces a WDDM kernel-mode
+//! allocation every time, introducing heavy CPU stalls on the render thread.
+//! Instead, this module routes placed host textures through persistent `BLOCK`
+//! (64 MiB) D3D12MA pools (plus dedicated 4 KiB-aligned small-texture pools for
+//! `<= 128 KiB` footprints when hardware allows), bounded by the multi-hardware
+//! VRAM budget reported by [`crate::cardmem`].
 //!
-//! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
-//! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
-//! one size), and a piece taken back when the host destroys the texture
-//! placed in it (the piece is the texture's private data).
-//!
-//! Whether a heap may be made for a texture is the budget's word
-//! (`crate::cardmem::may_grow`): while the card's use with one more heap is
-//! at or under the target, it may; from there a texture takes free space of
-//! the heaps there are, which `crate::mips` holds free by dropping kept
-//! textures. A texture that finds no room there has a heap made all the
-//! same, counted: it is one the title shows. A texture larger than a heap
-//! has a heap of its own, counted.
-//!
-//! A texture that takes 128 KiB or less at the default 64 KiB is placed
-//! on 4 KiB instead where the host allows it and it then takes less
-//! (`d3d12ma/shim.cpp` `on_4k`): the title streams tens of thousands of
-//! textures smaller than 64 KiB, and at the default each takes that. They
-//! have heaps of their own, so that their coming and going leaves the
-//! larger textures' heaps whole spaces.
-//! Counted with the budget's line (`crate::cardmem`).
-//!
-//! The layer lets a texture go only once the submissions that name
-//! it have finished, so a piece is not taken again while the card may use
-//! it. A piece holds what the texture before it held: the levels a
-//! placement shows are uploaded before they are read
-//! (`crate::texevents`).
+//! Lifetime invariant: every placed texture keeps its suballocation alive via
+//! COM private data attached inside `d3d12ma/shim.cpp`, and callers retire host
+//! textures only behind completed GPU fences, preventing use-after-free or
+//! premature slot reuse while commands remain in flight.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::ptr::NonNull;
+use std::sync::{Once as LogOnce, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
-use windows::core::{HRESULT, Interface};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+};
+use windows::core::{HRESULT as WinHresult, Interface};
+
+use crate::cardmem;
 
 unsafe extern "C" {
-    fn pegasus_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
-    fn pegasus_d3d12ma_texture(
-        heaps: *mut c_void,
-        device: *mut c_void,
-        desc: *const D3D12_RESOURCE_DESC,
-        state: i32,
-        grow: i32,
-        texture: *mut *mut c_void,
-        bytes: *mut u64,
-        how: *mut u32,
-        saved: *mut u64,
-    ) -> HRESULT;
-    fn pegasus_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn pegasus_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn pegasus_d3d12ma_create(
+        d3d_device: *mut c_void,
+        dxgi_adapter: *mut c_void,
+        block_size: u64,
+        out_pool: *mut *mut c_void,
+    ) -> WinHresult;
+    #[link_name = "pegasus_d3d12ma_texture"]
+    fn ffi_place_texture(
+        pool_ptr: *mut c_void,
+        d3d_device: *mut c_void,
+        res_desc: *const D3D12_RESOURCE_DESC,
+        init_state: i32,
+        may_grow: i32,
+        out_res: *mut *mut c_void,
+        out_bytes: *mut u64,
+        out_flags: *mut u32,
+        out_saved_4k: *mut u64,
+    ) -> WinHresult;
+    #[link_name = "pegasus_d3d12ma_bytes"]
+    fn ffi_pool_bytes(pool_ptr: *mut c_void, out_total: *mut u64, out_used: *mut u64);
+    #[link_name = "pegasus_d3d12ma_blocks"]
+    fn ffi_pool_blocks(pool_ptr: *mut c_void, out_count: *mut u64, out_bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Pool heap block granularity (64 MiB). Textures up to this size suballocate
+/// from pooled heaps; larger textures receive a dedicated heap.
+pub(crate) const BLOCK: u64 = 64 * 1024 * 1024;
 
-/// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
-// SAFETY: D3D12 Memory Allocator's allocator is made for use from any
-// thread (its own locks).
-unsafe impl Send for Allocator {}
-// SAFETY: as above.
-unsafe impl Sync for Allocator {}
+/// Decoded placement outcome metadata emitted by `pegasus_d3d12ma_texture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacementOutcome {
+    heap_kind: HeapPlacementKind,
+    aligned_4k: bool,
+}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeapPlacementKind {
+    PooledInBudget,
+    GrewPastTarget,
+    DedicatedOversize,
+}
 
-fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    pegasus_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
+impl PlacementOutcome {
+    #[inline]
+    const fn decode(raw_flags: u32) -> Self {
+        let heap_kind = match raw_flags & 0b11 {
+            1 => HeapPlacementKind::GrewPastTarget,
+            2 => HeapPlacementKind::DedicatedOversize,
+            _ => HeapPlacementKind::PooledInBudget,
+        };
+        Self {
+            heap_kind,
+            aligned_4k: (raw_flags & 0b100) != 0,
+        }
+    }
+}
+
+/// Process-lifetime handle owning the native D3D12MA pool wrapper.
+struct D3d12maPool(NonNull<c_void>);
+
+// SAFETY: `D3D12MA::Allocator` and its pools synchronize internal mutations with mutexes.
+unsafe impl Send for D3d12maPool {}
+// SAFETY: `D3D12MA::Allocator` and its pools synchronize internal mutations with mutexes.
+unsafe impl Sync for D3d12maPool {}
+
+impl D3d12maPool {
+    fn initialize(host: &crate::host::Host) -> Option<Self> {
+        let pool_made: windows::core::Result<NonNull<c_void>> = (|| {
+            // SAFETY: Standard DXGI factory creation and LUID adapter lookup.
+            let factory: IDXGIFactory4 =
+                unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
+            let adapter: IDXGIAdapter =
+                unsafe { factory.EnumAdapterByLuid(host.device.GetAdapterLuid()) }?;
+            let mut raw_pool: *mut c_void = std::ptr::null_mut();
+            let raw_dev = host.device.as_raw();
+            // SAFETY: Valid COM interfaces and writable out-pointer.
+            unsafe { pegasus_d3d12ma_create(raw_dev, adapter.as_raw(), BLOCK, &mut raw_pool) }
+                .ok()?;
+            NonNull::new(raw_pool).ok_or_else(|| windows::core::Error::from(WinHresult(-1)))
+        })();
+
+        match pool_made {
+            // initialize global pool
+            Ok(ptr) => {
+                tracing::info!(
+                    block_mib = BLOCK >> 20,
+                    "texheap: initialized D3D12MA suballocation pools for placed host textures"
+                );
+                Some(Self(ptr))
             }
-        })
-        .as_ref()
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "texheap: failed to initialize D3D12MA pool; placed texture suballocation unavailable"
+                );
+                None
+            }
+        }
+    }
+
+    fn place_texture(
+        &self,
+        host: &crate::host::Host,
+        res_desc: *const D3D12_RESOURCE_DESC,
+        init_state: D3D12_RESOURCE_STATES,
+        allow_grow: bool,
+    ) -> Result<(ID3D12Resource, u64, PlacementOutcome, u64), (WinHresult, u64)> {
+        let mut raw_res: *mut c_void = std::ptr::null_mut();
+        let mut alloc_bytes = 0u64;
+        let mut raw_how = 0u32;
+        let mut saved_bytes = 0u64;
+        let raw_dev = host.device.as_raw();
+        let state_bits = init_state.0;
+
+        // SAFETY: Pool and D3D12 device are live for process lifetime; `res_desc` is caller-verified.
+        let hr = unsafe {
+            ffi_place_texture(
+                self.0.as_ptr(),
+                raw_dev,
+                res_desc,
+                state_bits,
+                i32::from(allow_grow),
+                &mut raw_res,
+                &mut alloc_bytes,
+                &mut raw_how,
+                &mut saved_bytes,
+            )
+        };
+
+        if hr.is_err() || raw_res.is_null() {
+            return Err((hr, alloc_bytes));
+        }
+
+        // SAFETY: `pegasus_d3d12ma_texture` transfers a live COM refcount in `raw_res`.
+        let resource = unsafe { ID3D12Resource::from_raw(raw_res) };
+        Ok((
+            resource,
+            alloc_bytes,
+            PlacementOutcome::decode(raw_how),
+            saved_bytes,
+        ))
+    }
+
+    fn usage_bytes(&self) -> [u64; 2] {
+        let (mut heap_total, mut suballoc_used) = (0u64, 0u64);
+        // SAFETY: Live pool pointer and valid stack out-pointers.
+        unsafe { ffi_pool_bytes(self.0.as_ptr(), &mut heap_total, &mut suballoc_used) };
+        [heap_total, suballoc_used]
+    }
+
+    fn block_stats(&self) -> [u64; 3] {
+        let (mut block_count, mut pooled_bytes) = (0u64, 0u64);
+        let [total_bytes, _] = self.usage_bytes();
+        // SAFETY: Live pool pointer and valid stack out-pointers.
+        unsafe { ffi_pool_blocks(self.0.as_ptr(), &mut block_count, &mut pooled_bytes) };
+        [block_count, pooled_bytes, total_bytes]
+    }
 }
 
-/// A host texture of `desc` (the host's layout) in `state`, placed in a
-/// piece of a heap of the allocator's (module comment: whether one may be
-/// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+static POOL: OnceLock<Option<D3d12maPool>> = OnceLock::new();
+
+fn pool(host: &crate::host::Host) -> Option<&'static D3d12maPool> {
+    POOL.get_or_init(|| D3d12maPool::initialize(host)).as_ref()
+}
+
+/// Name the rest of the crate allocates through (`texheap::texture`).
+pub(crate) use self::pooled_texture as texture;
+
+/// Allocates a host texture matching `res_desc` in initial state `init_state` from the
+/// D3D12MA texture pools, respecting [`crate::cardmem::may_grow`] budget policy.
 #[track_caller]
-pub(crate) fn texture(
+pub(crate) fn pooled_texture(
     host: &crate::host::Host,
-    desc: *const D3D12_RESOURCE_DESC,
-    state: D3D12_RESOURCE_STATES,
+    res_desc: *const D3D12_RESOURCE_DESC,
+    init_state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
-    let allocator = allocator(host)?;
-    let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        pegasus_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
-    };
-    if made.is_err() || texture.is_null() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                error = %windows::core::Error::from(made),
-                bytes,
-                "placed textures: a host texture could not be placed in a heap: none is made (said once)"
-            );
-        });
-        return None;
+    let pool = pool(host)?;
+    let allow_grow = cardmem::may_grow(BLOCK);
+    match pool.place_texture(host, res_desc, init_state, allow_grow) {
+        Ok((placed_res, alloc_bytes, outcome, saved_4k)) => {
+            match outcome.heap_kind {
+                HeapPlacementKind::GrewPastTarget => cardmem::add(cardmem::PAST_TARGET, 1),
+                HeapPlacementKind::DedicatedOversize => cardmem::add(cardmem::OWN_HEAP, 1),
+                HeapPlacementKind::PooledInBudget => {}
+            }
+            cardmem::add(cardmem::PLACED, 1);
+            if outcome.aligned_4k {
+                cardmem::add(cardmem::PLACED_SMALL, 1);
+                cardmem::add(cardmem::PLACED_SMALL_SAVED, saved_4k);
+            }
+            crate::made::at("placed host texture", alloc_bytes);
+            Some(placed_res)
+        }
+        Err((hr, alloc_bytes)) => {
+            static LOG_FAIL: LogOnce = LogOnce::new();
+            LOG_FAIL.call_once(|| {
+                tracing::error!(
+                    error = %windows::core::Error::from(hr),
+                    requested_bytes = alloc_bytes,
+                    "texheap: failed to place host texture in D3D12MA pool (logged once)"
+                );
+            });
+            None
+        }
     }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
-    }
-    crate::cardmem::add(crate::cardmem::PLACED, 1);
-    if how & 4 != 0 {
-        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
-        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
-    }
-    crate::made::at("texture placed in a heap", bytes);
-    // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
-/// The bytes of the heaps on the card and, of them, those in pieces taken
-/// (the allocator's own counts); `None` before the first texture. A piece
-/// given back is free space of its heap, for the next texture: the heap
-/// itself goes back to the system only when it is empty, so letting
-/// textures go lowers the second figure and, as a rule, not the card's
-/// memory in use.
-pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut heaps, mut taken) = (0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { pegasus_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
-    Some([heaps, taken])
+/// Returns `[total_heap_bytes, suballocated_used_bytes]` across all D3D12MA
+/// texture heaps, or `None` before the pool has been initialized.
+pub(crate) fn pool_bytes() -> Option<[u64; 2]> {
+    // usage summary
+    POOL.get()?.as_ref().map(D3d12maPool::usage_bytes)
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        pegasus_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        pegasus_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+/// Returns `[pooled_block_count, pooled_block_bytes, all_heap_bytes]` across
+/// the D3D12MA texture pools, or `None` before initialization.
+pub(crate) fn pool_blocks() -> Option<[u64; 3]> {
+    // block summary
+    POOL.get()?.as_ref().map(D3d12maPool::block_stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_all_d3d12ma_placement_flag_combinations() {
+        assert_eq!(
+            PlacementOutcome::decode(0),
+            PlacementOutcome {
+                heap_kind: HeapPlacementKind::PooledInBudget,
+                aligned_4k: false
+            }
+        );
+        assert_eq!(
+            PlacementOutcome::decode(1),
+            PlacementOutcome {
+                heap_kind: HeapPlacementKind::GrewPastTarget,
+                aligned_4k: false
+            }
+        );
+        assert_eq!(
+            PlacementOutcome::decode(2),
+            PlacementOutcome {
+                heap_kind: HeapPlacementKind::DedicatedOversize,
+                aligned_4k: false
+            }
+        );
+        assert_eq!(
+            PlacementOutcome::decode(4),
+            PlacementOutcome {
+                heap_kind: HeapPlacementKind::PooledInBudget,
+                aligned_4k: true
+            }
+        );
+        assert_eq!(
+            PlacementOutcome::decode(5),
+            PlacementOutcome {
+                heap_kind: HeapPlacementKind::GrewPastTarget,
+                aligned_4k: true
+            }
+        );
     }
-    Some([count, pooled, all])
 }

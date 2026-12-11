@@ -1,0 +1,344 @@
+//! A host list's life between recordings: opened on an allocator lease,
+//! closed, emptied once its last submission has run, and given back.
+//!
+//! The list and its two side lists (its prelude and the list that runs
+//! behind it) each hold an allocator lease in `HostList::leases`; a side
+//! is opened on a fresh lease of this thread's and tells the lease when
+//! it is closed.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+
+use super::clock::next_unique_id;
+use super::{HostList, LIST_SLOT, end_on_gpu_failure, give_chunks};
+
+/// `mutex` locked, taken over if a panicking holder poisoned it.
+fn seize<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl HostList {
+    /// Ends the recording: the pieces that must come last are recorded in
+    /// this order (the query ends, the card budget's notes, the fills held
+    /// for the close, the own textures' return to rest, the profiler's
+    /// zones, the PIX events left open, the timing queries), then the list
+    /// is closed. A list that does not close holds an invalid command,
+    /// which ends the run.
+    pub(crate) fn close(&self) {
+        crate::query::close(self);
+        self.budget_back_at_close();
+        // `crate::fillclose`: run on the closing thread, with the list's
+        // recorded work locked while they run.
+        self.deferred().at_close.run(true);
+        self.return_own_textures();
+        crate::cardzones::close(self);
+        let unbalanced = self.open_events.swap(0, Ordering::Relaxed);
+        for _ in 0..unbalanced {
+            // SAFETY: the list is open; each call ends one event it began.
+            unsafe { self.list.EndEvent() };
+        }
+        #[cfg(feature = "diagnostics")]
+        self.stamps_end();
+        // SAFETY: the list is ours and open.
+        let closed = unsafe { self.list.Close() };
+        if let Err(why) = closed {
+            end_on_gpu_failure(format_args!(
+                "host command list failed to close ({why}): it holds an invalid command"
+            ));
+        }
+        self.side_closed(LIST_SLOT);
+    }
+
+    /// Opens the list for a new recording on one of this thread's
+    /// allocators, keeping nothing of the last one (unless list reuse is on
+    /// and nothing was recorded since it was emptied). Only once the list
+    /// is closed and its last submission has finished (a host list is not
+    /// submitted again before that).
+    pub(crate) fn reset(&self) {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        self._alive.used();
+        let stale =
+            !crate::perf_flags::opt_list_reuse() || self.recorded_into.load(Ordering::Relaxed);
+        if stale {
+            self.forget_recording();
+        }
+        self.reopen();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            began.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// [`HostList::reset`] for a list that holds nothing already: given
+    /// back ([`HostList::give_back`]) or with nothing recorded since. A list
+    /// that cannot be opened ends the run.
+    pub(crate) fn reopen(&self) {
+        let opened = self.open_side(LIST_SLOT, &self.list);
+        if let Err(why) = opened {
+            end_on_gpu_failure(format_args!("host command list failed to reset ({why})"));
+        }
+    }
+
+    /// Once the last submission has finished and the list is closed:
+    /// empties it as [`HostList::reset`] would, and gives back the leases
+    /// of the list and both its sides. Until the next opening there is
+    /// nothing in it to run, as [`HostList::given_back`] reports.
+    pub(crate) fn give_back(&self) {
+        self.forget_recording();
+        let mut slots = seize(&self.leases);
+        *slots = Default::default();
+    }
+
+    /// Whether the list was given back ([`HostList::give_back`]) and has not
+    /// been opened since. Such a list holds nothing and its allocator may
+    /// have been reset: it must not run.
+    pub(crate) fn given_back(&self) -> bool {
+        seize(&self.leases)[LIST_SLOT].is_none()
+    }
+
+    /// Whether the list records for the compute host queue
+    /// (`queues::COMPUTE`), from `allocators::COMPUTE`.
+    #[inline]
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
+    /// Whether the host list is a compute-type command list
+    /// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), which only takes commands,
+    /// states and barriers legal on a compute queue: a compute list when
+    /// the compute queue really is one.
+    #[inline]
+    pub(crate) fn is_compute_type(&self) -> bool {
+        if !self.compute {
+            return false;
+        }
+        crate::queues::compute_is_true_compute()
+    }
+
+    /// The allocator family the list and its sides record from.
+    #[inline]
+    fn allocator_kind(&self) -> usize {
+        match self.compute {
+            true => crate::allocators::COMPUTE,
+            false => crate::allocators::DIRECT,
+        }
+    }
+
+    /// Opens `list`, the side of this list at place `side` of
+    /// [`HostList::leases`], on one of this thread's allocators. The side's
+    /// last lease is let go first; the leases stay locked while the new one
+    /// is opened. Opening the list itself marks it as recorded into. Only
+    /// once the side's last submission has finished.
+    pub(super) fn open_side(
+        &self,
+        side: usize,
+        list: &ID3D12GraphicsCommandList,
+    ) -> windows::core::Result<()> {
+        let mut slots = seize(&self.leases);
+        slots[side].take();
+        let family = self.allocator_kind();
+        let fresh = crate::submitzones::host(|| crate::allocators::open(family, list))?;
+        slots[side] = Some(fresh);
+        if side == LIST_SLOT {
+            self.recorded_into.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Tells the lease of `side` (see [`HostList::open_side`]) that its
+    /// list was closed.
+    pub(super) fn side_closed(&self, side: usize) {
+        let slots = seize(&self.leases);
+        if let Some(holding) = slots[side].as_ref() {
+            holding.list_closed();
+        }
+    }
+
+    /// Lets go of everything the list kept for its last recording and gives
+    /// it a new number. Only once its last submission has finished. Each
+    /// of the list's locks is taken alone, in this order.
+    pub(super) fn forget_recording(&self) {
+        self._alive.used();
+        self.id.store(next_unique_id(), Ordering::Relaxed);
+        {
+            // The held-copy hints are written under the deferred lock, so
+            // they are zeroed under it too.
+            let mut recorded = self.deferred();
+            recorded.clear();
+            self.held_lately
+                .iter()
+                .for_each(|hint| hint.store(0, Ordering::Relaxed));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::texlevels::reset(std::ptr::from_ref(self) as usize);
+        crate::query::reset(self);
+        self.card_zones.reset();
+        seize(&self.named).clear();
+        seize(&self.entries).clear();
+        seize(&self.away).clear();
+        for flag in [&self.any_moved, &self.has_barrier, &self.recorded_into] {
+            flag.store(false, Ordering::Relaxed);
+        }
+        seize(&self.twins).clear();
+        self.plane_pass_left.store(false, Ordering::Relaxed);
+        seize(&self.pipelines).clear();
+        seize(&self.card_reads).clear();
+        self.repeat_bits.store(0, Ordering::Relaxed);
+        self.hudless_copy.store(0, Ordering::Relaxed);
+        if let Some((_, used, readable)) = seize(&self.card_constants).as_mut() {
+            // Every submission of the list has run: the buffer is free and
+            // has decayed to the common state.
+            *used = 0;
+            *readable = false;
+        }
+        seize(&self.notes).clear();
+        self.open_events.store(0, Ordering::Relaxed);
+        let mut scratch = seize(&self.scratch);
+        scratch.current = 0;
+        scratch.used = 0;
+        // Nothing reads the scratch memory any more (every submission has
+        // run): the chunks go back for the next list that asks.
+        give_chunks(std::mem::take(&mut scratch.chunks));
+    }
+}
+
+/// The timing queries of diagnostics builds (`PEGASUS_GPU_TIMING`): a
+/// timestamp before each noted command and one at the end, resolved into a
+/// read-back buffer when the list closes.
+#[cfg(feature = "diagnostics")]
+mod timing {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    use super::seize;
+    use crate::host::{HostList, TIMESTAMP_SLOTS, host, timing};
+    use crate::hostmem::HostPool;
+
+    impl HostList {
+        /// The list's timestamp heap and the buffer it resolves into, made
+        /// on first use; `None` with timing off or when either could not be
+        /// made (and then never tried again).
+        pub(in crate::host) fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
+            if !timing() {
+                return None;
+            }
+            self.stamps.get_or_init(make_stamps).as_ref()
+        }
+
+        /// At the close: a last timestamp after the noted commands, and
+        /// every timestamp resolved into the read-back buffer.
+        pub(super) fn stamps_end(&self) {
+            let Some((heap, back)) = self.stamps() else {
+                return;
+            };
+            let noted = seize(&self.notes).len() as u32;
+            let last = noted.min(TIMESTAMP_SLOTS - 1);
+            // SAFETY: the list is open; the heap and buffer are its own.
+            unsafe {
+                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, last);
+                self.list
+                    .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, last + 1, back, 0);
+            }
+        }
+
+        /// After the list ran: its `n` slowest noted commands on the card,
+        /// slowest first, as (milliseconds, text), with the card's
+        /// timestamp `frequency`.
+        pub(in crate::host) fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
+            let notes = seize(&self.notes);
+            let timed = notes.len().min(TIMESTAMP_SLOTS as usize - 1);
+            let Some((_, back)) = self.stamps() else {
+                return Vec::new();
+            };
+            let mut mapped = std::ptr::null_mut();
+            let wanted = D3D12_RANGE {
+                Begin: 0,
+                End: (timed + 1) * 8,
+            };
+            // SAFETY: the read-back buffer the finished list resolved its
+            // timestamps into, `timed + 1` of them.
+            let ticks: Vec<u64> = unsafe {
+                if back.Map(0, Some(&wanted), Some(&mut mapped)).is_err() {
+                    return Vec::new();
+                }
+                let read = std::slice::from_raw_parts(mapped.cast::<u64>(), timed + 1).to_vec();
+                back.Unmap(0, None);
+                read
+            };
+            let mut ranked = Vec::with_capacity(timed);
+            for (at, pair) in ticks.windows(2).enumerate() {
+                let spent = pair[1].saturating_sub(pair[0]);
+                let ms = spent as f64 * 1e3 / frequency.max(1) as f64;
+                ranked.push((ms, note_head(&notes[at].0)));
+            }
+            ranked.sort_by(|one, other| other.0.total_cmp(&one.0));
+            ranked.truncate(n);
+            ranked
+        }
+    }
+
+    /// A note's first 300 characters, and if it was cut, the placements it
+    /// ends with (` {mem ...}`), which the sums by placement read: a
+    /// dispatch's note runs to thousands of characters.
+    fn note_head(note: &str) -> String {
+        let mut head: String = note.chars().take(300).collect();
+        if head.len() < note.len()
+            && let Some(placements) = note.rfind(" {mem ")
+        {
+            head.push_str(&note[placements..]);
+        }
+        head
+    }
+
+    /// The timestamp heap and its read-back buffer, in system memory the
+    /// CPU reads.
+    fn make_stamps() -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
+        let device = &host()?.device;
+        let heap_desc = D3D12_QUERY_HEAP_DESC {
+            Count: TIMESTAMP_SLOTS,
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            NodeMask: 0,
+        };
+        let in_system = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let buffer = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Width: 8 * u64::from(TIMESTAMP_SLOTS),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Quality: 0,
+                Count: 1,
+            },
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        let mut resolved: Option<ID3D12Resource> = None;
+        // SAFETY: object creation on our device, into locals.
+        unsafe {
+            device.CreateQueryHeap(&heap_desc, &mut heap).ok()?;
+            device
+                .CreateCommittedResource(
+                    &in_system,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut resolved,
+                )
+                .ok()?;
+        }
+        crate::hostmem::committed(HostPool::Diagnostics, &in_system, resolved.as_ref()?);
+        Some((heap?, resolved?))
+    }
+}

@@ -1,0 +1,314 @@
+//! The startup batch: queueing what earlier runs listed, holding the title
+//! at its menu until the queue has drained, the progress bar across the
+//! top of the picture, and the summary lines when a batch is done.
+//!
+//! The title creates its first pipelines in its opening seconds, before
+//! its menu; from then on the compile threads have the whole listed set,
+//! including the second batch the title itself creates only when its world
+//! loads. The menu's own first batch (58,003 graphics pipelines once) is
+//! created within 4 s of the first creation, far faster than it can be
+//! built, so a queue that has stayed empty for [`EMPTY_FOR`] with the list
+//! fully queued has nothing more coming before a button is pressed. The
+//! hold happens once; pipelines created later are built beside the title.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{Pending, TALLY, resident, settings};
+
+const EMPTY_FOR: Duration = Duration::from_secs(3);
+/// How often the progress thread looks.
+const TICK_EVERY: Duration = Duration::from_millis(250);
+/// After the hold, batches smaller than this get no bar: a handful built
+/// in play would only flash it.
+const BAR_FROM: u64 = 10;
+
+static HOLDING: AtomicBool = AtomicBool::new(false);
+static LIST_QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title stands in [`all_made`]; its watchdog is fed meanwhile.
+static AT_RENDER_PHASES: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn holding() -> bool {
+    HOLDING.load(Ordering::Relaxed)
+}
+
+pub(super) fn title_waits_for_all() -> bool {
+    AT_RENDER_PHASES.load(Ordering::Relaxed)
+}
+
+/// One queued pipeline came out built (by a compile or a title thread).
+pub(super) fn one_done() {
+    TALLY.finished.fetch_add(1, Ordering::Relaxed);
+    if TALLY.queued.fetch_sub(1, Ordering::Relaxed) == 1 {
+        report_drained();
+    }
+}
+
+/// Returns once nothing is queued or being built. Called on the title
+/// thread at the end of the routine that builds its render phases
+/// (`frame_render_phases_create`), where the title waits for all its own
+/// pipeline jobs. That routine creates the second batch (some 23,500
+/// pipelines) after start is pressed; creation returns at once here, so
+/// without this the world started 23 s later with the batch unbuilt. With a
+/// list from earlier runs the queue is empty by then.
+pub(super) fn all_made() {
+    let began = Instant::now();
+    let queued_then = TALLY.queued.load(Ordering::Relaxed);
+    super::waits::start_feeding();
+    AT_RENDER_PHASES.store(true, Ordering::Relaxed);
+    while TALLY.queued.load(Ordering::Relaxed) != 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    AT_RENDER_PHASES.store(false, Ordering::Relaxed);
+    tracing::info!(
+        queued_then,
+        ms = began.elapsed().as_millis() as u64,
+        "pipelines: render phases built; the title was held until every queued pipeline was built"
+    );
+}
+
+/// At the title's first pipeline creation: queue everything earlier runs
+/// listed, on a thread of its own, and start the progress thread. Quad mask
+/// variants are queued only for keys whose variant a draw asked for before:
+/// many pipelines share targets with fading draws but never use the mask.
+pub(super) fn queue_listed() {
+    HOLDING.store(true, Ordering::Relaxed);
+    let thread = std::thread::Builder::new().name("pegasus-pipelines-listed".into()).spawn(|| {
+        let began = Instant::now();
+        // Before any listed pipeline is queued, so they can be passed over
+        // undescribed (`Pending::build`).
+        super::super::manifest::read_in();
+        let want_variant = super::super::created::quads();
+        // Pipelines queued, and quad mask variants queued with them.
+        let mut counted = [0u64; 2];
+        // What is read here also seeds the first save of the list
+        // (`created::seed`), so the blob writer need not read and key the
+        // files again; only when both read whole.
+        let outcome = super::super::blobs::cache_root().map(|dir| {
+            super::super::created::read_catalog(dir, |listed| {
+                let p = super::shared(listed);
+                super::offer(&p);
+                counted[0] += 1;
+                if p.state.is_some() && want_variant.contains(p.run_key()) {
+                    super::offer(&super::shared(Pending::quad_of(&p)));
+                    counted[1] += 1;
+                }
+                p
+            })
+        });
+        let missing_shader = match outcome {
+            Some(Ok(listing)) => {
+                let missing = listing.missing_shader;
+                super::super::created::seed(listing);
+                missing
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "pipelines: the list of earlier creations could not be read");
+                0
+            }
+            None => 0,
+        };
+        tracing::info!(
+            listed = counted[0] + missing_shader,
+            queued = counted[0],
+            quad_variants = counted[1],
+            no_stored_shader = missing_shader,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: earlier runs' creations are queued"
+        );
+        LIST_QUEUED.store(true, Ordering::Relaxed);
+    });
+    if let Err(error) = thread {
+        tracing::warn!(%error, "pipelines: no thread to queue the listed ones");
+        LIST_QUEUED.store(true, Ordering::Relaxed);
+    }
+    start_bar();
+}
+
+/// The thread that draws the bar, ends the hold, and samples commit.
+fn start_bar() {
+    let thread = std::thread::Builder::new()
+        .name("pegasus-pipelines-progress".into())
+        .spawn(|| {
+            let mut batch_start = TALLY.finished.load(Ordering::Relaxed);
+            let mut drained_at = None::<Instant>;
+            let mut on_screen: Option<(u64, u64)> = None;
+            let mut commit = resident::Watch::start();
+            loop {
+                std::thread::sleep(TICK_EVERY);
+                commit.tick();
+                let queued = TALLY.queued.load(Ordering::Relaxed);
+                let done = TALLY
+                    .finished
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(batch_start);
+                let total = done + queued;
+                let held = holding();
+                if queued != 0 {
+                    drained_at = None;
+                } else {
+                    let since = *drained_at.get_or_insert_with(Instant::now);
+                    if held && LIST_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= EMPTY_FOR {
+                        end_hold(done);
+                    }
+                    if !holding() {
+                        batch_start = TALLY.finished.load(Ordering::Relaxed);
+                        if on_screen.take().is_some() {
+                            crate::overlay::clear_top_card()
+                        }
+                        continue;
+                    }
+                }
+                if (held || total >= BAR_FROM) && on_screen != Some((done, total)) {
+                    on_screen = Some((done, total));
+                    crate::overlay::pin_top_card(bar(done, total));
+                }
+            }
+        });
+    if let Err(error) = thread {
+        tracing::warn!(%error, "pipelines: no progress thread, so the title is not held at its menu");
+        HOLDING.store(false, Ordering::Relaxed);
+    }
+}
+
+fn end_hold(done: u64) {
+    HOLDING.store(false, Ordering::Relaxed);
+    let (cache_hits, cache_misses) = crate::shader_cache::counts();
+    // Thread-seconds summed over all threads since start, so they exceed
+    // wall time with threads running side by side.
+    let seconds = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+    let blobs = blob_counts();
+    let translation_wait_s = seconds(&super::super::TRANSLATION_NS[1]);
+    tracing::info!(
+        built = done,
+        resident_graphics = TALLY.kept_graphics.load(Ordering::Relaxed),
+        loaded_with_blob = blobs.loaded,
+        skipped_with_blob = blobs.skipped,
+        created_without_blob = blobs.compiled,
+        manifest_skipped = super::super::manifest::WARM_SKIPS.load(Ordering::Relaxed),
+        translating_s = format_args!("{:.1}", seconds(&super::super::TRANSLATION_NS[0])),
+        waiting_for_translations_s = format_args!("{translation_wait_s:.1}"),
+        compile_threads_building_s = format_args!("{:.1}", seconds(&TALLY.build_ns)),
+        queue_peak = TALLY.run_peak.load(Ordering::Relaxed),
+        blob_writer_queue_peak = super::super::blobs::writes_peak(),
+        shader_cache_hits = cache_hits,
+        shader_cache_misses = cache_misses,
+        priority_raises = TALLY.raises.load(Ordering::Relaxed),
+        "pipelines: every queued one is built; the title gets its input"
+    );
+    if settings::preload_run() {
+        finish_preload(done);
+    }
+}
+
+/// The bar: a caption with the count at the right, and a meter under it.
+fn bar(done: u64, total: u64) -> crate::overlay::Card {
+    use crate::overlay as ui;
+    const WIDTH: u16 = 40;
+    const AMBER: [u8; 3] = [229, 184, 105];
+    let caption = pegasus_core::i18n::text("overlay.compiling_pipelines");
+    let count = format!("{done} / {total}");
+    let count_at = WIDTH.saturating_sub(pegasus_core::i18n::display_width(&count) as u16);
+    let fill = match total {
+        0 => u16::MAX,
+        _ => (done * u64::from(u16::MAX) / total) as u16,
+    };
+    let caption_span = ui::Piece {
+        column: 0,
+        text: caption.into(),
+        tone: ui::Shade::Text,
+    };
+    let count_span = ui::Piece {
+        column: count_at,
+        text: count,
+        tone: ui::Shade::Value,
+    };
+    let text_row = ui::Line {
+        look: ui::RowStyle::Body,
+        pieces: vec![caption_span, count_span],
+    };
+    let meter = ui::RowStyle::Meter {
+        parts: vec![(fill, AMBER)],
+        mark: None,
+        thick: 5,
+    };
+    let meter_row = ui::Line {
+        look: meter,
+        pieces: Vec::new(),
+    };
+    ui::Card {
+        columns: WIDTH,
+        rows: vec![text_row, meter_row],
+    }
+}
+
+/// A preload run (`PEGASUS_PRELOAD=1`) builds what the list names, saves
+/// the list, waits for the blob writer (`PEGASUS_PRELOAD_FLUSH_S`, default
+/// 120 s at most) and exits before any input, so the next start finds
+/// everything on disk.
+fn finish_preload(done: u64) {
+    super::super::blobs::write_catalogs();
+    let raw = pegasus_core::env::var("PEGASUS_PRELOAD_FLUSH_S").ok();
+    let limit = Duration::from_secs(settings::flush_seconds(raw.as_deref()));
+    let began = Instant::now();
+    while !settings::writer_drained(super::super::blobs::unwritten(), began.elapsed(), limit) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    tracing::info!(
+        built = done,
+        blobs_unwritten = super::super::blobs::unwritten(),
+        "pipelines: preload finished, exiting"
+    );
+    std::process::exit(0);
+}
+
+/// The queue ran dry after a batch of ten or more: one summary line.
+fn report_drained() {
+    if TALLY.batch_peak.swap(0, Ordering::Relaxed) < 10 {
+        return;
+    }
+    let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let blobs = blob_counts();
+    let past = &super::waits::PAST_SHARE;
+    let short = &super::waits::SHORT_EPISODES;
+    let resident_gb = crate::host::resident_private_bytes() as f64 / 1e9;
+    tracing::debug!(
+        compiled = blobs.compiled,
+        loaded = blobs.loaded,
+        built_by_title_threads = read(&TALLY.made_here),
+        kept_graphics = read(&TALLY.kept_graphics),
+        kept_compute = read(&TALLY.kept_compute),
+        released_unasked = read(&TALLY.released),
+        passed_over_blob_on_disk = blobs.skipped,
+        long_waits_built = read(&past[0]),
+        long_waits_lost = read(&past[1]),
+        long_wait_ms = read(&past[2]),
+        created_graphics = read(&TALLY.created[0]),
+        created_compute = read(&TALLY.created[1]),
+        short_wait_episodes = read(&short[0]),
+        short_wait_episode_ms = read(&short[1]),
+        watchdog_feeds = read(&super::waits::FEED_COUNT),
+        resident_gb = format_args!("{resident_gb:.1}"),
+        compile_threads_idle_s = read(&TALLY.idle_ns) / 1_000_000_000,
+        compile_threads_building_s = read(&TALLY.build_ns) / 1_000_000_000,
+        translating_s = read(&super::super::TRANSLATION_NS[0]) / 1_000_000_000,
+        waiting_for_translations_s = read(&super::super::TRANSLATION_NS[1]) / 1_000_000_000,
+        "pipelines: queue drained"
+    );
+}
+
+/// The blob cache's counts: compiled anew, loaded, and passed over.
+struct BlobCounts {
+    compiled: u64,
+    loaded: u64,
+    skipped: u64,
+}
+
+fn blob_counts() -> BlobCounts {
+    use super::super::blobs;
+    BlobCounts {
+        compiled: blobs::MADE.load(Ordering::Relaxed),
+        loaded: blobs::LOADED.load(Ordering::Relaxed),
+        skipped: blobs::WARM_PASSED.load(Ordering::Relaxed),
+    }
+}

@@ -1,5 +1,9 @@
-//! The offline batch: every shader found goes through the translator, and
-//! what it cannot handle yet is tallied (decision 0003).
+//! Offline batch shader translation harness for PegasusVI.
+//!
+//! Walks title binaries and SGD5 archives, deduplicates DXIL payloads by digest,
+//! runs the full RDNA2 -> IR -> structured CFG -> resource/IO -> DXIL emitter
+//! pipeline (including replacement overrides), and optionally validates via
+//! `dxil.dll` and compiles host D3D12 PSOs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,164 +11,282 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+use pegasus_hle::modules::d3d12x::shader_replace as sr;
 use pegasus_shader::emit::host::{self, Host};
 use pegasus_shader::emit::{self, validator::Validator};
 use pegasus_shader::structure::{self, Atom, LaneExit};
 use pegasus_shader::{
-    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
+    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, io, ir, native_programs,
+    resource,
 };
-use pegasus_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
-use pegasus_hle::modules::d3d12x::shader_replace;
 
 #[derive(Default)]
-struct Tally {
-    containers: usize,
-    duplicates: usize,
-    programs: usize,
-    translated: usize,
-    instructions: usize,
-    structured: usize,
-    vector: usize,
-    guarded: usize,
-    /// Guards that read a mask the pass cannot see into.
-    opaque: usize,
-    lane_branches: usize,
-    uniform_branches: usize,
-    tracked: usize,
-    loaded: usize,
-    built: usize,
-    constant: usize,
-    /// Descriptors and scalar accesses with a computed address term.
-    dynamic: usize,
-    scalar: usize,
-    used: usize,
-    /// Used-resource entries whose root parameter no descriptor traces
-    /// to, by resource and root type.
-    untraced_used: BTreeMap<String, usize>,
-    /// Root parameters descriptors trace to that no used entry names.
-    unlisted: usize,
-    /// Vertex and pixel programs, and those whose I/O was raised.
-    io_programs: usize,
-    io_raised: usize,
-    interpolated: usize,
-    vertex_values: usize,
-    /// Exports by target kind.
-    exports: BTreeMap<&'static str, usize>,
-    /// Exports still packed as f16 pairs after the export patch.
-    compressed: usize,
-    /// Vertex and pixel programs every earlier stage handled, and how far
-    /// emission got with them.
-    emit_programs: usize,
+struct StageOutcome {
+    attempted: usize,
     emitted: usize,
     validated: usize,
     pipelines: usize,
-    /// The same for compute programs.
-    cs_programs: usize,
-    cs_emitted: usize,
-    cs_validated: usize,
-    cs_pipelines: usize,
-    /// The same for mesh programs.
-    ms_programs: usize,
-    ms_emitted: usize,
-    ms_validated: usize,
-    ms_pipelines: usize,
-    /// Programs whose code was replaced by our own (`shader_replace`).
-    replaced: usize,
-    /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
-    /// without a live lane leaves there; every lane goes on), and those translated with
-    /// killed lanes leaving at the kill, as before (`structure::without_live_quads`).
-    live_quads: usize,
-    live_quad_kills: [usize; 2],
-    live_quads_before: usize,
-    /// Compute programs emitted as console waves in two host waves that meet around their LDS
-    /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
-    lds_split: usize,
-    lds_meetings: [usize; 2],
-    /// Reason → programs stopped by it, and the first one.
-    failed: BTreeMap<String, (usize, String)>,
-    /// With `--list`: one line per program and outcome.
-    list: bool,
-    lines: Vec<String>,
 }
 
-impl Tally {
-    fn fail(&mut self, reason: String, example: impl FnOnce() -> String) {
-        if self.list {
-            let e = example();
-            self.lines.push(format!("{e}  {reason}"));
-            self.failed.entry(reason).or_insert((0, e)).0 += 1;
-            return;
-        }
-        self.failed
-            .entry(reason)
-            .or_insert_with(|| (0, example()))
-            .0 += 1;
-    }
-
-    fn merge(&mut self, other: Tally) {
-        self.containers += other.containers;
-        self.duplicates += other.duplicates;
-        self.programs += other.programs;
-        self.translated += other.translated;
-        self.instructions += other.instructions;
-        self.structured += other.structured;
-        self.vector += other.vector;
-        self.guarded += other.guarded;
-        self.opaque += other.opaque;
-        self.lane_branches += other.lane_branches;
-        self.uniform_branches += other.uniform_branches;
-        self.tracked += other.tracked;
-        self.loaded += other.loaded;
-        self.built += other.built;
-        self.constant += other.constant;
-        self.dynamic += other.dynamic;
-        self.scalar += other.scalar;
-        self.used += other.used;
-        for (k, n) in other.untraced_used {
-            *self.untraced_used.entry(k).or_default() += n;
-        }
-        self.unlisted += other.unlisted;
-        self.io_programs += other.io_programs;
-        self.io_raised += other.io_raised;
-        self.interpolated += other.interpolated;
-        self.vertex_values += other.vertex_values;
-        self.compressed += other.compressed;
-        self.emit_programs += other.emit_programs;
-        self.emitted += other.emitted;
-        self.validated += other.validated;
-        self.pipelines += other.pipelines;
-        self.cs_programs += other.cs_programs;
-        self.cs_emitted += other.cs_emitted;
-        self.cs_validated += other.cs_validated;
-        self.cs_pipelines += other.cs_pipelines;
-        self.ms_programs += other.ms_programs;
-        self.ms_emitted += other.ms_emitted;
-        self.ms_validated += other.ms_validated;
-        self.ms_pipelines += other.ms_pipelines;
-        self.replaced += other.replaced;
-        self.live_quads += other.live_quads;
-        self.live_quad_kills[0] += other.live_quad_kills[0];
-        self.live_quad_kills[1] += other.live_quad_kills[1];
-        self.live_quads_before += other.live_quads_before;
-        self.lds_split += other.lds_split;
-        self.lds_meetings[0] += other.lds_meetings[0];
-        self.lds_meetings[1] += other.lds_meetings[1];
-        for (k, n) in other.exports {
-            *self.exports.entry(k).or_default() += n;
-        }
-        self.lines.extend(other.lines);
-        for (reason, (n, example)) in other.failed {
-            self.failed.entry(reason).or_insert((0, example)).0 += n;
-        }
+impl StageOutcome {
+    fn accumulate(&mut self, rhs: &Self) {
+        self.attempted += rhs.attempted;
+        self.emitted += rhs.emitted;
+        self.validated += rhs.validated;
+        self.pipelines += rhs.pipelines;
     }
 }
 
-/// The optional checks after emission, one set per thread.
-struct Checks {
-    validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+#[derive(Default)]
+struct BatchMetrics {
+    containers_seen: usize,
+    duplicate_dxil: usize,
+    programs_seen: usize,
+    ir_built: usize,
+    ir_inst_total: usize,
+    cfg_structured: usize,
+    exec_vector_insts: usize,
+    guarded_insts: usize,
+    opaque_guards: usize,
+    per_lane_branches: usize,
+    uniform_branches: usize,
+    resources_tracked: usize,
+    desc_loaded: usize,
+    desc_synthesized: usize,
+    desc_constant: usize,
+    dynamic_addresses: usize,
+    scalar_loads: usize,
+    used_resource_entries: usize,
+    untraced_used: BTreeMap<String, usize>,
+    unlisted_traced: usize,
+    gfx_io_attempted: usize,
+    gfx_io_raised: usize,
+    interpolated_inputs: usize,
+    vertex_inputs: usize,
+    export_kinds: BTreeMap<&'static str, usize>,
+    packed_f16_exports: usize,
+    gfx_stage: StageOutcome,
+    cs_stage: StageOutcome,
+    ms_stage: StageOutcome,
+    replaced_shaders: usize,
+    live_quad_programs: usize,
+    live_quad_quad_exits: usize,
+    live_quad_continuing: usize,
+    live_quad_fallbacks: usize,
+    lds_split_programs: usize,
+    lds_barriers_inserted: usize,
+    lds_barriers_elided: usize,
+    failure_buckets: BTreeMap<String, (usize, String)>,
+    emit_listing: bool,
+    listing_lines: Vec<String>,
+}
+
+impl BatchMetrics {
+    fn new(emit_listing: bool) -> Self {
+        Self {
+            emit_listing,
+            ..Self::default()
+        }
+    }
+
+    fn stage_mut(&mut self, hw_stage: HwStage) -> &mut StageOutcome {
+        match hw_stage {
+            HwStage::Cs => &mut self.cs_stage,
+            HwStage::Ms => &mut self.ms_stage,
+            _ => &mut self.gfx_stage,
+        }
+    }
+
+    fn record_failure(&mut self, reason: String, make_label: impl FnOnce() -> String) {
+        if self.emit_listing {
+            let sample = make_label();
+            self.listing_lines.push(format!("{sample}  {reason}"));
+            self.failure_buckets.entry(reason).or_insert((0, sample)).0 += 1;
+        } else {
+            self.failure_buckets
+                .entry(reason)
+                .or_insert_with(|| (0, make_label()))
+                .0 += 1;
+        }
+    }
+
+    fn absorb(&mut self, rhs: BatchMetrics) {
+        self.containers_seen += rhs.containers_seen;
+        self.duplicate_dxil += rhs.duplicate_dxil;
+        self.programs_seen += rhs.programs_seen;
+        self.ir_built += rhs.ir_built;
+        self.ir_inst_total += rhs.ir_inst_total;
+        self.cfg_structured += rhs.cfg_structured;
+        self.exec_vector_insts += rhs.exec_vector_insts;
+        self.guarded_insts += rhs.guarded_insts;
+        self.opaque_guards += rhs.opaque_guards;
+        self.per_lane_branches += rhs.per_lane_branches;
+        self.uniform_branches += rhs.uniform_branches;
+        self.resources_tracked += rhs.resources_tracked;
+        self.desc_loaded += rhs.desc_loaded;
+        self.desc_synthesized += rhs.desc_synthesized;
+        self.desc_constant += rhs.desc_constant;
+        self.dynamic_addresses += rhs.dynamic_addresses;
+        self.scalar_loads += rhs.scalar_loads;
+        self.used_resource_entries += rhs.used_resource_entries;
+        for (key, cnt) in rhs.untraced_used {
+            *self.untraced_used.entry(key).or_default() += cnt;
+        }
+        self.unlisted_traced += rhs.unlisted_traced;
+        self.gfx_io_attempted += rhs.gfx_io_attempted;
+        self.gfx_io_raised += rhs.gfx_io_raised;
+        self.interpolated_inputs += rhs.interpolated_inputs;
+        self.vertex_inputs += rhs.vertex_inputs;
+        self.packed_f16_exports += rhs.packed_f16_exports;
+        for (kind, cnt) in rhs.export_kinds {
+            *self.export_kinds.entry(kind).or_default() += cnt;
+        }
+        self.gfx_stage.accumulate(&rhs.gfx_stage);
+        self.cs_stage.accumulate(&rhs.cs_stage);
+        self.ms_stage.accumulate(&rhs.ms_stage);
+        self.replaced_shaders += rhs.replaced_shaders;
+        self.live_quad_programs += rhs.live_quad_programs;
+        self.live_quad_quad_exits += rhs.live_quad_quad_exits;
+        self.live_quad_continuing += rhs.live_quad_continuing;
+        self.live_quad_fallbacks += rhs.live_quad_fallbacks;
+        self.lds_split_programs += rhs.lds_split_programs;
+        self.lds_barriers_inserted += rhs.lds_barriers_inserted;
+        self.lds_barriers_elided += rhs.lds_barriers_elided;
+        self.listing_lines.extend(rhs.listing_lines);
+        for (reason, (cnt, sample)) in rhs.failure_buckets {
+            self.failure_buckets.entry(reason).or_insert((0, sample)).0 += cnt;
+        }
+    }
+
+    fn print_summary(self) {
+        println!(
+            "containers   {} ({} duplicates skipped)",
+            self.containers_seen, self.duplicate_dxil
+        );
+        println!(
+            "programs     {} translated of {} ({} IR instructions)",
+            self.ir_built, self.programs_seen, self.ir_inst_total
+        );
+        println!(
+            "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; branches {} per lane, {} uniform)",
+            self.cfg_structured,
+            self.ir_built,
+            self.exec_vector_insts,
+            self.guarded_insts,
+            self.opaque_guards,
+            self.per_lane_branches,
+            self.uniform_branches
+        );
+        println!(
+            "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; {} scalar accesses; {} with a computed term)",
+            self.resources_tracked,
+            self.ir_built,
+            self.desc_loaded,
+            self.desc_synthesized,
+            self.desc_constant,
+            self.scalar_loads,
+            self.dynamic_addresses
+        );
+        let untraced_sum: usize = self.untraced_used.values().sum();
+        println!(
+            "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
+            self.used_resource_entries, untraced_sum, self.untraced_used, self.unlisted_traced
+        );
+        println!(
+            "I/O          {} of {} vertex and pixel programs raised ({} interpolations, {} vertex values; exports {:?}, {} still f16 pairs)",
+            self.gfx_io_raised,
+            self.gfx_io_attempted,
+            self.interpolated_inputs,
+            self.vertex_inputs,
+            self.export_kinds,
+            self.packed_f16_exports
+        );
+        println!(
+            "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
+            self.gfx_stage.emitted,
+            self.gfx_stage.attempted,
+            self.gfx_stage.validated,
+            self.gfx_stage.pipelines
+        );
+        println!(
+            "             {} emitted of {} compute programs; {} validated, {} pipelines",
+            self.cs_stage.emitted,
+            self.cs_stage.attempted,
+            self.cs_stage.validated,
+            self.cs_stage.pipelines
+        );
+        println!(
+            "             {} emitted of {} mesh programs; {} validated, {} pipelines",
+            self.ms_stage.emitted,
+            self.ms_stage.attempted,
+            self.ms_stage.validated,
+            self.ms_stage.pipelines
+        );
+        println!(
+            "live quads   {} pixel programs with quad-preserving kills ({} quad-exit kills, {} continue-past kills); {} fell back to immediate kill",
+            self.live_quad_programs,
+            self.live_quad_quad_exits,
+            self.live_quad_continuing,
+            self.live_quad_fallbacks
+        );
+        println!(
+            "LDS meetings {} split-wave compute programs ({} barriers inserted, {} barriers elided)",
+            self.lds_split_programs, self.lds_barriers_inserted, self.lds_barriers_elided
+        );
+        let [_, refused_cnt, untranslated_cnt] = sr::override_counts();
+        println!(
+            "replaced     {} programs by PegasusVI overrides; {refused_cnt} refused, {untranslated_cnt} targeting untranslated programs",
+            self.replaced_shaders
+        );
+        let mut sorted_lines = self.listing_lines;
+        sorted_lines.sort();
+        for entry in sorted_lines {
+            println!("{entry}");
+        }
+        let mut ranked_failures: Vec<_> = self.failure_buckets.into_iter().collect();
+        ranked_failures.sort_by_key(|(_, (cnt, _))| std::cmp::Reverse(*cnt));
+        for (reason, (cnt, sample)) in ranked_failures {
+            println!("  {cnt:>7}  {reason}  (e.g. {sample})");
+        }
+    }
+}
+
+struct WorkerVerifiers {
+    dxil_validator: Option<Validator>,
+    d3d_host: Option<(Host, emit::HostShader)>,
+}
+
+impl WorkerVerifiers {
+    fn create(enable_validator: bool, dxil_dll: Option<&Path>, enable_pipelines: bool) -> Self {
+        Self {
+            dxil_validator: enable_validator
+                .then(|| Validator::load(dxil_dll).ok())
+                .flatten(),
+            d3d_host: enable_pipelines
+                .then(|| Host::new().ok().map(|dev| (dev, host::stub_ps())))
+                .flatten(),
+        }
+    }
+}
+
+fn configure_translation_target_from_env() {
+    if let Some(wave_cap) = pegasus_core::env::var("PEGASUS_HOST_MAX_WAVE")
+        .ok()
+        .and_then(|raw| raw.parse::<u32>().ok())
+    {
+        pegasus_shader::emit::set_host_max_wave(wave_cap);
+    }
+    let nvidia_mode = std::env::var("PEGASUS_HOST_NVIDIA")
+        .ok()
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("on")
+                || trimmed.eq_ignore_ascii_case("true")
+        });
+    pegasus_shader::emit::set_host_nvidia(nvidia_mode);
 }
 
 pub fn run(
@@ -174,517 +296,497 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    let paths = crate::default_paths(paths)?;
-    // As the layer does, with our replacements (`shader_replace`).
-    shader_replace::open().map_err(anyhow::Error::msg)?;
-    // `PEGASUS_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = pegasus_core::env::var("PEGASUS_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
-        pegasus_shader::emit::set_host_max_wave(n);
-    }
-    let nvidia = std::env::var("PEGASUS_HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
-    pegasus_shader::emit::set_host_nvidia(nvidia);
-    let dll = validate.then(Validator::default_path).flatten();
+    let search_roots = crate::default_paths(paths)?;
+    sr::load_overrides().map_err(anyhow::Error::msg)?;
+    configure_translation_target_from_env();
+
+    let dxil_dll_path = validate.then(Validator::default_path).flatten();
     if validate {
-        Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
-        println!(
-            "validator    {}",
-            dll.as_ref()
-                .map_or("dxil.dll".into(), |p| p.display().to_string())
-        );
+        Validator::load(dxil_dll_path.as_deref()).map_err(anyhow::Error::msg)?;
+        let display_dll = dxil_dll_path
+            .as_ref()
+            .map_or_else(|| "dxil.dll".to_owned(), |p| p.display().to_string());
+        println!("validator    {display_dll}");
     }
     if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+        if let Err(err) = Host::new() {
+            return Err(anyhow::Error::msg(err));
+        }
     }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let seen = Mutex::new(HashSet::new());
-    let total = Mutex::new(Tally::default());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
+
+    let worker_limit = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .clamp(1, usize::MAX);
+    let seen_digests: Mutex<HashSet<blake3::Hash>> = Mutex::new(HashSet::new());
+    let aggregated: Mutex<BatchMetrics> = Mutex::new(BatchMetrics::new(list));
+
+    for root_path in &search_roots {
+        for entry in walkdir::WalkDir::new(root_path)
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file() {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            if entry.metadata().map_or(0, |meta| meta.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(blob) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if pegasus_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            pegasus_tracy::thread_name(&format!("larp-translate-{n}"));
+            let discovered = sources(&blob);
+            if discovered.is_empty() {
+                continue;
+            }
+            let work_cursor = AtomicUsize::new(0);
+            let thread_seq = AtomicUsize::new(0);
+            let active_workers = worker_limit.min(discovered.len());
+            std::thread::scope(|pool| {
+                for _ in 0..active_workers {
+                    pool.spawn(|| {
+                        if pegasus_tracy::ON && named_worker_init(&thread_seq) {}
+                        let mut local_metrics = BatchMetrics::new(list);
+                        let mut verifiers =
+                            WorkerVerifiers::create(validate, dxil_dll_path.as_deref(), pipelines);
+                        loop {
+                            let idx = work_cursor.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = discovered.get(idx) else {
+                                break;
+                            };
+                            process_shader_source(
+                                item,
+                                entry.path(),
+                                &seen_digests,
+                                &mut local_metrics,
+                                &mut verifiers,
+                            );
                         }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
+                        crate::title_mem::unpoison_mutex(&aggregated).absorb(local_metrics);
                     });
                 }
             });
         }
     }
-    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "containers   {} ({} duplicates skipped)",
-        t.containers, t.duplicates
-    );
-    println!(
-        "programs     {} translated of {} ({} IR instructions)",
-        t.translated, t.programs, t.instructions
-    );
-    println!(
-        "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
-         branches {} per lane, {} uniform)",
-        t.structured,
-        t.translated,
-        t.vector,
-        t.guarded,
-        t.opaque,
-        t.lane_branches,
-        t.uniform_branches
-    );
-    println!(
-        "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
-         {} scalar accesses; {} with a computed term)",
-        t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
-    );
-    println!(
-        "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
-        t.used,
-        t.untraced_used.values().sum::<usize>(),
-        t.untraced_used,
-        t.unlisted
-    );
-    println!(
-        "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
-         {} vertex values; exports {:?}, {} still f16 pairs)",
-        t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
-    );
-    println!(
-        "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
-        t.emitted, t.emit_programs, t.validated, t.pipelines
-    );
-    println!(
-        "             {} emitted of {} compute programs; {} validated, {} pipelines",
-        t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
-    );
-    println!(
-        "             {} emitted of {} mesh programs; {} validated, {} pipelines",
-        t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
-    );
-    println!(
-        "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
-         without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
-         translated with them leaving at the kill, as before",
-        t.live_quads, t.live_quad_kills[0], t.live_quad_kills[1], t.live_quads_before
-    );
-    println!(
-        "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
-         LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
-        t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
-    );
-    let [_, refused, untranslated] = shader_replace::counts();
-    println!(
-        "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
-        t.replaced
-    );
-    let mut lines = t.lines;
-    lines.sort();
-    for l in lines {
-        println!("{l}");
-    }
-    let mut failed: Vec<_> = t.failed.into_iter().collect();
-    failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
-    for (reason, (n, example)) in failed {
-        println!("  {n:>7}  {reason}  (e.g. {example})");
-    }
+
+    let final_metrics = aggregated.into_inner().unwrap_or_else(|p| p.into_inner());
+    final_metrics.print_summary();
     Ok(())
 }
 
-fn translate(
+fn process_shader_source(
     source: &Source,
-    path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
-    t: &mut Tally,
-    checks: &mut Checks,
+    file_path: &Path,
+    seen_digests: &Mutex<HashSet<blake3::Hash>>,
+    metrics: &mut BatchMetrics,
+    verifiers: &mut WorkerVerifiers,
 ) {
-    let example = || format!("{}{}", path.display(), source.label());
-    let Some(bytes) = source.bytes() else {
-        return t.fail("corrupt record".into(), example);
+    let base_tag = || format!("{}{}", file_path.display(), source.label());
+    let Some(raw_bytes) = source.bytes() else {
+        metrics.record_failure("corrupt record".to_owned(), base_tag);
+        return;
     };
-    // The hash a run's log names the shader by (`hash=` in "first bind",
-    // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-    let _zone = pegasus_tracy::zone!("translate (offline)", "{hash}");
-    let example = || format!("{}{} #{hash}", path.display(), source.label());
-    t.containers += 1;
-    let Ok(container) = Container::parse(&bytes) else {
-        return t.fail("no DXIL part (SM5 or older)".into(), example);
+    let container_hash = blake3::hash(&raw_bytes).to_hex()[..16].to_owned();
+    let _zone = pegasus_tracy::zone!("translate (offline)", "{container_hash}");
+    let hash_tag = || {
+        format!(
+            "{}{} #{container_hash}",
+            file_path.display(),
+            source.label()
+        )
     };
-    let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
-        return t.fail("no DXIL part (SM5 or older)".into(), example);
+    metrics.containers_seen += 1;
+
+    let Ok(parsed_container) = Container::parse(&raw_bytes) else {
+        metrics.record_failure("no DXIL part (SM5 or older)".to_owned(), hash_tag);
+        return;
     };
-    // `~`: the hash of the code alone; containers that differ only around
-    // it are translated once, the others listed as duplicates of it.
-    let code = blake3::hash(dxil);
-    let code8 = code.to_hex()[..8].to_owned();
-    let example = || format!("{} ~{code8}", example());
-    if !lock(seen).insert(code) {
-        t.duplicates += 1;
-        if t.list {
-            t.lines.push(format!("{}  duplicate", example()));
+    let Some(dxil_payload) = parsed_container.part(FourCC::DXIL).map(|part| part.data) else {
+        metrics.record_failure("no DXIL part (SM5 or older)".to_owned(), hash_tag);
+        return;
+    };
+
+    let code_digest = blake3::hash(dxil_payload);
+    let short_code = code_digest.to_hex()[..8].to_owned();
+    let full_tag = || format!("{} ~{short_code}", hash_tag());
+
+    if !crate::title_mem::unpoison_mutex(seen_digests).insert(code_digest) {
+        metrics.duplicate_dxil += 1;
+        if metrics.emit_listing {
+            metrics
+                .listing_lines
+                .push(format!("{}  duplicate", full_tag()));
         }
         return;
     }
-    let programs = match native_programs(dxil) {
-        Ok(p) => p,
-        Err(e) => return t.fail(e.to_string(), example),
+
+    let native_list = match native_programs(dxil_payload) {
+        Ok(list) => list,
+        Err(err) => {
+            metrics.record_failure(err.to_string(), full_tag);
+            return;
+        }
     };
-    translate_programs(&container, &hash, programs, &example, t, checks);
+    translate_container_programs(
+        &parsed_container,
+        &container_hash,
+        native_list,
+        &full_tag,
+        metrics,
+        verifiers,
+    );
 }
 
-fn translate_programs(
-    container: &Container,
-    hash: &str,
-    programs: Vec<NativeProgram>,
-    example: &dyn Fn() -> String,
-    t: &mut Tally,
-    checks: &mut Checks,
+fn translate_container_programs(
+    dxbc: &Container,
+    container_hash: &str,
+    native_list: Vec<NativeProgram>,
+    tag_fn: &dyn Fn() -> String,
+    metrics: &mut BatchMetrics,
+    verifiers: &mut WorkerVerifiers,
 ) {
-    for p in programs {
-        // A pixel program whose killed lanes go on with their quad and does not translate so:
-        // once more with them leaving at the kill, as `emit::translate` does
-        // (`structure::without_live_quads`).
-        let mut first = Tally { list: t.list, ..Tally::default() };
-        let emitted = translate_program(container, hash, &p, example, &mut first, checks);
-        let quads = || {
-            pegasus_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+    for prog in native_list {
+        let mut primary = BatchMetrics::new(metrics.emit_listing);
+        let did_emit =
+            translate_single_program(dxbc, container_hash, &prog, tag_fn, &mut primary, verifiers);
+        let has_live_quads = || {
+            pegasus_shader::spill::build(&prog)
+                .is_ok_and(|ir_prog| !structure::live_quad_sources(&ir_prog).is_empty())
         };
-        if emitted || !quads() {
-            t.merge(first);
+        if did_emit || !has_live_quads() {
+            metrics.absorb(primary);
             continue;
         }
-        let mut again = Tally { list: t.list, ..Tally::default() };
-        if structure::without_live_quads(|| translate_program(container, hash, &p, example, &mut again, checks)) {
-            again.live_quads_before += 1;
-            if again.list {
-                // (the reason, and where: the example's offset)
-                let why = first.failed.iter().next().map_or(String::new(), |(why, (_, e))| {
-                    format!("{why}{}", e.rfind(" at 0x").map_or("", |at| &e[at..]))
-                });
-                again.lines.push(format!(
-                    "{} {:?}  killed lanes leave at the kill, as before (going on with their quad: {why})",
-                    example(),
-                    p.stage
+        let mut retry = BatchMetrics::new(metrics.emit_listing);
+        let fallback_ok = structure::without_live_quads(|| {
+            translate_single_program(dxbc, container_hash, &prog, tag_fn, &mut retry, verifiers)
+        });
+        if fallback_ok {
+            retry.live_quad_fallbacks += 1;
+            if retry.emit_listing {
+                let reason_text = primary.failure_buckets.iter().next().map_or_else(
+                    String::new,
+                    |(why, (_, sample))| {
+                        let suffix = sample.rfind(" at 0x").map_or("", |idx| &sample[idx..]);
+                        format!("{why}{suffix}")
+                    },
+                );
+                retry.listing_lines.push(format!(
+                    "{} {:?}  live-quad fallback succeeded (primary error: {reason_text})",
+                    tag_fn(),
+                    prog.stage
                 ));
             }
         }
-        t.merge(again);
+        metrics.absorb(retry);
     }
 }
 
-/// [`translate_programs`] of one program: whether it was emitted.
-fn translate_program(
-    container: &Container,
-    hash: &str,
-    p: &NativeProgram,
-    example: &dyn Fn() -> String,
-    t: &mut Tally,
-    checks: &mut Checks,
+fn translate_single_program(
+    dxbc: &Container,
+    container_hash: &str,
+    prog: &NativeProgram,
+    tag_fn: &dyn Fn() -> String,
+    metrics: &mut BatchMetrics,
+    verifiers: &mut WorkerVerifiers,
 ) -> bool {
-    let _zone = pegasus_tracy::zone!("translate program", "{:?}", p.stage);
-    t.programs += 1;
-    let mut emitted = false;
-    match pegasus_shader::spill::build(p) {
-        Ok(program) => {
-            // Listed structure walks as host ray queries, as the layer translates them.
-            let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
-            t.translated += 1;
-            t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-            // Per-lane descriptors are traced on the per-lane form; its
-            // failure is listed after the resources' and I/O's.
-            let structured = structure::structure(&program);
-            let lanes = structured.as_ref().ok();
-            let res = match resource::track(&program, &p.layout, p.stage, lanes) {
-                Ok(r) => {
-                    tally_resources(p, &r, t);
-                    Some(r)
+    let _zone = pegasus_tracy::zone!("translate program", "{:?}", prog.stage);
+    metrics.programs_seen += 1;
+    let mut did_emit = false;
+
+    match pegasus_shader::spill::build(prog) {
+        Ok(raw_ir) => {
+            let ir_prog = emit::sites::substituted(dxbc, prog, &raw_ir).unwrap_or(raw_ir);
+            metrics.ir_built += 1;
+            metrics.ir_inst_total += ir_prog
+                .blocks
+                .iter()
+                .map(|blk| blk.insts.len())
+                .sum::<usize>();
+
+            let cfg_res = structure::structure(&ir_prog);
+            let cfg_ref = cfg_res.as_ref().ok();
+
+            let tracked_res = match resource::track(&ir_prog, &prog.layout, prog.stage, cfg_ref) {
+                Ok(res) => {
+                    record_resource_stats(prog, &res, metrics);
+                    Some(res)
                 }
                 Err(ShaderError::Unsupported { offset, what }) => {
-                    t.fail(format!("resources: {what}"), || {
-                        format!("{} {:?} at {offset:#x}", example(), p.stage)
+                    metrics.record_failure(format!("resources: {what}"), || {
+                        format!("{} {:?} at {offset:#x}", tag_fn(), prog.stage)
                     });
                     None
                 }
-                Err(e) => {
-                    t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
+                Err(err) => {
+                    metrics.record_failure(err.to_string(), || {
+                        format!("{} {:?}", tag_fn(), prog.stage)
+                    });
                     None
                 }
             };
-            let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
-            let compute = p.stage == HwStage::Cs;
-            let mut raised = None;
-            if graphics || compute || p.stage == HwStage::Ms {
-                t.io_programs += usize::from(graphics);
-                match io::raise(&program, p) {
-                    Ok(r) => {
-                        if graphics {
-                            tally_io(&r, t);
+
+            let is_gfx = matches!(prog.stage, HwStage::Vs | HwStage::Ps);
+            let is_cs_or_ms = matches!(prog.stage, HwStage::Cs | HwStage::Ms);
+            let mut raised_io = None;
+            if is_gfx || is_cs_or_ms {
+                metrics.gfx_io_attempted += usize::from(is_gfx);
+                match io::raise(&ir_prog, prog) {
+                    Ok(io_info) => {
+                        if is_gfx {
+                            record_io_stats(&io_info, metrics);
                         }
-                        raised = Some(r);
+                        raised_io = Some(io_info);
                     }
-                    Err(ShaderError::Unsupported { offset, what }) => t
-                        .fail(format!("I/O: {what}"), || {
-                            format!("{} {:?} at {offset:#x}", example(), p.stage)
-                        }),
-                    Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
+                    Err(ShaderError::Unsupported { offset, what }) => {
+                        metrics.record_failure(format!("I/O: {what}"), || {
+                            format!("{} {:?} at {offset:#x}", tag_fn(), prog.stage)
+                        });
+                    }
+                    Err(err) => {
+                        metrics.record_failure(err.to_string(), || {
+                            format!("{} {:?}", tag_fn(), prog.stage)
+                        });
+                    }
                 }
             }
-            let structured = match structured {
-                Ok(s) => {
-                    tally_structured(&program, &s, t);
-                    Some(s)
+
+            let structured_cfg = match cfg_res {
+                Ok(cfg) => {
+                    record_cfg_stats(&ir_prog, &cfg, metrics);
+                    Some(cfg)
                 }
-                Err(e) => {
-                    let reason = match e {
+                Err(err) => {
+                    let msg = match err {
                         ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
                         ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
-                        e => e.to_string(),
+                        other => other.to_string(),
                     };
-                    t.fail(reason, || format!("{} {:?}", example(), p.stage));
+                    metrics.record_failure(msg, || format!("{} {:?}", tag_fn(), prog.stage));
                     None
                 }
             };
-            if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
-                let label = || format!("{} {:?}", example(), p.stage);
-                *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
-                    Ok(mut shader) => {
-                        *counter(t, p.stage, 1) += 1;
-                        emitted = true;
-                        // Kills whose killed lanes go on with their quad.
-                        let [by_quad, on] = emit::live_quads_lowered();
-                        if by_quad + on > 0 {
-                            t.live_quads += 1;
-                            t.live_quad_kills[0] += by_quad as usize;
-                            t.live_quad_kills[1] += on as usize;
-                            if t.list {
-                                t.lines.push(format!(
-                                    "{}  killed lanes go on with their quad: {by_quad} kills a quad without a live lane leaves at, {on} every lane goes on past",
-                                    label()
+
+            if let (Some(res_info), Some(io_info), Some(cfg_info)) =
+                (tracked_res, raised_io, structured_cfg)
+            {
+                let prog_label = || format!("{} {:?}", tag_fn(), prog.stage);
+                metrics.stage_mut(prog.stage).attempted += 1;
+                match emit::emit(dxbc, prog, &ir_prog, &cfg_info, &io_info, &res_info) {
+                    Ok(mut host_shader) => {
+                        metrics.stage_mut(prog.stage).emitted += 1;
+                        did_emit = true;
+
+                        let [quad_exit, cont_past] = emit::live_quads_lowered();
+                        if quad_exit + cont_past > 0 {
+                            metrics.live_quad_programs += 1;
+                            metrics.live_quad_quad_exits += quad_exit as usize;
+                            metrics.live_quad_continuing += cont_past as usize;
+                            if metrics.emit_listing {
+                                metrics.listing_lines.push(format!(
+                                    "{}  live quads: {quad_exit} quad-exit kills, {cont_past} continue-past kills",
+                                    prog_label()
                                 ));
                             }
                         }
-                        let [made, left] = shader.lds_meetings;
-                        if made + left > 0 {
-                            t.lds_split += 1;
-                            t.lds_meetings[0] += made as usize;
-                            t.lds_meetings[1] += left as usize;
-                            if t.list {
-                                t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
+
+                        let [inserted, elided] = host_shader.lds_meetings;
+                        if inserted + elided > 0 {
+                            metrics.lds_split_programs += 1;
+                            metrics.lds_barriers_inserted += inserted as usize;
+                            metrics.lds_barriers_elided += elided as usize;
+                            if metrics.emit_listing {
+                                metrics.listing_lines.push(format!(
+                                    "{}  LDS split-wave barriers: {inserted} inserted, {elided} elided",
+                                    prog_label()
+                                ));
                             }
                         }
-                        // As the layer does, our own code in place of
-                        // the translation's; the checks below are then of it.
-                        let replaced = shader_replace::stage_name(shader.stage)
-                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
-                        if let Some(file) = replaced {
-                            t.replaced += 1;
-                            if t.list {
-                                t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+
+                        let override_applied = sr::stage_name(host_shader.stage)
+                            .and_then(|st| sr::apply(container_hash, st, &mut host_shader));
+                        if let Some(override_file) = override_applied {
+                            metrics.replaced_shaders += 1;
+                            if metrics.emit_listing {
+                                metrics.listing_lines.push(format!(
+                                    "{}  replaced by {}",
+                                    prog_label(),
+                                    override_file.display()
+                                ));
                             }
                         }
-                        check(shader, t, checks, label);
+
+                        verify_emitted_shader(host_shader, metrics, verifiers, prog_label);
                     }
-                    Err(ShaderError::Unsupported { offset, what }) => t
-                        .fail(format!("emit: {what}"), || {
-                            format!("{} at {offset:#x}", label())
-                        }),
-                    Err(e) => t.fail(format!("emit: {e}"), label),
+                    Err(ShaderError::Unsupported { offset, what }) => {
+                        metrics.record_failure(format!("emit: {what}"), || {
+                            format!("{} at {offset:#x}", prog_label())
+                        });
+                    }
+                    Err(err) => {
+                        metrics.record_failure(format!("emit: {err}"), prog_label);
+                    }
                 }
             }
         }
-        Err(e) => {
-            let reason = match e {
+        Err(err) => {
+            let msg = match err {
                 ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
-                e => e.to_string(),
+                other => other.to_string(),
             };
-            t.fail(reason, || format!("{} {:?}", example(), p.stage));
+            metrics.record_failure(msg, || format!("{} {:?}", tag_fn(), prog.stage));
         }
     }
-    if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
-        // As the layer does: a replacement with an interface of its own made from the layout.
-        let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
-        });
-        match replaced {
-            Some((shader, file)) => {
-                t.replaced += 1;
-                let label = || format!("{} {:?}", example(), p.stage);
-                if t.list {
-                    t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
+
+    if !did_emit {
+        if let Some(stage_str) = sr::stage_name(prog.stage) {
+            let direct_override = sr::without_translation(container_hash, stage_str, prog)
+                .and_then(|mut synth| {
+                    sr::apply(container_hash, stage_str, &mut synth).map(|file| (synth, file))
+                });
+            match direct_override {
+                Some((host_shader, override_file)) => {
+                    metrics.replaced_shaders += 1;
+                    let prog_label = || format!("{} {:?}", tag_fn(), prog.stage);
+                    if metrics.emit_listing {
+                        metrics.listing_lines.push(format!(
+                            "{}  replaced without translation by {}",
+                            prog_label(),
+                            override_file.display()
+                        ));
+                    }
+                    verify_emitted_shader(host_shader, metrics, verifiers, prog_label);
                 }
-                check(shader, t, checks, label);
+                None => sr::untranslated(container_hash, stage_str),
             }
-            None => shader_replace::untranslated(hash, stage),
         }
     }
-    emitted
+
+    did_emit
 }
 
-/// Validates an emitted shader if asked to.
-fn check(
-    mut shader: emit::HostShader,
-    t: &mut Tally,
-    checks: &mut Checks,
-    label: impl Fn() -> String,
+fn named_worker_init(seq: &AtomicUsize) -> bool {
+    let wid = seq.fetch_add(1, Ordering::Relaxed);
+    pegasus_tracy::thread_name(&format!("pegasus-translate-{wid}"));
+    true
+}
+
+fn verify_emitted_shader(
+    mut host_out: emit::HostShader,
+    metrics: &mut BatchMetrics,
+    verifiers: &mut WorkerVerifiers,
+    label_fn: impl Fn() -> String,
 ) {
-    if t.list && !shader.half_views.is_empty() {
-        t.lines.push(format!(
-            "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
-            label(),
-            shader.half_views,
-            shader.half_accesses
+    if metrics.emit_listing && !host_out.half_views.is_empty() {
+        let views = &host_out.half_views;
+        let count = host_out.half_accesses;
+        metrics.listing_lines.push(format!(
+            "{}  half-precision views via u32 tables {views:?} ({count} accesses)",
+            label_fn()
         ));
     }
-    if t.list && !shader.slot_views.is_empty() {
-        t.lines.push(format!(
-            "{}  takes as a view's slot alone the table entries (table, entry) {:?}",
-            label(),
-            shader.slot_views
+    if metrics.emit_listing && !host_out.slot_views.is_empty() {
+        let slots = &host_out.slot_views;
+        metrics.listing_lines.push(format!(
+            "{}  slot-indexed table views {slots:?}",
+            label_fn()
         ));
     }
-    if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
-        t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+    if metrics.emit_listing && host_out.root_srvs.contains(&emit::SLOT_SHIFTS) {
+        metrics
+            .listing_lines
+            .push(format!("{}  uses raw slot-shift SRV (t253)", label_fn()));
     }
-    // `PEGASUS_EMIT_DUMP` with `--list`: every emitted shader as a file.
-    if t.list
-        && let Ok(dir) = pegasus_core::env::var("PEGASUS_EMIT_DUMP")
-    {
-        let name: String = label()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
-    }
-    if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
-        match made {
-            Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
-                if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
-                }
-            }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
+
+    if metrics.emit_listing {
+        if let Ok(dump_dir) = pegasus_core::env::var("PEGASUS_EMIT_DUMP") {
+            let sanitized: String = label_fn()
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                .collect();
+            let tail = &sanitized[sanitized.len().saturating_sub(100)..];
+            let _ = std::fs::write(format!("{dump_dir}/{tail}.dxil"), &host_out.dxil);
         }
     }
-    let Some(v) = checks.validator.as_mut() else {
+
+    if let Some((host_dev, stub_ps)) = &verifiers.d3d_host {
+        let pso_res = match host_out.stage {
+            HwStage::Vs => host_dev.pipeline(&host_out, stub_ps).map(drop),
+            HwStage::Cs => host_dev.compute_pipeline(&host_out).map(drop),
+            HwStage::Ms => host_dev.mesh_pipeline(&host_out, stub_ps).map(drop),
+            _ => {
+                host::stub_vs(&host_out).and_then(|vs| host_dev.pipeline(&vs, &host_out).map(drop))
+            }
+        };
+        match pso_res {
+            Ok(()) => {
+                metrics.stage_mut(host_out.stage).pipelines += 1;
+                if metrics.emit_listing {
+                    metrics
+                        .listing_lines
+                        .push(format!("{}  pipeline created", label_fn()));
+                }
+            }
+            Err(err) => metrics.record_failure(format!("pipeline: {err}"), &label_fn),
+        }
+    }
+
+    let Some(validator) = verifiers.dxil_validator.as_mut() else {
         return;
     };
-    match v.validate(&mut shader.dxil) {
+    match validator.validate(&mut host_out.dxil) {
         Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
-            if t.list {
-                t.lines.push(format!("{}  validated", label()));
+            metrics.stage_mut(host_out.stage).validated += 1;
+            if metrics.emit_listing {
+                metrics
+                    .listing_lines
+                    .push(format!("{}  validated", label_fn()));
             }
         }
-        Err(text) => {
-            let first = text
+        Err(diag_text) => {
+            let headline = diag_text
                 .lines()
-                .find(|l| l.contains("error"))
-                .unwrap_or(text.lines().next().unwrap_or(""))
+                .find(|ln| ln.contains("error"))
+                .unwrap_or_else(|| diag_text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = pegasus_core::env::var("PEGASUS_EMIT_DUMP") {
-                let n = t
-                    .failed
-                    .get(&format!("validator: {first}"))
-                    .map_or(0, |f| f.0);
-                if n < 3 {
-                    let name = format!(
-                        "{dir}/{}_{n}",
-                        first
-                            .chars()
-                            .filter(char::is_ascii_alphanumeric)
-                            .take(40)
-                            .collect::<String>()
+            if let Ok(dump_dir) = pegasus_core::env::var("PEGASUS_EMIT_DUMP") {
+                let bucket_key = format!("validator: {headline}");
+                let seen_count = metrics
+                    .failure_buckets
+                    .get(&bucket_key)
+                    .map_or(0, |entry| entry.0);
+                if seen_count < 3 {
+                    let slug: String = headline
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .take(40)
+                        .collect();
+                    let stem = format!("{dump_dir}/{slug}_{seen_count}");
+                    let _ = std::fs::write(format!("{stem}.dxil"), &host_out.dxil);
+                    let _ = std::fs::write(
+                        format!("{stem}.txt"),
+                        format!("{}\n{diag_text}", label_fn()),
                     );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
-            t.fail(format!("validator: {first}"), label);
+            metrics.record_failure(format!("validator: {headline}"), label_fn);
         }
     }
 }
 
-/// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
-/// 3 pipelines.
-fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
-    let [a, b, c, d] = match stage {
-        HwStage::Cs => [
-            &mut t.cs_programs,
-            &mut t.cs_emitted,
-            &mut t.cs_validated,
-            &mut t.cs_pipelines,
-        ],
-        HwStage::Ms => [
-            &mut t.ms_programs,
-            &mut t.ms_emitted,
-            &mut t.ms_validated,
-            &mut t.ms_pipelines,
-        ],
-        _ => [
-            &mut t.emit_programs,
-            &mut t.emitted,
-            &mut t.validated,
-            &mut t.pipelines,
-        ],
-    };
-    [a, b, c, d].into_iter().nth(k).expect("0 to 3")
-}
-
-fn tally_io(r: &io::Io, t: &mut Tally) {
-    t.io_raised += 1;
-    for (_, i) in &r.interps {
-        match i {
-            io::Interp::Interpolated { .. } => t.interpolated += 1,
-            io::Interp::Vertex { .. } => t.vertex_values += 1,
-            io::Interp::Weighted { .. } => t.interpolated += 1,
+fn record_io_stats(io_info: &io::Io, metrics: &mut BatchMetrics) {
+    metrics.gfx_io_raised += 1;
+    for (_, interp) in &io_info.interps {
+        match interp {
+            io::Interp::Interpolated { .. } | io::Interp::Weighted { .. } => {
+                metrics.interpolated_inputs += 1;
+            }
+            io::Interp::Vertex { .. } => {
+                metrics.vertex_inputs += 1;
+            }
         }
     }
-    for e in &r.exports {
-        let kind = match e.target {
+    for exp in &io_info.exports {
+        let label = match exp.target {
             io::Target::Color(_) => "color",
             io::Target::Depth => "depth",
             io::Target::Null => "null",
@@ -694,134 +796,145 @@ fn tally_io(r: &io::Io, t: &mut Tally) {
             io::Target::Primitive => "primitive",
             io::Target::PrimitiveParam { .. } => "primitive param",
         };
-        *t.exports.entry(kind).or_default() += 1;
-        t.compressed += usize::from(e.compressed);
+        *metrics.export_kinds.entry(label).or_default() += 1;
+        metrics.packed_f16_exports += usize::from(exp.compressed);
     }
 }
 
-fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
-    t.tracked += 1;
-    t.scalar += r.scalar.len();
-    t.dynamic += r.scalar.iter().filter(|s| s.1.dynamic.is_some()).count();
-    let address = |load| r.scalar.iter().find(|s| s.0 == load).map(|s| s.1);
-    let mut traced = HashSet::new();
-    for leaf in r.descriptors.iter().flat_map(|d| d.source.leaves()) {
-        let a = match *leaf {
+fn record_resource_stats(
+    prog: &NativeProgram,
+    res: &resource::Resources,
+    metrics: &mut BatchMetrics,
+) {
+    metrics.resources_tracked += 1;
+    metrics.scalar_loads += res.scalar.len();
+    metrics.dynamic_addresses += res
+        .scalar
+        .iter()
+        .filter(|entry| entry.1.dynamic.is_some())
+        .count();
+
+    let lookup_scalar_addr = |load_id| {
+        let hit = res.scalar.iter().find(|entry| entry.0 == load_id);
+        hit.map(|&(_, addr)| addr)
+    };
+    let mut traced_user_data: HashSet<u8> = HashSet::new();
+
+    for leaf in res.descriptors.iter().flat_map(|desc| desc.source.leaves()) {
+        let maybe_addr = match *leaf {
             resource::Source::Loaded { load, .. } | resource::Source::Fetched { load, .. } => {
-                t.loaded += 1;
-                address(load)
+                metrics.desc_loaded += 1;
+                lookup_scalar_addr(load)
             }
             resource::Source::Built { address, .. } => {
-                t.built += 1;
-                t.dynamic += usize::from(address.dynamic.is_some());
+                metrics.desc_synthesized += 1;
+                metrics.dynamic_addresses += usize::from(address.dynamic.is_some());
                 Some(address)
             }
             resource::Source::Constant(_) => {
-                t.constant += 1;
+                metrics.desc_constant += 1;
                 None
             }
             resource::Source::Phi { .. }
             | resource::Source::Select { .. }
             | resource::Source::Lanes { .. }
             | resource::Source::LanePhi { .. } => {
-                unreachable!("leaves are no phis, selects or per-lane choices")
+                unreachable!("descriptor leaves exclude phi/select/lane nodes")
             }
         };
-        // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
-        if let Some(a) = a
-            && a.param != resource::CODE
-            && !matches!(
-                p.layout[a.param].root,
-                RootType::ResourceHeap | RootType::SamplerHeap
-            )
-        {
-            traced.insert(p.layout[a.param].user_data);
+        if let Some(addr) = maybe_addr {
+            if addr.param != resource::CODE
+                && !matches!(
+                    prog.layout[addr.param].root,
+                    RootType::ResourceHeap | RootType::SamplerHeap
+                )
+            {
+                traced_user_data.insert(prog.layout[addr.param].user_data);
+            }
         }
     }
-    // Root constants are listed as a CBV, read straight from the SGPRs.
-    traced.extend(
-        r.params
-            .iter()
-            .map(|&(_, param, _)| &p.layout[param])
-            .filter(|l| l.root == RootType::Constants)
-            .map(|l| l.user_data),
-    );
-    let listed: HashSet<u8> = p.used.iter().map(|u| u.user_data).collect();
-    t.used += p.used.len();
-    // Immediate samplers are literals in the code: the distinct sampler
-    // values (decoded) are matched against the listed entries, which do not
-    // say which value is whose.
-    let mut values: Vec<emit::StaticSampler> = Vec::new();
-    for d in r
+
+    for &(_, param_idx, _) in &res.params {
+        let slot = &prog.layout[param_idx];
+        if slot.root == RootType::Constants {
+            traced_user_data.insert(slot.user_data);
+        }
+    }
+
+    let declared_slots: HashSet<u8> = prog.used.iter().map(|used| used.user_data).collect();
+    metrics.used_resource_entries += prog.used.len();
+
+    let mut distinct_samplers: Vec<emit::StaticSampler> = Vec::new();
+    for desc in res
         .descriptors
         .iter()
         .filter(|d| d.role == resource::Role::Sampler)
     {
-        for leaf in d.source.leaves() {
-            if let resource::Source::Constant(words) = leaf
-                && let Ok(w) = <[u32; 4]>::try_from(&words[..words.len().min(4)])
-            {
-                let s = emit::StaticSampler::from_words(w);
-                if !values.contains(&s) {
-                    values.push(s);
+        for leaf in desc.source.leaves() {
+            if let resource::Source::Constant(words) = leaf {
+                if let Ok(arr) = <[u32; 4]>::try_from(&words[..words.len().min(4)]) {
+                    let sampler = emit::StaticSampler::from_words(arr);
+                    if !distinct_samplers.contains(&sampler) {
+                        distinct_samplers.push(sampler);
+                    }
                 }
             }
         }
     }
-    // Engines often declare equal samplers at several registers, so equal
-    // values may stand for several entries, but never more values than
-    // entries.
-    let immediate = p
+
+    let immediate_sampler_count = prog
         .used
         .iter()
         .filter(|u| u.root == RootType::ImmediateSampler)
         .count();
-    let samplers_match = !values.is_empty() && values.len() <= immediate;
-    let matched = |u: &&pegasus_shader::UsedResource| {
-        if u.root == RootType::ImmediateSampler {
-            samplers_match
+    let samplers_accounted =
+        !distinct_samplers.is_empty() && distinct_samplers.len() <= immediate_sampler_count;
+
+    for used in &prog.used {
+        let covered = if used.root == RootType::ImmediateSampler {
+            samplers_accounted
         } else {
-            traced.contains(&u.user_data)
+            traced_user_data.contains(&used.user_data)
+        };
+        if !covered {
+            let bucket = format!("{:?} via {:?}", used.kind, used.root);
+            *metrics.untraced_used.entry(bucket).or_default() += 1;
         }
-    };
-    for u in p.used.iter().filter(|u| !matched(u)) {
-        *t.untraced_used
-            .entry(format!("{:?} via {:?}", u.kind, u.root))
-            .or_default() += 1;
     }
-    t.unlisted += traced.difference(&listed).count();
+    metrics.unlisted_traced += traced_user_data.difference(&declared_slots).count();
 }
 
-fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Tally) {
-    t.structured += 1;
-    for (block, guards) in program.blocks.iter().zip(&s.guards) {
-        t.vector += block
+fn record_cfg_stats(
+    ir_prog: &ir::Program,
+    cfg: &structure::Structured,
+    metrics: &mut BatchMetrics,
+) {
+    metrics.cfg_structured += 1;
+    for (block, guard_list) in ir_prog.blocks.iter().zip(&cfg.guards) {
+        metrics.exec_vector_insts += block
             .insts
             .iter()
-            .filter(|i| i.read(ir::Reg::S(ir::EXEC)).is_some())
+            .filter(|inst| inst.read(ir::Reg::S(ir::EXEC)).is_some())
             .count();
-        for &g in guards.iter().flatten() {
-            t.guarded += 1;
-            let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
+        for &guard in guard_list.iter().flatten() {
+            metrics.guarded_insts += 1;
+            let support = cfg.bools.support(guard);
+            let has_opaque = support.iter().any(|atom| matches!(atom, Atom::Opaque(..)));
+            metrics.opaque_guards += usize::from(has_opaque);
         }
     }
-    for exit in &s.exits {
+    for exit in &cfg.exits {
         if let LaneExit::Branch { when, .. } = *exit {
-            if s.bools
+            let all_uniform = cfg
+                .bools
                 .support(when)
                 .iter()
-                .all(|a| matches!(a, Atom::Uniform(_)))
-            {
-                t.uniform_branches += 1;
+                .all(|atom| matches!(atom, Atom::Uniform(_)));
+            if all_uniform {
+                metrics.uniform_branches += 1;
             } else {
-                t.lane_branches += 1;
+                metrics.per_lane_branches += 1;
             }
         }
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }

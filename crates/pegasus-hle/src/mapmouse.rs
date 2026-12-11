@@ -12,10 +12,9 @@
 //!   in an interior view, wheel down returns to the world map;
 //! - middle click presses X, right click presses B (back), side buttons LB / RB.
 //!
-//! `PEGASUS_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
-//! cursor shows, moving the mouse does nothing on the map, the map is moved
-//! with the keys, and each wheel notch zooms as a trigger press does. The
-//! buttons keep their pad buttons, as in play (LMB / RMB: the triggers).
+//! Setting `PEGASUS_MAP_MOUSE=wheel` restricts native map handling to scroll-wheel
+//! zoom pulses only: cursor capture remains active, standard gameplay bindings stay
+//! in effect, and wheel turns trigger zoom in/out pulses while keys pan the map.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +23,7 @@ use std::time::Instant;
 
 use pegasus_loader::callhook::{self, Regs};
 use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+use windows_sys::Win32::UI::WindowsAndMessaging as winmsg;
 
 /// What map mouse clicks press on the pad in one poll (`gameinput::mouse` merges into pad bits).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,7 +56,9 @@ const MAP_CENTER_CURSOR_SITE: usize = 0x0232_3392;
 const MAP_ADD_TARGET_DELTA: usize = 0x022d_aac0;
 const MAP_ADD_TARGET_DELTA_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x60];
 const MAP_ZOOM_STEP_PIVOT: usize = 0x022d_af20;
-const MAP_ZOOM_STEP_PIVOT_PROLOGUE: [u8; 12] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xb9, 0xc0, 0x01, 0x00, 0x00, 0x00];
+const MAP_ZOOM_STEP_PIVOT_PROLOGUE: [u8; 12] = [
+    0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xb9, 0xc0, 0x01, 0x00, 0x00, 0x00,
+];
 const MAP_SCREEN_NORM_TO_WORLD: usize = 0x022d_a8c0;
 const MAP_SCREEN_NORM_TO_WORLD_PROLOGUE: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xce];
 const MAP_SET_INTERIOR_MODE: usize = 0x022d_a980;
@@ -91,49 +92,55 @@ fn var_is(name: &str, value: &str) -> bool {
     pegasus_core::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
-/// What the mouse does on the world map (`PEGASUS_MAP_MOUSE`).
+/// World-map mouse behavior selected via `PEGASUS_MAP_MOUSE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MapMouse {
-    /// `0`: nothing; the map is left to the keys.
-    Off,
-    /// `wheel`: only the wheel, which zooms as the triggers do. The mouse stays
-    /// captured (no cursor), its buttons press what they press in play, and
-    /// the map is moved with the keys.
-    Wheel,
-    /// Anything else: cursor, click, drag and wheel.
-    Full,
+enum MapSteerPolicy {
+    /// Disabled (`0`): world map uses keyboard/controller bindings only.
+    Inactive,
+    /// Scroll-wheel pulses only (`wheel`): cursor stays captured; wheel ticks emit zoom triggers.
+    WheelPulses,
+    /// Full pointer steering (default): free cursor, click-to-select, drag pan, and cursor-pivot zoom.
+    FullPointer,
 }
 
-fn map_mouse(value: Option<&str>) -> MapMouse {
-    match value.map(str::trim) {
-        Some("0") => MapMouse::Off,
-        Some(v) if v.eq_ignore_ascii_case("wheel") => MapMouse::Wheel,
-        _ => MapMouse::Full,
+impl MapSteerPolicy {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("0") => Self::Inactive,
+            Some(s) if s.eq_ignore_ascii_case("wheel") => Self::WheelPulses,
+            _ => Self::FullPointer,
+        }
     }
 }
 
-static MODE: LazyLock<MapMouse> =
-    LazyLock::new(|| map_mouse(pegasus_core::env::var("PEGASUS_MAP_MOUSE").ok().as_deref()));
-/// Whether the map takes only the wheel (`PEGASUS_MAP_MOUSE=wheel`): the mouse
-/// is not let go when the map opens.
-pub(crate) fn wheel_only() -> bool {
-    ENABLED.load(Ordering::Relaxed) && *MODE == MapMouse::Wheel
+static STEER_POLICY: LazyLock<MapSteerPolicy> = LazyLock::new(|| {
+    let val = pegasus_core::env::var("PEGASUS_MAP_MOUSE").ok();
+    MapSteerPolicy::parse(val.as_deref())
+});
+
+/// Returns `true` when `PEGASUS_MAP_MOUSE=wheel` is active so mouse capture stays locked on the map.
+pub(crate) fn wheel_pulses_only() -> bool {
+    // wheel-only map zoom policy
+    ENABLED.load(Ordering::Relaxed) && matches!(*STEER_POLICY, MapSteerPolicy::WheelPulses)
 }
-/// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
-const TOUCHPAD_MAP_PX: f32 = 1280.0;
+
+/// Fallback pixel scaling for touchpad map drags when raycast-to-world projection is unavailable.
+const TOUCHPAD_FALLBACK_PX: f32 = 1280.0;
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("PEGASUS_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("PEGASUS_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
     pegasus_core::env::var("PEGASUS_MAP_DRAG_SENS")
         .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
+        .as_deref()
+        .map(str::trim)
+        .and_then(|txt| txt.parse::<f32>().ok())
+        .filter(|val| val.is_finite())
         .unwrap_or(DEFAULT_MAP_DRAG_SENS)
         .clamp(MIN_MAP_DRAG_SENS, MAX_MAP_DRAG_SENS)
 });
 
-/// The image base once the map hooks are installed (`0` = not hooked).
-static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Mapped title image base once map hooks are active (`0` when unhooked).
+static MAP_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Live toggle for native map mouse (`F1 -> Controls -> Map Mouse`).
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -174,16 +181,8 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-fn image_size(base: usize) -> usize {
-    // SAFETY: a mapped image keeps its PE headers.
-    unsafe {
-        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-        ((nt + 0x50) as *const u32).read_unaligned() as usize
-    }
-}
-
 fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
-    if rva.saturating_add(expected.len()) > image_size(base) {
+    if rva.saturating_add(expected.len()) > crate::runtime::image_size(base) {
         return false;
     }
     // SAFETY: inside the mapped image, whose headers gave its size.
@@ -192,7 +191,7 @@ fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
 
 /// Whether the map mouse hooks are installed in the title image.
 pub fn hook_installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    MAP_IMAGE_BASE.load(Ordering::Acquire) != 0
 }
 
 /// Updates live map mouse enablement from `F1 -> Controls`.
@@ -200,8 +199,18 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Release);
     if !on {
         on_focus_lost();
-        CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+        clear_pointer_cursor();
     }
+}
+
+#[inline]
+fn set_pointer_cursor(active: bool) {
+    CURSOR_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+#[inline]
+fn clear_pointer_cursor() {
+    set_pointer_cursor(false);
 }
 
 #[repr(C, align(16))]
@@ -223,9 +232,7 @@ fn cursor_norm() -> [f32; 2] {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// The title's world map.
-// ---------------------------------------------------------------------------
+// === World-map title object inspection and camera hooks ===
 
 unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
     if !ptr_ok(holder) {
@@ -248,7 +255,9 @@ unsafe fn is_widget_visible(w: u64) -> bool {
             return false;
         }
         let flags = ((w + 0x148) as *const u32).read_unaligned();
-        (flags & 0x400) == 0 && ((w + 0x153) as *const u8).read() == 1 && ((w + 0x155) as *const u8).read() == 1
+        (flags & 0x400) == 0
+            && ((w + 0x153) as *const u8).read() == 1
+            && ((w + 0x155) as *const u8).read() == 1
     }
 }
 
@@ -270,7 +279,12 @@ unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
     }
 }
 
-unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, recent_update: bool) -> bool {
+unsafe fn is_map_active_at(
+    base: usize,
+    handler: u64,
+    map_cam_override: u64,
+    recent_update: bool,
+) -> bool {
     // SAFETY: the caller's base; pointers validated before each read.
     if !recent_update || !unsafe { is_map_handler_bound(base, handler) } {
         return false;
@@ -293,7 +307,7 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
 /// Whether the title's interactive world map is open and updating (independent
 /// of whether native map mouse steering is enabled, while the `F1` menu is closed).
 pub fn map_is_open() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = MAP_IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 || crate::settings::is_open() {
         return false;
     }
@@ -301,7 +315,7 @@ pub fn map_is_open() -> bool {
     let map_cam = LIVE_MAP_CAM.load(Ordering::Acquire) as u64;
     let last = LAST_MAP_UPDATE_US.load(Ordering::Acquire);
     let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
-    // SAFETY: `BASE` is set only for the matching build.
+    // SAFETY: `MAP_IMAGE_BASE` is set only for the matching build.
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
 }
 
@@ -315,13 +329,13 @@ fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    clear_pointer_cursor();
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = MAP_IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(handler) {
         return;
     }
@@ -342,7 +356,7 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = MAP_IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(handler) {
         return;
     }
@@ -373,12 +387,15 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if !ENABLED.load(Ordering::Relaxed) || crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed)
+        || crate::settings::is_open()
+        || !CURSOR_ACTIVE.load(Ordering::Relaxed)
+    {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
     let regs = unsafe { &*regs };
-    let base = BASE.load(Ordering::Acquire);
+    let base = MAP_IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(regs.rcx) || !ptr_ok(regs.rdx) {
         return;
     }
@@ -410,28 +427,50 @@ unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
 
 /// Client-pixel drag to a world delta for `MapCam::AddTargetDelta`, rotated
 /// by the map's heading and scaled by its zoom (`[MapCam + 0x314]`).
-fn map_drag_world_delta(dx_px: i32, dy_px: i32, heading_deg: f32, zoom: f32, sens: f32, invert: bool) -> [f32; 2] {
+fn map_drag_world_delta(
+    dx_px: i32,
+    dy_px: i32,
+    heading_deg: f32,
+    zoom: f32,
+    sens: f32,
+    invert: bool,
+) -> [f32; 2] {
     if dx_px == 0 && dy_px == 0 {
         return [0.0, 0.0];
     }
     let sign = if invert { -1.0 } else { 1.0 };
     let u = -(dx_px as f32) * sign;
     let v = (dy_px as f32) * sign;
-    let safe_zoom = if zoom.is_finite() && zoom > 0.05 { zoom } else { 1.0 };
+    let safe_zoom = if zoom.is_finite() && zoom > 0.05 {
+        zoom
+    } else {
+        1.0
+    };
     let scale = sens / safe_zoom;
-    let rad = if heading_deg.is_finite() { heading_deg.to_radians() } else { 0.0 };
+    let rad = if heading_deg.is_finite() {
+        heading_deg.to_radians()
+    } else {
+        0.0
+    };
     let (sin_h, cos_h) = rad.sin_cos();
-    [(u * cos_h + v * sin_h) * scale, (v * cos_h - u * sin_h) * scale]
+    [
+        (u * cos_h + v * sin_h) * scale,
+        (v * cos_h - u * sin_h) * scale,
+    ]
 }
 
 fn clamp_drag_ray_pair(prev_norm: [f32; 2], cur_norm: [f32; 2]) -> ([f32; 2], [f32; 2]) {
-    let in_safe_viewport = |p: [f32; 2]| (0.02..=0.98).contains(&p[0]) && (0.12..=0.98).contains(&p[1]);
+    let in_safe_viewport =
+        |p: [f32; 2]| (0.02..=0.98).contains(&p[0]) && (0.12..=0.98).contains(&p[1]);
     if in_safe_viewport(prev_norm) && in_safe_viewport(cur_norm) {
         return (prev_norm, cur_norm);
     }
     let dnx = (cur_norm[0] - prev_norm[0]).clamp(-0.8, 0.8);
     let dny = (cur_norm[1] - prev_norm[1]).clamp(-0.7, 0.7);
-    ([0.5 - 0.5 * dnx, 0.5 - 0.5 * dny], [0.5 + 0.5 * dnx, 0.5 + 0.5 * dny])
+    (
+        [0.5 - 0.5 * dnx, 0.5 - 0.5 * dny],
+        [0.5 + 0.5 * dnx, 0.5 + 0.5 * dny],
+    )
 }
 
 /// The world points under the drag's two cursor positions, through the
@@ -446,7 +485,10 @@ unsafe fn raycast_map_drag_world_delta(
 ) -> Option<[f32; 2]> {
     if !RAYCAST_OK.load(Ordering::Relaxed)
         || prev_norm == cur_norm
-        || !prev_norm.iter().chain(cur_norm.iter()).all(|v| v.is_finite())
+        || !prev_norm
+            .iter()
+            .chain(cur_norm.iter())
+            .all(|v| v.is_finite())
     {
         return None;
     }
@@ -467,14 +509,17 @@ unsafe fn raycast_map_drag_world_delta(
         let b = AlignedVec4([safe_cur[0], safe_cur[1], 0.0, 0.0]);
         let mut wa = AlignedVec4([f32::NAN; 4]);
         let mut wb = AlignedVec4([f32::NAN; 4]);
-        if to_world(vp_ctx, &a.0, z_plane, &mut wa.0) == 0 || to_world(vp_ctx, &b.0, z_plane, &mut wb.0) == 0 {
+        if to_world(vp_ctx, &a.0, z_plane, &mut wa.0) == 0
+            || to_world(vp_ctx, &b.0, z_plane, &mut wb.0) == 0
+        {
             return None;
         }
         let sign = if invert { -1.0 } else { 1.0 };
         let user_mul = (sens / DEFAULT_MAP_DRAG_SENS) * sign;
         let dx = (wa.0[0] - wb.0[0]) * user_mul;
         let dy = (wa.0[1] - wb.0[1]) * user_mul;
-        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) || dx.hypot(dy) > 8_000.0 {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) || dx.hypot(dy) > 8_000.0
+        {
             return None;
         }
         Some([dx, dy])
@@ -544,7 +589,10 @@ unsafe fn after_pan_or_zoom(base: usize, map_cam: u64, handler: u64) {
 }
 
 fn take_map_inputs() -> (Option<DragStep>, i32) {
-    (lock(&DRAG_STEP).take(), WHEEL_DELTA.swap(0, Ordering::AcqRel))
+    (
+        lock(&DRAG_STEP).take(),
+        WHEEL_DELTA.swap(0, Ordering::AcqRel),
+    )
 }
 
 /// The map's `MapCam` getter returned (on the title's map thread): position
@@ -554,12 +602,12 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
-    unsafe { *slot = ret };
+    unsafe { slot.write(ret) };
 
-    let base = BASE.load(Ordering::Acquire);
-    let cam_active = ENABLED.load(Ordering::Relaxed)
-        || crate::modules::gameinput::playstation_touchpad_map_enabled();
-    if base == 0 || !cam_active || !ptr_ok(rax) || (rax & 0x0f) != 0 {
+    let base = MAP_IMAGE_BASE.load(Ordering::Acquire);
+    let touchpad_map = crate::modules::gameinput::playstation_touchpad_map_enabled();
+    let active_steering = ENABLED.load(Ordering::Relaxed) || touchpad_map;
+    if base == 0 || !active_steering || !ptr_ok(rax) || (rax & 0x0f) != 0 {
         let _ = take_map_inputs();
         return;
     }
@@ -572,7 +620,9 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     }
     LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
     if !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
-        tracing::info!("mouse and keyboard: world map open (mouse cursor, click, drag and wheel active)");
+        tracing::info!(
+            "mouse and keyboard: world map open (mouse cursor, click, drag and wheel active)"
+        );
     }
     // While the map is still opening, keep queued input.
     // SAFETY: `rax` is a validated live `MapCam*`.
@@ -597,7 +647,8 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
                 type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
                 let set_norm: SetCursorNormFn = std::mem::transmute(base + MAP_SET_CURSOR_NORM);
-                let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
+                let set_active: SetCursorActiveFn =
+                    std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
                 set_norm(handler, &norm);
                 set_active(handler, 1);
             }
@@ -606,16 +657,27 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 ensure_map_cursor_ready(base, handler);
                 cancel_map_pan_lerp(rax);
                 let (sens, invert) = (*DRAG_SENS, *DRAG_INVERT);
-                let world = raycast_map_drag_world_delta(base, rax, drag.prev_norm, drag.cur_norm, sens, invert)
-                    .unwrap_or_else(|| {
-                        let heading = ((rax + 0x238) as *const f32).read_unaligned();
-                        let zoom = ((rax + 0x314) as *const f32).read_unaligned();
-                        map_drag_world_delta(drag.dx_px, drag.dy_px, heading, zoom, sens, invert)
-                    });
-                if world[0].is_finite() && world[1].is_finite() && (world[0] != 0.0 || world[1] != 0.0) {
+                let world = raycast_map_drag_world_delta(
+                    base,
+                    rax,
+                    drag.prev_norm,
+                    drag.cur_norm,
+                    sens,
+                    invert,
+                )
+                .unwrap_or_else(|| {
+                    let heading = ((rax + 0x238) as *const f32).read_unaligned();
+                    let zoom = ((rax + 0x314) as *const f32).read_unaligned();
+                    map_drag_world_delta(drag.dx_px, drag.dy_px, heading, zoom, sens, invert)
+                });
+                if world[0].is_finite()
+                    && world[1].is_finite()
+                    && (world[0] != 0.0 || world[1] != 0.0)
+                {
                     let delta = AlignedVec4([world[0], world[1], 0.0, 0.0]);
                     type AddTargetDeltaFn = unsafe extern "C" fn(u64, *const [f32; 4]) -> u8;
-                    let add_delta: AddTargetDeltaFn = std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
+                    let add_delta: AddTargetDeltaFn =
+                        std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
                     let _ = add_delta(rax, &delta.0);
                     after_pan_or_zoom(base, rax, handler);
                     if !LOGGED_DRAG.swap(true, Ordering::Relaxed) {
@@ -638,12 +700,15 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     // Wheel down in an interior view returns to the world map.
                     if wheel_delta < 0 && HELPERS_OK.load(Ordering::Relaxed) {
                         let map_mgr = ((base + MAP_MGR) as *const u64).read_unaligned();
-                        let locked = ptr_ok(map_mgr) && ((map_mgr + 0x486) as *const u8).read() != 0;
+                        let locked =
+                            ptr_ok(map_mgr) && ((map_mgr + 0x486) as *const u8).read() != 0;
                         if !locked {
                             type SetInteriorFn = unsafe extern "C" fn(u64, u8, u8);
                             type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
-                            let set_interior: SetInteriorFn = std::mem::transmute(base + MAP_SET_INTERIOR_MODE);
-                            let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
+                            let set_interior: SetInteriorFn =
+                                std::mem::transmute(base + MAP_SET_INTERIOR_MODE);
+                            let set_active: SetCursorActiveFn =
+                                std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
                             set_interior(rax, 0, 1);
                             set_active(handler, 1);
                             notify_map_pan_or_zoom(base, handler);
@@ -655,12 +720,20 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     if factor.is_finite() && factor > 0.0 {
                         let [nx, ny] = cursor_norm();
                         let pivot = AlignedVec4([nx, ny, 0.0, 0.0]);
-                        type ZoomStepPivotFn = unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8;
-                        let zoom_step: ZoomStepPivotFn = std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
+                        type ZoomStepPivotFn =
+                            unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8;
+                        let zoom_step: ZoomStepPivotFn =
+                            std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
                         let _ = zoom_step(rax, factor, &pivot.0);
                         after_pan_or_zoom(base, rax, handler);
                         if !LOGGED_ZOOM.swap(true, Ordering::Relaxed) {
-                            tracing::info!(wheel_delta, factor, nx, ny, "mouse and keyboard: map zoomed at cursor");
+                            tracing::info!(
+                                wheel_delta,
+                                factor,
+                                nx,
+                                ny,
+                                "mouse and keyboard: map zoomed at cursor"
+                            );
                         }
                     }
                 }
@@ -669,9 +742,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Mouse UI state on the map (window thread + pad poll).
-// ---------------------------------------------------------------------------
+// === Window-thread map pointer state and pad pulse emitter ===
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
@@ -743,7 +814,8 @@ impl Ui {
             if on_map {
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk))
+                        < 0
                 };
                 self.swallow_lmb = down(0x01);
                 self.swallow_rmb = down(0x02);
@@ -781,11 +853,16 @@ impl Ui {
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
     let mut rect = RECT::default();
     // SAFETY: plain query on a live window.
-    if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
+    if unsafe { winmsg::GetClientRect(hwnd, &mut rect) } == 0 {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    (w > 0 && h > 0).then(|| {
+        [
+            (x as f32 / w as f32).clamp(0.0, 1.0),
+            (y as f32 / h as f32).clamp(0.0, 1.0),
+        ]
+    })
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -807,100 +884,115 @@ fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     }
 }
 
-fn accumulate_touchpad_drag(slot: &mut Option<DragStep>, dnx: f32, dny: f32) {
-    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+fn merge_touchpad_pan(pending: &mut Option<DragStep>, delta_nx: f32, delta_ny: f32) {
+    if !delta_nx.is_finite() || !delta_ny.is_finite() || (delta_nx == 0.0 && delta_ny == 0.0) {
         return;
     }
-    let dx_px = (dnx * TOUCHPAD_MAP_PX).round() as i32;
-    let dy_px = (dny * TOUCHPAD_MAP_PX).round() as i32;
-    match slot.as_mut() {
-        Some(s) => {
-            s.cur_norm[0] = (s.cur_norm[0] + dnx).clamp(0.05, 0.95);
-            s.cur_norm[1] = (s.cur_norm[1] + dny).clamp(0.15, 0.95);
-            s.dx_px = s.dx_px.saturating_add(dx_px);
-            s.dy_px = s.dy_px.saturating_add(dy_px);
-        }
-        None => {
-            *slot = Some(DragStep {
-                prev_norm: [0.5, 0.5],
-                cur_norm: [(0.5 + dnx).clamp(0.05, 0.95), (0.5 + dny).clamp(0.15, 0.95)],
-                dx_px,
-                dy_px,
-            });
-        }
+    const SAFE_X: (f32, f32) = (0.05, 0.95);
+    const SAFE_Y: (f32, f32) = (0.15, 0.95);
+    let step_x = (delta_nx * TOUCHPAD_FALLBACK_PX).round() as i32;
+    let step_y = (delta_ny * TOUCHPAD_FALLBACK_PX).round() as i32;
+
+    if let Some(existing) = pending.as_mut() {
+        existing.cur_norm[0] = (existing.cur_norm[0] + delta_nx).clamp(SAFE_X.0, SAFE_X.1);
+        existing.cur_norm[1] = (existing.cur_norm[1] + delta_ny).clamp(SAFE_Y.0, SAFE_Y.1);
+        existing.dx_px = existing.dx_px.saturating_add(step_x);
+        existing.dy_px = existing.dy_px.saturating_add(step_y);
+    } else {
+        const CENTER: [f32; 2] = [0.5, 0.5];
+        *pending = Some(DragStep {
+            prev_norm: CENTER,
+            cur_norm: [
+                (CENTER[0] + delta_nx).clamp(SAFE_X.0, SAFE_X.1),
+                (CENTER[1] + delta_ny).clamp(SAFE_Y.0, SAFE_Y.1),
+            ],
+            dx_px: step_x,
+            dy_px: step_y,
+        });
     }
 }
 
-/// Queues a PlayStation capacitive touchpad pan delta (in normalized viewport
-/// units) for the active world map camera.
-pub(crate) fn on_touchpad_drag(dnx: f32, dny: f32) {
-    if BASE.load(Ordering::Acquire) == 0 || !map_is_open() {
-        return;
-    }
-    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
-        return;
-    }
-    // Keep the centered gamepad reticle active instead of a stale mouse corner.
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
-    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
-    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
-    accumulate_touchpad_drag(&mut lock(&DRAG_STEP), dnx, dny);
+fn recenter_virtual_reticle() {
+    clear_pointer_cursor();
+    let center_bits = 0.5_f32.to_bits();
+    CURSOR_NX.store(center_bits, Ordering::Relaxed);
+    CURSOR_NY.store(center_bits, Ordering::Relaxed);
 }
 
-/// Queues a PlayStation capacitive touchpad pinch-zoom delta (in `WM_MOUSEWHEEL`
-/// units, 120 = 1 notch) pivoted around screen center on the active world map.
-pub(crate) fn on_touchpad_zoom(delta: i32) {
-    if BASE.load(Ordering::Acquire) == 0 || delta == 0 || !map_is_open() {
+/// Feeds a normalized DualSense/DualShock touchpad pan delta to the open world map.
+pub(crate) fn on_touchpad_drag(delta_x: f32, delta_y: f32) {
+    if MAP_IMAGE_BASE.load(Ordering::Acquire) == 0 || !map_is_open() {
         return;
     }
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
-    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
-    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
-    if ZOOM_OK.load(Ordering::Relaxed) {
-        WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+    let valid_nonzero =
+        delta_x.is_finite() && delta_y.is_finite() && (delta_x != 0.0 || delta_y != 0.0);
+    if !valid_nonzero {
+        return;
     }
+    recenter_virtual_reticle();
+    let mut slot = lock(&DRAG_STEP);
+    merge_touchpad_pan(&mut slot, delta_x, delta_y);
+}
+
+/// Feeds a DualSense/DualShock touchpad pinch-zoom delta (120 units = 1 wheel notch)
+/// pivoted at the viewport center while the world map is open.
+pub(crate) fn on_touchpad_zoom(scroll_units: i32) {
+    if scroll_units == 0 || MAP_IMAGE_BASE.load(Ordering::Acquire) == 0 || !map_is_open() {
+        return;
+    }
+    recenter_virtual_reticle();
+    let zoom_ready = ZOOM_OK.load(Ordering::Relaxed);
+    if zoom_ready {
+        WHEEL_DELTA.fetch_add(scroll_units, Ordering::Relaxed);
+    }
+}
+
+fn mouse_hooks_ready() -> bool {
+    MAP_IMAGE_BASE.load(Ordering::Relaxed) != 0
+        && ENABLED.load(Ordering::Relaxed)
+        && !matches!(*STEER_POLICY, MapSteerPolicy::Inactive)
 }
 
 /// Processes window mouse messages on the window thread while the map is open.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if BASE.load(Ordering::Relaxed) == 0
-        || !ENABLED.load(Ordering::Relaxed)
-        || *MODE == MapMouse::Off
-    {
+    if !mouse_hooks_ready() {
         return;
     }
     let mut ui = lock(&UI);
     if !ui.sync(is_map_active()) {
         return;
     }
-    let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
+    let (x, y) = (
+        (lparam & 0xffff) as i16 as i32,
+        ((lparam >> 16) & 0xffff) as i16 as i32,
+    );
     let now = now_us();
     match message {
-        wm::WM_MOUSEMOVE => {
+        winmsg::WM_MOUSEMOVE => {
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            set_pointer_cursor(true);
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
             {
                 queue_drag(dx, dy, prev_norm, norm);
             }
         }
-        wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
+        winmsg::WM_LBUTTONDOWN | winmsg::WM_MBUTTONDOWN => {
             let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            set_pointer_cursor(true);
             let held = Some(Held {
                 origin: (x, y),
                 last: (x, y),
                 last_norm: norm,
                 dragged: false,
             });
-            if message == wm::WM_LBUTTONDOWN {
+            if message == winmsg::WM_LBUTTONDOWN {
                 if !ui.swallow_lmb {
                     ui.lmb = held;
                 }
@@ -908,7 +1000,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 ui.mmb = held;
             }
         }
-        wm::WM_LBUTTONUP => {
+        winmsg::WM_LBUTTONUP => {
             ui.swallow_lmb = false;
             if let Some(held) = ui.lmb.take()
                 && !held.dragged
@@ -916,7 +1008,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 ui.push(Press::A, now);
             }
         }
-        wm::WM_MBUTTONUP => {
+        winmsg::WM_MBUTTONUP => {
             ui.swallow_mmb = false;
             if let Some(held) = ui.mmb.take()
                 && !held.dragged
@@ -924,50 +1016,51 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 ui.push(Press::X, now);
             }
         }
-        wm::WM_RBUTTONDOWN => {
+        winmsg::WM_RBUTTONDOWN => {
             if !ui.swallow_rmb {
                 ui.push(Press::B, now);
             }
         }
-        wm::WM_RBUTTONUP => ui.swallow_rmb = false,
-        wm::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
+        winmsg::WM_RBUTTONUP => ui.swallow_rmb = false,
+        winmsg::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
             1 => ui.push(Press::LeftShoulder, now),
             2 => ui.push(Press::RightShoulder, now),
             _ => {}
         },
-        wm::WM_MOUSEWHEEL => {
-            let delta = wheel_delta(wparam, *WHEEL_INVERT);
-            let wheel_only = *MODE == MapMouse::Wheel;
-            if !wheel_only {
-                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        winmsg::WM_MOUSEWHEEL => {
+            let scroll = decode_wheel_scroll(wparam, *WHEEL_INVERT);
+            let pulses_only = matches!(*STEER_POLICY, MapSteerPolicy::WheelPulses);
+            if !pulses_only {
+                set_pointer_cursor(true);
             }
-            if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
-                WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if let Some(press) = wheel_press(delta) {
-                // No zoom call, or no cursor to zoom around (wheel only): the
-                // triggers zoom.
-                ui.push(press, now);
+            if !pulses_only && ZOOM_OK.load(Ordering::Relaxed) {
+                WHEEL_DELTA.fetch_add(scroll, Ordering::Relaxed);
+            } else if let Some(trigger) = scroll_to_zoom_trigger(scroll) {
+                // Fall back to emulated trigger presses in wheel-only mode or without zoom hook.
+                ui.push(trigger, now);
             }
         }
         _ => {}
     }
 }
 
-/// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
-/// positive), the other way round with `invert` (`PEGASUS_MAP_WHEEL_INVERT=1`).
-fn wheel_delta(wparam: usize, invert: bool) -> i32 {
-    let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
-    if invert { -delta } else { delta }
+/// Extracts signed wheel rotation units from `WM_MOUSEWHEEL`'s high `wparam` word,
+/// flipping sign when `PEGASUS_MAP_WHEEL_INVERT=1`.
+fn decode_wheel_scroll(wparam: usize, invert: bool) -> i32 {
+    let raw = ((wparam >> 16) as u16) as i16;
+    let units = i32::from(raw);
+    if invert { -units } else { units }
 }
 
-/// The trigger a wheel turn presses where the wheel zooms by presses (no zoom
-/// call, or `PEGASUS_MAP_MOUSE=wheel`): the right one (in) up, the left one
-/// (out) down; one press a message, however many notches it holds.
-fn wheel_press(delta: i32) -> Option<Press> {
-    match delta.signum() {
-        1 => Some(Press::RightTrigger),
-        -1 => Some(Press::LeftTrigger),
-        _ => None,
+/// Converts a scroll direction into a single right-trigger (zoom in) or left-trigger
+/// (zoom out / exit interior) pulse for wheel-only mode.
+fn scroll_to_zoom_trigger(scroll_units: i32) -> Option<Press> {
+    if scroll_units > 0 {
+        Some(Press::RightTrigger)
+    } else if scroll_units < 0 {
+        Some(Press::LeftTrigger)
+    } else {
+        None
     }
 }
 
@@ -984,10 +1077,7 @@ pub(crate) fn on_focus_lost() {
 /// Returns active map click pulses for one pad poll.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if BASE.load(Ordering::Relaxed) == 0
-        || !ENABLED.load(Ordering::Relaxed)
-        || *MODE == MapMouse::Off
-    {
+    if !mouse_hooks_ready() {
         return pad;
     }
     let mut ui = lock(&UI);
@@ -1019,13 +1109,16 @@ pub(crate) fn pad() -> MapPad {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    let wanted = crate::modules::gameinput::mouse::map_mouse_enabled() && *MODE != MapMouse::Off;
+    let policy_allowed = !matches!(*STEER_POLICY, MapSteerPolicy::Inactive);
+    let wanted = policy_allowed && crate::modules::gameinput::mouse::map_mouse_enabled();
     ENABLED.store(wanted, Ordering::Release);
-    let hooks_on = *MODE != MapMouse::Off
-        && (crate::modules::gameinput::mouse::controls_mode()
-            != crate::modules::gameinput::mouse::ControlsMode::Pad
-            || crate::modules::gameinput::playstation_touchpad_map_enabled());
-    if !hooks_on {
+    let kbm_mode = !matches!(
+        crate::modules::gameinput::mouse::controls_mode(),
+        crate::modules::gameinput::mouse::ControlsMode::Pad
+    );
+    let should_hook = policy_allowed
+        && (kbm_mode || crate::modules::gameinput::playstation_touchpad_map_enabled());
+    if !should_hook {
         return;
     }
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
@@ -1035,29 +1128,47 @@ pub unsafe fn install(base: usize) {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
-    BASE.store(base, Ordering::Release);
+    MAP_IMAGE_BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
-    if let Err(e) = unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
-        BASE.store(0, Ordering::Release);
+    if let Err(e) = unsafe {
+        callhook::hook_entry(
+            base + MAP_UPDATE_ENTRY,
+            &MAP_UPDATE_PROLOGUE,
+            map_update_entered,
+        )
+    } {
+        MAP_IMAGE_BASE.store(0, Ordering::Release);
         tracing::warn!(error = %e, "mouse and keyboard: no mouse on the map (its update differs)");
         return;
     }
     // SAFETY: as above, each checked.
     unsafe {
-        if let Err(e) = callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered) {
+        if let Err(e) =
+            callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered)
+        {
             tracing::warn!(error = %e, "mouse and keyboard: map bind hook not placed");
         }
         if bytes_match(base, MAP_UNBIND_INPUT, &MAP_UNBIND_CHECK)
-            && let Err(e) = callhook::hook_entry(base + MAP_UNBIND_INPUT, &MAP_UNBIND_PROLOGUE, map_unbind_or_dtor_entered)
+            && let Err(e) = callhook::hook_entry(
+                base + MAP_UNBIND_INPUT,
+                &MAP_UNBIND_PROLOGUE,
+                map_unbind_or_dtor_entered,
+            )
         {
             tracing::warn!(error = %e, "mouse and keyboard: map unbind hook not placed");
         }
-        if let Err(e) = callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) {
+        if let Err(e) = callhook::hook_entry(
+            base + MAP_DTOR_ENTRY,
+            &MAP_DTOR_PROLOGUE,
+            map_unbind_or_dtor_entered,
+        ) {
             tracing::warn!(error = %e, "mouse and keyboard: map destructor hook not placed");
         }
     }
     if !bytes_match(base, MAP_ADD_TARGET_DELTA, &MAP_ADD_TARGET_DELTA_PROLOGUE) {
-        tracing::warn!("mouse and keyboard: map pan call differs: clicks only, no cursor/drag/wheel zoom");
+        tracing::warn!(
+            "mouse and keyboard: map pan call differs: clicks only, no cursor/drag/wheel zoom"
+        );
         return;
     }
     let stub = match callhook::after_stub(map_cam_returned) {
@@ -1069,13 +1180,23 @@ pub unsafe fn install(base: usize) {
     };
     MAP_CAM_AFTER.store(stub, Ordering::Relaxed);
     // SAFETY: the caller's promise; `redirect_call` checks the call's target.
-    if let Err(e) = unsafe { callhook::redirect_call(base + MAP_GET_CAM_SITE, base + MAP_GET_CAM_TARGET, map_get_cam_before) } {
+    if let Err(e) = unsafe {
+        callhook::redirect_call(
+            base + MAP_GET_CAM_SITE,
+            base + MAP_GET_CAM_TARGET,
+            map_get_cam_before,
+        )
+    } {
         tracing::warn!(error = %e, "mouse and keyboard: map cursor, drag and zoom off (call site differs)");
         return;
     }
     let zoom_ok = bytes_match(base, MAP_ZOOM_STEP_PIVOT, &MAP_ZOOM_STEP_PIVOT_PROLOGUE);
     ZOOM_OK.store(zoom_ok, Ordering::Release);
-    let raycast_ok = bytes_match(base, MAP_SCREEN_NORM_TO_WORLD, &MAP_SCREEN_NORM_TO_WORLD_PROLOGUE);
+    let raycast_ok = bytes_match(
+        base,
+        MAP_SCREEN_NORM_TO_WORLD,
+        &MAP_SCREEN_NORM_TO_WORLD_PROLOGUE,
+    );
     RAYCAST_OK.store(raycast_ok, Ordering::Release);
     let helpers_ok = bytes_match(base, MAP_SET_INTERIOR_MODE, &MAP_SET_INTERIOR_MODE_PROLOGUE)
         && bytes_match(base, MAP_ON_DRAG_POST, &MAP_ON_DRAG_POST_PROLOGUE)
@@ -1117,71 +1238,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn map_mouse_is_full_unless_set_to_0_or_wheel() {
-        assert_eq!(map_mouse(None), MapMouse::Full);
-        assert_eq!(map_mouse(Some("")), MapMouse::Full);
-        assert_eq!(map_mouse(Some("1")), MapMouse::Full);
-        assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
-        assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
-        assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    fn steer_policy_parses_off_wheel_and_full() {
+        assert_eq!(MapSteerPolicy::parse(None), MapSteerPolicy::FullPointer);
+        assert_eq!(MapSteerPolicy::parse(Some("")), MapSteerPolicy::FullPointer);
+        assert_eq!(
+            MapSteerPolicy::parse(Some("1")),
+            MapSteerPolicy::FullPointer
+        );
+        assert_eq!(MapSteerPolicy::parse(Some(" 0 ")), MapSteerPolicy::Inactive);
+        assert_eq!(
+            MapSteerPolicy::parse(Some("wheel")),
+            MapSteerPolicy::WheelPulses
+        );
+        assert_eq!(
+            MapSteerPolicy::parse(Some("Wheel ")),
+            MapSteerPolicy::WheelPulses
+        );
     }
 
     #[test]
-    fn a_wheel_message_presses_one_trigger_by_the_way_it_turns() {
-        // A `WM_MOUSEWHEEL`'s wparam: the turn in the high word, the keys and
-        // buttons held in the low one.
-        let wparam = |delta: i16| usize::from(delta as u16) << 16;
-        assert_eq!(wheel_delta(wparam(120), false), 120);
-        assert_eq!(wheel_delta(wparam(-120), false), -120);
-        assert_eq!(wheel_delta(wparam(120) | 0x0001, false), 120); // MK_LBUTTON held
-        // Several notches in one message, and part of one (a fine wheel).
-        assert_eq!(wheel_delta(wparam(360), false), 360);
-        assert_eq!(wheel_delta(wparam(-30), false), -30);
-        // `PEGASUS_MAP_WHEEL_INVERT=1` turns them round.
-        assert_eq!(wheel_delta(wparam(120), true), -120);
-        assert_eq!(wheel_delta(wparam(-240), true), 240);
-        // Up presses the right trigger (in), down the left one (out; in an
-        // interior's view that takes the map back out, as on a pad); one
-        // press a message, whatever its size; no turn, no press.
-        assert_eq!(wheel_press(120), Some(Press::RightTrigger));
-        assert_eq!(wheel_press(360), Some(Press::RightTrigger));
-        assert_eq!(wheel_press(30), Some(Press::RightTrigger));
-        assert_eq!(wheel_press(-120), Some(Press::LeftTrigger));
-        assert_eq!(wheel_press(-240), Some(Press::LeftTrigger));
-        assert_eq!(wheel_press(0), None);
-        // A press pushed again while its pulse runs starts that pulse again:
-        // quick turns hold the trigger, they do not queue presses.
-        let mut ui = Ui::new();
-        ui.push(Press::RightTrigger, 0);
-        ui.push(Press::RightTrigger, 10);
-        assert_eq!(ui.pulses.len(), 1);
-        assert_eq!(ui.pulses[0].start_us, 10);
+    fn wheel_scroll_decodes_notches_inversion_and_trigger_pulses() {
+        let pack_wparam =
+            |notches: i16, low_flags: usize| (usize::from(notches as u16) << 16) | low_flags;
+        assert_eq!(decode_wheel_scroll(pack_wparam(120, 0), false), 120);
+        assert_eq!(decode_wheel_scroll(pack_wparam(-120, 0), false), -120);
+        assert_eq!(decode_wheel_scroll(pack_wparam(120, 0x0001), false), 120);
+        assert_eq!(decode_wheel_scroll(pack_wparam(360, 0), false), 360);
+        assert_eq!(decode_wheel_scroll(pack_wparam(-30, 0), false), -30);
+        assert_eq!(decode_wheel_scroll(pack_wparam(120, 0), true), -120);
+        assert_eq!(decode_wheel_scroll(pack_wparam(-240, 0), true), 240);
+
+        assert_eq!(scroll_to_zoom_trigger(120), Some(Press::RightTrigger));
+        assert_eq!(scroll_to_zoom_trigger(30), Some(Press::RightTrigger));
+        assert_eq!(scroll_to_zoom_trigger(-120), Some(Press::LeftTrigger));
+        assert_eq!(scroll_to_zoom_trigger(0), None);
+        // Several notches in one message are still one press each way.
+        assert_eq!(scroll_to_zoom_trigger(360), Some(Press::RightTrigger));
+        assert_eq!(scroll_to_zoom_trigger(-240), Some(Press::LeftTrigger));
+
+        let mut state = Ui::new();
+        state.push(Press::RightTrigger, 100);
+        state.push(Press::RightTrigger, 250);
+        assert_eq!(state.pulses.len(), 1);
+        assert_eq!(state.pulses[0].start_us, 250);
+
+        // From the very start of the clock, too: the second push restarts the pulse.
+        let mut early = Ui::new();
+        early.push(Press::RightTrigger, 0);
+        early.push(Press::RightTrigger, 10);
+        assert_eq!(early.pulses.len(), 1);
+        assert_eq!(early.pulses[0].start_us, 10);
     }
 
     #[test]
     fn a_short_press_is_no_drag() {
-        let mut ui = Ui::new();
-        ui.lmb = Some(Held {
+        let mut state = Ui::new();
+        state.lmb = Some(Held {
             origin: (100, 100),
             last: (100, 100),
             last_norm: [0.5, 0.5],
             dragged: false,
         });
-        assert_eq!(ui.moved(102, 102, [0.5, 0.5]), None);
-        assert!(!ui.lmb.unwrap().dragged);
+        assert_eq!(state.moved(102, 102, [0.5, 0.5]), None);
+        assert!(!state.lmb.unwrap().dragged);
     }
 
     #[test]
     fn a_long_move_drags_from_the_origin_then_steps() {
-        let mut ui = Ui::new();
-        ui.lmb = Some(Held {
+        let mut state = Ui::new();
+        state.lmb = Some(Held {
             origin: (100, 100),
             last: (100, 100),
             last_norm: [0.1, 0.1],
             dragged: false,
         });
-        assert_eq!(ui.moved(105, 100, [0.2, 0.1]), Some((5, 0, [0.1, 0.1])));
-        assert_eq!(ui.moved(107, 103, [0.3, 0.2]), Some((2, 3, [0.2, 0.1])));
+        assert_eq!(state.moved(105, 100, [0.2, 0.1]), Some((5, 0, [0.1, 0.1])));
+        assert_eq!(state.moved(107, 103, [0.3, 0.2]), Some((2, 3, [0.2, 0.1])));
     }
 
     #[test]
@@ -1202,24 +1334,23 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_drag_accumulates_across_reports_and_clamps_to_safe_viewport() {
-        let mut slot = None;
-        accumulate_touchpad_drag(&mut slot, 0.1, -0.05);
-        accumulate_touchpad_drag(&mut slot, 0.15, -0.05);
-        let step = slot.expect("drag queued");
-        assert_eq!(step.prev_norm, [0.5, 0.5]);
-        assert!((step.cur_norm[0] - 0.75).abs() < 1e-5);
-        assert!((step.cur_norm[1] - 0.40).abs() < 1e-5);
-        assert_eq!(step.dx_px, 320);
-        assert_eq!(step.dy_px, -128);
+    fn touchpad_pan_merges_steps_clamps_bounds_and_ignores_invalid() {
+        let mut pending = None;
+        merge_touchpad_pan(&mut pending, 0.1, -0.05);
+        merge_touchpad_pan(&mut pending, 0.15, -0.05);
+        let merged = pending.expect("pan step stored");
+        assert_eq!(merged.prev_norm, [0.5, 0.5]);
+        assert!((merged.cur_norm[0] - 0.75).abs() < 1e-5);
+        assert!((merged.cur_norm[1] - 0.40).abs() < 1e-5);
+        assert_eq!(merged.dx_px, 320);
+        assert_eq!(merged.dy_px, -128);
 
-        // Extreme drags clamp inside clamp_drag_ray_pair's safe viewport bounds.
-        accumulate_touchpad_drag(&mut slot, 5.0, -5.0);
-        let clamped = slot.unwrap();
-        assert_eq!(clamped.cur_norm, [0.95, 0.15]);
+        merge_touchpad_pan(&mut pending, 4.0, -4.0);
+        let clamped = pending.expect("clamped pan");
+        assert_eq!(clamped.cur_norm, [0.95_f32, 0.15_f32]);
 
-        // Non-finite or zero deltas are ignored.
-        accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
-        assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+        merge_touchpad_pan(&mut pending, f32::NAN, 0.1);
+        merge_touchpad_pan(&mut pending, 0.0, 0.0);
+        assert_eq!(pending.unwrap().cur_norm, [0.95, 0.15]);
     }
 }

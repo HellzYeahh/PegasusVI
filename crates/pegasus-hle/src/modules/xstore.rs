@@ -66,7 +66,7 @@ static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
 
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
-    tracing::debug!(what, "store call: offline");
+    tracing::debug!(op = what, "xstore query rejected offline");
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
 }
 /// The result functions of calls that failed: their status.
@@ -150,7 +150,7 @@ extern "system" fn license_for_durables_async(
 ) -> HRESULT {
     tracing::debug!(
         store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
+        "xstore durable entitlement absent"
     );
     license_for(false, block)
 }

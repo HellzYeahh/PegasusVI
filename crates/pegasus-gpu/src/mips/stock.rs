@@ -1,0 +1,392 @@
+//! The store of finished mip textures, by content.
+//!
+//! A mip texture is named by what its bytes are: the hash of its mip file's
+//! path (file record +36), the texinfo's index in that file, and the first
+//! title level it holds. Not by the file index or texinfo address, which
+//! are reused after an unregister, nor by the texture key alone, which two
+//! files may share. The name ignores how the bytes were read (whole or in
+//! place, shifted or not): the detiling undoes that, so the texels on the
+//! card are the same. `PEGASUS_KEPT_CHECK` tests that assumption.
+//!
+//! A texture enters when a change that read it finishes with every piece
+//! filled (its reads plus card copies from a texture that was whole too).
+//! Its users are the handles showing it and the open changes that took it.
+//! When the last user goes, a texture the host made is kept instead of
+//! retired. Opening a change asks the store first: a hit takes that texture
+//! with no read, no detiling and no copy, and finishes in its turn.
+//!
+//! Showing a found texture is safe: it was entered only after the change
+//! that filled it queued all of its writes, under the queue's lock, ahead
+//! of its own swap; the found change's swap is queued later still.
+//!
+//! **Ceiling.** Kept textures are a cache inside the card's budget
+//! (`crate::cardmem`). Far below the target nothing is dropped. Near it the
+//! oldest kept textures are dropped until the host texture heaps' free
+//! space covers `use + reserve - target`; with no budget reported nothing is
+//! kept at all. Free heap space is the measure, not the system's figure,
+//! because a dropped texture's memory goes back to its heap and the heap
+//! stays: judged by the system's figure alone, a driven run with a 15 GB
+//! limit emptied 3.4 GB of kept textures in six seconds with no change in
+//! use. Bytes just dropped count as free until their textures can be gone.
+//! Nothing with a user is ever dropped, and the title's pool count never
+//! includes a kept texture.
+
+use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+use super::RangeKind;
+use super::detile::Piece;
+use super::report::{Doubt, Tally, doubt, tally};
+use super::with_layer;
+use crate::{
+    cardmem,
+    texevents::{LevelShape, RegistryTexture},
+};
+
+/// A texture's content name.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
+pub(super) struct Name {
+    pub(super) path: u32,
+    pub(super) index: u32,
+    pub(super) first: u32,
+}
+
+/// Under the check: a hash of each piece's detiled bytes, with the kind of
+/// read and `shifted` of the handle that brought it.
+pub(super) type Hashes = BTreeMap<Piece, (u64, RangeKind, bool)>;
+
+/// Frames after a drop before its bytes count as the allocator's free space:
+/// slots may keep the texture for `crate::texevents`' two frames of linger,
+/// and its memory goes once the submissions running at the drop end
+/// (`crate::host::retire`).
+const SETTLE_FRAMES: u64 = 3;
+
+pub(super) struct Item {
+    texture: Arc<RegistryTexture>,
+    /// The description it was made for; a lookup with another misses.
+    desc_key: [u32; 14],
+    /// Handles showing it plus open changes that took it; 0 means kept.
+    user_count: u32,
+    /// Kept: its place in [`Stock::kept`] and its size.
+    kept_at: u64,
+    size: u64,
+    fill_hashes: Option<Arc<Hashes>>,
+}
+
+/// Bytes dropped that the system may still be counting.
+struct Going {
+    submitted: u64,
+    frame: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Stock {
+    pub(super) named: HashMap<Name, Item>,
+    /// Kept textures, oldest keep first.
+    pub(super) idle: BTreeMap<u64, Name>,
+    clock: u64,
+    pub(super) idle_bytes: u64,
+    going: VecDeque<Going>,
+    /// The frame of the last look at the card, and the ceiling it set (0
+    /// without a budget).
+    looked_at: Option<u64>,
+    ceiling: u64,
+}
+
+#[cfg(test)]
+impl Item {
+    pub(super) fn users(&self) -> u32 {
+        self.user_count
+    }
+}
+
+impl Stock {
+    /// `content`'s texture for a change of a handle described by `wanted`,
+    /// with its hashes; the change becomes a user. None on a miss (counted).
+    pub(super) fn take_user(
+        &mut self,
+        content: Name,
+        wanted: &[u32; 14],
+        texinfo: usize,
+    ) -> Option<(Arc<RegistryTexture>, Option<Arc<Hashes>>)> {
+        let Some(entry) = self.named.get_mut(&content) else {
+            tally(Tally::NotFound, 1);
+            return None;
+        };
+        if entry.desc_key != *wanted {
+            let theirs = entry.desc_key;
+            doubt(Doubt::KeptOtherDesc, || {
+                format!(
+                    "{content:?} (texinfo {texinfo:#x}) wanted as {wanted:x?} but stored as {theirs:x?}"
+                )
+            });
+            tally(Tally::NotFound, 1);
+            return None;
+        }
+        if entry.texture.refused_memory() {
+            tally(Tally::NotFound, 1);
+            return None;
+        }
+        if entry.user_count > 0 {
+            tally(Tally::FromShown, 1);
+        } else {
+            self.idle.remove(&entry.kept_at);
+            self.idle_bytes = self.idle_bytes.saturating_sub(entry.size);
+            tally(Tally::FromKept, 1);
+        }
+        entry.user_count += 1;
+        Some((entry.texture.clone(), entry.fill_hashes.clone()))
+    }
+
+    /// `texture`, a finished texture of `content` that a handle now shows,
+    /// read by its own change: indexed with that handle as user. Not when a
+    /// texture of the name has users already (read again while another was
+    /// on its way): then it is shown but left out. A kept one of the name
+    /// gives way to it.
+    pub(super) fn index(
+        &mut self,
+        content: Name,
+        desc_key: [u32; 14],
+        texture: &Arc<RegistryTexture>,
+        fill_hashes: Option<Arc<Hashes>>,
+    ) -> bool {
+        if let Some(old) = self.named.get(&content) {
+            if old.user_count != 0 {
+                tally(Tally::NotIndexed, 1);
+                return false;
+            }
+            self.idle.remove(&old.kept_at);
+            self.idle_bytes = self.idle_bytes.saturating_sub(old.size);
+            tally(Tally::Superseded, 1);
+        }
+        let entry = Item {
+            texture: Arc::clone(texture),
+            desc_key,
+            user_count: 1,
+            kept_at: 0,
+            size: 0,
+            fill_hashes,
+        };
+        self.named.insert(content, entry);
+        true
+    }
+
+    /// A user of `name`'s texture `hosted` is gone. The last one turns it
+    /// into a kept texture if the host made it, or removes it.
+    pub(super) fn drop_user(&mut self, name: Name, hosted: &Arc<RegistryTexture>) {
+        let Some(entry) = self.named.get_mut(&name) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.texture, hosted) {
+            return;
+        }
+        entry.user_count = entry.user_count.saturating_sub(1);
+        if entry.user_count != 0 {
+            return;
+        }
+        match entry.texture.bytes() {
+            None => {
+                drop(self.named.remove(&name));
+            }
+            Some(size) => {
+                self.clock += 1;
+                entry.kept_at = self.clock;
+                entry.size = size;
+                self.idle.insert(self.clock, name);
+                self.idle_bytes += size;
+                tally(Tally::KeptNew, 1);
+                self.look();
+            }
+        }
+    }
+
+    /// Drops kept textures, oldest first, until the host texture heaps have
+    /// the free space the card's budget asks for. The card is asked once a
+    /// frame; the ceiling holds at every keep, as one frame can release many.
+    fn look(&mut self) {
+        if self.idle.first_key_value().is_none() {
+            return;
+        }
+        let frame = crate::frame::frame_index();
+        if self.looked_at == Some(frame) {
+            self.shrink_to_ceiling(frame);
+            return;
+        }
+        self.looked_at = Some(frame);
+        let done = crate::host::finished_through();
+        self.going
+            .retain(|g| done < g.submitted || frame < g.frame + SETTLE_FRAMES);
+        let Some(card) = crate::cardmem::figures() else {
+            doubt(Doubt::KeptNoBudget, || {
+                "no memory budget reported for the card; keeping nothing".to_owned()
+            });
+            self.ceiling = 0;
+            self.shrink_to_ceiling(frame);
+            return;
+        };
+        self.ceiling = ceiling(card.working_ceiling(), cap_from_env());
+        self.shrink_to_ceiling(frame);
+        let still_counted: u64 = self.going.iter().map(|g| g.bytes).sum();
+        let wanted = card
+            .in_use
+            .saturating_add(card.heap_headroom())
+            .saturating_sub(card.working_ceiling());
+        let Some([heap_size, heap_used]) = (wanted != 0).then(crate::texheap::pool_bytes).flatten()
+        else {
+            return;
+        };
+        let mut free = heap_size.saturating_sub(heap_used) + still_counted;
+        while free < wanted {
+            match self.evict_oldest(frame) {
+                Some(bytes) => free += bytes,
+                None => break,
+            }
+        }
+    }
+
+    fn shrink_to_ceiling(&mut self, frame: u64) {
+        while self.ceiling == 0 || self.idle_bytes > self.ceiling {
+            let Some(_) = self.evict_oldest(frame) else {
+                return;
+            };
+        }
+    }
+
+    /// The oldest kept texture leaves; its size, or none when nothing is kept.
+    fn evict_oldest(&mut self, now: u64) -> Option<u64> {
+        let name = self.idle.pop_first()?.1;
+        let entry = self.named.remove(&name)?;
+        let bytes = entry.size;
+        self.idle_bytes = self.idle_bytes.saturating_sub(bytes);
+        self.going.push_back(Going {
+            submitted: crate::host::started_through(),
+            frame: now,
+            bytes,
+        });
+        tally(Tally::DroppedKept, 1);
+        tally(Tally::DroppedBytes, bytes);
+        cardmem::add(cardmem::KEPT_DROPPED, 1);
+        cardmem::add(cardmem::KEPT_DROPPED_BYTES, bytes);
+        bytes.into()
+    }
+}
+
+/// Most bytes kept: the launch's explicit cap if given, else a 24th of the
+/// card's target, no less than 128 MiB and no more than 512 MiB.
+pub(super) fn ceiling(target: u64, cap: Option<u64>) -> u64 {
+    match cap {
+        Some(bytes) => bytes,
+        None => (target / 24).clamp(128 << 20, 512 << 20),
+    }
+}
+
+/// `PEGASUS_KEPT_MIPS_MB=<n>`, read once.
+fn cap_from_env() -> Option<u64> {
+    static READ_ONCE: OnceLock<Option<u64>> = OnceLock::new();
+    *READ_ONCE.get_or_init(|| {
+        let value = pegasus_core::env::var("PEGASUS_KEPT_MIPS_MB").ok();
+        let cap = parse_cap(value.as_deref());
+        if let Some(limit) = cap {
+            tracing::info!(
+                mb = limit >> 20,
+                "kept mip levels: capped at this size (PEGASUS_KEPT_MIPS_MB)"
+            );
+        }
+        cap
+    })
+}
+
+/// Mebibytes as bytes, at most 2^40; anything not a number is no cap.
+pub(super) fn parse_cap(text: Option<&str>) -> Option<u64> {
+    let megabytes = text?.trim().parse::<u64>().ok()?;
+    Some(megabytes.min(1 << 20) << 20)
+}
+
+/// Bytes of kept textures (for `crate::hostmem`'s line).
+pub(crate) fn store_idle_bytes() -> u64 {
+    with_layer(|layer| layer.store.idle_bytes)
+}
+
+/// The store looks at the card once per submission (`Host::mips_send`).
+pub(crate) fn store_check() {
+    with_layer(|layer| layer.store.look());
+}
+
+/// (kept textures, their bytes, all stored textures).
+#[cfg(feature = "diagnostics")]
+pub(super) fn census() -> (usize, u64, usize) {
+    with_layer(|layer| {
+        (
+            layer.store.idle.len(),
+            layer.store.idle_bytes,
+            layer.store.named.len(),
+        )
+    })
+}
+
+/// `PEGASUS_KEPT_CHECK=1` in a diagnostics build, read once: a change the
+/// store answered is read and detiled anyway, and each piece's hash is
+/// compared with what filled the stored texture (hashes made at the fill
+/// and carried through the card copies of kept levels). The stored texture
+/// is shown regardless.
+pub(super) fn kept_check() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            pegasus_core::env::var_os("PEGASUS_KEPT_CHECK").is_some_and(|v| v == "1")
+        })
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// A read made only for the check: the stored texture, what filled it, and
+/// what the read would have brought.
+pub(super) struct Check {
+    pub(super) name: Name,
+    pub(super) key: [u32; 14],
+    pub(super) kind: RangeKind,
+    pub(super) was_shifted: bool,
+    pub(super) first: u32,
+    pub(super) levels: (u32, u32),
+    pub(super) form: Arc<LevelShape>,
+    pub(super) texture: Arc<RegistryTexture>,
+    pub(super) expected: Option<Arc<Hashes>>,
+}
+
+/// Differences logged in detail; the rest are only counted.
+const LOGGED_DIFFERENCES: u64 = 8;
+static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Compares the hashes a check read produced with those of the stored
+/// texture's fill.
+pub(super) fn compare(probe: &Check, handle: u64, got: &[(Piece, u64)]) {
+    for &((level, slice), hash) in got {
+        let known = probe.expected.as_ref().and_then(|e| e.get(&(level, slice)));
+        let Some(&(want, filled_kind, filled_shifted)) = known else {
+            tally(Tally::Uncompared, 1);
+            continue;
+        };
+        tally(Tally::PiecesCompared, 1);
+        if want == hash {
+            continue;
+        }
+        tally(Tally::Different, 1);
+        let describe = || {
+            format!(
+                "{:?}: level {level}, slice {slice} as read by handle {handle:#x} ({:?}, shifted {}) is not what \
+                 filled the stored texture (a {filled_kind:?} read, shifted {filled_shifted})",
+                probe.name, probe.kind, probe.was_shifted
+            )
+        };
+        if MISMATCHES.fetch_add(1, Relaxed) < LOGGED_DIFFERENCES {
+            tracing::debug!("kept mip textures: check mismatch: {}", describe());
+        }
+        doubt(Doubt::KeptDifferent, describe);
+    }
+}

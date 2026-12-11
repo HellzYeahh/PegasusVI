@@ -51,7 +51,7 @@ struct Application {
 struct Setting {
     version: u32,
     name: Unicode,
-    id: u32,
+    setting_id: u32,
     kind: u32,
     location: u32,
     is_current_predefined: u32,
@@ -83,7 +83,7 @@ fn zeroed<T>() -> Box<T> {
 }
 
 pub fn bytes_of(mb: u32) -> u32 {
-    mb << 20
+    mb.wrapping_shl(20)
 }
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
@@ -112,7 +112,7 @@ pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
 type Session = *mut c_void;
 type Handle = *mut c_void;
 
-struct Api {
+struct DrsVtable {
     create_session: unsafe extern "C" fn(*mut Session) -> i32,
     destroy_session: unsafe extern "C" fn(Session) -> i32,
     load_settings: unsafe extern "C" fn(Session) -> i32,
@@ -121,21 +121,22 @@ struct Api {
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
-    find_application: unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
+    find_application:
+        unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
     set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
     get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
 }
 
-impl Api {
-    fn load() -> Result<Self> {
+impl DrsVtable {
+    fn resolve() -> Result<Self> {
         use windows_sys::Win32::System::LibraryLoader::{
             GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
         };
-        let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+        let dll_wide: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
         let module = unsafe {
             LoadLibraryExW(
-                name.as_ptr(),
+                dll_wide.as_ptr(),
                 std::ptr::null_mut(),
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
@@ -143,57 +144,100 @@ impl Api {
         if module.is_null() {
             bail!("nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do");
         }
-        let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
+        let raw_query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
             .context("nvapi64.dll has no nvapi_QueryInterface")?;
-        let query: unsafe extern "C" fn(u32) -> *mut c_void = unsafe { std::mem::transmute(query) };
-        let get = |id: u32, what: &str| -> Result<*mut c_void> {
-            let f = unsafe { query(id) };
-            if f.is_null() {
-                bail!("this NVIDIA driver does not give {what}")
+        let query_iface: unsafe extern "C" fn(u32) -> *mut c_void =
+            unsafe { std::mem::transmute(raw_query) };
+        // Labels drop the common "NvAPI_" prefix; the error message puts it back.
+        let fetch = |iface_id: u32, label: &str| -> Result<*mut c_void> {
+            let ptr = unsafe { query_iface(iface_id) };
+            if ptr.is_null() {
+                bail!("this NVIDIA driver does not give NvAPI_{label}")
             } else {
-                Ok(f)
+                Ok(ptr)
             }
         };
-        let initialize = get(0x0150_E828, "NvAPI_Initialize")?;
-        let status =
-            unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
+        let init_ptr = fetch(0x0150_E828, "Initialize")?;
+        let status = unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(init_ptr)()
+        };
         if status != OK {
             bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
         }
-        unsafe {
-            Ok(Self {
-                create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
-                destroy_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xDAD9_CFF8, "NvAPI_DRS_DestroySession")?),
-                load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
-                save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
-                find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
-                create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
-                delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
-                find_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32>(get(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName")?),
-                set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32>(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
-                get_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32>(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
-                get_profile_info: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32>(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
-            })
-        }
+        let vtable = unsafe {
+            Self {
+                create_session: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut Session) -> i32,
+                >(fetch(0x0694_D52E, "DRS_CreateSession")?),
+                destroy_session: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(fetch(0xDAD9_CFF8, "DRS_DestroySession")?),
+                load_settings: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(fetch(0x375D_BD6B, "DRS_LoadSettings")?),
+                save_settings: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(fetch(0xFCBC_7E14, "DRS_SaveSettings")?),
+                find_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
+                >(fetch(0x7E4A_9A0B, "DRS_FindProfileByName")?),
+                create_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
+                >(fetch(0xCC17_6068, "DRS_CreateProfile")?),
+                delete_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle) -> i32,
+                >(fetch(0x1709_3206, "DRS_DeleteProfile")?),
+                create_application: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
+                >(fetch(0x4347_A9DE, "DRS_CreateApplication")?),
+                find_application: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
+                >(fetch(
+                    0xEEE5_66B2,
+                    "DRS_FindApplicationByName",
+                )?),
+                set_setting: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
+                >(fetch(0x577D_D202, "DRS_SetSetting")?),
+                get_setting: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
+                >(fetch(0x73BF_8338, "DRS_GetSetting")?),
+                get_profile_info: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
+                >(fetch(0x61CD_6FD6, "DRS_GetProfileInfo")?),
+            }
+        };
+        Ok(vtable)
     }
 }
 
 struct Drs {
-    api: Api,
+    vt: DrsVtable,
     session: Session,
 }
 
 impl Drs {
     fn open() -> Result<Self> {
-        let api = Api::load()?;
+        let vt = DrsVtable::resolve()?;
         let mut session: Session = std::ptr::null_mut();
-        let status = unsafe { (api.create_session)(&mut session) };
+        let status = unsafe { (vt.create_session)(&mut session) };
         if status != OK {
             bail!("NvAPI_DRS_CreateSession failed ({status})");
         }
-        let drs = Self { api, session };
-        let status = unsafe { (drs.api.load_settings)(drs.session) };
+        let drs = Self { vt, session };
+        let status = unsafe { (drs.vt.load_settings)(drs.session) };
         if status != OK {
             bail!("NvAPI_DRS_LoadSettings failed ({status})");
         }
@@ -203,7 +247,7 @@ impl Drs {
     fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
         let name = unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
-        match unsafe { (self.api.find_profile)(self.session, name.as_ptr(), &mut handle) } {
+        match unsafe { (self.vt.find_profile)(self.session, name.as_ptr(), &mut handle) } {
             OK => Ok(Some(handle)),
             PROFILE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindProfileByName failed ({status})"),
@@ -215,7 +259,10 @@ impl Drs {
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
-        match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
+        let app_status = unsafe {
+            (self.vt.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app)
+        };
+        match app_status {
             OK => Ok(Some((handle, self.profile_name(handle)?))),
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
@@ -225,7 +272,7 @@ impl Drs {
     fn profile_name(&self, handle: Handle) -> Result<String> {
         let mut info = zeroed::<Profile>();
         info.version = version::<Profile>(1);
-        let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
+        let status = unsafe { (self.vt.get_profile_info)(self.session, handle, &mut *info) };
         if status != OK {
             bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
         }
@@ -235,9 +282,10 @@ impl Drs {
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        match unsafe {
-            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
-        } {
+        let rc = unsafe {
+            (self.vt.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
+        };
+        match rc {
             OK => Ok(Some(u32::from_le_bytes(
                 setting.current[..4].try_into().expect("4 bytes"),
             ))),
@@ -249,10 +297,10 @@ impl Drs {
     fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        setting.id = SHADER_HEAP_SETTING;
+        setting.setting_id = SHADER_HEAP_SETTING;
         setting.kind = 0; // NVDRS_DWORD_TYPE
         setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
-        let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
+        let status = unsafe { (self.vt.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
             bail!("NvAPI_DRS_SetSetting failed ({status})");
         }
@@ -264,7 +312,7 @@ impl Drs {
         profile.version = version::<Profile>(1);
         profile.name = *unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
-        let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
+        let status = unsafe { (self.vt.create_profile)(self.session, &mut *profile, &mut handle) };
         if status != OK {
             bail!("NvAPI_DRS_CreateProfile failed ({status})");
         }
@@ -276,7 +324,7 @@ impl Drs {
         app.version = version::<Application>(1);
         app.app_name = *unicode(exe);
         app.friendly_name = *unicode(exe);
-        let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
+        let status = unsafe { (self.vt.create_application)(self.session, profile, &mut *app) };
         if status != OK {
             bail!("NvAPI_DRS_CreateApplication({exe}) failed ({status})");
         }
@@ -284,7 +332,7 @@ impl Drs {
     }
 
     fn delete_profile(&self, profile: Handle) -> Result<()> {
-        let status = unsafe { (self.api.delete_profile)(self.session, profile) };
+        let status = unsafe { (self.vt.delete_profile)(self.session, profile) };
         if status != OK {
             bail!("NvAPI_DRS_DeleteProfile failed ({status})");
         }
@@ -292,7 +340,7 @@ impl Drs {
     }
 
     fn save(&self) -> Result<()> {
-        match unsafe { (self.api.save_settings)(self.session) } {
+        match unsafe { (self.vt.save_settings)(self.session) } {
             OK => Ok(()),
             INVALID_USER_PRIVILEGE => {
                 bail!(
@@ -306,12 +354,12 @@ impl Drs {
 
 impl Drop for Drs {
     fn drop(&mut self) {
-        unsafe { (self.api.destroy_session)(self.session) };
+        unsafe { (self.vt.destroy_session)(self.session) };
     }
 }
 
-fn describe(value: Option<u32>) -> String {
-    match value {
+fn describe(bytes_opt: Option<u32>) -> String {
+    match bytes_opt {
         Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
@@ -384,9 +432,7 @@ pub fn remove() -> Result<()> {
         Some(handle) => {
             drs.delete_profile(handle)?;
             drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            println!("removed the profile \"{PROFILE}\"; the driver's own settings apply again");
         }
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }

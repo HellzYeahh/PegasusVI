@@ -1,162 +1,206 @@
-//! The title's views of its physical pages, as the runtime maps them
-//! (`pegasus_hle` xmem: each allocation of physical pages a section, each
-//! mapping a view of consecutive pages of it): which title memory views
-//! show now ([`shown`], what makes it readable in place), and which other
-//! addresses show the same bytes ([`aliases_of_block`], for the write
-//! guards).
+//! Where the runtime maps the title's physical pages. In `pegasus_hle`'s
+//! xmem every allocation of physical pages is a section, and every mapping
+//! is a view of consecutive pages of one section. This module keeps those
+//! views to answer two questions: is a range of title memory shown by views
+//! right now ([`shown`]; that is what makes it readable in place), and at
+//! which other addresses do the same bytes show ([`aliases_of_block`] and
+//! [`aliases_of_range`], for the write guards).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-struct Views {
-    /// By address: bytes, the section's handle, the offset in it.
-    views: BTreeMap<usize, (usize, usize, u64)>,
-    /// By section bytes, one 64 KiB block at a time (section, offset): the
-    /// addresses of the views' blocks that show them. The title maps the
-    /// same physical pages at more than one address (Bink's video planes:
-    /// once for the GPU, once 0x600000000 lower for its decoder), and the
-    /// write guards must guard every address a block shows at
-    /// ([`aliases_of_block`]).
-    by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
+/// One view: its length in bytes, and where it starts in which section.
+#[derive(Clone, Copy)]
+struct Mapping {
+    bytes: usize,
+    section: usize,
+    offset: u64,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+/// The size the write guards work in, and so the unit of the alias index.
+const BLOCK: usize = 64 << 10;
 
-/// The unit of [`Views::by_bytes`]: the write guards' block.
-const ALIAS_BLOCK: usize = 64 << 10;
+/// A block of a section: the section's handle and the block's offset in it.
+type SectionBlock = (usize, u64);
 
-impl Views {
-    /// Adds (or, with `add` false, removes) the blocks of the view at `at`
-    /// to [`Views::by_bytes`]. Views not aligned to blocks are left out.
-    fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64), add: bool) {
-        if at % ALIAS_BLOCK != 0 || offset % ALIAS_BLOCK as u64 != 0 {
+struct ViewMap {
+    /// The views, by start address.
+    by_address: BTreeMap<usize, Mapping>,
+    /// For each block of section bytes that views show, every address
+    /// (block start) it shows at. The title maps some physical pages at
+    /// more than one address (Bink's video planes: once for the GPU and
+    /// once 0x600000000 lower for its decoder), and the write guards must
+    /// guard all of them.
+    shown_at: BTreeMap<SectionBlock, BTreeSet<usize>>,
+}
+
+static MAP: Mutex<ViewMap> = Mutex::new(ViewMap {
+    by_address: BTreeMap::new(),
+    shown_at: BTreeMap::new(),
+});
+
+fn locked() -> MutexGuard<'static, ViewMap> {
+    MAP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl ViewMap {
+    /// The view that holds `address`, with its start.
+    fn holding(&self, address: usize) -> Option<(usize, Mapping)> {
+        let (&start, &mapping) = self.by_address.range(..=address).next_back()?;
+        (address < start + mapping.bytes).then_some((start, mapping))
+    }
+
+    /// Records or forgets in [`ViewMap::shown_at`] each block of the view
+    /// `mapping` at `start`. Views whose address or offset is not on a block
+    /// are not indexed, and a part block at the end is not either.
+    fn reindex(&mut self, start: usize, mapping: Mapping, record: bool) {
+        if start % BLOCK != 0 || mapping.offset % BLOCK as u64 != 0 {
             return;
         }
-        for i in 0..len / ALIAS_BLOCK {
-            let key = (section, offset + (i * ALIAS_BLOCK) as u64);
-            let address = at + i * ALIAS_BLOCK;
-            if add {
-                self.by_bytes.entry(key).or_default().insert(address);
-            } else if let Some(set) = self.by_bytes.get_mut(&key) {
-                set.remove(&address);
-                if set.is_empty() {
-                    self.by_bytes.remove(&key);
+        for k in 0..mapping.bytes / BLOCK {
+            let address = start + k * BLOCK;
+            let bytes = (mapping.section, mapping.offset + (k * BLOCK) as u64);
+            if record {
+                self.shown_at.entry(bytes).or_default().insert(address);
+                continue;
+            }
+            if let Some(addresses) = self.shown_at.get_mut(&bytes) {
+                addresses.remove(&address);
+                if addresses.is_empty() {
+                    self.shown_at.remove(&bytes);
                 }
+            }
+        }
+    }
+
+    /// `mapping` now shows at `start`, replacing whatever view started
+    /// there.
+    fn place(&mut self, start: usize, mapping: Mapping) {
+        if let Some(replaced) = self.by_address.insert(start, mapping) {
+            self.reindex(start, replaced, false);
+        }
+        self.reindex(start, mapping, true);
+    }
+
+    /// The addresses showing the bytes that the block at `block` shows,
+    /// within the view `(start, mapping)` holding it.
+    fn same_bytes(
+        &self,
+        block: usize,
+        (start, mapping): (usize, Mapping),
+    ) -> Option<&BTreeSet<usize>> {
+        let offset = mapping.offset + (block - start) as u64;
+        self.shown_at.get(&(mapping.section, offset))
+    }
+}
+
+/// The other addresses (block starts) at which the bytes of the block at
+/// `block_start` show, if a view holds that block.
+pub(crate) fn aliases_of_block(block_start: usize) -> Vec<usize> {
+    let map = locked();
+    let Some(view) = map.holding(block_start) else {
+        return Vec::new();
+    };
+    match map.same_bytes(block_start, view) {
+        Some(addresses) => addresses
+            .iter()
+            .copied()
+            .filter(|&a| a != block_start)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// For each block of `[at, at + len)`, from the block `at` lies in: hands
+/// `visit` the other addresses showing its bytes, as [`aliases_of_block`]
+/// gives them, when there are fewer than `limit` of them (otherwise
+/// none). The views are looked at once for the whole range: a view's blocks
+/// follow one another, so the view is looked up again only once a block
+/// lies past it. `visit` runs with the map locked.
+pub(crate) fn aliases_of_range(at: usize, len: usize, limit: usize, mut visit: impl FnMut(usize)) {
+    let map = locked();
+    let first_block = at / BLOCK;
+    let past_last = at.saturating_add(len).div_ceil(BLOCK);
+    let mut current: Option<(usize, Mapping)> = None;
+    for block in (first_block..past_last).map(|k| k * BLOCK) {
+        let still_inside =
+            current.is_some_and(|(start, m)| start <= block && block < start + m.bytes);
+        if !still_inside {
+            current = map.holding(block);
+        }
+        let Some(addresses) = current.and_then(|view| map.same_bytes(block, view)) else {
+            continue;
+        };
+        let others = addresses.len() - usize::from(addresses.contains(&block));
+        if others >= limit {
+            continue;
+        }
+        for &other in addresses {
+            if other != block {
+                visit(other);
             }
         }
     }
 }
 
-/// The other addresses (block starts) whose views show the same section
-/// bytes as the block at `block` (a block start), if a view holds it.
-pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
-    let v = views();
-    let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
-    else {
-        return Vec::new();
+/// The runtime mapped `bytes` bytes from `start` as a view of `section`
+/// starting at `offset` in it. Called after
+/// [`crate::title_memory_remapped`] for the same range.
+pub fn title_view_mapped(start: usize, bytes: usize, section: usize, offset: u64) {
+    let mapping = Mapping {
+        bytes,
+        section,
+        offset,
     };
-    let key = (section, offset + (block - base) as u64);
-    v.by_bytes
-        .get(&key)
-        .map(|set| set.iter().copied().filter(|&a| a != block).collect())
-        .unwrap_or_default()
-}
-
-/// For each block of `[at, at + len)` (block starts, from the one `at`
-/// lies in): the other addresses that show its bytes, as
-/// [`aliases_of_block`] gives them, where they are fewer than `fewer_than`
-/// (else none). One look at the views for the whole range: a view's blocks
-/// follow one another, so the view a block lies in is looked up again only
-/// past the end of the last one.
-pub(crate) fn aliases_of_range(
-    at: usize,
-    len: usize,
-    fewer_than: usize,
-    mut each: impl FnMut(usize),
-) {
-    let v = views();
-    let first = at / ALIAS_BLOCK;
-    let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
-    // The view the last block lay in: its base and (bytes, section, offset).
-    let mut view: Option<(usize, (usize, usize, u64))> = None;
-    for block in (first..end).map(|b| b * ALIAS_BLOCK) {
-        if !view.is_some_and(|(base, w)| base <= block && base + w.0 > block) {
-            view = v
-                .views
-                .range(..=block)
-                .next_back()
-                .filter(|(b, w)| **b + w.0 > block)
-                .map(|(&b, &w)| (b, w));
-        }
-        let Some((base, (_, section, offset))) = view else {
-            continue;
-        };
-        let Some(set) = v.by_bytes.get(&(section, offset + (block - base) as u64)) else {
-            continue;
-        };
-        if set.len() - usize::from(set.contains(&block)) < fewer_than {
-            set.iter()
-                .copied()
-                .filter(|&a| a != block)
-                .for_each(&mut each);
-        }
-    }
-}
-
-fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The runtime mapped `[at, at + len)` as a view of `section` from
-/// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
-pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    {
-        let mut v = views();
-        if let Some(old) = v.views.insert(at, (len, section, offset)) {
-            v.index(at, old, false);
-        }
-        v.index(at, (len, section, offset), true);
-    }
-    // Writable from now on: guarded blocks at other addresses of these
-    // bytes are noted written (`crate::watch`; not under our lock, which
-    // the guards take after their own).
-    crate::watch::views_mapped(at, len);
+    locked().place(start, mapping);
+    // Writable from here on, so guarded blocks at other addresses of these
+    // bytes count as written (`crate::watch`). Called with our lock let go,
+    // since the guards take it after their own.
+    crate::watch::views_mapped(start, bytes);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
-/// the views that touch it are forgotten (the runtime tells again those it
-/// maps anew).
+/// every view touching it is forgotten. The runtime reports again the ones
+/// it maps anew.
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views();
-    if v.views.is_empty() {
+    let mut map = locked();
+    if map.by_address.is_empty() {
         return;
     }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        if let Some(view) = v.views.remove(&base) {
-            v.index(base, view, false);
+    let stop = at.saturating_add(len);
+    let mut starts: Vec<usize> = Vec::new();
+    if let Some((start, _)) = map.holding(at) {
+        starts.push(start);
+    }
+    starts.extend(
+        map.by_address
+            .range(at.saturating_add(1)..stop)
+            .map(|(&s, _)| s),
+    );
+    for start in starts {
+        if let Some(mapping) = map.by_address.remove(&start) {
+            map.reindex(start, mapping, false);
         }
     }
 }
 
-/// Whether views the runtime mapped show every byte of `[at, at + len)`
-/// now (`crate::safecopy::read`: what makes a step's source readable
-/// in place). Holds only while the caller excludes changes of the mapping
-/// over the range (`crate::watch::title_memory_reading_now`).
-pub(crate) fn shown(at: usize, len: usize) -> bool {
-    let v = views();
-    let end = at + len.max(1);
-    let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+/// Whether, right now, views the runtime mapped show all `bytes` bytes
+/// from `from` (at least one) with no gap (`crate::safecopy::read`: what makes a step's source
+/// readable in place). It stays true only while the caller keeps the
+/// mapping of the range from changing
+/// (`crate::watch::title_memory_reading_now`).
+pub(crate) fn shown(from: usize, bytes: usize) -> bool {
+    let map = locked();
+    let stop = from + bytes.max(1);
+    let Some((start, mapping)) = map.holding(from) else {
         return false;
     };
-    let mut reached = base + bytes;
-    while reached < end {
-        let Some(&(bytes, ..)) = v.views.get(&reached) else {
-            return false;
-        };
-        reached += bytes;
+    let mut covered = start + mapping.bytes;
+    while covered < stop {
+        match map.by_address.get(&covered) {
+            Some(next) => covered += next.bytes,
+            None => return false,
+        }
     }
     true
 }
@@ -165,115 +209,152 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
 mod tests {
     use super::*;
 
-    /// Maps `[at, at + len)` as a view of `section` from `offset`, as
-    /// [`title_memory_view`] does, without telling the write guards.
-    fn map(at: usize, len: usize, section: usize, offset: u64) {
-        let mut v = views();
-        if let Some(old) = v.views.insert(at, (len, section, offset)) {
-            v.index(at, old, false);
+    /// Does what [`title_view_mapped`] does, but leaves the write guards
+    /// out of it.
+    fn place_view(at: usize, len: usize, section: usize, offset: u64) {
+        let mapping = Mapping {
+            bytes: len,
+            section,
+            offset,
+        };
+        locked().place(at, mapping);
+    }
+
+    /// What [`aliases_of_range`] must give: each block's own answer.
+    fn block_by_block(at: usize, len: usize, fewer_than: usize) -> Vec<usize> {
+        let mut all = Vec::new();
+        for k in at / BLOCK..(at + len).div_ceil(BLOCK) {
+            let others = aliases_of_block(k * BLOCK);
+            if others.len() < fewer_than {
+                all.extend(others);
+            }
         }
-        v.index(at, (len, section, offset), true);
+        all
     }
 
-    /// What [`aliases_of_range`] gives, as the blocks' own answers would.
-    fn by_block(at: usize, len: usize, fewer_than: usize) -> Vec<usize> {
-        (at / ALIAS_BLOCK..(at + len).div_ceil(ALIAS_BLOCK))
-            .flat_map(|b| {
-                let aliases = aliases_of_block(b * ALIAS_BLOCK);
-                if aliases.len() < fewer_than {
-                    aliases
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect()
-    }
-
-    fn by_range(at: usize, len: usize, fewer_than: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        aliases_of_range(at, len, fewer_than, |a| out.push(a));
-        out
+    fn whole_range(at: usize, len: usize, fewer_than: usize) -> Vec<usize> {
+        let mut all = Vec::new();
+        aliases_of_range(at, len, fewer_than, |a| all.push(a));
+        all
     }
 
     #[test]
-    fn a_range_gives_what_its_blocks_give() {
-        let (section, base) = (0x5ec7_1001, 0x7400_0000_0000);
-        let b = ALIAS_BLOCK;
-        // Two views of 8 blocks, the second an alias of the first's last 4
-        // and 4 blocks of their own; a third view at an unaligned address;
-        // and a hole between the views.
-        map(base, 8 * b, section, 0);
-        map(base + 16 * b, 8 * b, section, 4 * b as u64);
-        map(base + 30 * b + 0x1000, 2 * b, section, 0);
-        // A block shown at 5 other addresses: listed under 6, not under 5.
-        for i in 0..5 {
-            map(base + (40 + i) * b, b, section, 2 * b as u64);
+    fn whole_range_matches_block_by_block() {
+        const SECTION: usize = 0x5ec7_1001;
+        const BASE: usize = 0x7400_0000_0000;
+        let (section, base) = (SECTION, BASE);
+        let b = BLOCK;
+        // Two views of 8 blocks, the second showing the first's last 4 and
+        // then 4 blocks of its own; a third view at an address off the
+        // blocks; and a gap between the views.
+        place_view(base, 8 * b, section, 0);
+        place_view(base + 16 * b, 8 * b, section, 4 * b as u64);
+        place_view(base + 30 * b + 0x1000, 2 * b, section, 0);
+        // One block shown at 5 other addresses: listed below 6, not below 5.
+        for k in 0..5 {
+            place_view(base + (40 + k) * b, b, section, 2 * b as u64);
         }
-        for (at, len) in [
-            (base, 8 * b),
-            (base + 16 * b, 8 * b),
-            (base + 4 * b + 0x10, 20 * b),
-            (base, 46 * b),
-            (base + 29 * b, 3 * b),
-        ] {
-            for fewer_than in [5, 6, 64] {
+        // Ranges as (first block, bytes past it, blocks).
+        let ranges = [(0, 0, 8), (16, 0, 8), (4, 0x10, 20), (0, 0, 46), (29, 0, 3)];
+        for (first, extra, blocks) in ranges {
+            let (start, bytes) = (base + first * b + extra, blocks * b);
+            for limit in [5, 6, 64] {
                 assert_eq!(
-                    by_range(at, len, fewer_than),
-                    by_block(at, len, fewer_than),
-                    "at {at:#x} len {len:#x} under {fewer_than}"
+                    whole_range(start, bytes, limit),
+                    block_by_block(start, bytes, limit),
+                    "from {start:#x}, {bytes:#x} bytes, below {limit}"
                 );
             }
         }
-        // The second view's first 4 blocks show the first view's last 4.
-        assert_eq!(
-            by_range(base + 16 * b, 4 * b, 64),
-            (4..8).map(|i| base + i * b).collect::<Vec<_>>()
-        );
+        // Blocks 0 to 3 of the second view show blocks 4 to 7 of the first.
+        let expected: Vec<usize> = (4..8).map(|k| base + k * b).collect();
+        assert_eq!(whole_range(base + 16 * b, 4 * b, 64), expected);
     }
 
     #[test]
-    fn a_range_no_view_holds_has_no_aliases() {
-        assert!(by_range(0x7500_0000_0000, 8 * ALIAS_BLOCK, 64).is_empty());
+    fn no_view_no_aliases() {
+        assert!(whole_range(0x7500_0000_0000, 8 * BLOCK, 64).is_empty());
     }
 
-    /// Not a check: how long the views of a frame reset take to look up, by
-    /// block and by range (`cargo test --release -p pegasus-gpu -- --ignored
-    /// --nocapture titleviews`). The shape measured in game: about 28,000
-    /// views, most of 5 to 33 or more blocks, most blocks shown at a few
-    /// other addresses.
+    /// Pinned against the code before the rewrite: what views show, what is
+    /// forgotten when memory is remapped, and a view mapped again at its
+    /// address.
+    #[test]
+    fn pinned_shown_gone_and_remapped() {
+        let section = 0x5ec7_1003;
+        let base = 0x7700_0000_0000usize;
+        let b = BLOCK;
+        place_view(base, 4 * b, section, 0);
+        place_view(base + 4 * b, 2 * b, section, 0x10_0000);
+        assert!(shown(base, 6 * b));
+        assert!(shown(base + b, 5 * b));
+        assert!(shown(base, 0));
+        assert!(!shown(base, 6 * b + 1));
+        assert!(!shown(base - 1, 2));
+        assert!(!shown(base + 6 * b, 1));
+        place_view(base + 10 * b, 2 * b, section, 0);
+        assert_eq!(aliases_of_block(base), vec![base + 10 * b]);
+        assert_eq!(aliases_of_block(base + b), vec![base + 11 * b]);
+        assert_eq!(aliases_of_block(base + 10 * b), vec![base]);
+        assert_eq!(aliases_of_block(base + 2 * b), Vec::<usize>::new());
+        // Gone: every view touching [3b, 5b), the second starting inside.
+        views_gone(base + 3 * b, 2 * b);
+        assert!(!shown(base, 1));
+        assert!(!shown(base + 4 * b, 1));
+        assert!(shown(base + 10 * b, 2 * b));
+        assert_eq!(aliases_of_block(base + 10 * b), Vec::<usize>::new());
+        // Mapped again at the same address: the old bytes are forgotten.
+        place_view(base, 2 * b, section, 0);
+        assert_eq!(aliases_of_block(base), vec![base + 10 * b]);
+        place_view(base, 2 * b, section, 8 * b as u64);
+        assert_eq!(aliases_of_block(base), Vec::<usize>::new());
+        assert_eq!(aliases_of_block(base + 10 * b), Vec::<usize>::new());
+        // A view at an unaligned offset shows its bytes but aliases nothing.
+        place_view(base + 20 * b, b, section, 0x1000);
+        place_view(base + 22 * b, b, section, 0x1000);
+        assert!(shown(base + 20 * b, b));
+        assert_eq!(aliases_of_block(base + 20 * b), Vec::<usize>::new());
+        views_gone(base, 32 * b);
+        assert!(!shown(base + 10 * b, 1));
+    }
+
+    /// Not a check: how long the views of a frame reset take to look up,
+    /// block by block and as whole ranges (`cargo test --release -p
+    /// pegasus-gpu -- --ignored --nocapture titleviews`). Shaped like a game
+    /// run: some 28,000 views, most of 5 to 33 or more blocks, most blocks
+    /// shown at a few other addresses.
     #[test]
     #[ignore]
-    fn time_a_frame_reset_of_views() {
-        let (section, base) = (0x5ec7_1002, 0x7600_0000_0000);
-        let b = ALIAS_BLOCK;
-        let (views_n, blocks, shown_at) = (28_000usize, 24usize, 4usize);
-        let mut ranges = Vec::new();
-        for i in 0..views_n {
-            let at = base + i * (blocks + 1) * b;
-            // Every `shown_at` views show the same bytes.
-            map(
-                at,
-                blocks * b,
-                section,
-                ((i / shown_at) * blocks * b) as u64,
-            );
-            ranges.push(at);
+    fn time_frame_reset_lookups() {
+        const VIEWS: usize = 28_000;
+        const BLOCKS_EACH: usize = 24;
+        const SHARING: usize = 4;
+        let section = 0x5ec7_1002;
+        let base = 0x7600_0000_0000usize;
+        let starts: Vec<usize> = (0..VIEWS)
+            .map(|k| base + k * (BLOCKS_EACH + 1) * BLOCK)
+            .collect();
+        for (k, &start) in starts.iter().enumerate() {
+            // Each run of `SHARING` views shows the same bytes.
+            let offset = (k / SHARING) * BLOCKS_EACH * BLOCK;
+            place_view(start, BLOCKS_EACH * BLOCK, section, offset as u64);
         }
-        let t = std::time::Instant::now();
-        let mut n = 0;
-        for &at in &ranges {
-            n += by_block(at, blocks * b, 64).len();
+        let clock = std::time::Instant::now();
+        let by_block: usize = starts
+            .iter()
+            .map(|&s| block_by_block(s, BLOCKS_EACH * BLOCK, 64).len())
+            .sum();
+        let block_time = clock.elapsed();
+        let clock = std::time::Instant::now();
+        let mut by_range = 0usize;
+        for &s in &starts {
+            aliases_of_range(s, BLOCKS_EACH * BLOCK, 64, |_| by_range += 1);
         }
-        let old = t.elapsed();
-        let t = std::time::Instant::now();
-        let mut m = 0;
-        for &at in &ranges {
-            aliases_of_range(at, blocks * b, 64, |_| m += 1);
-        }
-        let new = t.elapsed();
-        assert_eq!(n, m);
+        let range_time = clock.elapsed();
+        assert_eq!(by_block, by_range);
         println!(
-            "{views_n} views of {blocks} blocks, each shown at {shown_at} addresses: by block {old:?}, by range {new:?} ({n} aliases)"
+            "{VIEWS} views of {BLOCKS_EACH} blocks, every {SHARING} sharing bytes: block by block {block_time:?}, \
+             whole ranges {range_time:?} ({by_block} aliases)"
         );
     }
 }

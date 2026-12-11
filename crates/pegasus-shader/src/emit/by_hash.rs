@@ -1,436 +1,462 @@
-//! Rules for single programs, keyed by hash: what the general forms cannot give a program, and
-//! what in its console code justifies the exception. The title is never updated, so a program's
-//! code never changes and a rule here is for good. A rule belongs here when only that program
-//! needs it; what many programs need is a rule of the translation itself.
+//! Per-shader override registry for Xbox Series (`GFX10`) translation.
 //!
-//! Three kinds of rule, each with the key available where it is consulted:
+//! General lowering and wave-emulation passes handle nearly all title shaders;
+//! this registry captures the narrow set of per-program overrides dictated by
+//! specific console machine-code idioms. Lookups are partitioned into three
+//! key spaces matching the inputs available at each compilation phase:
 //!
-//! - Replaced code ([`CODE`]): a stretch of the program's GFX10 code is swapped for other
-//!   GFX10 code before the program is decoded (a program may have several such stretches),
-//!   on a host of 32-lane waves or on every host as the rule says ([`replace_code`],
-//!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
-//!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
-//!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
-//! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
-//!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
-//!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
-//!   data): the 16 hex digits whose first 8 the `translate` tool prints as `~code` beside a
-//!   container's `#hash`.
+//! 1. **Pre-decode binary patches** ([`CODE`], [`CODE_FULL_RT`]): keyed by
+//!    `(byte_len, fnv1a_64)` via [`code_key`] and applied in place by
+//!    [`replace_code`] before instruction decoding. Full-RT patches are masked
+//!    by [`set_full_rt`] so disabling Full RT leaves base caches untouched.
+//! 2. **DXIL-section overrides** ([`Rules`], [`Unread`]): keyed by the
+//!    big-endian 64-bit BLAKE3 prefix of the container's `DXIL` chunk.
+//! 3. **Container-level overrides** ([`Rule`], [`Lowering`], idle/unwritten LDS
+//!    guards, stripped-form dead-wave marks): keyed by the big-endian 64-bit
+//!    BLAKE3 prefix of the entire shader container ([`hash`]).
 //!
-//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`],
-//!   [`UNWRITTEN_LDS`], and the
-//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
-//!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
-//!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`unwritten_lds`],
-//!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
-//!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
-//!   its container, which the saved shaders, the logs and the crash reports name it with.
-//!
-//! Replaced code has a second table, [`CODE_FULL_RT`], whose rules apply only while Full RT is
-//! on ([`set_full_rt`]).
-//!
-//! Containers that differ only around the code share either of the first two keys, so such a
-//! rule holds for each of them; a rule of the third kind is for the one container.
+//! Every data file under `emit/by_hash/` begins with `// @pegasus-shader-data`
+//! and is excluded from the global compiler fingerprint (`crate::sources`).
+//! Per-program shader cache invalidation is driven instead by [`rules_for`],
+//! which digests only the active overrides matching a given container.
 
-use crate::dxbc::{Container, FourCC};
-use crate::ir::Reg;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-/// A stretch of one program's code replaced by other code.
-pub(crate) struct Code {
-    /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
-    /// stored, which is what is replaced. (Containers that differ only around the code share a
-    /// rule.)
-    pub len: usize,
-    pub fnv: u64,
-    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`.
-    pub from: usize,
-    pub to: usize,
-    pub words: &'static [u32],
-    /// Whether the rule holds on every host, or only on one of 32-lane waves (code that has
-    /// no form there; a host with the console's waves runs the title's code as it is).
-    pub every_host: bool,
+use crate::{
+    dxbc::{Container, FourCC},
+    ir::Reg,
+};
+
+/// 64-bit big-endian BLAKE3 prefix identifying a shader container or DXIL chunk.
+pub(super) type ShaderHash = u64;
+/// Byte length / offset alias for raw GFX10 shader streams.
+pub(crate) type ByteLen = usize;
+
+/// Canonical 64-bit FNV-1a offset basis used by [`code_key`].
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// Canonical 64-bit FNV-1a prime multiplier used by [`code_key`].
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// GFX10 `s_nop 0` instruction word used to pad patched instruction spans.
+const GFX10_S_NOP: u32 = 0xBF80_0000;
+
+/// Shadow and raster tile-classification shaders whose packed tile flags are
+/// backed by an `R32_UINT` UAV descriptor at user-data slot 4, dword offset 480.
+const UINT_TILE_BUFFER_OVERRIDES: &[(ShaderHash, (u8, u32))] = &[
+    (0x9991_e29f_eaa2_6e3e, (4, 480)),
+    (0x6735_3810_417f_6c19, (4, 480)),
+    (0x4e9b_58cc_637d_9272, (4, 480)),
+];
+
+/// Declarative builder for hash-set data tables under `emit/by_hash/`.
+macro_rules! hash_set {
+    (
+        $( $prog_hash:literal => $label:literal, )*
+    ) => {
+        &[ $( $prog_hash, )* ]
+    };
 }
 
-/// The table.
+/// Declarative builder for `(hash, value)` mapping tables under `emit/by_hash/`.
+macro_rules! hash_kv_table {
+    (
+        $( $prog_hash:literal => $value:expr ; $label:literal, )*
+    ) => {
+        &[ $( ($prog_hash, $value), )* ]
+    };
+}
+
+/// Declarative builder for instruction-grouped GFX10 machine-code streams.
+macro_rules! gfx10_stream {
+    (
+        $( $pc:literal => [ $( $word:literal ),+ ] $( $note:literal )?, )*
+    ) => {
+        &[ $( $( $word, )+ )* ]
+    };
+}
+
+/// Maps readable host-scope identifiers to [`Gfx10Patch::every_host`].
+macro_rules! patch_scope {
+    (all_hosts) => {
+        true
+    };
+    (wave32_only) => {
+        false
+    };
+}
+
+/// Declarative builder for unconditional pre-decode GFX10 patch tables.
+macro_rules! gfx10_patch_table {
+    (
+        $(
+            patch $label:literal {
+                program: ($len:literal, $fnv:literal),
+                span: $from:literal .. $to:literal,
+                scope: $scope:ident,
+                body: $words:expr,
+            },
+        )*
+    ) => {
+        &[
+            $(
+                Gfx10Patch {
+                    len: $len,
+                    fnv: $fnv,
+                    from: $from,
+                    to: $to,
+                    words: $words,
+                    every_host: patch_scope!($scope),
+                },
+            )*
+        ]
+    };
+}
+
+/// Declarative builder for feature-gated Full-RT GFX10 patch tables.
+macro_rules! full_rt_patch_table {
+    (
+        $(
+            part $mask:literal => $label:literal {
+                program: ($len:literal, $fnv:literal),
+                span: $from:literal .. $to:literal,
+                scope: $scope:ident,
+                body: $words:expr,
+            },
+        )*
+    ) => {
+        &[
+            $(
+                (
+                    $mask,
+                    Gfx10Patch {
+                        len: $len,
+                        fnv: $fnv,
+                        from: $from,
+                        to: $to,
+                        words: $words,
+                        every_host: patch_scope!($scope),
+                    },
+                ),
+            )*
+        ]
+    };
+}
+
+/// Declarative builder for DXIL-keyed IR/lowering override tables.
+macro_rules! dxil_rule_table {
+    (
+        $(
+            $dxil_hash:literal => $label:literal {
+                exec_swizzle: $swizzle:expr,
+                dead_edges: [
+                    $( $join:literal <- $from:literal : [ $( $reg:expr ),+ ], )*
+                ],
+            },
+        )*
+    ) => {
+        &[
+            $(
+                DxilRuleRow {
+                    dxil_hash: $dxil_hash,
+                    overrides: DxilOverrides::from_parts(
+                        $swizzle,
+                        &[
+                            $(
+                                DeadJoinEdge {
+                                    join: $join,
+                                    from: $from,
+                                    regs: &[ $( $reg ),+ ],
+                                },
+                            )*
+                        ],
+                    ),
+                },
+            )*
+        ]
+    };
+}
+
+/// Single contiguous GFX10 machine-code patch applied prior to decoding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Gfx10Patch {
+    /// Expected byte length of the unpatched GFX10 instruction stream.
+    pub(crate) len: ByteLen,
+    /// 64-bit FNV-1a digest of the unpatched GFX10 instruction stream.
+    pub(crate) fnv: u64,
+    /// Inclusive starting byte offset (dword-aligned) of the patched span.
+    pub(crate) from: usize,
+    /// Exclusive ending byte offset (dword-aligned) of the patched span.
+    pub(crate) to: usize,
+    /// Replacement 32-bit instruction words; trailing span space is `s_nop`-padded.
+    pub(crate) words: &'static [u32],
+    /// `true` to apply on every host GPU; `false` to restrict to Wave32 hosts.
+    pub(crate) every_host: bool,
+}
+
+/// Crate-visible alias preserving the [`Code`] patch record name.
+pub(crate) type Code = Gfx10Patch;
+
+/// Replacement scan kernel for `CS_DefragHeap_ComputeRelocations` (`0x0cc..0x5dc`).
+const DEFRAG_SCAN_SEQ: &[u32] = include!("by_hash/defrag_scan.rs");
+
+/// Always-active pre-decode GFX10 code patches.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
-/// Stretches replaced only while Full RT is on (`pegasus-gpu` `fullrt`; [`set_full_rt`]): the
-/// title's ray tracing programs without an economy of the console build, each with the part
-/// of Full RT it belongs to (a bit of [`set_full_rt`]'s mask). Kept apart from [`CODE`]: with
-/// Full RT off no rule here applies, so every program translates, and is kept in the cache,
-/// exactly as without this table ([`rules_for`] digests only what applies).
+/// Feature-gated Full-RT GFX10 patches paired with their activation bitmask.
 pub(crate) const CODE_FULL_RT: &[(u32, Code)] = include!("by_hash/code_full_rt.rs");
 
-/// The parts of Full RT whose rules apply ([`CODE_FULL_RT`]).
-static FULL_RT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Process-wide bitmask selecting which [`CODE_FULL_RT`] partitions are active.
+static ACTIVE_FULL_RT_MASK: AtomicU32 = AtomicU32::new(0);
 
-/// Which parts of [`CODE_FULL_RT`] apply from now on (a mask of the entries' part bits; 0:
-/// none, as a run starts). Set before the first translation of a run and left alone: a
-/// program's cache key and its translation must see the same rules.
+/// Configures the active Full-RT patch bitmask (`0` disables all Full-RT patches).
+///
+/// Must be set prior to shader translation so cache keys ([`rules_for`]) and
+/// translated binaries observe identical patch sets.
 pub fn set_full_rt(parts: u32) {
-    FULL_RT.store(parts, std::sync::atomic::Ordering::Relaxed);
+    ACTIVE_FULL_RT_MASK.store(parts, Ordering::Relaxed);
 }
 
-/// How many stretches of the program in `container` Full RT replaces in this run.
-pub fn full_rt_stretches(container: &[u8]) -> usize {
-    let parts = FULL_RT.load(std::sync::atomic::Ordering::Relaxed);
-    if parts == 0 {
+/// Compact identity key for matching raw GFX10 instruction buffers.
+#[derive(Clone, Copy)]
+struct ProgramFingerprint {
+    byte_len: usize,
+    fnv64: u64,
+}
+
+impl ProgramFingerprint {
+    fn from_code(raw_code: &[u8]) -> Self {
+        Self {
+            byte_len: raw_code.len(),
+            fnv64: code_key(raw_code),
+        }
+    }
+
+    fn matches(self, patch: &Gfx10Patch) -> bool {
+        patch.len == self.byte_len && patch.fnv == self.fnv64
+    }
+}
+
+/// Computes the 64-bit FNV-1a hash of a raw GFX10 shader binary.
+pub fn code_key(raw_code: &[u8]) -> u64 {
+    let mut state = FNV1A_64_OFFSET;
+    for &octet in raw_code {
+        state ^= u64::from(octet);
+        state = state.wrapping_mul(FNV1A_64_PRIME);
+    }
+    state
+}
+
+/// Iterates [`CODE_FULL_RT`] entries enabled by `mask` in table order.
+fn active_full_rt_patches(mask: u32) -> impl Iterator<Item = &'static Gfx10Patch> {
+    CODE_FULL_RT
+        .iter()
+        .filter(move |&&(part_bit, _)| (part_bit & mask) != 0)
+        .map(|(_, patch)| patch)
+}
+
+/// Iterates all active base and Full-RT patches matching `fp` on this host.
+fn matching_code_patches(
+    fp: ProgramFingerprint,
+    full_rt_mask: u32,
+    is_wave32: bool,
+) -> impl Iterator<Item = &'static Gfx10Patch> {
+    let combined = CODE.iter().chain(active_full_rt_patches(full_rt_mask));
+    combined.filter(move |patch| (patch.every_host || is_wave32) && fp.matches(patch))
+}
+
+/// Returns how many currently active Full-RT code patches apply to `raw_container`.
+pub fn full_rt_stretches(raw_container: &[u8]) -> usize {
+    let mask = ACTIVE_FULL_RT_MASK.load(Ordering::Relaxed);
+    if mask == 0 {
         return 0;
     }
-    let Some(program) = Container::parse(container).ok().and_then(|c| super::translated_program(&c).ok()) else {
+    let Ok(parsed) = Container::parse(raw_container) else {
         return 0;
     };
-    let (len, fnv) = (program.code.len(), code_key(&program.code));
-    full_rt_rules(parts).filter(|r| r.len == len && r.fnv == fnv).count()
+    let Ok(program) = super::extract_stage_program(&parsed) else {
+        return 0;
+    };
+    let fp = ProgramFingerprint::from_code(&program.code);
+    active_full_rt_patches(mask)
+        .filter(|patch| fp.matches(patch))
+        .count()
 }
 
-/// The rules of [`CODE_FULL_RT`] whose part is in `parts`, in the table's order.
-fn full_rt_rules(parts: u32) -> impl Iterator<Item = &'static Code> {
-    CODE_FULL_RT.iter().filter(move |(part, _)| parts & part != 0).map(|(_, rule)| rule)
-}
+/// Applies all matching base and Full-RT GFX10 patches in place before decode.
+///
+/// The fingerprint is computed once up front so multiple spans on the same
+/// binary match against the original unpatched bytes with zero heap allocation.
+pub(crate) fn replace_code(code_buf: &mut [u8]) {
+    let fp = ProgramFingerprint::from_code(code_buf);
+    let mask = ACTIVE_FULL_RT_MASK.load(Ordering::Relaxed);
+    let is_wave32 = super::host_uses_wave32();
 
-/// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
-/// of the program in [`CODE`]: see the comment of the first.
-const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
-
-const S_NOP: u32 = 0xBF80_0000;
-
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    let parts = FULL_RT.load(std::sync::atomic::Ordering::Relaxed);
-    CODE.iter()
-        .chain(full_rt_rules(parts))
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
-}
-
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
-    for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    for patch in matching_code_patches(fp, mask, is_wave32) {
+        let target_span = &mut code_buf[patch.from..patch.to];
+        for (word_idx, dst_slot) in target_span.chunks_exact_mut(4).enumerate() {
+            let word = patch.words.get(word_idx).copied().unwrap_or(GFX10_S_NOP);
+            dst_slot.copy_from_slice(&word.to_le_bytes());
         }
     }
 }
 
-/// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
-/// [`Code`] rule.
-pub fn code_key(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+/// Computes the big-endian 64-bit prefix of the BLAKE3 digest of `payload`.
+fn blake3_prefix_u64(payload: &[u8]) -> ShaderHash {
+    let digest = blake3::hash(payload);
+    let raw = digest.as_bytes();
+    u64::from_be_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ])
 }
 
-/// What is overridden for one program. The default overrides nothing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Rules {
-    /// `ds_swizzle_b32` gives 0 for a source lane outside EXEC, as the ISA has it (the
-    /// instruction reads `thread_valid[j] ? data[j] : 0`), where every lane of the wave walks
-    /// the code and EXEC is each lane's guard. Without the rule a swizzle reads whatever the
-    /// source lane's register holds.
-    pub swizzle_exec: bool,
-    /// Registers whose values coming into a join over one of its edges the console never
-    /// reads ([`Unread`]): the lowering takes those edges for dead (`Lower::live_edges`), so a
-    /// value without a host form there stops nothing. The entry's comment says why no lane
-    /// that comes that way reads them.
-    pub unread: &'static [Unread],
+/// Returns the 64-bit container identifier used across override tables and logs.
+pub(super) fn hash(dxbc: &Container) -> ShaderHash {
+    blake3_prefix_u64(dxbc.raw)
 }
 
-/// Registers no lane carries to a read over one edge into a join: the join's and the
-/// predecessor's block, each by the offset of its first instruction.
+/// Returns the 64-bit DXIL-section key for `dxbc`, if a `DXIL` chunk is present.
+fn dxil_section_key(dxbc: &Container) -> Option<ShaderHash> {
+    dxbc.part(FourCC::DXIL)
+        .map(|part| blake3_prefix_u64(part.data))
+}
+
+/// Linear lookup helper for small static `(ShaderHash, V)` tables.
+fn lookup_kv<V: Copy>(table: &[(ShaderHash, V)], key: ShaderHash) -> Option<V> {
+    for &(entry_key, entry_val) in table {
+        if entry_key == key {
+            return Some(entry_val);
+        }
+    }
+    None
+}
+
+/// Control-flow edge into a join block whose listed registers are provably unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Unread {
-    pub join: usize,
-    pub from: usize,
-    pub regs: &'static [Reg],
+pub(super) struct DeadJoinEdge {
+    /// Byte offset of the join block's first instruction.
+    pub(super) join: usize,
+    /// Byte offset of the predecessor block's first instruction.
+    pub(super) from: usize,
+    /// Registers carried along `from -> join` that no lane reads downstream.
+    pub(super) regs: &'static [Reg],
 }
 
-/// (code hash, the saved container and the program's name, what is overridden).
-const TABLE: &[(u64, &str, Rules)] = include!("by_hash/rules.rs");
-
-/// The key of the program in `c`: see the module notes. None without a `DXIL` part.
-fn key(c: &Container) -> Option<u64> {
-    let code = c.part(FourCC::DXIL)?.data;
-    let hash = blake3::hash(code);
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&hash.as_bytes()[..8]);
-    Some(u64::from_be_bytes(first))
-}
-
-/// The rules of the program in `c`.
-pub(super) fn rules(c: &Container) -> Rules {
-    let Some(key) = key(c) else {
-        return Rules::default();
-    };
-    let Some(row) = TABLE.iter().find(|row| row.0 == key) else {
-        return Rules::default();
-    };
-    row.2
-}
-
-thread_local! {
-    /// The rules of the program being emitted on this thread ([`enter`]).
-    static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
-}
-
-/// Restores the rules that held before [`enter`] when dropped.
-pub(super) struct Entered(Rules);
-
-impl Drop for Entered {
-    fn drop(&mut self) {
-        CURRENT.set(self.0);
-    }
-}
-
-/// Makes `rules` the current ones on this thread until the result is dropped: the lowering
-/// reads them ([`current`]) for every form of the program it tries.
-pub(super) fn enter(rules: Rules) -> Entered {
-    Entered(CURRENT.replace(rules))
-}
-
-/// The rules of the program being emitted on this thread; none outside [`enter`].
-pub(super) fn current() -> Rules {
-    CURRENT.get()
-}
-
-thread_local! {
-    /// The hash of the program being emitted on this thread ([`enter_hash`]).
-    static HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Restores the hash that held before [`enter_hash`] when dropped.
-pub(super) struct EnteredHash(u64);
-
-impl Drop for EnteredHash {
-    fn drop(&mut self) {
-        HASH.set(self.0);
-    }
-}
-
-/// Makes `hash` ([`hash`]) the current program's on this thread until the result is dropped.
-pub(super) fn enter_hash(hash: u64) -> EnteredHash {
-    EnteredHash(HASH.replace(hash))
-}
-
-/// The hash of the program being emitted on this thread; 0 outside [`enter_hash`].
-pub(super) fn current_hash() -> u64 {
-    HASH.get()
-}
-
-/// What is done differently for a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rule {
-    /// A console wave64 compute program whose thread group is one console wave, on a host of
-    /// 32-lane waves: the program as it is, with the per-lane branches around its cross-lane
-    /// code taken by the whole console wave (`widen` in the parent module) and the two host
-    /// waves exchanging through group memory – before the forms that leave skips out and
-    /// before any approximate form. For a program whose wave is its unit of work (a tile, a probe):
-    /// each half-wave on its own would compute half-tile results.
-    WaveWide,
-    /// A console wave64 compute program on a host of 32-lane waves: before any other form
-    /// for such a host, the program as the console runs it with every thread carrying two
-    /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
-    /// values and why each half-wave's own would be wrong.
-    LanePairs,
-    /// A console wave64 compute program whose thread group is one console wave, on a host of
-    /// 32-lane waves: before any approximate form, the program as the console runs it. The
-    /// per-lane branches around its wave-wide values are taken by the whole console wave
-    /// (`widen` in the parent module, on the program with every skip left in), and the two
-    /// host waves exchange those values through group memory. The entry's comment names the
-    /// wave-wide values and why each half-wave's own would be wrong.
-    ///
-    /// Unlike [`Rule::WaveWide`] it is tried after the exact forms, with the resources
-    /// (waterfall proofs) tracked on the per-lane form of the program and with the lowering's
-    /// rules for console branches (`lower::with_console_branches`: lane loops kept whole in
-    /// their regions, values made of scalars read without an exchange).
-    ConsoleBranches,
-    /// A console wave64 compute program whose thread group is one console wave, on a host of
-    /// 32-lane waves: the program as it is, with the per-lane branches around its cross-lane
-    /// code taken by the whole console wave (`widen` in the parent module) and the two host
-    /// waves exchanging through group memory – before the forms that leave skips out and
-    /// before any approximate form – and its first-lane reads of values made of scalars alone
-    /// given as what each thread's scalars make (`lower::with_made`, `made`), with no
-    /// exchange. For a program whose wave is its unit of work: each half-wave on its own would
-    /// compute half-wave results.
-    ///
-    /// Not `emit`'s own wave-wide form, which starts from the program with its skips left
-    /// out: there a wave with no lane in EXEC walks into loops the console never enters with
-    /// EXEC empty, and a loop left by a VCC test (`s_cbranch_vccz` back while no lane's compare
-    /// holds) never ends, since no lane's compare can hold. It runs to the iteration limit
-    /// with every group barrier inside it, which is what stood on the card in four runs
-    /// (`ptfx_CS_lightAtlas_Sprite`, 0x3898..0x612c, entered with the skip at 0x377c gone).
-    WaveWideMade,
-    /// A console wave64 compute program on a host of 32-lane waves whose only wave-wide values
-    /// are the allocation idiom's (`lower::wave_local` proves it, or the rule does nothing):
-    /// before any other form, each host wave as a wave of its own (`lower::with_local_waves`).
-    /// Each host wave counts its own lanes and reserves its own slots with its own atomic add:
-    /// no group barrier and no group memory but the dword the host waves count themselves with.
-    /// For a program whose first form translates, with the two host waves exchanging lane masks
-    /// and the reservation's base through group memory, and loses one host wave's slots on a
-    /// host: the entry's comment says what was seen.
-    LocalWaves,
-}
-
-const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
-
-/// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
-/// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
-/// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
-/// accesses need; the lanes the console keeps out of a region then stand at its `ds_read`s
-/// with whatever their address registers last held (the places of each program with its
-/// entries).
-// The same holds for every program that reads LDS under a guard; the rule is by hash only so
-// that the other programs' translations stay as they are.
-const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
-
-/// Whether the program in `c` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(c: &Container) -> bool {
-    idle_lds_reads_of(hash(c))
-}
-
-fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h)
-}
-
-/// Programs that read LDS they never write and take what they read for data
-/// (`lower::with_unwritten_lds`), with the first byte of their LDS past everything they write:
-/// a `ds_read` of a dword at or past it gives 0. On the console such a read gives what an
-/// earlier group left in the memory; on the host a group's shared memory starts with no
-/// value. The entry says where the program reads there and what it takes a 0 for.
-const UNWRITTEN_LDS: &[(u64, u32)] = include!("by_hash/unwritten_lds.rs");
-
-/// The first byte of its LDS the program in `c` never writes, if it is one of
-/// [`UNWRITTEN_LDS`].
-pub(super) fn unwritten_lds(c: &Container) -> Option<u32> {
-    unwritten_lds_of(hash(c))
-}
-
-fn unwritten_lds_of(h: u64) -> Option<u32> {
-    UNWRITTEN_LDS.iter().find(|entry| entry.0 == h).map(|entry| entry.1)
-}
-
-/// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
-/// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
-/// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
-/// `lower::all_lane_blocks`. A first-lane read of a value alike in every lane is then the
-/// lane's own value (no exchange), and a branch on such values is one the wave takes
-/// together (the two host waves can meet behind it).
-const ALIKE: &[u64] = include!("by_hash/alike.rs");
-
-/// Programs whose LDS is read and written in one lane-branch region that only lanes of one
-/// half of the console wave enter (`lower::lds_meetings` with the lane's number): one host wave
-/// holds all of them, and the halves meet before and after the region.
-const HALF_WAVE_LDS: &[u64] = include!("by_hash/half_wave_lds.rs");
-
-/// Programs whose lane reads (`v_readlane_b32` at a lane of the other host wave, in a block
-/// every lane runs) that stand together in one block share their two group barriers, one LDS
-/// dword each (`Lower::lane_reads`).
-const BATCHED_LANE_READS: &[u64] = include!("by_hash/batched_lane_reads.rs");
-
-/// Programs that load a 4-dword buffer view from their table only to read its record count
-/// (dword 2) as a number, and use the view for nothing else (`Lower::descriptor_data`): the
-/// count is the host view's size over the stride of the program's used-resource entry, as for
-/// a view an instruction uses.
-const COUNTED_VIEWS: &[u64] = include!("by_hash/counted_views.rs");
-
-/// Programs whose immediate sampler is one of two constants by the branch the wave took
-/// (`Lower::chosen_samplers`): each constant gets a static sampler of its own, the sample is made
-/// with each at the same place and coordinates, and each channel is taken from the sample of the
-/// edge the wave came into the join by. The host has no sampler handle that control flow picks
-/// (neither a phi nor a select of handles), so the program does not translate otherwise. What
-/// the console code does, and the places of each program: with the entries.
-const CHOSEN_SAMPLERS: &[u64] = include!("by_hash/chosen_samplers.rs");
-
-/// Programs of several console waves per group, on a host of 32-lane waves, whose LDS needs no
-/// barrier beyond the console's own when each host wave runs as a wave of its own (local waves,
-/// `lower::with_local_waves`): between two of the console's `s_barrier`s, every LDS dword that
-/// one lane writes and another lane reads is touched only by atomics, or by one lane alone. The
-/// two host waves of a console wave then keep every order the program relies on without the
-/// group barriers a console wave split in two otherwise gets before its LDS accesses
-/// (`lower::lds_meetings`), and the wave-wide values are the allocation idiom's, whose
-/// reservation may be an atomic add on a counter in LDS (`lower::wave_local`), shared by the
-/// whole group as a buffer counter is by every group. These programs' local waves reserve no
-/// exchange dwords. (The host waves' own count, `wave_base`, keeps its barrier in the prologue.)
-///
-/// The number is the LDS the program's own arrays take, in dwords (the console allocates in
-/// 512-byte steps): the dword the host waves count themselves with (`wave_base`) goes after it,
-/// inside the 32 KiB a host group may have. Every form of the program gets its LDS cut to that
-/// number, so the program must not reach past it: say in the entry what bounds its addresses.
-const OWN_BARRIERS: &[(u64, u32)] = include!("by_hash/own_barriers.rs");
-
-/// Pixel programs whose unordered views are all rasterizer ordered on the console (its
-/// primitive-ordered section, which waits for the earlier overlapping waves before it reads
-/// and writes them): every UAV handle of the program is declared rasterizer ordered
-/// (`Shader::heap_handle`). What in the console code shows which views the section orders:
-/// with the entries.
-const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
-
-/// Compute programs whose LDS atomic adds (`ds_add_u32`, `ds_add_rtn_u32`) are emitted as a
-/// compare-exchange loop on the dword (`lower::Lower::lds_exchanged_add`) instead of an
-/// `atomicrmw add`: the same value stored, the same old value returned, for a host driver that
-/// refuses the pipeline of the program with the atomic add. What the program adds and what
-/// the driver refuses: with the entries.
-const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
-
-/// The lowering details switched on for one program. The default switches nothing on.
+/// DXIL-keyed semantic overrides applied during SSA/DXIL lowering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Lowering {
-    /// [`ALIKE`].
-    pub alike: bool,
-    /// [`HALF_WAVE_LDS`].
-    pub halves: bool,
-    /// [`BATCHED_LANE_READS`].
-    pub batch: bool,
-    /// [`COUNTED_VIEWS`].
-    pub counted: bool,
-    /// [`CHOSEN_SAMPLERS`].
-    pub chosen_samplers: bool,
-    /// [`OWN_BARRIERS`]: the dwords of LDS the program's own arrays take.
-    pub own_barriers: Option<u32>,
-    /// [`ORDERED_VIEWS`].
-    pub ordered_views: bool,
-    /// [`EXCHANGED_ADDS`].
-    pub exchanged_adds: bool,
-    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
-    pub uint_buffer: Option<(u8, u32)>,
+pub(super) struct DxilOverrides {
+    /// Enforce exact `EXEC`-masked zero returns for `ds_swizzle_b32` reads from inactive lanes.
+    pub(super) swizzle_exec: bool,
+    /// Join-edge register entries treated as dead during phi liveness analysis.
+    pub(super) unread: &'static [DeadJoinEdge],
 }
 
-/// The lowering details of the program in `c`.
-pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
-}
+impl DxilOverrides {
+    const fn empty() -> Self {
+        Self {
+            swizzle_exec: false,
+            unread: &[],
+        }
+    }
 
-fn lowering_of(h: u64) -> Lowering {
-    Lowering {
-        alike: ALIKE.contains(&h),
-        halves: HALF_WAVE_LDS.contains(&h),
-        batch: BATCHED_LANE_READS.contains(&h),
-        counted: COUNTED_VIEWS.contains(&h),
-        chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
-        own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
-        ordered_views: ORDERED_VIEWS.contains(&h),
-        exchanged_adds: EXCHANGED_ADDS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+    const fn from_parts(swizzle_exec: bool, unread: &'static [DeadJoinEdge]) -> Self {
+        Self {
+            swizzle_exec,
+            unread,
+        }
     }
 }
 
-thread_local! {
-    /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
-    static LOWERING: std::cell::Cell<Lowering> =
-        const { std::cell::Cell::new(Lowering {
+/// Module-visible alias preserving the [`Rules`] override struct name.
+pub(super) type Rules = DxilOverrides;
+
+/// Internal row layout for the DXIL-section override table.
+#[derive(Clone, Copy)]
+struct DxilRuleRow {
+    dxil_hash: ShaderHash,
+    overrides: DxilOverrides,
+}
+
+const DXIL_RULES: &[DxilRuleRow] = include!("by_hash/rules.rs");
+
+/// Looks up DXIL-keyed lowering overrides for `dxbc`.
+pub(super) fn rules(dxbc: &Container) -> DxilOverrides {
+    let Some(dxil_hash) = dxil_section_key(dxbc) else {
+        return DxilOverrides::empty();
+    };
+    for row in DXIL_RULES {
+        if row.dxil_hash == dxil_hash {
+            return row.overrides;
+        }
+    }
+    DxilOverrides::empty()
+}
+
+/// Whole-program Wave64-on-Wave32 emulation strategy override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub(super) enum WaveStrategy {
+    /// Single-wave threadgroup widened around cross-lane regions with LDS exchange,
+    /// tried ahead of skip-stripping and approximate forms.
+    WaveWide = 0,
+    /// Pack two console lanes per host thread so one Wave32 executes a full Wave64
+    /// without LDS exchanges or extra group barriers.
+    LanePairs = 1,
+    /// Single-wave threadgroup widened with intact skips, per-lane resource tracking,
+    /// and console-branch lowering rules (`with_console_branches`).
+    ConsoleBranches = 2,
+    /// Single-wave threadgroup widened with intact skips plus scalar-derived
+    /// first-lane reconstruction (`with_made`) avoiding unnecessary LDS exchanges.
+    WaveWideMade = 3,
+    /// Independent Wave32 execution (`with_local_waves`) for allocation-idiom shaders
+    /// where each host wave reserves its own output slots.
+    LocalWaves = 4,
+}
+
+/// Module-visible alias preserving the [`Rule`] strategy enum name.
+pub(super) type Rule = WaveStrategy;
+
+const PROGRAM_STRATEGIES: &[(ShaderHash, WaveStrategy)] = include!("by_hash/whole.rs");
+const IDLE_LDS_READ_SET: &[ShaderHash] = include!("by_hash/idle_lds_reads.rs");
+const UNWRITTEN_LDS_BOUNDS: &[(ShaderHash, u32)] = include!("by_hash/unwritten_lds.rs");
+const ALIKE_WAVE_SET: &[ShaderHash] = include!("by_hash/alike.rs");
+const HALF_WAVE_LDS_SET: &[ShaderHash] = include!("by_hash/half_wave_lds.rs");
+const BATCHED_LANE_READ_SET: &[ShaderHash] = include!("by_hash/batched_lane_reads.rs");
+const COUNTED_VIEW_SET: &[ShaderHash] = include!("by_hash/counted_views.rs");
+const CHOSEN_SAMPLER_SET: &[ShaderHash] = include!("by_hash/chosen_samplers.rs");
+const OWN_BARRIER_LDS_LIMITS: &[(ShaderHash, u32)] = include!("by_hash/own_barriers.rs");
+const ORDERED_VIEW_SET: &[ShaderHash] = include!("by_hash/ordered_views.rs");
+const EXCHANGED_ADD_SET: &[ShaderHash] = include!("by_hash/exchanged_adds.rs");
+
+/// Shaders whose stripped forms (`without_early_outs` / `without_skips`) retain
+/// `s_cbranch_execz` empty-wave guards (`ir::with_gone`) to avoid runaway scalar loops.
+pub(super) const STRIPPED_GONE: &[ShaderHash] = include!("by_hash/stripped_gone.rs");
+
+/// Fine-grained lowering toggles enabled for a single shader container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LoweringFlags {
+    /// Enable wave-uniform VGPR equivalence propagation (`emit::alike`).
+    pub(super) alike: bool,
+    /// Restrict LDS barrier synthesis around single-half-wave lane regions.
+    pub(super) halves: bool,
+    /// Batch adjacent cross-half `v_readlane_b32` transfers under one barrier pair.
+    pub(super) batch: bool,
+    /// Synthesize buffer record counts for descriptor loads used only for dword 2.
+    pub(super) counted: bool,
+    /// Expand branch-selected immediate static samplers into dual-sample selects.
+    pub(super) chosen_samplers: bool,
+    /// Cap shader-owned LDS dwords when console barriers suffice under local waves.
+    pub(super) own_barriers: Option<u32>,
+    /// Declare pixel-shader UAV handles as Rasterizer-Ordered Views (ROVs).
+    pub(super) ordered_views: bool,
+    /// Lower LDS `ds_add` atomics to compare-exchange loops for driver compatibility.
+    pub(super) exchanged_adds: bool,
+    /// Override a table buffer descriptor (`(user_data_slot, table_dword)`) as `R32_UINT`.
+    pub(super) uint_buffer: Option<(u8, u32)>,
+}
+
+impl LoweringFlags {
+    const fn empty() -> Self {
+        Self {
             alike: false,
             halves: false,
             batch: false,
@@ -440,285 +466,497 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
-        }) };
+        }
+    }
+
+    fn for_hash(prog_hash: ShaderHash) -> Self {
+        Self {
+            alike: ALIKE_WAVE_SET.contains(&prog_hash),
+            halves: HALF_WAVE_LDS_SET.contains(&prog_hash),
+            batch: BATCHED_LANE_READ_SET.contains(&prog_hash),
+            counted: COUNTED_VIEW_SET.contains(&prog_hash),
+            chosen_samplers: CHOSEN_SAMPLER_SET.contains(&prog_hash),
+            own_barriers: lookup_kv(OWN_BARRIER_LDS_LIMITS, prog_hash),
+            ordered_views: ORDERED_VIEW_SET.contains(&prog_hash),
+            exchanged_adds: EXCHANGED_ADD_SET.contains(&prog_hash),
+            uint_buffer: lookup_kv(UINT_TILE_BUFFER_OVERRIDES, prog_hash),
+        }
+    }
 }
 
-/// Restores the details that held before [`enter_lowering`] when dropped.
-pub(super) struct EnteredLowering(Lowering);
+/// Returns whether `dxbc` needs out-of-EXEC LDS address clamping for stripped forms.
+pub(super) fn idle_lds_reads(dxbc: &Container) -> bool {
+    IDLE_LDS_READ_SET.contains(&hash(dxbc))
+}
 
-impl Drop for EnteredLowering {
+/// Returns the first unwritten LDS byte offset for `dxbc` when out-of-range reads yield 0.
+pub(super) fn unwritten_lds(dxbc: &Container) -> Option<u32> {
+    lookup_kv(UNWRITTEN_LDS_BOUNDS, hash(dxbc))
+}
+
+/// Returns whether `dxbc` retains empty-wave guards in stripped IR forms.
+pub(super) fn stripped_gone(dxbc: &Container) -> bool {
+    STRIPPED_GONE.contains(&hash(dxbc))
+}
+
+/// Returns the whole-program strategy override for `dxbc`, if listed.
+pub(super) fn rule(dxbc: &Container) -> Option<WaveStrategy> {
+    lookup_kv(PROGRAM_STRATEGIES, hash(dxbc))
+}
+
+/// Returns the container-keyed lowering toggles for `dxbc`.
+pub(super) fn lowering(dxbc: &Container) -> LoweringFlags {
+    LoweringFlags::for_hash(hash(dxbc))
+}
+
+/// Unified thread-local emission state for the shader currently being lowered.
+#[derive(Clone, Copy)]
+struct EmissionContext {
+    rules: DxilOverrides,
+    prog_hash: ShaderHash,
+    lowering: LoweringFlags,
+}
+
+impl EmissionContext {
+    const fn empty() -> Self {
+        Self {
+            rules: DxilOverrides::empty(),
+            prog_hash: 0,
+            lowering: LoweringFlags::empty(),
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_EMISSION: Cell<EmissionContext> = const { Cell::new(EmissionContext::empty()) };
+}
+
+/// Generic RAII guard restoring a single [`EmissionContext`] field on drop.
+pub(super) struct ContextGuard<T: Copy> {
+    saved: T,
+    restore: fn(&mut EmissionContext, T),
+}
+
+impl<T: Copy> Drop for ContextGuard<T> {
     fn drop(&mut self) {
-        LOWERING.set(self.0);
-    }
-}
-
-/// Makes `l` the current details on this thread until the result is dropped: the lowering
-/// reads them ([`current_lowering`]) for every form of the program it tries.
-pub(super) fn enter_lowering(l: Lowering) -> EnteredLowering {
-    EnteredLowering(LOWERING.replace(l))
-}
-
-/// The lowering details of the program being emitted on this thread; none outside
-/// [`enter_lowering`].
-pub(super) fn current_lowering() -> Lowering {
-    LOWERING.get()
-}
-
-/// Programs whose stripped forms (`ir::without_early_outs`, `ir::without_skips`, alone or under
-/// the wave-wide branches) keep each `s_cbranch_execz` they leave out as a mark, and keep a wave
-/// that has no lane left there from what the console does not run behind it (`ir::gone_on`,
-/// `lower::Lower::gone`): at an early-out it ends; behind a skip it loads and stores nothing and
-/// leaves every loop at its next test. What in the console code asks for it: with the entries.
-///
-/// Keyed by hash so that no other program reaches the code: CS_ClusterLightsWorldSpace
-/// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
-/// another form with it and stays as it was.
-pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
-
-/// Whether the program in `c` is one of [`STRIPPED_GONE`].
-pub(super) fn stripped_gone(c: &Container) -> bool {
-    stripped_gone_of(hash(c))
-}
-
-fn stripped_gone_of(h: u64) -> bool {
-    STRIPPED_GONE.contains(&h)
-}
-
-/// The hash `c` is known by, as a number (its 16 hex digits).
-pub(super) fn hash(c: &Container) -> u64 {
-    let h = blake3::hash(c.raw);
-    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
-}
-
-/// The rule for the program in `c`, if it has one.
-pub(super) fn rule(c: &Container) -> Option<Rule> {
-    rule_of(hash(c))
-}
-
-fn rule_of(h: u64) -> Option<Rule> {
-    WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
-}
-
-/// [`rules_for`] of a program no table names.
-pub const NO_RULES: [u8; 32] = [0; 32];
-
-/// The rules by hash that apply to the program in `container`, as one digest of their values
-/// (not of their source text, so that a comment or the order of a table's entries changes
-/// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
-/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
-/// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
-/// each translation on it (`larp-gpu` `shader_cache`), and the tables' data files
-/// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
-/// entry edited, added or removed changes the key of the programs it applies to and of no
-/// other. What an entry's fields mean is this file's and the lowering's code, which are.
-pub fn rules_for(container: &[u8]) -> [u8; 32] {
-    let Ok(c) = Container::parse(container) else {
-        return NO_RULES;
-    };
-    let h = hash(&c);
-    let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
-    // [`TABLE`], by the code's key
-    let r = rules(&c);
-    if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
-        f.u64(2);
-        f.bool(swizzle_exec);
-        f.list(unread, |f, u| {
-            let Unread { join, from, regs } = u;
-            f.usize(*join);
-            f.usize(*from);
-            f.list(regs, |f, &r| f.reg(r));
+        let restore_fn = self.restore;
+        let saved_val = self.saved;
+        ACTIVE_EMISSION.with(|slot| {
+            let mut ctx = slot.get();
+            restore_fn(&mut ctx, saved_val);
+            slot.set(ctx);
         });
-        any = true;
     }
-    // [`WHOLE`]
-    if let Some(rule) = rule_of(h) {
-        f.u64(3);
-        f.u64(match rule {
-            Rule::WaveWide => 0,
-            Rule::LanePairs => 1,
-            Rule::ConsoleBranches => 2,
-            Rule::WaveWideMade => 3,
-            Rule::LocalWaves => 4,
-        });
-        any = true;
-    }
-    // the lowering lists
-    let l = lowering_of(h);
-    if l != Lowering::default() {
-        let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
-        } = l;
-        f.u64(4);
-        for on in [alike, halves, batch, counted, chosen_samplers] {
-            f.bool(on);
-        }
-        match own_barriers {
-            None => f.u64(0),
-            Some(dwords) => {
-                f.u64(1);
-                f.u32(dwords);
-            }
-        }
-        f.bool(ordered_views);
-        f.bool(exchanged_adds);
-        if let Some((user_data, dword)) = uint_buffer {
-            f.u64(8);
-            f.u64(u64::from(user_data));
-            f.u32(dword);
-        }
-        any = true;
-    }
-    if idle_lds_reads_of(h) {
-        f.u64(5);
-        any = true;
-    }
-    if stripped_gone_of(h) {
-        f.u64(6);
-        any = true;
-    }
-    if let Some(end) = unwritten_lds_of(h) {
-        f.u64(8);
-        f.u32(end);
-        any = true;
-    }
-    // (tag 7)
-    any |= super::sites::feed(h, &mut f);
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
-/// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
-/// length first, a choice by a number of its own.
-pub(super) struct Feed(blake3::Hasher);
-
-impl Feed {
-    pub(super) fn u64(&mut self, v: u64) {
-        self.0.update(&v.to_le_bytes());
+fn swap_emission_field<T: Copy>(
+    next_val: T,
+    read_fn: fn(&EmissionContext) -> T,
+    write_fn: fn(&mut EmissionContext, T),
+) -> ContextGuard<T> {
+    let saved = ACTIVE_EMISSION.with(|slot| {
+        let mut ctx = slot.get();
+        let old_val = read_fn(&ctx);
+        write_fn(&mut ctx, next_val);
+        slot.set(ctx);
+        old_val
+    });
+    ContextGuard {
+        saved,
+        restore: write_fn,
     }
+}
 
-    pub(super) fn usize(&mut self, v: usize) {
-        self.u64(v as u64);
-    }
+/// RAII guard restoring the previous thread-local [`Rules`] on drop.
+pub(super) type Entered = ContextGuard<DxilOverrides>;
+/// RAII guard restoring the previous thread-local container hash on drop.
+pub(super) type EnteredHash = ContextGuard<ShaderHash>;
+/// RAII guard restoring the previous thread-local [`Lowering`] flags on drop.
+pub(super) type EnteredLowering = ContextGuard<LoweringFlags>;
 
-    pub(super) fn u32(&mut self, v: u32) {
-        self.u64(u64::from(v));
-    }
+/// Installs `next_rules` on the current thread until the returned guard drops.
+pub(super) fn enter(next_rules: DxilOverrides) -> Entered {
+    swap_emission_field(next_rules, |c| c.rules, |c, v| c.rules = v)
+}
 
-    pub(super) fn u8(&mut self, v: u8) {
-        self.u64(u64::from(v));
-    }
+/// Returns the active thread-local [`Rules`] (default empty outside [`enter`]).
+pub(super) fn current() -> DxilOverrides {
+    ACTIVE_EMISSION.with(|slot| slot.get().rules)
+}
 
-    pub(super) fn bool(&mut self, v: bool) {
-        self.u64(u64::from(v));
-    }
+/// Installs `prog_hash` on the current thread until the returned guard drops.
+pub(super) fn enter_hash(prog_hash: ShaderHash) -> EnteredHash {
+    swap_emission_field(prog_hash, |c| c.prog_hash, |c, v| c.prog_hash = v)
+}
 
-    pub(super) fn reg(&mut self, r: Reg) {
-        match r {
-            Reg::S(n) => {
-                self.u64(0);
-                self.u8(n);
-            }
-            Reg::Scc => self.u64(1),
-            Reg::V(n) => {
-                self.u64(2);
-                self.u8(n);
-            }
+/// Returns the active thread-local container hash (`0` outside [`enter_hash`]).
+pub(super) fn current_hash() -> ShaderHash {
+    ACTIVE_EMISSION.with(|slot| slot.get().prog_hash)
+}
+
+/// Installs `next_lowering` on the current thread until the returned guard drops.
+pub(super) fn enter_lowering(next_lowering: LoweringFlags) -> EnteredLowering {
+    swap_emission_field(next_lowering, |c| c.lowering, |c, v| c.lowering = v)
+}
+
+/// Returns the active thread-local [`Lowering`] (default empty outside [`enter_lowering`]).
+pub(super) fn current_lowering() -> LoweringFlags {
+    ACTIVE_EMISSION.with(|slot| slot.get().lowering)
+}
+
+/// Sentinel digest returned by [`rules_for`] when no override applies to a shader.
+pub const NO_RULES: [u8; 32] = [0u8; 32];
+
+/// Canonical section tags fed into [`DigestEncoder`] by [`rules_for`].
+/// Tag `7` is reserved for `super::sites::feed`.
+#[repr(u64)]
+enum DigestSection {
+    CodePatch = 1,
+    DxilRules = 2,
+    WholeStrategy = 3,
+    LoweringFlags = 4,
+    IdleLdsReads = 5,
+    StrippedGone = 6,
+    UnwrittenLds = 8,
+}
+
+/// Canonical little-endian BLAKE3 stream encoder for per-shader rule digests.
+pub(super) struct DigestEncoder {
+    hasher: blake3::Hasher,
+}
+
+/// Module-visible alias preserving the [`Feed`] encoder name used by `emit::sites`.
+pub(super) type Feed = DigestEncoder;
+
+impl DigestEncoder {
+    fn new() -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
         }
     }
 
-    pub(super) fn list<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
-        self.usize(items.len());
+    fn finish(self) -> [u8; 32] {
+        *self.hasher.finalize().as_bytes()
+    }
+
+    fn section(&mut self, tag: DigestSection) {
+        self.u64(tag as u64);
+    }
+
+    pub(super) fn u64(&mut self, value: u64) {
+        self.hasher.update(&value.to_le_bytes());
+    }
+
+    pub(super) fn usize(&mut self, value: usize) {
+        self.u64(value as u64);
+    }
+
+    pub(super) fn u32(&mut self, value: u32) {
+        self.u64(u64::from(value));
+    }
+
+    pub(super) fn u8(&mut self, value: u8) {
+        self.u64(u64::from(value));
+    }
+
+    pub(super) fn bool(&mut self, flag: bool) {
+        self.u64(u64::from(flag));
+    }
+
+    pub(super) fn reg(&mut self, reg: Reg) {
+        let (kind_tag, reg_idx) = match reg {
+            Reg::S(idx) => (0u64, Some(idx)),
+            Reg::Scc => (1u64, None),
+            Reg::V(idx) => (2u64, Some(idx)),
+        };
+        self.u64(kind_tag);
+        if let Some(idx) = reg_idx {
+            self.u8(idx);
+        }
+    }
+
+    pub(super) fn list<T>(&mut self, items: &[T], mut encode_item: impl FnMut(&mut Self, &T)) {
+        self.u64(items.len() as u64);
         for item in items {
-            each(self, item);
+            encode_item(self, item);
         }
+    }
+
+    fn encode_code_patch(&mut self, patch: &Gfx10Patch) {
+        self.section(DigestSection::CodePatch);
+        self.usize(patch.len);
+        self.u64(patch.fnv);
+        self.usize(patch.from);
+        self.usize(patch.to);
+        self.list(patch.words, |enc, &word| enc.u32(word));
+        self.bool(patch.every_host);
+    }
+
+    fn encode_dxil_rules(&mut self, overrides: DxilOverrides) {
+        self.section(DigestSection::DxilRules);
+        self.bool(overrides.swizzle_exec);
+        self.list(overrides.unread, |enc, edge| {
+            enc.usize(edge.join);
+            enc.usize(edge.from);
+            enc.list(edge.regs, |inner, &reg| inner.reg(reg));
+        });
+    }
+
+    fn encode_strategy(&mut self, strategy: WaveStrategy) {
+        self.section(DigestSection::WholeStrategy);
+        self.u64(strategy as u64);
+    }
+
+    fn encode_lowering(&mut self, cfg: LoweringFlags) {
+        self.section(DigestSection::LoweringFlags);
+        self.bool(cfg.alike);
+        self.bool(cfg.halves);
+        self.bool(cfg.batch);
+        self.bool(cfg.counted);
+        self.bool(cfg.chosen_samplers);
+        match cfg.own_barriers {
+            None => self.u64(0),
+            Some(limit_dwords) => {
+                self.u64(1);
+                self.u32(limit_dwords);
+            }
+        }
+        self.bool(cfg.ordered_views);
+        self.bool(cfg.exchanged_adds);
+        if let Some((user_data, table_dword)) = cfg.uint_buffer {
+            self.u64(8);
+            self.u64(u64::from(user_data));
+            self.u32(table_dword);
+        }
+    }
+}
+
+/// Computes the canonical 32-byte digest of all active per-shader overrides
+/// matching `raw_container`, or [`NO_RULES`] if no override applies.
+///
+/// Consumed by `pegasus-gpu` shader caching so edits to `emit/by_hash/*` or
+/// `emit/sites/table.rs` invalidate only the affected shader binaries.
+pub fn rules_for(raw_container: &[u8]) -> [u8; 32] {
+    let parsed = match Container::parse(raw_container) {
+        Ok(dxbc) => dxbc,
+        Err(_) => return NO_RULES,
+    };
+    let prog_hash = hash(&parsed);
+    let mut encoder = DigestEncoder::new();
+    let mut matched_any = false;
+
+    if let Ok(program) = super::extract_stage_program(&parsed) {
+        let fp = ProgramFingerprint::from_code(&program.code);
+        let mask = ACTIVE_FULL_RT_MASK.load(Ordering::Relaxed);
+        let is_wave32 = super::host_uses_wave32();
+        for patch in matching_code_patches(fp, mask, is_wave32) {
+            encoder.encode_code_patch(patch);
+            matched_any = true;
+        }
+    }
+
+    let dxil_overrides = rules(&parsed);
+    if dxil_overrides != DxilOverrides::empty() {
+        encoder.encode_dxil_rules(dxil_overrides);
+        matched_any = true;
+    }
+
+    if let Some(strategy) = lookup_kv(PROGRAM_STRATEGIES, prog_hash) {
+        encoder.encode_strategy(strategy);
+        matched_any = true;
+    }
+
+    let lower_cfg = LoweringFlags::for_hash(prog_hash);
+    if lower_cfg != LoweringFlags::empty() {
+        encoder.encode_lowering(lower_cfg);
+        matched_any = true;
+    }
+
+    if IDLE_LDS_READ_SET.contains(&prog_hash) {
+        encoder.section(DigestSection::IdleLdsReads);
+        matched_any = true;
+    }
+
+    if STRIPPED_GONE.contains(&prog_hash) {
+        encoder.section(DigestSection::StrippedGone);
+        matched_any = true;
+    }
+
+    if let Some(unwritten_byte) = lookup_kv(UNWRITTEN_LDS_BOUNDS, prog_hash) {
+        encoder.section(DigestSection::UnwrittenLds);
+        encoder.u32(unwritten_byte);
+        matched_any = true;
+    }
+
+    if super::sites::feed(prog_hash, &mut encoder) {
+        matched_any = true;
+    }
+
+    if matched_any {
+        encoder.finish()
+    } else {
+        NO_RULES
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
-    /// A stretch lies on words inside its program and holds no more words than it has room
-    /// for.
-    fn well_formed(r: &Code) -> bool {
-        r.from < r.to && r.from % 4 == 0 && r.to % 4 == 0 && r.to <= r.len && r.words.len() * 4 <= r.to - r.from
+    fn validate_patch_bounds(patch: &Gfx10Patch) -> bool {
+        let aligned = (patch.from & 3) == 0 && (patch.to & 3) == 0;
+        let ordered = patch.from < patch.to && patch.to <= patch.len;
+        let fits = patch.words.len().saturating_mul(4) <= (patch.to - patch.from);
+        aligned && ordered && fits
     }
 
     #[test]
     fn the_stretches_of_both_code_tables_are_well_formed() {
-        for r in CODE.iter().chain(full_rt_rules(u32::MAX)) {
-            assert!(well_formed(r), "{:#x} {:#x}..{:#x}", r.fnv, r.from, r.to);
+        for patch in CODE.iter().chain(active_full_rt_patches(u32::MAX)) {
+            assert!(
+                validate_patch_bounds(patch),
+                "malformed patch span for fnv={:#018x}: {:#x}..{:#x} (len={}, words={})",
+                patch.fnv,
+                patch.from,
+                patch.to,
+                patch.len,
+                patch.words.len()
+            );
         }
     }
 
     #[test]
     fn full_rt_rules_have_one_part_each_and_none_applies_unasked() {
-        assert_eq!(full_rt_rules(0).count(), 0);
-        assert_eq!(full_rt_rules(u32::MAX).count(), CODE_FULL_RT.len());
-        for (part, _) in CODE_FULL_RT {
-            assert_eq!(part.count_ones(), 1, "part {part:#x}");
-            assert_eq!(full_rt_rules(*part).count(), CODE_FULL_RT.iter().filter(|(p, _)| p == part).count());
+        assert_eq!(active_full_rt_patches(0).count(), 0);
+        assert_eq!(active_full_rt_patches(u32::MAX).count(), CODE_FULL_RT.len());
+
+        for &(part_bit, _) in CODE_FULL_RT {
+            assert!(
+                part_bit.is_power_of_two(),
+                "Full-RT mask {part_bit:#x} must set exactly one bit"
+            );
+            let expected = CODE_FULL_RT
+                .iter()
+                .filter(|&&(mask, _)| mask == part_bit)
+                .count();
+            assert_eq!(active_full_rt_patches(part_bit).count(), expected);
         }
     }
 
-    /// A program's stretches do not overlap, whichever table they are from: both tables'
-    /// rules are found by the code as stored and applied one after the other.
     #[test]
     fn no_two_stretches_of_a_program_overlap() {
-        let all: Vec<&Code> = CODE.iter().chain(full_rt_rules(u32::MAX)).collect();
-        for (i, a) in all.iter().enumerate() {
-            for b in &all[i + 1..] {
-                if (a.len, a.fnv) == (b.len, b.fnv) {
-                    assert!(a.to <= b.from || b.to <= a.from, "{:#x}: {:#x}..{:#x} and {:#x}..{:#x}", a.fnv, a.from, a.to, b.from, b.to);
+        let combined: Vec<&Gfx10Patch> = CODE
+            .iter()
+            .chain(active_full_rt_patches(u32::MAX))
+            .collect();
+        for (lhs_idx, lhs) in combined.iter().enumerate() {
+            for rhs in &combined[lhs_idx + 1..] {
+                if lhs.len == rhs.len && lhs.fnv == rhs.fnv {
+                    let disjoint = lhs.to <= rhs.from || rhs.to <= lhs.from;
+                    assert!(
+                        disjoint,
+                        "overlapping patches on fnv={:#018x}: {:#x}..{:#x} vs {:#x}..{:#x}",
+                        lhs.fnv, lhs.from, lhs.to, rhs.from, rhs.to
+                    );
                 }
             }
         }
     }
 
-    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
-    /// twice only the first entry would be read, and a list that names one twice holds a copy
-    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
-    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
-    /// depend on the order.
     #[test]
-    fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
-            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
-            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
-            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
-            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
-            ("ALIKE", ALIKE.to_vec()),
-            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
-            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
-            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
-            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
-            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
-            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
-            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+    fn tables_name_each_program_once() -> Result<(), String> {
+        let registries: [(&str, Vec<ShaderHash>); 14] = [
+            (
+                "DXIL_RULES",
+                DXIL_RULES.iter().map(|r| r.dxil_hash).collect(),
+            ),
+            (
+                "PROGRAM_STRATEGIES",
+                PROGRAM_STRATEGIES.iter().map(|&(h, _)| h).collect(),
+            ),
+            (
+                "OWN_BARRIER_LDS_LIMITS",
+                OWN_BARRIER_LDS_LIMITS.iter().map(|&(h, _)| h).collect(),
+            ),
+            (
+                "UNWRITTEN_LDS_BOUNDS",
+                UNWRITTEN_LDS_BOUNDS.iter().map(|&(h, _)| h).collect(),
+            ),
+            (
+                "UINT_TILE_BUFFER_OVERRIDES",
+                UINT_TILE_BUFFER_OVERRIDES.iter().map(|&(h, _)| h).collect(),
+            ),
+            ("IDLE_LDS_READ_SET", IDLE_LDS_READ_SET.to_vec()),
+            ("ALIKE_WAVE_SET", ALIKE_WAVE_SET.to_vec()),
+            ("HALF_WAVE_LDS_SET", HALF_WAVE_LDS_SET.to_vec()),
+            ("BATCHED_LANE_READ_SET", BATCHED_LANE_READ_SET.to_vec()),
+            ("COUNTED_VIEW_SET", COUNTED_VIEW_SET.to_vec()),
+            ("CHOSEN_SAMPLER_SET", CHOSEN_SAMPLER_SET.to_vec()),
+            ("ORDERED_VIEW_SET", ORDERED_VIEW_SET.to_vec()),
+            ("EXCHANGED_ADD_SET", EXCHANGED_ADD_SET.to_vec()),
+            ("STRIPPED_GONE_SET", STRIPPED_GONE.to_vec()),
         ];
-        for (name, table) in tables {
-            let mut seen = std::collections::HashSet::new();
-            let twice: Vec<String> = table
-                .iter()
-                .filter(|&&h| !seen.insert(h))
-                .map(|h| format!("{h:016x}"))
+
+        for (registry_name, hashes) in registries {
+            let mut visited = BTreeSet::new();
+            let duplicates: Vec<String> = hashes
+                .into_iter()
+                .filter(|&item| !visited.insert(item))
+                .map(|dup| format!("{dup:016x}"))
                 .collect();
-            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+            if !duplicates.is_empty() {
+                return Err(format!(
+                    "duplicate hash(es) in {registry_name}: {duplicates:?}"
+                ));
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn thread_local_guards_restore_independent_fields() {
+        let initial_rules = current();
+        let initial_hash = current_hash();
+        let initial_lowering = current_lowering();
+
+        let custom_rules = DxilOverrides {
+            swizzle_exec: true,
+            unread: &[],
+        };
+        let custom_lowering = LoweringFlags {
+            ordered_views: true,
+            own_barriers: Some(1024),
+            ..LoweringFlags::empty()
+        };
+
+        let guard_rules = enter(custom_rules);
+        let guard_hash = enter_hash(0x1122_3344_5566_7788);
+        let guard_lowering = enter_lowering(custom_lowering);
+
+        assert_eq!(current(), custom_rules);
+        assert_eq!(current_hash(), 0x1122_3344_5566_7788);
+        assert_eq!(current_lowering(), custom_lowering);
+
+        // Drop out of LIFO order to confirm field-level isolation.
+        drop(guard_rules);
+        assert_eq!(current(), initial_rules);
+        assert_eq!(current_hash(), 0x1122_3344_5566_7788);
+        assert_eq!(current_lowering(), custom_lowering);
+
+        drop(guard_lowering);
+        assert_eq!(current_lowering(), initial_lowering);
+        assert_eq!(current_hash(), 0x1122_3344_5566_7788);
+
+        drop(guard_hash);
+        assert_eq!(current_hash(), initial_hash);
+    }
+
+    #[test]
+    fn fnv1a_code_key_and_empty_container_digest() {
+        assert_eq!(code_key(&[]), FNV1A_64_OFFSET);
+        assert_eq!(code_key(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(rules_for(&[]), NO_RULES);
     }
 }

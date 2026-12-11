@@ -1,628 +1,1027 @@
-//! Which of the host's processors the title runs on.
+//! Host-adaptive CPU affinity and thread placement for Xbox Series titles.
 //!
-//! The console is uniform: eight cores of one kind with two hardware
-//! threads each, seven of them the title's, which are the fourteen
-//! processors its masks count. The title places its threads by those
-//! numbers with `SetThreadGroupAffinity`, its only placement call (the five
-//! recording threads share 8 to 12). On the console that only keeps groups
-//! of threads apart; it says nothing about which of a host's cores are the
-//! better ones, and a host has kinds: cores with a larger shared cache, or
-//! cores of a faster class.
+//! Xbox Series consoles expose 14 uniform logical processors to title code
+//! (7 physical cores with 2-way SMT). Titles distribute threads across those
+//! 14 indices using `SetThreadGroupAffinity`, while middleware occasionally
+//! calls `SetThreadAffinityMask`. On PC hardware, logical processor numbering
+//! varies widely across single-CCD X3D chips, asymmetric/symmetric dual-CCD
+//! Ryzen CPUs, hybrid P/E-core Intel CPUs, and Linux/Proton schedulers.
 //!
-//! `PEGASUS_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
-//!   each thread is bound by itself, before it runs anything of its own:
-//!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
-//!   - every thread a title image creates: the title's `CreateThread` is
-//!     this module's, which creates it suspended and binds it ([`CreateThread`]);
-//!   - the layer's threads that run title code (the task queues' workers,
-//!     delayed deliveries and completions, input callbacks, suspend
-//!     routines) as each starts ([`title_thread`]);
-//!   - the layer's frame threads as each starts (`pegasus_gpu::on_frame_thread`).
-//!
-//!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
-//!   video library's, for its own threads: one console processor) is not
-//!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
-//!   off those cores, or put it on one processor of them.
-//!
-//!   A thread the card driver starts from the host's own side under Proton
-//!   is not a Windows thread: it takes its creator's mask (Linux), which is
-//!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
-//! - `title`: the process is not bound, and a mask of console processors is
-//!   translated: each console processor is one host core, taken in the
-//!   host's order, and the thread may run on every hardware thread of the
-//!   cores its mask names. (The call as it was put the five recording
-//!   threads on two cores and a half on Windows, which numbers a core's two
-//!   hardware threads next to each other: the other hardware thread of a
-//!   recording thread's core busy for 76 to 84% of its running time, kernel
-//!   traces.) A host that cannot give each console processor
-//!   a core of its own gets no placement.
-//! - `free`: nothing is bound and no mask is passed on.
+//! The `PEGASUS_CORES` environment variable controls placement strategy:
+//! - `fast` (default): identifies the host's optimal compute domain (highest
+//!   efficiency class intersected with the preferred L3 cache domain) inside
+//!   the process's allowed affinity mask. When that domain is a strict subset
+//!   of the process mask, title threads and GPU frame workers are pinned to it
+//!   individually on startup while background threads (shader compilation,
+//!   streaming I/O, audio, host drivers) remain free across all process CPUs.
+//!   When all process processors are already uniform, no thread pinning is
+//!   imposed. Title `SetThreadGroupAffinity` requests are suppressed so console
+//!   indices cannot misplace threads.
+//! - `title`: translates console logical processor indices `0..14` one-to-one
+//!   onto distinct fast physical cores when the host provides at least 14 of
+//!   them within processor group 0; otherwise console masks are dropped.
+//! - `free`: disables all pinning and ignores title group-affinity masks.
+
 #![allow(non_snake_case)]
-// Title code calls this through its import table, passing pointers the real
-// API would trust.
+// Win32 import shims receive raw pointers supplied directly by title binaries.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
-/// `GROUP_AFFINITY`.
+/// Win32 `GROUP_AFFINITY` ABI structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GroupAffinity {
-    mask: usize,
-    group: u16,
-    reserved: [u16; 3],
+pub struct Win32GroupAffinity {
+    processor_mask: usize,
+    processor_group: u16,
+    reserved_words: [u16; 3],
 }
 
-/// Processors the console gives a title, numbered from 0.
-const CONSOLE_PROCESSORS: usize = 14;
+/// Number of logical processors exposed to title code on Xbox Series hardware.
+const XBOX_TITLE_THREADS: usize = 14;
 
-/// Why the host has no core for each console processor.
-#[derive(Clone, Copy)]
-enum NoCores {
-    /// The host would not describe its cores.
-    NotTold,
-    /// Its processors are in more than one group: a thread's mask names
-    /// processors of one group only.
-    Groups,
-    /// It has this many cores of its fastest kind, fewer than the console
-    /// has processors.
-    Few(usize),
+/// Win32 `LOGICAL_PROCESSOR_RELATIONSHIP::RelationProcessorCore`.
+const REL_PROCESSOR_CORE: u32 = 0;
+/// Win32 `LOGICAL_PROCESSOR_RELATIONSHIP::RelationCache`.
+const REL_CACHE: u32 = 2;
+/// Win32 `CREATE_SUSPENDED` thread creation flag.
+const WIN32_CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Physical processor core reported by the host OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoreEntry {
+    efficiency_class: u8,
+    logical_mask: u64,
 }
 
-/// The host's cores of its fastest kind in the host's order, as the mask of
-/// each core's processors: the first [`CONSOLE_PROCESSORS`] of them, one
-/// for each console processor.
-fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
-    static CORES: OnceLock<Result<[u64; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
-    CORES.get_or_init(|| {
-        let cores = host_cores();
-        match &cores {
-            Ok(cores) => tracing::info!(
-                "thread placement: a console processor is a host core; console processors 0 to {} are the host's \
-                 processors {}",
-                CONSOLE_PROCESSORS - 1,
-                cores.iter().map(|&core| listed(core)).collect::<Vec<_>>().join(", ")
-            ),
-            Err(why) => tracing::info!(
-                "thread placement: the host has no core for each of the console's {CONSOLE_PROCESSORS} processors \
-                 ({}); the title's placement of its threads is not passed on",
-                match why {
-                    NoCores::NotTold => "it would not describe its cores".to_owned(),
-                    NoCores::Groups => "its processors are in more than one group".to_owned(),
-                    NoCores::Few(cores) => format!("it has {cores} cores of its fastest kind"),
-                }
-            ),
-        }
-        cores
-    })
+/// Level-3 cache domain within processor group 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct L3Domain {
+    size_bytes: u32,
+    logical_mask: u64,
 }
 
-/// `RelationProcessorCore`.
-const CORE: u32 = 0;
-/// `RelationCache`.
-const CACHE: u32 = 2;
+/// Reason a host cannot supply one dedicated fast physical core per console thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopologyIssue {
+    Unavailable,
+    MultiGroup,
+    InsufficientFastCores(usize),
+}
 
-/// The host's description of itself by `relation`
-/// (`GetLogicalProcessorInformationEx`): of each entry, its bytes.
-fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
-    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32);
-    let mut len = 0u32;
-    describe(relation, std::ptr::null_mut(), &mut len);
-    // (In 8-byte words: the entries hold 8-byte masks.)
-    let mut words = vec![0u64; (len as usize).div_ceil(8)];
-    if len == 0 || describe(relation, words.as_mut_ptr().cast(), &mut len) == 0 {
-        return None;
-    }
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
-    let mut entries = Vec::new();
-    let mut at = 0;
-    while at + 8 <= bytes.len() {
-        let size = word(&bytes, at + 4, 4) as usize;
-        if size < 8 || at + size > bytes.len() {
+/// Parsed single-group CPU topology snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HostTopology {
+    cores: Vec<CoreEntry>,
+    l3_domains: Vec<L3Domain>,
+}
+
+#[inline]
+fn read_le_u16(buf: &[u8], offset: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_le_u32(buf: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_le_u64(buf: &[u8], offset: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Walks a raw `GetLogicalProcessorInformationEx` buffer, yielding `(relationship, record_bytes)`.
+fn walk_topology_records(buf: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let mut records: Vec<(u32, &[u8])> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < buf.len() {
+        let relationship = read_le_u32(buf, cursor)?;
+        let record_len = read_le_u32(buf, cursor + 4)? as usize;
+        if record_len < 8 || cursor.checked_add(record_len)? > buf.len() {
             return None;
         }
-        if word(&bytes, at, 4) as u32 == relation {
-            entries.push(bytes[at..at + size].to_vec());
-        }
-        at += size;
+        records.push((relationship, &buf[cursor..cursor + record_len]));
+        cursor += record_len;
     }
-    Some(entries)
+    Some(records)
 }
 
-/// The `n` bytes of `bytes` at `at` as a number.
-fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
-    bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
-}
-
-/// The host's cores: of each, its efficiency class and its processors.
-fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
-    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
-    /// relationship and size, flags, efficiency class, 20 reserved bytes,
-    /// the group count at 30, the group's mask at 32 and its number at 40.
-    const ENTRY: usize = 48;
-    let mut found = Vec::new();
-    for entry in described(CORE).ok_or(NoCores::NotTold)? {
-        if entry.len() < ENTRY {
-            return Err(NoCores::NotTold);
-        }
-        if word(&entry, 30, 2) != 1 || word(&entry, 40, 2) != 0 {
-            return Err(NoCores::Groups);
-        }
-        found.push((entry[9], word(&entry, 32, 8)));
-    }
-    Ok(found)
-}
-
-/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+/// Parses `RelationProcessorCore` entries from a raw OS topology buffer.
 ///
-/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
-    let largest = caches
-        .iter()
-        .filter(|(_, mask)| *mask & fast != 0)
-        .map(|(size, _)| *size)
-        .max();
-    let Some(largest) = largest else {
-        return 0;
-    };
-    let mut masks: Vec<u64> = caches
-        .iter()
-        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
-        .map(|(_, mask)| *mask & fast)
-        .collect();
-    masks.sort_unstable();
-    masks.dedup();
-    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
-        && let Some(mask) = masks
-            .iter()
-            .copied()
-            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
-    {
-        return mask;
+/// Expected `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` layout for a core entry:
+/// - `0..4`: `Relationship` (`0`)
+/// - `4..8`: `Size` (`>= 48`)
+/// - `9`: `Processor.EfficiencyClass`
+/// - `30..32`: `Processor.GroupCount`
+/// - `32..40`: `Processor.GroupMask[0].Mask`
+/// - `40..42`: `Processor.GroupMask[0].Group`
+fn parse_core_entries(buf: &[u8]) -> Result<Vec<CoreEntry>, TopologyIssue> {
+    const MIN_CORE_RECORD_LEN: usize = 48;
+    let records = walk_topology_records(buf).ok_or(TopologyIssue::Unavailable)?;
+    let mut cores = Vec::new();
+    for (relationship, rec) in records {
+        if relationship != REL_PROCESSOR_CORE {
+            continue;
+        }
+        if rec.len() < MIN_CORE_RECORD_LEN {
+            return Err(TopologyIssue::Unavailable);
+        }
+        let group_count = read_le_u16(rec, 30).ok_or(TopologyIssue::Unavailable)?;
+        let group_id = read_le_u16(rec, 40).ok_or(TopologyIssue::Unavailable)?;
+        if group_count != 1 || group_id != 0 {
+            return Err(TopologyIssue::MultiGroup);
+        }
+        let logical_mask = read_le_u64(rec, 32).ok_or(TopologyIssue::Unavailable)?;
+        cores.push(CoreEntry {
+            efficiency_class: rec[9],
+            logical_mask,
+        });
     }
-    masks.into_iter().fold(0, |all, mask| all | mask)
+    if cores.is_empty() {
+        return Err(TopologyIssue::Unavailable);
+    }
+    Ok(cores)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+/// Parses group-0 L3 `RelationCache` entries from a raw OS topology buffer.
+///
+/// Expected `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` layout for a cache entry:
+/// - `0..4`: `Relationship` (`2`)
+/// - `4..8`: `Size` (`>= 56`)
+/// - `8`: `Cache.Level` (`3` for L3)
+/// - `12..16`: `Cache.CacheSize`
+/// - `40..48`: `Cache.GroupMask.Mask`
+/// - `48..50`: `Cache.GroupMask.Group`
+fn parse_l3_entries(buf: &[u8]) -> Vec<L3Domain> {
+    const MIN_CACHE_RECORD_LEN: usize = 56;
+    let Some(records) = walk_topology_records(buf) else {
+        return Vec::new();
+    };
+    let mut domains = Vec::new();
+    for (relationship, rec) in records {
+        if relationship != REL_CACHE || rec.len() < MIN_CACHE_RECORD_LEN {
+            continue;
+        }
+        if rec[8] != 3 || read_le_u16(rec, 48) != Some(0) {
+            continue;
+        }
+        if let (Some(size_bytes), Some(logical_mask)) = (read_le_u32(rec, 12), read_le_u64(rec, 40))
+        {
+            domains.push(L3Domain {
+                size_bytes,
+                logical_mask,
+            });
+        }
+    }
+    domains
 }
 
-/// What `PEGASUS_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Fast,
-    Title,
-    Free,
+/// Queries the raw `GetLogicalProcessorInformationEx` byte buffer for `relation`.
+fn query_topology_bytes(relation: u32) -> Option<Vec<u8>> {
+    let query_fn = host!(
+        "kernel32.dll",
+        "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32
+    );
+    let mut required_bytes = 0u32;
+    query_fn(relation, std::ptr::null_mut(), &mut required_bytes);
+    if required_bytes == 0 {
+        return None;
+    }
+    // Backing buffer aligned to 8 bytes because the OS writes 64-bit masks inside records.
+    let mut aligned = vec![0u64; (required_bytes as usize).div_ceil(size_of::<u64>())];
+    if query_fn(relation, aligned.as_mut_ptr().cast(), &mut required_bytes) == 0 {
+        return None;
+    }
+    let byte_len = (required_bytes as usize).min(aligned.len() * size_of::<u64>());
+    // SAFETY: `aligned` holds `aligned.len() * 8 >= byte_len` initialized bytes.
+    let raw = unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), byte_len) };
+    Some(raw.to_vec())
 }
 
-/// The mode, read when first asked ([`start`]).
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = match pegasus_core::env::var("PEGASUS_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: PEGASUS_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
+impl HostTopology {
+    fn query() -> Result<Self, TopologyIssue> {
+        let core_bytes =
+            query_topology_bytes(REL_PROCESSOR_CORE).ok_or(TopologyIssue::Unavailable)?;
+        let cores = parse_core_entries(&core_bytes)?;
+        let l3_domains = query_topology_bytes(REL_CACHE)
+            .map(|buf| parse_l3_entries(&buf))
+            .unwrap_or_default();
+        Ok(Self { cores, l3_domains })
+    }
+
+    fn fastest_class(&self) -> Option<u8> {
+        self.cores.iter().map(|c| c.efficiency_class).max()
+    }
+
+    fn fastest_logical_mask(&self) -> Option<u64> {
+        let top_class = self.fastest_class()?;
+        let mask = self
+            .cores
+            .iter()
+            .filter(|c| c.efficiency_class == top_class)
+            .fold(0u64, |acc, c| acc | c.logical_mask);
+        (mask != 0).then_some(mask)
+    }
+
+    /// Selects the optimal L3 domain subset overlapping `fast_mask`.
+    ///
+    /// - Asymmetric L3 domains (e.g. X3D + standard CCD): picks the largest L3
+    ///   cache domain.
+    /// - Symmetric multi-CCD CPUs (multiple max-size L3 domains): picks the
+    ///   lowest-numbered domain when a single CCD supplies at least
+    ///   [`XBOX_TITLE_THREADS`] logical processors, avoiding cross-CCD latency;
+    ///   otherwise preserves the union across all max-size domains.
+    fn select_l3_mask(domains: &[L3Domain], fast_mask: u64) -> u64 {
+        let Some(max_l3_bytes) = domains
+            .iter()
+            .filter(|d| (d.logical_mask & fast_mask) != 0)
+            .map(|d| d.size_bytes)
+            .max()
+        else {
+            return 0;
+        };
+        let mut eligible: Vec<u64> = domains
+            .iter()
+            .filter(|d| d.size_bytes == max_l3_bytes)
+            .map(|d| d.logical_mask & fast_mask)
+            .filter(|&m| m != 0)
+            .collect();
+        eligible.sort_unstable_by_key(|m| (m.trailing_zeros(), *m));
+        eligible.dedup();
+        if eligible.len() > 1
+            && let Some(&single_ccd) = eligible
+                .iter()
+                .find(|&&m| m.count_ones() as usize >= XBOX_TITLE_THREADS)
+        {
+            return single_ccd;
+        }
+        eligible.into_iter().fold(0u64, |acc, m| acc | m)
+    }
+
+    /// Returns the preferred logical processor bitmask for title and frame threads.
+    fn preferred_mask(&self) -> Option<u64> {
+        let fast_mask = self.fastest_logical_mask()?;
+        let l3_subset = Self::select_l3_mask(&self.l3_domains, fast_mask);
+        Some(if l3_subset != 0 { l3_subset } else { fast_mask })
+    }
+
+    /// Assigns one distinct host physical core from the fastest efficiency class
+    /// to each of the 14 console logical processors, ordered by lowest CPU index.
+    fn build_console_core_table(&self) -> Result<[u64; XBOX_TITLE_THREADS], TopologyIssue> {
+        let top_class = self.fastest_class().ok_or(TopologyIssue::Unavailable)?;
+        let mut fast_cores: Vec<u64> = self
+            .cores
+            .iter()
+            .filter(|c| c.efficiency_class == top_class && c.logical_mask != 0)
+            .map(|c| c.logical_mask)
+            .collect();
+        fast_cores.sort_unstable_by_key(|m| m.trailing_zeros());
+        if fast_cores.len() < XBOX_TITLE_THREADS {
+            return Err(TopologyIssue::InsufficientFastCores(fast_cores.len()));
+        }
+        Ok(std::array::from_fn(|slot| fast_cores[slot]))
+    }
+}
+
+/// Active placement mode selected via `PEGASUS_CORES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacementPolicy {
+    FastDomain,
+    TranslateConsole,
+    Unmanaged,
+}
+
+fn active_policy() -> PlacementPolicy {
+    static POLICY: OnceLock<PlacementPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_CORES");
+        let parsed = match raw.as_deref().map(str::trim) {
+            Ok("title") => PlacementPolicy::TranslateConsole,
+            Ok("free") => PlacementPolicy::Unmanaged,
+            Ok("fast") | Err(_) => PlacementPolicy::FastDomain,
+            Ok(invalid) => {
+                tracing::warn!(
+                    value = invalid,
+                    "placement: unrecognized PEGASUS_CORES value (expected fast, title, or free); defaulting to fast"
+                );
+                PlacementPolicy::FastDomain
             }
         };
-        if mode == Mode::Free {
-            tracing::info!("thread placement: PEGASUS_CORES=free; nothing is bound");
+        if parsed == PlacementPolicy::Unmanaged {
+            tracing::info!("placement: PEGASUS_CORES=free; leaving thread affinity unmanaged");
         }
-        mode
+        parsed
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
-pub fn start() {
-    if bound_to().is_some() {
-        pegasus_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
-        pegasus_gpu::on_report(report);
+/// Formats a 64-bit processor affinity mask into compact ranges (e.g. `"0-7, 12, 14-15"`).
+fn format_cpu_ranges(mut mask: u64) -> String {
+    let mut parts = Vec::new();
+    let mut bit = 0u32;
+    while mask != 0 {
+        let gap = mask.trailing_zeros();
+        bit += gap;
+        mask >>= gap;
+        let run = mask.trailing_ones();
+        let last = bit + run - 1;
+        if run == 1 {
+            parts.push(format!("{bit}"));
+        } else {
+            parts.push(format!("{bit}-{last}"));
+        }
+        if run >= 64 {
+            break;
+        }
+        mask >>= run;
+        bit += run;
     }
+    parts.join(", ")
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
-}
-
-fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
-        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+/// Computes the host processor affinity mask for `PlacementPolicy::FastDomain`.
+///
+/// Returns `None` if the policy does not pin, topology cannot be read in group 0,
+/// or every processor allowed to the process already sits inside the preferred domain.
+fn compute_fast_pin_mask() -> Option<usize> {
+    let get_proc = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void);
+    let get_mask = host!(
+        "kernel32.dll",
+        "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32
+    );
+    let mut process_mask = 0usize;
+    let mut system_mask = 0usize;
+    if get_mask(get_proc(), &mut process_mask, &mut system_mask) == 0 {
+        tracing::warn!("placement: GetProcessAffinityMask failed; skipping core pinning");
         return None;
     }
-    let Some(better) = better() else {
-        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+    let topology = match HostTopology::query() {
+        Ok(topo) => topo,
+        Err(issue) => {
+            tracing::info!(
+                ?issue,
+                "placement: host CPU topology unavailable in group 0; skipping core pinning"
+            );
+            return None;
+        }
+    };
+    let Some(preferred) = topology.preferred_mask() else {
+        tracing::info!("placement: no preferred core domain identified; skipping core pinning");
         return None;
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let allowed = process_mask as u64;
+    let pinned = preferred & allowed;
+    if pinned == 0 || pinned == allowed {
         tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
+            allowed = format_cpu_ranges(allowed),
+            "placement: all process CPUs belong to the same optimal domain; no pinning required"
         );
         return None;
     }
     tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+        pinned = format_cpu_ranges(pinned),
+        allowed = format_cpu_ranges(allowed),
+        "placement: pinning title and GPU frame threads to optimal core domain; background workers stay unrestricted"
     );
-    Some(wanted as usize)
+    Some(pinned as usize)
 }
 
-/// Whose a bound thread is.
+fn fast_pin_mask() -> Option<usize> {
+    static PIN_MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *PIN_MASK.get_or_init(|| {
+        if active_policy() == PlacementPolicy::FastDomain {
+            compute_fast_pin_mask()
+        } else {
+            None
+        }
+    })
+}
+
+fn console_core_table() -> &'static Result<[u64; XBOX_TITLE_THREADS], TopologyIssue> {
+    static TABLE: OnceLock<Result<[u64; XBOX_TITLE_THREADS], TopologyIssue>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let result = HostTopology::query().and_then(|topo| topo.build_console_core_table());
+        match &result {
+            Ok(table) => {
+                let mut summary = String::new();
+                for (idx, &mask) in table.iter().enumerate() {
+                    if idx > 0 {
+                        summary.push_str(", ");
+                    }
+                    summary.push_str(&format_cpu_ranges(mask));
+                }
+                tracing::info!(
+                    mapping = summary,
+                    "placement: console logical CPUs 0..{} mapped onto dedicated host cores",
+                    XBOX_TITLE_THREADS - 1
+                );
+            }
+            Err(issue) => {
+                let reason = match issue {
+                    TopologyIssue::Unavailable => "host topology could not be queried".to_owned(),
+                    TopologyIssue::MultiGroup => "processors span multiple groups".to_owned(),
+                    TopologyIssue::InsufficientFastCores(n) => {
+                        format!("only {n} fast physical cores available")
+                    }
+                };
+                tracing::info!(
+                    reason,
+                    "placement: cannot map {XBOX_TITLE_THREADS} console threads to distinct cores; suppressing title group masks"
+                );
+            }
+        }
+        result
+    })
+}
+
+/// Initializes host placement policy and hooks GPU frame-thread startup binding.
+///
+/// Must be called once before title threads begin executing.
+pub fn start() {
+    if fast_pin_mask().is_some() {
+        pegasus_gpu::on_frame_thread(bind_frame_thread);
+        #[cfg(feature = "diagnostics")]
+        pegasus_gpu::on_report(log_binding_summary);
+    }
+}
+
 #[derive(Clone, Copy)]
-enum Side {
+enum ThreadOrigin {
     Title,
-    Layer,
+    FrameWorker,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+struct BindTelemetry {
+    title_bound: AtomicU64,
+    frame_bound: AtomicU64,
+    bind_failures: AtomicU64,
+}
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+static TELEMETRY: BindTelemetry = BindTelemetry {
+    title_bound: AtomicU64::new(0),
+    frame_bound: AtomicU64::new(0),
+    bind_failures: AtomicU64::new(0),
+};
+
+fn pin_thread_handle(handle: *mut c_void, origin: ThreadOrigin) {
+    let Some(mask) = fast_pin_mask() else {
+        return;
+    };
+    let set_affinity = host!(
+        "kernel32.dll",
+        "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize
+    );
+    if set_affinity(handle, mask) == 0 {
+        if TELEMETRY.bind_failures.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
-                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+                "placement: SetThreadAffinityMask rejected preferred mask; thread stays on process mask"
             );
         }
         return;
     }
-    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+    match origin {
+        ThreadOrigin::Title => {
+            TELEMETRY.title_bound.fetch_add(1, Ordering::Relaxed);
+        }
+        ThreadOrigin::FrameWorker => {
+            TELEMETRY.frame_bound.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
-fn current_thread() -> *mut c_void {
-    host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+fn current_thread_handle() -> *mut c_void {
+    let get_cur = host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void);
+    get_cur()
 }
 
-/// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
-pub fn title_thread() {
-    bind(current_thread(), Side::Title);
+/// Applies the active placement policy to the calling title-code thread.
+#[inline]
+pub fn pin_title_thread() {
+    pin_thread_handle(current_thread_handle(), ThreadOrigin::Title);
 }
 
-/// [`title_thread`] for a thread of the layer's that does a frame's work
-/// (`pegasus_gpu::on_frame_thread`).
-fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+fn bind_frame_thread() {
+    pin_thread_handle(current_thread_handle(), ThreadOrigin::FrameWorker);
 }
 
-/// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
-fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if *said == now {
+fn log_binding_summary() {
+    static LAST_SNAPSHOT: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let snapshot = [
+        TELEMETRY.title_bound.load(Ordering::Relaxed),
+        TELEMETRY.frame_bound.load(Ordering::Relaxed),
+        TELEMETRY.bind_failures.load(Ordering::Relaxed),
+    ];
+    let mut prev = LAST_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    if *prev == snapshot {
         return;
     }
-    *said = now;
+    *prev = snapshot;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
-        now[0],
-        now[1],
-        now[2]
+        title_threads = snapshot[0],
+        frame_threads = snapshot[1],
+        refused = snapshot[2],
+        "placement: pinned thread totals"
     );
 }
 
-/// `CREATE_SUSPENDED`.
-const CREATE_SUSPENDED: u32 = 4;
-
-/// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// Intercepts title thread creation so new threads are pinned before running.
 pub extern "system" fn CreateThread(
-    attributes: *const c_void,
-    stack: usize,
-    start: *const c_void,
-    parameter: *mut c_void,
-    flags: u32,
-    id: *mut u32,
+    security_attrs: *const c_void,
+    stack_size: usize,
+    start_routine: *const c_void,
+    start_param: *mut c_void,
+    creation_flags: u32,
+    thread_id: *mut u32,
 ) -> *mut c_void {
-    let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+    let host_create = host!(
+        "kernel32.dll",
+        "CreateThread": extern "system" fn(
+            *const c_void,
+            usize,
+            *const c_void,
+            *mut c_void,
+            u32,
+            *mut u32,
+        ) -> *mut c_void
+    );
+    if fast_pin_mask().is_none() {
+        return host_create(
+            security_attrs,
+            stack_size,
+            start_routine,
+            start_param,
+            creation_flags,
+            thread_id,
+        );
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
-    if thread.is_null() {
-        return thread;
+    let handle = host_create(
+        security_attrs,
+        stack_size,
+        start_routine,
+        start_param,
+        creation_flags | WIN32_CREATE_SUSPENDED,
+        thread_id,
+    );
+    if handle.is_null() {
+        return handle;
     }
-    bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    pin_thread_handle(handle, ThreadOrigin::Title);
+    if (creation_flags & WIN32_CREATE_SUSPENDED) == 0 {
+        let host_resume =
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32);
+        host_resume(handle);
     }
-    thread
+    handle
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
-pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
+/// Suppresses `SetThreadAffinityMask` when fast-domain pinning is active so
+/// middleware cannot pull threads off the preferred core domain.
+pub extern "system" fn SetThreadAffinityMask(
+    thread_handle: *mut c_void,
+    affinity_mask: usize,
+) -> usize {
+    static LOGGED_ONCE: Once = Once::new();
+    if let Some(pinned) = fast_pin_mask() {
+        LOGGED_ONCE.call_once(|| {
+            tracing::debug!(
+                requested = format_cpu_ranges(affinity_mask as u64),
+                pinned = format_cpu_ranges(pinned as u64),
+                "placement: ignoring title SetThreadAffinityMask while fast-domain pinning is active"
+            );
+        });
+        return pinned;
+    }
+    let host_set = host!(
+        "kernel32.dll",
+        "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize
+    );
+    host_set(thread_handle, affinity_mask)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupAction {
+    PassThrough,
+    Remapped(u64),
+    Suppress,
+}
+
+fn decide_group_action(
+    policy: PlacementPolicy,
+    console_mask: u64,
+    table: &Result<[u64; XBOX_TITLE_THREADS], TopologyIssue>,
+) -> GroupAction {
+    if policy != PlacementPolicy::TranslateConsole {
+        return GroupAction::Suppress;
+    }
+    if console_mask == 0 || (console_mask >> XBOX_TITLE_THREADS) != 0 {
+        return GroupAction::PassThrough;
+    }
+    match table {
+        Ok(core_masks) => {
+            let mut translated = 0u64;
+            for (bit, &core_mask) in core_masks.iter().enumerate() {
+                if ((console_mask >> bit) & 1) != 0 {
+                    translated |= core_mask;
+                }
+            }
+            GroupAction::Remapped(translated)
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        Err(_) => GroupAction::Suppress,
     }
 }
 
-fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
-    // (efficiency class, the core's processors)
-    let found = classed_cores()?;
-    // On a host with two kinds of core, the faster kind (the higher class).
-    let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
-    let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
-    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() < CONSOLE_PROCESSORS {
-        return Err(NoCores::Few(masks.len()));
-    }
-    Ok(std::array::from_fn(|k| masks[k]))
-}
-
-/// The processors of `mask` as text: "8-12", "0-7, 13".
-fn listed(mask: u64) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut n = 0;
-    while n < 64 {
-        if mask >> n & 1 == 0 {
-            n += 1;
-            continue;
-        }
-        let first = n;
-        while n < 64 && mask >> n & 1 == 1 {
-            n += 1;
-        }
-        out.push(if n - 1 == first { format!("{first}") } else { format!("{first}-{}", n - 1) });
-    }
-    out.join(", ")
-}
-
-/// What the layer does with a mask the title places a thread with, in
-/// [`Mode::Title`].
-enum Placed {
-    /// A mask of console processors: these host processors.
-    Host(u64),
-    /// A mask of console processors on a host with no core for each: the
-    /// thread is not placed.
-    Dropped,
-    /// Not console processors (no processor, or one past the console's:
-    /// the title's mask of "all", which it makes from the host's own
-    /// count): to the host as it is.
-    AsItIs,
-}
-
-fn placed(mask: u64) -> Placed {
-    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
-        return Placed::AsItIs;
-    }
-    match cores() {
-        Ok(cores) => Placed::Host(
-            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
-        ),
-        Err(_) => Placed::Dropped,
-    }
-}
-
-/// Says each mask of console processors the title places threads with once,
-/// with what became of it.
-fn said(mask: u64, host: Option<u64>, done: bool) {
-    static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.contains(&mask) {
+fn log_group_mask_once(console_mask: u64, translated: Option<u64>, ok: bool) {
+    static SEEN_MASKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut seen = SEEN_MASKS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&console_mask) {
         return;
     }
-    said.push(mask);
-    match host {
-        Some(host) => tracing::debug!(
-            console = listed(mask),
-            host = listed(host),
-            accepted = done,
-            "thread placement: the title places a thread on console processors; it runs on the host's"
+    seen.push(console_mask);
+    match translated {
+        Some(host_mask) => tracing::debug!(
+            console = format_cpu_ranges(console_mask),
+            host = format_cpu_ranges(host_mask),
+            succeeded = ok,
+            "placement: translated title SetThreadGroupAffinity mask"
         ),
-        None => tracing::debug!(console = listed(mask), "thread placement: the title places a thread on console processors; not passed on"),
+        None => tracing::debug!(
+            console = format_cpu_ranges(console_mask),
+            "placement: suppressed title SetThreadGroupAffinity mask"
+        ),
     }
 }
 
-/// The title's placement of a thread: not passed on, or translated from the
-/// console's processors to the host's, by the mode (the module's text).
+/// Intercepts `SetThreadGroupAffinity` according to `PEGASUS_CORES`.
 pub extern "system" fn SetThreadGroupAffinity(
-    thread: *mut c_void,
-    affinity: *const GroupAffinity,
-    previous: *mut GroupAffinity,
+    thread_handle: *mut c_void,
+    target_affinity: *const Win32GroupAffinity,
+    prev_affinity: *mut Win32GroupAffinity,
 ) -> i32 {
-    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
-    if affinity.is_null() {
-        return set(thread, affinity, previous);
+    let host_set = host!(
+        "kernel32.dll",
+        "SetThreadGroupAffinity": extern "system" fn(
+            *mut c_void,
+            *const Win32GroupAffinity,
+            *mut Win32GroupAffinity,
+        ) -> i32
+    );
+    if target_affinity.is_null() {
+        return host_set(thread_handle, target_affinity, prev_affinity);
     }
-    // SAFETY: the title passes a `GROUP_AFFINITY`.
-    let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
-    match placed {
-        Placed::AsItIs => set(thread, affinity, previous),
-        Placed::Host(mask) => {
-            // (The group as the title has it: it reads the thread's own
-            // first, and the cores are all of group 0.)
-            let host = GroupAffinity { mask: mask as usize, ..asked };
-            let done = set(thread, &host, previous);
-            said(asked.mask as u64, Some(mask), done != 0);
-            done
+    // SAFETY: title provides a valid `GROUP_AFFINITY` pointer.
+    let requested = unsafe { target_affinity.read_unaligned() };
+    let policy = active_policy();
+    let action = if policy == PlacementPolicy::TranslateConsole {
+        decide_group_action(
+            policy,
+            requested.processor_mask as u64,
+            console_core_table(),
+        )
+    } else {
+        GroupAction::Suppress
+    };
+    match action {
+        GroupAction::PassThrough => host_set(thread_handle, target_affinity, prev_affinity),
+        GroupAction::Remapped(host_mask) => {
+            let rewritten = Win32GroupAffinity {
+                processor_mask: host_mask as usize,
+                ..requested
+            };
+            let status = host_set(thread_handle, &rewritten, prev_affinity);
+            log_group_mask_once(
+                requested.processor_mask as u64,
+                Some(host_mask),
+                status != 0,
+            );
+            status
         }
-        Placed::Dropped => {
-            said(asked.mask as u64, None, true);
-            if previous.is_null() {
+        GroupAction::Suppress => {
+            log_group_mask_once(requested.processor_mask as u64, None, true);
+            if prev_affinity.is_null() {
                 return 1;
             }
-            // What the thread has, as the call would have told it.
-            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
-            get(thread, previous)
+            let host_get = host!(
+                "kernel32.dll",
+                "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut Win32GroupAffinity) -> i32
+            );
+            host_get(thread_handle, prev_affinity)
         }
     }
 }
+
+const SERVED_DLLS: &[&str] = &[
+    "kernel32.dll",
+    "kernelbase.dll",
+    "api-ms-win-core-processtopology-*",
+    "api-ms-win-core-processthreads-*",
+];
 
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
-        dlls: &[
-            "kernel32.dll",
-            "kernelbase.dll",
-            "api-ms-win-core-processtopology-*",
-            "api-ms-win-core-processthreads-*",
+        dlls: SERVED_DLLS,
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::*;
+
+    fn encode_core_record(
+        efficiency_class: u8,
+        mask: u64,
+        group_count: u16,
+        group_id: u16,
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; 48];
+        rec[0..4].copy_from_slice(&REL_PROCESSOR_CORE.to_le_bytes());
+        rec[4..8].copy_from_slice(&48u32.to_le_bytes());
+        rec[9] = efficiency_class;
+        rec[30..32].copy_from_slice(&group_count.to_le_bytes());
+        rec[32..40].copy_from_slice(&mask.to_le_bytes());
+        rec[40..42].copy_from_slice(&group_id.to_le_bytes());
+        rec
+    }
+
+    fn encode_cache_record(level: u8, size_bytes: u32, mask: u64, group_id: u16) -> Vec<u8> {
+        let mut rec = vec![0u8; 56];
+        rec[0..4].copy_from_slice(&REL_CACHE.to_le_bytes());
+        rec[4..8].copy_from_slice(&56u32.to_le_bytes());
+        rec[8] = level;
+        rec[12..16].copy_from_slice(&size_bytes.to_le_bytes());
+        rec[40..48].copy_from_slice(&mask.to_le_bytes());
+        rec[48..50].copy_from_slice(&group_id.to_le_bytes());
+        rec
+    }
 
     #[test]
-    fn symmetric_l3_domains_choose_one_console_sized_domain() {
-        let first = 0xffff;
-        let second = 0xffff_0000;
+    fn cpu_range_formatter_handles_edges_and_runs() {
+        assert_eq!(format_cpu_ranges(0), "");
+        assert_eq!(format_cpu_ranges(1), "0");
+        assert_eq!(format_cpu_ranges(0b1110_0101), "0, 2, 5-7");
+        assert_eq!(format_cpu_ranges(1u64 << 63), "63");
+        assert_eq!(format_cpu_ranges(u64::MAX), "0-63");
+        assert_eq!(format_cpu_ranges(0x00FF_00FF), "0-7, 16-23");
+    }
+
+    #[test]
+    fn topology_record_parsers_decode_valid_and_reject_multigroup() {
+        let mut raw = Vec::new();
+        raw.extend(encode_core_record(1, 0b0011, 1, 0));
+        raw.extend(encode_core_record(0, 0b0100, 1, 0));
+        let cores = parse_core_entries(&raw).expect("valid group-0 cores");
         assert_eq!(
-            largest_cache_mask(&[(32, second), (32, first)], first | second),
-            first
+            cores,
+            vec![
+                CoreEntry {
+                    efficiency_class: 1,
+                    logical_mask: 0b0011
+                },
+                CoreEntry {
+                    efficiency_class: 0,
+                    logical_mask: 0b0100
+                },
+            ]
+        );
+
+        let multi = encode_core_record(1, 0b0011, 2, 0);
+        assert_eq!(parse_core_entries(&multi), Err(TopologyIssue::MultiGroup));
+
+        let non_zero_group = encode_core_record(1, 0b0011, 1, 1);
+        assert_eq!(
+            parse_core_entries(&non_zero_group),
+            Err(TopologyIssue::MultiGroup)
+        );
+
+        let mut caches = Vec::new();
+        caches.extend(encode_cache_record(2, 1 << 20, 0b0011, 0));
+        caches.extend(encode_cache_record(3, 96 << 20, 0xFFFF, 0));
+        caches.extend(encode_cache_record(3, 32 << 20, 0xFFFF_0000, 1));
+        let parsed_l3 = parse_l3_entries(&caches);
+        assert_eq!(
+            parsed_l3,
+            vec![L3Domain {
+                size_bytes: 96 << 20,
+                logical_mask: 0xFFFF
+            }]
         );
     }
 
     #[test]
-    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
-        let first = 0x0fff;
-        let second = 0x0fff_0000;
+    fn asymmetric_x3d_prefers_larger_l3_ccd() {
+        let ccd0 = L3Domain {
+            size_bytes: 32 << 20,
+            logical_mask: 0x0000_FFFF,
+        };
+        let ccd1 = L3Domain {
+            size_bytes: 96 << 20,
+            logical_mask: 0xFFFF_0000,
+        };
+        let all_fast = ccd0.logical_mask | ccd1.logical_mask;
         assert_eq!(
-            largest_cache_mask(&[(32, first), (32, second)], first | second),
-            first | second
+            HostTopology::select_l3_mask(&[ccd0, ccd1], all_fast),
+            ccd1.logical_mask
         );
-    }
 
-    #[test]
-    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
-        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
-        let second_fourteen = fourteen << 16;
+        // Even when the larger L3 CCD has fewer logical CPUs than 14, asymmetric L3 still wins.
+        let small_x3d = L3Domain {
+            size_bytes: 96 << 20,
+            logical_mask: 0x0FFF,
+        };
+        let big_std = L3Domain {
+            size_bytes: 32 << 20,
+            logical_mask: 0xFFFF_0000,
+        };
         assert_eq!(
-            largest_cache_mask(
-                &[(32, second_fourteen), (32, fourteen)],
-                fourteen | second_fourteen
+            HostTopology::select_l3_mask(
+                &[small_x3d, big_std],
+                small_x3d.logical_mask | big_std.logical_mask
             ),
-            fourteen
+            small_x3d.logical_mask
         );
+    }
 
-        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
-        let second_thirteen = thirteen << 16;
+    #[test]
+    fn symmetric_dual_ccd_threshold_respects_console_thread_count() {
+        let ccd0_16t = L3Domain {
+            size_bytes: 32 << 20,
+            logical_mask: 0x0000_FFFF,
+        };
+        let ccd1_16t = L3Domain {
+            size_bytes: 32 << 20,
+            logical_mask: 0xFFFF_0000,
+        };
+        // Unsorted input order still picks the lowest-numbered CCD.
         assert_eq!(
-            largest_cache_mask(
-                &[(32, second_thirteen), (32, thirteen)],
-                thirteen | second_thirteen
+            HostTopology::select_l3_mask(
+                &[ccd1_16t, ccd0_16t],
+                ccd0_16t.logical_mask | ccd1_16t.logical_mask
             ),
-            thirteen | second_thirteen
+            ccd0_16t.logical_mask
         );
-    }
 
-    #[test]
-    fn unequal_l3_sizes_keep_the_largest_domain() {
-        let first = 0xffff;
-        let second = 0xffff_0000;
+        // Exact 14-thread CCD picks a single domain; 13-thread CCD unions both.
+        let exact_14 = (1u64 << XBOX_TITLE_THREADS) - 1;
+        let peer_14 = exact_14 << 16;
         assert_eq!(
-            largest_cache_mask(&[(32, first), (96, second)], first | second),
-            second
-        );
-    }
-
-    #[test]
-    fn a_single_largest_l3_domain_keeps_existing_selection() {
-        let larger_cache = 0x0fff;
-        let smaller_cache = 0xffff_0000;
-        assert_eq!(
-            largest_cache_mask(
-                &[(96, larger_cache), (32, smaller_cache)],
-                larger_cache | smaller_cache
+            HostTopology::select_l3_mask(
+                &[
+                    L3Domain {
+                        size_bytes: 32 << 20,
+                        logical_mask: peer_14
+                    },
+                    L3Domain {
+                        size_bytes: 32 << 20,
+                        logical_mask: exact_14
+                    },
+                ],
+                exact_14 | peer_14,
             ),
-            larger_cache
+            exact_14
+        );
+
+        let only_13 = (1u64 << (XBOX_TITLE_THREADS - 1)) - 1;
+        let peer_13 = only_13 << 16;
+        assert_eq!(
+            HostTopology::select_l3_mask(
+                &[
+                    L3Domain {
+                        size_bytes: 32 << 20,
+                        logical_mask: only_13
+                    },
+                    L3Domain {
+                        size_bytes: 32 << 20,
+                        logical_mask: peer_13
+                    },
+                ],
+                only_13 | peer_13,
+            ),
+            only_13 | peer_13
         );
     }
 
+    /// Direct L3 picks for inputs the other tests no longer cover: a pair of
+    /// 12-thread domains in ascending order, the 13-thread pair listed high
+    /// domain first, one domain clipped to the fast class, and no L3 data.
     #[test]
-    fn selected_l3_mask_is_limited_to_the_fastest_class() {
-        let first = 0xffff;
-        let fastest = 0x00ff;
-        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    fn l3_pick_keeps_small_pairs_whole_clips_to_fast_class_and_is_empty_without_data() {
+        let pick = |domains: &[(u64, u64)], fast: u64| {
+            let list: Vec<L3Domain> = domains
+                .iter()
+                .map(|&(mib, mask)| L3Domain {
+                    size_bytes: (mib << 20) as _,
+                    logical_mask: mask,
+                })
+                .collect();
+            HostTopology::select_l3_mask(&list, fast)
+        };
+        let low_12 = 0x0fff;
+        let high_12 = 0x0fff_0000;
+        assert_eq!(
+            pick(&[(32, low_12), (32, high_12)], low_12 | high_12),
+            low_12 | high_12
+        );
+
+        let low_13 = (1u64 << (XBOX_TITLE_THREADS - 1)) - 1;
+        let high_13 = low_13 << 16;
+        assert_eq!(
+            pick(&[(32, high_13), (32, low_13)], low_13 | high_13),
+            low_13 | high_13
+        );
+
+        assert_eq!(pick(&[(96, 0xffff)], 0x00ff), 0x00ff);
+        assert_eq!(pick(&[], u64::MAX), 0);
     }
 
     #[test]
-    fn no_l3_cache_data_returns_an_empty_mask() {
-        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    fn hybrid_cpu_clips_shared_l3_to_fastest_efficiency_class() {
+        let p_cores: Vec<CoreEntry> = (0..8)
+            .map(|i| CoreEntry {
+                efficiency_class: 1,
+                logical_mask: 0b11u64 << (i * 2),
+            })
+            .collect();
+        let e_cores: Vec<CoreEntry> = (16..24)
+            .map(|i| CoreEntry {
+                efficiency_class: 0,
+                logical_mask: 1u64 << i,
+            })
+            .collect();
+        let mut cores = p_cores;
+        cores.extend(e_cores);
+        let topo = HostTopology {
+            cores,
+            l3_domains: vec![L3Domain {
+                size_bytes: 36 << 20,
+                logical_mask: 0x00FF_FFFF,
+            }],
+        };
+        assert_eq!(topo.preferred_mask(), Some(0x0000_FFFF));
+
+        // Missing L3 information still falls back to fastest core class.
+        let no_l3 = HostTopology {
+            cores: topo.cores.clone(),
+            l3_domains: Vec::new(),
+        };
+        assert_eq!(no_l3.preferred_mask(), Some(0x0000_FFFF));
+    }
+
+    #[test]
+    fn console_translation_maps_bits_and_passes_out_of_range_masks() {
+        let cores: Vec<CoreEntry> = (0..16)
+            .map(|i| CoreEntry {
+                efficiency_class: 1,
+                logical_mask: 0b11u64 << (i * 2),
+            })
+            .collect();
+        let topo = HostTopology {
+            cores,
+            l3_domains: Vec::new(),
+        };
+        let table = topo.build_console_core_table();
+        assert!(table.is_ok());
+
+        // Console logical threads 0 and 2 -> host cores 0 (bits 0..1) and 2 (bits 4..5).
+        assert_eq!(
+            decide_group_action(PlacementPolicy::TranslateConsole, 0b0101, &table),
+            GroupAction::Remapped(0b11_0011)
+        );
+        // Zero mask or mask addressing CPUs >= 14 passes straight through.
+        assert_eq!(
+            decide_group_action(PlacementPolicy::TranslateConsole, 0, &table),
+            GroupAction::PassThrough
+        );
+        assert_eq!(
+            decide_group_action(
+                PlacementPolicy::TranslateConsole,
+                1u64 << XBOX_TITLE_THREADS,
+                &table
+            ),
+            GroupAction::PassThrough
+        );
+        // FastDomain and Unmanaged always suppress title group masks.
+        assert_eq!(
+            decide_group_action(PlacementPolicy::FastDomain, 0b0101, &table),
+            GroupAction::Suppress
+        );
+        assert_eq!(
+            decide_group_action(PlacementPolicy::Unmanaged, 0b0101, &table),
+            GroupAction::Suppress
+        );
     }
 }

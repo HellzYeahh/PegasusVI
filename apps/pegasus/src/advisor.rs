@@ -1,4 +1,4 @@
-//! Startup hardware & driver health advisor for `larp`.
+//! Startup hardware & driver health advisor for PegasusVI (`pegasus`).
 //!
 //! Checks (read-only, sub-millisecond, no admin required):
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
@@ -27,7 +27,10 @@ pub fn check() {
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", pegasus_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        eprintln!(
+            "{}",
+            pegasus_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
+        );
     }
 }
 
@@ -43,9 +46,9 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
     unsafe extern "system" {
         fn GetSystemFirmwareTable(
             provider: u32,
-            id: u32,
-            buf: *mut u8,
-            size: u32,
+            table_id: u32,
+            buffer: *mut u8,
+            buffer_size: u32,
         ) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
@@ -59,12 +62,12 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
     }
     // RawSMBIOSData header is 8 bytes; table data starts at offset 8.
     let data = &buf[8..got as usize];
-    let mut i = 0usize;
+    let mut cursor = 0usize;
     let mut worst: Option<(u16, u16)> = None;
-    while i + 4 <= data.len() {
-        let kind = data[i];
-        let len = data[i + 1] as usize;
-        if len < 4 || i + len > data.len() {
+    while cursor + 4 <= data.len() {
+        let kind = data[cursor];
+        let len = data[cursor + 1] as usize;
+        if len < 4 || cursor + len > data.len() {
             break;
         }
         // SMBIOS Type 17: Memory Device
@@ -72,9 +75,9 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
         // Offset 0x15: Speed (rated MT/s, u16)
         // Offset 0x20: Configured Memory Speed (MT/s, u16, SMBIOS 2.7+)
         if kind == 17 && len >= 0x22 {
-            let mem_size = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
-            let rated = u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]);
-            let configured = u16::from_le_bytes([data[i + 0x20], data[i + 0x21]]);
+            let mem_size = u16::from_le_bytes([data[cursor + 0x0C], data[cursor + 0x0D]]);
+            let rated = u16::from_le_bytes([data[cursor + 0x15], data[cursor + 0x16]]);
+            let configured = u16::from_le_bytes([data[cursor + 0x20], data[cursor + 0x21]]);
             if mem_size != 0
                 && rated >= 2400
                 && rated < 20000
@@ -88,15 +91,15 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
             }
         }
         // Advance past formatted area + double-NUL string section
-        let mut j = i + len;
-        while j + 1 < data.len() {
-            if data[j] == 0 && data[j + 1] == 0 {
-                j += 2;
+        let mut scan = cursor + len;
+        while scan + 1 < data.len() {
+            if data[scan] == 0 && data[scan + 1] == 0 {
+                scan += 2;
                 break;
             }
-            j += 1;
+            scan += 1;
         }
-        i = j;
+        cursor = scan;
     }
     worst
 }

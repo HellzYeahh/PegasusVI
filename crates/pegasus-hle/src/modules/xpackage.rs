@@ -231,8 +231,8 @@ extern "system" fn close_mount(_: This, _: *const c_void) {}
 /// Only other packages are uninstalled this way, and none is installed.
 extern "system" fn uninstall_package(_: This, id: *const c_char) -> bool {
     tracing::debug!(
-        id = text(id).unwrap_or_default(),
-        "package uninstall: refused"
+        package_id = text(id).unwrap_or_default(),
+        "xpackage uninstall denied offline"
     );
     false
 }
@@ -264,7 +264,7 @@ extern "system" fn enumerate(
     _context: *mut c_void,
     _callback: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(kind, "packages: enumerated, none installed");
+    tracing::debug!(kind, "xpackage enumerate returned empty list");
     S_OK
 }
 

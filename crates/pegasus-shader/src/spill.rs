@@ -27,7 +27,7 @@ const FIRST: u32 = 16;
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
-    let _zone = pegasus_tracy::zone!("shader: build IR");
+    let _span = pegasus_tracy::zone!("pegasus::shader::spill_ir_build");
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
     Ok(p)
@@ -171,11 +171,16 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                 continue;
             };
             if !inst.name().starts_with("s_load_dword")
-                || !matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+                || !matches!(
+                    soffset,
+                    Operand::Scalar { code: NULL, .. } | Operand::Const(128)
+                )
                 || offset < 0
                 || offset % 4 != 0
                 || !inst.read(Reg::S(base)).is_some_and(|v| lows.contains(&v))
-                || !inst.read(Reg::S(base + 1)).is_some_and(|v| highs.contains(&v))
+                || !inst
+                    .read(Reg::S(base + 1))
+                    .is_some_and(|v| highs.contains(&v))
             {
                 continue;
             }

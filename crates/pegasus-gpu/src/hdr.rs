@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -40,7 +40,7 @@ pub fn paper_white() -> f32 {
             .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
+            .filter(|nits| nits.is_finite())
             .unwrap_or(150.0)
             .clamp(80.0, 500.0)
     })
@@ -85,7 +85,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         let override_max = pegasus_core::env::var("PEGASUS_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
             .map(|n| n.clamp(200.0, 10_000.0));
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
@@ -97,7 +97,8 @@ pub fn display_info() -> Option<[f32; 3]> {
         } else {
             1000.0
         };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
+        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite()
+        {
             d.MaxFullFrameLuminance
         } else {
             max

@@ -56,7 +56,12 @@ pub(crate) extern "system" fn create(
         // SAFETY: the title passes `count` argument descriptions.
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
-    tracing::debug!(stride = desc.stride, ?arguments, "command signature: created");
+    tracing::debug!(
+        record_stride = desc.stride,
+        arg_count = arguments.len(),
+        ?arguments,
+        "command signature initialized"
+    );
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
         stride: desc.stride,

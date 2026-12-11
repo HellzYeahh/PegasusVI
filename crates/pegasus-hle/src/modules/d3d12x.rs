@@ -1,6 +1,5 @@
-//! `d3d12_xs.dll`: virtual memory setup, device creation, root signature
-//! serialization. The device and everything it creates live in
-//! `larp-gpu`.
+//! `d3d12_xs.dll` HLE bridge: virtual memory configuration, Xbox D3D12 device
+//! creation, and root-signature serialization backed by `pegasus-gpu`.
 
 use std::ffi::c_void;
 
@@ -26,7 +25,7 @@ extern "system" fn create_device(
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    super::gameinput::shutdown();
+    crate::modules::gameinput::shutdown();
     pegasus_loader::log_crash(&format!("pegasus: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
@@ -42,18 +41,13 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     pegasus_gpu::shader_cache::use_shader_cache(dir);
 }
 
-pub use pegasus_gpu::pipeline::{
-    configure_graphics_pipeline_residency, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+pub use pegasus_gpu::{
+    pipeline::{
+        block_until_built, feed_watchdog_at, keep_pso_resident, save_pipeline_cache,
+        stacks_at_stall,
+    },
+    shader_replace,
 };
-/// Our own compiled shaders in place of translations, for the run's start and the offline
-/// translator.
-pub use pegasus_gpu::shader_replace;
-
-/// The title's watchdog heartbeat is at `at`: it is fed while the title's
-/// threads wait for pipelines.
-pub fn feed_watchdog_at(at: usize) {
-    pegasus_gpu::pipeline::feed_watchdog_at(at);
-}
 
 pub(crate) fn module() -> HleModule {
     HleModule {

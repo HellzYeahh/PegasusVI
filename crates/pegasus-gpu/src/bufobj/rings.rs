@@ -1,300 +1,383 @@
-//! Diagnostics: the two rings whose write lock stays open while the render
-//! side records and submits (147BE0328, 14AB56208).
-//! At each open of their lock
-//! (`gbuf_ring_lock_write` returned true, on the title's thread) and at each
-//! list's first use of a member under its open lock (`crate::shadow`'s
-//! owned use), the title's thread state is read as the ring functions read
-//! it (`gbuf_ring_lock_write` 0x145121579..0x145121585: the flags byte of
-//! the thread's title TLS block, `& 6`, choosing the snapshot count
-//! `*0x14ABCE2A8` over the live count 0x14ABCE29C), with the counters and
-//! the ring's own counter (ring+0x20: the counter, and the frame it last
-//! advanced at). Counted by (ring, thread flags at the open, at the use),
-//! the first few of each said with the title's chain and the ask.
+//! Diagnostics for the title's write-locked ring buffers.
+//!
+//! Tracks the title's long-lived write-locked ring buffers (which remain locked
+//! while render threads record and submit command lists) by sampling the
+//! calling thread's title TLS flags and frame counters (`RingInputs`) on lock
+//! open and on first command-list use under an open lock.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
-use super::Object;
-use crate::wcheap::RingWatch;
-use crate::writers::{DEPTH, chain_text, title_chain, title_chain_within};
+use crate::{
+    bufobj::BufferObject,
+    wcheap::RingInputs,
+    writers::{self, CHAIN_DEPTH},
+};
 
-static WATCH: OnceLock<RingWatch> = OnceLock::new();
+static RING_WATCH_CFG: OnceLock<RingInputs> = OnceLock::new();
 
-/// Where the thread state is (`crate::wcheap::watch_rings`).
-pub(crate) fn watch(watch: RingWatch) {
+/// Installs the title TLS and counter offsets used by watched-ring diagnostics.
+pub(crate) fn watch(cfg: RingInputs) {
     tracing::debug!(
-        tls_index = ?watch.tls_index,
-        flags_at = format_args!("{:#x}", watch.flags_at),
-        flags_mask = format_args!("{:#x}", watch.flags_mask),
-        live_counter = format_args!("{:#x}", watch.live_counter),
-        snapshot_counter = format_args!("{:#x}", watch.snapshot_counter),
-        "buffer objects: the watched rings' thread state is read from the title's TLS block in this slot of the TLS \
-         array, and from these counters (diagnostics)"
+        tls_slot = ?cfg.tls_slot,
+        flags_off = format_args!("{:#x}", cfg.flags_offset),
+        flags_mask = format_args!("{:#x}", cfg.flags_bits),
+        live_ctr = format_args!("{:#x}", cfg.live_tick_at),
+        snap_ctr = format_args!("{:#x}", cfg.snapshot_tick_at),
+        "bufobj::rings: configured watched-ring TLS & counter probe"
     );
-    let _ = WATCH.set(watch);
+    let _ = RING_WATCH_CFG.set(cfg);
 }
 
-/// Whether `frame` lies in the title's image (`None`: not known).
-pub(crate) fn in_title(frame: u64) -> Option<bool> {
-    let w = WATCH.get()?;
-    static TITLE: OnceLock<usize> = OnceLock::new();
-    let title = *TITLE.get_or_init(|| crate::writers::module_of(w.live_counter));
-    (title != 0).then(|| frame != 0 && crate::writers::module_of(frame as usize) == title)
+/// Checks whether instruction pointer `rip` belongs to the title executable image.
+pub(crate) fn in_title(rip: u64) -> Option<bool> {
+    let cfg = RING_WATCH_CFG.get()?;
+    static TITLE_MOD_BASE: OnceLock<usize> = OnceLock::new();
+    let title_mod = *TITLE_MOD_BASE.get_or_init(|| crate::writers::module_of(cfg.live_tick_at));
+    if title_mod == 0 {
+        return None;
+    }
+    Some(rip != 0 && crate::writers::module_of(rip as usize) == title_mod)
 }
 
-/// A chain as the lines print it: said when it has no frame outside the
-/// layer, or when its nearest frame is not in the title's image (a thread
-/// of the layer's or the system's).
-pub(crate) fn chain_words(chain: &[u64; DEPTH]) -> String {
-    if chain[0] == 0 {
-        "(no frame outside the layer)".to_owned()
-    } else if in_title(chain[0]) == Some(false) {
-        format!("(nearest frame not the title's) {}", chain_text(chain))
-    } else {
-        chain_text(chain)
+/// Formats a captured return-address chain with context if the nearest frame lies outside the title.
+pub(crate) fn chain_label(frames: &[u64; CHAIN_DEPTH]) -> String {
+    match frames[0] {
+        0 => String::from("(no external frame)"),
+        nearest if in_title(nearest) == Some(false) => {
+            format!("(non-title caller) {}", writers::chain_text(frames))
+        }
+        _ => writers::chain_text(frames),
     }
 }
 
-/// The calling thread's state as the ring functions read it; `None`: not
-/// readable (no title TLS block, no hooks table).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct State {
-    /// The flags byte `& mask`.
-    flags: Option<u8>,
-    live: Option<u32>,
-    snapshot: Option<u32>,
+#[derive(Default, Clone, Copy, Hash, PartialEq, Eq)]
+struct ThreadRingProbe {
+    tls_flags: Option<u8>,
+    live_count: Option<u32>,
+    snap_count: Option<u32>,
 }
 
-/// `T` at `at`, if `at` is not null.
-fn read<T: Copy>(at: usize) -> Option<T> {
-    // SAFETY: the callers pass the title's globals, the title's TLS block
-    // of this thread and its TLS array, or a ring object of the title's,
-    // each alive while the title runs.
-    (at != 0).then(|| unsafe { (at as *const T).read_unaligned() })
+fn read_unaligned_opt<T: Copy>(va: usize) -> Option<T> {
+    if va == 0 {
+        return None;
+    }
+    // SAFETY: `va` points to a live title global, TLS block, or ring struct field.
+    Some(unsafe { (va as *const T).read_unaligned() })
 }
 
-fn state() -> State {
-    let Some(w) = WATCH.get() else { return State::default() };
-    let flags = w.tls_index.and_then(|index| {
-        let array = tls_array();
-        if array == 0 {
-            return None;
-        }
-        let block: usize = read(array + 8 * index as usize)?;
-        if block == 0 {
-            return None;
-        }
-        read::<u8>(block + w.flags_at).map(|b| b & w.flags_mask)
-    });
-    let live = read::<u32>(w.live_counter);
-    let snapshot = read::<usize>(w.snapshot_counter).and_then(read::<u32>);
-    State { flags, live, snapshot }
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn read_teb_tls_array() -> usize {
+    let ptr: usize;
+    // SAFETY: reads `TEB.ThreadLocalStoragePointer` at `gs:[0x58]` on Windows x86-64.
+    unsafe {
+        std::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    ptr
 }
 
-/// This thread's TLS array (`TEB.ThreadLocalStoragePointer`).
-#[cfg(target_arch = "x86_64")]
-fn tls_array() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB field of the calling thread.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    array
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn tls_array() -> usize {
+#[cfg(not(all(target_arch = "x86_64", not(miri))))]
+fn read_teb_tls_array() -> usize {
     0
 }
 
-fn flags_words(flags: Option<u8>) -> String {
-    match flags {
-        Some(f) => format!("flags {f:#x}"),
-        None => "no title TLS block".to_owned(),
+fn sample_thread_probe() -> ThreadRingProbe {
+    let Some(cfg) = RING_WATCH_CFG.get() else {
+        return ThreadRingProbe::default();
+    };
+    let tls_flags = cfg.tls_slot.and_then(|slot| {
+        let arr = read_teb_tls_array();
+        if arr == 0 {
+            return None;
+        }
+        let block_ptr = read_unaligned_opt::<usize>(arr + 8 * slot as usize)?;
+        if block_ptr == 0 {
+            return None;
+        }
+        read_unaligned_opt::<u8>(block_ptr + cfg.flags_offset).map(|raw| raw & cfg.flags_bits)
+    });
+    let live_count = read_unaligned_opt::<u32>(cfg.live_tick_at);
+    let snap_count =
+        read_unaligned_opt::<usize>(cfg.snapshot_tick_at).and_then(read_unaligned_opt::<u32>);
+    ThreadRingProbe {
+        tls_flags,
+        live_count,
+        snap_count,
     }
 }
 
-fn number(n: Option<u32>) -> String {
-    n.map_or_else(|| "?".to_owned(), |n| n.to_string())
+fn fmt_flags(tls_bits: Option<u8>) -> String {
+    tls_bits.map_or_else(|| String::from("no-tls"), |bits| format!("flags={bits:#x}"))
 }
 
-/// The ring's own counter: the count, and the frame it advanced at.
-fn counter_words(counter: Option<u64>) -> String {
-    counter.map_or_else(|| "?".to_owned(), |c| format!("{} (advanced at frame {})", c as u32, c >> 32))
+fn fmt_opt_u32(val: Option<u32>) -> String {
+    val.map_or_else(|| "?".to_owned(), |v| v.to_string())
+}
+
+fn fmt_ring_counter(counter: Option<u64>) -> String {
+    counter.map_or_else(
+        || "?".to_owned(),
+        |raw| format!("{}@f{}", raw as u32, raw >> 32),
+    )
 }
 
 #[derive(Clone, Copy)]
-struct Open {
-    state: State,
-    counter: u64,
+struct MemberOpenSnapshot {
+    probe: ThreadRingProbe,
+    ring_counter: u64,
 }
 
-struct Ring {
-    /// Its global's offset in the image.
-    name: usize,
-    /// The ring object.
-    ring: usize,
-    /// The members' memory, `count` of them.
-    members: [usize; 3],
-    count: u8,
-    /// The last open of each member.
-    opens: [Option<Open>; 3],
+struct TrackedRing {
+    global_rva: usize,
+    ring_ptr: usize,
+    member_addrs: [usize; 3],
+    member_count: u8,
+    last_opens: [Option<MemberOpenSnapshot>; 3],
 }
 
-static RINGS: Mutex<Vec<Ring>> = Mutex::new(Vec::new());
-/// Opens by (ring, thread flags, live == snapshot).
-static OPENS: Mutex<Option<HashMap<(usize, Option<u8>, bool), u64>>> = Mutex::new(None);
-/// Uses by (ring, thread flags at the member's last open (`None`: no open
-/// seen), at the use, whether the nearest frame outside the layer at the
-/// use is the title's).
-type UseKey = (usize, Option<Option<u8>>, Option<u8>, bool);
-static USES: Mutex<Option<HashMap<UseKey, u64>>> = Mutex::new(None);
+type OpenHistKey = (usize, Option<u8>, bool);
+type UseHistKey = (usize, Option<Option<u8>>, Option<u8>, bool);
 
-/// The first of each key said.
-const SAY: u64 = 4;
+// The rings, the open counts and the use counts each have their own lock,
+// and no call holds two: an open updates its ring and then its count, a use
+// finds its ring and then counts.
+static TRACKED_RINGS: Mutex<Vec<TrackedRing>> = Mutex::new(Vec::new());
+static OPEN_COUNTS: Mutex<Option<HashMap<OpenHistKey, u64>>> = Mutex::new(None);
+static USE_COUNTS: Mutex<Option<HashMap<UseHistKey, u64>>> = Mutex::new(None);
+const SAMPLE_LOG_CAP: u64 = 4;
 
-fn ring_words(name: usize) -> String {
-    format!("title+{name:#x}")
+/// Adds one to `key`'s count in `table` and gives the new count.
+fn count_one<K: std::hash::Hash + Eq>(table: &Mutex<Option<HashMap<K, u64>>>, key: K) -> u64 {
+    let mut counts = table.lock().unwrap_or_else(|p| p.into_inner());
+    let ctr = counts
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert(0);
+    *ctr += 1;
+    *ctr
 }
 
-/// A write lock on the watched ring whose global is at image offset `name`
-/// opened on this thread: `ring` the ring object, `member` the index of
-/// the member locked (`None`: not one of `members`), `members` the memory
-/// of its `count` members, `counter` its counter after the lock.
-pub(crate) fn opened(name: usize, ring: usize, member: Option<u8>, members: [usize; 3], count: u8, counter: u64) {
-    let state = state();
-    let same = state.live.is_some() && state.live == state.snapshot;
+/// Records an open write lock on a watched ring buffer.
+pub(crate) fn opened(
+    global_rva: usize,
+    ring_ptr: usize,
+    member_idx: Option<u8>,
+    member_addrs: [usize; 3],
+    member_count: u8,
+    ring_counter: u64,
+) {
+    let probe = sample_thread_probe();
+    let counters_equal = probe.live_count.is_some() && probe.live_count == probe.snap_count;
+
     {
-        let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-        let at = match rings.iter().position(|r| r.name == name) {
-            Some(at) => at,
+        let mut rings = TRACKED_RINGS.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = match rings.iter().position(|r| r.global_rva == global_rva) {
+            Some(at) => &mut rings[at],
             None => {
-                rings.push(Ring { name, ring, members, count, opens: [None; 3] });
-                rings.len() - 1
+                rings.push(TrackedRing {
+                    global_rva,
+                    ring_ptr,
+                    member_addrs,
+                    member_count,
+                    last_opens: [None; 3],
+                });
+                rings.last_mut().expect("just pushed")
             }
         };
-        let r = &mut rings[at];
-        if r.members != members {
-            r.opens = [None; 3];
+        if entry.member_addrs != member_addrs {
+            entry.last_opens = [None; 3];
         }
-        (r.ring, r.members, r.count) = (ring, members, count);
-        if let Some(m) = member {
-            r.opens[m as usize] = Some(Open { state, counter });
+        entry.ring_ptr = ring_ptr;
+        entry.member_addrs = member_addrs;
+        entry.member_count = member_count;
+        // A member index past the three slots panics, as it always has;
+        // the hooks pass one below the ring's count.
+        if let Some(idx) = member_idx {
+            entry.last_opens[usize::from(idx)] = Some(MemberOpenSnapshot {
+                probe,
+                ring_counter,
+            });
         }
     }
-    let times = {
-        let mut opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        let n = opens.get_or_insert_with(HashMap::new).entry((name, state.flags, same)).or_default();
-        *n += 1;
-        *n
-    };
-    if times <= SAY {
-        let chain = title_chain();
+    let seen_count = count_one(&OPEN_COUNTS, (global_rva, probe.tls_flags, counters_equal));
+
+    if seen_count <= SAMPLE_LOG_CAP {
+        let stack = writers::caller_chain();
+        let mem_addr = member_idx.map_or(0, |m| member_addrs[usize::from(m)]);
         tracing::debug!(
-            ring = ring_words(name),
-            member = member.map_or_else(|| "?".to_owned(), |m| m.to_string()),
-            member_memory = format_args!("{:#x}", member.map_or(0, |m| members[m as usize])),
-            thread = flags_words(state.flags),
-            live = number(state.live),
-            snapshot = number(state.snapshot),
-            ring_counter = counter_words(Some(counter)),
-            opened_by = chain_words(&chain),
-            "buffer objects: a write lock on a watched ring opened (the first {SAY} of each ring, thread flags and live \
-             == snapshot; counted)"
+            ring = format_args!("title+{global_rva:#x}"),
+            member = ?member_idx,
+            member_va = format_args!("{mem_addr:#x}"),
+            thread = fmt_flags(probe.tls_flags),
+            live = fmt_opt_u32(probe.live_count),
+            snap = fmt_opt_u32(probe.snap_count),
+            counter = fmt_ring_counter(Some(ring_counter)),
+            caller = chain_label(&stack),
+            "bufobj::rings: watched ring write-lock opened (first {SAMPLE_LOG_CAP} per key)"
         );
     }
 }
 
-/// A list's first use of `object` under an open write lock: an ask for
-/// `asked` bytes at `address` (`kept` of them inside the object's copy),
-/// made by `who`. Counted if it is a member of a watched ring.
-pub(crate) fn used(object: &Object, address: u64, asked: u64, kept: u64, who: &str) {
-    let found = {
-        let rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-        rings.iter().find_map(|r| {
-            r.members[..r.count as usize]
+/// Records the first command-list read of `object` while its write lock is still open.
+pub(crate) fn used(member: &BufferObject, addr: u64, wanted: u64, granted: u64, user: &str) {
+    let matched = {
+        let tracked = TRACKED_RINGS.lock().unwrap_or_else(|p| p.into_inner());
+        tracked.iter().find_map(|r| {
+            // A count past the three slots panics here, as it always has.
+            r.member_addrs[..usize::from(r.member_count)]
                 .iter()
-                .position(|&m| m == object.start)
-                .map(|m| (r.name, r.ring, m, r.opens[m]))
+                .position(|&each| each == member.base)
+                .map(|idx| (r.global_rva, r.ring_ptr, idx, r.last_opens[idx]))
         })
     };
-    let Some((name, ring, member, open)) = found else { return };
-    let state = state();
-    let chain = title_chain_within::<48>();
-    let title = in_title(chain[0]).unwrap_or(false);
-    let times = {
-        let mut uses = USES.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (name, open.map(|o| o.state.flags), state.flags, title);
-        let n = uses.get_or_insert_with(HashMap::new).entry(key).or_default();
-        *n += 1;
-        *n
+    let Some((global_rva, ring_ptr, member_idx, open_snap)) = matched else {
+        return;
     };
-    if times > SAY {
+
+    let probe = sample_thread_probe();
+    let stack = writers::title_chain_within::<48>();
+    let from_title = in_title(stack[0]).unwrap_or(false);
+
+    let key = (
+        global_rva,
+        open_snap.map(|s| s.probe.tls_flags),
+        probe.tls_flags,
+        from_title,
+    );
+    let seen_count = count_one(&USE_COUNTS, key);
+
+    if seen_count > SAMPLE_LOG_CAP {
         return;
     }
-    let now = read::<u64>(ring + 0x20);
-    let (start, len) = (object.start as u64, object.len as u64);
+
+    let cur_counter = read_unaligned_opt::<u64>(ring_ptr + 0x20);
+    let obj_base = member.base as u64;
+    let obj_len = member.bytes as u64;
     tracing::debug!(
-        ring = ring_words(name),
-        member,
-        opened_thread = open.map_or_else(|| "no open seen".to_owned(), |o| flags_words(o.state.flags)),
-        opened_live = number(open.and_then(|o| o.state.live)),
-        opened_snapshot = number(open.and_then(|o| o.state.snapshot)),
-        opened_ring_counter = counter_words(open.map(|o| o.counter)),
-        thread = flags_words(state.flags),
-        live = number(state.live),
-        snapshot = number(state.snapshot),
-        ring_counter = counter_words(now),
-        address = format_args!("{address:#x}"),
-        asked,
-        kept,
-        who,
-        member_base = format_args!("{start:#x}"),
-        member_width = len,
-        offset = address.wrapping_sub(start),
-        past_end = address + asked > start + len,
-        asked_by = chain_words(&chain),
-        "buffer objects: a list uses a watched ring's member under its open write lock (the first {SAY} of each ring \
-         and thread flags at the open and at the use; counted)"
+        ring = format_args!("title+{global_rva:#x}"),
+        member = member_idx,
+        open_thread =
+            open_snap.map_or_else(|| "unseen".to_owned(), |s| fmt_flags(s.probe.tls_flags)),
+        open_live = fmt_opt_u32(open_snap.and_then(|s| s.probe.live_count)),
+        open_snap = fmt_opt_u32(open_snap.and_then(|s| s.probe.snap_count)),
+        open_ctr = fmt_ring_counter(open_snap.map(|s| s.ring_counter)),
+        use_thread = fmt_flags(probe.tls_flags),
+        use_live = fmt_opt_u32(probe.live_count),
+        use_snap = fmt_opt_u32(probe.snap_count),
+        cur_ctr = fmt_ring_counter(cur_counter),
+        va = format_args!("{addr:#x}"),
+        asked = wanted,
+        kept = granted,
+        who = user,
+        base = format_args!("{obj_base:#x}"),
+        len = obj_len,
+        off = addr.wrapping_sub(obj_base),
+        overflow = addr + wanted > obj_base + obj_len,
+        caller = chain_label(&stack),
+        "bufobj::rings: command list used watched ring member under open lock"
     );
 }
 
-/// The report line.
-pub(crate) fn report() {
-    let opens: Vec<String> = {
-        let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<(&(usize, Option<u8>, bool), &u64)> = opens.iter().flatten().collect();
-        rows.sort_by_key(|r| *r.0);
-        rows.iter()
-            .map(|((name, flags, same), n)| {
+/// Emits cumulative watched-ring open and open-use histograms.
+pub(crate) fn ring_report() {
+    let open_lines: Vec<String> = {
+        let counts = OPEN_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut opens: Vec<_> = counts.iter().flatten().map(|(&k, &v)| (k, v)).collect();
+        opens.sort_by_key(|&(k, _)| k);
+        opens
+            .into_iter()
+            .map(|((rva, flags, eq), n)| {
                 format!(
-                    "{} {}{} {n}",
-                    ring_words(*name),
-                    flags_words(*flags),
-                    if *same { " live == snapshot" } else { "" }
+                    "title+{rva:#x} {}{} x{n}",
+                    fmt_flags(flags),
+                    if eq { " [live==snap]" } else { "" },
                 )
             })
             .collect()
     };
-    let uses: Vec<String> = {
-        let uses = USES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<(&UseKey, &u64)> = uses.iter().flatten().collect();
-        rows.sort_by_key(|r| *r.0);
-        rows.iter()
-            .map(|((name, opened, used, title), n)| {
+    let use_lines: Vec<String> = {
+        let counts = USE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut uses: Vec<_> = counts.iter().flatten().map(|(&k, &v)| (k, v)).collect();
+        uses.sort_by_key(|&(k, _)| k);
+        uses.into_iter()
+            .map(|((rva, open_f, use_f, is_title), n)| {
                 format!(
-                    "{} opened {} used {}{} {n}",
-                    ring_words(*name),
-                    opened.map_or_else(|| "(no open seen)".to_owned(), flags_words),
-                    flags_words(*used),
-                    if *title { "" } else { " (nearest frame not the title's)" }
+                    "title+{rva:#x} open={} use={}{} x{n}",
+                    open_f.map_or_else(|| "unseen".to_owned(), fmt_flags),
+                    fmt_flags(use_f),
+                    if is_title { "" } else { " [non-title]" },
                 )
             })
             .collect()
     };
+
     tracing::debug!(
-        "  buffer objects, the watched rings since the start: write locks opened by (ring, thread flags, live == \
-         snapshot): {}; lists' first uses of a member under its open write lock by (ring, thread flags at the open, at \
-         the use, said when the nearest frame at the use is not the title's): {}",
-        if opens.is_empty() { "none".to_owned() } else { opens.join(", ") },
-        if uses.is_empty() { "none".to_owned() } else { uses.join(", ") },
+        "  bufobj::rings: opens=[{}] | open-uses=[{}]",
+        joined_or_none(&open_lines),
+        joined_or_none(&use_lines),
     );
+}
+
+fn joined_or_none(lines: &[String]) -> String {
+    if lines.is_empty() {
+        String::from("none")
+    } else {
+        lines.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bufobj::ObjectHeap;
+
+    fn panics(work: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err()
+    }
+
+    /// As the old code (read, not run: it needs the diagnostics build): a
+    /// member index past the three slots, or a member count past three,
+    /// indexes out of bounds and panics. The hooks never pass either.
+    #[test]
+    fn a_member_or_count_past_three_slots_panics_as_before() {
+        let member = BufferObject::track(
+            0x7000_1000,
+            0x100,
+            0,
+            0,
+            ObjectHeap::WriteCombined,
+            false,
+            false,
+        );
+        let addrs = [member.base, 0x7000_2000, 0x7000_3000];
+        // The ring object: its counter at +0x20 is read when a use is said.
+        let ring = vec![0u64; 8];
+        let ring_at = ring.as_ptr() as usize;
+        assert!(!panics(|| opened(
+            0x5a5a_0001,
+            ring_at,
+            Some(2),
+            addrs,
+            3,
+            0
+        )));
+        assert!(panics(|| opened(
+            0x5a5a_0002,
+            ring_at,
+            Some(3),
+            addrs,
+            3,
+            0
+        )));
+        assert!(!panics(|| used(&member, member.base as u64, 4, 4, "test")));
+        // The same ring, now said to have four members.
+        assert!(!panics(|| opened(0x5a5a_0001, ring_at, None, addrs, 4, 0)));
+        assert!(panics(|| used(&member, member.base as u64, 4, 4, "test")));
+    }
 }

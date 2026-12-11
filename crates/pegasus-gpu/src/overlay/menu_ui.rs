@@ -3,10 +3,10 @@
 
 use std::sync::Mutex;
 
-use super::Picture;
+use super::Bitmap;
 use super::draw::{
-    Rect, draw_checkmark, draw_chevron, draw_close_x, draw_drop_shadow, fill_gradient_bar, fill_rounded_rect,
-    stroke_rounded_rect,
+    Rect, draw_checkmark, draw_chevron, draw_close_x, draw_drop_shadow, fill_gradient_bar,
+    fill_rounded_rect, stroke_rounded_rect,
 };
 use super::font::{self, FontRole};
 
@@ -58,7 +58,7 @@ const TOGGLE_KNOB_ON: [u8; 3] = [14, 16, 20];
 pub enum BadgeKind {
     Live,
     Restart,
-    Bind,
+    Bind, // keybind input badge
 }
 
 /// Interactive right-hand control inside an option row.
@@ -69,7 +69,11 @@ pub enum ControlKind {
     /// Single-click boolean toggle pill (`[ ON ]` / `[ OFF ]`).
     Toggle { on: bool, label: String },
     /// Click-to-rebind keyboard/mouse keycap button (`[ Shift ]` or active capture state).
-    Keybind { value: String, capturing: bool, unbound: bool },
+    Keybind {
+        value: String,
+        capturing: bool,
+        unbound: bool,
+    },
 }
 
 /// One visible row in the Settings Menu option list.
@@ -194,7 +198,7 @@ pub enum MenuHit {
     SaveAndRestart,
     FooterClose,
     ModalBody,
-    Outside,
+    Outside, // outside modal bounds
 }
 
 /// Computes the crisp DPI-appropriate scale factor for the modal given output dimensions.
@@ -247,7 +251,12 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
     for slot in 0..view.rows.len().min(VISIBLE_ROWS) {
         let ry = list_y + slot as i32 * (row_h + row_gap);
         let r = Rect::new(list_x, ry, list_w, row_h);
-        let c = Rect::new(r.right() - ctrl_w - 12, ry + (row_h - ctrl_h) / 2, ctrl_w, ctrl_h);
+        let c = Rect::new(
+            r.right() - ctrl_w - 12,
+            ry + (row_h - ctrl_h) / 2,
+            ctrl_w,
+            ctrl_h,
+        );
         row_rects.push(r);
         control_rects.push(c);
     }
@@ -261,14 +270,22 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
         let travel = (track.h - thumb_h).max(0);
         let ratio = (view.scroll_offset.min(max_scroll) as f32) / (max_scroll as f32);
         let thumb_y = track.y + (ratio * travel as f32).round() as i32;
-        (Some(track), Some(Rect::new(track.x, thumb_y, track.w, thumb_h)))
+        (
+            Some(track),
+            Some(Rect::new(track.x, thumb_y, track.w, thumb_h)),
+        )
     } else {
         (None, None)
     };
 
     // Footer bar.
     let footer_y = list_viewport.bottom() + 14;
-    let footer = Rect::new(card.x + 1, footer_y, card.w - 2, card.bottom() - footer_y - 1);
+    let footer = Rect::new(
+        card.x + 1,
+        footer_y,
+        card.w - 2,
+        card.bottom() - footer_y - 1,
+    );
     let btn_h = 32;
     let btn_y = footer.y + 14;
     let btn_w = |label: &str, min_w: i32| {
@@ -309,11 +326,21 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
             if item_idx >= dd.items.len() {
                 break;
             }
-            let ir = Rect::new(box_rect.x + 6, box_rect.y + pad_y + i as i32 * item_h, item_w, item_h);
+            let ir = Rect::new(
+                box_rect.x + 6,
+                box_rect.y + pad_y + i as i32 * item_h,
+                item_w,
+                item_h,
+            );
             dropdown_items.push((item_idx, ir));
         }
         if dd_has_scroll {
-            let track = Rect::new(box_rect.right() - 10, box_rect.y + pad_y, 6, pop_h - pad_y * 2);
+            let track = Rect::new(
+                box_rect.right() - 10,
+                box_rect.y + pad_y,
+                6,
+                pop_h - pad_y * 2,
+            );
             dropdown_scrollbar = Some(track);
         }
         dropdown_box = Some(box_rect);
@@ -370,7 +397,12 @@ impl MenuLayout {
                 return MenuHit::ScrollbarTrack(ly - track.y);
             }
         }
-        for (slot, (&row_r, &ctrl_r)) in self.row_rects.iter().zip(self.control_rects.iter()).enumerate() {
+        for (slot, (&row_r, &ctrl_r)) in self
+            .row_rects
+            .iter()
+            .zip(self.control_rects.iter())
+            .enumerate()
+        {
             if ctrl_r.contains(lx, ly) {
                 return MenuHit::RowControl(slot);
             }
@@ -460,7 +492,13 @@ pub fn footer_fit(view: &MenuView, scale: f32) -> FooterFit {
     let fits = |role, px, text: &str| font::measure_text(role, px, text).0 <= line;
     let status = view.footer_status.as_deref().filter(|t| !t.is_empty());
     FooterFit {
-        description_lines: font::wrap_text(FontRole::UiRegular, spx(14.0), &view.footer_description, description).len(),
+        description_lines: font::wrap_text(
+            FontRole::UiRegular,
+            spx(14.0),
+            &view.footer_description,
+            description,
+        )
+        .len(),
         effect_fits: fits(FontRole::UiSemibold, spx(13.0), &view.footer_effect),
         status_fits: status.is_none_or(|t| fits(FontRole::UiSemibold, spx(13.0), t)),
         one_line: status.is_none_or(|t| shares_line(spx(13.0), &view.footer_effect, t, line)),
@@ -469,34 +507,64 @@ pub fn footer_fit(view: &MenuView, scale: f32) -> FooterFit {
 }
 
 /// Rasterizes the full Obsidian & Gold Settings Modal at output scale `scale`.
-pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
+pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Bitmap {
     let s = scale.clamp(0.55, 2.0);
     let width = (LOGICAL_W as f32 * s).round().max(1.0) as u32;
     let height = (LOGICAL_H as f32 * s).round().max(1.0) as u32;
-    let mut pixels = vec![FRAME_BG; (width * height) as usize];
+    let mut canvas = vec![FRAME_BG; (width * height) as usize];
     let layout = compute_layout(view);
     let sc = |r: Rect| r.scale(s);
     let spx = |v: f32| (v * s).round().max(1.0) as u32;
 
     // 1. Main rounded Obsidian Glass card + border + top gold gradient strip.
     let card = sc(layout.card);
-    fill_rounded_rect(&mut pixels, width, height, card, 10.0 * s, CARD_BG, 1.0);
-    stroke_rounded_rect(&mut pixels, width, height, card, 10.0 * s, (1.25 * s).max(1.0), BORDER_SUBTLE, 1.0);
+    fill_rounded_rect(&mut canvas, width, height, card, 10.0 * s, CARD_BG, 1.0);
+    stroke_rounded_rect(
+        &mut canvas,
+        width,
+        height,
+        card,
+        10.0 * s,
+        (1.25 * s).max(1.0),
+        BORDER_SUBTLE,
+        1.0,
+    );
 
-    let accent_bar = Rect::new(card.x + (8.0 * s) as i32, card.y + 1, card.w - (16.0 * s) as i32, spx(3.0) as i32);
-    fill_gradient_bar(&mut pixels, width, height, accent_bar, ACCENT_GOLD_DARK, ACCENT_GOLD, ACCENT_GOLD_LIGHT);
+    let accent_bar = Rect::new(
+        card.x + (8.0 * s) as i32,
+        card.y + 1,
+        card.w - (16.0 * s) as i32,
+        spx(3.0) as i32,
+    );
+    fill_gradient_bar(
+        &mut canvas,
+        width,
+        height,
+        accent_bar,
+        ACCENT_GOLD_DARK,
+        ACCENT_GOLD,
+        ACCENT_GOLD_LIGHT,
+    );
 
     // 2. Elevated Header Bar.
     let header = sc(layout.header);
-    fill_rounded_rect(&mut pixels, width, height, header, 8.0 * s, SURFACE_ELEVATED, 1.0);
+    fill_rounded_rect(
+        &mut canvas,
+        width,
+        height,
+        header,
+        8.0 * s,
+        SURFACE_ELEVATED,
+        1.0,
+    );
     // Subtle hairline bottom separator under header.
     let sep = Rect::new(card.x + 1, header.bottom(), card.w - 2, spx(1.0) as i32);
-    fill_rounded_rect(&mut pixels, width, height, sep, 0.0, BORDER_SUBTLE, 0.85);
+    fill_rounded_rect(&mut canvas, width, height, sep, 0.0, BORDER_SUBTLE, 0.85);
 
     // Title + version pill + subtitle.
     let title_px = spx(22.0);
     let (tw, th) = font::draw_text(
-        &mut pixels,
+        &mut canvas,
         width,
         height,
         header.x + spx(22.0) as i32,
@@ -514,10 +582,19 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     let pill_h = (vh + spx(6.0)) as i32;
     let pill_w = (vw + spx(14.0)) as i32;
     let pill = Rect::new(pill_x, header.y + (header.h - pill_h) / 2, pill_w, pill_h);
-    fill_rounded_rect(&mut pixels, width, height, pill, 6.0 * s, GOLD_WASH, 1.0);
-    stroke_rounded_rect(&mut pixels, width, height, pill, 6.0 * s, (1.0 * s).max(1.0), ACCENT_GOLD, 0.85);
+    fill_rounded_rect(&mut canvas, width, height, pill, 6.0 * s, GOLD_WASH, 1.0);
+    stroke_rounded_rect(
+        &mut canvas,
+        width,
+        height,
+        pill,
+        6.0 * s,
+        (1.0 * s).max(1.0),
+        ACCENT_GOLD,
+        0.85,
+    );
     font::draw_text(
-        &mut pixels,
+        &mut canvas,
         width,
         height,
         pill.x + (pill.w - vw as i32) / 2,
@@ -533,7 +610,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         let sub_px = spx(15.0);
         let (_, sh) = font::measure_text(FontRole::UiRegular, sub_px, &view.subtitle);
         font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             pill.right() + spx(14.0) as i32,
@@ -548,13 +625,34 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
 
     // Header Close `[ x ]` button.
     let hc = sc(layout.header_close);
-    let hc_bg = if view.close_hovered { [58, 28, 32] } else { CARD_BG };
-    let hc_border = if view.close_hovered { [224, 96, 102] } else { BORDER_SUBTLE };
-    let hc_fg = if view.close_hovered { TEXT_PRIMARY } else { TEXT_MUTED };
-    fill_rounded_rect(&mut pixels, width, height, hc, 7.0 * s, hc_bg, 1.0);
-    stroke_rounded_rect(&mut pixels, width, height, hc, 7.0 * s, (1.0 * s).max(1.0), hc_border, 1.0);
+    let hc_bg = if view.close_hovered {
+        [58, 28, 32]
+    } else {
+        CARD_BG
+    };
+    let hc_border = if view.close_hovered {
+        [224, 96, 102]
+    } else {
+        BORDER_SUBTLE
+    };
+    let hc_fg = if view.close_hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    fill_rounded_rect(&mut canvas, width, height, hc, 7.0 * s, hc_bg, 1.0);
+    stroke_rounded_rect(
+        &mut canvas,
+        width,
+        height,
+        hc,
+        7.0 * s,
+        (1.0 * s).max(1.0),
+        hc_border,
+        1.0,
+    );
     draw_close_x(
-        &mut pixels,
+        &mut canvas,
         width,
         height,
         hc.x as f32 + hc.w as f32 * 0.5,
@@ -576,11 +674,20 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         } else {
             (SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_MUTED)
         };
-        fill_rounded_rect(&mut pixels, width, height, r, 15.0 * s, bg, 1.0);
-        stroke_rounded_rect(&mut pixels, width, height, r, 15.0 * s, (1.15 * s).max(1.0), border, 1.0);
+        fill_rounded_rect(&mut canvas, width, height, r, 15.0 * s, bg, 1.0);
+        stroke_rounded_rect(
+            &mut canvas,
+            width,
+            height,
+            r,
+            15.0 * s,
+            (1.15 * s).max(1.0),
+            border,
+            1.0,
+        );
         let (lw, lh) = font::measure_text(FontRole::UiSemibold, tab_px, label);
         font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             r.x + (r.w - lw as i32) / 2,
@@ -600,12 +707,15 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         let count_text = format!("{first}-{last} / {}", view.total_rows);
         let cnt_px = spx(13.0);
         let (cw_t, ch_t) = font::measure_text(FontRole::MonoRegular, cnt_px, &count_text);
-        let tab_mid_y = layout.tabs.first().map_or(header.bottom() + spx(28.0) as i32, |t| {
-            let st = sc(*t);
-            st.y + (st.h - ch_t as i32) / 2
-        });
+        let tab_mid_y = layout
+            .tabs
+            .first()
+            .map_or(header.bottom() + spx(28.0) as i32, |t| {
+                let st = sc(*t);
+                st.y + (st.h - ch_t as i32) / 2
+            });
         font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             card.right() - spx(24.0) as i32 - cw_t as i32,
@@ -622,7 +732,11 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     let label_px = spx(16.0);
     let badge_px = spx(11.0);
     let value_px = spx(15.0);
-    for (row, (&row_r_log, &ctrl_r_log)) in view.rows.iter().zip(layout.row_rects.iter().zip(layout.control_rects.iter())) {
+    for (row, (&row_r_log, &ctrl_r_log)) in view
+        .rows
+        .iter()
+        .zip(layout.row_rects.iter().zip(layout.control_rects.iter()))
+    {
         let rr = sc(row_r_log);
         let cr = sc(ctrl_r_log);
         let row_bg = if row.focused {
@@ -639,12 +753,34 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         } else {
             [28, 33, 42]
         };
-        fill_rounded_rect(&mut pixels, width, height, rr, 7.0 * s, row_bg, 1.0);
-        stroke_rounded_rect(&mut pixels, width, height, rr, 7.0 * s, (1.0 * s).max(1.0), row_border, 1.0);
+        fill_rounded_rect(&mut canvas, width, height, rr, 7.0 * s, row_bg, 1.0);
+        stroke_rounded_rect(
+            &mut canvas,
+            width,
+            height,
+            rr,
+            7.0 * s,
+            (1.0 * s).max(1.0),
+            row_border,
+            1.0,
+        );
 
         if row.focused {
-            let accent = Rect::new(rr.x + 2, rr.y + spx(7.0) as i32, spx(3.0) as i32, rr.h - spx(14.0) as i32);
-            fill_rounded_rect(&mut pixels, width, height, accent, 2.0 * s, ACCENT_GOLD, 1.0);
+            let accent = Rect::new(
+                rr.x + 2,
+                rr.y + spx(7.0) as i32,
+                spx(3.0) as i32,
+                rr.h - spx(14.0) as i32,
+            );
+            fill_rounded_rect(
+                &mut canvas,
+                width,
+                height,
+                accent,
+                2.0 * s,
+                ACCENT_GOLD,
+                1.0,
+            );
         }
 
         // Badge measurement so label never collides with it.
@@ -654,16 +790,24 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         let label_x = rr.x + spx(16.0) as i32;
         let max_label_w = (cr.x - label_x - badge_w - spx(22.0) as i32).max(40) as u32;
         let (lw, lh) = font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             label_x,
             rr.y + (rr.h - label_px as i32) / 2,
             max_label_w,
-            if row.focused { FontRole::UiSemibold } else { FontRole::UiRegular },
+            if row.focused {
+                FontRole::UiSemibold
+            } else {
+                FontRole::UiRegular
+            },
             label_px,
             &row.label,
-            if row.focused || row.hovered { TEXT_PRIMARY } else { [214, 220, 232] },
+            if row.focused || row.hovered {
+                TEXT_PRIMARY
+            } else {
+                [214, 220, 232]
+            },
         );
         let _ = lh;
 
@@ -679,10 +823,19 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
             badge_w,
             badge_h,
         );
-        fill_rounded_rect(&mut pixels, width, height, badge_r, 5.0 * s, b_bg, 1.0);
-        stroke_rounded_rect(&mut pixels, width, height, badge_r, 5.0 * s, (1.0 * s).max(1.0), b_border, 1.0);
+        fill_rounded_rect(&mut canvas, width, height, badge_r, 5.0 * s, b_bg, 1.0);
+        stroke_rounded_rect(
+            &mut canvas,
+            width,
+            height,
+            badge_r,
+            5.0 * s,
+            (1.0 * s).max(1.0),
+            b_border,
+            1.0,
+        );
         font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             badge_r.x + (badge_r.w - bw_txt as i32) / 2,
@@ -711,12 +864,21 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                 } else {
                     BORDER_SUBTLE
                 };
-                fill_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, bg, 1.0);
-                stroke_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, (1.15 * s).max(1.0), border, 1.0);
+                fill_rounded_rect(&mut canvas, width, height, cr, 6.0 * s, bg, 1.0);
+                stroke_rounded_rect(
+                    &mut canvas,
+                    width,
+                    height,
+                    cr,
+                    6.0 * s,
+                    (1.15 * s).max(1.0),
+                    border,
+                    1.0,
+                );
                 let text_max = (cr.w - spx(34.0) as i32).max(20) as u32;
                 let (_, vh) = font::measure_text(FontRole::UiSemibold, value_px, value);
                 font::draw_text(
-                    &mut pixels,
+                    &mut canvas,
                     width,
                     height,
                     cr.x + spx(12.0) as i32,
@@ -728,7 +890,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                     if *open { ACCENT_GOLD } else { TEXT_PRIMARY },
                 );
                 draw_chevron(
-                    &mut pixels,
+                    &mut canvas,
                     width,
                     height,
                     cr.right() as f32 - 15.0 * s,
@@ -742,11 +904,37 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                 // Sleek right-aligned toggle pill + status text.
                 let track_w = spx(50.0) as i32;
                 let track_h = spx(24.0) as i32;
-                let track = Rect::new(cr.right() - track_w - spx(4.0) as i32, cr.y + (cr.h - track_h) / 2, track_w, track_h);
+                let track = Rect::new(
+                    cr.right() - track_w - spx(4.0) as i32,
+                    cr.y + (cr.h - track_h) / 2,
+                    track_w,
+                    track_h,
+                );
                 let track_bg = if *on { TOGGLE_ON_BG } else { TOGGLE_OFF_BG };
-                let track_border = if *on { ACCENT_GOLD_LIGHT } else { BORDER_SUBTLE };
-                fill_rounded_rect(&mut pixels, width, height, track, track_h as f32 * 0.5, track_bg, 1.0);
-                stroke_rounded_rect(&mut pixels, width, height, track, track_h as f32 * 0.5, (1.0 * s).max(1.0), track_border, 0.9);
+                let track_border = if *on {
+                    ACCENT_GOLD_LIGHT
+                } else {
+                    BORDER_SUBTLE
+                };
+                fill_rounded_rect(
+                    &mut canvas,
+                    width,
+                    height,
+                    track,
+                    track_h as f32 * 0.5,
+                    track_bg,
+                    1.0,
+                );
+                stroke_rounded_rect(
+                    &mut canvas,
+                    width,
+                    height,
+                    track,
+                    track_h as f32 * 0.5,
+                    (1.0 * s).max(1.0),
+                    track_border,
+                    0.9,
+                );
                 let knob_d = (track_h - spx(6.0) as i32).max(8);
                 let knob_x = if *on {
                     track.right() - knob_d - spx(3.0) as i32
@@ -755,7 +943,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                 };
                 let knob = Rect::new(knob_x, track.y + (track.h - knob_d) / 2, knob_d, knob_d);
                 fill_rounded_rect(
-                    &mut pixels,
+                    &mut canvas,
                     width,
                     height,
                     knob,
@@ -765,7 +953,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                 );
                 let (lw, lh) = font::measure_text(FontRole::UiSemibold, value_px, label);
                 font::draw_text(
-                    &mut pixels,
+                    &mut canvas,
                     width,
                     height,
                     track.x - spx(12.0) as i32 - lw as i32,
@@ -777,7 +965,11 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                     if *on { ACCENT_GOLD } else { TEXT_MUTED },
                 );
             }
-            ControlKind::Keybind { value, capturing, unbound } => {
+            ControlKind::Keybind {
+                value,
+                capturing,
+                unbound,
+            } => {
                 let (bg, border, fg, stroke_px, role) = if *capturing {
                     (
                         GOLD_WASH,
@@ -799,10 +991,14 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                     } else {
                         BORDER_SUBTLE
                     };
-                    let fg = if *unbound { TEXT_MUTED } else { ACCENT_GOLD_LIGHT };
+                    let fg = if *unbound {
+                        TEXT_MUTED
+                    } else {
+                        ACCENT_GOLD_LIGHT
+                    };
                     (bg, border, fg, (1.15 * s).max(1.0), FontRole::MonoSemibold)
                 };
-                fill_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, bg, 1.0);
+                fill_rounded_rect(&mut canvas, width, height, cr, 6.0 * s, bg, 1.0);
                 // Subtle bottom keycap bevel when idle so bound keys feel tactile.
                 if !*capturing {
                     let bevel = Rect::new(
@@ -811,9 +1007,26 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                         (cr.w - spx(6.0) as i32).max(4),
                         spx(2.0) as i32,
                     );
-                    fill_rounded_rect(&mut pixels, width, height, bevel, 1.0 * s, [10, 12, 16], 0.85);
+                    fill_rounded_rect(
+                        &mut canvas,
+                        width,
+                        height,
+                        bevel,
+                        1.0 * s,
+                        [10, 12, 16],
+                        0.85,
+                    );
                 }
-                stroke_rounded_rect(&mut pixels, width, height, cr, 6.0 * s, stroke_px, border, 1.0);
+                stroke_rounded_rect(
+                    &mut canvas,
+                    width,
+                    height,
+                    cr,
+                    6.0 * s,
+                    stroke_px,
+                    border,
+                    1.0,
+                );
                 let key_px = if *capturing { spx(13.5) } else { spx(14.0) };
                 let text_max = (cr.w - spx(20.0) as i32).max(24) as u32;
                 let (kw, kh) = font::measure_text(role, key_px, value);
@@ -823,13 +1036,13 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
                     cr.x + spx(10.0) as i32
                 };
                 font::draw_text(
-                    &mut pixels,
+                    &mut canvas,
                     width,
                     height,
                     tx,
                     cr.y + (cr.h - kh as i32) / 2,
                     text_max,
-                    role,
+                    role, // keycap font role
                     key_px,
                     value,
                     fg,
@@ -842,26 +1055,55 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     if let (Some(track_l), Some(thumb_l)) = (layout.scrollbar_track, layout.scrollbar_thumb) {
         let track = sc(track_l);
         let thumb = sc(thumb_l);
-        fill_rounded_rect(&mut pixels, width, height, track, track.w as f32 * 0.5, SURFACE_ELEVATED, 1.0);
-        fill_rounded_rect(&mut pixels, width, height, thumb, thumb.w as f32 * 0.5, [90, 100, 118], 1.0);
+        fill_rounded_rect(
+            &mut canvas,
+            width,
+            height,
+            track,
+            track.w as f32 * 0.5,
+            SURFACE_ELEVATED,
+            1.0,
+        );
+        fill_rounded_rect(
+            &mut canvas,
+            width,
+            height,
+            thumb,
+            thumb.w as f32 * 0.5,
+            [90, 100, 118],
+            1.0,
+        );
     }
 
     // 6. Elevated Footer Bar.
     let footer = sc(layout.footer);
     let fsep = Rect::new(card.x + 1, footer.y, card.w - 2, spx(1.0) as i32);
-    fill_rounded_rect(&mut pixels, width, height, footer, 8.0 * s, SURFACE_ELEVATED, 1.0);
-    fill_rounded_rect(&mut pixels, width, height, fsep, 0.0, BORDER_SUBTLE, 0.9);
+    fill_rounded_rect(
+        &mut canvas,
+        width,
+        height,
+        footer,
+        8.0 * s,
+        SURFACE_ELEVATED,
+        1.0,
+    );
+    fill_rounded_rect(&mut canvas, width, height, fsep, 0.0, BORDER_SUBTLE, 0.9);
 
     let reset_r = sc(layout.reset_btn);
     let restart_r = sc(layout.restart_btn);
     let fclose_r = sc(layout.footer_close_btn);
     let (desc_max_w, full_footer_w) = footer_rooms(&layout, s);
     let desc_px = spx(14.0);
-    let desc_lines = font::wrap_text(FontRole::UiRegular, desc_px, &view.footer_description, desc_max_w);
+    let desc_lines = font::wrap_text(
+        FontRole::UiRegular,
+        desc_px,
+        &view.footer_description,
+        desc_max_w,
+    );
     let mut fy = footer.y + spx(10.0) as i32;
     for line in desc_lines.iter().take(2) {
         font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             footer.x + spx(22.0) as i32,
@@ -879,13 +1121,25 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     let eff_px = spx(13.0);
     let eff_x = footer.x + spx(22.0) as i32;
     let eff_y = footer.y + spx(54.0) as i32;
-    let eff_colour = if view.footer_effect_is_live { BADGE_LIVE_FG } else { BADGE_RESTART_FG };
+    let eff_colour = if view.footer_effect_is_live {
+        BADGE_LIVE_FG
+    } else {
+        BADGE_RESTART_FG
+    };
     let st = view.footer_status.as_deref().filter(|s| !s.is_empty());
     let (first_txt, first_col, second_txt, second_col) = match st {
-        Some(status) if view.footer_status_amber => {
-            (status, BADGE_RESTART_FG, Some(view.footer_effect.as_str()), TEXT_MUTED)
-        }
-        Some(status) => (view.footer_effect.as_str(), eff_colour, Some(status), eff_colour),
+        Some(status) if view.footer_status_amber => (
+            status,
+            BADGE_RESTART_FG,
+            Some(view.footer_effect.as_str()),
+            TEXT_MUTED,
+        ),
+        Some(status) => (
+            view.footer_effect.as_str(),
+            eff_colour,
+            Some(status),
+            eff_colour,
+        ),
         None => (view.footer_effect.as_str(), eff_colour, None, eff_colour),
     };
     let second_txt = second_txt.filter(|t| !t.is_empty());
@@ -893,9 +1147,13 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     // instead of being cut short: both a little higher then, to stand evenly between the
     // description and the hint.
     let own_line = second_txt.filter(|tail| !shares_line(eff_px, first_txt, tail, full_footer_w));
-    let eff_y = if own_line.is_some() { eff_y - spx(2.0) as i32 } else { eff_y };
+    let eff_y = if own_line.is_some() {
+        eff_y - spx(2.0) as i32
+    } else {
+        eff_y
+    };
     let (ew, _) = font::draw_text(
-        &mut pixels,
+        &mut canvas,
         width,
         height,
         eff_x,
@@ -908,7 +1166,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     );
     if let Some(tail) = own_line {
         font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             eff_x,
@@ -922,7 +1180,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     } else if let Some(tail) = second_txt {
         let sep = FOOTER_SEPARATOR;
         let (sw, _) = font::draw_text(
-            &mut pixels,
+            &mut canvas,
             width,
             height,
             eff_x + ew as i32,
@@ -937,7 +1195,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
         let rem_w = full_footer_w.saturating_sub(ew + sw);
         if rem_w > 24 {
             font::draw_text(
-                &mut pixels,
+                &mut canvas,
                 width,
                 height,
                 st_x,
@@ -954,7 +1212,7 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     // Bottom navigation hint.
     let hint_px = spx(12.0);
     font::draw_text(
-        &mut pixels,
+        &mut canvas,
         width,
         height,
         footer.x + spx(22.0) as i32,
@@ -968,12 +1226,18 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
 
     // Footer buttons (`Reset Tab`, `Save & Restart`, `Close (F1)`).
     let btn_px = spx(14.0);
-    let draw_btn = |pixels: &mut [[u8; 3]], rect: Rect, label: &str, bg: [u8; 3], border: [u8; 3], fg: [u8; 3], border_px: f32| {
-        fill_rounded_rect(pixels, width, height, rect, 7.0 * s, bg, 1.0);
-        stroke_rounded_rect(pixels, width, height, rect, 7.0 * s, border_px, border, 1.0);
+    let draw_btn = |canvas: &mut [[u8; 3]],
+                    rect: Rect,
+                    label: &str,
+                    bg: [u8; 3],
+                    border: [u8; 3],
+                    fg: [u8; 3],
+                    border_px: f32| {
+        fill_rounded_rect(canvas, width, height, rect, 7.0 * s, bg, 1.0);
+        stroke_rounded_rect(canvas, width, height, rect, 7.0 * s, border_px, border, 1.0);
         let (bw, bh) = font::measure_text(FontRole::UiSemibold, btn_px, label);
         font::draw_text(
-            pixels,
+            canvas,
             width,
             height,
             rect.x + (rect.w - bw as i32) / 2,
@@ -991,7 +1255,15 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     } else {
         (CARD_BG, BORDER_SUBTLE, TEXT_MUTED)
     };
-    draw_btn(&mut pixels, reset_r, &view.reset_label, r_bg, r_border, r_fg, (1.1 * s).max(1.0));
+    draw_btn(
+        &mut canvas,
+        reset_r,
+        &view.reset_label,
+        r_bg,
+        r_border,
+        r_fg,
+        (1.1 * s).max(1.0),
+    );
 
     let (sr_bg, sr_border, sr_fg, sr_stroke) = if view.restart_needed {
         if view.restart_hovered {
@@ -1000,11 +1272,29 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
             (GOLD_WASH, ACCENT_GOLD, ACCENT_GOLD, (1.4 * s).max(1.0))
         }
     } else if view.restart_hovered {
-        (SURFACE_HOVER, [110, 122, 142], TEXT_PRIMARY, (1.15 * s).max(1.0))
+        (
+            SURFACE_HOVER,
+            [110, 122, 142],
+            TEXT_PRIMARY,
+            (1.15 * s).max(1.0),
+        )
     } else {
-        (SURFACE_ELEVATED, BORDER_SUBTLE, TEXT_PRIMARY, (1.1 * s).max(1.0))
+        (
+            SURFACE_ELEVATED,
+            BORDER_SUBTLE,
+            TEXT_PRIMARY,
+            (1.1 * s).max(1.0),
+        )
     };
-    draw_btn(&mut pixels, restart_r, &view.restart_label, sr_bg, sr_border, sr_fg, sr_stroke);
+    draw_btn(
+        &mut canvas,
+        restart_r,
+        &view.restart_label,
+        sr_bg,
+        sr_border,
+        sr_fg,
+        sr_stroke,
+    );
 
     let (c_bg, c_border, c_fg) = if view.restart_needed {
         if view.footer_close_hovered {
@@ -1017,14 +1307,40 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
     } else {
         (GOLD_WASH, ACCENT_GOLD, ACCENT_GOLD)
     };
-    draw_btn(&mut pixels, fclose_r, &view.close_label, c_bg, c_border, c_fg, (1.2 * s).max(1.0));
+    draw_btn(
+        &mut canvas,
+        fclose_r,
+        &view.close_label,
+        c_bg,
+        c_border,
+        c_fg,
+        (1.2 * s).max(1.0),
+    );
 
     // 7. Floating Dropdown Popup (rendered last with soft drop shadow & gold border).
     if let (Some(dd), Some(pop_l)) = (&view.dropdown, layout.dropdown_box) {
         let pop = sc(pop_l);
-        draw_drop_shadow(&mut pixels, width, height, pop, 8.0 * s, 14.0 * s, spx(6.0) as i32, 0.72);
-        fill_rounded_rect(&mut pixels, width, height, pop, 8.0 * s, POPUP_BG, 1.0);
-        stroke_rounded_rect(&mut pixels, width, height, pop, 8.0 * s, (1.4 * s).max(1.0), ACCENT_GOLD, 1.0);
+        draw_drop_shadow(
+            &mut canvas,
+            width,
+            height,
+            pop,
+            8.0 * s,
+            14.0 * s,
+            spx(6.0) as i32,
+            0.72,
+        );
+        fill_rounded_rect(&mut canvas, width, height, pop, 8.0 * s, POPUP_BG, 1.0);
+        stroke_rounded_rect(
+            &mut canvas,
+            width,
+            height,
+            pop,
+            8.0 * s,
+            (1.4 * s).max(1.0),
+            ACCENT_GOLD,
+            1.0,
+        );
 
         let item_px = spx(15.0);
         for &(item_idx, ir_log) in &layout.dropdown_items {
@@ -1032,12 +1348,21 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
             let is_hl = item_idx == dd.highlighted_index;
             let is_sel = item_idx == dd.selected_index;
             if is_hl {
-                fill_rounded_rect(&mut pixels, width, height, ir, 5.0 * s, POPUP_HOVER_BG, 1.0);
-                stroke_rounded_rect(&mut pixels, width, height, ir, 5.0 * s, (1.0 * s).max(1.0), [118, 94, 52], 0.9);
+                fill_rounded_rect(&mut canvas, width, height, ir, 5.0 * s, POPUP_HOVER_BG, 1.0);
+                stroke_rounded_rect(
+                    &mut canvas,
+                    width,
+                    height,
+                    ir,
+                    5.0 * s,
+                    (1.0 * s).max(1.0),
+                    [118, 94, 52],
+                    0.9,
+                );
             }
             if is_sel {
                 draw_checkmark(
-                    &mut pixels,
+                    &mut canvas,
                     width,
                     height,
                     ir.x as f32 + 14.0 * s,
@@ -1051,32 +1376,62 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Picture {
             let text = &dd.items[item_idx];
             let (_, th) = font::measure_text(FontRole::UiSemibold, item_px, text);
             font::draw_text(
-                &mut pixels,
+                &mut canvas,
                 width,
                 height,
                 text_x,
                 ir.y + (ir.h - th as i32) / 2,
                 text_max,
-                if is_sel || is_hl { FontRole::UiSemibold } else { FontRole::UiRegular },
+                if is_sel || is_hl {
+                    FontRole::UiSemibold
+                } else {
+                    FontRole::UiRegular
+                },
                 item_px,
                 text,
-                if is_hl || is_sel { ACCENT_GOLD } else { TEXT_PRIMARY },
+                if is_hl || is_sel {
+                    ACCENT_GOLD
+                } else {
+                    TEXT_PRIMARY
+                },
             );
         }
 
         if let Some(track_l) = layout.dropdown_scrollbar {
             let track = sc(track_l);
-            fill_rounded_rect(&mut pixels, width, height, track, track.w as f32 * 0.5, SURFACE_ELEVATED, 1.0);
+            fill_rounded_rect(
+                &mut canvas,
+                width,
+                height,
+                track,
+                track.w as f32 * 0.5,
+                SURFACE_ELEVATED,
+                1.0,
+            );
             let total = dd.items.len().max(1);
             let max_s = total.saturating_sub(MAX_DROPDOWN_VISIBLE).max(1);
             let th = ((MAX_DROPDOWN_VISIBLE as f32 / total as f32) * track.h as f32)
                 .round()
                 .clamp(22.0 * s, track.h as f32) as i32;
-            let ty = track.y + ((dd.scroll_offset.min(max_s) as f32 / max_s as f32) * (track.h - th) as f32).round() as i32;
+            let ty = track.y
+                + ((dd.scroll_offset.min(max_s) as f32 / max_s as f32) * (track.h - th) as f32)
+                    .round() as i32;
             let thumb = Rect::new(track.x, ty, track.w, th);
-            fill_rounded_rect(&mut pixels, width, height, thumb, thumb.w as f32 * 0.5, ACCENT_GOLD, 0.85);
+            fill_rounded_rect(
+                &mut canvas,
+                width,
+                height,
+                thumb,
+                thumb.w as f32 * 0.5,
+                ACCENT_GOLD,
+                0.85,
+            );
         }
     }
 
-    Picture { width, height, pixels }
+    Bitmap {
+        width,
+        height,
+        texels: canvas,
+    }
 }

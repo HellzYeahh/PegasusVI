@@ -1,0 +1,69 @@
+//! Putting a [`HostList`] together around a command list: every piece of
+//! its bookkeeping starts empty. One place for it, so that lists made on
+//! the device and the fake list of the unit tests start out the same.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7};
+
+use super::{Counted, HELD_LATELY, HostList, next_unique_id};
+
+impl HostList {
+    /// A host list over `list` (and the same list as `newer`), for the
+    /// compute queue or not. With `lease`, the list was made open on that
+    /// allocator lease and counts as having something to submit.
+    pub(super) fn assemble(
+        list: ID3D12GraphicsCommandList,
+        newer: ID3D12GraphicsCommandList7,
+        compute: bool,
+        lease: Option<crate::allocators::AllocatorLease>,
+    ) -> HostList {
+        let open = lease.is_some();
+        let leases = [lease, None, None];
+        HostList {
+            list,
+            list_v7: newer,
+            compute,
+            for_title: bool::default(),
+            recorded_into: AtomicBool::new(open),
+            leases: Mutex::new(leases),
+            id: AtomicU64::new(next_unique_id()),
+            _alive: Counted::new(),
+            prelude: OnceLock::default(),
+            behind: OnceLock::default(),
+            budget: OnceLock::default(),
+            card_budget: OnceLock::default(),
+            held_lately: [const { AtomicUsize::new(0) }; HELD_LATELY],
+            any_moved: AtomicBool::default(),
+            has_barrier: AtomicBool::default(),
+            plane_pass_left: AtomicBool::default(),
+            use_changes: AtomicU64::default(),
+            writes_begun: AtomicU64::default(),
+            refresh_epoch: AtomicU64::default(),
+            hudless_copy: AtomicU64::default(),
+            repeat_bits: AtomicU8::default(),
+            open_events: AtomicU32::default(),
+            deferred: Default::default(),
+            scratch: Default::default(),
+            named: Default::default(),
+            entries: Mutex::new(Default::default()),
+            away: Default::default(),
+            twins: Default::default(),
+            pipelines: Default::default(),
+            indirect_args: Default::default(),
+            card_constants: Default::default(),
+            card_reads: Default::default(),
+            card_fills: Default::default(),
+            card_declared: Default::default(),
+            card_closed: Default::default(),
+            notes: Default::default(),
+            occlusion: Default::default(),
+            card_zones: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            stamps: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            barrier_marks: Default::default(),
+        }
+    }
+}

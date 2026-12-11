@@ -1,558 +1,826 @@
-//! Descriptor tables as the title describes them: what a table bound by
-//! address holds, told where the title makes it.
+//! What the title says a descriptor table it binds by address holds.
 //!
-//! The title's unit is the fill. A flush that needs a table allocates it in
-//! the context's transient page, fills it whole in one call
-//! (`descriptor_table_fill`, `cctx_descriptor_table_fill_impl`: the table's
-//! address and its layout) and binds it in the same call, on the same
-//! thread. Nothing writes the table after the fill, and a table bound again
-//! with no fill is the same table: the title forgets its cached tables at
-//! every list begin and kick.
-//! The front end detours both fill functions; after the
-//! title's own fill each leaves a note for its thread ([`filled`]), which
-//! the bind call of that very address takes ([`noted`]).
+//! # Transient tables
 //!
-//! The persistent tables of the title's global blocks are bound by address
-//! with no fill before the bind. Each is a table object made once at the
-//! title's init with its address and its layout (the same layout type), and
-//! the objects stand in one array of the title's, read here once the title
-//! has made them ([`persistent`]). Their entries are written only through
-//! the device's `CopyDescriptorsSimple` (`crate::descriptor::copy_simple`),
-//! which tells each write here ([`written`]): a table's count of writes is
-//! what a list built from it stands under.
+//! For the title a table is made by one fill. When a flush needs a table it
+//! takes room in the context's transient page and fills all of it in a
+//! single call (`descriptor_table_fill` or
+//! `cctx_descriptor_table_fill_impl`, given the table's address and its
+//! layout), then binds it within that same call, on that same thread.
+//! Nothing writes the table afterwards. A table bound again without a new
+//! fill is the same table, since the title drops its cached tables at every
+//! list begin and kick. The front end detours both fill functions: once the
+//! title's fill has run, the detour leaves the thread a note ([`filled`]),
+//! and the bind of that exact address picks it up ([`noted`]).
 //!
-//! A bind call's address is so described in one of two ways or not at all
-//! ([`Described`]); the lists made from a description are `crate::draw`'s
-//! (`State::table_lists`), which drops a draw that reads a table nothing
-//! described: there is no derivation from title memory to fall back on.
+//! # Persistent tables
+//!
+//! The tables of the title's global blocks are bound by address with no fill
+//! before them. Each is an object the title makes once at init, holding the
+//! table's address and its layout (the same layout type), and all of them
+//! sit in one array of the title's, read here once the title has made them
+//! ([`persistent_tables`]). Their entries change only through the device's
+//! `CopyDescriptorsSimple` (`crate::descriptor::copy_simple`), which reports
+//! every write here ([`written`]). A table's write count is what a list
+//! built from it is valid for ([`writes`]).
+//!
+//! # What follows
+//!
+//! A bound address is described in one of those two ways or not at all
+//! ([`TableSource`]). `crate::draw` builds its lists from the description
+//! (`State::table_lists`) and drops a draw that reads an undescribed table:
+//! there is nothing in title memory to derive it from instead.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroU64,
+    sync::{
+        Mutex, Once, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+};
 
-/// What describes a table bound by address.
+/// How a table bound by address is described.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Described {
-    /// Nothing: not the table of the thread's last fill, not a persistent
-    /// table.
+pub(crate) enum TableSource {
+    /// Not the table of the thread's last fill, and no persistent one.
     #[default]
-    None,
-    /// The table of a fill, with the layout the fill was given (title data,
-    /// `rage_desc_table_layout`).
-    Transient(u64),
-    /// Persistent table `i` of the title's array.
-    Persistent(u32),
+    Unknown,
+    /// The table a fill just wrote, with the layout that fill was given
+    /// (`rage_desc_table_layout`, title data).
+    Filled(u64),
+    /// The persistent table at this index of the title's array.
+    Global(u32),
 }
 
-/// An entry's class in a layout: its run of words (shader resource views,
-/// unordered access views, constant buffer views), in the order the title
-/// lays them out. An entry of [`entries`] is its index in the table with
-/// the class at [`CLASS_SHIFT`].
-pub(crate) const SRV: u32 = 0;
-pub(crate) const UAV: u32 = 1;
-pub(crate) const CBV: u32 = 2;
-pub(crate) const CLASS_SHIFT: u32 = 16;
-/// The entry's index in the table.
-pub(crate) const INDEX: u32 = 0xFFFF;
+/// Classes of a layout's entries, in the order the title lays their runs
+/// out: shader resource views, then unordered access views, then constant
+/// buffer views. An entry given by [`entries`] carries its index in the
+/// table in its low bits ([`INDEX`]) and its class above [`CLASS_SHIFT`].
+pub(crate) const SRV_RUN: u32 = 0;
+pub(crate) const UAV_RUN: u32 = SRV_RUN + 1;
+pub(crate) const CBV_RUN: u32 = UAV_RUN + 1;
+pub(crate) const CLASS_SHIFT: u32 = u16::BITS;
+/// The bits of an entry that hold its index in the table.
+pub(crate) const INDEX: u32 = (1 << CLASS_SHIFT) - 1;
+
+/// The byte offsets in a layout: its 8-byte header (the table's size in
+/// slots, then one byte per run), and the first of its entry words.
+const HEADER_AT: u64 = 8;
+const WORDS_AT: u64 = 24;
+
+/// A fill no bind has picked up yet: the table's address and its layout.
+#[derive(Clone, Copy)]
+struct Note {
+    table: u64,
+    layout: NonZeroU64,
+}
 
 thread_local! {
-    /// The thread's last fill no bind has taken: the table's address and
-    /// its layout (0: none).
-    static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// The calling thread's last fill, until its bind picks it up.
+    static LAST_FILL: Cell<Option<Note>> = const { Cell::new(None) };
 }
 
-/// The title has filled the table at `table` (its CPU address, which is the
-/// address its bind passes: the layer's heaps have one address for the CPU
-/// and the GPU) whole, as `layout` lays it out. Called by the front end's
-/// detour of each fill function after the function returned, on the thread
-/// that filled; a fill with no bind after it (a table of no slots on a
-/// compute flush) leaves a note the next fill replaces.
+/// Once-only warnings.
+static WARNED_ODD_LAYOUT: Once = Once::new();
+static WARNED_PAST_SIZE: Once = Once::new();
+
+/// The title has just filled the whole table at `table` as `layout` lays it
+/// out. `table` is the CPU address, which is also what the bind passes, as
+/// the layer's heaps use one address for CPU and GPU. The front end's
+/// detours of both fill functions call this after the title's function
+/// returns, on the filling thread. A fill no bind follows (a table of no
+/// slots on a compute flush) leaves a note that the next fill replaces.
 ///
-/// The transient fill reads the shader resource views' words by the count
-/// at +11 and the unordered access views' by +13; the persistent tables'
-/// writer adds +10 and +12 to those runs. A transient layout with either
-/// set would be read in the wrong words by the title's own fill: counted,
-/// and the first said.
-pub fn filled(table: u64, layout: u64) {
-    add(N::Fills, 1);
-    if layout != 0 {
-        // SAFETY: the layout the title's fill has just read, title data.
-        let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
-        if a | b != 0 {
-            add(N::OddLayouts, 1);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
+/// The transient fill takes the shader views' word count from +11 and the
+/// unordered views' from +13, while the persistent writer adds +10 and +12
+/// to those. A transient layout with +10 or +12 set would therefore be read
+/// from the wrong words by the title's own fill; such fills are counted, and
+/// the first is reported.
+pub fn filled(table_at: u64, layout_at: u64) {
+    add(Tally::FillsNoted, 1);
+    let note = NonZeroU64::new(layout_at).map(|layout| Note {
+        table: table_at,
+        layout,
+    });
+    if note.is_some() {
+        let runs = layout_header(layout_at).to_le_bytes();
+        if runs[2] != 0 || runs[4] != 0 {
+            add(Tally::OddFillLayouts, 1);
+            WARNED_ODD_LAYOUT.call_once(|| {
                 tracing::warn!(
-                    layout = format_args!("{layout:#x}"),
-                    "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                     (said once; counted)"
-                )
+                    layout = format_args!("{:#x}", layout_at),
+                    "descriptor tables: a transient fill's layout sets byte +10 or +12, which that fill never \
+                     reads (reported once; counted)"
+                );
             });
         }
     }
-    NOTE.set((table, layout));
+    LAST_FILL.set(note);
 }
 
-/// The layout of the calling thread's last fill, if it filled the table at
-/// `table`, which the thread binds now: the note is taken. A table with a
-/// note is a table just filled, whatever was bound at its address before.
-pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
-    (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
-    })
+/// If the calling thread's last fill wrote the table at `table`, which it
+/// is binding now, picks up that note and gives its layout. A table with a
+/// note was just filled, whatever was bound at that address before.
+pub(crate) fn noted(bound: u64) -> Option<u64> {
+    let note = LAST_FILL.get().filter(|n| n.table == bound)?;
+    LAST_FILL.set(None);
+    Some(note.layout.get())
 }
 
-/// What describes `table`, bound with no fill of the calling thread's
-/// before it: the persistent table at that address, else nothing.
-pub(crate) fn unfilled(table: u64) -> Described {
-    persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
+/// The description of the table at `bound` when the calling thread binds it
+/// with no fill of its own before: the persistent table starting there, if
+/// one does.
+pub(crate) fn unfilled(bound: u64) -> TableSource {
+    match read_tables().and_then(|t| t.starting_at(bound)) {
+        Some(index) => TableSource::Global(index),
+        None => TableSource::Unknown,
+    }
 }
 
-/// Reads the 8-byte header (`layout + 8..+16`: slot count + run counts) of a
-/// `rage_desc_table_layout` in a single unaligned load for fast cache validation.
+/// A layout's 8-byte header (`layout + 8..+16`: the size in slots, then the
+/// run bytes) in one unaligned load, cheap enough to check a cached parse
+/// against.
 #[inline]
 pub(crate) fn layout_header(layout: u64) -> u64 {
-    // SAFETY: `layout` is a valid `rage_desc_table_layout` pointer (title data).
-    unsafe { ((layout + 8) as *const u64).read_unaligned() }
+    // SAFETY: `layout` points at a `rage_desc_table_layout` (title data),
+    // whose header is these 8 bytes.
+    unsafe { ((layout + HEADER_AT) as *const u64).read_unaligned() }
 }
 
-const LAYOUT_CACHE_SLOTS: usize = 64;
-
-struct CachedLayout {
-    layout: u64,
+/// One parsed layout in a thread's cache; `address` 0 marks an unused slot
+/// (a layout at 0 is never parsed).
+struct Parsed {
+    address: u64,
     header: u64,
-    persistent: bool,
-    count: u32,
-    entries: Vec<u32>,
+    as_persistent: bool,
+    size: u32,
+    words: Vec<u32>,
 }
+
+impl Parsed {
+    const UNUSED: Parsed = Parsed {
+        address: 0,
+        header: 0,
+        as_persistent: false,
+        size: 0,
+        words: Vec::new(),
+    };
+
+    fn is(&self, address: u64, header: u64, as_persistent: bool) -> bool {
+        (self.address, self.header, self.as_persistent) == (address, header, as_persistent)
+    }
+}
+
+/// Size of each thread's direct-mapped cache of parsed layouts.
+const CACHED_LAYOUTS: usize = 64;
 
 thread_local! {
-    /// Direct-mapped per-thread cache of parsed `rage_desc_table_layout` entries.
-    /// Layouts are immutable title shader-effect data; validating the 8-byte header
-    /// (`count` + run byte counts) also guards against any hypothetical reuse.
-    static LAYOUT_CACHE: std::cell::RefCell<Vec<Option<CachedLayout>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// Parsed layouts. Layouts are immutable shader-effect data of the
+    /// title; checking the header as well as the address also covers a
+    /// layout being replaced at the same address.
+    static PARSED: RefCell<[Parsed; CACHED_LAYOUTS]> =
+        const { RefCell::new([const { Parsed::UNUSED }; CACHED_LAYOUTS]) };
 }
 
-/// The size in slots of the table `described` describes, with its entries
-/// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now (or served from the thread-local
-/// layout cache when the layout pointer and 8-byte header match). None for no
-/// description or no layout. An entry at or past the table's size is left out
-/// (said once).
-pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
-    let (layout, persistent) = match described {
-        Described::None => return None,
-        Described::Transient(layout) => (layout, false),
-        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
+/// The cache slot of a layout, apart for its persistent reading.
+fn cache_slot(address: u64, as_persistent: bool) -> usize {
+    let mixed = (address >> 4) ^ (address >> 11);
+    (mixed as usize ^ usize::from(as_persistent)) % CACHED_LAYOUTS
+}
+
+/// Appends to `into` the entries of the table `of` describes, each its
+/// index in the table with its class at [`CLASS_SHIFT`], read from its
+/// layout now or taken from the thread's cache when the layout's address
+/// and header match. Gives the table's size in slots; nothing for an
+/// undescribed table or one without a layout. An entry naming an index at
+/// or past the size is left out (reported once).
+pub(crate) fn entries(of: TableSource, into: &mut Vec<u32>) -> Option<u32> {
+    let (address, as_persistent) = match of {
+        TableSource::Filled(at) => (at, false),
+        TableSource::Global(index) => (read_tables()?.layout(index)?, true),
+        TableSource::Unknown => (0, false),
     };
-    if layout == 0 {
+    if address == 0 {
         return None;
     }
-    let header = layout_header(layout);
-    let slot = (((layout >> 4) ^ (layout >> 11)) as usize ^ usize::from(persistent)) & (LAYOUT_CACHE_SLOTS - 1);
-    let hit = LAYOUT_CACHE.with_borrow(|cache| {
-        if let Some(Some(c)) = cache.get(slot)
-            && c.layout == layout
-            && c.header == header
-            && c.persistent == persistent
-        {
-            out.extend_from_slice(&c.entries);
-            return Some(c.count);
-        }
-        None
+    let header = layout_header(address);
+    let slot = cache_slot(address, as_persistent);
+    let cached = PARSED.with_borrow(|cache| {
+        let hit = &cache[slot];
+        hit.is(address, header, as_persistent).then(|| {
+            into.extend_from_slice(&hit.words);
+            hit.size
+        })
     });
-    if let Some(count) = hit {
-        return Some(count);
+    if let Some(table_size) = cached {
+        return Some(table_size);
     }
-    let count = u32::from(header as u16);
-    let b10 = ((header >> 16) & 0xFF) as u32;
-    let b11 = ((header >> 24) & 0xFF) as u32;
-    let b12 = ((header >> 32) & 0xFF) as u32;
-    let b13 = ((header >> 40) & 0xFF) as u32;
-    let b15 = ((header >> 56) & 0xFF) as u32;
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [(SRV, b10 + b11), (UAV, b12 + b13), (CBV, b15)]
-    } else {
-        [(SRV, b11), (UAV, b13), (CBV, b15)]
-    };
-    let start = out.len();
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
-            let k = word >> 16 & 0x3FF;
-            if k >= count {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
-                        k,
-                        count,
-                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
-                    )
-                });
-                continue;
-            }
-            out.push(k | class << CLASS_SHIFT);
-        }
-    }
-    let parsed = &out[start..];
-    LAYOUT_CACHE.with_borrow_mut(|cache| {
-        if cache.is_empty() {
-            cache.resize_with(LAYOUT_CACHE_SLOTS, || None);
-        }
-        match &mut cache[slot] {
-            Some(c) => {
-                c.layout = layout;
-                c.header = header;
-                c.persistent = persistent;
-                c.count = count;
-                c.entries.clear();
-                c.entries.extend_from_slice(parsed);
-            }
-            slot_opt => {
-                *slot_opt = Some(CachedLayout {
-                    layout,
-                    header,
-                    persistent,
-                    count,
-                    entries: parsed.to_vec(),
-                });
-            }
-        }
+    let first = into.len();
+    let table_size = parse(address, header, as_persistent, into);
+    PARSED.with_borrow_mut(|cache| {
+        let kept = &mut cache[slot];
+        kept.address = address;
+        kept.header = header;
+        kept.as_persistent = as_persistent;
+        kept.size = table_size;
+        kept.words.clear();
+        kept.words.extend_from_slice(&into[first..]);
     });
-    Some(count)
+    Some(table_size)
 }
 
-/// The front end's place of the title's array of persistent table objects
-/// ([`persistent_tables`]): the array's address, its count, the address of
-/// the byte that says they are made, and in an object the offsets of the
-/// layout pointer and of the table's address.
-static OBJECTS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
-
-/// Where the title keeps its persistent tables: `count` pointers from
-/// `array` to table objects, each with its layout pointer at `layout_at`
-/// (the low two bits the table's root index) and its table's address at
-/// `table_at`; an object is null for a block that has no layout. The title
-/// makes them all in one call at its init and then sets the byte at `made`:
-/// the array is read once that byte is set. Called by the front end before
-/// the title runs.
-pub fn persistent_tables(array: usize, count: usize, made: usize, layout_at: usize, table_at: usize) {
-    for (slot, value) in OBJECTS.iter().zip([array, count, made, layout_at, table_at]) {
-        slot.store(value, Relaxed);
+/// Reads the entry words of the layout at `address` (whose header is
+/// `header`) into `into` and gives the table's size in slots. The run
+/// lengths are taken as the title's code that fills such a table takes
+/// them: a transient fill uses bytes +11, +13 and +15; the persistent
+/// writer adds +10 to the first and +12 to the second.
+fn parse(address: u64, header: u64, as_persistent: bool, into: &mut Vec<u32>) -> u32 {
+    let h = header.to_le_bytes();
+    let size = u32::from(u16::from_le_bytes([h[0], h[1]]));
+    let run =
+        |own: u8, added: u8| u32::from(own) + if as_persistent { u32::from(added) } else { 0 };
+    let shader_end = run(h[3], h[2]);
+    let unordered_end = shader_end + run(h[5], h[4]);
+    let total = unordered_end + u32::from(h[7]);
+    into.reserve(total as usize);
+    for position in 0..total {
+        // SAFETY: the layout's entry words, title data; `total` of them
+        // follow the header.
+        let word = unsafe {
+            ((address + WORDS_AT + 4 * u64::from(position)) as *const u32).read_unaligned()
+        };
+        let index = (word >> 16) & 0x3FF;
+        if index >= size {
+            WARNED_PAST_SIZE.call_once(|| {
+                tracing::warn!(
+                    layout = format_args!("{:#x}", address),
+                    k = index,
+                    count = size,
+                    "descriptor tables: a layout lists an entry beyond the table's size; skipped (reported once)"
+                );
+            });
+            continue;
+        }
+        let class = if position < shader_end {
+            SRV_RUN
+        } else if position < unordered_end {
+            UAV_RUN
+        } else {
+            CBV_RUN
+        };
+        into.push(index | class << CLASS_SHIFT);
     }
+    size
 }
 
-/// One persistent table.
-struct Table {
+/// Where the front end found the title's array of persistent table objects
+/// ([`persistent_tables`]).
+struct ObjectsPlace {
+    array: AtomicUsize,
+    pointers: AtomicUsize,
+    made_flag: AtomicUsize,
+    layout_at: AtomicUsize,
+    table_at: AtomicUsize,
+}
+
+static OBJECTS_PLACE: ObjectsPlace = ObjectsPlace {
+    array: AtomicUsize::new(0),
+    pointers: AtomicUsize::new(0),
+    made_flag: AtomicUsize::new(0),
+    layout_at: AtomicUsize::new(0),
+    table_at: AtomicUsize::new(0),
+};
+
+/// Tells where the title keeps its persistent tables: `pointers` pointers
+/// from `array`, each to a table object with its layout pointer at
+/// `layout_at` (the pointer's low two bits are the table's root index) and
+/// the table's address at `table_at`. A null pointer is a block with no
+/// layout. The title makes every object in one call at init and then sets
+/// the byte at `made_flag`; the array is read once that byte is set. The
+/// front end calls this before the title starts.
+pub fn persistent_tables(
+    array: usize,
+    pointers: usize,
+    made_flag: usize,
+    layout_at: usize,
+    table_at: usize,
+) {
+    let place = &OBJECTS_PLACE;
+    place.array.store(array, Relaxed);
+    place.pointers.store(pointers, Relaxed);
+    place.made_flag.store(made_flag, Relaxed);
+    place.layout_at.store(layout_at, Relaxed);
+    place.table_at.store(table_at, Relaxed);
+}
+
+/// A persistent table's bytes in the view heap, `[start, end)`, and its
+/// index in the title's array.
+struct TableBytes {
     start: u64,
     end: u64,
     index: u32,
 }
 
-/// The persistent tables, by address, and by its index in the title's
-/// array each one's layout (0: no table there) and count of writes.
-struct Persistent {
-    tables: Vec<Table>,
-    layouts: Box<[u64]>,
-    writes: Box<[AtomicU64]>,
-    /// The first table's start and the last one's end.
-    low: u64,
-    high: u64,
+/// What is kept per index of the title's array: the table's layout (0 for
+/// no table) and the writes into it so far.
+struct PerIndex {
+    layout_ptr: u64,
+    writes: AtomicU64,
 }
 
-impl Persistent {
-    /// The index of the table that begins at `table`.
-    fn at(&self, table: u64) -> Option<u32> {
-        let i = self.tables.partition_point(|t| t.start < table);
-        self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+/// The persistent tables, read once.
+struct Tables {
+    /// Sorted by start address.
+    by_start: Vec<TableBytes>,
+    /// By index in the title's array.
+    per_index: Box<[PerIndex]>,
+    /// The lowest start and the highest end of all of them.
+    bounds: (u64, u64),
+}
+
+impl Tables {
+    /// The index of the table whose bytes start at `address`.
+    fn starting_at(&self, address: u64) -> Option<u32> {
+        let at = self.by_start.partition_point(|t| t.start < address);
+        let found = self.by_start.get(at)?;
+        (found.start == address).then_some(found.index)
+    }
+
+    /// The layout of the table at `index`, if the array has that index.
+    fn layout(&self, index: u32) -> Option<u64> {
+        self.per_index.get(index as usize).map(|p| p.layout_ptr)
     }
 }
 
-static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
+static TABLES: OnceLock<Tables> = OnceLock::new();
 
-/// The persistent tables, read from the title's array once the title has
-/// made its objects; none before (or without the front end's place of it).
-fn persistent() -> Option<&'static Persistent> {
-    if let Some(p) = PERSISTENT.get() {
-        return Some(p);
+/// The persistent tables, read from the title's array the first time they
+/// are asked for after the title has made them; nothing before that or if
+/// the front end gave no place for them.
+fn read_tables() -> Option<&'static Tables> {
+    if let Some(ready) = TABLES.get() {
+        return Some(ready);
     }
-    let [array, count, made, layout_at, table_at] = OBJECTS.each_ref().map(|a| a.load(Relaxed));
-    // SAFETY: a byte of the title's image, which the front end placed.
-    if array == 0 || count == 0 || made == 0 || unsafe { (made as *const u8).read_volatile() } == 0 {
+    let place = &OBJECTS_PLACE;
+    let array = place.array.load(Relaxed);
+    let pointers = place.pointers.load(Relaxed);
+    let made_flag = place.made_flag.load(Relaxed);
+    let layout_at = place.layout_at.load(Relaxed);
+    let table_at = place.table_at.load(Relaxed);
+    if array == 0 || pointers == 0 || made_flag == 0 {
         return None;
     }
-    let mut tables = Vec::with_capacity(count);
-    let mut layouts = vec![0u64; count].into_boxed_slice();
-    for i in 0..count {
-        // SAFETY: the title's array of `count` pointers, in its image.
-        let object = unsafe { ((array + 8 * i) as *const usize).read_volatile() };
-        if object == 0 {
-            continue;
-        }
-        // SAFETY: a table object the title made, which lives until its
-        // shutdown.
-        let (layout, start) = unsafe {
-            (((object + layout_at) as *const u64).read() & !3, ((object + table_at) as *const u64).read())
-        };
-        if layout == 0 || start == 0 {
-            continue;
-        }
-        // SAFETY: the object's layout, title data.
-        let slots = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-        layouts[i] = layout;
-        tables.push(Table { start, end: start + 32 * slots, index: i as u32 });
+    // SAFETY: a byte in the title's image, at the place the front end gave.
+    if unsafe { (made_flag as *const u8).read_volatile() } == 0 {
+        return None;
     }
-    tables.sort_by_key(|t| t.start);
-    let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
-    let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let mut by_start = Vec::with_capacity(pointers);
+    let mut per_index = Vec::with_capacity(pointers);
+    for index in 0..pointers {
+        // SAFETY: entry `index` of the title's array of object pointers,
+        // in its image.
+        let object = unsafe { (array as *const usize).add(index).read_volatile() };
+        let mut layout_ptr = 0;
+        if object != 0 {
+            // SAFETY: a table object the title made at init, alive until
+            // the title shuts down.
+            let (tagged, start) = unsafe {
+                (
+                    ((object + layout_at) as *const u64).read(),
+                    ((object + table_at) as *const u64).read(),
+                )
+            };
+            let untagged = tagged & !3;
+            if untagged != 0 && start != 0 {
+                // The table's size in slots, from its layout (title data).
+                let header = layout_header(untagged).to_le_bytes();
+                let size = u64::from(u16::from_le_bytes([header[0], header[1]]));
+                layout_ptr = untagged;
+                by_start.push(TableBytes {
+                    start,
+                    end: start + 32 * size,
+                    index: index as u32,
+                });
+            }
+        }
+        per_index.push(PerIndex {
+            layout_ptr,
+            writes: AtomicU64::new(0),
+        });
+    }
+    by_start.sort_by_key(|t| t.start);
+    let lowest = by_start.first().map_or(0, |t| t.start);
+    let highest = by_start.iter().map(|t| t.end).max().unwrap_or(0);
+    let ready = TABLES.get_or_init(|| Tables {
+        by_start,
+        per_index: per_index.into_boxed_slice(),
+        bounds: (lowest, highest),
+    });
     tracing::debug!(
-        tables = p.tables.len(),
-        "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
-        p.low,
-        p.high
+        tables = ready.by_start.len(),
+        "descriptor tables: persistent tables read from the title's objects, spanning {:#x} to {:#x}",
+        ready.bounds.0,
+        ready.bounds.1
     );
-    Some(p)
+    Some(ready)
 }
 
-/// The count of writes into persistent table `i` so far.
-pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+/// How many writes persistent table `index` has had so far.
+pub(crate) fn writes(index: u32) -> u64 {
+    let Some(read) = TABLES.get() else {
+        return 0;
+    };
+    read.per_index
+        .get(index as usize)
+        .map_or(0, |p| p.writes.load(Relaxed))
 }
 
-/// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
-/// persistent table it meets has its count of writes moved.
-pub(crate) fn written(dst: u64, len: u64) {
-    let Some(p) = PERSISTENT.get() else {
+/// The device wrote the view descriptors in bytes `[from, from + bytes)`:
+/// every persistent table those bytes touch counts one more write.
+pub(crate) fn written(from: u64, bytes: u64) {
+    let Some(read) = TABLES.get() else {
         return;
     };
-    let end = dst + len;
-    if end <= p.low || dst >= p.high {
+    let stop = from + bytes;
+    let (lowest, highest) = read.bounds;
+    if stop <= lowest || from >= highest {
         return;
     }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+    // The tables do not overlap, so begin with the last one starting at or
+    // before `from`.
+    let first = read
+        .by_start
+        .partition_point(|t| t.start <= from)
+        .saturating_sub(1);
+    for touched in &read.by_start[first..] {
+        if touched.start >= stop {
+            break;
+        }
+        if touched.end > from {
+            read.per_index[touched.index as usize]
+                .writes
+                .fetch_add(1, Relaxed);
         }
     }
 }
 
-/// What is counted of tables' lists, since the start.
+/// What is counted about the tables' lists, from the start.
 #[derive(Clone, Copy)]
 #[repr(usize)]
-pub(crate) enum N {
-    /// Fills noted ([`filled`]).
-    Fills,
-    /// Lists built, of transient and of persistent tables, and the entries
-    /// in them.
-    BuiltTransient,
-    BuiltPersistent,
-    Entries,
-    /// Of those entries, the ones named by their bytes' place in the heap
-    /// view (`crate::draw`'s `bytes_word`); and the views made of such
-    /// bytes at a bind, for a stage whose program takes the entry's word as
-    /// a slot alone, and those of them for a program that takes every entry
-    /// of the table so (a replacement shader, a table reached at a place
-    /// the code computes).
-    Bytes,
-    ByteViews,
-    ByteViewsEvery,
-    /// Binds that found their table's list standing with nothing owed by
-    /// the entries their stage reads, and of them those with no entry of
-    /// the list owed (no entry read).
-    Found,
-    Skipped,
-    /// Binds that made entries their stage reads readable, and those
-    /// entries.
-    Worked,
-    WorkedEntries,
-    /// Standing lists whose entries were taken again (a record's staged
-    /// slot may have moved), whose entries' work became owed again (the
-    /// host list's bits of buffer views or of texture views emptied), and
-    /// whose entries of buffer objects' copies' work did (a write lock on
-    /// an object opened).
-    Retaken,
-    Emptied,
-    Opened,
-    /// Lists copied forward into the scratch chunk a bind reads.
-    Copied,
-    /// Transient lists built from the list of the fill before at their
-    /// root slot (`crate::draw`'s `State::stand`): those lists, the entries
-    /// they carried from it, and the lists that kept its place (no word
-    /// changed).
-    Carries,
-    Carried,
-    CarriesInPlace,
-    /// Diagnostics builds' check: carried entries
-    /// whose word was found again as a build finds it, and those found
-    /// another.
+pub(crate) enum Tally {
+    /// Fills noted by [`filled`].
+    FillsNoted,
+    /// Lists built for transient tables and for persistent ones, and the
+    /// entries in all of them.
+    ListsFromFills,
+    ListsFromGlobals,
+    ListEntries,
+    /// Entries named by where their bytes sit in the heap view
+    /// (`crate::draw`'s `bytes_word`); views made from such bytes at a bind
+    /// for a stage whose program takes the entry's word as a bare slot; and
+    /// of those, the ones for a program that takes every entry of the table
+    /// that way (a replacement shader, or a table it reaches at a computed
+    /// place).
+    ByteEntries,
+    ByteSlotViews,
+    ByteSlotViewsAll,
+    /// Binds whose table list was standing with nothing owed by the entries
+    /// the stage reads, and of those, the ones where no entry of the list
+    /// was owed at all (none read).
+    StandingClean,
+    StandingUnread,
+    /// Binds that made the entries their stage reads readable, and how many
+    /// entries that was.
+    MadeReadable,
+    MadeReadableEntries,
+    /// Standing lists whose entries were taken again (a record's staged slot
+    /// may have moved); whose entries' work was owed again because the host
+    /// list's buffer or texture view bits were emptied; and whose buffer
+    /// object copies' entries were owed again because a write lock on an
+    /// object opened.
+    TakenAgain,
+    OwedForEmptied,
+    OwedForOpened,
+    /// Lists copied ahead into the scratch chunk a bind reads.
+    CopiedAhead,
+    /// Transient lists built from the list of the previous fill at the same
+    /// root slot (`crate::draw`'s `State::stand`): such lists, the entries
+    /// carried over, and the lists that stayed where they were because no
+    /// word changed.
+    CarriedLists,
+    CarriedEntries,
+    CarriedInPlace,
+    /// Diagnostics check of carried entries: words compared with what a
+    /// fresh build finds, and those that differed.
     #[cfg(feature = "diagnostics")]
-    CarryCompared,
+    CheckCompared,
     #[cfg(feature = "diagnostics")]
-    CarryDifferent,
-    /// Of the carried words a build finds another for, not counted
-    /// different: a slot of a set of views of per-frame memory that ended
-    /// (the list's word shows the same view until the list ends).
+    CheckDifferent,
+    /// Carried words a build finds differently that are not counted as
+    /// different: the slot belongs to an ended set of views of per-frame
+    /// memory, and the list's word shows the same view until the list ends.
     #[cfg(feature = "diagnostics")]
-    CarrySetEnded,
-    /// Root arguments at a bind (`crate::draw`'s `Sent`): tables, views and
-    /// blocks of constants sent to the host list, and those not sent as the
-    /// list had them.
-    RootTables,
-    RootTablesSame,
-    RootViews,
-    RootViewsSame,
-    RootConstants,
-    RootConstantsSame,
-    /// Draws and dispatches dropped for a table nothing described.
-    Dropped,
-    /// Fills whose layout has +10 or +12 set.
-    OddLayouts,
+    CheckSetEnded,
+    /// Root arguments at a bind, as `crate::draw`'s `Sent` has them: the
+    /// tables, views and constant blocks sent to the host list, each followed by the count of
+    /// those not sent because the list already had them.
+    TablesSent,
+    TablesKept,
+    ViewsSent,
+    ViewsKept,
+    ConstantsSent,
+    ConstantsKept,
+    /// Draws and dispatches dropped because a table had no description.
+    DroppedUndescribed,
+    /// Fills whose layout sets +10 or +12.
+    OddFillLayouts,
 }
 
-const COUNTS: usize = N::OddLayouts as usize + 1;
+/// How many kinds [`Tally`] has.
+const COUNTS: usize = 1 + Tally::OddFillLayouts as usize;
 
-static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Totals of every thread, from the start.
+static TOTALS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
-/// A thread's counts not yet in [`TOTAL`], and how many were added since
-/// they last went there.
-struct Local {
-    counts: [Cell<u64>; COUNTS],
-    adds: Cell<u32>,
+/// A thread's counts not yet added to [`TOTALS`], and the calls of [`add`]
+/// since they last were.
+struct Unflushed {
+    by_kind: [Cell<u64>; COUNTS],
+    calls: Cell<u32>,
 }
 
 thread_local! {
-    static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
+    static UNFLUSHED: Unflushed = const {
+        Unflushed {
+            by_kind: [const { Cell::new(0) }; COUNTS],
+            calls: Cell::new(0),
+        }
+    };
 }
 
-/// A thread's counts go to the total after this many additions.
-const TOGETHER: u32 = 256;
+/// A thread moves its pending counts to [`TOTALS`] every this many calls.
+const FLUSH_EVERY: u32 = 256;
 
-/// Counts `by` of `n`. The recording threads count at every bind of every
-/// table, so each counts for itself and adds to the total [`TOGETHER`] at a
-/// time (a report is short of what its threads still hold: under that many
-/// additions each); and only where a report is printed (a diagnostics
-/// build, or with the card's time). What is rare and says a premise is
-/// wrong is counted at once, always.
-#[inline(always)]
-pub(crate) fn add(n: N, by: u64) {
-    if matches!(n, N::Dropped | N::OddLayouts) {
-        TOTAL[n as usize].fetch_add(by, Relaxed);
-        return;
-    }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
-        return;
-    }
-    LOCAL.with(|l| {
-        let c = &l.counts[n as usize];
-        c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
+impl Unflushed {
+    fn add(&self, kind: usize, by: u64) {
+        let count = &self.by_kind[kind];
+        count.set(count.get() + by);
+        let calls = self.calls.get() + 1;
+        if calls < FLUSH_EVERY {
+            self.calls.set(calls);
+            return;
+        }
+        self.calls.set(0);
+        for (total, pending) in TOTALS.iter().zip(&self.by_kind) {
+            let moved = pending.replace(0);
+            if moved != 0 {
+                total.fetch_add(moved, Relaxed);
             }
         }
-    });
+    }
 }
 
-/// The counts since the last call with `seen`, per frame.
-fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    std::array::from_fn(|i| {
-        let now = TOTAL[i].load(Relaxed);
-        let n = now.wrapping_sub(seen[i]);
-        seen[i] = now;
-        n as f64 / frames
-    })
+/// Counts `amount` more of `kind`. The recording threads count at every bind of
+/// every table, so each thread keeps its own counts and adds them to the
+/// totals once per [`FLUSH_EVERY`] calls (a report misses what threads
+/// still hold, fewer than that many calls each), and only where a report is
+/// printed: a diagnostics build, or with the card's times on. Rare counts
+/// that mean an assumption broke go straight to the totals, always.
+#[inline(always)]
+pub(crate) fn add(kind: Tally, amount: u64) {
+    if let Tally::DroppedUndescribed | Tally::OddFillLayouts = kind {
+        TOTALS[kind as usize].fetch_add(amount, Relaxed);
+        return;
+    }
+    if cfg!(feature = "diagnostics") || crate::cardzones::times() {
+        UNFLUSHED.with(|u| u.add(kind as usize, amount));
+    }
 }
 
-/// The counts as a report's text.
-fn text(v: &[f64; COUNTS]) -> String {
-    let at = |n: N| v[n as usize];
-    format!(
-        "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
-         them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
-         takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
-         list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
-         may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
-         entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
-         chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
-         set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
-         from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
-        at(N::Fills),
-        at(N::BuiltTransient),
-        at(N::BuiltPersistent),
-        at(N::Entries),
-        at(N::Bytes),
-        at(N::ByteViews),
-        at(N::ByteViewsEvery),
-        at(N::Found),
-        at(N::Skipped),
-        at(N::Worked),
-        at(N::WorkedEntries),
-        at(N::Retaken),
-        at(N::Emptied),
-        at(N::Opened),
-        at(N::Copied),
-        at(N::Dropped),
-        at(N::OddLayouts),
-        at(N::Carries),
-        at(N::Carried),
-        at(N::CarriesInPlace),
-        at(N::RootTables),
-        at(N::RootTablesSame),
-        at(N::RootViews),
-        at(N::RootViewsSame),
-        at(N::RootConstants),
-        at(N::RootConstantsSame),
-        carry_check_text(v),
-    )
+/// Per frame over `frames`, the counts since the last call with the same
+/// `baseline`.
+fn since(baseline: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
+    let mut last = baseline
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut per_frame = [0.0; COUNTS];
+    for ((rate, total), before) in per_frame.iter_mut().zip(&TOTALS).zip(last.iter_mut()) {
+        let now = total.load(Relaxed);
+        *rate = now.wrapping_sub(*before) as f64 / frames;
+        *before = now;
+    }
+    per_frame
 }
 
-/// The check's counts, for [`text`].
-fn carry_check_text(_v: &[f64; COUNTS]) -> String {
-    #[cfg(feature = "diagnostics")]
-    return format!(
-        "; check: {:.0} carried words compared with the word a build finds, {:.3} different, {:.3} more a slot of \
-         an ended set of views of per-frame memory",
-        _v[N::CarryCompared as usize],
-        _v[N::CarryDifferent as usize],
-        _v[N::CarrySetEnded as usize],
+/// The report's text for the per-frame counts `rates`.
+fn text(rates: &[f64; COUNTS]) -> String {
+    let of = |kind: Tally| rates[kind as usize];
+    let mut words = format!(
+        "{:.0} fills noted; lists built: {:.0} transient, {:.0} persistent, {:.0} entries, of which {:.0} named by \
+         their bytes' place in the heap view; views made from such bytes for programs taking the entry as a bare \
+         slot {:.1}, for programs taking every entry so {:.1}",
+        of(Tally::FillsNoted),
+        of(Tally::ListsFromFills),
+        of(Tally::ListsFromGlobals),
+        of(Tally::ListEntries),
+        of(Tally::ByteEntries),
+        of(Tally::ByteSlotViews),
+        of(Tally::ByteSlotViewsAll),
     );
-    #[cfg(not(feature = "diagnostics"))]
-    String::new()
+    words += &format!(
+        "; binds of a standing list: {:.0} owing nothing for the entries their stage reads ({:.0} with no entry \
+         owed at all, none read), {:.0} making {:.0} entries readable; standing lists retaken (staged slot may \
+         have moved) {:.0}, owed again for emptied bits {:.0}, owed again for an opened write lock on a buffer \
+         object {:.0}; lists copied ahead into a bind's scratch chunk {:.1}",
+        of(Tally::StandingClean),
+        of(Tally::StandingUnread),
+        of(Tally::MadeReadable),
+        of(Tally::MadeReadableEntries),
+        of(Tally::TakenAgain),
+        of(Tally::OwedForEmptied),
+        of(Tally::OwedForOpened),
+        of(Tally::CopiedAhead),
+    );
+    words += &format!(
+        "; draws or dispatches dropped for an undescribed table {:.1}; fills with +10 or +12 set in their layout \
+         {:.1}; transient lists built from the previous fill's list at their root slot {:.0}, entries carried \
+         {:.0}, lists left in place (no word changed) {:.0}",
+        of(Tally::DroppedUndescribed),
+        of(Tally::OddFillLayouts),
+        of(Tally::CarriedLists),
+        of(Tally::CarriedEntries),
+        of(Tally::CarriedInPlace),
+    );
+    words += &format!(
+        "; root arguments at a bind, sent and skipped as already held by the host list: tables {:.0} and {:.0}, \
+         views {:.0} and {:.0}, constant blocks {:.0} and {:.0}",
+        of(Tally::TablesSent),
+        of(Tally::TablesKept),
+        of(Tally::ViewsSent),
+        of(Tally::ViewsKept),
+        of(Tally::ConstantsSent),
+        of(Tally::ConstantsKept),
+    );
+    #[cfg(feature = "diagnostics")]
+    {
+        words += &format!(
+            "; check: carried words compared with a fresh build {:.0}, different {:.3}, plus {:.3} slots of an \
+             ended set of per-frame memory views",
+            of(Tally::CheckCompared),
+            of(Tally::CheckDifferent),
+            of(Tally::CheckSetEnded),
+        );
+    }
+    words
 }
 
-/// The diagnostics report's line (`crate::descriptor::host::drawstat`).
+/// The line of the diagnostics report (`crate::descriptor::host::drawstat`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
-    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
-    tracing::debug!("  descriptor tables from the title's fills per frame: {}", text(&since(&SEEN, frames)));
+    static LAST_LINE: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    // The baseline moves only when the line is printed, as the counts are
+    // taken inside the macro's arguments.
+    tracing::debug!(
+        "  descriptor tables from the title's fills, per frame: {}",
+        text(&since(&LAST_LINE, frames))
+    );
 }
 
-/// Behind the report of the card's time (`PEGASUS_CARD_TIMES`): the counts
-/// since the last report, `frames` being the frames of that time.
-pub(crate) fn report(frames: f64) {
-    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+/// Part of the card-times report (`PEGASUS_CARD_TIMES`): the counts since
+/// the previous report, over the frames it covers (`over`).
+pub(crate) fn report(over: f64) {
+    static LAST_REPORT: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
     tracing::info!(
-        "descriptor tables from the title's fills (PEGASUS_CARD_TIMES), per frame over {frames:.0} frames: {}",
-        text(&since(&SEEN, frames))
+        "descriptor tables from the title's fills (PEGASUS_CARD_TIMES), per frame over {over:.0} frames: {}",
+        text(&since(&LAST_REPORT, over))
     );
+}
+
+#[cfg(test)]
+mod pinned {
+    //! Pinned against the code before the rewrite, through the functions
+    //! other modules call.
+    use super::*;
+
+    /// A `rage_desc_table_layout` in leaked memory: the table's size in
+    /// slots, the run bytes at +10, +11, +12, +13 and +15, then the words.
+    fn fake_layout(slots: u16, runs: [u8; 5], words: &[u32]) -> u64 {
+        let mut bytes = vec![0u8; 24 + 4 * words.len()];
+        bytes[8..10].copy_from_slice(&slots.to_le_bytes());
+        for (at, n) in [10, 11, 12, 13, 15].into_iter().zip(runs) {
+            bytes[at] = n;
+        }
+        for (n, w) in words.iter().enumerate() {
+            bytes[24 + 4 * n..28 + 4 * n].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut aligned = vec![0u64; bytes.len().div_ceil(8)];
+        for (i, b) in bytes.iter().enumerate() {
+            aligned[i / 8] |= u64::from(*b) << (8 * (i % 8));
+        }
+        Box::leak(aligned.into_boxed_slice()).as_ptr() as u64
+    }
+
+    fn word(index: u32) -> u32 {
+        index << 16 | 0xABCD
+    }
+
+    #[test]
+    fn a_transient_layout_reads_runs_11_13_15() {
+        // +10 and +12 are set but a transient fill reads only +11, +13, +15:
+        // 2 shader views, 2 unordered views (one past the size), 1 constant.
+        let layout = fake_layout(
+            8,
+            [1, 2, 1, 2, 1],
+            &[word(0), word(2), word(5), word(9), word(1)],
+        );
+        let mut out = vec![0xDEAD];
+        assert_eq!(entries(TableSource::Filled(layout), &mut out), Some(8));
+        assert_eq!(out, vec![0xDEAD, 0, 2, 5 | 1 << 16, 1 | 2 << 16]);
+        // Again, from the thread's cache: the same.
+        let mut again = Vec::new();
+        assert_eq!(entries(TableSource::Filled(layout), &mut again), Some(8));
+        assert_eq!(again, vec![0, 2, 5 | 1 << 16, 1 | 2 << 16]);
+        assert_eq!(layout_header(layout), 0x0100_0201_0201_0008);
+        assert_eq!(entries(TableSource::Unknown, &mut again), None);
+        assert_eq!(entries(TableSource::Filled(0), &mut again), None);
+        assert_eq!(again.len(), 4);
+        assert_eq!(
+            (SRV_RUN, UAV_RUN, CBV_RUN, CLASS_SHIFT, INDEX),
+            (0, 1, 2, 16, 0xFFFF)
+        );
+    }
+
+    #[test]
+    fn a_fill_leaves_a_note_its_bind_takes() {
+        let layout = fake_layout(4, [0, 1, 0, 0, 0], &[word(3)]);
+        filled(0x5000, layout);
+        assert_eq!(noted(0x6000), None);
+        assert_eq!(noted(0x5000), Some(layout));
+        assert_eq!(noted(0x5000), None);
+        filled(0x7000, 0);
+        assert_eq!(noted(0x7000), None);
+        filled(0x7000, layout);
+        filled(0x8000, layout);
+        assert_eq!(noted(0x7000), None);
+        assert_eq!(noted(0x8000), Some(layout));
+    }
+
+    #[test]
+    fn an_odd_layout_and_a_dropped_draw_are_always_counted() {
+        static BEFORE: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+        let _ = since(&BEFORE, 1.0);
+        filled(0x9000, fake_layout(2, [1, 0, 0, 0, 0], &[]));
+        filled(0x9000, fake_layout(2, [0, 0, 1, 0, 0], &[]));
+        filled(0x9000, fake_layout(2, [0, 3, 0, 3, 3], &[]));
+        let _ = noted(0x9000);
+        add(Tally::DroppedUndescribed, 3);
+        let per = since(&BEFORE, 2.0);
+        assert_eq!(per[Tally::OddFillLayouts as usize], 1.0);
+        assert_eq!(per[Tally::DroppedUndescribed as usize], 1.5);
+    }
+
+    #[test]
+    fn persistent_tables_by_address_and_their_writes() {
+        // Objects: the layout pointer at +0 (low two bits the root index),
+        // the table's address at +8.
+        let a = fake_layout(4, [1, 1, 1, 0, 1], &[word(0), word(1), word(2), word(3)]);
+        let b = fake_layout(2, [0, 1, 0, 0, 0], &[word(1)]);
+        let object = |layout: u64, table: u64| -> usize {
+            Box::leak(Box::new([layout, table])).as_ptr() as usize
+        };
+        let array: &'static [usize; 4] = Box::leak(Box::new([
+            object(a | 2, 0x10_0400),
+            0,
+            object(b, 0x10_0000),
+            object(0, 0x10_0800),
+        ]));
+        let made: &'static u8 = Box::leak(Box::new(1u8));
+        persistent_tables(array.as_ptr() as usize, 4, made as *const u8 as usize, 0, 8);
+
+        assert_eq!(unfilled(0x10_0400), TableSource::Global(0));
+        assert_eq!(unfilled(0x10_0000), TableSource::Global(2));
+        assert_eq!(unfilled(0x10_0020), TableSource::Unknown);
+        assert_eq!(unfilled(0x10_0800), TableSource::Unknown);
+
+        // Persistent runs: +10 and +11, +12 and +13, +15.
+        let mut out = Vec::new();
+        assert_eq!(entries(TableSource::Global(0), &mut out), Some(4));
+        assert_eq!(out, vec![0, 1, 2 | 1 << 16, 3 | 2 << 16]);
+        out.clear();
+        assert_eq!(entries(TableSource::Global(2), &mut out), Some(2));
+        assert_eq!(out, vec![1]);
+        assert_eq!(entries(TableSource::Global(1), &mut out), None);
+        assert_eq!(entries(TableSource::Global(9), &mut out), None);
+
+        // Table 2 is [0x10_0000, 0x10_0040), table 0 [0x10_0400, 0x10_0480).
+        assert_eq!((writes(0), writes(1), writes(2), writes(7)), (0, 0, 0, 0));
+        written(0x10_0020, 0x20);
+        written(0x10_0040, 0x3C0);
+        written(0x10_0000, 0x1000);
+        written(0x10_047F, 1);
+        written(0x10_0480, 0x100);
+        written(0x0F_0000, 0x1_0000);
+        assert_eq!((writes(0), writes(1), writes(2)), (2, 0, 2));
+    }
 }

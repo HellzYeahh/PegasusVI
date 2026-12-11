@@ -1,112 +1,150 @@
-//! Frame pacing: the title sets a frame interval and waits for each frame
-//! to begin. Ours is a clock started by the first interval set, ticking
-//! once per interval; the token is the frame number. Each event kind
-//! (origin, vblank, flip) happens once per tick, so two waits for the same
-//! kind never end on the same tick: the title polls the origin
-//! with "token on time-out" (starting its next frame at once) and is paced
-//! by a blocking wait for the flip before each present.
+//! PegasusVI console frame-interval clock and event pacer.
 //!
-//! shortcut: event offsets are ignored (every event is at the tick); tie
-//! the clock to presentation if a title paces by them.
+//! Emulates Xbox Series `SetFrameIntervalX`, `ScheduleFrameEventX`,
+//! `WaitFrameEventX`, and `GetFrameStatisticsX` using a monotonic absolute-tick
+//! cadence anchored at interval changes so clock drift never accumulates.
+//! Supports uncapped execution (`frame_rate = 0`) and zero-sleep catch-up when
+//! a prior frame overran a tick boundary.
+
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{self, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
-/// What a wait returns when its time is up first.
-const TIMEOUT: HRESULT = S_FALSE;
-/// The frame-origin event: the one that starts frames and makes tokens.
-const ORIGIN: u32 = 0;
-/// Make the frame's token even if the wait times out (the title starts the
-/// frame early).
-const TOKEN_ON_TIMEOUT: u32 = 2;
-const SIXTIETH: Duration = Duration::from_micros(16_667);
+const WAIT_TIMED_OUT: HRESULT = S_FALSE;
+const EVENT_ORIGIN: u32 = 0;
+const FLAG_ISSUE_TOKEN_ON_TIMEOUT: u32 = 2;
+const DEFAULT_60HZ_INTERVAL: Duration = Duration::from_micros(16_667);
 
-struct Clock {
-    start: Instant,
-    interval: Duration,
-    /// The tick number at `start` (ticks go on across interval changes).
-    first: u64,
+struct PacingClock {
+    anchor: Instant,
+    cadence: Duration,
+    base_tick: u64,
 }
 
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
-static FRAME: AtomicU64 = AtomicU64::new(0);
-static UNCAPPED: AtomicBool = AtomicBool::new(false);
-static TARGET_FPS: AtomicU32 = AtomicU32::new(60);
+static PACER: Mutex<Option<PacingClock>> = Mutex::new(None);
+static ISSUED_FRAMES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static UNCAPPED_MODE: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static CONFIGURED_FPS: atomic::AtomicU32 = atomic::AtomicU32::new(60);
+static LAST_EVENT_TICK: [atomic::AtomicU64; 3] = [const { atomic::AtomicU64::new(0) }; 3];
+
+fn lock_pacer() -> std::sync::MutexGuard<'static, Option<PacingClock>> {
+    PACER.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn event_slot(event_kind: u32) -> &'static atomic::AtomicU64 {
+    let idx = (event_kind as usize).min(LAST_EVENT_TICK.len() - 1);
+    &LAST_EVENT_TICK[idx]
+}
 
 /// Sets the configured target FPS (`0` for uncapped).
 pub fn set_target_fps(fps: u32) {
-    TARGET_FPS.store(fps, Ordering::Relaxed);
+    CONFIGURED_FPS.store(fps, Ordering::Relaxed);
 }
 
-/// Configured target FPS (`0` when uncapped).
+/// Returns the configured target FPS (`0` when uncapped).
 pub fn target_fps() -> u32 {
     if is_uncapped() {
         return 0;
     }
-    let set = TARGET_FPS.load(Ordering::Relaxed);
-    if set != 60 {
-        return set;
+    let cfg = CONFIGURED_FPS.load(Ordering::Relaxed);
+    if cfg != 60 {
+        return cfg;
     }
-    if let Some(c) = clock().as_ref() {
-        let us = c.interval.as_micros();
-        if us > 0 && us < 15_000 {
-            return (1_000_000 / us) as u32;
+    if let Some(clock) = lock_pacer().as_ref() {
+        let period_us = clock.cadence.as_micros();
+        if period_us > 0 && period_us < 15_000 {
+            return (1_000_000 / period_us) as u32;
         }
     }
-    set
+    cfg
 }
 
 /// Enables or disables uncapped frame pacing (`frame_rate = 0`).
 pub fn set_uncapped(uncapped: bool) {
-    UNCAPPED.store(uncapped, Ordering::Release);
+    UNCAPPED_MODE.store(uncapped, Ordering::Release);
     if uncapped {
-        TARGET_FPS.store(0, Ordering::Relaxed);
+        CONFIGURED_FPS.store(0, Ordering::Relaxed);
     }
 }
 
-/// Whether frame pacing is disabled (`frame_rate = 0`).
+/// Returns whether frame pacing is disabled (`frame_rate = 0`).
 pub fn is_uncapped() -> bool {
-    UNCAPPED.load(Ordering::Acquire)
+    UNCAPPED_MODE.load(Ordering::Acquire)
 }
 
-fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
-    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Returns the number of guest frames started so far.
+pub fn frame_index() -> u64 {
+    ISSUED_FRAMES.load(Ordering::Relaxed)
 }
 
-/// Device method: a frame every `length` microseconds. The period is how
-/// many intervals a frame may take to reach the display (pipeline depth),
-/// not part of the rate.
+struct TickSchedule {
+    target_tick: u64,
+    sleep_time: Duration,
+    cadence: Duration,
+}
+
+fn compute_next_tick(event_kind: u32) -> TickSchedule {
+    let prev = event_slot(event_kind).load(Ordering::Relaxed);
+    if is_uncapped() {
+        return TickSchedule {
+            target_tick: prev.saturating_add(1),
+            sleep_time: Duration::ZERO,
+            cadence: Duration::ZERO,
+        };
+    }
+    let mut guard = lock_pacer();
+    let clock = guard.get_or_insert_with(|| PacingClock {
+        anchor: Instant::now(),
+        cadence: DEFAULT_60HZ_INTERVAL,
+        base_tick: 0,
+    });
+    let elapsed_ns = clock.anchor.elapsed().as_nanos();
+    let cadence = clock.cadence;
+    let step_ns = cadence.as_nanos().max(1);
+    let wall_tick = clock.base_tick + (elapsed_ns / step_ns + 1) as u64;
+    let target_tick = wall_tick.max(prev.saturating_add(1));
+    let due_ns = u128::from(target_tick.saturating_sub(clock.base_tick)) * step_ns;
+    TickSchedule {
+        target_tick,
+        sleep_time: Duration::from_nanos(due_ns.saturating_sub(elapsed_ns) as u64),
+        cadence,
+    }
+}
+
+/// Device method (`SetFrameIntervalX`): configures frame interval in microseconds.
 pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
-    length: u32,
+    length_us: u32,
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
+    let cadence = if length_us == 0 {
+        DEFAULT_60HZ_INTERVAL
+    } else {
+        Duration::from_micros(u64::from(length_us))
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
+    // The benchmark log parser finds this line by its message and
+    // reads `interval=` (the Debug form of the duration, as `16.666ms`).
+    tracing::info!(interval = ?cadence, "frame interval: asked by the title");
+    let highest_tick = LAST_EVENT_TICK
         .iter()
-        .map(|t| t.load(Ordering::Relaxed))
+        .map(|slot| slot.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
+    *lock_pacer() = Some(PacingClock {
+        anchor: Instant::now(),
+        cadence,
+        base_tick: highest_tick,
     });
     S_OK
 }
 
-/// Device method: events are scheduled at every tick.
+/// Device method (`ScheduleFrameEventX`): events tick automatically on the pacing clock.
 pub(crate) extern "system" fn schedule(
     _: This,
     _kind: u32,
@@ -117,142 +155,100 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// Frames begun so far (frame waits that ended).
-pub fn current() -> u64 {
-    FRAME.load(Ordering::Relaxed)
-}
-
-/// Per event kind (origin, vblank, flip and later kinds): the last tick a
-/// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-fn last(kind: u32) -> &'static AtomicU64 {
-    &LAST[(kind as usize).min(LAST.len() - 1)]
-}
-
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), how long until it, and the clock's
-/// interval.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
-    if is_uncapped() {
-        return (
-            last(kind).load(Ordering::Relaxed) + 1,
-            Duration::ZERO,
-            Duration::ZERO,
-        );
-    }
-    let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
-    });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
-}
-
-/// Device method: blocks until the next tick (or the time-out); an origin
-/// wait then hands out the new frame's token. Other events keep the token
-/// the title passes. Ticks are absolute (start plus whole intervals), so
-/// lateness never accumulates.
+/// Device method (`WaitFrameEventX`): waits for the next frame event tick or timeout
+/// and returns a monotonically increasing frame token on origin events.
 pub(crate) extern "system" fn wait(
     _: This,
-    kind: u32,
+    event_kind: u32,
     timeout_ms: u32,
     _list: *const u8,
     flags: u32,
-    token: *mut u64,
+    token_out: *mut u64,
 ) -> HRESULT {
-    pegasus_tracy::title_thread_name("title: waits for frame events");
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
-    let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
-    let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
-        crate::framewaits::Call::EventPoll
+    pegasus_tracy::title_thread_name("pegasus-title-frame-wait");
+    let _zone_guard = crate::submitzones::enter(crate::submitzones::SubmitScope::FrameWait);
+
+    let is_origin = event_kind == EVENT_ORIGIN;
+    let mut sched = compute_next_tick(event_kind);
+    let timeout_dur = Duration::from_millis(u64::from(timeout_ms));
+
+    let wait_kind = if timeout_dur < sched.cadence {
+        crate::framewaits::LayerCall::EventPoll
     } else {
-        crate::framewaits::Call::EventWait
-    });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
+        crate::framewaits::LayerCall::EventWait
+    };
+    let _wait_guard = crate::framewaits::call(wait_kind);
+
+    // If a blocking wait already missed one or more ticks, retire immediately on the passed tick.
+    let prior_tick = event_slot(event_kind).load(Ordering::Relaxed);
+    if timeout_dur >= sched.sleep_time && sched.target_tick > prior_tick.saturating_add(1) {
+        sched.target_tick -= 1;
+        sched.sleep_time = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let hr = if wait > limit {
-        if !limit.is_zero() {
-            std::thread::sleep(limit);
+
+    let actual_sleep = sched.sleep_time.min(timeout_dur);
+    crate::framewaits::slept(actual_sleep.as_micros() as u64);
+
+    let status = if sched.sleep_time > timeout_dur {
+        if !timeout_dur.is_zero() {
+            std::thread::sleep(timeout_dur);
         }
-        TIMEOUT
+        WAIT_TIMED_OUT
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        if !sched.sleep_time.is_zero() {
+            std::thread::sleep(sched.sleep_time);
         }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+        event_slot(event_kind).fetch_max(sched.target_tick, Ordering::Relaxed);
         S_OK
     };
+
     #[cfg(feature = "diagnostics")]
     {
-        use crate::copystat::{C, add};
-        add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        crate::copystat::add(crate::copystat::CopyMetric::PaceWaits, 1);
+        crate::copystat::add(
+            crate::copystat::CopyMetric::PaceUs,
+            actual_sleep.as_micros() as u64,
+        );
     }
-    // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
-        // Tokens count frames (consecutive), not ticks.
-        let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-        // The title's frame as it begins one: the origin event's new token.
-        pegasus_tracy::frame_mark_named!("title frame (origin event)");
-        crate::host::tick();
-        crate::stall::start();
-        crate::reflex::submit_begin();
-        if !token.is_null() {
-            // SAFETY: checked non-null; the title passes its token.
-            unsafe { token.write(frame) };
+
+    let emit_token = is_origin && (status == S_OK || (flags & FLAG_ISSUE_TOKEN_ON_TIMEOUT) != 0);
+    if emit_token {
+        let frame_idx = ISSUED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        pegasus_tracy::frame_mark_named!("pegasus origin frame");
+        let () = crate::host::tick();
+        let () = crate::stall::start();
+        let () = crate::reflex::submit_begin();
+        if !token_out.is_null() {
+            // SAFETY: non-null caller output pointer for frame token.
+            unsafe { token_out.write(frame_idx) };
         }
     }
+
     #[cfg(feature = "diagnostics")]
     tracing::trace!(
-        kind,
+        event_kind,
         timeout_ms,
         flags,
-        hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
-        frame = current(),
-        "frame wait: returned"
+        status,
+        tick = sched.target_tick,
+        wait_us = sched.sleep_time.as_micros() as u64,
+        frame = frame_index(),
+        "pegasus frame wait completed"
     );
-    hr
+    status
 }
 
-/// Device method: no statistics are kept, so none are returned.
+/// Device method (`GetFrameStatisticsX`): reports zero historical frame statistics records.
 pub(crate) extern "system" fn statistics(
     _: This,
     _token: u64,
     _kinds: u32,
-    count: *mut u32,
+    count_out: *mut u32,
     _out: *mut u8,
 ) -> HRESULT {
-    if !count.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
+    if !count_out.is_null() {
+        // SAFETY: non-null caller count pointer.
+        unsafe { count_out.write(0) };
     }
     S_OK
 }
@@ -261,14 +257,30 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    /// The benchmark log parser finds the interval line by its
+    /// message and reads `interval=`.
+    #[test]
+    fn interval_line_keeps_the_bench_wording() {
+        let lines = crate::framewaits::log_capture::lines_of(|| {
+            set_interval(std::ptr::null(), std::ptr::null(), 16_667, 0, 0);
+        });
+        for line in &lines {
+            println!("BENCHLINE:{line}");
+        }
+        assert_eq!(
+            lines,
+            ["INFO frame interval: asked by the title interval=16.667ms"]
+        );
+    }
+
     #[test]
     fn uncapped_mode_returns_zero_wait_and_advances_ticks() {
         set_uncapped(true);
         assert!(is_uncapped());
-        let (tick, wait_dur, interval) = next_tick(0);
-        assert_eq!(interval, Duration::ZERO);
-        assert!(tick >= 1);
-        assert_eq!(wait_dur, Duration::ZERO);
+        let sched = compute_next_tick(0);
+        assert_eq!(sched.cadence, Duration::ZERO);
+        assert!(sched.target_tick >= 1);
+        assert_eq!(sched.sleep_time, Duration::ZERO);
         set_uncapped(false);
         assert!(!is_uncapped());
     }

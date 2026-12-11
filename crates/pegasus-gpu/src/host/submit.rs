@@ -1,0 +1,1132 @@
+//! One submission of host lists ([`Host::submit`]), from taking the
+//! submission lock to the end of its lists on the card; or, for one sent
+//! ahead, to the point where its lists are on their queue and the relay
+//! takes it over.
+//!
+//! The work goes in stages, a method each. The guards a submission holds
+//! (its profiler zones, the phase note, the submission lock, and the
+//! queue order lock `card_before` may hand back) stay locals of `submit`
+//! or are handed to the stage that lets them go, so that each is released
+//! exactly where the submission always released it.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
+#[cfg(not(feature = "diagnostics"))]
+use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::core::Interface;
+
+use super::blocking::{blocked_by, flying, late_blocked, stale_under_flights, touches};
+use super::card_order::{CARD_ORDER, CARD_PLAN, Planned, plan_card_side, recheck_plan};
+use super::card_plan::CardPlan;
+use super::crossing::{LazyTouch, PreludeTally, QueueReach};
+use super::line::{
+    Closed, Declared, FILL_LATE, Line, QUEUE_ORDER, Sent, WHY_MOST, WHY_READ, WHY_STALE, WHY_SYNC,
+    line,
+};
+use super::relay::relay_wait;
+use super::steps::{Batch, Step};
+use super::submit_rules::{
+    Crossing, Cuts, Fate, back_span, crossing, fate, graphics_only, mark_of, note_closed,
+    number_groups, widen,
+};
+use super::write_back::{declared_writes, hand_back, read_backs};
+use super::{
+    COPY_BACK, ClearKeepingRoom, FINISHED, FastMap, Host, HostList, SUBMISSION_US, bury,
+    end_on_gpu_failure, enter_submit_guard, last_notes, note_submit_phase, submitter_stood,
+    submitter_working,
+};
+use crate::cardzones::{Sending, SendingSlot};
+use crate::perf_flags::opt_copy_batch;
+use crate::queues::{self, COMPUTE, MAIN};
+use crate::shadow::{self, Shadow};
+use crate::submitzones::{self as zones, Place};
+use crate::vmcalls::{self, SubmitPhase};
+use crate::{allocators, bufobj, cardzones, heapfeed, slotfree, sparse};
+
+#[cfg(feature = "diagnostics")]
+use super::card_wait::wait_long;
+#[cfg(feature = "diagnostics")]
+use super::line::ReadWait;
+#[cfg(feature = "diagnostics")]
+use super::submit_rules::run_calls;
+#[cfg(feature = "diagnostics")]
+use super::{TIMESTAMP_SLOTS, timing};
+
+type Lists = Vec<Option<ID3D12CommandList>>;
+
+/// The runs of one submission, in the order the title submitted them.
+type Runs<'r> = &'r [&'r HostList];
+
+/// What sending a submission ahead gives: the fence value behind each
+/// group, the value behind the whole, and when it was sent (or the slot
+/// the submit thread notes that in).
+type Signals = (Vec<u64>, u64, Sending, Option<Arc<SendingSlot>>);
+
+/// A lock's value whether or not a holder panicked.
+fn poisoned_too<T>(poison: PoisonError<T>) -> T {
+    poison.into_inner()
+}
+
+thread_local! {
+    /// The step batch of the submitting thread, kept between submissions
+    /// for the room it has grown.
+    static KEPT_BATCH: RefCell<Batch> = RefCell::new(Batch::default());
+    /// Scratch of the write-watch asking: per host copy (by pointer) the
+    /// span asked for, and the spans as one list for the watch.
+    static ASKING: RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
+        RefCell::new((FastMap::default(), Vec::new()));
+}
+
+/// The command lists of one submission and how its calls are cut.
+struct Bundle {
+    /// In send order: per run its sync list, its prelude and its own list
+    /// (each only if it has one), then the list of copies behind the runs
+    /// and the compare of copies in the card's memory.
+    lists: Lists,
+    /// The index in `lists` where each run's lists begin.
+    starts: Vec<usize>,
+    /// The layer's lists made for this submission that ride in its first
+    /// call instead of going to the queue on their own.
+    ahead: Lists,
+    cuts: Cuts,
+}
+
+impl Bundle {
+    fn for_runs(lists: usize) -> Bundle {
+        Bundle {
+            lists: Vec::with_capacity(lists * 2),
+            starts: Vec::with_capacity(lists),
+            ahead: Vec::new(),
+            cuts: Cuts::for_runs(lists),
+        }
+    }
+
+    /// Where a maker of layer lists puts them: here when they ride along,
+    /// otherwise nowhere (the maker sends them itself).
+    fn ahead_if(&mut self, ride: bool) -> Option<&mut Lists> {
+        if ride { Some(&mut self.ahead) } else { None }
+    }
+
+    /// Puts the lists that ride along in front of the submission's own,
+    /// and moves the cuts to match.
+    fn join_ahead(&mut self) {
+        if self.ahead.is_empty() {
+            return;
+        }
+        let front = self.ahead.len();
+        let mut joined = std::mem::take(&mut self.ahead);
+        joined.append(&mut self.lists);
+        self.lists = joined;
+        self.cuts.put_ahead(front);
+    }
+}
+
+/// What a submission notes at its start for its end.
+struct Opened {
+    number: u64,
+    host_queue: usize,
+    ours: bool,
+    /// Whether the submitting thread counted as working before.
+    was_working: bool,
+    /// When the preparing began and ended.
+    prep_from: Instant,
+    ready: Instant,
+    /// Time inside the preparing spent waiting for flights to land.
+    paused: Duration,
+    /// Diagnostics: the wait for the submission lock and what came before
+    /// the preparing, in microseconds.
+    #[cfg(feature = "diagnostics")]
+    before: (u64, u64),
+}
+
+/// Whether no flight on `line` may write what `runs` read.
+fn reads_free<'r>(runs: &'r [&HostList]) -> impl Fn(&Line) -> bool + 'r {
+    move |line| blocked_by(&line.written, &line.written_by_owner, runs, false).is_none()
+}
+
+/// The CPU fills of run `index` that wait for flights writing their bytes
+/// ([`super::fills_on_card`]): if one is still in the air, the relay is waited
+/// for until none is. Returns the time waited.
+fn fills_landed(index: usize) -> Duration {
+    let fill_spans: Vec<(usize, usize)> = CARD_PLAN.with(|planned| {
+        let planned = planned.borrow();
+        planned
+            .values()
+            .filter_map(|step| match *step {
+                Planned::AfterLanding(run, start, end) if run == index => Some((start, end)),
+                _ => None,
+            })
+            .collect()
+    });
+    if fill_spans.is_empty() {
+        return Duration::ZERO;
+    }
+    let in_air = |now: &Line| {
+        fill_spans
+            .iter()
+            .any(|&(start, end)| touches(&now.written, start, end))
+    };
+    if !in_air(&line()) {
+        return Duration::ZERO;
+    }
+    let from = Instant::now();
+    {
+        let _relay = vmcalls::enter(SubmitPhase::RelayWaiting);
+        relay_wait(WHY_READ, |now| !in_air(now));
+    }
+    let took = from.elapsed();
+    FILL_LATE[1].fetch_add(1, Relaxed);
+    FILL_LATE[2].fetch_add(took.as_micros() as u64, Relaxed);
+    took
+}
+
+/// The names of the pipelines the runs used, once each.
+fn pipeline_names(runs: Runs<'_>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for run in runs {
+        let used = run.pipelines.lock().unwrap_or_else(poisoned_too);
+        names.extend(used.iter().map(|name| name.to_string()));
+    }
+    names
+}
+
+impl Host {
+    /// Serves [`Host::execute`] and, with `sent_ahead`, the first half of
+    /// [`Host::execute_late`]: prepares the lists and sends them to host
+    /// queue `host_queue` (the graphics queue unless sent ahead), behind the
+    /// flights `after` names. A submission sent ahead comes back with the
+    /// submission lock still held and what is to be done once it has run;
+    /// any other is run, waited for and finished here.
+    pub(super) fn submit<'a>(
+        &'a self,
+        runs: Runs<'_>,
+        sent_ahead: bool,
+        ours: bool,
+        host_queue: usize,
+        title_after: [u64; 2],
+    ) -> Option<(MutexGuard<'a, [u64; 2]>, Sent)> {
+        let entry = enter_submit_guard();
+        // Diagnostics: the fed heap's check names this host queue in its
+        // lines (`crate::heapfeed::Reads::check`).
+        #[cfg(feature = "diagnostics")]
+        let _feeding = crate::heapfeed::Submitting::to(host_queue);
+        let _stages = zones::submission();
+        #[cfg(feature = "diagnostics")]
+        let called_at = Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::submission_begins();
+        let _begun = vmcalls::enter(SubmitPhase::Start);
+        // One submission at a time from preparing to copy-back: the
+        // snapshots and the ranges shaders write are kept per host copy.
+        let mut held = self.submitted.lock().unwrap_or_else(poisoned_too);
+        #[cfg(feature = "diagnostics")]
+        let got_lock = Instant::now();
+        zones::to(Place::Plan);
+        let was_working = submitter_working(true);
+        note_submit_phase(1, runs.len());
+        self.clear_the_way(&mut held, runs, sent_ahead);
+        zones::to(Place::Begin);
+        let under_flights = sent_ahead && flying();
+        // Slots that waited for a texture's host copy are made before the
+        // lists that may read them run, and the title's freed view slots
+        // whose lists are done go back to its pool.
+        crate::descriptor::make_waiting();
+        slotfree::on_submission();
+        let number = entry.advance_started();
+        let (title_floor, setup) = self.take_place(&held, runs, host_queue, title_after);
+        // The layer's lists made for this submission join its first call
+        // when it is sent ahead on the graphics queue alone.
+        let ride = sent_ahead
+            && graphics_only(
+                ours,
+                host_queue,
+                || self.signalled[COMPUTE].load(Acquire),
+                crate::perf_flags::opt_coalesce_ecl,
+            );
+        let mut bundle = Bundle::for_runs(runs.len());
+        // What the title's events upload into its texture objects
+        // (`crate::texevents`, the video planes) goes first of all.
+        self.object_send(number, bundle.ahead_if(ride));
+        // The ranges shaders write are counted for this submission.
+        crate::shadow::preparing(number);
+        let prep_from = Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let before = (
+            (got_lock - called_at).as_micros() as u64,
+            (prep_from - got_lock).as_micros() as u64,
+        );
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::Submissions, 1);
+        let mut steps = KEPT_BATCH.with(|kept| std::mem::take(&mut *kept.borrow_mut()));
+        zones::to(Place::AskOnce);
+        vmcalls::set(SubmitPhase::Prefetch);
+        let mut paused = self.ask_watch(&mut held, runs, sent_ahead, under_flights);
+        vmcalls::set(SubmitPhase::Refreshing);
+        let mut notes = PreludeTally::default();
+        paused += self.gather(
+            runs,
+            number,
+            sent_ahead,
+            ours,
+            host_queue,
+            &mut steps,
+            &mut bundle,
+            &mut notes,
+        );
+        // Textures the title reads at their raw address are copied out
+        // (`crate::copyback`) once the lists that drew them have run.
+        if !ours
+            && let Some(copies) =
+                crate::copyback::copy_list_behind(self, runs, number, &mut notes.moves)
+        {
+            bundle.lists.push(Some(copies));
+        }
+        zones::to(Place::Flush);
+        steps.flush();
+        steps.recycle();
+        KEPT_BATCH.with(|kept| *kept.borrow_mut() = steps);
+        zones::to(Place::Snapshots);
+        crate::watch::ask_once_end();
+        vmcalls::set(SubmitPhase::Snapshotting);
+        // The snapshots of what shaders may write, taken now that the
+        // refreshes are done and before the lists reach the card.
+        #[cfg(feature = "diagnostics")]
+        let snapping = Instant::now();
+        crate::shadow::take_snapshots();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::SnapshotUs,
+            snapping.elapsed().as_micros() as u64,
+        );
+        vmcalls::set(SubmitPhase::BeforeCard);
+        if sent_ahead && self.card_results_low() {
+            let from = Instant::now();
+            self.settle(&mut held, WHY_MOST);
+            paused += from.elapsed();
+        }
+        self.uploads_ahead(runs, number, ride, &mut bundle.ahead);
+        zones::to(Place::CardBefore);
+        // Copies in the card's memory: what changed on their CPU side goes
+        // up ahead of the lists, and a compare of what the shaders may
+        // write runs behind them in the same call.
+        let back = declared_writes(runs);
+        let (card, queue_order) =
+            self.card_before(runs, &back, sent_ahead, host_queue, bundle.ahead_if(ride));
+        if let Some(compare) = card.as_ref().and_then(|plan| plan.compare_list.clone()) {
+            bundle.lists.push(Some(compare));
+        }
+        let sends_later = if ride {
+            self.sends_made.swap(false, Relaxed)
+        } else {
+            self.sends_signal(&mut held, sent_ahead);
+            false
+        };
+        if !sent_ahead && host_queue == COMPUTE {
+            let sends = self.sends_at.load(Acquire);
+            if sends > 0 {
+                self.order(host_queue, sends, queues::WHY_SEND);
+            }
+        }
+        let opened = Opened {
+            number,
+            host_queue,
+            ours,
+            was_working,
+            prep_from,
+            ready: Instant::now(),
+            paused,
+            #[cfg(feature = "diagnostics")]
+            before,
+        };
+        if sent_ahead {
+            let crossing_notes = self.crossing_touch(
+                &held,
+                runs,
+                card.as_ref(),
+                notes,
+                &opened,
+                title_after,
+                title_floor,
+                setup,
+            );
+            return Some(self.send_ahead(
+                held,
+                runs,
+                opened,
+                bundle,
+                card,
+                back,
+                queue_order,
+                sends_later,
+                crossing_notes,
+            ));
+        }
+        self.run_and_wait(held, runs, opened, bundle, card, back, queue_order, notes);
+        None
+    }
+
+    /// What must land before anything of the submission is prepared. A
+    /// submission that is waited for settles every flight; one sent ahead
+    /// only the flights it cannot run beside, and if it only reads what
+    /// they write, only until those have landed. Then the sweep.
+    fn clear_the_way(&self, held: &mut [u64; 2], runs: Runs<'_>, sent_ahead: bool) {
+        // The card-side steps of a submission sent ahead are planned
+        // against the flights in the air; any other has none.
+        if sent_ahead {
+            plan_card_side(runs);
+        } else {
+            CARD_PLAN.with(|planned| planned.borrow_mut().clear());
+        }
+        zones::to(Place::Blocked);
+        let reason = if sent_ahead {
+            late_blocked(runs)
+        } else {
+            Some(WHY_SYNC)
+        };
+        match reason {
+            Some(WHY_READ) if sent_ahead => {
+                #[cfg(feature = "diagnostics")]
+                let reading = ReadWait::begin(runs);
+                // Their copy-back's end is enough, not the card's other work.
+                relay_wait(WHY_READ, reads_free(runs));
+                #[cfg(feature = "diagnostics")]
+                reading.end();
+            }
+            Some(reason) => self.settle(held, reason),
+            None => {}
+        }
+        zones::to(Place::Sweep);
+        self.sweep(held, sent_ahead);
+    }
+
+    /// The submission's place on its host queue against the other queue
+    /// and the title's waits. Graphics work goes behind the compute flight
+    /// the title asked for; work with setup lists goes behind everything
+    /// submitted to either queue (on the compute queue that is done at
+    /// [`Host::compute_waits`]). Returns the title's floor and whether a
+    /// run has setup lists.
+    fn take_place(
+        &self,
+        held: &[u64; 2],
+        runs: Runs<'_>,
+        host_queue: usize,
+        title_after: [u64; 2],
+    ) -> (u64, bool) {
+        if host_queue == MAIN {
+            self.order(MAIN, title_after[COMPUTE], queues::WAIT_FOR_TITLE);
+        }
+        let title_floor = self.title_ordered(host_queue, title_after);
+        queues::submitted(host_queue);
+        let setup = runs.iter().any(|run| run.repeat().waits_first);
+        for run in runs {
+            let rerun = run.repeat();
+            if rerun.resubmitted {
+                queues::repeated(host_queue, rerun.waits_first, rerun.did_work);
+            }
+        }
+        if setup && host_queue == MAIN {
+            self.order(MAIN, held[COMPUTE], queues::WHY_SETUP);
+        }
+        (title_floor, setup)
+    }
+
+    /// One write-watch asking for everything the submission refreshes
+    /// (`crate::watch::ask_once`): per host copy the span of the ranges its
+    /// steps and its card-side steps read. When the asking shows that a
+    /// card-side step must come off the plan, or the submission refreshes
+    /// memory that flights may also write, flights land and the watch is
+    /// asked again (their landing wrote title memory). Returns the time
+    /// spent waiting for them.
+    fn ask_watch(
+        &self,
+        held: &mut [u64; 2],
+        runs: Runs<'_>,
+        sent_ahead: bool,
+        under_flights: bool,
+    ) -> Duration {
+        let key = |copy: &Arc<Shadow>| Arc::as_ptr(copy) as usize;
+        ASKING.with(|scratch| {
+            let (per_copy, asked_spans) = &mut *scratch.borrow_mut();
+            per_copy.clear_keeping_room();
+            asked_spans.clear_keeping_room();
+            for run in runs {
+                for step in &run.deferred().copies {
+                    if let Step::Refresh(copy, at, len, _) = step
+                        && !copy.unwatched()
+                    {
+                        widen(per_copy, key(copy), *at, *at + *len);
+                    }
+                }
+            }
+            CARD_PLAN.with(|planned| {
+                let mut cover = |copy: &Arc<Shadow>, start: usize, end: usize| {
+                    if !copy.unwatched() {
+                        widen(per_copy, key(copy), start, end);
+                    }
+                };
+                for step in planned.borrow().values() {
+                    match step {
+                        Planned::Copy(from, _, at, len, _) => cover(from, *at, *at + *len),
+                        Planned::Refresh(parts) => {
+                            for (copy, start, end) in parts {
+                                cover(copy, *start, *end);
+                            }
+                        }
+                        Planned::Fill(copy, _, _, _, _, start, end) => cover(copy, *start, *end),
+                        Planned::AfterLanding(..) => {}
+                    }
+                }
+            });
+            asked_spans.extend(per_copy.values().copied());
+            crate::watch::ask_once(asked_spans);
+            let mut paused = Duration::ZERO;
+            // A card-side step whose source the title wrote under the
+            // flights' writes is off the plan; if that blocks the
+            // submission now, it gets the wait it would have had.
+            if sent_ahead && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                let from = Instant::now();
+                {
+                    let _relay = vmcalls::enter(SubmitPhase::RelayWaiting);
+                    relay_wait(WHY_READ, reads_free(runs));
+                }
+                let took = from.elapsed();
+                CARD_ORDER[7].fetch_add(took.as_micros() as u64, Relaxed);
+                paused += took;
+                crate::watch::ask_once(asked_spans);
+            }
+            // The title wrote memory a flight's shaders may write too, and
+            // this submission refreshes it: the flights land first, and
+            // their copy-back is seen by the other copies.
+            if under_flights && stale_under_flights(runs) {
+                let from = Instant::now();
+                self.settle(held, WHY_STALE);
+                paused += from.elapsed();
+                crate::watch::ask_once(asked_spans);
+            }
+            paused
+        })
+    }
+
+    /// Each run's steps, then its lists into `bundle`; per run the group
+    /// cut is placed. Returns the time spent waiting for flights.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        runs: Runs<'_>,
+        number: u64,
+        sent_ahead: bool,
+        ours: bool,
+        host_queue: usize,
+        steps: &mut Batch,
+        bundle: &mut Bundle,
+        notes: &mut PreludeTally,
+    ) -> Duration {
+        let mut paused = Duration::ZERO;
+        let fills_wait = CARD_PLAN.with(|planned| {
+            planned
+                .borrow()
+                .values()
+                .any(|step| matches!(step, Planned::AfterLanding(..)))
+        });
+        for (index, run) in runs.iter().enumerate() {
+            zones::to(Place::Steps);
+            if fills_wait {
+                paused += fills_landed(index);
+            }
+            let stepped = run.run_deferred(steps);
+            zones::to(Place::Preludes);
+            bundle.starts.push(bundle.lists.len());
+            let rerun = run.repeat();
+            if rerun.resubmitted
+                && rerun.waits_first
+                && let Some(sync) = self.sync_list(number, host_queue == COMPUTE)
+            {
+                bundle.lists.push(Some(sync));
+            }
+            if let Some(prelude) = run.prelude(notes) {
+                bundle.lists.push(Some(prelude));
+            }
+            cardzones::layers_before(index, host_queue);
+            let destiny = fate(
+                run.given_back(),
+                ours,
+                stepped,
+                crate::perf_flags::opt_skip_untouched_lists,
+                crate::pix::capturing,
+                || run.records_for_title(),
+                || run.skippable_after_steps(),
+            );
+            match destiny {
+                // Given back with nothing recorded since: its allocator
+                // may have been reset, so it is not run.
+                Fate::GivenBack => allocators::count_empty_skip(),
+                // An empty title list stays out of the call; the run still
+                // has its allocator reset as usual.
+                Fate::LeftOut => {
+                    #[cfg(feature = "diagnostics")]
+                    allocators::count_untouched_skip();
+                    cardzones::discard(run);
+                    crate::hudless::submitted(run.hudless_taken());
+                }
+                Fate::Runs => {
+                    // Its title barriers are counted as run: the texture
+                    // layouts they leave hold from here.
+                    run.layouts_submitted();
+                    bundle.lists.push(run.list.cast().ok());
+                    // Frame generation takes the colour without the
+                    // interface this list copied (`crate::hudless`).
+                    crate::hudless::submitted(run.hudless_taken());
+                }
+            }
+            // A list ending at a bottom-of-pipe write a queue may wait for
+            // closes a group: the fence is signalled right behind it.
+            bundle
+                .cuts
+                .placed(bundle.lists.len(), sent_ahead && run.closes_at_write());
+        }
+        paused
+    }
+
+    /// The uploads that go ahead of the submission's lists: the pieces,
+    /// the buffer objects used under an open write lock, the small and fed
+    /// heap copies (signalled on the copy queue at once), the title's
+    /// texture events, and the tile mappings of reserved buffers.
+    fn uploads_ahead(&self, runs: Runs<'_>, number: u64, ride: bool, ahead: &mut Lists) {
+        // Without copy batching the pieces go on their own here; with it
+        // they go with the small sends.
+        if !opt_copy_batch() {
+            zones::to(Place::PiecesSend);
+            self.pieces_send(number);
+        }
+        // A buffer object some list used while the title still held a
+        // write lock on it: its present bytes are uploaded before this
+        // submission, matching what the console's GPU would read.
+        for run in runs {
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::submitted(run);
+            let opened = run.take_open_uses();
+            for object in opened.iter() {
+                if !object.still_in_class() {
+                    continue;
+                }
+                bufobj::lock_event(object);
+                let written = crate::shadow::object_written(object);
+                if let bufobj::LockClose::SentUp = written {
+                    bufobj::sent_at_submission(object.bytes as u64);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if !opened.is_empty() {
+                bufobj::submitting(opened);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        bufobj::check::rehash_unlocked();
+        zones::to(Place::SmallSend);
+        if opt_copy_batch() {
+            self.small_and_heap_send(number, if ride { Some(&mut *ahead) } else { None });
+        } else {
+            if shadow::owned_uploads_pending() {
+                self.small_send(number);
+            }
+            // The fed heap's copies (`crate::heapfeed`), from any thread;
+            // the lists go behind them ([`Host::behind_copies`]).
+            if heapfeed::copies_waiting() {
+                heapfeed::send(self, number);
+            }
+        }
+        self.signal_copy_work();
+        zones::to(Place::TextureSend);
+        self.texture_send(number, if ride { Some(&mut *ahead) } else { None });
+        sparse::send(self);
+    }
+
+    /// What the lists of a submission sent ahead touch, kept with its
+    /// flight for the other queue's work, and the waits that order them
+    /// behind the other queue's flights they need. Worked out now when it
+    /// is needed now ([`crossing`]), otherwise later from `notes`.
+    #[allow(clippy::too_many_arguments)]
+    fn crossing_touch(
+        &self,
+        held: &[u64; 2],
+        runs: Runs<'_>,
+        card: Option<&CardPlan>,
+        notes: PreludeTally,
+        opened: &Opened,
+        title_after: [u64; 2],
+        title_floor: u64,
+        setup: bool,
+    ) -> LazyTouch {
+        // Every signal of a host queue is made under the submission lock,
+        // so the next value on this queue is this submission's first.
+        let first = held[opened.host_queue];
+        let graphics = opened.host_queue == MAIN;
+        let other = if graphics { COMPUTE } else { MAIN };
+        let way = crossing(opened.ours, graphics, || {
+            self.has_flights(other, title_floor)
+        });
+        if !way.built_now() {
+            if way == Crossing::ComputeBlind {
+                self.compute_waits(None, title_after[MAIN], title_floor, setup);
+            }
+            return LazyTouch::later(notes, first);
+        }
+        let crossing_notes = Box::new(QueueReach::of(runs, card, &notes, first));
+        if way == Crossing::Graphics {
+            self.graphics_lists(&crossing_notes, title_floor);
+        } else {
+            self.compute_waits(Some(&crossing_notes), title_after[MAIN], title_floor, setup);
+        }
+        LazyTouch::Built(crossing_notes)
+    }
+
+    /// Sends a submission ahead: its lists go to the queue (on the submit
+    /// thread when the graphics queue works alone), and what the relay
+    /// needs when it lands comes back with the submission lock.
+    #[allow(clippy::too_many_arguments)]
+    fn send_ahead<'a>(
+        &self,
+        mut held: MutexGuard<'a, [u64; 2]>,
+        runs: Runs<'_>,
+        opened: Opened,
+        mut bundle: Bundle,
+        card: Option<CardPlan>,
+        back: Vec<Declared>,
+        queue_order: Option<MutexGuard<'static, u64>>,
+        sends_later: bool,
+        crossing_notes: LazyTouch,
+    ) -> (MutexGuard<'a, [u64; 2]>, Sent) {
+        let host_queue = opened.host_queue;
+        zones::to(Place::Execute);
+        bundle.join_ahead();
+        let handed_on = graphics_only(
+            opened.ours,
+            host_queue,
+            || self.signalled[COMPUTE].load(Acquire),
+            crate::perf_flags::opt_async_submit,
+        );
+        let (marks, fence, sent_when, sent_slot) = if handed_on {
+            self.hand_on(&mut held, host_queue, &mut bundle, sends_later, queue_order)
+        } else {
+            self.send_from_here(&mut held, host_queue, &mut bundle, sends_later, queue_order)
+        };
+        zones::to(Place::After);
+        let mut closures: Vec<Closed> = Vec::new();
+        let mut read_spans: Vec<(usize, usize)> = Vec::new();
+        let mut end_writes = Vec::new();
+        for (run, &group) in runs.iter().zip(bundle.cuts.groups()) {
+            {
+                let shut = run.card_closed.lock().unwrap_or_else(poisoned_too);
+                for (copy, at, len, from) in shut.iter() {
+                    note_closed(&mut closures, copy, (*at, *at + *len), from);
+                }
+            }
+            // Each write counts from the signal behind its run's group.
+            let signal = mark_of(&marks, group, fence);
+            let deferred = run.deferred();
+            for &(_, at, shape) in &deferred.backs {
+                read_spans.extend(back_span(at, shape));
+            }
+            for &(addr, value, size) in &deferred.writes {
+                end_writes.push((addr, value, size, signal));
+            }
+        }
+        let preparing = (opened.ready - opened.prep_from).saturating_sub(opened.paused);
+        SUBMISSION_US[0].fetch_add(preparing.as_micros() as u64, Relaxed);
+        note_submit_phase(0, 0);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::submission_ends(opened.before.0, opened.before.1);
+        let sent = Sent {
+            number: opened.number,
+            queue: host_queue,
+            fence,
+            card,
+            back,
+            closed: closures,
+            backs: read_spans,
+            writes: end_writes,
+            touch: Some(crossing_notes),
+            layers: cardzones::layers_sent(runs.len(), host_queue),
+            sent_at: sent_when,
+            sent_slot,
+        };
+        submitter_working(opened.was_working);
+        (held, sent)
+    }
+
+    /// A submission sent ahead handed to the `pegasus-submit` thread: its
+    /// fence values are taken here, the queue's signalled value set, and
+    /// the packet queued (sent from here if the thread will not take it).
+    fn hand_on(
+        &self,
+        held: &mut [u64; 2],
+        host_queue: usize,
+        bundle: &mut Bundle,
+        sends_later: bool,
+        queue_order: Option<MutexGuard<'static, u64>>,
+    ) -> Signals {
+        bundle.cuts.within(bundle.lists.len());
+        let ends = std::mem::take(&mut bundle.cuts.ends);
+        let (marks, whole) = number_groups(&mut held[host_queue], ends.len());
+        let copy_wait = self.take_copy_wait(host_queue);
+        // This core's write-combined stores are flushed before the thread
+        // takes over.
+        let flush_wc = crate::bar_memory::direct_feed().is_active();
+        if flush_wc {
+            crate::bar_memory::flush_wc();
+        }
+        let slot = cardzones::times().then(|| Arc::new(cardzones::SendingSlot::new()));
+        self.signalled[host_queue].store(whole, Release);
+        if sends_later {
+            self.sends_at.store(whole, Release);
+        }
+        let packet = crate::pegasus_submit::SubmitPacket {
+            queue: host_queue,
+            lists: std::mem::take(&mut bundle.lists),
+            ends,
+            marks: marks.clone(),
+            final_fence: whole,
+            copy_wait,
+            deferred_sends: sends_later,
+            flush_wc,
+            sent_slot: slot.clone(),
+        };
+        if let Err(refused) = crate::pegasus_submit::enqueue(packet) {
+            self.execute_async_packet(refused);
+        }
+        drop(queue_order);
+        (marks, whole, cardzones::Sending::default(), slot)
+    }
+
+    /// A submission sent ahead sent to its queue from this thread, in its
+    /// groups, each followed by a signal.
+    fn send_from_here(
+        &self,
+        held: &mut [u64; 2],
+        host_queue: usize,
+        bundle: &mut Bundle,
+        sends_later: bool,
+        queue_order: Option<MutexGuard<'static, u64>>,
+    ) -> Signals {
+        let signalled = zones::host(|| {
+            // One sender at a time between this and the compute lists or
+            // the relay's fetch ([`Host::queue_behind_fetch`]).
+            let _turn = self.compute_turn(host_queue);
+            // A group that would end with the last list is the call itself.
+            bundle.cuts.within(bundle.lists.len());
+            // Behind every copy sent to the copy queue so far, from any
+            // thread: the lists may read what any of them copies.
+            if crate::bar_memory::direct_feed().is_active() {
+                crate::bar_memory::flush_wc();
+            }
+            self.behind_copies(host_queue);
+            self.send_groups(held, host_queue, &bundle.lists, &bundle.cuts.ends)
+        });
+        drop(queue_order);
+        self.card_sent(host_queue);
+        if self.messages.is_some() {
+            self.log_messages();
+        }
+        let (marks, whole) = signalled.unwrap_or_else(|why| {
+            end_on_gpu_failure(format_args!(
+                "a submission sent ahead could not be followed by a signal ({why})"
+            ))
+        });
+        if sends_later {
+            self.sends_at.store(whole, Release);
+        }
+        (marks, whole, cardzones::sent_at(), None)
+    }
+
+    /// A submission that is waited for: its lists run (each run on its own
+    /// with diagnostics timing), the card is waited for, a removed device
+    /// fails the layer, and what the shaders wrote and the bottom-of-pipe
+    /// writes go back to the title before the submission lock is let go.
+    #[allow(clippy::too_many_arguments)]
+    fn run_and_wait(
+        &self,
+        mut held: MutexGuard<'_, [u64; 2]>,
+        runs: Runs<'_>,
+        opened: Opened,
+        bundle: Bundle,
+        card: Option<CardPlan>,
+        back: Vec<Declared>,
+        queue_order: Option<MutexGuard<'static, u64>>,
+        notes: PreludeTally,
+    ) {
+        let (number, host_queue) = (opened.number, opened.host_queue);
+        // Diagnostics with `PEGASUS_GPU_TIMING`: one call per run.
+        #[cfg(feature = "diagnostics")]
+        let calls: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+            run_calls(&bundle.starts, bundle.lists.len())
+                .into_iter()
+                .map(|range| &bundle.lists[range])
+                .collect()
+        } else {
+            vec![&bundle.lists[..]]
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let calls = [&bundle.lists[..]];
+        zones::to(Place::Sync);
+        note_submit_phase(2, runs.len());
+        vmcalls::set(SubmitPhase::CardRun);
+        // Behind every copy the copy queue was sent so far.
+        self.behind_copies(host_queue);
+        for (index, call) in calls.iter().enumerate() {
+            self.run_call(&mut held, runs, index, call, number, host_queue);
+        }
+        cardzones::layers_unread();
+        FINISHED.store(number, SeqCst);
+        let on_card = opened.ready.elapsed();
+        let preparing_us = (opened.ready - opened.prep_from).as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(preparing_us, Relaxed);
+        SUBMISSION_US[1].fetch_add(on_card.as_micros() as u64, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::card_waited(on_card.as_micros() as u64, || {
+            let said = format!("{} lists, pipelines {:?}", runs.len(), pipeline_names(runs));
+            said.chars().take(1200).collect()
+        });
+        // The host resets a device whose submission runs about 2 s.
+        if on_card > Duration::from_millis(250) {
+            let pipelines = pipeline_names(runs);
+            tracing::warn!(
+                ms = on_card.as_millis(),
+                lists = runs.len(),
+                ?pipelines,
+                "host submission: slow, over 250 ms"
+            );
+        }
+        // SAFETY: a plain query.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            self.fail_removed(runs);
+        }
+        note_submit_phase(3, runs.len());
+        vmcalls::set(SubmitPhase::CardBack);
+        // What shaders wrote goes back before the bottom-of-pipe writes
+        // that tell the title the GPU is done; each range once.
+        let copying = Instant::now();
+        // For copies in the card's memory the compare ran there: the
+        // pieces that differ are fetched and merged.
+        if let Some(plan) = &card {
+            self.card_back(plan, &mut held, &mut Default::default());
+        }
+        hand_back(&back);
+        if let Some(compared) = card {
+            self.card_done(compared);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.count_back(runs, &back, on_card);
+        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Relaxed);
+        for run in runs {
+            // Read-backs first: a value written at the bottom of the pipe
+            // may be what tells the title they are there.
+            read_backs(run);
+            for &(at, what, bytes) in &run.deferred().writes {
+                what.write(at as *mut u8, bytes);
+            }
+        }
+        self.log_messages();
+        note_submit_phase(0, 0);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::submission_ends(opened.before.0, opened.before.1);
+        // With the relay nothing is in the air now, so no fetch still to
+        // merge is older than the sends to card copies so far.
+        if super::sending_ahead() {
+            // The order lock stays held until the note is made.
+            shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(poisoned_too));
+        }
+        // Objects retired behind this submission are freed after the lock
+        // is released and before the caller learns the submission ended.
+        drop(held);
+        bury(number);
+        submitter_working(opened.was_working);
+        drop(queue_order);
+        drop(back);
+        drop(notes);
+        drop(bundle);
+    }
+
+    /// One call of a submission that is waited for: sent, then the card is
+    /// waited for. A failure to send or to arm the wait fails the layer:
+    /// what follows would count the submission finished and free what it
+    /// retired under lists that may run.
+    fn run_call(
+        &self,
+        held: &mut [u64; 2],
+        runs: Runs<'_>,
+        index: usize,
+        call: &[Option<ID3D12CommandList>],
+        number: u64,
+        host_queue: usize,
+    ) {
+        let _traced = pegasus_tracy::zone!("synchronous submission: run and wait");
+        let from = Instant::now();
+        // SAFETY: closed lists; the fence and the event are ours.
+        let armed = unsafe {
+            self.send_lists(held, host_queue, call).and_then(|value| {
+                self.card_sent(host_queue);
+                self.fences[host_queue].SetEventOnCompletion(value, self.event)
+            })
+        };
+        if let Err(why) = armed {
+            end_on_gpu_failure(format_args!(
+                "a synchronous submission could not be sent and waited for ({why})"
+            ));
+        }
+        submitter_working(false);
+        // The landings zone covers the wait; with diagnostics also the
+        // submitter's notes after it.
+        #[cfg(feature = "diagnostics")]
+        {
+            let _landing = zones::within(zones::Kind::Landings);
+            self.wait_or_name(runs, index, number, from);
+            submitter_stood(from);
+            submitter_working(true);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            {
+                let _landing = zones::within(zones::Kind::Landings);
+                // SAFETY: our own event.
+                unsafe {
+                    WaitForSingleObject(self.event, INFINITE);
+                }
+            }
+            submitter_stood(from);
+            submitter_working(true);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.time_call(runs, index, host_queue, from);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (runs, index, number);
+    }
+
+    /// Diagnostics: the wait for one call. One the card has not finished
+    /// in 5 s is named with the lists it holds (a title waiting on it gives
+    /// up after about 30 s, and nothing said which lists were on the card),
+    /// then waited for as before.
+    #[cfg(feature = "diagnostics")]
+    fn wait_or_name(&self, runs: Runs<'_>, index: usize, number: u64, from: Instant) {
+        // SAFETY: our own event.
+        let early = unsafe { WaitForSingleObject(self.event, 5000) };
+        if early != windows::Win32::Foundation::WAIT_TIMEOUT {
+            return;
+        }
+        let named = if timing() { &runs[index..=index] } else { runs };
+        tracing::warn!(
+            lists = named.len(),
+            submission = number,
+            "host submission: not finished after 5 s; its lists follow"
+        );
+        for (n, run) in named.iter().enumerate() {
+            let pipelines = run.pipelines.lock().unwrap_or_else(poisoned_too).clone();
+            let commands = run.notes.lock().unwrap_or_else(poisoned_too);
+            tracing::warn!(
+                "  unfinished list {n}: {} commands, pipelines {pipelines:?}",
+                commands.len()
+            );
+            // Every command: the card may have stopped in the list's
+            // first, as vkd3d-proton's breadcrumbs showed.
+            for command in commands.iter().take(400) {
+                let text: String = command.0.chars().take(6000).collect();
+                tracing::warn!("  unfinished list {n} command: {text}");
+            }
+        }
+        wait_long(self.event, "one submission of host lists");
+        tracing::warn!(
+            ms = from.elapsed().as_millis(),
+            submission = number,
+            "host submission: finished after all"
+        );
+    }
+
+    /// Diagnostics with timing on: each call is one run (the compare of
+    /// copies in the card's memory goes with the last), and each command's
+    /// time on the card goes to the sums by pipeline; a slow call is
+    /// logged with its slowest commands, whatever the number of lists in
+    /// it (single-list calls such as the gameplay frame's two 50 ms lists
+    /// used to go unreported).
+    #[cfg(feature = "diagnostics")]
+    fn time_call(&self, runs: Runs<'_>, index: usize, host_queue: usize, from: Instant) {
+        use crate::copystat::{C, add};
+        if !timing() {
+            return;
+        }
+        // SAFETY: a plain query.
+        let frequency = unsafe { self.queues[host_queue].GetTimestampFrequency() }.unwrap_or(1);
+        let run = runs[index];
+        let mut card_ms = 0.0;
+        for (ms, op) in run.slowest(frequency, usize::MAX) {
+            card_ms += ms;
+            crate::copystat::command_took(&op, ms);
+        }
+        // What the wait took beyond the timed commands.
+        let beyond = (from.elapsed().as_secs_f64() * 1e3 - card_ms).max(0.0);
+        add(C::TimedGroups, 1);
+        let place = if index == 0 {
+            C::TimedOutsideFirstUs
+        } else {
+            C::TimedOutsideUs
+        };
+        add(place, (beyond * 1e3) as u64);
+        let commands = run.notes.lock().unwrap_or_else(poisoned_too).len();
+        let untimed = commands.saturating_sub(TIMESTAMP_SLOTS as usize - 1) as u64;
+        add(C::UntimedCommands, untimed);
+        if from.elapsed() > Duration::from_millis(50) {
+            // SAFETY: a plain query.
+            let frequency = unsafe { self.queues[host_queue].GetTimestampFrequency() }.unwrap_or(1);
+            let commands = run.notes.lock().unwrap_or_else(poisoned_too).len();
+            tracing::debug!(
+                ms = from.elapsed().as_millis(),
+                commands,
+                "host lists: a slow one (timing run)"
+            );
+            for (took, command) in run.slowest(frequency, 6) {
+                tracing::debug!("  slow list command, {took:.1} ms: {command}");
+            }
+        }
+    }
+
+    /// Diagnostics: submissions that sent shader writes back, and those
+    /// with nothing for the title at all (no range of shader writes, no
+    /// value written at the end), whose wait was only for order.
+    #[cfg(feature = "diagnostics")]
+    fn count_back(&self, runs: Runs<'_>, back: &[Declared], on_card: Duration) {
+        use crate::copystat::{C, add};
+        if !back.is_empty() {
+            add(C::BackSubmissions, 1);
+        }
+        if back.is_empty() && runs.iter().all(|run| run.deferred().writes.is_empty()) {
+            add(C::NothingBack, 1);
+            add(C::NothingBackUs, on_card.as_micros() as u64);
+        }
+    }
+
+    /// The device was removed during a submission that was waited for.
+    /// Flights sent ahead had landed before it was sent, so the card stood
+    /// in one of its lists: each is named with its pipelines, then the
+    /// layer fails with the removal data.
+    fn fail_removed(&self, runs: Runs<'_>) -> ! {
+        let lists = runs.len();
+        for (at, run) in runs.iter().enumerate() {
+            let pipelines: Vec<String> = {
+                let used = run.pipelines.lock().unwrap_or_else(poisoned_too);
+                used.iter().map(|name| name.to_string()).collect()
+            };
+            tracing::error!(
+                "the submission at the removal, list {at} of {lists}: pipelines {pipelines:?}"
+            );
+        }
+        end_on_gpu_failure(format_args!(
+            "host GPU device removed after a submission of {lists} lists{}{}",
+            self.removal_data(runs),
+            last_notes(runs)
+        ))
+    }
+}

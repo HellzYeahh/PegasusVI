@@ -69,10 +69,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
-    // Validator 1.6 writes one name per element in element order, repeats
-    // included, except that system values share theirs (it keys names by
-    // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // Validator 1.6 emits semantic strings in element order (deduplicating only
+    // system-value names) and orders signature rows by `(register, start_col)`
+    // with unallocated rows placed at the end.
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,7 +89,14 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by(|&lhs, &rhs| {
+        let a = &elements[lhs];
+        let b = &elements[rhs];
+        a.row
+            .unwrap_or(u32::MAX)
+            .cmp(&b.row.unwrap_or(u32::MAX))
+            .then_with(|| a.col.cmp(&b.col))
+    });
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -328,54 +334,110 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Standard RFC 1321 MD5 sine constants: `floor(|sin(i + 1)| * 2^32)`.
-const MD5_K: [u32; 64] = [
-    0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
-    0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
-    0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
-    0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
-    0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
-    0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
-    0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
-    0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
-    0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
-    0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
-    0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
-    0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
-    0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
-    0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-    0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
-    0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+/// Per-round schedule `(message_word_idx, sine_table_word, rotate_bits)` for RFC 1321 MD5.
+const MD5_ROUND_1: [(usize, u32, u32); 16] = [
+    (0, 0xd76aa478, 7),
+    (1, 0xe8c7b756, 12),
+    (2, 0x242070db, 17),
+    (3, 0xc1bdceee, 22),
+    (4, 0xf57c0faf, 7),
+    (5, 0x4787c62a, 12),
+    (6, 0xa8304613, 17),
+    (7, 0xfd469501, 22),
+    (8, 0x698098d8, 7),
+    (9, 0x8b44f7af, 12),
+    (10, 0xffff5bb1, 17),
+    (11, 0x895cd7be, 22),
+    (12, 0x6b901122, 7),
+    (13, 0xfd987193, 12),
+    (14, 0xa679438e, 17),
+    (15, 0x49b40821, 22),
+];
+const MD5_ROUND_2: [(usize, u32, u32); 16] = [
+    (1, 0xf61e2562, 5),
+    (6, 0xc040b340, 9),
+    (11, 0x265e5a51, 14),
+    (0, 0xe9b6c7aa, 20),
+    (5, 0xd62f105d, 5),
+    (10, 0x02441453, 9),
+    (15, 0xd8a1e681, 14),
+    (4, 0xe7d3fbc8, 20),
+    (9, 0x21e1cde6, 5),
+    (14, 0xc33707d6, 9),
+    (3, 0xf4d50d87, 14),
+    (8, 0x455a14ed, 20),
+    (13, 0xa9e3e905, 5),
+    (2, 0xfcefa3f8, 9),
+    (7, 0x676f02d9, 14),
+    (12, 0x8d2a4c8a, 20),
+];
+const MD5_ROUND_3: [(usize, u32, u32); 16] = [
+    (5, 0xfffa3942, 4),
+    (8, 0x8771f681, 11),
+    (11, 0x6d9d6122, 16),
+    (14, 0xfde5380c, 23),
+    (1, 0xa4beea44, 4),
+    (4, 0x4bdecfa9, 11),
+    (7, 0xf6bb4b60, 16),
+    (10, 0xbebfbc70, 23),
+    (13, 0x289b7ec6, 4),
+    (0, 0xeaa127fa, 11),
+    (3, 0xd4ef3085, 16),
+    (6, 0x04881d05, 23),
+    (9, 0xd9d4d039, 4),
+    (12, 0xe6db99e5, 11),
+    (15, 0x1fa27cf8, 16),
+    (2, 0xc4ac5665, 23),
+];
+const MD5_ROUND_4: [(usize, u32, u32); 16] = [
+    (0, 0xf4292244, 6),
+    (7, 0x432aff97, 10),
+    (14, 0xab9423a7, 15),
+    (5, 0xfc93a039, 21),
+    (12, 0x655b59c3, 6),
+    (3, 0x8f0ccc92, 10),
+    (10, 0xffeff47d, 15),
+    (1, 0x85845dd1, 21),
+    (8, 0x6fa87e4f, 6),
+    (15, 0xfe2ce6e0, 10),
+    (6, 0xa3014314, 15),
+    (13, 0x4e0811a1, 21),
+    (4, 0xf7537e82, 6),
+    (11, 0xbd3af235, 10),
+    (2, 0x2ad7d2bb, 15),
+    (9, 0xeb86d391, 21),
 ];
 
-/// The container hash D3D12 checks: MD5 whose last block carries the bit
-/// count first and `2 × bytes + 1` last instead of standard padding.
+/// Computes the DXBC container digest checked by D3D12: RFC 1321 MD5 with DXBC's
+/// custom tail framing (bit length in word 0 and `(len << 1) | 1` in word 15).
 pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
-    let len = data.len();
-    let left = len % 64;
-    let mut tail = [0u8; 128];
-    let tail_len = if left < 56 {
-        tail[..4].copy_from_slice(&((len as u32) << 3).to_le_bytes());
-        tail[4..4 + left].copy_from_slice(&data[len - left..]);
-        tail[4 + left] = 0x80;
-        tail[60..64].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
-        64
-    } else {
-        tail[..left].copy_from_slice(&data[len - left..]);
-        tail[left] = 0x80;
-        tail[64..68].copy_from_slice(&((len as u32) << 3).to_le_bytes());
-        tail[124..128].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
-        128
-    };
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in data[..len - left]
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .chain(tail[..tail_len].as_chunks::<64>().0)
-    {
-        md5_block(&mut state, block);
+    let (full_blocks, rem) = data.as_chunks::<64>();
+    for blk in full_blocks {
+        compress_dxbc_block(&mut state, blk);
     }
+
+    let bit_len_le = ((data.len() as u32) << 3).to_le_bytes();
+    let tag_le = (((data.len() as u32) << 1) | 1).to_le_bytes();
+    if rem.len() < 56 {
+        let mut final_blk = [0u8; 64];
+        final_blk[0..4].copy_from_slice(&bit_len_le);
+        final_blk[4..4 + rem.len()].copy_from_slice(rem);
+        final_blk[4 + rem.len()] = 0x80;
+        final_blk[60..64].copy_from_slice(&tag_le);
+        compress_dxbc_block(&mut state, &final_blk);
+    } else {
+        let mut penult_blk = [0u8; 64];
+        penult_blk[..rem.len()].copy_from_slice(rem);
+        penult_blk[rem.len()] = 0x80;
+        compress_dxbc_block(&mut state, &penult_blk);
+
+        let mut final_blk = [0u8; 64];
+        final_blk[0..4].copy_from_slice(&bit_len_le);
+        final_blk[60..64].copy_from_slice(&tag_le);
+        compress_dxbc_block(&mut state, &final_blk);
+    }
+
     let mut out = [0; 16];
     for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         o.copy_from_slice(&s.to_le_bytes());
@@ -384,161 +446,174 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
 }
 
 #[inline]
-fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
-    const S0: [u32; 4] = [7, 12, 17, 22];
-    const S1: [u32; 4] = [5, 9, 14, 20];
-    const S2: [u32; 4] = [4, 11, 16, 23];
-    const S3: [u32; 4] = [6, 10, 15, 21];
+fn md5_mix(a: u32, b: u32, aux: u32, word: u32, k: u32, shift: u32) -> u32 {
+    b.wrapping_add(
+        a.wrapping_add(aux)
+            .wrapping_add(k)
+            .wrapping_add(word)
+            .rotate_left(shift),
+    )
+}
 
-    let mut x = [0u32; 16];
-    for (dst, chunk) in x.iter_mut().zip(block.as_chunks::<4>().0) {
-        *dst = u32::from_le_bytes(*chunk);
-    }
-    let [mut a, mut b, mut c, mut d] = *state;
+#[inline]
+fn compress_dxbc_block(acc: &mut [u32; 4], raw: &[u8; 64]) {
+    let words: [u32; 16] = std::array::from_fn(|idx| {
+        let off = idx * 4;
+        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+    });
+    let [mut a, mut b, mut c, mut d] = *acc;
 
-    for i in 0..16 {
-        let f = (b & c) | (!b & d);
-        let r = a
-            .wrapping_add(f)
-            .wrapping_add(MD5_K[i])
-            .wrapping_add(x[i])
-            .rotate_left(S0[i & 3]);
-        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    for &(w, k, s) in &MD5_ROUND_1 {
+        let next_b = md5_mix(a, b, d ^ (b & (c ^ d)), words[w], k, s);
+        a = d;
+        d = c;
+        c = b;
+        b = next_b;
     }
-    for i in 16..32 {
-        let f = (d & b) | (!d & c);
-        let g = (5 * i + 1) & 15;
-        let r = a
-            .wrapping_add(f)
-            .wrapping_add(MD5_K[i])
-            .wrapping_add(x[g])
-            .rotate_left(S1[i & 3]);
-        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    for &(w, k, s) in &MD5_ROUND_2 {
+        let next_b = md5_mix(a, b, c ^ (d & (b ^ c)), words[w], k, s);
+        a = d;
+        d = c;
+        c = b;
+        b = next_b;
     }
-    for i in 32..48 {
-        let f = b ^ c ^ d;
-        let g = (3 * i + 5) & 15;
-        let r = a
-            .wrapping_add(f)
-            .wrapping_add(MD5_K[i])
-            .wrapping_add(x[g])
-            .rotate_left(S2[i & 3]);
-        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    for &(w, k, s) in &MD5_ROUND_3 {
+        let next_b = md5_mix(a, b, b ^ c ^ d, words[w], k, s);
+        a = d;
+        d = c;
+        c = b;
+        b = next_b;
     }
-    for i in 48..64 {
-        let f = c ^ (b | !d);
-        let g = (7 * i) & 15;
-        let r = a
-            .wrapping_add(f)
-            .wrapping_add(MD5_K[i])
-            .wrapping_add(x[g])
-            .rotate_left(S3[i & 3]);
-        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    for &(w, k, s) in &MD5_ROUND_4 {
+        let next_b = md5_mix(a, b, c ^ (b | !d), words[w], k, s);
+        a = d;
+        d = c;
+        c = b;
+        b = next_b;
     }
 
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
+    acc[0] = acc[0].wrapping_add(a);
+    acc[1] = acc[1].wrapping_add(b);
+    acc[2] = acc[2].wrapping_add(c);
+    acc[3] = acc[3].wrapping_add(d);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
-    fn hash_reference(data: &[u8]) -> [u8; 16] {
-        const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-        let len = data.len();
-        let left = len % 64;
-        let mut tail = Vec::with_capacity(128);
-        if left < 56 {
-            tail.extend(((len as u32) << 3).to_le_bytes());
-            tail.extend(&data[len - left..]);
-            tail.push(0x80);
-            tail.resize(60, 0);
+    /// Independent textbook DXBC-MD5 oracle computing `T[i]` dynamically via `sin()`.
+    fn dxbc_md5_oracle(input: &[u8]) -> [u8; 16] {
+        const SHIFTS: [[u32; 4]; 4] = [
+            [7, 12, 17, 22],
+            [5, 9, 14, 20],
+            [4, 11, 16, 23],
+            [6, 10, 15, 21],
+        ];
+        let total = input.len();
+        let rem_len = total & 63;
+        let mut padded = Vec::with_capacity(total + 128);
+        padded.extend_from_slice(&input[..total - rem_len]);
+        if rem_len < 56 {
+            padded.extend_from_slice(&((total as u32) << 3).to_le_bytes());
+            padded.extend_from_slice(&input[total - rem_len..]);
+            padded.push(0x80);
+            padded.resize((total - rem_len) + 60, 0);
         } else {
-            tail.extend(&data[len - left..]);
-            tail.push(0x80);
-            tail.resize(64, 0);
-            tail.extend(((len as u32) << 3).to_le_bytes());
-            tail.resize(124, 0);
+            padded.extend_from_slice(&input[total - rem_len..]);
+            padded.push(0x80);
+            padded.resize((total - rem_len) + 64, 0);
+            padded.extend_from_slice(&((total as u32) << 3).to_le_bytes());
+            padded.resize((total - rem_len) + 124, 0);
         }
-        tail.extend(((len as u32) << 1 | 1).to_le_bytes());
-        let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-        for block in data[..len - left]
-            .as_chunks::<64>()
-            .0
-            .iter()
-            .chain(tail.as_chunks::<64>().0)
-        {
-            let x: Vec<u32> = block.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-            let [mut a, mut b, mut c, mut d] = state;
-            for i in 0..64 {
-                let (f, g) = match i / 16 {
-                    0 => ((b & c) | (!b & d), i),
-                    1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                    _ => (c ^ (b | !d), (7 * i) % 16),
+        padded.extend_from_slice(&(((total as u32) << 1) | 1).to_le_bytes());
+
+        let mut h = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for blk in padded.chunks_exact(64) {
+            let m: [u32; 16] = std::array::from_fn(|j| {
+                u32::from_le_bytes(blk[j * 4..j * 4 + 4].try_into().unwrap())
+            });
+            let [mut a, mut b, mut c, mut d] = h;
+            for step in 0..64usize {
+                let phase = step >> 4;
+                let (func, idx) = match phase {
+                    0 => ((b & c) | (!b & d), step),
+                    1 => ((d & b) | (!d & c), (5 * step + 1) & 15),
+                    2 => (b ^ c ^ d, (3 * step + 5) & 15),
+                    _ => (c ^ (b | !d), (7 * step) & 15),
                 };
-                let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-                let rotated = a
-                    .wrapping_add(f)
-                    .wrapping_add(k)
-                    .wrapping_add(x[g])
-                    .rotate_left(S[(i / 16) * 4 + i % 4]);
-                (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+                let t_val = (((step + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
+                let rot = SHIFTS[phase][step & 3];
+                let sum = a
+                    .wrapping_add(func)
+                    .wrapping_add(t_val)
+                    .wrapping_add(m[idx])
+                    .rotate_left(rot);
+                a = d;
+                d = c;
+                c = b;
+                b = b.wrapping_add(sum);
             }
-            for (s, v) in state.iter_mut().zip([a, b, c, d]) {
-                *s = s.wrapping_add(v);
-            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
         }
-        let mut out = [0; 16];
-        for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-            o.copy_from_slice(&s.to_le_bytes());
+        let mut digest = [0u8; 16];
+        for (idx, word) in h.into_iter().enumerate() {
+            digest[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
-        out
+        digest
     }
 
     #[test]
-    fn md5_constants_and_container_hash_are_bit_exact() {
-        for (i, &k) in MD5_K.iter().enumerate() {
-            let expected = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-            assert_eq!(k, expected, "MD5_K[{i}] mismatch");
+    fn md5_tables_and_the_container_digest_hold_known_values() {
+        let all_rounds = [MD5_ROUND_1, MD5_ROUND_2, MD5_ROUND_3, MD5_ROUND_4];
+        for (phase, table) in all_rounds.iter().enumerate() {
+            for (slot, &(_, k_const, _)) in table.iter().enumerate() {
+                let step = phase * 16 + slot;
+                let oracle_k = (((step + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
+                assert_eq!(k_const, oracle_k, "sine constant mismatch at step {step}");
+            }
         }
-        // Exhaustively verify every tail-padding boundary (0..=200) plus a large blob.
-        let buf: Vec<u8> = (0..4096usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
-        for len in (0..=200).chain([511, 512, 1023, 1024, 4096]) {
-            assert_eq!(hash(&buf[..len]), hash_reference(&buf[..len]), "mismatch at len={len}");
+        let sample: Vec<u8> = (0..4096usize)
+            .map(|idx| ((idx.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        for size in (0..=200).chain([511, 512, 1023, 1024, 4096]) {
+            assert_eq!(
+                hash(&sample[..size]),
+                dxbc_md5_oracle(&sample[..size]),
+                "DXBC digest divergence at byte length {size}",
+            );
         }
     }
 
     #[test]
     #[ignore = "benchmark"]
-    fn benchmark_container_md5_hash() {
+    fn time_the_container_digest() {
         use std::time::Instant;
-        let payload: Vec<u8> = (0..(512 << 10)).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
-        let iters = 100usize;
+        let data: Vec<u8> = (0..(512 * 1024usize))
+            .map(|idx| ((idx.wrapping_mul(73).wrapping_add(11)) & 0xff) as u8)
+            .collect();
+        let rounds = 100usize;
 
-        let t0 = Instant::now();
-        let mut ref_digest = [0u8; 16];
-        for _ in 0..iters {
-            ref_digest = hash_reference(&payload);
+        let start_oracle = Instant::now();
+        let mut oracle_out = [0u8; 16];
+        for _pass in 0..rounds {
+            oracle_out = dxbc_md5_oracle(&data);
         }
-        let old_dt = t0.elapsed();
+        let oracle_ms = start_oracle.elapsed().as_secs_f64() * 1e3;
 
-        let t1 = Instant::now();
-        let mut new_digest = [0u8; 16];
-        for _ in 0..iters {
-            new_digest = hash(&payload);
+        let start_fast = Instant::now();
+        let mut fast_out = [0u8; 16];
+        for _pass in 0..rounds {
+            fast_out = hash(&data);
         }
-        let new_dt = t1.elapsed();
-        assert_eq!(ref_digest, new_digest);
+        let fast_ms = start_fast.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(oracle_out, fast_out);
         eprintln!(
-            "container::hash ({iters} x 512 KiB): old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
-            old_dt.as_secs_f64() * 1e3,
-            new_dt.as_secs_f64() * 1e3,
-            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+            "dxbc hash ({rounds} x 512 KiB): oracle={oracle_ms:.2} ms, fast={fast_ms:.2} ms ({:.2}x)",
+            oracle_ms / fast_ms.max(f64::EPSILON),
         );
     }
 }

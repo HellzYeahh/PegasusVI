@@ -35,13 +35,12 @@ const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
 
-/// The tables larp ships with (see [`Tables::parse`]).
-const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
+/// Built-in Xbox BCPack frequency, rank, and dictionary tables bundled with PegasusVI.
+const EMBEDDED_TABLES: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
-/// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// Fingerprint of the decoder logic and bundled tables used to invalidate
+/// cached unpacked streams when either implementation or table data changes.
+pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), EMBEDDED_TABLES];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -128,25 +127,25 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables larp ships with.
+    /// Parses the embedded PegasusVI BCPack lookup tables.
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(BUILTIN)
+        Self::parse(EMBEDDED_TABLES)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
-    /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
-    /// Little-endian, no padding. Every model must tile 65536.
+    /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (mode + 12 u16
+    /// endpoints + mode + 16 i16 indices), and BC7 (control + 24 u16 + 2 width
+    /// bytes + 32 i16 indices), little-endian packed; each model totals 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
-        Tables::parse_with(bytes, old_bc7_reading())
+        Self::parse_with(bytes, old_bc7_reading())
     }
 
-    /// [`Tables::parse`], with the BC7 dictionary's indices read as before
-    /// the fix when `old_bc7` is set (see [`old_bc7_reading`]).
-    pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
+    /// Parses raw BCPack table bytes, optionally using the legacy pre-alignment
+    /// BC7 dictionary index offset when `legacy_bc7_offset` is enabled.
+    pub fn parse_with(bytes: &[u8], legacy_bc7_offset: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -237,22 +236,20 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // The 32 index slots follow the widths. The first word holds
-                // the widths again in all entries but the first, yet the
-                // console's decoder (GDK BCPack.dll, compared byte for byte on
-                // the title's streams) takes it as pixel 0's index: read the
-                // old way, the stored indices land one pixel early and BC7
-                // blocks built from the dictionary come out wrong. The last
-                // word spills into set 1, which no entry uses (0 bits).
-                if old_bc7 {
-                    // The reading before the fix: skip the word, 31 indices.
-                    r.u16();
-                    for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
+                // Console hardware / GDK BCPack reads all 32 i16 index slots directly
+                // after the two width bytes (the first word repeats the packed widths
+                // for entries > 0 and occupies index slot 0; the 32nd word lands at
+                // set 1 slot 0 which is unused). Setting `legacy_bc7_offset` skips that
+                // leading word and populates only 31 slots for A/B diagnostics.
+                let flat_indices = ix.ix.as_flattened_mut();
+                if legacy_bc7_offset {
+                    let _skipped = r.u16();
+                    for slot in &mut flat_indices[..31] {
+                        *slot = r.u16() as i16;
                     }
                 } else {
-                    for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
+                    for slot in flat_indices {
+                        *slot = r.u16() as i16;
                     }
                 }
                 (ep, ix)
@@ -279,17 +276,34 @@ impl Tables {
     }
 }
 
-/// `PEGASUS_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
-/// fix (skip the word after the widths, 31 indices), for an A/B. Off by
-/// default: that reading differs from the console's decoder.
-pub fn old_bc7_reading() -> bool {
-    std::env::var_os("PEGASUS_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+/// Checks `PEGASUS_BCPACK_OLD_BC7=1` to enable the legacy 31-index BC7
+/// dictionary layout for A/B testing (disabled by default to match hardware).
+pub fn legacy_bc7_mode() -> bool {
+    const ENV_KEY: &str = "PEGASUS_BCPACK_OLD_BC7";
+    std::env::var_os(ENV_KEY).is_some_and(|raw| raw.to_string_lossy().trim() == "1")
 }
 
-const MAX_RETAINED_RECORDS: usize = 8 << 20;
+pub use legacy_bc7_mode as old_bc7_reading;
+
+/// Upper bound on per-thread scratch capacity retained between decode calls.
+const SCRATCH_RETAIN_CAP: usize = 8 * 1024 * 1024;
 
 thread_local! {
-    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LANE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_lane_scratch<R>(needed_bytes: usize, work: impl FnOnce(&mut [u8]) -> R) -> R {
+    LANE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.truncate(0);
+        scratch.resize(needed_bytes, 0);
+        let result = work(&mut scratch);
+        if scratch.capacity() > SCRATCH_RETAIN_CAP {
+            scratch.truncate(0);
+            scratch.shrink_to(SCRATCH_RETAIN_CAP);
+        }
+        result
+    })
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -314,30 +328,20 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    RECORDS.with(|scratch| {
-        let mut records = scratch.borrow_mut();
-        records.clear();
-        records.resize(blocks * stride, 0);
-        let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-            let records = records.chunks_exact(stride);
-            let out = dst.chunks_exact_mut(block);
-            let t = tables;
-            match bc {
-                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-                6 => bc6(records, out, &t.bc6),
-                _ => bc7(records, out, t),
-            }
-        })();
-        if records.capacity() > MAX_RETAINED_RECORDS {
-            records.clear();
-            records.shrink_to(MAX_RETAINED_RECORDS);
+    with_lane_scratch(blocks * stride, |scratch_bytes| {
+        let mut next = src.iter().copied();
+        lanes(tables, widths, per, blocks, |_| next.next(), scratch_bytes)?;
+        let records = scratch_bytes.chunks_exact(stride);
+        let out = dst.chunks_exact_mut(block);
+        let t = tables;
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6(records, out, &t.bc6),
+            _ => bc7(records, out, t),
         }
-        res
     })
 }
 
@@ -1216,36 +1220,40 @@ fn bc6<'a>(
 mod tests {
     use super::*;
 
-    /// The BC7 dictionary as the console's decoder reads it: the word after
-    /// the widths is pixel 0's index (the widths again in all entries but the
-    /// first), so set 1 holds only the spilled 32nd word. The old reading
-    /// (`PEGASUS_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
     #[test]
-    fn bc7_dictionary_indices_line_up() {
-        let (new, old) = (
-            Tables::parse_with(BUILTIN, false).unwrap(),
-            Tables::parse_with(BUILTIN, true).unwrap(),
-        );
-        for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
-            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
-            if k > 0 {
-                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
-                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+    fn bc7_dictionary_matches_hardware_and_legacy_offset_shift() {
+        let hw = Tables::parse_with(EMBEDDED_TABLES, false).unwrap();
+        let legacy = Tables::parse_with(EMBEDDED_TABLES, true).unwrap();
+        for (idx, ((_, hw_ix), (_, leg_ix))) in hw.bc7.iter().zip(legacy.bc7.iter()).enumerate() {
+            assert!(
+                hw_ix.bits[1] != 0 || hw_ix.ix[1][1..] == [0; 15],
+                "bc7 dict entry {idx} set1 tail unexpectedly populated"
+            );
+            if idx != 0 {
+                let packed_widths = i16::from(hw_ix.bits[0]) | (i16::from(hw_ix.bits[1]) << 8);
+                assert_eq!(
+                    hw_ix.ix[0][0], packed_widths,
+                    "bc7 dict entry {idx} leading word"
+                );
             }
-            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+            assert_eq!(
+                hw_ix.ix.as_flattened()[1..32],
+                leg_ix.ix.as_flattened()[0..31],
+                "bc7 dict entry {idx} index shift mismatch"
+            );
         }
     }
 
     #[test]
-    fn decode_reuses_thread_local_scratch() {
-        let tables = Tables::parse_with(BUILTIN, false).unwrap();
-        let src = [0u8; 4096];
-        let mut dst = vec![0u8; 16 * 16];
-        let _ = decode(7, &src, &mut dst, &tables);
-        let cap_first = RECORDS.with(|s| s.borrow().capacity());
-        assert!(cap_first >= 16 * 32);
-        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
-        let cap_second = RECORDS.with(|s| s.borrow().capacity());
-        assert_eq!(cap_second, cap_first);
+    fn lane_scratch_pool_retains_allocation_across_decodes() {
+        let parsed = Tables::parse_with(EMBEDDED_TABLES, false).unwrap();
+        let zeros = [0u8; 4096];
+        let mut out_buf = vec![0u8; 256];
+        let _ = decode(7, &zeros, &mut out_buf, &parsed);
+        let initial_cap = LANE_SCRATCH.with(|cell| cell.borrow().capacity());
+        assert!(initial_cap >= 512);
+        let _ = decode(1, &zeros, &mut out_buf[..64], &parsed);
+        let reused_cap = LANE_SCRATCH.with(|cell| cell.borrow().capacity());
+        assert_eq!(reused_cap, initial_cap);
     }
 }

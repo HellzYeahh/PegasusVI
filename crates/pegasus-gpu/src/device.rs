@@ -136,15 +136,22 @@ pub extern "system" fn create(
     }
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
-    tracing::info!(version = format_args!("{version:#x}"), "device: D3D12.X device made");
+    tracing::info!(
+        iface_version = format_args!("{version:#x}"),
+        "D3D12.X device created"
+    );
     if version != CHECKED_VERSION {
         tracing::warn!(
-            version = format_args!("{version:#x}"),
-            "device: its layouts were checked against version {CHECKED_VERSION:#x} only"
+            iface_version = format_args!("{version:#x}"),
+            expected = format_args!("{CHECKED_VERSION:#x}"),
+            "D3D12.X device version differs from verified layout version"
         );
     }
     if !is_device(iid) {
-        tracing::warn!(iid = %guid_text(iid), "device: asked for as an unknown interface; refused");
+        tracing::warn!(
+            requested_iid = %guid_text(iid),
+            "rejecting unsupported D3D12.X device interface"
+        );
         return E_NOINTERFACE;
     }
     if out.is_null() {
@@ -206,7 +213,7 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
         flags = config.flags,
         page_table_pages = config.page_table_pages,
         preserved_bytes = config.preserved_bytes,
-        "device: the title's graphics virtual memory configuration"
+        "received console virtual memory parameters"
     );
     (config.lowest, config.highest) = user_space();
     S_OK
@@ -275,7 +282,11 @@ extern "system" fn check_feature_support(
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
         _ => {
-            tracing::warn!(feature, size, "device: a feature query not implemented; refused");
+            tracing::warn!(
+                query_id = feature,
+                buffer_bytes = size,
+                "unsupported D3D12.X CheckFeatureSupport query"
+            );
             return E_NOTIMPL;
         }
     };
@@ -341,19 +352,18 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`): the title's fast path into its
-/// precompiled pipeline library, tried in one burst at the shader load.
-/// Both fail here with `out` null, and for each pipeline the title falls
-/// back to a creation method the layer implements.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+/// Stubs for precompiled pipeline-library lookup vtable slots (0x1c8 and 0x218).
+/// Returning `E_NOTIMPL` with a null output pointer directs the title to its standard
+/// pipeline-creation fallback paths.
+extern "system" fn library_pso_lookup_stub<const VTABLE_OFFSET: usize>(
     _: This,
-    _desc: *const u8,
+    _payload: *const u8,
     _iid: *const Iid,
-    out: *mut This,
+    out_pso: *mut This,
 ) -> HRESULT {
-    if !out.is_null() {
-        // SAFETY: the title's out pointer (a local of its own).
-        unsafe { *out = std::ptr::null() };
+    if !out_pso.is_null() {
+        // SAFETY: caller supplies a stack-allocated output slot for the pipeline pointer.
+        unsafe { *out_pso = std::ptr::null() };
     }
     E_NOTIMPL
 }
@@ -394,17 +404,16 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = library_pso_lookup_stub::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = library_pso_lookup_stub::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
     f[73] = list::create_list_x as *const (); // 0x248
-    // 0x250 `RegisterPagePoolX` and 0x258 its unregistering: the title's
-    // streaming pager calls them, and it does not run (`crate::pager`); a
-    // call is said by the slot's report.
+    // Slots 0x250/0x258 (RegisterPagePoolX / UnregisterPagePoolX) remain intentionally
+    // unhooked because host streaming runs outside the console pager (`crate::pager`).
     // CreateCommittedResourceX: its description is PC's plus DCC options,
     // which we have no use for (the AMD upscaler's, on Series S).
     f[76] = resource::create_committed as *const (); // 0x260

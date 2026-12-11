@@ -1,482 +1,640 @@
-//! Counts of input's way through the layer, two debug lines per report
-//! (`pegasus_gpu::on_every_report`): the title's reading calls per
-//! device and frame, what the gamepad readings it got were (age, how far
-//! behind the newest), the poll thread's interval and its host calls, the
-//! title's rumble calls, and the time from a change of pad state, as the
-//! poll thread reads it, to the title's first read of it and to the
-//! presents after.
+//! Input pipeline diagnostics and end-to-end latency telemetry.
 //!
-//! The title reads each pad device's
-//! current reading once per input update and walks no pad history, so a
-//! pad reading's age is the time since the pad last changed: it measures
-//! staleness only while the pad moves. The time since the poll thread last
-//! finished (`since poll`) is how old the host state behind any current
-//! reading is.
+//! Collects per-reporting-window statistics for `gameinput.dll` (reading call
+//! rates, reading freshness, poll-thread timing, XInput/rumble durations,
+//! input-change-to-present latency, and cross-device echo detection) and emits
+//! structured `tracing::debug!` summaries on `pegasus_gpu::on_every_report`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use super::{DEVICES, PADS, PadState, now};
+use super::{DEVICES, PADS, PadState};
 
-/// Samples kept per measure and report (the rest are only counted).
-const CAP: usize = 1 << 14;
-/// Changes followed to their pickup and presents, per device not yet read
-/// by the title (a device the title does not read must not push out
-/// another's).
-const UNREAD: usize = 128;
-/// States kept per pad device for matching another pad's (`trails`).
-const KEPT: usize = 128;
-/// How far back another pad's state is matched (microseconds).
-const TRAIL_WINDOW_US: u64 = 10_000_000;
-/// Pad devices: host slots and the keyboard's stand-in.
-const PAD_DEVICES: usize = PADS + 1;
+const RESERVOIR_LIMIT: usize = 16_384;
+const MAX_UNREAD_PER_PAD: usize = 128;
+const RECENT_ACTIVE_CAP: usize = 128;
+const ECHO_WINDOW_US: u64 = 10_000_000;
+const PAD_SLOT_COUNT: usize = PADS + 1;
+const QUERY_OP_COUNT: usize = 4;
+const ACTIVE_AXIS_THRESHOLD: f32 = 0.25;
+const MATCH_AXIS_EPSILON: f32 = 0.03;
 
-/// Values (microseconds or counts) since the last report.
-#[derive(Default)]
-struct Samples {
-    values: Vec<u32>,
-    count: u64,
-    worst: u64,
+/// `IGameInput` reading query operations tracked per device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueryOp {
+    Current,
+    Next,
+    Previous,
+    Temporal,
 }
 
-impl Samples {
-    fn add(&mut self, value: u64) {
-        self.count += 1;
-        self.worst = self.worst.max(value);
-        if self.values.len() < CAP {
-            self.values.push(value.min(u64::from(u32::MAX)) as u32);
+impl QueryOp {
+    const ALL: [Self; QUERY_OP_COUNT] = [Self::Current, Self::Next, Self::Previous, Self::Temporal];
+
+    const fn slot_index(self) -> usize {
+        match self {
+            Self::Current => 0,
+            Self::Next => 1,
+            Self::Previous => 2,
+            Self::Temporal => 3,
         }
     }
 
-    fn add_duration(&mut self, d: Duration) {
-        self.add(d.as_micros() as u64);
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Next => "next",
+            Self::Previous => "previous",
+            Self::Temporal => "temporal",
+        }
+    }
+}
+
+#[derive(Default)]
+struct MetricReservoir {
+    samples: Vec<u32>,
+    total: u64,
+    peak: u64,
+}
+
+impl MetricReservoir {
+    fn push(&mut self, value: u64) {
+        self.total += 1;
+        if value > self.peak {
+            self.peak = value;
+        }
+        if self.samples.len() < RESERVOIR_LIMIT {
+            self.samples.push(value.min(u64::from(u32::MAX)) as u32);
+        }
     }
 
-    /// Count, median and worst, and empties it.
-    fn take(&mut self) -> (u64, u64, u64) {
-        let mut values = std::mem::take(&mut self.values);
-        let median = if values.is_empty() {
+    fn push_duration(&mut self, elapsed: Duration) {
+        self.push(elapsed.as_micros() as u64);
+    }
+
+    fn sample_count(&self) -> u64 {
+        self.total
+    }
+
+    /// Consumes the reservoir and returns `(count, median, peak)`.
+    fn drain(&mut self) -> Option<(u64, u64, u64)> {
+        let count = std::mem::take(&mut self.total);
+        let peak = std::mem::take(&mut self.peak);
+        let mut buf = std::mem::take(&mut self.samples);
+        if count == 0 {
+            return None;
+        }
+        let median = if buf.is_empty() {
             0
         } else {
-            let mid = values.len() / 2;
-            *values.select_nth_unstable(mid).1 as u64
+            let mid = buf.len() / 2;
+            u64::from(*buf.select_nth_unstable(mid).1)
         };
-        let out = (self.count, median, self.worst);
-        self.count = 0;
-        self.worst = 0;
-        out
+        Some((count, median, peak))
     }
 
-    /// "median/worst ms" of microsecond samples, or "-" with none.
-    fn ms(&mut self) -> String {
-        match self.take() {
-            (0, ..) => "-".into(),
-            (_, median, worst) => format!("{:.1}/{:.1}", median as f64 / 1e3, worst as f64 / 1e3),
+    fn drain_ms_summary(&mut self) -> String {
+        match self.drain() {
+            None => "-".to_owned(),
+            Some((_, med, peak)) => {
+                format!("{:.1}/{:.1}", med as f64 / 1000.0, peak as f64 / 1000.0)
+            }
         }
     }
 
-    /// "median/worst" of plain counts, or "-" with none.
-    fn plain(&mut self) -> String {
-        match self.take() {
-            (0, ..) => "-".into(),
-            (_, median, worst) => format!("{median}/{worst}"),
+    fn drain_count_summary(&mut self) -> String {
+        match self.drain() {
+            None => "-".to_owned(),
+            Some((_, med, peak)) => format!("{med}/{peak}"),
         }
     }
 }
 
-/// The reading functions the title may call, by the table's order.
+#[derive(Clone, Copy, Default)]
+struct DeviceQueryWindow {
+    totals: [u64; QUERY_OP_COUNT],
+    active_frame: u64,
+    frame_burst: [u32; QUERY_OP_COUNT],
+    peak_burst: [u32; QUERY_OP_COUNT],
+    missing_readings: u64,
+    stale_references: u64,
+}
+
+impl DeviceQueryWindow {
+    fn record_op(&mut self, op: QueryOp, frame: u64) {
+        if self.active_frame != frame {
+            self.active_frame = frame;
+            self.frame_burst = [0; QUERY_OP_COUNT];
+        }
+        let idx = op.slot_index();
+        self.totals[idx] += 1;
+        self.frame_burst[idx] += 1;
+        if self.frame_burst[idx] > self.peak_burst[idx] {
+            self.peak_burst[idx] = self.frame_burst[idx];
+        }
+    }
+
+    fn has_activity(&self) -> bool {
+        self.totals.iter().any(|&n| n != 0)
+            || self.missing_readings != 0
+            || self.stale_references != 0
+    }
+
+    fn take_and_reset(&mut self) -> Self {
+        let snapshot = *self;
+        let keep_frame = self.active_frame;
+        *self = Self {
+            active_frame: keep_frame,
+            ..Self::default()
+        };
+        snapshot
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(super) enum Call {
-    Current = 0,
-    Next = 1,
-    Previous = 2,
-    Temporal = 3,
-}
-const CALLS: usize = 4;
-const CALL_NAMES: [&str; CALLS] = ["current", "next", "previous", "temporal"];
-
-/// One device's calls (slot `DEVICES`: calls naming no device).
-#[derive(Default, Clone, Copy)]
-struct Calls {
-    total: [u64; CALLS],
-    /// The frame the counts below are for.
-    frame: u64,
-    in_frame: [u32; CALLS],
-    /// The most in one frame.
-    most: [u32; CALLS],
-    /// Answers other than a reading: not found, reference too old.
-    not_found: u64,
-    too_old: u64,
+struct PickupMark {
+    at_us: u64,
+    presents_since: u32,
 }
 
-impl Calls {
-    fn count(&mut self, call: Call, frame: u64) {
-        if frame != self.frame {
-            self.frame = frame;
-            self.in_frame = [0; CALLS];
-        }
-        let i = call as usize;
-        self.total[i] += 1;
-        self.in_frame[i] += 1;
-        self.most[i] = self.most[i].max(self.in_frame[i]);
-    }
-}
-
-/// A change of a pad's state the poll thread read, followed to the title's
-/// first read of it (or of a newer one) and to the presents after.
-struct Change {
-    device: usize,
-    sequence: u64,
-    at: u64,
-    frame: u64,
-    /// Presents since the change.
-    presents: u32,
-    /// When the title first read it (or a newer reading): time, frame, and
-    /// the presents since.
-    picked: Option<(u64, u64, u32)>,
+struct PendingTransition {
+    pad_slot: usize,
+    seq: u64,
+    observed_us: u64,
+    observed_frame: u64,
+    presents_total: u32,
+    pickup: Option<PickupMark>,
 }
 
 #[derive(Default)]
-struct Stats {
-    calls: [Calls; DEVICES + 1],
-    timestamps: u64,
-    /// Gamepad readings handed out: now minus their timestamp, and how many
-    /// readings the device has had since.
-    age: Samples,
-    behind: Samples,
-    /// At each current gamepad reading handed out: time since the poll
-    /// thread last finished.
-    since_poll: Samples,
-    threads: Vec<ThreadId>,
-    /// The poll thread: start to start; its wait for the host lock; the
-    /// keyboard's query; XInputGetState on a connected slot, and on an
-    /// empty one.
-    interval: Samples,
-    poll_wait: Samples,
-    keys: Samples,
-    get_state: Samples,
-    get_state_empty: Samples,
-    /// Rumble: XInputSetState, and the title's wait for the host lock.
-    set_state: Samples,
-    rumble_wait: Samples,
-    rumbles: u64,
-    /// Changes: to the title's first read (time, frames begun), to the next
-    /// present (time, frames begun), from the first read to the first and
-    /// second present after it.
-    followed: VecDeque<Change>,
-    to_pickup: Samples,
-    to_pickup_frames: Samples,
-    to_present: Samples,
-    to_present_frames: Samples,
-    pickup_to_first: Samples,
-    pickup_to_second: Samples,
-    /// Pad readings made per pad device, and those no longer followed
-    /// because `UNREAD` newer ones of the device were not read yet; each one's recent active states
-    /// (a button held or a stick or trigger past a quarter) and when; for
-    /// each ordered pair, how long after one pad had a state the other
-    /// reached the same: two devices of one controller, one late.
-    made: [u64; PAD_DEVICES],
-    dropped: [u64; PAD_DEVICES],
-    recent: [VecDeque<(PadState, u64)>; PAD_DEVICES],
-    trails: [[Samples; PAD_DEVICES]; PAD_DEVICES],
-    last_poll_start: u64,
-    last_frame: u64,
+struct LatencyPipeline {
+    transitions: VecDeque<PendingTransition>,
+    created: [u64; PAD_SLOT_COUNT],
+    evicted: [u64; PAD_SLOT_COUNT],
+    change_to_pickup: MetricReservoir,
+    change_to_pickup_frames: MetricReservoir,
+    change_to_present: MetricReservoir,
+    change_to_present_frames: MetricReservoir,
+    pickup_to_first_present: MetricReservoir,
+    pickup_to_second_present: MetricReservoir,
 }
 
-static STATS: LazyLock<Mutex<Stats>> = LazyLock::new(Mutex::default);
-/// When the poll thread last finished reading the host, by `now`.
-static POLLED: AtomicU64 = AtomicU64::new(0);
-
-fn stats() -> MutexGuard<'static, Stats> {
-    STATS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn frame() -> u64 {
-    pegasus_gpu::frame::current()
-}
-
-/// A reading call of the title's on `device` (`None`: none named).
-pub(super) fn call(call: Call, device: Option<usize>) {
-    let frame = frame();
-    stats().calls[device.unwrap_or(DEVICES).min(DEVICES)].count(call, frame);
-}
-
-/// What a reading call answered instead of a reading.
-pub(super) fn failed(device: Option<usize>, too_old: bool) {
-    let mut s = stats();
-    let c = &mut s.calls[device.unwrap_or(DEVICES).min(DEVICES)];
-    if too_old {
-        c.too_old += 1;
-    } else {
-        c.not_found += 1;
+impl LatencyPipeline {
+    fn record_change(&mut self, pad_slot: usize, seq: u64, at_us: u64, frame: u64) {
+        self.created[pad_slot] += 1;
+        let unread_count = self
+            .transitions
+            .iter()
+            .filter(|t| t.pad_slot == pad_slot && t.pickup.is_none())
+            .count();
+        if unread_count >= MAX_UNREAD_PER_PAD
+            && let Some(pos) = self
+                .transitions
+                .iter()
+                .position(|t| t.pad_slot == pad_slot && t.pickup.is_none())
+        {
+            self.transitions.remove(pos);
+            self.evicted[pad_slot] += 1;
+        }
+        self.transitions.push_back(PendingTransition {
+            pad_slot,
+            seq,
+            observed_us: at_us,
+            observed_frame: frame,
+            presents_total: 0,
+            pickup: None,
+        });
     }
-}
 
-pub(super) fn timestamp() {
-    stats().timestamps += 1;
-}
-
-/// A gamepad reading handed out: its device, sequence and timestamp, the
-/// device's newest sequence, and whether it was the current reading.
-pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: u64, current: bool) {
-    let at = now();
-    let frame = frame();
-    let me = std::thread::current().id();
-    let mut s = stats();
-    s.age.add(at.saturating_sub(timestamp));
-    s.behind.add(newest.saturating_sub(sequence));
-    if !current {
-        return;
-    }
-    s.since_poll.add(at.saturating_sub(POLLED.load(Ordering::Relaxed)));
-    if s.threads.len() < 16 && !s.threads.contains(&me) {
-        s.threads.push(me);
-    }
-    let s = &mut *s;
-    for c in s.followed.iter_mut() {
-        if c.device == device && c.sequence <= sequence && c.picked.is_none() {
-            c.picked = Some((at, frame, 0));
-            s.to_pickup.add(at.saturating_sub(c.at));
-            s.to_pickup_frames.add(frame.saturating_sub(c.frame));
+    fn record_pickup(&mut self, pad_slot: usize, seq: u64, at_us: u64, frame: u64) {
+        for item in &mut self.transitions {
+            if item.pad_slot == pad_slot && item.seq <= seq && item.pickup.is_none() {
+                item.pickup = Some(PickupMark {
+                    at_us,
+                    presents_since: 0,
+                });
+                self.change_to_pickup
+                    .push(at_us.saturating_sub(item.observed_us));
+                self.change_to_pickup_frames
+                    .push(frame.saturating_sub(item.observed_frame));
+            }
         }
     }
-}
 
-/// The poll thread begins a poll.
-pub(super) fn poll_begins() {
-    let at = now();
-    let mut s = stats();
-    if s.last_poll_start != 0 {
-        let interval = at.saturating_sub(s.last_poll_start);
-        s.interval.add(interval);
-    }
-    s.last_poll_start = at;
-}
-
-/// The poll thread waited `wait` for the host lock and the keyboard's query
-/// took `keys`.
-pub(super) fn poll_host(wait: Duration, keys: Duration) {
-    let mut s = stats();
-    s.poll_wait.add_duration(wait);
-    s.keys.add_duration(keys);
-}
-
-/// The poll thread has read the host and recorded what changed.
-pub(super) fn polled() {
-    POLLED.store(now(), Ordering::Relaxed);
-}
-
-/// One XInputGetState: how long, and whether the slot had a pad.
-pub(super) fn get_state(took: Duration, connected: bool) {
-    let mut s = stats();
-    if connected {
-        s.get_state.add_duration(took);
-    } else {
-        s.get_state_empty.add_duration(took);
-    }
-}
-
-/// One XInputSetState.
-pub(super) fn set_state(took: Duration) {
-    stats().set_state.add_duration(took);
-}
-
-/// The title's rumble call took `wait` (it leaves the levels for the rumble thread).
-pub(super) fn rumble(wait: Duration) {
-    let mut s = stats();
-    s.rumbles += 1;
-    s.rumble_wait.add_duration(wait);
-}
-
-/// A state worth matching across devices: not at rest.
-fn active(p: &PadState) -> bool {
-    p.buttons != 0
-        || [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y]
-            .iter()
-            .any(|v| v.abs() > 0.25)
-}
-
-/// The same state, to a few hundredths on each axis.
-fn same(a: &PadState, b: &PadState) -> bool {
-    let axes = |p: &PadState| [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y];
-    a.buttons == b.buttons && axes(a).iter().zip(axes(b)).all(|(x, y)| (x - y).abs() < 0.03)
-}
-
-/// The poll thread made a gamepad reading: the pad's state changed.
-pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
-    if device >= PAD_DEVICES {
-        return;
-    }
-    let frame = frame();
-    let mut s = stats();
-    {
-        s.made[device] += 1;
-        if active(state) {
-            let s = &mut *s;
-            for other in (0..PAD_DEVICES).filter(|&o| o != device) {
-                let found = s.recent[other]
-                    .iter()
-                    .rev()
-                    .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
-                    .find(|(p, _)| same(p, state));
-                if let Some((_, then)) = found {
-                    s.trails[device][other].add(at.saturating_sub(*then));
+    fn on_present(&mut self, at_us: u64, frame: u64) {
+        for item in &mut self.transitions {
+            item.presents_total += 1;
+            if item.presents_total == 1 {
+                self.change_to_present
+                    .push(at_us.saturating_sub(item.observed_us));
+                self.change_to_present_frames
+                    .push(frame.saturating_sub(item.observed_frame));
+            }
+            if let Some(mark) = &mut item.pickup {
+                mark.presents_since += 1;
+                match mark.presents_since {
+                    1 => self
+                        .pickup_to_first_present
+                        .push(at_us.saturating_sub(mark.at_us)),
+                    2 => self
+                        .pickup_to_second_present
+                        .push(at_us.saturating_sub(mark.at_us)),
+                    _ => {}
                 }
             }
-            let recent = &mut s.recent[device];
-            if recent.len() == KEPT {
-                recent.pop_front();
-            }
-            recent.push_back((*state, at));
         }
+        self.transitions
+            .retain(|item| !matches!(item.pickup, Some(mark) if mark.presents_since >= 2));
     }
-    let mut unread = s.followed.iter().filter(|c| c.device == device && c.picked.is_none());
-    if unread.clone().count() >= UNREAD
-        && let Some(oldest) = unread.next().map(|c| c.sequence)
-    {
-        s.followed.retain(|c| !(c.device == device && c.sequence == oldest));
-        s.dropped[device] += 1;
+
+    fn unread_for(&self, pad_slot: usize) -> usize {
+        self.transitions
+            .iter()
+            .filter(|t| t.pad_slot == pad_slot && t.pickup.is_none())
+            .count()
     }
-    s.followed.push_back(Change {
-        device,
-        sequence,
-        at,
-        frame,
-        presents: 0,
-        picked: None,
-    });
 }
 
-/// After each present (`pegasus_gpu::queue::on_present`).
-pub(super) fn presented() {
-    let at = now();
-    let frame = frame();
-    let mut s = stats();
-    let s = &mut *s;
-    for c in s.followed.iter_mut() {
-        c.presents += 1;
-        if c.presents == 1 {
-            s.to_present.add(at.saturating_sub(c.at));
-            s.to_present_frames.add(frame.saturating_sub(c.frame));
-        }
-        if let Some((picked, _, n)) = &mut c.picked {
-            *n += 1;
-            match *n {
-                1 => s.pickup_to_first.add(at.saturating_sub(*picked)),
-                2 => s.pickup_to_second.add(at.saturating_sub(*picked)),
-                _ => {}
-            }
-        }
-    }
-    // Done with: read, and its second present after.
-    s.followed
-        .retain(|c| !matches!(c.picked, Some((_, _, n)) if n >= 2));
+#[derive(Default)]
+struct EchoDetector {
+    recent_active: [VecDeque<(PadState, u64)>; PAD_SLOT_COUNT],
+    lag_matrix: [[MetricReservoir; PAD_SLOT_COUNT]; PAD_SLOT_COUNT],
 }
 
-/// The report's line (`pegasus_gpu::on_every_report`).
-pub(super) fn report() {
-    let packets: Vec<u64> =
-        super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
-    let steps: Vec<u64> =
-        super::HOST_PACKET_STEPS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+impl EchoDetector {
+    fn is_active_state(pad: &PadState) -> bool {
+        pad.buttons != 0
+            || pad.left_trigger.abs() > ACTIVE_AXIS_THRESHOLD
+            || pad.right_trigger.abs() > ACTIVE_AXIS_THRESHOLD
+            || pad.left_x.abs() > ACTIVE_AXIS_THRESHOLD
+            || pad.left_y.abs() > ACTIVE_AXIS_THRESHOLD
+            || pad.right_x.abs() > ACTIVE_AXIS_THRESHOLD
+            || pad.right_y.abs() > ACTIVE_AXIS_THRESHOLD
+    }
+
+    fn states_match(lhs: &PadState, rhs: &PadState) -> bool {
+        lhs.buttons == rhs.buttons
+            && (lhs.left_trigger - rhs.left_trigger).abs() < MATCH_AXIS_EPSILON
+            && (lhs.right_trigger - rhs.right_trigger).abs() < MATCH_AXIS_EPSILON
+            && (lhs.left_x - rhs.left_x).abs() < MATCH_AXIS_EPSILON
+            && (lhs.left_y - rhs.left_y).abs() < MATCH_AXIS_EPSILON
+            && (lhs.right_x - rhs.right_x).abs() < MATCH_AXIS_EPSILON
+            && (lhs.right_y - rhs.right_y).abs() < MATCH_AXIS_EPSILON
+    }
+
+    fn observe(&mut self, pad_slot: usize, at_us: u64, state: &PadState) {
+        if !Self::is_active_state(state) {
+            return;
+        }
+        for other_slot in 0..PAD_SLOT_COUNT {
+            if other_slot == pad_slot {
+                continue;
+            }
+            if let Some(&(_, earlier_us)) = self.recent_active[other_slot]
+                .iter()
+                .rev()
+                .take_while(|&&(_, ts)| at_us.saturating_sub(ts) <= ECHO_WINDOW_US)
+                .find(|&&(ref prev, _)| Self::states_match(prev, state))
+            {
+                self.lag_matrix[pad_slot][other_slot].push(at_us.saturating_sub(earlier_us));
+            }
+        }
+        let ring = &mut self.recent_active[pad_slot];
+        if ring.len() >= RECENT_ACTIVE_CAP {
+            ring.pop_front();
+        }
+        ring.push_back((*state, at_us));
+    }
+}
+
+#[derive(Default)]
+struct TelemetryState {
+    queries: [DeviceQueryWindow; DEVICES + 1],
+    timestamp_calls: u64,
+    reading_age: MetricReservoir,
+    sequence_lag: MetricReservoir,
+    poll_staleness: MetricReservoir,
+    reader_threads: Vec<ThreadId>,
+    poll_cadence: MetricReservoir,
+    source_lock_wait: MetricReservoir,
+    keyboard_poll: MetricReservoir,
+    xinput_connected: MetricReservoir,
+    xinput_empty: MetricReservoir,
+    rumble_apply: MetricReservoir,
+    rumble_submit: MetricReservoir,
+    rumble_calls: u64,
+    pipeline: LatencyPipeline,
+    echo: EchoDetector,
+    prev_poll_start_us: u64,
+    prev_report_frame: u64,
+}
+
+static TELEMETRY: LazyLock<Mutex<TelemetryState>> = LazyLock::new(Mutex::default);
+static LAST_POLL_DONE_US: AtomicU64 = AtomicU64::new(0);
+
+fn lock_telemetry() -> MutexGuard<'static, TelemetryState> {
+    TELEMETRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(super) fn record_query(op: QueryOp, device: Option<usize>) {
+    let frame_idx = pegasus_gpu::frame::frame_index();
+    let bucket = device.unwrap_or(DEVICES).min(DEVICES);
+    lock_telemetry().queries[bucket].record_op(op, frame_idx);
+}
+
+pub(super) fn record_query_miss(device: Option<usize>, stale_reference: bool) {
+    let bucket = device.unwrap_or(DEVICES).min(DEVICES);
+    let mut state = lock_telemetry();
+    let window = &mut state.queries[bucket];
+    if stale_reference {
+        window.stale_references += 1;
+    } else {
+        window.missing_readings += 1;
+    }
+}
+
+pub(super) fn record_timestamp_query() {
+    lock_telemetry().timestamp_calls += 1;
+}
+
+pub(super) fn record_pad_delivery(
+    pad_slot: usize,
+    sequence: u64,
+    timestamp_us: u64,
+    latest_sequence: u64,
+    is_current: bool,
+) {
+    let sample_us = super::now();
+    let frame_idx = pegasus_gpu::frame::frame_index();
+    let caller_tid = std::thread::current().id();
+    let mut guard = lock_telemetry();
+    guard
+        .reading_age
+        .push(sample_us.saturating_sub(timestamp_us));
+    guard
+        .sequence_lag
+        .push(latest_sequence.saturating_sub(sequence));
+    if !is_current {
+        return;
+    }
+    let last_poll = LAST_POLL_DONE_US.load(Ordering::Relaxed);
+    guard
+        .poll_staleness
+        .push(sample_us.saturating_sub(last_poll));
+    if guard.reader_threads.len() < 16 && !guard.reader_threads.contains(&caller_tid) {
+        guard.reader_threads.push(caller_tid);
+    }
+    guard
+        .pipeline
+        .record_pickup(pad_slot, sequence, sample_us, frame_idx);
+}
+
+pub(super) fn record_poll_start() {
+    let start_us = super::now();
+    let mut guard = lock_telemetry();
+    if guard.prev_poll_start_us != 0 {
+        let delta = start_us.saturating_sub(guard.prev_poll_start_us);
+        guard.poll_cadence.push(delta);
+    }
+    guard.prev_poll_start_us = start_us;
+}
+
+pub(super) fn record_host_poll(lock_wait: Duration, keyboard_elapsed: Duration) {
+    let mut guard = lock_telemetry();
+    guard.source_lock_wait.push_duration(lock_wait);
+    guard.keyboard_poll.push_duration(keyboard_elapsed);
+}
+
+pub(super) fn mark_poll_complete() {
+    LAST_POLL_DONE_US.store(super::now(), Ordering::Relaxed);
+}
+
+pub(super) fn record_xinput_poll(elapsed: Duration, is_attached: bool) {
+    let mut guard = lock_telemetry();
+    let bucket = if is_attached {
+        &mut guard.xinput_connected
+    } else {
+        &mut guard.xinput_empty
+    };
+    bucket.push_duration(elapsed);
+}
+
+pub(super) fn record_xinput_rumble(elapsed: Duration) {
+    lock_telemetry().rumble_apply.push_duration(elapsed);
+}
+
+pub(super) fn record_rumble_submit(elapsed: Duration) {
+    let mut guard = lock_telemetry();
+    guard.rumble_calls += 1;
+    guard.rumble_submit.push_duration(elapsed);
+}
+
+pub(super) fn record_pad_transition(pad_slot: usize, sequence: u64, at_us: u64, state: &PadState) {
+    if pad_slot >= PAD_SLOT_COUNT {
+        return;
+    }
+    let frame_idx = pegasus_gpu::frame::frame_index();
+    let mut guard = lock_telemetry();
+    guard.echo.observe(pad_slot, at_us, state);
+    guard
+        .pipeline
+        .record_change(pad_slot, sequence, at_us, frame_idx);
+}
+
+pub(super) fn on_present() {
+    let at_us = super::now();
+    let frame_idx = pegasus_gpu::frame::frame_index();
+    lock_telemetry().pipeline.on_present(at_us, frame_idx);
+}
+
+pub(super) fn emit_report() {
+    let (packet_changes, packet_deltas, any_host_used) = super::take_host_packet_telemetry();
     tracing::debug!(
-        "host pads since the last line: packet number changes per slot {packets:?}, its rise per slot {steps:?} \
-         (a rise above the changes: several changes of the host's state between two polls); a host pad used since \
-         the start: {}",
-        super::HOST_PAD_USED.load(std::sync::atomic::Ordering::Relaxed),
+        changes = ?packet_changes,
+        deltas = ?packet_deltas,
+        host_pad_seen = any_host_used,
+        "input telemetry: host packet summary"
     );
-    let frame = frame();
-    let mut s = stats();
-    let s = &mut *s;
-    let frames = frame.saturating_sub(s.last_frame).max(1);
-    s.last_frame = frame;
-    let mut devices = String::new();
-    for (i, c) in s.calls.iter_mut().enumerate() {
-        if c.total.iter().all(|&n| n == 0) && c.not_found == 0 && c.too_old == 0 {
+
+    let frame_idx = pegasus_gpu::frame::frame_index();
+    let mut guard = lock_telemetry();
+    let state = &mut *guard;
+    let span_frames = frame_idx.saturating_sub(state.prev_report_frame).max(1);
+    state.prev_report_frame = frame_idx;
+
+    let mut query_sections = Vec::new();
+    for (dev_idx, window) in state.queries.iter_mut().enumerate() {
+        if !window.has_activity() {
             continue;
         }
-        let name = if i == DEVICES {
-            "none named".to_string()
+        let snap = window.take_and_reset();
+        let dev_label = if dev_idx == DEVICES {
+            "unspecified".to_owned()
         } else {
-            format!("device {i}")
+            format!("dev{dev_idx}")
         };
-        let per: Vec<String> = (0..CALLS)
-            .filter(|&k| c.total[k] != 0)
-            .map(|k| {
-                format!(
-                    "{} {:.2}/frame (most {})",
-                    CALL_NAMES[k],
-                    c.total[k] as f64 / frames as f64,
-                    c.most[k]
-                )
+        let op_parts: Vec<String> = QueryOp::ALL
+            .iter()
+            .filter_map(|&op| {
+                let total = snap.totals[op.slot_index()];
+                if total == 0 {
+                    return None;
+                }
+                Some(format!(
+                    "{}={:.2}/f(max {})",
+                    op.label(),
+                    total as f64 / span_frames as f64,
+                    snap.peak_burst[op.slot_index()]
+                ))
             })
             .collect();
-        devices.push_str(&format!(
-            "; {name}: {}, not found {}, reference too old {}",
-            per.join(", "),
-            c.not_found,
-            c.too_old
+        query_sections.push(format!(
+            "{dev_label}[{} miss={} stale={}]",
+            op_parts.join(" "),
+            snap.missing_readings,
+            snap.stale_references
         ));
-        let frame = c.frame;
-        *c = Calls {
-            frame,
-            ..Calls::default()
-        };
     }
-    let threads = std::mem::take(&mut s.threads).len();
-    let mut made = Vec::new();
-    for i in 0..PAD_DEVICES {
-        let (n, dropped) = (std::mem::take(&mut s.made[i]), std::mem::take(&mut s.dropped[i]));
-        if n != 0 || dropped != 0 {
-            let unread = s.followed.iter().filter(|c| c.device == i && c.picked.is_none()).count();
-            made.push(format!(
-                "device {i} {n} ({unread} not read by the title yet, {dropped} no longer followed)"
+
+    let thread_count = std::mem::take(&mut state.reader_threads).len();
+    let mut transition_sections = Vec::new();
+    for slot in 0..PAD_SLOT_COUNT {
+        let created = std::mem::take(&mut state.pipeline.created[slot]);
+        let evicted = std::mem::take(&mut state.pipeline.evicted[slot]);
+        if created != 0 || evicted != 0 {
+            let unread = state.pipeline.unread_for(slot);
+            transition_sections.push(format!(
+                "pad{slot}={created}(unread={unread},evicted={evicted})"
             ));
         }
     }
-    let mut trails = Vec::new();
-    for (late, row) in s.trails.iter_mut().enumerate() {
-        for (early, t) in row.iter_mut().enumerate() {
-            let n = t.count;
-            if n != 0 {
-                trails.push(format!("device {late} after device {early} {} ms ({n})", t.ms()));
+
+    let mut echo_sections = Vec::new();
+    for (follower, row) in state.echo.lag_matrix.iter_mut().enumerate() {
+        for (leader, reservoir) in row.iter_mut().enumerate() {
+            let hits = reservoir.sample_count();
+            if hits != 0 {
+                echo_sections.push(format!(
+                    "pad{follower}<-pad{leader}:{}ms({hits})",
+                    reservoir.drain_ms_summary()
+                ));
             }
         }
     }
-    let empty_calls = s.get_state_empty.count;
+
+    let empty_probes = state.xinput_empty.sample_count();
+    let timestamp_calls = std::mem::take(&mut state.timestamp_calls);
+    let rumble_rate = std::mem::take(&mut state.rumble_calls) as f64 / span_frames as f64;
+
     tracing::debug!(
-        "input over {frames} frames: reading calls{devices}{}; GetCurrentTimestamp {}; gamepad readings \
-         handed out: age {} ms, readings behind the newest {}, since the poll thread last read the host {} ms \
-         (median/worst; current readings from {threads} threads); poll thread: interval {} ms, its wait for \
-         the host lock {} ms, keyboard query {} ms, XInputGetState {} ms on a pad, {} on an empty slot on a thread of its own ({} calls); \
-         rumble: {:.2} calls/frame, XInputSetState {} ms on the rumble thread, the call itself {} ms; pad changes by device: \
-         {}; the same active state reached by another pad later: {}; from a change: to the title's first read {} ms ({} frames \
-         begun), to the next present {} ms ({} frames begun), the first read to the first present after it {} ms, \
-         to the second {} ms",
-        if devices.is_empty() { ": none" } else { "" },
-        std::mem::take(&mut s.timestamps),
-        s.age.ms(),
-        s.behind.plain(),
-        s.since_poll.ms(),
-        s.interval.ms(),
-        s.poll_wait.ms(),
-        s.keys.ms(),
-        s.get_state.ms(),
-        s.get_state_empty.ms(),
-        empty_calls,
-        std::mem::take(&mut s.rumbles) as f64 / frames as f64,
-        s.set_state.ms(),
-        s.rumble_wait.ms(),
-        if made.is_empty() { "none".into() } else { made.join(", ") },
-        if trails.is_empty() { "none".into() } else { trails.join(", ") },
-        s.to_pickup.ms(),
-        s.to_pickup_frames.plain(),
-        s.to_present.ms(),
-        s.to_present_frames.plain(),
-        s.pickup_to_first.ms(),
-        s.pickup_to_second.ms(),
+        frames = span_frames,
+        queries = %if query_sections.is_empty() { "none".to_owned() } else { query_sections.join("; ") },
+        timestamps = timestamp_calls,
+        age_ms = %state.reading_age.drain_ms_summary(),
+        seq_lag = %state.sequence_lag.drain_count_summary(),
+        poll_stale_ms = %state.poll_staleness.drain_ms_summary(),
+        reader_threads = thread_count,
+        poll_interval_ms = %state.poll_cadence.drain_ms_summary(),
+        lock_wait_ms = %state.source_lock_wait.drain_ms_summary(),
+        kb_ms = %state.keyboard_poll.drain_ms_summary(),
+        xinput_active_ms = %state.xinput_connected.drain_ms_summary(),
+        xinput_empty_ms = %state.xinput_empty.drain_ms_summary(),
+        xinput_empty_calls = empty_probes,
+        rumble_per_frame = format_args!("{rumble_rate:.2}"),
+        rumble_apply_ms = %state.rumble_apply.drain_ms_summary(),
+        rumble_submit_ms = %state.rumble_submit.drain_ms_summary(),
+        transitions = %if transition_sections.is_empty() { "none".to_owned() } else { transition_sections.join(", ") },
+        echoes = %if echo_sections.is_empty() { "none".to_owned() } else { echo_sections.join(", ") },
+        to_pickup_ms = %state.pipeline.change_to_pickup.drain_ms_summary(),
+        to_pickup_f = %state.pipeline.change_to_pickup_frames.drain_count_summary(),
+        to_present_ms = %state.pipeline.change_to_present.drain_ms_summary(),
+        to_present_f = %state.pipeline.change_to_present_frames.drain_count_summary(),
+        pickup_p1_ms = %state.pipeline.pickup_to_first_present.drain_ms_summary(),
+        pickup_p2_ms = %state.pipeline.pickup_to_second_present.drain_ms_summary(),
+        "input telemetry: window summary"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::gameinput::A;
+
+    #[test]
+    fn reservoir_computes_median_peak_and_resets_cleanly() {
+        let mut r = MetricReservoir::default();
+        assert_eq!(r.drain_ms_summary(), "-");
+        for v in [10_000, 2_000, 4_000] {
+            r.push(v);
+        }
+        assert_eq!(r.drain_ms_summary(), "4.0/10.0");
+        assert_eq!(r.sample_count(), 0);
+        assert_eq!(r.drain_count_summary(), "-");
+    }
+
+    #[test]
+    fn latency_pipeline_tracks_pickup_presents_and_isolates_eviction_per_pad() {
+        let mut p = LatencyPipeline::default();
+        // Saturate pad 1 without reading it; pad 0's unread change must survive.
+        p.record_change(0, 1, 1_000, 10);
+        for seq in 1..=(MAX_UNREAD_PER_PAD as u64 + 5) {
+            p.record_change(1, seq, 2_000 + seq * 100, 10);
+        }
+        assert_eq!(p.unread_for(0), 1);
+        assert_eq!(p.unread_for(1), MAX_UNREAD_PER_PAD);
+        assert_eq!(p.evicted[1], 5);
+
+        // Title reads pad 0 at 4_000 us (frame 11), then two presents occur.
+        p.record_pickup(0, 1, 4_000, 11);
+        assert_eq!(p.unread_for(0), 0);
+        p.on_present(8_000, 11);
+        p.on_present(16_000, 12);
+
+        assert_eq!(p.change_to_pickup.drain(), Some((1, 3_000, 3_000)));
+        assert_eq!(p.change_to_pickup_frames.drain(), Some((1, 1, 1)));
+        assert_eq!(p.pickup_to_first_present.drain(), Some((1, 4_000, 4_000)));
+        assert_eq!(
+            p.pickup_to_second_present.drain(),
+            Some((1, 12_000, 12_000))
+        );
+        // Completed transition for pad 0 must have been pruned after 2nd present.
+        assert!(p.transitions.iter().all(|t| t.pad_slot != 0));
+    }
+
+    #[test]
+    fn echo_detector_records_cross_pad_lag_for_matching_active_state() {
+        let mut echo = EchoDetector::default();
+        let active = PadState {
+            buttons: A,
+            left_x: 0.75,
+            ..Default::default()
+        };
+        let close = PadState {
+            buttons: A,
+            left_x: 0.76,
+            ..Default::default()
+        };
+        echo.observe(0, 50_000, &active);
+        echo.observe(1, 56_000, &close);
+        assert_eq!(echo.lag_matrix[1][0].drain(), Some((1, 6_000, 6_000)));
+        assert_eq!(echo.lag_matrix[0][1].drain(), None);
+    }
+
+    #[test]
+    fn device_query_window_tracks_per_frame_peaks() {
+        let mut w = DeviceQueryWindow::default();
+        w.record_op(QueryOp::Current, 5);
+        w.record_op(QueryOp::Current, 5);
+        w.record_op(QueryOp::Current, 6);
+        assert_eq!(w.totals[QueryOp::Current.slot_index()], 3);
+        assert_eq!(w.peak_burst[QueryOp::Current.slot_index()], 2);
+        let snap = w.take_and_reset();
+        assert_eq!(snap.totals[QueryOp::Current.slot_index()], 3);
+        assert!(!w.has_activity());
+    }
 }

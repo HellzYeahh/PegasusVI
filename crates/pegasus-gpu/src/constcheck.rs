@@ -1,339 +1,407 @@
-//! Diagnostics: whether the constants a list reads in the heap view hold
-//! from its submission until the card has run it.
+//! PegasusVI heap-view constant stability and bounds verifier (`feature = "diagnostics"`).
 //!
-//! A table's constant view in the title's graphics heap is read by the card
-//! in the heap view, the fed heap's card buffer (`crate::draw`'s
-//! `table_constants`, `HostHeap::heap_view`, `crate::heapfeed`), when the
-//! card runs the draw. A fill of the list's scratch memory reads the same
-//! bytes from title memory on the CPU when the list is submitted. What the
-//! title writes reaches the card buffer by the feed's copies, which the
-//! copy queue runs without waiting for lists sent before them. The two give
-//! a draw the same constants only if nothing writes the bytes in between.
-//!
-//! Each range a list names so is kept once. Its bytes are copied when the
-//! list is submitted, where a fill reads them, and compared with the
-//! title's memory when the list has run, before the title is told so (the
-//! fence signals and bottom-of-pipe writes behind it follow). A range that
-//! differs then was written, by the title or by a shader, while a list that
-//! reads it was not yet reported run: the card may have read the bytes of
-//! the submission, the later ones, or some of each.
-//!
-//! And whether a stage reads such a view past its size
-//! ([`read_past`]): the console's view carries its size, and the host's
-//! constant buffer view that read it before had room up to the next 256
-//! bytes; the heap view has no size, and a read past it gets the title's
-//! bytes that follow.
+//! Snapshots guest constant ranges referenced through the fed graphics heap at
+//! submission time and compares them upon command-list completion to catch
+//! in-flight mutations, while also auditing static/dynamic out-of-bounds CBV reads.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
-use crate::host::{FastSet, Reuse};
+use crate::host::{self, ClearKeepingRoom};
 
-/// Since the last report: ranges compared; ranges whose span of title
-/// memory could not be read in place (not compared); ranges that differ in
-/// the transient pool and elsewhere, of all of them those off 256 bytes,
-/// and their bytes that differ; lists with a range that differs; frames in
-/// which such a list was found.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const MAX_LOGS_PER_BUCKET: u32 = 6;
+const MAX_LOGS_GLOBAL: u32 = 96;
+const MAX_OOB_REPORTS: usize = 64;
+const MAX_DYN_REPORTS: usize = 32;
 
-mod at {
-    pub(super) const COMPARED: usize = 0;
-    pub(super) const NOT_READ: usize = 1;
-    pub(super) const DIFFERENT_TRANSIENT: usize = 2;
-    pub(super) const DIFFERENT_ELSEWHERE: usize = 3;
-    pub(super) const DIFFERENT_OFF_256: usize = 4;
-    pub(super) const DIFFERENT_BYTES: usize = 5;
-    pub(super) const LISTS: usize = 6;
-    pub(super) const FRAMES: usize = 7;
+struct CheckStats {
+    compared: AtomicU64,
+    unreadable: AtomicU64,
+    mutated_transient: AtomicU64,
+    mutated_other: AtomicU64,
+    mutated_unaligned: AtomicU64,
+    mutated_bytes: AtomicU64,
+    affected_lists: AtomicU64,
+    affected_frames: AtomicU64,
+    last_mutated_frame: AtomicU64,
+    cbv_total: AtomicU64,
+    cbv_past_size: AtomicU64,
+    cbv_past_256: AtomicU64,
+    cbv_dynamic_idx: AtomicU64,
 }
 
-/// Since the last report, of a bind's constant views in the heap view
-/// that its stage reads ([`read_past`]): views; those read at fixed
-/// offsets past their size, and of them past their room on 256 bytes;
-/// those read at offsets the code computes.
-static PAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// The (stage, root parameter, dword) of the views said by [`read_past`]:
-/// read at fixed offsets past their size; read at computed offsets only.
-static PAST_SAID: [Mutex<Vec<(usize, u8, u32)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
-
-/// The most views [`read_past`] says, of each of the two.
-const PAST_SAID_MOST: [usize; 2] = [64, 32];
-
-/// The frame in which a list with a range that differs was last found.
-static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// Since the start: the ranges that differ, counted by their size and by
-/// whether they lie in the transient pool (the size names the title's
-/// allocation site), and the lines said about them.
-static SIZES: Mutex<Vec<(u32, bool, u64, u32)>> = Mutex::new(Vec::new());
-
-/// The most lines said for one size, and for all of them.
-const SAID_PER_SIZE: u32 = 6;
-const SAID_IN_ALL: u32 = 96;
-
-fn add(i: usize, n: u64) {
-    COUNTS[i].fetch_add(n, Relaxed);
+impl CheckStats {
+    const fn new() -> Self {
+        Self {
+            compared: AtomicU64::new(0),
+            unreadable: AtomicU64::new(0),
+            mutated_transient: AtomicU64::new(0),
+            mutated_other: AtomicU64::new(0),
+            mutated_unaligned: AtomicU64::new(0),
+            mutated_bytes: AtomicU64::new(0),
+            affected_lists: AtomicU64::new(0),
+            affected_frames: AtomicU64::new(0),
+            last_mutated_frame: AtomicU64::new(u64::MAX),
+            cbv_total: AtomicU64::new(0),
+            cbv_past_size: AtomicU64::new(0),
+            cbv_past_256: AtomicU64::new(0),
+            cbv_dynamic_idx: AtomicU64::new(0),
+        }
+    }
 }
 
-/// The ranges of constants a list reads in the heap view since its reset,
-/// and what they held when it was submitted.
+static STATS: CheckStats = CheckStats::new();
+
 #[derive(Default)]
-pub(crate) struct Held {
-    /// Address, bytes, and the pipeline of the bind that named it first.
-    ranges: Vec<(u64, u32, usize)>,
-    seen: FastSet<(u64, u32)>,
-    /// The ranges' bytes at the submission, one after the other in the
-    /// order of `ranges`; empty if they were not read.
-    bytes: Vec<u8>,
-    /// The frame and the time of the submission.
-    taken: Option<(u64, std::time::Instant)>,
+struct MutationBucket {
+    occurrences: u64,
+    logged: u32,
 }
 
-/// Title memory `[from, to)` read on the CPU: what holds its mapping still,
-/// if views the runtime mapped show every byte of it now.
-fn readable(from: u64, to: u64) -> Option<crate::watch::Reading> {
-    let (at, len) = (from as usize, (to - from) as usize);
-    let held = crate::watch::title_memory_reading_now(at, len)?;
-    crate::titleviews::shown(at, len).then_some(held)
+fn size_buckets() -> &'static Mutex<HashMap<(u32, bool), MutationBucket>> {
+    static BUCKETS: OnceLock<Mutex<HashMap<(u32, bool), MutationBucket>>> = OnceLock::new();
+    BUCKETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Appends the `len` bytes of title memory at `address` to `to`.
+fn oob_seen() -> &'static Mutex<Vec<(usize, u8, u32)>> {
+    static SEEN: OnceLock<Mutex<Vec<(usize, u8, u32)>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn dyn_seen() -> &'static Mutex<Vec<(usize, u8, u32)>> {
+    static SEEN: OnceLock<Mutex<Vec<(usize, u8, u32)>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[derive(Clone, Copy)]
+struct ConstantSpan {
+    addr: u64,
+    len: u32,
+    pso_id: usize,
+}
+
+/// Per-command-list snapshot buffer of heap-view constant ranges.
+#[derive(Default)]
+pub(crate) struct ConstantSnapshot {
+    spans: Vec<ConstantSpan>,
+    dedup: host::FastSet<(u64, u32)>,
+    snapshot: Vec<u8>,
+    submitted: Option<(u64, Instant)>,
+}
+pub(crate) use ConstantSnapshot as Held;
+
+fn lock_title_span(start: u64, end: u64) -> Option<crate::watch::Reading> {
+    let base = start as usize;
+    let byte_len = end.saturating_sub(start) as usize;
+    let guard = crate::watch::title_memory_reading_now(base, byte_len)?;
+    crate::titleviews::shown(base, byte_len).then_some(guard)
+}
+
+/// Copies `byte_len` bytes from mapped title address `src_addr` onto `dst`.
 ///
 /// # Safety
-/// The bytes are mapped and stay so for the call ([`readable`]).
-unsafe fn append(to: &mut Vec<u8>, address: u64, len: usize) {
-    to.reserve(len);
-    // SAFETY: `len` bytes of room were reserved; the source is the
-    // caller's. (A copy, not a slice: the title may write the bytes.)
+/// Caller must hold a live `Reading` guard covering `[src_addr, src_addr + byte_len)`.
+unsafe fn copy_title_into(dst: &mut Vec<u8>, src_addr: u64, byte_len: usize) {
+    let prev_len = dst.len();
+    dst.reserve(byte_len);
     unsafe {
-        std::ptr::copy_nonoverlapping(address as *const u8, to.as_mut_ptr().add(to.len()), len);
-        to.set_len(to.len() + len);
+        std::ptr::copy_nonoverlapping(
+            src_addr as *const u8,
+            dst.as_mut_ptr().add(prev_len),
+            byte_len,
+        );
+        dst.set_len(prev_len + byte_len);
     }
 }
 
-impl Held {
-    /// A bind of `pipeline` names `size` bytes of constants at `address` in
-    /// the heap view.
-    pub(crate) fn note(&mut self, address: u64, size: u32, pipeline: usize) {
-        if size != 0 && self.taken.is_none() && self.seen.insert((address, size)) {
-            self.ranges.push((address, size, pipeline));
+impl ConstantSnapshot {
+    /// Registers a constant range observed during command-list recording.
+    pub(crate) fn note(&mut self, addr: u64, len: u32, pso_id: usize) {
+        if len == 0 || self.submitted.is_some() {
+            return;
+        }
+        if self.dedup.insert((addr, len)) {
+            self.spans.push(ConstantSpan { addr, len, pso_id });
         }
     }
 
-    /// The first address and the end of the ranges together.
-    fn span(&self) -> (u64, u64) {
-        self.ranges.iter().fold((u64::MAX, 0), |(from, to), &(address, size, _)| {
-            (from.min(address), to.max(address + u64::from(size)))
+    fn bounding_interval(&self) -> (u64, u64) {
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for span in &self.spans {
+            lo = lo.min(span.addr);
+            hi = hi.max(span.addr.saturating_add(u64::from(span.len)));
+        }
+        (lo, hi)
+    }
+
+    /// Captures the bytes of all recorded constant spans right before GPU submission.
+    #[inline]
+    pub(crate) fn snapshot_at_submit(&mut self) {
+        // snapshot at submit
+        if self.spans.is_empty() || self.submitted.is_some() {
+            return;
+        }
+        self.submitted = Some((crate::frame::frame_index(), Instant::now()));
+        self.snapshot.clear();
+        let (lo, hi) = self.bounding_interval();
+        let Some(_pin) = lock_title_span(lo, hi) else {
+            return;
+        };
+        for span in &self.spans {
+            // SAFETY: `_pin` keeps `[lo, hi)` mapped for the duration of the copy.
+            unsafe { copy_title_into(&mut self.snapshot, span.addr, span.len as usize) };
+        }
+    }
+
+    /// Compares current title memory against the pre-submission snapshot once GPU execution lands.
+    #[inline]
+    pub(crate) fn compare_after_finish(&mut self) {
+        // verify at land
+        let Some((sub_frame, sub_time)) = self.submitted.take() else {
+            return;
+        };
+        let (lo, hi) = self.bounding_interval();
+        let pin = (!self.snapshot.is_empty())
+            .then(|| lock_title_span(lo, hi))
+            .flatten();
+
+        if let Some(_pin) = pin {
+            STATS
+                .compared
+                .fetch_add(self.spans.len() as u64, Ordering::Relaxed);
+            let mut cursor = 0usize;
+            let mut list_dirty = false;
+            let mut live_buf = Vec::new();
+
+            for span in &self.spans {
+                let len = span.len as usize;
+                let before = &self.snapshot[cursor..cursor + len];
+                cursor += len;
+                live_buf.clear();
+                // SAFETY: `_pin` holds `[lo, hi)` mapped.
+                unsafe { copy_title_into(&mut live_buf, span.addr, len) };
+                if before != live_buf.as_slice() {
+                    list_dirty = true;
+                    record_mutation(*span, before, &live_buf, sub_frame, sub_time);
+                }
+            }
+
+            if list_dirty {
+                STATS.affected_lists.fetch_add(1, Ordering::Relaxed);
+                if STATS.last_mutated_frame.swap(sub_frame, Ordering::Relaxed) != sub_frame {
+                    STATS.affected_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            STATS
+                .unreadable
+                .fetch_add(self.spans.len() as u64, Ordering::Relaxed);
+        }
+
+        self.spans.clear();
+        self.dedup.clear();
+        self.snapshot.clear();
+    }
+
+    /// Clears recorded spans while retaining backing allocations on list recycle.
+    #[inline]
+    pub(crate) fn clear_for_reuse(&mut self) {
+        // recycle buffers
+        self.spans.clear_keeping_room();
+        self.dedup.clear_keeping_room();
+        self.snapshot.clear_keeping_room();
+        self.submitted = None;
+    }
+}
+
+fn format_preview_dwords(slice: &[u8], start_byte: usize) -> String {
+    let words: Vec<String> = slice
+        .get(start_byte..)
+        .unwrap_or(&[])
+        .chunks_exact(4)
+        .take(4)
+        .map(|chunk| {
+            format!(
+                "{:08x}",
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+            )
         })
-    }
-
-    /// At the list's submission: the ranges' bytes as they are now.
-    pub(crate) fn take(&mut self) {
-        if self.ranges.is_empty() || self.taken.is_some() {
-            return;
-        }
-        self.taken = Some((crate::frame::current(), std::time::Instant::now()));
-        self.bytes.clear();
-        let (from, to) = self.span();
-        let Some(_held) = readable(from, to) else {
-            return;
-        };
-        for &(address, size, _) in &self.ranges {
-            // SAFETY: title memory that views show whole and that stays
-            // mapped while `_held` lives.
-            unsafe { append(&mut self.bytes, address, size as usize) };
-        }
-    }
-
-    /// Once the list has run: each range's bytes now against those of the
-    /// submission.
-    pub(crate) fn compare(&mut self) {
-        let Some((frame, when)) = self.taken.take() else {
-            return;
-        };
-        let (from, to) = self.span();
-        let held = if self.bytes.is_empty() { None } else { readable(from, to) };
-        if held.is_none() {
-            add(at::NOT_READ, self.ranges.len() as u64);
-        } else {
-            add(at::COMPARED, self.ranges.len() as u64);
-            let mut offset = 0;
-            let mut any = false;
-            let mut now = Vec::new();
-            for &(address, size, pipeline) in &self.ranges {
-                let then = &self.bytes[offset..offset + size as usize];
-                offset += size as usize;
-                now.clear();
-                // SAFETY: as in `take`, while `held` lives.
-                unsafe { append(&mut now, address, size as usize) };
-                if then == now.as_slice() {
-                    continue;
-                }
-                any = true;
-                differs(address, size, pipeline, then, &now, frame, when);
-            }
-            if any {
-                add(at::LISTS, 1);
-                if LAST_FRAME.swap(frame, Relaxed) != frame {
-                    add(at::FRAMES, 1);
-                }
-            }
-        }
-        drop(held);
-        self.ranges.clear();
-        self.seen.clear();
-        self.bytes.clear();
-    }
-
-    /// At the list's reset.
-    pub(crate) fn reuse(&mut self) {
-        self.ranges.reuse();
-        self.seen.reuse();
-        self.bytes.reuse();
-        self.taken = None;
-    }
-}
-
-/// The `size` bytes of constants at `address`, named by a bind of
-/// `pipeline`, held `then` at their list's submission (in `frame`, at
-/// `when`) and hold `now`, which differs: counted, and said for the first
-/// of each size.
-fn differs(address: u64, size: u32, pipeline: usize, then: &[u8], now: &[u8], frame: u64, when: std::time::Instant) {
-    let differ = then.iter().zip(now).filter(|(a, b)| a != b).count();
-    let first = then.iter().zip(now).position(|(a, b)| a != b).unwrap_or(0) & !3;
-    let transient = crate::regions::in_execute_read(address as usize, size as usize);
-    add(if transient { at::DIFFERENT_TRANSIENT } else { at::DIFFERENT_ELSEWHERE }, 1);
-    add(at::DIFFERENT_OFF_256, u64::from(!address.is_multiple_of(256)));
-    add(at::DIFFERENT_BYTES, differ as u64);
-    if !said(size, transient) {
-        return;
-    }
-    let dwords = |bytes: &[u8]| {
-        bytes[first..]
-            .chunks_exact(4)
-            .take(4)
-            .map(|d| format!("{:08x}", u32::from_le_bytes([d[0], d[1], d[2], d[3]])))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    tracing::warn!(
-        "table constants: those read in the heap view changed between their list's submission and its run: {address:#x}+{size:#x} \
-         ({} 256 bytes; {}), named by a bind of pipeline {pipeline:#x}; {differ} bytes differ, from +{first:#x}: {} at \
-         the submission, {} now; submitted in frame {frame}, {:.1} ms ago, now frame {}",
-        if address.is_multiple_of(256) { "on" } else { "off" },
-        crate::regions::describe(crate::regions::base_of(address as usize)),
-        dwords(then),
-        dwords(now),
-        when.elapsed().as_secs_f64() * 1e3,
-        crate::frame::current(),
-    );
-}
-
-/// Counts a range of `size` bytes that differs; whether a line is said
-/// about it.
-fn said(size: u32, transient: bool) -> bool {
-    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-    let all: u32 = sizes.iter().map(|s| s.3).sum();
-    let at = match sizes.iter().position(|s| s.0 == size && s.1 == transient) {
-        Some(at) => at,
-        None => {
-            sizes.push((size, transient, 0, 0));
-            sizes.len() - 1
-        }
-    };
-    let entry = &mut sizes[at];
-    entry.2 += 1;
-    let say = entry.3 < SAID_PER_SIZE && all < SAID_IN_ALL;
-    entry.3 += u32::from(say);
-    say
-}
-
-/// A bind's constant view in the heap view (`size` bytes at `address`)
-/// that its stage reads (`place`: the stage, the table's root parameter,
-/// the view's dword in the table) up to byte `end` at offsets fixed in its
-/// code and `computed` times at offsets the code computes
-/// (`pegasus_shader::emit::HostShader::constant_reads`): counted, and said
-/// once per place if a read can pass the size. `program` names the stage.
-pub(crate) fn read_past(
-    place: (usize, u8, u32),
-    address: u64,
-    size: u32,
-    end: u32,
-    computed: u32,
-    program: impl FnOnce() -> String,
-) {
-    PAST[0].fetch_add(1, Relaxed);
-    let past = end > size;
-    let past_room = end > size.next_multiple_of(256);
-    PAST[1].fetch_add(u64::from(past), Relaxed);
-    PAST[2].fetch_add(u64::from(past_room), Relaxed);
-    PAST[3].fetch_add(u64::from(computed != 0), Relaxed);
-    if !past && computed == 0 {
-        return;
-    }
-    let which = usize::from(!past);
-    {
-        let mut said = PAST_SAID[which].lock().unwrap_or_else(|e| e.into_inner());
-        if said.len() >= PAST_SAID_MOST[which] || said.contains(&place) {
-            return;
-        }
-        said.push(place);
-    }
-    tracing::debug!(
-        "table constants: a stage reads them in the heap view at offsets that can pass their size: program {} table \
-         s{}+{}, {size} bytes at {address:#x} ({} 256 bytes), read to byte {end} at fixed offsets{}, {computed} reads \
-         at offsets the code computes",
-        program(),
-        place.1,
-        place.2,
-        if address.is_multiple_of(256) { "on" } else { "off" },
-        if past_room {
-            " (past the room on 256 bytes)"
-        } else if past {
-            " (past the size)"
-        } else {
-            ""
-        },
-    );
-}
-
-/// The report's line, per frame.
-pub(crate) fn line(frames: f64) {
-    let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
-    let f = |i: usize| c[i] as f64 / frames;
-    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    sizes.sort_unstable_by_key(|s| std::cmp::Reverse(s.2));
-    let by_size: Vec<String> = sizes
-        .iter()
-        .take(16)
-        .map(|&(size, transient, n, _)| format!("{n} of {size} bytes {}", if transient { "in the transient pool" } else { "elsewhere" }))
         .collect();
-    tracing::debug!(
-        "  constants read in the heap view, their bytes at the list's submission against those when it has run, per \
-         frame: {:.0} ranges compared, {:.0} not read; {:.2} differ in the transient pool, {:.2} elsewhere ({:.2} of \
-         both off 256 bytes, {:.0} bytes); {:.2} lists with one; since the last line {} frames with such a list; \
-         ranges that differ since the start, by size: {}",
-        f(at::COMPARED),
-        f(at::NOT_READ),
-        f(at::DIFFERENT_TRANSIENT),
-        f(at::DIFFERENT_ELSEWHERE),
-        f(at::DIFFERENT_OFF_256),
-        f(at::DIFFERENT_BYTES),
-        f(at::LISTS),
-        c[at::FRAMES],
-        if by_size.is_empty() { "none".to_owned() } else { by_size.join(", ") },
+    words.join(" ")
+}
+
+fn should_log_bucket(size: u32, is_transient: bool) -> bool {
+    let mut map = size_buckets().lock().unwrap_or_else(|p| p.into_inner());
+    let total_logged: u32 = map.values().map(|b| b.logged).sum();
+    let bucket = map.entry((size, is_transient)).or_default();
+    bucket.occurrences += 1;
+    if bucket.logged < MAX_LOGS_PER_BUCKET && total_logged < MAX_LOGS_GLOBAL {
+        bucket.logged += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn record_mutation(
+    span: ConstantSpan,
+    before: &[u8],
+    after: &[u8],
+    sub_frame: u64,
+    sub_time: Instant,
+) {
+    let diff_count = before.iter().zip(after).filter(|(a, b)| a != b).count();
+    let first_diff = before
+        .iter()
+        .zip(after)
+        .position(|(a, b)| a != b)
+        .unwrap_or(0)
+        & !3;
+    let is_transient = crate::regions::in_execute_read(span.addr as usize, span.len as usize);
+
+    if is_transient {
+        STATS.mutated_transient.fetch_add(1, Ordering::Relaxed);
+    } else {
+        STATS.mutated_other.fetch_add(1, Ordering::Relaxed);
+    }
+    if !span.addr.is_multiple_of(256) {
+        STATS.mutated_unaligned.fetch_add(1, Ordering::Relaxed);
+    }
+    STATS
+        .mutated_bytes
+        .fetch_add(diff_count as u64, Ordering::Relaxed);
+
+    if !should_log_bucket(span.len, is_transient) {
+        return;
+    }
+    let region_desc = crate::regions::describe(crate::regions::base_of(span.addr as usize));
+    tracing::warn!(
+        addr = format_args!("{:#x}", span.addr),
+        size = format_args!("{:#x}", span.len),
+        aligned_256 = span.addr.is_multiple_of(256),
+        region = %region_desc,
+        pso = format_args!("{:#x}", span.pso_id),
+        diff_bytes = diff_count,
+        first_offset = format_args!("+{first_diff:#x}"),
+        at_submit = %format_preview_dwords(before, first_diff),
+        at_land = %format_preview_dwords(after, first_diff),
+        submit_frame = sub_frame,
+        elapsed_ms = format_args!("{:.1}", sub_time.elapsed().as_secs_f64() * 1000.0),
+        now_frame = crate::frame::frame_index(),
+        "in-flight heap-view constant mutation detected"
     );
-    let p: Vec<f64> = PAST.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+}
+
+/// Audits whether a shader stage reads a heap-view CBV beyond its declared byte size.
+pub(crate) use audit_cbv_bounds as read_past;
+
+pub(crate) fn audit_cbv_bounds(
+    site: (usize, u8, u32),
+    addr: u64,
+    declared_size: u32,
+    max_static_end: u32,
+    dynamic_reads: u32,
+    shader_label: impl FnOnce() -> String,
+) {
+    STATS.cbv_total.fetch_add(1, Ordering::Relaxed);
+    let exceeds_declared = max_static_end > declared_size;
+    let exceeds_aligned = max_static_end > declared_size.next_multiple_of(256);
+    if exceeds_declared {
+        STATS.cbv_past_size.fetch_add(1, Ordering::Relaxed);
+    }
+    if exceeds_aligned {
+        STATS.cbv_past_256.fetch_add(1, Ordering::Relaxed);
+    }
+    if dynamic_reads > 0 {
+        STATS.cbv_dynamic_idx.fetch_add(1, Ordering::Relaxed);
+    }
+    if !exceeds_declared && dynamic_reads == 0 {
+        return;
+    }
+
+    let (store, cap) = if exceeds_declared {
+        (oob_seen(), MAX_OOB_REPORTS)
+    } else {
+        (dyn_seen(), MAX_DYN_REPORTS)
+    };
+    {
+        let mut seen = store.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() >= cap || seen.contains(&site) {
+            return;
+        }
+        seen.push(site);
+    }
+
     tracing::debug!(
-        "  constant views in the heap view that binds' stages read, per frame: {:.0}; read at fixed offsets past \
-         their size {:.1}, {:.1} of them past their room on 256 bytes; read at offsets the code computes {:.1}; \
-         places said since the start: {} read past their size, {} read at computed offsets only",
-        p[0],
-        p[1],
-        p[2],
-        p[3],
-        PAST_SAID[0].lock().unwrap_or_else(|e| e.into_inner()).len(),
-        PAST_SAID[1].lock().unwrap_or_else(|e| e.into_inner()).len(),
+        shader = %shader_label(),
+        root = site.1,
+        dword = site.2,
+        addr = format_args!("{addr:#x}"),
+        size = declared_size,
+        max_static_end,
+        exceeds_aligned,
+        dynamic_reads,
+        "heap-view constant read beyond declared bounds or dynamically indexed"
+    );
+}
+
+/// Logs per-frame summary metrics for heap-view constant stability and bounds checks.
+pub(crate) fn line(frame_count: f64) {
+    let denom = frame_count.max(1.0);
+    let compared = STATS.compared.swap(0, Ordering::Relaxed) as f64 / denom;
+    let unreadable = STATS.unreadable.swap(0, Ordering::Relaxed) as f64 / denom;
+    let mut_trans = STATS.mutated_transient.swap(0, Ordering::Relaxed) as f64 / denom;
+    let mut_other = STATS.mutated_other.swap(0, Ordering::Relaxed) as f64 / denom;
+    let mut_unaligned = STATS.mutated_unaligned.swap(0, Ordering::Relaxed) as f64 / denom;
+    let mut_bytes = STATS.mutated_bytes.swap(0, Ordering::Relaxed) as f64 / denom;
+    let lists = STATS.affected_lists.swap(0, Ordering::Relaxed) as f64 / denom;
+    let frames = STATS.affected_frames.swap(0, Ordering::Relaxed);
+
+    let mut top_buckets: Vec<((u32, bool), u64)> = {
+        let map = size_buckets().lock().unwrap_or_else(|p| p.into_inner());
+        map.iter().map(|(&k, v)| (k, v.occurrences)).collect()
+    };
+    top_buckets.sort_unstable_by_key(|&(_, count)| Reverse(count));
+    let bucket_str: Vec<String> = top_buckets
+        .into_iter()
+        .take(16usize)
+        .map(|((sz, transient), cnt)| {
+            let pool = if transient { "transient" } else { "other" };
+            format!("{cnt}x {sz}B ({pool})")
+        })
+        .collect();
+
+    tracing::debug!(
+        compared = format_args!("{compared:.0}"),
+        unreadable = format_args!("{unreadable:.0}"),
+        mutated_transient = format_args!("{mut_trans:.2}"),
+        mutated_other = format_args!("{mut_other:.2}"),
+        unaligned_256 = format_args!("{mut_unaligned:.2}"),
+        diff_bytes = format_args!("{mut_bytes:.0}"),
+        dirty_lists = format_args!("{lists:.2}"),
+        dirty_frames = frames,
+        top_sizes = %if bucket_str.is_empty() { String::from("none") } else { bucket_str.join(", ") },
+        "constcheck stability summary per frame"
+    );
+
+    let cbv_total = STATS.cbv_total.swap(0, Ordering::Relaxed) as f64 / denom;
+    let cbv_past = STATS.cbv_past_size.swap(0, Ordering::Relaxed) as f64 / denom;
+    let cbv_past_256 = STATS.cbv_past_256.swap(0, Ordering::Relaxed) as f64 / denom;
+    let cbv_dyn = STATS.cbv_dynamic_idx.swap(0, Ordering::Relaxed) as f64 / denom;
+    let oob_sites = oob_seen().lock().unwrap_or_else(|p| p.into_inner()).len();
+    let dyn_sites = dyn_seen().lock().unwrap_or_else(|p| p.into_inner()).len();
+
+    tracing::debug!(
+        cbv_per_frame = format_args!("{cbv_total:.0}"),
+        past_size = format_args!("{cbv_past:.1}"),
+        past_256 = format_args!("{cbv_past_256:.1}"),
+        dynamic_indexed = format_args!("{cbv_dyn:.1}"),
+        oob_sites,
+        dyn_sites,
+        "constcheck bounds summary per frame"
     );
 }

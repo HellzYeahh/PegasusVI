@@ -41,10 +41,9 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         std::panic::set_hook(Box::new(move |info| {
             print(info);
             let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
-            let ctx_line = match pegasus_core::crash_context::current(&mut ctx_buf) {
-                Some(ctx) => format!("  context: {ctx}\n"),
-                None => String::new(),
-            };
+            let ctx_line = pegasus_core::crash_context::current(&mut ctx_buf)
+                .map(|ctx| format!("  context: {ctx}\n"))
+                .unwrap_or_default();
             append_to_log(&format!(
                 "pegasus: panic on thread {:?}: {info}\n{ctx_line}{}",
                 std::thread::current().name().unwrap_or("?"),
@@ -57,8 +56,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let text = format!("{text}\n{}", title_output());
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -69,9 +67,16 @@ fn append_to_log(text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = write!(
+            f,
+            "unix time {now}, process {}\n{text}\n",
+            std::process::id()
+        );
     }
 }
 
@@ -98,7 +103,9 @@ fn title_output() -> String {
     let Ok(said) = SAID.try_lock() else {
         return String::new();
     };
-    said.iter().map(|l| format!("  title said: {l}\n")).collect()
+    said.iter()
+        .map(|l| format!("  title said: {l}\n"))
+        .collect()
 }
 
 /// Installs the handlers; call once before running title code.
@@ -116,7 +123,7 @@ pub fn report_crashes() {
         SetUnhandledExceptionFilter(Some(filter));
     }
     #[cfg(feature = "diagnostics")]
-    crate::tls_watch::install();
+    crate::tls_guard::install_guard();
 }
 
 /// What the vectored handler reports as it happens.
@@ -158,11 +165,12 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
-                    *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
+                    let steps = if *base <= limit {
+                        ((limit - *base) >> 6).wrapping_add(1)
                     } else {
-                        base.wrapping_add(64)
+                        1
                     };
+                    *base = base.wrapping_add(steps.wrapping_mul(64));
                     let flags = cmp_flags(*base, limit);
                     context.EFlags = context.EFlags & !CMP_FLAGS | flags;
                     context.Rip += pass.len as u64;
@@ -331,12 +339,20 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         ((b(at + 3), b(at + 4)), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
+        let f = if prefix == 0x66 {
+            xmm[src].Low
+        } else {
+            xmm[src].High as u64
+        };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
-    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
     if prefix == 0x66 {
         // extrq: register form takes its fields from src, works on dst.
         if immediate && (modrm >> 3) & 7 != 0 {
@@ -356,7 +372,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
-        let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
+        let r = unsafe { crate::isa_emu::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
             return r;
         }
@@ -418,8 +434,7 @@ unsafe fn thrown(p: &[usize]) -> String {
         let types = p[3] + rva(p[2] + 12);
         let name = |i: usize| {
             let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
+            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char).to_string_lossy()
         };
         let first = name(0);
         let value = match &*first {
@@ -508,25 +523,37 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
-    // A breakpoint is a title assertion. One of them fires on a pointer
-    // read from the thread's static block (the texture-request job's lists
-    // at +0x188 to +0x1C8): the words
-    // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003 {
-        if let Some(index) = crate::tls::title_tls_index() {
-            let array: usize;
-            // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
+    // On breakpoint assertions, dump the watched TLS list-header region (+0x180..+0x1d0).
+    if code as u32 == 0x8000_0003u32 {
+        if let Some(tls_slot) = crate::tls::active_tls_slot() {
+            let tls_arr: usize;
+            // SAFETY: reads TEB+0x58 TLS array base for the faulting thread.
+            unsafe {
+                std::arch::asm!(
+                    "mov {arr}, gs:[0x58]",
+                    arr = out(reg) tls_arr,
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+            let tls_blk = if tls_arr == 0 {
+                0
+            } else {
+                // SAFETY: reads the title's TLS pointer slot for this thread.
+                unsafe { ((tls_arr + tls_slot as usize * 8) as *const usize).read() }
+            };
+            if tls_blk != 0 {
+                let mut dump = Vec::with_capacity(10);
+                for off in (0x180..0x1D0).step_by(8) {
+                    // SAFETY: live TLS block of the faulting thread.
+                    let word = unsafe { ((tls_blk + off) as *const u64).read() };
+                    dump.push(format!("{word:#x}"));
+                }
+                line(format!(
+                    "  title TLS block {tls_blk:#x} [+0x180..+0x1c8]: {}",
+                    dump.join(" ")
+                ));
                 #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
+                line(crate::tls_guard::at_assertion(tls_blk));
             }
         }
     }
@@ -542,12 +569,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
 /// thunks, leaf functions) is taken to have its return address at `rsp`.
-pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
+pub(crate) fn unwind(ctx: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames);
+    unwind_into(ctx, low, high, &mut frames);
     frames
 }
 
@@ -669,40 +696,40 @@ fn memory_at(address: usize) -> String {
     }
 }
 #[cfg(test)]
-mod clwb_loop_tests {
+mod tests {
     use super::*;
-    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD as WinExcRec;
 
     #[repr(align(32))]
-    struct AlignedCode([u8; 32]);
+    struct CodeBuf32([u8; 32]);
 
-    #[repr(align(16))]
-    struct AlignedContext(CONTEXT);
+    #[repr(C, align(16))]
+    struct Context16(CONTEXT);
 
     #[test]
-    fn clwb_loop_does_not_overflow_near_u64_max() {
-        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
-        let mut code = AlignedCode([0u8; 32]);
-        let loop_bytes = [
-            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+    fn clwb_sweep_wraps_cleanly_at_u64_max_boundary() {
+        // 64-byte cacheline flush loop across the top of the 64-bit address space.
+        let mut buf = CodeBuf32([0u8; 32]);
+        let seq = [
+            0x66u8, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x76, 0xF3,
         ];
-        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+        buf.0[..seq.len()].copy_from_slice(&seq);
 
-        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
-        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        let mut exc_rec: WinExcRec = unsafe { std::mem::zeroed() };
+        exc_rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
 
-        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
-        ctx.0.Rip = code.0.as_ptr() as u64;
-        ctx.0.Rax = 0;
-        ctx.0.Rdx = u64::MAX - 63;
+        let mut aligned_ctx = Context16(unsafe { std::mem::zeroed() });
+        aligned_ctx.0.Rip = buf.0.as_ptr() as u64;
+        aligned_ctx.0.Rax = 0;
+        aligned_ctx.0.Rdx = u64::MAX - 63;
 
-        let mut ptrs = EXCEPTION_POINTERS {
-            ExceptionRecord: &mut record,
-            ContextRecord: &mut ctx.0,
+        let mut exc_ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut exc_rec,
+            ContextRecord: &mut aligned_ctx.0,
         };
 
-        assert!(unsafe { emulate_amd_only(&mut ptrs) });
-        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
-        assert_eq!(ctx.0.Rax, 0);
+        assert!(unsafe { emulate_amd_only(&mut exc_ptrs) });
+        assert_eq!(aligned_ctx.0.Rip, buf.0.as_ptr() as u64 + seq.len() as u64);
+        assert_eq!(aligned_ctx.0.Rax, 0);
     }
 }

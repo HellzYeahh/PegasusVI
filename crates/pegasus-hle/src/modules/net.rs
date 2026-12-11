@@ -66,13 +66,44 @@ const WSAID_WSASENDMSG: Guid = Guid(
 type Socket = usize;
 type Handle = *mut c_void;
 
-/// Logs `what` for `destination` the first time (no payload, ever).
-fn once(what: &'static str, destination: String) {
-    static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetAction {
+    ConnectDenied,
+    LookupDenied,
+    ReverseDenied,
+    DatagramDenied,
+    BindLoopback,
+    BindDenied,
+    NamespaceDenied,
+    HttpConnectDenied,
+    HttpProxyIgnored,
+    HttpAutoProxyDenied,
+}
+
+impl NetAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ConnectDenied => "outbound connect denied",
+            Self::LookupDenied => "dns lookup denied",
+            Self::ReverseDenied => "reverse dns denied",
+            Self::DatagramDenied => "outbound datagram denied",
+            Self::BindLoopback => "wildcard bind redirected to loopback",
+            Self::BindDenied => "non-loopback bind denied",
+            Self::NamespaceDenied => "namespace query denied",
+            Self::HttpConnectDenied => "winhttp outbound connect denied",
+            Self::HttpProxyIgnored => "winhttp proxy setting ignored",
+            Self::HttpAutoProxyDenied => "winhttp proxy auto-detection denied",
+        }
+    }
+}
+
+/// Logs an offline-network enforcement decision once per `(action, target)` pair.
+fn log_once(action: NetAction, target: String) {
+    static SEEN: Mutex<Vec<(NetAction, String)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
-        tracing::debug!(%destination, "network: {what}");
-        seen.push((what, destination));
+    if !seen.iter().any(|(a, d)| *a == action && *d == target) {
+        tracing::debug!(action = action.label(), %target, "offline network guard");
+        seen.push((action, target));
     }
 }
 
@@ -144,11 +175,11 @@ fn shown(addr: Option<impl ToString>) -> String {
 
 /// True for a loopback `sockaddr`; otherwise logs it and sets
 /// `WSAENETUNREACH`. Other address families count as off the machine.
-fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
+fn reachable(action: NetAction, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
         Some(a) if loopback(a.ip()) => true,
         a => {
-            once(what, shown(a));
+            log_once(action, shown(a));
             wsa_error(WSAENETUNREACH);
             false
         }
@@ -161,7 +192,7 @@ fn reachable_name(name: Option<String>) -> bool {
     match name {
         Some(name) if !loopback_name(&name) => {
             let literal = name.parse::<IpAddr>().is_ok();
-            once("connect blocked", name);
+            log_once(NetAction::ConnectDenied, name);
             wsa_error(if literal {
                 WSAENETUNREACH
             } else {
@@ -183,7 +214,7 @@ fn resolvable(name: Option<String>) -> bool {
                 || name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()) =>
         {
-            once("name lookup blocked", name);
+            log_once(NetAction::LookupDenied, name);
             wsa_error(WSAHOST_NOT_FOUND);
             false
         }
@@ -196,7 +227,7 @@ fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
         ip => {
-            once("reverse lookup blocked", shown(ip));
+            log_once(NetAction::ReverseDenied, shown(ip));
             false
         }
     }
@@ -221,7 +252,7 @@ fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Op
 // Connects.
 
 pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
-    if !reachable("connect blocked", name, len) {
+    if !reachable(NetAction::ConnectDenied, name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32)(s, name, len)
@@ -236,7 +267,7 @@ pub extern "system" fn WSAConnect(
     sqos: *const c_void,
     gqos: *const c_void,
 ) -> i32 {
-    if !reachable("connect blocked", name, len) {
+    if !reachable(NetAction::ConnectDenied, name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSAConnect": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void) -> i32)(
@@ -315,7 +346,7 @@ pub extern "system" fn WSAConnectByList(
         };
         if !entries
             .iter()
-            .all(|e| reachable("connect blocked", e.addr, e.len))
+            .all(|e| reachable(NetAction::ConnectDenied, e.addr, e.len))
         {
             return 0;
         }
@@ -335,7 +366,7 @@ pub extern "system" fn WSAJoinLeaf(
     gqos: *const c_void,
     flags: u32,
 ) -> Socket {
-    if !reachable("connect blocked", name, len) {
+    if !reachable(NetAction::ConnectDenied, name, len) {
         return INVALID_SOCKET;
     }
     host!("ws2_32.dll", "WSAJoinLeaf": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void, u32) -> Socket)(
@@ -360,7 +391,7 @@ extern "system" fn connect_ex(
     sent: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    if !reachable("connect blocked", name, len) {
+    if !reachable(NetAction::ConnectDenied, name, len) {
         return 0;
     }
     let (mut real, mut size) = (0usize, 0u32);
@@ -445,7 +476,7 @@ pub extern "system" fn sendto(
     to: *const u8,
     to_len: i32,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
+    if !to.is_null() && !stream(s) && !reachable(NetAction::DatagramDenied, to, to_len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
@@ -464,7 +495,7 @@ pub extern "system" fn WSASendTo(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
+    if !to.is_null() && !stream(s) && !reachable(NetAction::DatagramDenied, to, to_len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32)(
@@ -500,7 +531,7 @@ pub extern "system" fn WSASendMsg(
     // SAFETY: the title passes a `WSAMSG` or null.
     if let Some(m) = unsafe { message.cast::<MessageName>().as_ref() }
         && !m.name.is_null()
-        && !reachable("datagram blocked", m.name, m.len)
+        && !reachable(NetAction::DatagramDenied, m.name, m.len)
     {
         return SOCKET_ERROR;
     }
@@ -518,7 +549,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
-            once("bind narrowed to loopback", a.to_string());
+            log_once(NetAction::BindLoopback, a.to_string());
             // SAFETY: `socket_addr` checked `len` readable bytes.
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
             match a {
@@ -528,7 +559,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
             host_bind(s, local.as_ptr(), len)
         }
         a => {
-            once("bind blocked", shown(a));
+            log_once(NetAction::BindDenied, shown(a));
             wsa_error(WSAEADDRNOTAVAIL);
             SOCKET_ERROR
         }
@@ -636,7 +667,7 @@ pub extern "system" fn WSALookupServiceBeginA(
     _flags: u32,
     _lookup: *mut Handle,
 ) -> i32 {
-    once("name-space query blocked", "any".into());
+    log_once(NetAction::NamespaceDenied, "any".into());
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
 }
@@ -727,7 +758,7 @@ pub extern "system" fn WinHttpConnect(
     if let Some(name) = wide(server)
         && !loopback_name(&name)
     {
-        once("HTTP connection blocked", format!("{name}:{port}"));
+        log_once(NetAction::HttpConnectDenied, format!("{name}:{port}"));
         // SAFETY: no pointers.
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
         return std::ptr::null_mut();
@@ -747,7 +778,7 @@ pub extern "system" fn WinHttpOpen(
     flags: u32,
 ) -> Handle {
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
-        once("HTTP proxy ignored", format!("access type {access}"));
+        log_once(NetAction::HttpProxyIgnored, format!("access type {access}"));
     }
     host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
@@ -766,7 +797,10 @@ pub extern "system" fn WinHttpSetOption(
     len: u32,
 ) -> i32 {
     if option == WINHTTP_OPTION_PROXY {
-        once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
+        log_once(
+            NetAction::HttpProxyIgnored,
+            String::from("WINHTTP_OPTION_PROXY"),
+        );
         return 1;
     }
     host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
@@ -776,7 +810,7 @@ pub extern "system" fn WinHttpSetOption(
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).
 fn no_auto_proxy() -> u32 {
-    once("HTTP proxy auto-detection blocked", "WPAD/PAC".into());
+    log_once(NetAction::HttpAutoProxyDenied, String::from("WPAD/PAC"));
     ERROR_WINHTTP_AUTODETECTION_FAILED
 }
 

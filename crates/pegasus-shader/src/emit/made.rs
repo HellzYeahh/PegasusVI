@@ -1,609 +1,787 @@
-//! First-lane reads of values made of scalars.
+//! Shadow scalar-derived VGPR analysis for Wave32 `v_readfirstlane_b32` elision.
 //!
-//! The console compiler does a wave's scalar float arithmetic in VGPRs: it moves the scalars
-//! in, computes in every lane of EXEC, and takes the result back with `v_readfirstlane` (a
-//! light's direction normalised, a reciprocal, the bits of a mask still to walk kept across
-//! a loop). Every lane of EXEC holds the same result, a function of the scalars alone.
+//! GFX10 lacks a scalar floating-point unit, so console shaders routinely copy
+//! wave-uniform SGPRs into VGPRs, evaluate float math across active EXEC lanes,
+//! and extract the identical result back with `v_readfirstlane_b32`. Under
+//! Wave64-as-2xWave32 execution, generic `v_readfirstlane_b32` lowering demands
+//! cross-half LDS synchronization barriers.
 //!
-//! A console wave64 program in two host waves of 32 cannot ask "the first lane of EXEC" of
-//! one host wave: the lane may be in the other one, and where EXEC is a guard (the wave took
-//! the branch together, [`crate::structure::structure_wide`]) a host wave may have no lane in
-//! EXEC at all. The lowering then makes the halves meet twice per read (who has a lane, then
-//! its value: four group barriers), and such reads stand inside the loops over lights.
-//!
-//! None of that is needed for these values. What the lanes of EXEC hold is what the
-//! instructions make of the scalars, so every thread can compute it for itself, whether its
-//! own lane is in EXEC or not: the same instructions on the thread's scalars, without the
-//! guards. [`find`] names the values for which that holds and the reads it serves; the
-//! lowering keeps "what the scalars make" beside the register's value for them
-//! (`Lower::free`) and gives a read that.
-//!
-//! What is proved, per value (nothing is taken from the shape of the code):
-//!
-//! - it is written by a plain vector instruction (no DPP, no SDWA, no lane operation, no
-//!   carry) whose operands are scalars that are not lane masks, constants, and such values
-//!   again; or by a select (`v_cndmask_b32`) between such operands on the result of a
-//!   compare of such operands, which is one answer for the wave; or it joins such values;
-//! - a lane that runs the instruction ran the instructions that made its operands (their
-//!   guards follow from this one's and from what holds in the block), so in a lane of EXEC
-//!   the operands are what the scalars made, not what the register held before;
-//! - at the read, a lane of EXEC ran the instruction that made the value, and the console
-//!   wave has a lane in EXEC: either the read has no guard (a thread that gets there is such
-//!   a lane), or it stands where every lane runs, behind the edge of a wave-wide branch
-//!   that is only taken with some lane of that EXEC. (With EXEC empty the console reads lane
-//!   0's old register; the read is left to the exchange then.)
-//!
-//! A condition that must still hold later is only compared with one made earlier where the
-//! lane bits it is built from cannot have been written again in between: both instructions
-//! are dominated by the writers of those bits, and for a value carried around a loop by a
-//! join the writers must dominate the join.
+//! [`find`] proves via a greatest fixed point which VGPR values and `v_cmp_*`
+//! masks depend purely on non-mask scalars (and wave-uniform control flow), so
+//! every host thread can maintain an unguarded shadow copy (`Lower::free`) and
+//! satisfy qualifying `v_readfirstlane_b32` instructions locally with zero
+//! barriers.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Meets, Structured};
+use crate::ir::{self, EXEC, Inst, Program, Reg, Value};
+use crate::structure::{Atom, Bool, LaneExit};
+use crate::structure::{Meets, Structured};
 
-/// What [`find`] proved.
+const MAX_UNWRAP_DEPTH: usize = 6;
+const MAX_SOLVER_BUDGET: usize = 256;
+
+type ValueSet = HashSet<Value>;
+type SiteSet = HashSet<(usize, usize)>;
+
+/// Analysis output naming scalar-reproducible VGPR values, compares, and reads.
 #[derive(Debug, Default)]
-pub(super) struct Made {
-    /// Values for which the lowering keeps what the scalars make beside the register's value.
-    pub needed: HashSet<Value>,
-    /// Compares (block, instruction) of such values that a select among them reads: lowered
-    /// from what the scalars make of their operands, so that every thread has the answer.
-    pub compares: HashSet<(usize, usize)>,
-    /// The first-lane reads (block, instruction) that are given it.
-    pub reads: HashSet<(usize, usize)>,
+pub(in crate::emit) struct Made {
+    /// VGPR SSA values requiring an unguarded shadow copy alongside the register.
+    pub needed: ValueSet,
+    /// `(block, inst)` vector compares consumed by shadow-tracked `v_cndmask_b32`.
+    pub compares: SiteSet,
+    /// `(block, inst)` `v_readfirstlane_b32` sites satisfied directly from shadow state.
+    pub reads: SiteSet,
 }
 
-/// Under what a lane holds what the scalars make.
+/// Lane predicate under which a thread's register equals the scalar-derived value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tag {
-    /// Every lane that holds the value at all (that got to where it is written).
-    Every,
-    /// The lanes in which this held when the value was written.
-    When(Bool),
+enum ValidityScope {
+    Unconditional,
+    Guarded(Bool),
 }
 
-/// An instruction that can make a value of scalars.
+/// Classification of VALU instructions eligible for shadow scalar evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A plain vector instruction and the VGPR dword it writes, lane by lane, from its
-    /// operands alone.
-    Plain(Value),
-    /// A compare and (the low dword of) the lane mask it writes.
-    Compare(Value),
-    /// A select on the lane mask `1`, writing `0`.
-    Select(Value, Value),
+enum ValuRole {
+    /// Lane-independent 32-bit VGPR producer.
+    Compute(Value),
+    /// `v_cmp_*` producing a scalar lane mask (tracked by low dword).
+    Compare { mask: Value },
+    /// `v_cndmask_b32` writing `dst` conditioned on scalar mask `mask`.
+    Select { dst: Value, mask: Value },
 }
 
-fn kind(inst: &Inst) -> Option<Kind> {
-    let Fields::Valu(v) = &inst.fields else {
+fn classify_valu(inst: &Inst) -> Option<ValuRole> {
+    let Fields::Valu(ref valu) = inst.fields else {
         return None;
     };
-    let name = inst.name();
-    if v.dpp.is_some() || v.sdwa.is_some() {
+    if valu.dpp.is_some() || valu.sdwa.is_some() {
         return None;
     }
-    // (EXEC as an operand is a lane mask read as a number)
-    if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1) || *o == Operand::Const(252)) {
+    let reads_exec_as_num = valu.src.iter().any(|op| {
+        matches!(*op, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+            || *op == Operand::Const(252)
+    });
+    if reads_exec_as_num {
         return None;
     }
-    if name.starts_with("v_cmp_") {
-        // (not `v_cmpx`: that one writes EXEC)
-        let Some(Operand::Scalar { code, .. }) = v.dst else {
+
+    let mnemonic = inst.name();
+    if mnemonic.starts_with("v_cmp_") {
+        let Some(Operand::Scalar { code, .. }) = valu.dst else {
             return None;
         };
-        return inst.write(Reg::S(code)).map(Kind::Compare);
+        return inst
+            .write(Reg::S(code))
+            .map(|mask| ValuRole::Compare { mask });
     }
-    if name.starts_with("v_cmp")
-        || name.starts_with("v_mbcnt")
-        || name.contains("lane")
-        || name.contains("_co_")
-        || name.contains("_ci_")
-        || !matches!(v.dst, Some(Operand::Vector { .. }))
-    {
+
+    let disqualified = mnemonic.starts_with("v_cmp")
+        || mnemonic.starts_with("v_mbcnt")
+        || mnemonic.contains("lane")
+        || mnemonic.contains("_co_")
+        || mnemonic.contains("_ci_")
+        || !matches!(valu.dst, Some(Operand::Vector { .. }));
+    if disqualified || partial(mnemonic) {
         return None;
     }
-    let &[(Reg::V(_), w)] = inst.writes.as_slice() else {
+
+    let &[(Reg::V(_), dst_val)] = inst.writes.as_slice() else {
         return None;
     };
-    // (a result of 16 bits keeps the other half of the register's old value, which a lane
-    // outside EXEC does not have as the scalars made it)
-    if partial(name) {
-        return None;
-    }
-    if name == "v_cndmask_b32" {
-        let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else {
+
+    if mnemonic == "v_cndmask_b32" {
+        let Some(&Operand::Scalar { code, .. }) = valu.src.get(2) else {
             return None;
         };
-        return inst.read(Reg::S(code)).map(|m| Kind::Select(w, m));
+        let mask_val = inst.read(Reg::S(code))?;
+        return Some(ValuRole::Select {
+            dst: dst_val,
+            mask: mask_val,
+        });
     }
-    Some(Kind::Plain(w))
+    Some(ValuRole::Compute(dst_val))
 }
 
-/// Whether `name` writes 16 bits of its destination and keeps the rest.
-pub(super) fn partial(name: &str) -> bool {
-    if name.starts_with("v_pk_") || name.starts_with("v_cvt_pk") {
+/// Returns `true` if `mnemonic` writes only a 16-bit or 8-bit sub-register,
+/// preserving unmodified upper bits from the destination VGPR.
+pub(in crate::emit) fn partial(mnemonic: &str) -> bool {
+    if mnemonic.starts_with("v_pk_") || mnemonic.starts_with("v_cvt_pk") {
         return false;
     }
-    if name.contains("mixlo") || name.contains("mixhi") {
+    if mnemonic.contains("mixlo") || mnemonic.contains("mixhi") {
         return true;
     }
-    // the first type in the name is the result's (`v_cvt_f32_f16`: 32 bits)
-    name.split('_')
-        .find(|t| t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()) && matches!(&t[..1], "f" | "i" | "u" | "b"))
-        .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
+    mnemonic
+        .split('_')
+        .find(|tok| {
+            let bytes = tok.as_bytes();
+            bytes.len() > 1
+                && matches!(bytes[0], b'f' | b'i' | b'u' | b'b')
+                && bytes[1..].iter().all(u8::is_ascii_digit)
+        })
+        .is_some_and(|tok| tok.ends_with("16") || tok.ends_with('8'))
 }
 
-/// The registers an instruction reads as operands ([`crate::ir::operand_reads`]) and, for
-/// one that adds into its destination (`v_fmac_f32` and the like), the destination: its old
-/// value is an operand there, which the lowering reads as one.
-pub(super) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
-    let mut regs = crate::ir::operand_reads(p, inst);
-    let name = inst.name();
-    let accumulates = name.contains("mac_") || name.starts_with("v_dot") && name.contains("c_");
-    if accumulates && let Fields::Valu(v) = &inst.fields && let Some(Operand::Vector { reg, .. }) = v.dst {
-        regs.push(Reg::V(reg));
+/// Returns operand register reads plus the implicit destination accumulator
+/// register for MAC / dot-accumulate VALU instructions.
+pub(in crate::emit) fn operands(program: &Program, inst: &Inst) -> Vec<Reg> {
+    let mut out_regs = ir::operand_reads(program, inst);
+    let mnemonic = inst.name();
+    let is_accum =
+        mnemonic.contains("mac_") || (mnemonic.starts_with("v_dot") && mnemonic.contains("c_"));
+    if is_accum
+        && let Fields::Valu(ref valu) = inst.fields
+        && let Some(Operand::Vector { reg: dst_reg, .. }) = valu.dst
+    {
+        out_regs.push(Reg::V(dst_reg));
     }
-    regs
+    out_regs
 }
 
-/// The registers of the lane mask a select reads (not operands made of scalars: the compare
-/// that wrote the mask is asked instead).
-fn select_mask(inst: &Inst) -> Option<u8> {
-    match &inst.fields {
-        Fields::Valu(v) if inst.name() == "v_cndmask_b32" => match v.src.get(2) {
-            Some(&Operand::Scalar { code, .. }) => Some(code),
-            _ => None,
-        },
-        _ => None,
+fn cndmask_scalar_code(inst: &Inst) -> Option<u8> {
+    if inst.name() != "v_cndmask_b32" {
+        return None;
     }
-}
-
-/// Joins [`implied`] takes apart one inside the other, and the steps it takes for one
-/// question, before the answer is "not known".
-const DEPTH: usize = 6;
-const STEPS: usize = 256;
-
-/// The masks a joined mask's bit can be a copy of: `x` is a lane mask joined at a block's
-/// entry (EXEC put back after a branch's arms or around a loop: an [`Atom::Phi`]). A lane's
-/// bit of it is the bit of the mask that came over the edge the lane arrived by. Where that
-/// mask is again a joined mask's bare bit (loops that put EXEC back as they found it hand
-/// the same bit round: the inner loop's join, the join behind it, the outer loop's), the
-/// lane's bit is in the end a copy of a mask that came in from outside those joins.
-///
-/// Returns those masks with the blocks their edges leave, or `None` if there is none or the
-/// copies cannot be followed. A join is only followed into another whose block lies under
-/// `x`'s (dominated by it) and dominates the edge that brings its bit: from the moment the
-/// outside mask came in until the lane stands anywhere under `x`'s block, the lane then
-/// never left the blocks `x`'s block dominates (it would have had to come back in through
-/// that block, by an edge from outside). So an outside mask still says now what it said
-/// then if none of its lane bits is written under `x`'s block: the caller's check.
-fn copied_from(
-    p: &Program,
-    st: &Structured,
-    def: &HashMap<Value, (usize, Option<usize>)>,
-    dominates: &dyn Fn(usize, usize) -> bool,
-    x: Value,
-) -> Option<(usize, Vec<(Bool, usize)>, bool)> {
-    let join = |e: Bool| match st.bools.node(e) {
-        Some((Atom::Phi(z), Bool::FALSE, Bool::TRUE)) if st.masks.get(&z) == Some(&e) => match def.get(&z) {
-            Some(&(block, None)) => Some((z, block)),
-            _ => None,
-        },
-        _ => None,
+    let Fields::Valu(ref valu) = inst.fields else {
+        return None;
     };
-    let (_, head) = join(*st.masks.get(&x)?)?;
-    let (mut inside, mut work, mut outside) = (vec![x], vec![x], Vec::new());
-    let mut handed_round = false;
-    while let Some(y) = work.pop() {
-        let (edges, &(block, _)) = (st.phi_masks.get(&y)?, def.get(&y)?);
-        let preds = &p.blocks[block].preds;
-        if edges.len() != preds.len() {
+    match valu.src.get(2) {
+        Some(&Operand::Scalar { code: mask_reg, .. }) => Some(mask_reg),
+        _ => None,
+    }
+}
+
+/// Dominator tree helper over IR blocks.
+struct DomTree {
+    rpo: Vec<usize>,
+    idom: Vec<usize>,
+}
+
+impl DomTree {
+    fn build(program: &Program) -> Self {
+        let rpo = ir::reverse_postorder(&program.blocks);
+        let mut rpo_rank = vec![usize::MAX; program.blocks.len()];
+        for (pos, &blk) in rpo.iter().enumerate() {
+            rpo_rank[blk] = pos;
+        }
+        let idom = ir::idoms(&program.blocks, &rpo, &rpo_rank);
+        Self { rpo, idom }
+    }
+
+    fn dominates(&self, anc: usize, mut cur: usize) -> bool {
+        loop {
+            if anc == cur {
+                return true;
+            }
+            let parent = self.idom.get(cur).copied().unwrap_or(usize::MAX);
+            if parent == cur || parent == usize::MAX {
+                return false;
+            }
+            cur = parent;
+        }
+    }
+}
+
+/// Unwrapped incoming mask sources for a joined EXEC/lane-mask phi.
+struct UnwrappedPhi {
+    head_blk: usize,
+    incoming_edges: Vec<(Bool, usize)>,
+    cyclic_handoff: bool,
+}
+
+/// Memoized boolean entailment solver with phi-mask case splitting.
+struct EntailmentCtx<'a> {
+    prog: &'a Program,
+    st: &'a Structured,
+    dom: &'a DomTree,
+    defs: &'a HashMap<Value, (usize, Option<usize>)>,
+    meets_cache: RefCell<Meets>,
+    query_cache: RefCell<HashMap<(Vec<(Bool, bool)>, usize, Bool), bool>>,
+}
+
+impl<'a> EntailmentCtx<'a> {
+    fn new(
+        prog: &'a Program,
+        st: &'a Structured,
+        dom: &'a DomTree,
+        defs: &'a HashMap<Value, (usize, Option<usize>)>,
+    ) -> EntailmentCtx<'a> {
+        Self {
+            prog,
+            st,
+            dom,
+            defs,
+            meets_cache: RefCell::new(Meets::default()),
+            query_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn bare_phi_mask(&self, expr: Bool) -> Option<(Value, usize)> {
+        let (Atom::Phi(phi_val), Bool::FALSE, Bool::TRUE) = self.st.bools.node(expr)? else {
+            return None;
+        };
+        if self.st.masks.get(&phi_val) != Some(&expr) {
             return None;
         }
-        for (&e, &q) in edges.iter().zip(preds) {
-            match join(e) {
-                Some((z, zb)) if st.phi_masks.contains_key(&z) && dominates(head, zb) && dominates(zb, q) => {
-                    handed_round = true;
-                    if !inside.contains(&z) {
-                        inside.push(z);
-                        work.push(z);
+        match self.defs.get(&phi_val) {
+            Some(&(blk, None)) => Some((phi_val, blk)),
+            _ => None,
+        }
+    }
+
+    fn unwrap_phi(&self, root_phi: Value) -> Option<UnwrappedPhi> {
+        let root_expr = *self.st.masks.get(&root_phi)?;
+        let (_, head_blk) = self.bare_phi_mask(root_expr)?;
+
+        let mut seen = vec![root_phi];
+        let mut stack = vec![root_phi];
+        let mut incoming_edges = Vec::new();
+        let mut cyclic_handoff = false;
+
+        while let Some(cur_phi) = stack.pop() {
+            let edge_masks = self.st.phi_masks.get(&cur_phi)?;
+            let &(cur_blk, _) = self.defs.get(&cur_phi)?;
+            let preds = &self.prog.blocks[cur_blk].preds;
+            if edge_masks.len() != preds.len() {
+                return None;
+            }
+            for (&edge_expr, &pred_blk) in edge_masks.iter().zip(preds) {
+                if let Some((next_phi, next_blk)) = self.bare_phi_mask(edge_expr)
+                    && self.st.phi_masks.contains_key(&next_phi)
+                    && self.dom.dominates(head_blk, next_blk)
+                    && self.dom.dominates(next_blk, pred_blk)
+                {
+                    cyclic_handoff = true;
+                    if !seen.contains(&next_phi) {
+                        seen.push(next_phi);
+                        stack.push(next_phi);
+                    }
+                } else {
+                    incoming_edges.push((edge_expr, pred_blk));
+                }
+            }
+        }
+
+        if incoming_edges.is_empty() {
+            None
+        } else {
+            Some(UnwrappedPhi {
+                head_blk,
+                incoming_edges,
+                cyclic_handoff,
+            })
+        }
+    }
+
+    fn is_clobbered_under(&self, expr: Bool, barrier_blks: &[usize]) -> bool {
+        self.st.bools.support(expr).iter().any(|atom| {
+            atom.values().any(|val| {
+                self.defs.get(&val).is_some_and(|&(def_blk, _)| {
+                    barrier_blks
+                        .iter()
+                        .any(|&hb| self.dom.dominates(hb, def_blk))
+                })
+            })
+        })
+    }
+
+    fn is_settled_before(&self, expr: Bool, block_id: usize) -> bool {
+        self.st.bools.support(expr).iter().all(|atom| {
+            atom.values().all(|val| {
+                self.defs.get(&val).is_none_or(|&(def_blk, _)| {
+                    def_blk != block_id && self.dom.dominates(def_blk, block_id)
+                })
+            })
+        })
+    }
+
+    fn entails(&self, assumptions: &[(Bool, bool)], at_blk: usize, goal: Bool) -> bool {
+        let cache_key = (assumptions.to_vec(), at_blk, goal);
+        if let Some(&known) = self.query_cache.borrow().get(&cache_key) {
+            return known;
+        }
+        let mut budget = MAX_SOLVER_BUDGET;
+        let result = self.entails_rec(
+            assumptions,
+            at_blk,
+            &[],
+            goal,
+            MAX_UNWRAP_DEPTH,
+            &mut budget,
+        );
+        self.query_cache.borrow_mut().insert(cache_key, result);
+        result
+    }
+
+    fn entails_rec(
+        &self,
+        assumptions: &[(Bool, bool)],
+        at_blk: usize,
+        barriers: &[usize],
+        goal: Bool,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+
+        let mut negated = Vec::with_capacity(assumptions.len() + 1);
+        negated.extend_from_slice(assumptions);
+        negated.push((goal, false));
+        if !self
+            .st
+            .bools
+            .meet_seen(&negated, &mut self.meets_cache.borrow_mut())
+        {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+
+        // Case 1: expand a phi-mask goal into its incoming edges.
+        if let Some((goal_phi, _)) = self.bare_phi_mask(goal)
+            && let Some(unwrapped) = self.unwrap_phi(goal_phi)
+            && self.dom.dominates(unwrapped.head_blk, at_blk)
+        {
+            let mut next_barriers = barriers.to_vec();
+            next_barriers.push(unwrapped.head_blk);
+            let all_edges_hold = unwrapped.incoming_edges.iter().all(|&(edge_expr, _)| {
+                !self.is_clobbered_under(edge_expr, &next_barriers)
+                    && self.entails_rec(
+                        assumptions,
+                        at_blk,
+                        &next_barriers,
+                        edge_expr,
+                        depth - 1,
+                        budget,
+                    )
+            });
+            if all_edges_hold {
+                return true;
+            }
+        }
+
+        // Case 2: split on any phi-mask atom appearing in the assumptions.
+        let mut phi_atoms = Vec::new();
+        for &(expr, _) in assumptions {
+            for atom in self.st.bools.support(expr) {
+                if let Atom::Phi(phi_val) = atom {
+                    phi_atoms.push(phi_val);
+                }
+            }
+        }
+
+        for phi_val in phi_atoms {
+            let Some(&phi_bit) = self.st.masks.get(&phi_val) else {
+                continue;
+            };
+            let Some(unwrapped) = self.unwrap_phi(phi_val) else {
+                continue;
+            };
+            if !self.dom.dominates(unwrapped.head_blk, at_blk) {
+                continue;
+            }
+
+            let mut next_barriers = barriers.to_vec();
+            next_barriers.push(unwrapped.head_blk);
+            let any_edge_stale = unwrapped
+                .incoming_edges
+                .iter()
+                .any(|&(edge_expr, _)| self.is_clobbered_under(edge_expr, &next_barriers));
+            if any_edge_stale
+                || (unwrapped.cyclic_handoff && self.is_clobbered_under(goal, &next_barriers))
+            {
+                continue;
+            }
+
+            let mut false_branch = Vec::with_capacity(assumptions.len() + 1);
+            false_branch.extend_from_slice(assumptions);
+            false_branch.push((phi_bit, false));
+            if !self.entails_rec(
+                &false_branch,
+                at_blk,
+                &next_barriers,
+                goal,
+                depth - 1,
+                budget,
+            ) {
+                continue;
+            }
+
+            let true_branches_hold =
+                unwrapped
+                    .incoming_edges
+                    .iter()
+                    .all(|&(edge_expr, pred_blk)| {
+                        let mut branch_facts = Vec::with_capacity(assumptions.len() + 2);
+                        branch_facts.extend_from_slice(assumptions);
+                        branch_facts.push((phi_bit, true));
+                        branch_facts.push((edge_expr, true));
+                        self.entails_rec(
+                            &branch_facts,
+                            pred_blk,
+                            &next_barriers,
+                            goal,
+                            depth - 1,
+                            budget,
+                        )
+                    });
+            if true_branches_hold {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn scope_holds(
+        &self,
+        assumptions: &[(Bool, bool)],
+        at_blk: usize,
+        scope: Option<ValidityScope>,
+    ) -> bool {
+        match scope {
+            None => false,
+            Some(ValidityScope::Unconditional) => true,
+            Some(ValidityScope::Guarded(cond)) => self.entails(assumptions, at_blk, cond),
+        }
+    }
+}
+
+/// Verifies that the backward VGPR/compare dependency cone of a first-lane read
+/// is wave-uniform across all per-lane control-flow regions.
+fn collect_uniform_cone(
+    program: &Program,
+    defs: &HashMap<Value, (usize, Option<usize>)>,
+    lane_regions: &[(usize, Vec<bool>)],
+    root_val: Value,
+    read_blk: usize,
+) -> Option<(HashSet<Value>, HashSet<(usize, usize)>)> {
+    let crosses_lane_branch = |def_blk: usize, use_blk: usize| -> bool {
+        lane_regions
+            .iter()
+            .any(|(_, mask)| mask[def_blk] && !mask[use_blk])
+    };
+    let merges_lane_branch = |merge_blk: usize| -> bool {
+        lane_regions.iter().any(|(br_blk, mask)| {
+            !mask[merge_blk]
+                && program.blocks[merge_blk]
+                    .preds
+                    .iter()
+                    .any(|&pred| pred == *br_blk || mask[pred])
+        })
+    };
+    let vgpr_deps = |blk_id: usize, inst_pos: usize| -> Vec<Value> {
+        let inst = &program.blocks[blk_id].insts[inst_pos];
+        operands(program, inst)
+            .into_iter()
+            .filter_map(|reg| matches!(reg, Reg::V(_)).then(|| inst.read(reg)).flatten())
+            .collect()
+    };
+
+    let mut needed_vals = HashSet::new();
+    let mut needed_cmps = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut queue = vec![(root_val, read_blk)];
+
+    while let Some((val, use_blk)) = queue.pop() {
+        if !visited.insert((val, use_blk)) {
+            continue;
+        }
+        needed_vals.insert(val);
+
+        let Some(&(def_blk, inst_opt)) = defs.get(&val) else {
+            continue;
+        };
+        if crosses_lane_branch(def_blk, use_blk) {
+            return None;
+        }
+
+        match inst_opt {
+            None => {
+                if merges_lane_branch(def_blk) {
+                    return None;
+                }
+                if let Some(phi) = program.blocks[def_blk].phis.iter().find(|p| p.value == val) {
+                    for &arg in &phi.args {
+                        queue.push((arg, def_blk));
                     }
                 }
-                _ => outside.push((e, q)),
             }
-        }
-    }
-    (!outside.is_empty()).then_some((head, outside, handed_round))
-}
-
-/// Whether `t` holds in every lane that is in block `at` with all of `facts` holding.
-///
-/// Where that does not follow from the conditions as they stand, a joined lane mask is
-/// taken apart ([`copied_from`]), up to `depth` of them one inside the other:
-/// - `t` itself a joined mask's bit holds if every mask it can be a copy of does;
-/// - with a joined mask's bit among the facts, `t` follows if it does with the bit clear
-///   and with the bit set together with each mask it can be a copy of.
-///
-/// That needs the lane to have come through the join's block (it dominates `at`; for a join
-/// found on an edge of another, the block that edge leaves), and the masks to be built from
-/// lane bits that are not written again between the join and where the facts are taken:
-/// none whose writer is dominated by the join's block or by one of `through`, the blocks of
-/// the joins already taken apart (a bit written in a loop the join heads would be the last
-/// round's on the edge and this round's in `facts`).
-#[allow(clippy::too_many_arguments)]
-fn implied(
-    p: &Program,
-    st: &Structured,
-    def: &HashMap<Value, (usize, Option<usize>)>,
-    dominates: &dyn Fn(usize, usize) -> bool,
-    (seen, steps): (&std::cell::RefCell<Meets>, &std::cell::Cell<usize>),
-    (facts, at, through): (&[(Bool, bool)], usize, &[usize]),
-    t: Bool,
-    depth: usize,
-) -> bool {
-    // (a question that takes too many steps is answered "not known")
-    if steps.get() == 0 {
-        return false;
-    }
-    steps.set(steps.get() - 1);
-    let mut all: Vec<(Bool, bool)> = facts.to_vec();
-    all.push((t, false));
-    if !st.bools.meet_seen(&all, &mut seen.borrow_mut()) {
-        return true;
-    }
-    if depth == 0 {
-        return false;
-    }
-    // whether a lane bit `e` is built from may have been written again under one of `blocks`
-    let stale = |e: Bool, blocks: &[usize]| {
-        st.bools.support(e).iter().any(|a| {
-            a.values().any(|v| def.get(&v).is_some_and(|&(d, _)| blocks.iter().any(|&j| dominates(j, d))))
-        })
-    };
-    if let Some((Atom::Phi(x), Bool::FALSE, Bool::TRUE)) = st.bools.node(t)
-        && st.masks.get(&x) == Some(&t)
-        && let Some((head, outside, _)) = copied_from(p, st, def, dominates, x)
-        && dominates(head, at)
-    {
-        let mut through = through.to_vec();
-        through.push(head);
-        if outside.iter().all(|&(e, _)| {
-            !stale(e, &through) && implied(p, st, def, dominates, (seen, steps), (facts, at, &through), e, depth - 1)
-        }) {
-            return true;
-        }
-    }
-    let joins: Vec<Value> = facts
-        .iter()
-        .flat_map(|f| st.bools.support(f.0))
-        .filter_map(|a| match a {
-            Atom::Phi(x) => Some(x),
-            _ => None,
-        })
-        .collect();
-    joins.into_iter().any(|x| {
-        let Some(&bit) = st.masks.get(&x) else {
-            return false;
-        };
-        let Some((head, outside, handed_round)) = copied_from(p, st, def, dominates, x) else {
-            return false;
-        };
-        if !dominates(head, at) {
-            return false;
-        }
-        let mut through = through.to_vec();
-        through.push(head);
-        // (handed round a loop, the bit is as old as the loop's start: `t` must not be
-        // built from bits written in the loop either)
-        if outside.iter().any(|&(e, _)| stale(e, &through)) || handed_round && stale(t, &through) {
-            return false;
-        }
-        let with = |more: &[(Bool, bool)], at: usize| {
-            let mut f = facts.to_vec();
-            f.extend_from_slice(more);
-            implied(p, st, def, dominates, (seen, steps), (&f, at, &through), t, depth - 1)
-        };
-        // (with the bit clear nothing new is known: only what already followed)
-        with(&[(bit, false)], at) && outside.iter().all(|&(e, q)| with(&[(bit, true), (e, true)], q))
-    })
-}
-
-/// The values made of scalars and the first-lane reads they serve. `all`: per block, whether
-/// every lane runs it (`lower::all_lane_blocks`).
-pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
-    let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut index = vec![usize::MAX; p.blocks.len()];
-    for (n, &b) in order.iter().enumerate() {
-        index[b] = n;
-    }
-    let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let dominates = |a: usize, mut b: usize| loop {
-        if a == b {
-            return true;
-        }
-        let d = idom.get(b).copied().unwrap_or(usize::MAX);
-        if d == b || d == usize::MAX {
-            return false;
-        }
-        b = d;
-    };
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    // where each value is written (program inputs: nowhere, before everything)
-    let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
-    // the VGPR values made of scalars, and the compares' answers (by the mask's low dword)
-    let mut tags: HashMap<Value, Tag> = HashMap::new();
-    let mut answers: HashMap<Value, Tag> = HashMap::new();
-    for &b in &order {
-        let block = &p.blocks[b];
-        for phi in &block.phis {
-            def.insert(phi.value, (b, None));
-            if matches!(phi.reg, Reg::V(_)) {
-                tags.insert(phi.value, Tag::Every);
-            }
-        }
-        for (i, inst) in block.insts.iter().enumerate() {
-            for &(_, w) in &inst.writes {
-                def.insert(w, (b, Some(i)));
-            }
-            let tag = st.guards[b][i].map_or(Tag::Every, Tag::When);
-            match kind(inst) {
-                Some(Kind::Plain(w) | Kind::Select(w, _)) => {
-                    tags.insert(w, tag);
+            Some(inst_pos) => {
+                for dep in vgpr_deps(def_blk, inst_pos) {
+                    queue.push((dep, def_blk));
                 }
-                Some(Kind::Compare(m)) => {
-                    answers.insert(m, tag);
+                let def_inst = &program.blocks[def_blk].insts[inst_pos];
+                if let Some(ValuRole::Select { mask, .. }) = classify_valu(def_inst)
+                    && let Some(&(cmp_blk, Some(cmp_pos))) = defs.get(&mask)
+                {
+                    if crosses_lane_branch(cmp_blk, def_blk) {
+                        return None;
+                    }
+                    needed_cmps.insert((cmp_blk, cmp_pos));
+                    for dep in vgpr_deps(cmp_blk, cmp_pos) {
+                        queue.push((dep, cmp_blk));
+                    }
+                }
+            }
+        }
+    }
+
+    Some((needed_vals, needed_cmps))
+}
+
+/// Computes scalar-reproducible VGPR values and qualifying `v_readfirstlane_b32`
+/// sites for `program` given `st` and per-block wave-convergence flags `all_lanes`.
+pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[bool]) -> Made {
+    let dom = DomTree::build(program);
+    let is_lane_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+
+    let mut defs: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
+    let mut vgpr_scopes: HashMap<Value, ValidityScope> = HashMap::new();
+    let mut cmp_scopes: HashMap<Value, ValidityScope> = HashMap::new();
+
+    for &blk_id in &dom.rpo {
+        let block = &program.blocks[blk_id];
+        for phi in &block.phis {
+            defs.insert(phi.value, (blk_id, None));
+            if let Reg::V(_) = phi.reg {
+                vgpr_scopes.insert(phi.value, ValidityScope::Unconditional);
+            }
+        }
+        for (inst_pos, inst) in block.insts.iter().enumerate() {
+            for &(_, written) in &inst.writes {
+                defs.insert(written, (blk_id, Some(inst_pos)));
+            }
+            let scope = match st.guards[blk_id][inst_pos] {
+                None => ValidityScope::Unconditional,
+                Some(guard) => ValidityScope::Guarded(guard),
+            };
+            match classify_valu(inst) {
+                Some(ValuRole::Compute(dst) | ValuRole::Select { dst, .. }) => {
+                    vgpr_scopes.insert(dst, scope);
+                }
+                Some(ValuRole::Compare { mask }) => {
+                    cmp_scopes.insert(mask, scope);
                 }
                 None => {}
             }
         }
     }
-    let seen = std::cell::RefCell::new(Meets::default());
-    // whether the lane bits `t` is built from are all written before block `b` is entered,
-    // every time it is (their writers dominate it)
-    let settled = |t: Bool, b: usize| {
-        st.bools.support(t).iter().all(|a| a.values().all(|v| def.get(&v).is_none_or(|&(d, _)| d != b && dominates(d, b))))
-    };
-    // whether `t` holds in every lane that is in block `at` with all of `facts` holding
-    // (asked again and again while the set settles: each question is answered once)
-    let asked: std::cell::RefCell<HashMap<(Vec<(Bool, bool)>, usize, Bool), bool>> = Default::default();
-    let implies = |facts: &[(Bool, bool)], at: usize, t: Bool| {
-        let key = (facts.to_vec(), at, t);
-        if let Some(&known) = asked.borrow().get(&key) {
-            return known;
-        }
-        let steps = std::cell::Cell::new(STEPS);
-        let r = implied(p, st, &def, &dominates, (&seen, &steps), (facts, at, &[]), t, DEPTH);
-        asked.borrow_mut().insert(key, r);
-        r
-    };
-    let held = |facts: &[(Bool, bool)], at: usize, tag: Option<Tag>| match tag {
-        None => false,
-        Some(Tag::Every) => true,
-        Some(Tag::When(t)) => implies(facts, at, t),
-    };
-    // The largest set that keeps itself: start from every candidate and take out what
-    // fails, until nothing does. (A value carried around a loop is made of scalars if what
-    // enters the loop is and what the loop makes of it is.)
+
+    let solver = EntailmentCtx::new(program, st, &dom, &defs);
+
+    // Greatest fixed point: prune values/compares whose operands do not preserve
+    // scalar reproducibility across incoming paths or guards.
     loop {
-        let mut changed = false;
-        for &b in &order {
-            let block = &p.blocks[b];
+        let mut mutated = false;
+        for &blk_id in &dom.rpo {
+            let block = &program.blocks[blk_id];
+
             for phi in &block.phis {
-                let Some(&old) = tags.get(&phi.value) else {
+                let Some(&prev_scope) = vgpr_scopes.get(&phi.value) else {
                     continue;
                 };
-                // The lanes that hold it over every edge: all of them, or those of one
-                // condition the edges' own follow from (EXEC inside a loop and the wider
-                // EXEC the loop was entered with).
-                let args: Option<Vec<(Tag, usize)>> = phi
-                    .args
-                    .iter()
-                    .enumerate()
-                    .map(|(k, a)| Some((tags.get(a).copied()?, block.preds.get(k).copied()?)))
-                    .collect();
-                let tag = args.and_then(|args| {
-                    // (`c`: what is known of a lane on each edge beyond what holds in the
-                    // block the edge leaves)
-                    let over = |c: &dyn Fn(usize) -> Option<Bool>| {
-                        args.iter().enumerate().all(|(k, &(t, q))| {
-                            let mut facts = vec![(st.reach[q], true)];
-                            facts.extend(c(k).map(|c| (c, true)));
-                            held(&facts, q, Some(t))
-                        })
-                    };
-                    if over(&|_| None) {
-                        return Some(Tag::Every);
+                let next_scope = refine_phi_scope(block, phi, blk_id, &vgpr_scopes, &solver);
+                if next_scope != Some(prev_scope) {
+                    mutated = true;
+                    match next_scope {
+                        Some(sc) => {
+                            vgpr_scopes.insert(phi.value, sc);
+                        }
+                        None => {
+                            vgpr_scopes.remove(&phi.value);
+                        }
                     }
-                    if let Some(c) = args.iter().find_map(|&(t, _)| match t {
-                        Tag::When(c) if settled(c, b) && over(&|_| Some(c)) => Some(c),
-                        _ => None,
-                    }) {
-                        return Some(Tag::When(c));
-                    }
-                    // The lanes of EXEC as it is joined at this very block (a loop that
-                    // narrows EXEC once it is entered): on each edge that is the mask the
-                    // edge brings, and the join is written together with this one.
-                    let exec = block.phis.iter().find(|x| x.reg == Reg::S(EXEC))?.value;
-                    let (&bit, edges) = (st.masks.get(&exec)?, st.phi_masks.get(&exec)?);
-                    (st.bools.node(bit) == Some((Atom::Phi(exec), Bool::FALSE, Bool::TRUE))
-                        && edges.len() == args.len()
-                        && over(&|k| Some(edges[k])))
-                    .then_some(Tag::When(bit))
-                });
-                if tag != Some(old) {
-                    changed = true;
-                    match tag {
-                        Some(t) => tags.insert(phi.value, t),
-                        None => tags.remove(&phi.value),
-                    };
                 }
             }
-            for (i, inst) in block.insts.iter().enumerate() {
-                let Some(k) = kind(inst) else { continue };
-                let there = match k {
-                    Kind::Plain(w) | Kind::Select(w, _) => tags.contains_key(&w),
-                    Kind::Compare(m) => answers.contains_key(&m),
+
+            for (inst_pos, inst) in block.insts.iter().enumerate() {
+                let Some(role) = classify_valu(inst) else {
+                    continue;
                 };
-                if !there {
+                let tracked = match role {
+                    ValuRole::Compute(w) | ValuRole::Select { dst: w, .. } => {
+                        vgpr_scopes.contains_key(&w)
+                    }
+                    ValuRole::Compare { mask } => cmp_scopes.contains_key(&mask),
+                };
+                if !tracked {
                     continue;
                 }
-                let mut facts = vec![(st.reach[b], true)];
-                facts.extend(st.guards[b][i].map(|g| (g, true)));
-                let mask = select_mask(inst);
-                let mut ok = operands(p, inst).into_iter().all(|reg| match reg {
-                    // (every vector instruction reads EXEC; [`kind`] takes none that names it)
-                    Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
-                    Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
-                    Reg::S(_) => inst.read(reg).is_none_or(|x| !is_mask(x)),
-                    Reg::V(_) => held(&facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
+
+                let mut facts = vec![(st.reach[blk_id], true)];
+                if let Some(g) = st.guards[blk_id][inst_pos] {
+                    facts.push((g, true));
+                }
+                let sel_code = cndmask_scalar_code(inst);
+                let mut valid = operands(program, inst).into_iter().all(|reg| match reg {
+                    Reg::S(code) if code == EXEC || code == EXEC + 1 => true,
+                    Reg::S(c) if sel_code.is_some_and(|m| c == m || c == m + 1) => true,
+                    Reg::S(_) => inst.read(reg).is_none_or(|v| !is_lane_mask(v)),
+                    Reg::V(_) => {
+                        let op_scope = inst.read(reg).and_then(|v| vgpr_scopes.get(&v).copied());
+                        solver.scope_holds(&facts, blk_id, op_scope)
+                    }
                     _ => false,
                 });
-                // a select: the lanes that run it ran the compare, whose answer is one for
-                // the wave
-                if let Kind::Select(_, m) = k {
-                    ok = ok && held(&facts, b, answers.get(&m).copied());
+
+                if let ValuRole::Select { mask, .. } = role {
+                    valid =
+                        valid && solver.scope_holds(&facts, blk_id, cmp_scopes.get(&mask).copied());
                 }
-                if !ok {
-                    match k {
-                        Kind::Plain(w) | Kind::Select(w, _) => tags.remove(&w),
-                        Kind::Compare(m) => answers.remove(&m),
-                    };
-                    changed = true;
+
+                if !valid {
+                    match role {
+                        ValuRole::Compute(w) | ValuRole::Select { dst: w, .. } => {
+                            vgpr_scopes.remove(&w);
+                        }
+                        ValuRole::Compare { mask } => {
+                            cmp_scopes.remove(&mask);
+                        }
+                    }
+                    mutated = true;
                 }
             }
         }
-        if !changed {
+        if !mutated {
             break;
         }
     }
-    // The reads.
-    let mut made = Made::default();
-    let Some(regions) = super::lower::lane_regions(st) else {
-        return made;
+
+    let mut found = Made::default();
+    let Some(lane_regions) = super::lower::lane_regions(st) else {
+        return found;
     };
-    for &b in &order {
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if inst.name() != "v_readfirstlane_b32" {
+
+    for &blk_id in &dom.rpo {
+        for (inst_pos, inst) in program.blocks[blk_id].insts.iter().enumerate() {
+            let is_rfl = inst.name() == "v_readfirstlane_b32";
+            if !is_rfl {
                 continue;
             }
-            let Fields::Valu(v) = &inst.fields else { continue };
-            let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+            let Fields::Valu(ref valu) = inst.fields else {
                 continue;
             };
-            let Some(w) = inst.read(Reg::V(reg)) else { continue };
-            let guard = st.guards[b][i];
-            let mut facts = vec![(st.reach[b], true)];
-            facts.extend(guard.map(|g| (g, true)));
-            // a lane of EXEC here ran the instruction that made the value
-            if !held(&facts, b, tags.get(&w).copied()) {
+            let Some(&Operand::Vector { reg, .. }) = valu.src.first() else {
+                continue;
+            };
+            let Some(src_val) = inst.read(Reg::V(reg)) else {
+                continue;
+            };
+
+            let guard = st.guards[blk_id][inst_pos];
+            let mut facts = vec![(st.reach[blk_id], true)];
+            if let Some(g) = guard {
+                facts.push((g, true));
+            }
+            if !solver.scope_holds(&facts, blk_id, vgpr_scopes.get(&src_val).copied()) {
                 continue;
             }
-            // and there is one
-            if let Some(g) = guard {
-                let some_lane = all.get(b).copied().unwrap_or(false)
-                    && st.wide.iter().any(|&q| {
-                        let LaneExit::Branch { when, taken, not_taken } = st.exits[q] else {
+
+            if let Some(guard_expr) = guard {
+                let has_guaranteed_lane = all_lanes.get(blk_id).copied().unwrap_or(false)
+                    && st.wide.iter().any(|&br_blk| {
+                        let LaneExit::Branch {
+                            when,
+                            taken,
+                            not_taken,
+                        } = st.exits[br_blk]
+                        else {
                             return false;
                         };
-                        let Some(any) = st.wave_any.get(q).copied().flatten() else {
+                        if taken == not_taken {
+                            return false;
+                        }
+                        let Some(any_polarity) = st.wave_any.get(br_blk).copied().flatten() else {
                             return false;
                         };
-                        // the edge the wave only takes with some lane for it (`when` holding
-                        // in one, or failing in one)
-                        let s = if any { taken } else { not_taken };
-                        taken != not_taken
-                            && p.blocks[s].preds.as_slice() == [q]
-                            && dominates(s, b)
-                            && implies(&[(when, any), (st.reach[b], true)], b, g)
+                        let target_blk = if any_polarity { taken } else { not_taken };
+                        program.blocks[target_blk].preds.as_slice() == [br_blk]
+                            && dom.dominates(target_blk, blk_id)
+                            && solver.entails(
+                                &[(when, any_polarity), (st.reach[blk_id], true)],
+                                blk_id,
+                                guard_expr,
+                            )
                     });
-                if !some_lane {
+                if !has_guaranteed_lane {
                     continue;
                 }
             }
-            // What the read is made of, and whether every lane of the console wave that
-            // holds it holds the same: see [`alike`].
-            match alike(p, &def, &regions, w, b) {
-                Ok((needed, compares)) => {
-                    made.reads.insert((b, i));
-                    made.needed.extend(needed);
-                    made.compares.extend(compares);
-                }
-                Err(_) => {}
+
+            if let Some((cone_vals, cone_cmps)) =
+                collect_uniform_cone(program, &defs, &lane_regions, src_val, blk_id)
+            {
+                found.reads.insert((blk_id, inst_pos));
+                found.needed.extend(cone_vals);
+                found.compares.extend(cone_cmps);
             }
         }
     }
-    made
+
+    found
 }
 
-/// The values a first-lane read of `w` (in block `at`) is made of, and the compares among
-/// them a select reads, if every lane of the console wave that gets to the read with `w`
-/// holds the same value; else the block where that fails.
-///
-/// What a lane holds is what the scalars made along the lane's own path. That is one value
-/// for the wave where every choice of path the values depend on is the whole wave's: no
-/// value is made under a per-lane branch (in its region, [`super::lower::lane_regions`]) and
-/// used where lanes that did not take that path, or took it another number of times (a
-/// per-lane loop left at different rounds), stand too; and no join of them takes its value
-/// by an edge that a per-lane branch chose. Each thread of the two host waves then computes
-/// the value the console's first lane of EXEC holds, whichever lane that is.
-fn alike(
-    p: &Program,
-    def: &HashMap<Value, (usize, Option<usize>)>,
-    regions: &[(usize, Vec<bool>)],
-    w: Value,
-    at: usize,
-) -> Result<(HashSet<Value>, HashSet<(usize, usize)>), usize> {
-    // made in `d`, used in `u`: `d` in a per-lane region that `u` is not in
-    let apart = |d: usize, u: usize| regions.iter().any(|(_, r)| r[d] && !r[u]);
-    // a join some of whose ways in a per-lane branch chose
-    let chosen = |b: usize| {
-        regions.iter().any(|(x, r)| !r[b] && p.blocks[b].preds.iter().any(|&q| q == *x || r[q]))
+fn refine_phi_scope(
+    block: &ir::Block,
+    phi: &ir::Phi,
+    blk_id: usize,
+    vgpr_scopes: &HashMap<Value, ValidityScope>,
+    solver: &EntailmentCtx<'_>,
+) -> Option<ValidityScope> {
+    let mut incoming = Vec::with_capacity(phi.args.len());
+    for (edge_idx, &arg_val) in phi.args.iter().enumerate() {
+        let arg_scope = *vgpr_scopes.get(&arg_val)?;
+        let pred_blk = *block.preds.get(edge_idx)?;
+        incoming.push((arg_scope, pred_blk));
+    }
+
+    let check_edges = |extra_cond: &dyn Fn(usize) -> Option<Bool>| -> bool {
+        incoming
+            .iter()
+            .enumerate()
+            .all(|(edge_idx, &(sc, pred_blk))| {
+                let mut facts = vec![(solver.st.reach[pred_blk], true)];
+                if let Some(cond) = extra_cond(edge_idx) {
+                    facts.push((cond, true));
+                }
+                solver.scope_holds(&facts, pred_blk, Some(sc))
+            })
     };
-    let vectors = |b: usize, i: usize| {
-        let inst = &p.blocks[b].insts[i];
-        operands(p, inst)
-            .into_iter()
-            .filter(|r| matches!(r, Reg::V(_)))
-            .filter_map(|r| inst.read(r))
-            .collect::<Vec<Value>>()
-    };
-    let (mut needed, mut compares) = (HashSet::new(), HashSet::new());
-    let mut seen: HashSet<(Value, usize)> = HashSet::new();
-    let mut work = vec![(w, at)];
-    while let Some((v, u)) = work.pop() {
-        if !seen.insert((v, u)) {
-            continue;
-        }
-        needed.insert(v);
-        let Some(&(b, i)) = def.get(&v) else { continue };
-        if apart(b, u) {
-            return Err(p.blocks[u].offset);
-        }
-        match i {
-            None => {
-                if chosen(b) {
-                    return Err(p.blocks[b].offset);
-                }
-                if let Some(phi) = p.blocks[b].phis.iter().find(|phi| phi.value == v) {
-                    work.extend(phi.args.iter().map(|&a| (a, b)));
-                }
-            }
-            Some(i) => {
-                work.extend(vectors(b, i).into_iter().map(|a| (a, b)));
-                if let Some(Kind::Select(_, m)) = kind(&p.blocks[b].insts[i])
-                    && let Some(&(cb, Some(ci))) = def.get(&m)
-                {
-                    if apart(cb, b) {
-                        return Err(p.blocks[b].offset);
-                    }
-                    compares.insert((cb, ci));
-                    work.extend(vectors(cb, ci).into_iter().map(|a| (a, cb)));
-                }
-            }
+
+    if check_edges(&|_| None) {
+        return Some(ValidityScope::Unconditional);
+    }
+
+    for &(sc, _) in &incoming {
+        if let ValidityScope::Guarded(cond) = sc
+            && solver.is_settled_before(cond, blk_id)
+            && check_edges(&|_| Some(cond))
+        {
+            return Some(ValidityScope::Guarded(cond));
         }
     }
-    Ok((needed, compares))
+
+    let exec_phi_val = block.phis.iter().find(|p| p.reg == Reg::S(EXEC))?.value;
+    let &exec_bit = solver.st.masks.get(&exec_phi_val)?;
+    let exec_edges = solver.st.phi_masks.get(&exec_phi_val)?;
+    let is_bare_exec_phi =
+        solver.st.bools.node(exec_bit) == Some((Atom::Phi(exec_phi_val), Bool::FALSE, Bool::TRUE));
+    if is_bare_exec_phi
+        && exec_edges.len() == incoming.len()
+        && check_edges(&|edge_idx| Some(exec_edges[edge_idx]))
+    {
+        Some(ValidityScope::Guarded(exec_bit))
+    } else {
+        None
+    }
 }

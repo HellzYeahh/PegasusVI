@@ -138,7 +138,10 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
         return E_INVALIDARG;
     }
     let mut name = [0; 128];
-    for (slot, unit) in name.iter_mut().zip("larp console GPU".encode_utf16()) {
+    for (slot, unit) in name
+        .iter_mut()
+        .zip("PegasusVI Virtual Console GPU".encode_utf16())
+    {
         *slot = unit;
     }
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
@@ -219,17 +222,17 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
+/// Reported virtual console display dimensions (defaulting to 3840x2160 UHD).
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
-        size
+        let dims = (3840u32, 2160u32);
+        tracing::info!(
+            width = dims.0,
+            height = dims.1,
+            "pegasus dxgi virtual display mode"
+        );
+        dims
     })
 }
 

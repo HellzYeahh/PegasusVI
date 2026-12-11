@@ -1,18 +1,15 @@
-//! The performance HUD overlay (`Simple`, `Medium`, and `Extended` default),
-//! drawn in the top-left corner ([`super::show_in_corner`]).
+//! PegasusVI Espresso & Gold performance HUD overlay (`Simple`, `Medium`, `Extended`).
 //!
-//! Toggled with `F2` (`PEGASUS_PERF_OVERLAY=1`),
-//! mode-cycled live with `Shift+F2` (`PEGASUS_OVERLAY_STYLE=simple|medium|extended`),
-//! and configurable live from the `F1` Settings menu.
-//!
-//! Zero overhead when hidden: `frame()` checks one relaxed/acquire atomic and
-//! returns immediately.
+//! Toggled live via `F2` (`PEGASUS_PERF_OVERLAY=1`), cycled via `Shift+F2`
+//! (`PEGASUS_OVERLAY_STYLE=simple|medium|extended`), and configurable from the
+//! `F1` Settings menu. When hidden, [`frame`] checks a single atomic epoch and
+//! returns immediately with zero allocation or lock traffic.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{self, Ordering};
 
-/// Performance HUD detail modes.
+/// Performance HUD detail preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
+#[repr(u8)] // compact atomic storage
 pub enum OverlayStyle {
     Simple = 0,
     Medium = 1,
@@ -55,134 +52,154 @@ impl OverlayStyle {
     }
 }
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
-const UNREAD: u32 = u32::MAX;
+const EPOCH_UNINIT: u32 = u32::MAX;
+const STYLE_UNINIT: u8 = u8::MAX;
 
-/// Active [`OverlayStyle`]; [`STYLE_UNREAD`] until environment variables are checked.
-static STYLE: AtomicU8 = AtomicU8::new(STYLE_UNREAD);
-const STYLE_UNREAD: u8 = u8::MAX;
-/// Bumped whenever [`STYLE`] changes so the next frame refreshes immediately.
-static STYLE_GEN: AtomicU32 = AtomicU32::new(0);
+/// Visibility epoch counter: odd values indicate the HUD is visible.
+static VISIBILITY_EPOCH: atomic::AtomicU32 = atomic::AtomicU32::new(EPOCH_UNINIT);
+static ACTIVE_STYLE: atomic::AtomicU8 = atomic::AtomicU8::new(STYLE_UNINIT);
+static STYLE_REVISION: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
-    if t != UNREAD {
-        return t;
+fn current_epoch() -> u32 {
+    let val = VISIBILITY_EPOCH.load(Ordering::Acquire);
+    if val != EPOCH_UNINIT {
+        return val;
     }
     let env_val = pegasus_core::env::var("PEGASUS_PERF_OVERLAY").ok();
-    let on = env_val.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+    let enabled = env_val.is_some_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off"
+        )
+    });
+    let _ = VISIBILITY_EPOCH.compare_exchange(
+        EPOCH_UNINIT,
+        u32::from(enabled),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    VISIBILITY_EPOCH.load(Ordering::Acquire)
 }
 
-/// Current HUD style (`Simple`, `Medium`, or `Extended`).
+/// Returns the active HUD style (`Simple`, `Medium`, or `Extended`).
 pub fn style() -> OverlayStyle {
-    let raw = STYLE.load(Ordering::Acquire);
-    if raw != STYLE_UNREAD {
+    let raw = ACTIVE_STYLE.load(Ordering::Acquire);
+    if raw != STYLE_UNINIT {
         return OverlayStyle::from_u8(raw);
     }
-    let env_style = pegasus_core::env::var("PEGASUS_OVERLAY_STYLE")
+    let resolved = pegasus_core::env::var("PEGASUS_OVERLAY_STYLE")
         .ok()
         .and_then(|v| OverlayStyle::parse(&v))
         .unwrap_or(OverlayStyle::Extended);
-    let _ = STYLE.compare_exchange(STYLE_UNREAD, env_style as u8, Ordering::AcqRel, Ordering::Acquire);
-    OverlayStyle::from_u8(STYLE.load(Ordering::Acquire))
+    let _ = ACTIVE_STYLE.compare_exchange(
+        STYLE_UNINIT,
+        resolved as u8,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    OverlayStyle::from_u8(ACTIVE_STYLE.load(Ordering::Acquire))
 }
 
-/// Sets the active HUD style immediately.
+/// Switches the active HUD style immediately.
 pub fn set_style(next: OverlayStyle) {
-    style();
-    let _sampler = sampler::lock();
-    STYLE.store(next as u8, Ordering::Release);
-    STYLE_GEN.fetch_add(1, Ordering::AcqRel);
+    let _ = style();
+    let _guard = telemetry::lock_collector();
+    ACTIVE_STYLE.store(next as u8, Ordering::Release);
+    STYLE_REVISION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Cycles `Simple -> Medium -> Extended -> Simple` live, and shows the HUD if hidden.
+/// Cycles `Simple -> Medium -> Extended -> Simple` live, showing the HUD if hidden.
 pub fn cycle_style() -> OverlayStyle {
-    let cur_toggles = toggles();
+    let cur_epoch = current_epoch();
     let cur_style = style();
-    let _sampler = sampler::lock();
-    if cur_toggles % 2 == 0 {
-        TOGGLES.fetch_add(1, Ordering::AcqRel);
+    let _guard = telemetry::lock_collector();
+    if cur_epoch % 2 == 0 {
+        VISIBILITY_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     let next = cur_style.next();
-    STYLE.store(next as u8, Ordering::Release);
-    STYLE_GEN.fetch_add(1, Ordering::AcqRel);
+    ACTIVE_STYLE.store(next as u8, Ordering::Release);
+    STYLE_REVISION.fetch_add(1, Ordering::AcqRel);
     next
 }
 
-/// Whether the F2 performance HUD is currently shown.
+/// Returns whether the F2 performance HUD is currently visible.
 pub fn is_shown() -> bool {
-    toggles() % 2 != 0
+    current_epoch() % 2 != 0
 }
 
 /// Explicitly shows or hides the F2 performance HUD.
-pub fn set_shown(on: bool) {
-    toggles();
-    let _sampler = sampler::lock();
-    let shown = TOGGLES.load(Ordering::Acquire) % 2 != 0;
-    if shown != on {
-        let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        if next % 2 == 0 {
-            super::hide_corner();
+pub fn set_shown(show: bool) {
+    let _ = current_epoch();
+    let _guard = telemetry::lock_collector();
+    let visible = VISIBILITY_EPOCH.load(Ordering::Acquire) % 2 != 0;
+    if visible != show {
+        let updated = VISIBILITY_EPOCH
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if updated % 2 == 0 {
+            crate::overlay::clear_corner_card();
         }
     }
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
-pub fn toggle() {
-    toggles();
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
+/// Toggles the F2 performance HUD visibility.
+pub fn toggle_hud() {
+    // flip visibility epoch
+    let _ = current_epoch();
+    let _guard = telemetry::lock_collector();
+    let updated = VISIBILITY_EPOCH
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    if updated % 2 == 0 {
+        crate::overlay::clear_corner_card();
     }
 }
 
-/// Swap chain presents so far, on either path (the title's frames, and
-/// frame generation's own with them).
-static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Cumulative swap-chain presents (native frames plus generated frames).
+static TOTAL_PRESENTS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
-/// A swap chain present was made.
-pub(crate) fn presented() {
-    PRESENTS.fetch_add(1, Ordering::Relaxed);
+/// Increments the swap-chain present counter.
+pub(crate) fn count_present() {
+    TOTAL_PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Per-second GPU/submission telemetry from `host`'s `Meter::frame`, stored as f32 bits (`NaN` = `u32::MAX` before first 1s tick).
-static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
-static COPYBACK: AtomicU32 = AtomicU32::new(u32::MAX);
-static DRAWS: AtomicU32 = AtomicU32::new(u32::MAX);
-static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Latest 1 Hz GPU / submission metrics packed as `f32` bits (`u32::MAX` = NaN/uninitialized).
+static GPU_BUSY_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+static COPYBACK_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+static DRAWS_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+static DROPPED_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 
-/// Updates the per-second GPU & submission counters (`host`'s meter).
+/// Publishes the latest 1-second GPU busy, copyback, draw-call, and dropped-draw rates.
 pub(crate) fn second(busy_percent: f64, copyback_mb: f64, draws: f64, dropped: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
-    COPYBACK.store((copyback_mb as f32).to_bits(), Ordering::Relaxed);
-    DRAWS.store((draws as f32).to_bits(), Ordering::Relaxed);
-    DROPPED.store((dropped as f32).to_bits(), Ordering::Relaxed);
+    GPU_BUSY_BITS.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+    COPYBACK_BITS.store((copyback_mb as f32).to_bits(), Ordering::Relaxed);
+    DRAWS_BITS.store((draws as f32).to_bits(), Ordering::Relaxed);
+    DROPPED_BITS.store((dropped as f32).to_bits(), Ordering::Relaxed);
 }
 
-pub(crate) use sampler::frame;
+pub(crate) use telemetry::on_frame as frame;
 
-mod sampler {
+mod telemetry {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, PillSegment, Row, Span, Tone};
-    use super::{BUSY, COPYBACK, DRAWS, DROPPED, Ordering, OverlayStyle, PRESENTS, STYLE_GEN, TOGGLES, style, toggles};
-    use crate::hostmem::{Place, Pool};
+    use super::super::{Card, Line, Piece, PillSegment, RowStyle, Shade};
+    use super::{
+        COPYBACK_BITS, DRAWS_BITS, DROPPED_BITS, GPU_BUSY_BITS, Ordering, OverlayStyle,
+        STYLE_REVISION, TOTAL_PRESENTS, VISIBILITY_EPOCH, current_epoch, style,
+    };
+    use crate::hostmem;
 
-    const COLUMNS_SIMPLE: u16 = 34;
-    const COLUMNS_FULL: u16 = 38;
-    const GRAPH_HISTORY: usize = 160;
-    const REFRESH: Duration = Duration::from_millis(250);
-    const RATE_OVER_MS: f32 = 1000.0;
-    const LOWS_OVER_MS: f32 = 60_000.0;
-    const LOWS_LEAST: usize = 100;
-    const PRESENT_SAMPLES: usize = 5;
-    const ROW_LEAST: u64 = 64 << 20;
+    const COLS_SIMPLE: u16 = 34;
+    const COLS_EXTENDED: u16 = 38;
+    const HISTORY_CAP: usize = 160;
+    const REDRAW_PERIOD: Duration = Duration::from_millis(250);
+    const FPS_WINDOW_MS: f32 = 1000.0;
+    const LOWS_WINDOW_MS: f32 = 60_000.0;
+    const LOWS_MIN_FRAMES: usize = 100;
+    const PRESENT_WINDOW: usize = 5;
+    const MIN_POOL_BYTES: u64 = 64 << 20;
     const MAX_POOL_ROWS: usize = 5;
 
     const ALERT_CRIMSON: [u8; 3] = [224, 108, 98];
@@ -196,10 +213,10 @@ mod sampler {
     const OTHER_POOL: [u8; 3] = [150, 142, 130];
     const UNNAMED_POOL: [u8; 3] = [104, 96, 86];
 
-    pub(super) struct Snapshot {
+    pub(super) struct TelemetrySnapshot {
         pub(super) fps: Option<f32>,
         pub(super) fg_shown_fps: Option<f64>,
-        pub(super) frame_ms: Option<f32>,
+        pub(super) frame_time_ms: Option<f32>,
         pub(super) low_1pct_ms: Option<f32>,
         pub(super) low_01pct_ms: Option<f32>,
         pub(super) longest_ms: Option<f32>,
@@ -243,227 +260,266 @@ mod sampler {
         pub(super) hist_vram: Vec<u8>,
     }
 
-    pub(super) struct Sampler {
-        toggles: u32,
-        style_gen: u32,
-        last: Instant,
-        times: VecDeque<f32>,
-        minute: VecDeque<f32>,
-        minute_ms: f32,
-        refreshed: Option<Instant>,
-        presents: VecDeque<(Instant, u64)>,
-        cpu_prev: Option<((u64, u64, u64), Instant)>,
+    pub(super) struct Collector {
+        epoch: u32,
+        style_rev: u32,
+        prev_tick: Instant,
+        recent_ms: VecDeque<f32>,
+        window_60s: VecDeque<f32>,
+        window_60s_sum: f32,
+        last_redraw: Option<Instant>,
+        present_marks: VecDeque<(Instant, u64)>,
+        prev_cpu: Option<((u64, u64, u64), Instant)>,
         hist_fps: VecDeque<u8>,
         hist_cpu: VecDeque<u8>,
         hist_ram: VecDeque<u8>,
         hist_vram: VecDeque<u8>,
     }
 
-    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    static COLLECTOR: Mutex<Option<Collector>> = Mutex::new(None);
 
-    pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
-        SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    pub(super) fn lock_collector() -> MutexGuard<'static, Option<Collector>> {
+        COLLECTOR
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+    pub(crate) fn on_frame() {
+        if current_epoch() % 2 == 0 {
             return;
         }
-        let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let mut guard = lock_collector();
+        let epoch = VISIBILITY_EPOCH.load(Ordering::Acquire);
+        if epoch % 2 == 0 {
             return;
         }
-        let style_epoch = STYLE_GEN.load(Ordering::Acquire);
+        let rev = STYLE_REVISION.load(Ordering::Acquire);
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
-            *held = Some(Sampler {
-                toggles: t,
-                style_gen: style_epoch,
-                last: now,
-                times: VecDeque::with_capacity(GRAPH_HISTORY + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                cpu_prev: Some((cpu_times(), now)),
-                hist_fps: VecDeque::with_capacity(GRAPH_HISTORY + 1),
-                hist_cpu: VecDeque::with_capacity(GRAPH_HISTORY + 1),
-                hist_ram: VecDeque::with_capacity(GRAPH_HISTORY + 1),
-                hist_vram: VecDeque::with_capacity(GRAPH_HISTORY + 1),
+        if guard.as_ref().is_none_or(|c| c.epoch != epoch) {
+            *guard = Some(Collector {
+                epoch,
+                style_rev: rev,
+                prev_tick: now,
+                recent_ms: VecDeque::with_capacity(HISTORY_CAP + 1),
+                window_60s: VecDeque::with_capacity(256),
+                window_60s_sum: 0.0,
+                last_redraw: None,
+                present_marks: VecDeque::with_capacity(PRESENT_WINDOW + 1),
+                prev_cpu: Some((sample_cpu_ticks(), now)),
+                hist_fps: VecDeque::with_capacity(HISTORY_CAP + 1),
+                hist_cpu: VecDeque::with_capacity(HISTORY_CAP + 1),
+                hist_ram: VecDeque::with_capacity(HISTORY_CAP + 1),
+                hist_vram: VecDeque::with_capacity(HISTORY_CAP + 1),
             });
         }
-        let s = held.as_mut().expect("sampler initialized");
-        if s.refreshed.is_some() {
-            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            if s.times.len() > GRAPH_HISTORY {
-                s.times.pop_front();
+        let col = guard.as_mut().expect("collector present");
+        if col.last_redraw.is_some() {
+            let dt_ms = now.duration_since(col.prev_tick).as_secs_f32() * 1000.0;
+            col.recent_ms.push_back(dt_ms);
+            if col.recent_ms.len() > HISTORY_CAP {
+                col.recent_ms.pop_front();
             }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+            col.window_60s.push_back(dt_ms);
+            col.window_60s_sum += dt_ms;
+            while col.window_60s.len() > 1
+                && (col.window_60s_sum - col.window_60s[0]) >= LOWS_WINDOW_MS
+            {
+                col.window_60s_sum -= col.window_60s.pop_front().unwrap_or(0.0);
             }
         }
-        s.last = now;
-        let style_changed = s.style_gen != style_epoch;
-        if !style_changed && s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        col.prev_tick = now;
+
+        let style_changed = col.style_rev != rev;
+        if !style_changed
+            && col
+                .last_redraw
+                .is_some_and(|t| now.duration_since(t) < REDRAW_PERIOD)
+        {
             return;
         }
-        s.style_gen = style_epoch;
-        s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
-            s.presents.pop_front();
+        col.style_rev = rev;
+        col.last_redraw = Some(now);
+        col.present_marks
+            .push_back((now, TOTAL_PRESENTS.load(Ordering::Relaxed)));
+        if col.present_marks.len() > PRESENT_WINDOW {
+            col.present_marks.pop_front();
         }
         let active_style = style();
-        let snap = s.snapshot(now);
-        super::super::show_in_corner(build_panel(active_style, &snap));
+        let snap = col.capture_snapshot(now);
+        super::super::pin_corner_card(build_panel(active_style, &snap));
     }
 
     pub(super) fn push_ring(ring: &mut VecDeque<u8>, norm_0_to_1: f64) {
-        if ring.len() >= GRAPH_HISTORY {
+        if ring.len() >= HISTORY_CAP {
             ring.pop_front();
         }
         let v = (norm_0_to_1.clamp(0.0, 1.0) * 255.0).round() as u8;
         ring.push_back(v);
     }
 
-    fn cpu_times() -> (u64, u64, u64) {
+    fn sample_cpu_ticks() -> (u64, u64, u64) {
         use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
-        let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
-        let z = || FILETIME {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessTimes, GetSystemTimes,
+        };
+        let to_u64 =
+            |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        let zero = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
         };
-        let (mut created, mut exited, mut kernel, mut user) = (z(), z(), z(), z());
-        // SAFETY: current process handle and writable FILETIME structs.
-        unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
-        let (mut idle, mut sys_kernel, mut sys_user) = (z(), z(), z());
-        // SAFETY: writable FILETIME structs.
-        unsafe { GetSystemTimes(&mut idle, &mut sys_kernel, &mut sys_user) };
-        (t(kernel) + t(user), t(idle), t(sys_kernel) + t(sys_user))
+        let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+        // SAFETY: valid handle and writable FILETIME pointers.
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+        let (mut idle, mut sk, mut su) = (zero, zero, zero);
+        // SAFETY: writable FILETIME pointers.
+        unsafe { GetSystemTimes(&mut idle, &mut sk, &mut su) };
+        (to_u64(k) + to_u64(u), to_u64(idle), to_u64(sk) + to_u64(su))
     }
 
-    fn cpu_percent(before: (u64, u64, u64), now: (u64, u64, u64), seconds: f64, cores: f64) -> (f64, f64) {
-        let ours = now.0.saturating_sub(before.0) as f64 / 1e7;
-        let game = 100.0 * ours / (seconds * cores).max(1e-9);
-        let (idle, all) = (
-            now.1.saturating_sub(before.1) as f64,
-            now.2.saturating_sub(before.2) as f64,
-        );
-        let pc = if all > 0.0 { 100.0 * (all - idle) / all } else { 0.0 };
+    fn compute_cpu_pct(
+        before: (u64, u64, u64),
+        now: (u64, u64, u64),
+        secs: f64,
+        threads: f64,
+    ) -> (f64, f64) {
+        let proc_secs = now.0.saturating_sub(before.0) as f64 / 1e7;
+        let game = 100.0 * proc_secs / (secs * threads).max(1e-9);
+        let idle_dt = now.1.saturating_sub(before.1) as f64;
+        let total_dt = now.2.saturating_sub(before.2) as f64;
+        let pc = if total_dt > 0.0 {
+            100.0 * (total_dt - idle_dt) / total_dt
+        } else {
+            0.0
+        };
         (game.clamp(0.0, 100.0), pc.clamp(0.0, 100.0))
     }
 
-    fn pc_memory() -> (u64, u64, u64) {
+    fn query_sys_memory() -> (u64, u64, u64) {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: POD struct filled by GlobalMemoryStatusEx.
-        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        // SAFETY: sized structure.
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-            (m.ullAvailPhys, m.ullTotalPhys, m.ullAvailPageFile)
+        // SAFETY: POD struct zero-initialized before setting dwLength.
+        let mut msx: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        msx.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: properly sized MEMORYSTATUSEX pointer.
+        if unsafe { GlobalMemoryStatusEx(&mut msx) } != 0 {
+            (msx.ullAvailPhys, msx.ullTotalPhys, msx.ullAvailPageFile)
         } else {
             (0, 0, 0)
         }
     }
 
-    fn pool_colour(pool: Pool) -> [u8; 3] {
-        match pool {
-            Pool::Streamed => [112, 172, 240],
-            Pool::Textures => [232, 152, 86],
-            Pool::Copies => [126, 201, 154],
-            Pool::FedHeap => [230, 196, 100],
-            Pool::Geometry => [188, 142, 232],
-            Pool::RayTracing => [228, 114, 128],
-            Pool::Bind => [106, 198, 198],
-            Pool::FrameGen => [224, 142, 196],
-            Pool::Sharpen => [146, 214, 170],
-            Pool::Upload => [176, 198, 108],
-            Pool::ReadBack => [204, 168, 130],
-            Pool::Diagnostics => [168, 168, 198],
-            Pool::AliasPool => [216, 218, 128],
+    fn pool_colour(kind: hostmem::HostPool) -> [u8; 3] {
+        use hostmem::HostPool;
+        match kind {
+            HostPool::Streamed => [112, 172, 240],
+            HostPool::Textures => [232, 152, 86],
+            HostPool::Copies => [126, 201, 154],
+            HostPool::FedHeap => [230, 196, 100],
+            HostPool::Geometry => [188, 142, 232],
+            HostPool::RayTracing => [228, 114, 128],
+            HostPool::Bind => [106, 198, 198],
+            HostPool::FrameGen => [224, 142, 196],
+            HostPool::Sharpen => [146, 214, 170],
+            HostPool::Upload => [176, 198, 108],
+            HostPool::ReadBack => [204, 168, 130],
+            HostPool::Diagnostics => [168, 168, 198],
+            HostPool::AliasPool => [216, 218, 128],
         }
     }
 
-    impl Sampler {
-        fn snapshot(&mut self, now: Instant) -> Snapshot {
-            let fg_each = crate::dlssfg::generated_each();
-            let fg_shown_fps = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if fg_each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+    impl Collector {
+        fn capture_snapshot(&mut self, now: Instant) -> TelemetrySnapshot {
+            let fg_each = crate::dlssfg::extra_frames();
+            let fg_shown_fps = match (self.present_marks.front(), self.present_marks.back()) {
+                (Some(&(t0, p0)), Some(&(t1, p1))) if fg_each > 0 && t1 > t0 => {
+                    let dt = t1.duration_since(t0).as_secs_f64();
+                    Some((p1.saturating_sub(p0)) as f64 / dt)
                 }
                 _ => None,
             };
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
-                if sum >= RATE_OVER_MS {
+
+            let (mut sample_cnt, mut total_ms) = (0u32, 0.0f32);
+            for &dt in self.recent_ms.iter().rev() {
+                if total_ms >= FPS_WINDOW_MS {
                     break;
                 }
-                (n, sum) = (n + 1, sum + ms);
+                sample_cnt += 1;
+                total_ms += dt;
             }
-            let fps = (n > 0 && sum > 0.0).then(|| n as f32 * 1000.0 / sum);
-            let frame_ms = (n > 0).then(|| sum / n as f32);
+            let fps =
+                (sample_cnt > 0 && total_ms > 0.0).then(|| sample_cnt as f32 * 1000.0 / total_ms);
+            let frame_time_ms = (sample_cnt > 0).then(|| total_ms / sample_cnt as f32);
 
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
+            let mut sorted_desc: Vec<f32> = self.window_60s.iter().copied().collect();
+            sorted_desc.sort_by(|lhs, rhs| rhs.total_cmp(lhs));
+            let percentile_avg = |frac: f32| {
+                let top_n = ((sorted_desc.len() as f32 * frac).ceil() as usize).max(1);
+                sorted_desc[..top_n].iter().sum::<f32>() / top_n as f32
             };
-            let (low_1pct_ms, low_01pct_ms, longest_ms) = if slowest.len() >= LOWS_LEAST {
-                (Some(low(0.01)), Some(low(0.001)), Some(slowest[0]))
+            let (low_1pct_ms, low_01pct_ms, longest_ms) = if sorted_desc.len() >= LOWS_MIN_FRAMES {
+                (
+                    Some(percentile_avg(0.01)),
+                    Some(percentile_avg(0.001)),
+                    Some(sorted_desc[0]),
+                )
             } else {
                 (None, None, None)
             };
 
-            let cores = std::thread::available_parallelism().map_or(1, |c| c.get()) as f64;
-            let now_cpu = cpu_times();
-            let (cpu_game_pct, cpu_pc_pct) = match self.cpu_prev.replace((now_cpu, now)) {
-                Some((before, at)) => {
-                    cpu_percent(before, now_cpu, now.saturating_duration_since(at).as_secs_f64(), cores)
-                }
+            let threads = std::thread::available_parallelism().map_or(1, |c| c.get()) as f64;
+            let cpu_now = sample_cpu_ticks();
+            let (cpu_game_pct, cpu_pc_pct) = match self.prev_cpu.replace((cpu_now, now)) {
+                Some((prev_ticks, prev_at)) => compute_cpu_pct(
+                    prev_ticks,
+                    cpu_now,
+                    now.saturating_duration_since(prev_at).as_secs_f64(),
+                    threads,
+                ),
                 None => (0.0, 0.0),
             };
-            let (free_ram, total_ram, commit_left) = pc_memory();
-            let game_ram_bytes = crate::host::private_resident();
+            let (free_ram, total_ram, commit_left) = query_sys_memory();
+            let game_ram_bytes = crate::host::resident_private_bytes();
 
-            let load_stat = |a: &super::AtomicU32| {
-                let v = f32::from_bits(a.load(Ordering::Relaxed));
-                (!v.is_nan()).then_some(v)
+            let load_f32 = |atom: &super::atomic::AtomicU32| {
+                let val = f32::from_bits(atom.load(Ordering::Relaxed));
+                (!val.is_nan()).then_some(val)
             };
-            let gpu_busy = load_stat(&BUSY);
-            let copyback_mb = load_stat(&COPYBACK);
-            let draws = load_stat(&DRAWS);
-            let dropped = load_stat(&DROPPED);
+            let gpu_busy = load_f32(&GPU_BUSY_BITS);
+            let copyback_mb = load_f32(&COPYBACK_BITS);
+            let draws = load_f32(&DRAWS_BITS);
+            let dropped = load_f32(&DROPPED_BITS);
 
-            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-            let (vram_budget, vram_used, shared_budget, shared_used) = match groups {
-                Some([own, shared]) => (Some(own[0]), Some(own[1]), Some(shared[0]), Some(shared[1])),
+            let mem_groups = crate::host::host().and_then(|host| host.video_memory_groups());
+            let (vram_budget, vram_used, shared_budget, shared_used) = match mem_groups {
+                Some([local, shared]) => (
+                    Some(local[0]),
+                    Some(local[1]),
+                    Some(shared[0]),
+                    Some(shared[1]),
+                ),
                 None => (None, None, None, None),
             };
-            let vram_target = vram_budget.map(|b| crate::cardmem::figures().map_or(b, |f| f.target()));
+            let vram_target =
+                vram_budget.map(|b| crate::cardmem::figures().map_or(b, |f| f.working_ceiling()));
 
-            let acct = crate::hostmem::now();
-            let rt_vram_bytes = acct.pools[Pool::RayTracing as usize][Place::Card as usize];
+            let acct = hostmem::read_ledger();
+            let rt_vram_bytes = acct.pools[hostmem::HostPool::RayTracing as usize]
+                [hostmem::MemoryPlace::Vram as usize];
             let mut pools: Vec<(String, u64, [u8; 3], bool)> = acct
-                .largest(Place::Card)
+                .largest(hostmem::MemoryPlace::Vram)
                 .into_iter()
-                .map(|(p, bytes)| (p.name().to_owned(), bytes, pool_colour(p), false))
+                .map(|(p, bytes)| (p.label().to_owned(), bytes, pool_colour(p), false))
                 .collect();
-            if acct.free[Place::Card as usize] > 0 {
+            if acct.free_bytes[hostmem::MemoryPlace::Vram as usize] > 0 {
                 pools.push((
                     pegasus_core::i18n::text("perf.heaps_free").to_owned(),
-                    acct.free[Place::Card as usize],
+                    acct.free_bytes[hostmem::MemoryPlace::Vram as usize],
                     FREE_POOL,
                     false,
                 ));
             }
             pools.sort_by_key(|p| std::cmp::Reverse(p.1));
-            let named = acct.total(Place::Card);
+            let named = acct.total(hostmem::MemoryPlace::Vram);
             let pools_unnamed = vram_used.unwrap_or(0).saturating_sub(named);
 
             let target_fps = crate::frame::target_fps();
@@ -481,7 +537,7 @@ mod sampler {
             };
             let vram_norm = match (vram_used, vram_budget) {
                 (Some(u), Some(b)) if b > 0 => u as f64 / b as f64,
-                _ => 0.0,
+                _ => 0.0f64,
             };
             push_ring(&mut self.hist_fps, fps_norm);
             push_ring(&mut self.hist_cpu, cpu_game_pct / 100.0);
@@ -489,7 +545,7 @@ mod sampler {
             push_ring(&mut self.hist_vram, vram_norm);
 
             let [rw, rh, ow, oh] = crate::dlss::last_sizes();
-            let upscaler = crate::dlss::upscaler();
+            let upscaler = crate::dlss::active_backend();
             let upscaler_scale = crate::dlss::active_scale();
             let pres = crate::host::present_size();
             let output = if ow > 0 && oh > 0 {
@@ -511,17 +567,17 @@ mod sampler {
             };
 
             let (rt_active, rt_tier) = crate::rt::status_info();
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            let [pso_made, pso_loaded, pso_making, pso_waiting] = crate::pipeline::pso_counts();
 
             let console = match crate::console::current() {
                 crate::console::Console::SeriesX => "SERIES X",
                 crate::console::Console::SeriesS => "SERIES S",
             };
 
-            Snapshot {
+            TelemetrySnapshot {
                 fps,
                 fg_shown_fps,
-                frame_ms,
+                frame_time_ms,
                 low_1pct_ms,
                 low_01pct_ms,
                 longest_ms,
@@ -531,9 +587,9 @@ mod sampler {
                 output,
                 upscaler,
                 upscaler_scale,
-                fsr_version: crate::fsr::version(),
+                fsr_version: crate::fsr::runtime_version(),
                 fg_each,
-                fg_generator: crate::dlssfg::running().map(|g| g.name()),
+                fg_generator: crate::dlssfg::active_provider().map(|g| g.label()),
                 rt_active,
                 rt_tier,
                 rt_vram_bytes,
@@ -554,10 +610,10 @@ mod sampler {
                 free_ram,
                 total_ram,
                 commit_left,
-                pipelines_ready: made + loaded,
-                pipelines_making: making,
-                pipelines_waiting: waiting,
-                specs: super::super::specs::lines(COLUMNS_FULL as usize),
+                pipelines_ready: pso_made + pso_loaded,
+                pipelines_making: pso_making,
+                pipelines_waiting: pso_waiting,
+                specs: super::super::specs::lines(COLS_EXTENDED as usize),
                 fps_ceiling,
                 hist_fps: self.hist_fps.iter().copied().collect(),
                 hist_cpu: self.hist_cpu.iter().copied().collect(),
@@ -567,93 +623,106 @@ mod sampler {
         }
     }
 
-    fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-        Span {
-            column,
-            text: text.into(),
-            tone,
+    fn make_span(col: u16, label: impl Into<String>, color: Shade) -> Piece {
+        Piece {
+            column: col,
+            text: label.into(),
+            tone: color,
         }
     }
 
-    fn right(cols: u16, text: impl Into<String>, tone: Tone) -> Span {
-        let text = text.into();
-        let w = pegasus_core::i18n::display_width(&text) as u16;
-        span(cols.saturating_sub(w), text, tone)
+    fn right_span(cols: u16, value: impl Into<String>, color: Shade) -> Piece {
+        let s = value.into();
+        let w = pegasus_core::i18n::display_width(&s) as u16;
+        make_span(cols.saturating_sub(w), s, color)
     }
 
-    fn line(cols: u16, label: &str, value: impl Into<String>, tone: Tone) -> Row {
-        Row {
-            band: Band::Plain,
-            spans: vec![span(0, label, Tone::Text), right(cols, value, tone)],
+    fn kv_row(cols: u16, label: &str, value: impl Into<String>, color: Shade) -> Line {
+        Line {
+            look: RowStyle::Body,
+            pieces: vec![
+                make_span(0, label, Shade::Text),
+                right_span(cols, value, color),
+            ],
         }
     }
 
-    fn dim_line(cols: u16, label: &str, value: impl Into<String>, tone: Tone) -> Row {
-        Row {
-            band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(cols, value, tone)],
+    fn dim_kv_row(cols: u16, label: &str, value: impl Into<String>, color: Shade) -> Line {
+        Line {
+            look: RowStyle::Body,
+            pieces: vec![
+                make_span(0, label, Shade::Dim),
+                right_span(cols, value, color),
+            ],
         }
     }
 
-    fn rule() -> Row {
-        Row {
-            band: Band::Rule,
-            spans: Vec::new(),
+    fn divider_row() -> Line {
+        Line {
+            look: RowStyle::Divider,
+            pieces: Vec::new(),
         }
     }
 
-    fn gb(bytes: u64) -> f64 {
-        bytes as f64 / f64::from(1u32 << 30)
+    fn plain_row(pieces: Vec<Piece>) -> Line {
+        Line {
+            look: RowStyle::Body,
+            pieces,
+        }
+    }
+
+    fn bytes_to_gib(bytes: u64) -> f64 {
+        bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     }
 
     fn size_label(bytes: u64) -> String {
         if bytes >= 1 << 30 {
-            format!("{:.1} GB", gb(bytes))
+            format!("{:.1} GB", bytes_to_gib(bytes))
         } else {
             format!("{} MB", bytes >> 20)
         }
     }
 
-    fn rate_and_time(ms: f32) -> String {
-        let time = if ms < 99.95 {
+    fn fmt_fps_and_ms(ms: f32) -> String {
+        let ms_str = if ms < 99.95 {
             format!("{ms:.1}")
         } else {
             format!("{ms:.0}")
         };
-        format!("{:>3.0} FPS {time:>5} MS", 1000.0 / ms.max(0.001))
+        format!("{:>3.0} FPS {ms_str:>5} MS", 1000.0 / ms.max(0.001))
     }
 
-    fn hero_fps_row(cols: u16, snap: &Snapshot) -> Row {
-        let mut spans = Vec::new();
+    fn hero_fps_row(cols: u16, snap: &TelemetrySnapshot) -> Line {
+        let mut items: Vec<Piece> = Vec::with_capacity(4);
         if let Some(fps) = snap.fps {
             let rate = if snap.fg_shown_fps.is_some() {
                 format!("{fps:.0}")
             } else {
                 format!("{fps:.1}")
             };
-            let mut after = rate.chars().count() as u16 * 2 + 1;
-            spans.push(span(0, rate, Tone::Value));
+            let mut cursor = (rate.chars().count() as u16) * 2 + 1;
+            items.push(make_span(0, rate, Shade::Value));
             if let Some(shown) = snap.fg_shown_fps {
                 let text = format!("({shown:.0})");
                 let w = text.chars().count() as u16;
-                spans.push(span(after, text, Tone::Rgb(GENERATED_MINT)));
-                after += w + 1;
+                items.push(make_span(cursor, text, Shade::Rgb(GENERATED_MINT)));
+                cursor += w + 1;
             }
-            spans.push(span(after, "FPS", Tone::Dim));
+            items.push(make_span(cursor, "FPS", Shade::Dim));
         } else {
-            spans.push(span(0, "-", Tone::Dim));
-            spans.push(span(3, "FPS", Tone::Dim));
+            items.push(make_span(0, "-", Shade::Dim));
+            items.push(make_span(3, "FPS", Shade::Dim));
         }
         let tag = match snap.fg_generator {
             Some(fg_name) if snap.fg_each > 0 => format!("FG {}X ({fg_name})", snap.fg_each + 1),
             _ => String::new(),
         };
         if !tag.is_empty() {
-            spans.push(right(cols, tag, Tone::Now));
+            items.push(right_span(cols, tag, Shade::Active));
         }
-        Row {
-            band: Band::Head,
-            spans,
+        Line {
+            look: RowStyle::Head,
+            pieces: items,
         }
     }
 
@@ -685,22 +754,24 @@ mod sampler {
         }
     }
 
-    fn upscaler_text(snap: &Snapshot, compact: bool) -> (String, Tone) {
+    fn upscaler_text(snap: &TelemetrySnapshot, compact: bool) -> (String, Shade) {
         let ratio = match (snap.scene, snap.output) {
             (Some([sw, _]), Some([ow, _])) if ow > 0 => sw as f32 / ow as f32,
             _ => snap.upscaler_scale,
         };
         match snap.upscaler {
             crate::dlss::DLSS => {
-                // Ray Reconstruction where it made the last frames, by what ran, not by
-                // what is asked.
-                let name = if crate::dlss::ray_reconstruction_active() { "DLSS-RR" } else { "DLSS" };
+                let name = if crate::dlss::ray_reconstruction_active() {
+                    "DLSS-RR"
+                } else {
+                    "DLSS"
+                };
                 let text = if compact {
                     format!("{name} {}", upscaler_mode_short(ratio))
                 } else {
                     format!("{name} {} ({ratio:.2}X)", upscaler_mode_full(ratio))
                 };
-                (text, Tone::Now)
+                (text, Shade::Active)
             }
             crate::dlss::FSR => {
                 let text = if compact {
@@ -710,92 +781,114 @@ mod sampler {
                 } else {
                     format!("FSR ({ratio:.2}X)")
                 };
-                (text, Tone::Now)
+                (text, Shade::Active)
             }
-            _ => ("OFF".to_owned(), Tone::Dim),
+            _ => ("OFF".to_owned(), Shade::Dim),
         }
     }
 
-    fn fg_text(snap: &Snapshot) -> (String, Tone) {
+    fn fg_text(snap: &TelemetrySnapshot) -> (String, Shade) {
         if snap.fg_each > 0 {
             let mult = snap.fg_each + 1;
             let text = match snap.fg_generator {
                 Some(fg_name) => format!("{fg_name} {mult}X"),
                 None => format!("{mult}X"),
             };
-            (text, Tone::Now)
+            (text, Shade::Active)
         } else {
-            ("OFF".to_owned(), Tone::Dim)
+            ("OFF".to_owned(), Shade::Dim)
         }
     }
 
-    fn rt_text(snap: &Snapshot, with_mb: bool) -> (String, Tone) {
+    fn rt_text(snap: &TelemetrySnapshot, with_mb: bool) -> (String, Shade) {
         if snap.rt_active {
             let ver = if snap.rt_tier >= 10 {
                 format!("DXR {}.{}", snap.rt_tier / 10, snap.rt_tier % 10)
             } else {
                 "DXR".to_owned()
             };
-            // Full RT by what this run has, not by what is asked (`crate::fullrt`).
             let state = if crate::fullrt::on() { "FULL RT" } else { "ON" };
             let text = if with_mb && snap.rt_vram_bytes >= (1 << 20) {
                 format!("{ver} {state} ({} MB)", snap.rt_vram_bytes >> 20)
             } else {
                 format!("{ver} {state}")
             };
-            (text, Tone::Now)
+            (text, Shade::Active)
         } else {
-            ("OFF".to_owned(), Tone::Dim)
+            ("OFF".to_owned(), Shade::Dim)
         }
     }
 
-    fn vram_tone(used: u64, budget: u64) -> Tone {
+    fn vram_tone(used: u64, budget: u64) -> Shade {
         if budget > 0 && used > budget * 90 / 100 {
-            Tone::Rgb(ALERT_CRIMSON)
+            Shade::Rgb(ALERT_CRIMSON)
         } else if budget > 0 && used > budget * 75 / 100 {
-            Tone::Fixed
+            Shade::Fixed
         } else {
-            Tone::Value
+            Shade::Value
         }
     }
 
-    fn push_pipeline_rows(rows: &mut Vec<Row>, cols: u16, snap: &Snapshot, show_detail: bool) {
+    fn push_pipeline_rows(
+        rows: &mut Vec<Line>,
+        cols: u16,
+        snap: &TelemetrySnapshot,
+        show_detail: bool,
+    ) {
         if snap.pipelines_waiting > 0 {
-            rows.push(line(
+            rows.push(kv_row(
                 cols,
                 "PIPELINES",
-                format!("{} / {} MAKING", snap.pipelines_ready, snap.pipelines_waiting),
-                Tone::Fixed,
+                format!(
+                    "{} / {} MAKING",
+                    snap.pipelines_ready, snap.pipelines_waiting
+                ),
+                Shade::Fixed, // warning tone while compiling
             ));
             if show_detail {
                 let queued = snap.pipelines_waiting.saturating_sub(snap.pipelines_making);
-                rows.push(dim_line(
+                rows.push(dim_kv_row(
                     cols,
                     "COMPILING",
                     format!("{} NOW, {queued} QUEUED", snap.pipelines_making),
-                    Tone::Fixed,
+                    Shade::Fixed, // warning tone while compiling
                 ));
             }
         } else {
-            rows.push(line(cols, "PIPELINES", format!("{} READY", snap.pipelines_ready), Tone::Now));
+            rows.push(kv_row(
+                cols,
+                "PIPELINES",
+                format!("{} READY", snap.pipelines_ready),
+                Shade::Active,
+            ));
         }
     }
 
-    fn push_vram_pools(rows: &mut Vec<Row>, cols: u16, snap: &Snapshot, budget: u64, used: u64) {
-        let scale = budget.max(used).max(1);
-        let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
-        let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
-            band: Band::Meter { parts, mark, thick },
-            spans: Vec::new(),
+    fn push_vram_pools(
+        rows: &mut Vec<Line>,
+        cols: u16,
+        snap: &TelemetrySnapshot,
+        budget: u64,
+        used: u64,
+    ) {
+        let denom = budget.max(used).max(1);
+        let frac_u16 = |b: u64| ((u128::from(b) * u128::from(u16::MAX)) / u128::from(denom)) as u16;
+        let mk_bar = |segs: Vec<(u16, [u8; 3])>, tick: Option<u16>, px: u8| Line {
+            look: RowStyle::Meter {
+                parts: segs,
+                mark: tick,
+                thick: px,
+            },
+            pieces: Vec::new(),
         };
 
         let mut parts = snap.pools.clone();
         let stacked: Vec<(u16, [u8; 3])> = parts
             .iter()
-            .map(|(_, bytes, c, _)| (share(*bytes), *c))
-            .chain([(share(snap.pools_unnamed), UNNAMED_POOL)])
+            .map(|(_, bytes, c, _)| (frac_u16(*bytes), *c))
+            .chain([(frac_u16(snap.pools_unnamed), UNNAMED_POOL)])
             .collect();
-        rows.push(meter(stacked, Some(share(budget)), 4));
+        rows.push(mk_bar(stacked, Some(frac_u16(budget)), 4));
 
         if snap.pools_unnamed > 0 {
             let at = parts
@@ -813,19 +906,19 @@ mod sampler {
             );
         }
 
-        let mut small = 0u64;
+        let mut remainder_bytes = 0u64;
         let mut shown = Vec::with_capacity(MAX_POOL_ROWS + 1);
         for item in parts {
-            if item.1 >= ROW_LEAST && shown.len() < MAX_POOL_ROWS {
+            if item.1 >= MIN_POOL_BYTES && shown.len() < MAX_POOL_ROWS {
                 shown.push(item);
             } else {
-                small += item.1;
+                remainder_bytes += item.1;
             }
         }
-        if small > 0 {
+        if remainder_bytes > 0 {
             shown.push((
                 pegasus_core::i18n::text("perf.smaller_pools").to_owned(),
-                small,
+                remainder_bytes,
                 OTHER_POOL,
                 false,
             ));
@@ -833,16 +926,20 @@ mod sampler {
 
         for (name, bytes, colour, is_dim) in shown {
             let label = name.to_ascii_uppercase();
-            let t = if is_dim { Tone::Dim } else { Tone::Rgb(colour) };
-            rows.push(Row {
-                band: Band::Plain,
-                spans: vec![span(0, label, t), right(cols, size_label(bytes), Tone::Text)],
-            });
-            rows.push(meter(vec![(share(bytes), colour)], None, 2));
+            let t = if is_dim {
+                Shade::Dim
+            } else {
+                Shade::Rgb(colour)
+            };
+            rows.push(plain_row(vec![
+                make_span(0, label, t),
+                right_span(cols, size_label(bytes), Shade::Text),
+            ]));
+            rows.push(mk_bar(vec![(frac_u16(bytes), colour)], None, 2));
         }
     }
 
-    pub(super) fn build_panel(mode: OverlayStyle, snap: &Snapshot) -> Panel {
+    pub(super) fn build_panel(mode: OverlayStyle, snap: &TelemetrySnapshot) -> Card {
         match mode {
             OverlayStyle::Simple => build_simple(snap),
             OverlayStyle::Medium => build_medium(snap),
@@ -850,7 +947,7 @@ mod sampler {
         }
     }
 
-    fn build_simple(snap: &Snapshot) -> Panel {
+    fn build_simple(snap: &TelemetrySnapshot) -> Card {
         let mut segments = Vec::with_capacity(7);
         let fps_val = match (snap.fps, snap.fg_shown_fps) {
             (Some(fps), Some(shown)) => format!("{fps:.0} ({shown:.0}) FPS"),
@@ -860,7 +957,7 @@ mod sampler {
         segments.push(PillSegment {
             label: String::new(),
             value: fps_val,
-            value_tone: Tone::Value,
+            value_tone: Shade::Value,
         });
         if let Some(fg_name) = snap.fg_generator
             && snap.fg_each > 0
@@ -868,302 +965,392 @@ mod sampler {
             segments.push(PillSegment {
                 label: "FG".to_owned(),
                 value: format!("{}x {fg_name}", snap.fg_each + 1),
-                value_tone: Tone::Now,
+                value_tone: Shade::Active,
             });
         }
         segments.push(PillSegment {
             label: "FRAME".to_owned(),
-            value: snap.frame_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms")),
-            value_tone: Tone::Text,
+            value: snap
+                .frame_time_ms
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms")),
+            value_tone: Shade::Text,
         });
         segments.push(PillSegment {
             label: "CPU".to_owned(),
             value: format!("{:.0}%", snap.cpu_game_pct),
-            value_tone: Tone::Text,
+            value_tone: Shade::Text,
         });
-        let gpu_val = snap.gpu_busy.map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%"));
+        let gpu_val = snap
+            .gpu_busy
+            .map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%"));
         segments.push(PillSegment {
             label: "GPU".to_owned(),
             value: gpu_val,
             value_tone: if snap.copyback_mb.is_some_and(|cb| cb >= 5.0) {
-                Tone::Rgb(ALERT_CRIMSON)
+                Shade::Rgb(ALERT_CRIMSON)
             } else {
-                Tone::Text
+                Shade::Text
             },
         });
         segments.push(PillSegment {
             label: "RAM".to_owned(),
-            value: format!("{:.1}G", gb(snap.game_ram_bytes)),
-            value_tone: Tone::Text,
+            value: format!("{:.1}G", bytes_to_gib(snap.game_ram_bytes)),
+            value_tone: Shade::Text,
         });
         let (vram_val, vt) = match (snap.vram_used, snap.vram_budget) {
-            (Some(u), Some(b)) => (format!("{:.1}/{:.1}G", gb(u), gb(b)), vram_tone(u, b)),
-            _ => ("-".to_owned(), Tone::Dim),
+            (Some(u), Some(b)) => (
+                format!("{:.1}/{:.1}G", bytes_to_gib(u), bytes_to_gib(b)),
+                vram_tone(u, b),
+            ),
+            _ => ("-".to_owned(), Shade::Dim),
         };
         segments.push(PillSegment {
             label: "VRAM".to_owned(),
             value: vram_val,
             value_tone: vt,
         });
-        Panel {
-            columns: COLUMNS_SIMPLE,
-            rows: vec![Row {
-                band: Band::Pill(segments),
-                spans: Vec::new(),
+        Card {
+            columns: COLS_SIMPLE,
+            rows: vec![Line {
+                look: RowStyle::Pill(segments),
+                pieces: Vec::new(),
             }],
         }
     }
 
-    fn build_medium(snap: &Snapshot) -> Panel {
-        let cols = COLUMNS_FULL;
+    fn build_medium(snap: &TelemetrySnapshot) -> Card {
+        let cols = COLS_EXTENDED;
         let mut rows = vec![hero_fps_row(cols, snap)];
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "FRAME",
-            snap.frame_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} MS")),
-            Tone::Text,
+            snap.frame_time_ms
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} MS")),
+            Shade::Text,
         ));
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "1% LOW",
-            snap.low_1pct_ms.map_or_else(|| "-".to_owned(), rate_and_time),
-            if snap.low_1pct_ms.is_some() { Tone::Value } else { Tone::Dim },
+            snap.low_1pct_ms
+                .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
+            if snap.low_1pct_ms.is_some() {
+                Shade::Value
+            } else {
+                Shade::Dim
+            },
         ));
-        rows.push(dim_line(
+        rows.push(dim_kv_row(
             cols,
             "LONGEST",
-            snap.longest_ms.map_or_else(|| "-".to_owned(), rate_and_time),
-            Tone::Dim,
+            snap.longest_ms
+                .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
+            Shade::Dim,
         ));
 
-        rows.push(rule());
+        rows.push(divider_row());
         let scene_text = snap
             .scene
             .map_or_else(|| "-".to_owned(), |[w, h]| format!("{w}X{h}"));
         let output_text = snap
             .output
             .map_or_else(|| "-".to_owned(), |[w, h]| format!("{w}X{h}"));
-        rows.push(line(cols, "SCENE", scene_text, Tone::Text));
-        rows.push(line(cols, "OUTPUT", output_text, Tone::Text));
+        rows.push(kv_row(cols, "SCENE", scene_text, Shade::Text));
+        rows.push(kv_row(cols, "OUTPUT", output_text, Shade::Text));
         let (up_t, up_c) = upscaler_text(snap, true);
-        rows.push(line(cols, "UPSCALER", up_t, up_c));
+        rows.push(kv_row(cols, "UPSCALER", up_t, up_c));
         let (fg_t, fg_c) = fg_text(snap);
-        rows.push(line(cols, "FRAME GEN", fg_t, fg_c));
+        rows.push(kv_row(cols, "FRAME GEN", fg_t, fg_c));
         let (rt_t, rt_c) = rt_text(snap, false);
-        rows.push(line(cols, "RAY TRACING", rt_t, rt_c));
+        rows.push(kv_row(cols, "RAY TRACING", rt_t, rt_c));
 
-        rows.push(rule());
-        rows.push(line(
+        rows.push(divider_row());
+        rows.push(kv_row(
             cols,
             "GPU BUSY",
-            snap.gpu_busy.map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%")),
-            Tone::Text,
+            snap.gpu_busy
+                .map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%")),
+            Shade::Text,
         ));
-        rows.push(line(
+        let cb_tone = if snap.copyback_mb.is_some_and(|c| c >= 5.0) {
+            Shade::Rgb(ALERT_CRIMSON)
+        } else {
+            Shade::Active
+        };
+        rows.push(kv_row(
             cols,
             "COPYBACK",
-            snap.copyback_mb.map_or_else(|| "-".to_owned(), |c| format!("{c:.1} MB/F")),
-            if snap.copyback_mb.is_some_and(|c| c >= 5.0) {
-                Tone::Rgb(ALERT_CRIMSON)
-            } else {
-                Tone::Now
-            },
+            snap.copyback_mb
+                .map_or_else(|| "-".to_owned(), |c| format!("{c:.1} MB/F")),
+            cb_tone,
         ));
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "DRAWS",
-            snap.draws.map_or_else(|| "-".to_owned(), |d| format!("{d:.0}")),
-            Tone::Text,
+            snap.draws
+                .map_or_else(|| "-".to_owned(), |d| format!("{d:.0}")),
+            Shade::Text,
         ));
         let (drop_t, drop_c) = match snap.dropped {
-            Some(d) if d >= 1.0 => (format!("{d:.0}"), Tone::Rgb(ALERT_CRIMSON)),
-            Some(_) => ("0".to_owned(), Tone::Now),
-            None => ("-".to_owned(), Tone::Dim),
+            Some(d) if d >= 1.0 => (format!("{d:.0}"), Shade::Rgb(ALERT_CRIMSON)),
+            Some(_) => ("0".to_owned(), Shade::Active),
+            None => ("-".to_owned(), Shade::Dim),
         };
-        rows.push(line(cols, "DROPPED", drop_t, drop_c));
+        rows.push(kv_row(cols, "DROPPED", drop_t, drop_c));
 
-        rows.push(rule());
-        rows.push(line(cols, "GAME RAM", format!("{:.1} GB", gb(snap.game_ram_bytes)), Tone::Text));
+        rows.push(divider_row());
+        rows.push(kv_row(
+            cols,
+            "GAME RAM",
+            format!("{:.1} GB", bytes_to_gib(snap.game_ram_bytes)),
+            Shade::Text,
+        ));
         let (vram_text, vt) = match (snap.vram_used, snap.vram_budget) {
-            (Some(u), Some(b)) => (format!("{:.1} / {:.1} GB", gb(u), gb(b)), vram_tone(u, b)),
-            _ => ("-".to_owned(), Tone::Dim),
+            (Some(u), Some(b)) => (
+                format!("{:.1} / {:.1} GB", bytes_to_gib(u), bytes_to_gib(b)),
+                vram_tone(u, b),
+            ),
+            _ => ("-".to_owned(), Shade::Dim),
         };
-        rows.push(line(cols, "VRAM", vram_text, vt));
-        rows.push(dim_line(
+        rows.push(kv_row(cols, "VRAM", vram_text, vt));
+        rows.push(dim_kv_row(
             cols,
             "SHARED",
-            snap.shared_used.map_or_else(|| "-".to_owned(), |s| format!("{:.1} GB", gb(s))),
-            Tone::Dim,
+            snap.shared_used
+                .map_or_else(|| "-".to_owned(), |s| format!("{:.1} GB", bytes_to_gib(s))),
+            Shade::Dim,
         ));
 
-        rows.push(rule());
-        rows.push(line(cols, "CPU GAME", format!("{:.0}%", snap.cpu_game_pct), Tone::Text));
-        rows.push(line(cols, "CPU PC", format!("{:.0}%", snap.cpu_pc_pct), Tone::Text));
+        rows.push(divider_row());
+        rows.push(kv_row(
+            cols,
+            "CPU GAME",
+            format!("{:.0}%", snap.cpu_game_pct),
+            Shade::Text,
+        ));
+        rows.push(kv_row(
+            cols,
+            "CPU PC",
+            format!("{:.0}%", snap.cpu_pc_pct),
+            Shade::Text,
+        ));
         let free_tone = if snap.free_ram < (3u64 << 30) {
-            Tone::Rgb(ALERT_CRIMSON)
+            Shade::Rgb(ALERT_CRIMSON)
         } else {
-            Tone::Text
+            Shade::Text
         };
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "FREE RAM",
-            format!("{:.1} / {:.0} GB", gb(snap.free_ram), gb(snap.total_ram)),
+            format!(
+                "{:.1} / {:.0} GB",
+                bytes_to_gib(snap.free_ram),
+                bytes_to_gib(snap.total_ram)
+            ),
             free_tone,
         ));
         push_pipeline_rows(&mut rows, cols, snap, false);
 
-        rows.push(rule());
-        rows.push(Row {
-            band: Band::Plain,
-            spans: vec![span(0, format!("PegasusVI 2.0 · {}", snap.build_sha), Tone::Dim)],
-        });
-        Panel { columns: cols, rows }
+        rows.push(divider_row());
+        rows.push(plain_row(vec![make_span(
+            0,
+            format!("PegasusVI 2.0 · {}", snap.build_sha),
+            Shade::Dim,
+        )]));
+        Card {
+            columns: cols,
+            rows,
+        }
     }
 
-    fn build_extended(snap: &Snapshot) -> Panel {
-        let cols = COLUMNS_FULL;
+    fn build_extended(snap: &TelemetrySnapshot) -> Card {
+        let cols = COLS_EXTENDED;
         let mut rows = vec![hero_fps_row(cols, snap)];
 
-        // 1. Frame Pacing
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "FRAME",
-            snap.frame_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} MS")),
-            Tone::Text,
+            snap.frame_time_ms
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} MS")),
+            Shade::Text,
         ));
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "1% LOW",
-            snap.low_1pct_ms.map_or_else(|| "-".to_owned(), rate_and_time),
-            if snap.low_1pct_ms.is_some() { Tone::Value } else { Tone::Dim },
-        ));
-        rows.push(line(
-            cols,
-            "0.1% LOW",
-            snap.low_01pct_ms.map_or_else(|| "-".to_owned(), rate_and_time),
-            if snap.low_01pct_ms.is_some() { Tone::Value } else { Tone::Dim },
-        ));
-        rows.push(dim_line(
-            cols,
-            "LONGEST",
-            snap.longest_ms.map_or_else(|| "-".to_owned(), rate_and_time),
-            Tone::Dim,
-        ));
-
-        // 2. Build & Target
-        rows.push(rule());
-        rows.push(line(cols, "CONSOLE", snap.console, Tone::Text));
-        rows.push(dim_line(cols, "BUILD", format!("PEGASUSVI 2.0 {}", snap.build_sha.to_ascii_uppercase()), Tone::Dim));
-
-        // 3. Render Pipeline
-        rows.push(rule());
-        rows.push(line(
-            cols,
-            "SCENE",
-            snap.scene.map_or_else(|| "-".to_owned(), |[w, h]| format!("{w}X{h}")),
-            Tone::Text,
-        ));
-        rows.push(line(
-            cols,
-            "OUTPUT",
-            snap.output.map_or_else(|| "-".to_owned(), |[w, h]| format!("{w}X{h}")),
-            Tone::Text,
-        ));
-        let (up_t, up_c) = upscaler_text(snap, false);
-        rows.push(line(cols, "UPSCALER", up_t, up_c));
-        let (fg_t, fg_c) = fg_text(snap);
-        rows.push(line(cols, "FRAME GEN", fg_t, fg_c));
-        let (rt_t, rt_c) = rt_text(snap, true);
-        rows.push(line(cols, "RAY TRACING", rt_t, rt_c));
-
-        // 4. GPU & Submission
-        rows.push(rule());
-        rows.push(line(
-            cols,
-            "GPU BUSY",
-            snap.gpu_busy.map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%")),
-            Tone::Text,
-        ));
-        rows.push(line(
-            cols,
-            "COPYBACK",
-            snap.copyback_mb.map_or_else(|| "-".to_owned(), |c| format!("{c:.1} MB/F")),
-            if snap.copyback_mb.is_some_and(|c| c >= 5.0) {
-                Tone::Rgb(ALERT_CRIMSON)
+            snap.low_1pct_ms
+                .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
+            if snap.low_1pct_ms.is_some() {
+                Shade::Value
             } else {
-                Tone::Now
+                Shade::Dim
             },
         ));
-        rows.push(line(
+        rows.push(kv_row(
+            cols,
+            "0.1% LOW",
+            snap.low_01pct_ms
+                .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
+            if snap.low_01pct_ms.is_some() {
+                Shade::Value
+            } else {
+                Shade::Dim
+            },
+        ));
+        rows.push(dim_kv_row(
+            cols,
+            "LONGEST",
+            snap.longest_ms
+                .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
+            Shade::Dim,
+        ));
+
+        rows.push(divider_row());
+        rows.push(kv_row(cols, "CONSOLE", snap.console, Shade::Text));
+        rows.push(dim_kv_row(
+            cols,
+            "BUILD",
+            format!("PEGASUSVI 2.0 {}", snap.build_sha.to_ascii_uppercase()),
+            Shade::Dim,
+        ));
+
+        rows.push(divider_row());
+        rows.push(kv_row(
+            cols,
+            "SCENE",
+            snap.scene
+                .map_or_else(|| "-".to_owned(), |[w, h]| format!("{w}X{h}")),
+            Shade::Text,
+        ));
+        rows.push(kv_row(
+            cols,
+            "OUTPUT",
+            snap.output
+                .map_or_else(|| "-".to_owned(), |[w, h]| format!("{w}X{h}")),
+            Shade::Text,
+        ));
+        let (up_t, up_c) = upscaler_text(snap, false);
+        rows.push(kv_row(cols, "UPSCALER", up_t, up_c));
+        let (fg_t, fg_c) = fg_text(snap);
+        rows.push(kv_row(cols, "FRAME GEN", fg_t, fg_c));
+        let (rt_t, rt_c) = rt_text(snap, true);
+        rows.push(kv_row(cols, "RAY TRACING", rt_t, rt_c));
+
+        rows.push(divider_row());
+        rows.push(kv_row(
+            cols,
+            "GPU BUSY",
+            snap.gpu_busy
+                .map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%")),
+            Shade::Text,
+        ));
+        let cb_tone = if snap.copyback_mb.is_some_and(|c| c >= 5.0) {
+            Shade::Rgb(ALERT_CRIMSON)
+        } else {
+            Shade::Active
+        };
+        rows.push(kv_row(
+            cols,
+            "COPYBACK",
+            snap.copyback_mb
+                .map_or_else(|| "-".to_owned(), |c| format!("{c:.1} MB/F")),
+            cb_tone,
+        ));
+        rows.push(kv_row(
             cols,
             "DRAWS",
-            snap.draws.map_or_else(|| "-".to_owned(), |d| format!("{d:.0}")),
-            Tone::Text,
+            snap.draws
+                .map_or_else(|| "-".to_owned(), |d| format!("{d:.0}")),
+            Shade::Text,
         ));
         let (drop_t, drop_c) = match snap.dropped {
-            Some(d) if d >= 1.0 => (format!("{d:.0}"), Tone::Rgb(ALERT_CRIMSON)),
-            Some(_) => ("0".to_owned(), Tone::Now),
-            None => ("-".to_owned(), Tone::Dim),
+            Some(d) if d >= 1.0 => (format!("{d:.0}"), Shade::Rgb(ALERT_CRIMSON)),
+            Some(_) => ("0".to_owned(), Shade::Active),
+            None => ("-".to_owned(), Shade::Dim),
         };
-        rows.push(line(cols, "DROPPED", drop_t, drop_c));
+        rows.push(kv_row(cols, "DROPPED", drop_t, drop_c));
 
-        // 5. Memory & v2 VRAM Pool Breakdown
-        rows.push(rule());
-        rows.push(line(cols, "GAME RAM", format!("{:.1} GB", gb(snap.game_ram_bytes)), Tone::Text));
+        rows.push(divider_row());
+        rows.push(kv_row(
+            cols,
+            "GAME RAM",
+            format!("{:.1} GB", bytes_to_gib(snap.game_ram_bytes)),
+            Shade::Text,
+        ));
         if let (Some(used), Some(budget)) = (snap.vram_used, snap.vram_budget) {
             let target = snap.vram_target.unwrap_or(budget);
-            rows.push(line(
+            rows.push(kv_row(
                 cols,
                 "VRAM",
-                format!("{:.1} / {:.1} / {:.1} GB", gb(used), gb(target), gb(budget)),
+                format!(
+                    "{:.1} / {:.1} / {:.1} GB",
+                    bytes_to_gib(used),
+                    bytes_to_gib(target),
+                    bytes_to_gib(budget)
+                ),
                 vram_tone(used, budget),
             ));
             push_vram_pools(&mut rows, cols, snap, budget, used);
             if let (Some(su), Some(sb)) = (snap.shared_used, snap.shared_budget)
                 && su >= (1 << 27)
             {
-                rows.push(dim_line(
+                rows.push(dim_kv_row(
                     cols,
                     "SHARED",
-                    format!("{:.1} / {:.1} GB", gb(su), gb(sb)),
-                    if su > sb { Tone::Rgb(ALERT_CRIMSON) } else { Tone::Dim },
+                    format!("{:.1} / {:.1} GB", bytes_to_gib(su), bytes_to_gib(sb)),
+                    if su > sb {
+                        Shade::Rgb(ALERT_CRIMSON)
+                    } else {
+                        Shade::Dim
+                    },
                 ));
             }
         } else {
-            rows.push(line(cols, "VRAM", "-", Tone::Dim));
+            rows.push(kv_row(cols, "VRAM", "-", Shade::Dim));
         }
 
-        // 6. System & Pipelines
-        rows.push(rule());
-        rows.push(line(cols, "CPU GAME", format!("{:.0}%", snap.cpu_game_pct), Tone::Text));
-        rows.push(line(cols, "CPU PC", format!("{:.0}%", snap.cpu_pc_pct), Tone::Text));
+        rows.push(divider_row());
+        rows.push(kv_row(
+            cols,
+            "CPU GAME",
+            format!("{:.0}%", snap.cpu_game_pct),
+            Shade::Text,
+        ));
+        rows.push(kv_row(
+            cols,
+            "CPU PC",
+            format!("{:.0}%", snap.cpu_pc_pct),
+            Shade::Text,
+        ));
         let free_tone = if snap.free_ram < (3u64 << 30) {
-            Tone::Rgb(ALERT_CRIMSON)
+            Shade::Rgb(ALERT_CRIMSON)
         } else if snap.free_ram < (6u64 << 30) {
-            Tone::Fixed
+            Shade::Fixed
         } else {
-            Tone::Text
+            Shade::Text
         };
-        rows.push(line(
+        rows.push(kv_row(
             cols,
             "FREE RAM",
-            format!("{:.1} / {:.0} GB", gb(snap.free_ram), gb(snap.total_ram)),
+            format!(
+                "{:.1} / {:.0} GB",
+                bytes_to_gib(snap.free_ram),
+                bytes_to_gib(snap.total_ram)
+            ),
             free_tone,
         ));
-        rows.push(dim_line(cols, "RAM+PF LEFT", format!("{:.1} GB", gb(snap.commit_left)), Tone::Dim));
+        rows.push(dim_kv_row(
+            cols,
+            "RAM+PF LEFT",
+            format!("{:.1} GB", bytes_to_gib(snap.commit_left)),
+            Shade::Dim,
+        ));
         push_pipeline_rows(&mut rows, cols, snap, true);
 
-        // 7. Hardware Specs Footer (cached once)
-        rows.push(rule());
+        rows.push(divider_row());
         for spec_line in &snap.specs {
-            rows.push(Row {
-                band: Band::Plain,
-                spans: vec![span(0, spec_line.clone(), Tone::Dim)],
-            });
+            rows.push(plain_row(vec![make_span(0, spec_line.clone(), Shade::Dim)]));
         }
 
-        // 8. 4 Rolling Strip Graphs
-        rows.push(rule());
+        rows.push(divider_row());
         let fps_label = format!("FPS/{}", snap.fps_ceiling);
         for (label, samples, colour) in [
             (fps_label.as_str(), &snap.hist_fps, GRAPH_FPS_COLOUR),
@@ -1171,18 +1358,22 @@ mod sampler {
             ("RAM/PC", &snap.hist_ram, GRAPH_RAM_COLOUR),
             ("VRAM", &snap.hist_vram, GRAPH_VRAM_COLOUR),
         ] {
-            rows.push(Row {
-                band: Band::StripGraph {
-                    label: label.to_owned(),
-                    samples: samples.clone(),
-                    capacity: GRAPH_HISTORY,
-                    colour,
-                },
-                spans: Vec::new(),
+            let strip = RowStyle::StripGraph {
+                label: label.to_owned(),
+                samples: samples.clone(),
+                capacity: HISTORY_CAP,
+                colour,
+            };
+            rows.push(Line {
+                look: strip,
+                pieces: Vec::new(),
             });
         }
 
-        Panel { columns: cols, rows }
+        Card {
+            columns: cols,
+            rows,
+        }
     }
 
     #[cfg(test)]
@@ -1190,9 +1381,9 @@ mod sampler {
         use super::*;
         use std::path::Path;
 
-        fn sample_snapshot() -> Snapshot {
+        fn sample_snapshot() -> TelemetrySnapshot {
             let wave = |base: f32, amp: f32, phase: f32| -> Vec<u8> {
-                (0..GRAPH_HISTORY)
+                (0..HISTORY_CAP)
                     .map(|i| {
                         let t = i as f32 * 0.14 + phase;
                         let v = base + amp * (t.sin() * 0.6 + (t * 2.3).cos() * 0.4);
@@ -1201,10 +1392,10 @@ mod sampler {
                     .collect()
             };
             let gib = |v: f64| (v * f64::from(1u32 << 30)) as u64;
-            Snapshot {
+            TelemetrySnapshot {
                 fps: Some(42.5),
                 fg_shown_fps: Some(85.0),
-                frame_ms: Some(23.5),
+                frame_time_ms: Some(23.5),
                 low_1pct_ms: Some(28.4),
                 low_01pct_ms: Some(34.2),
                 longest_ms: Some(41.0),
@@ -1231,11 +1422,36 @@ mod sampler {
                 shared_used: Some(gib(0.2)),
                 shared_budget: Some(gib(15.6)),
                 pools: vec![
-                    ("streamed textures".to_owned(), gib(4.6), pool_colour(Pool::Streamed), false),
-                    ("texture objects".to_owned(), gib(3.1), pool_colour(Pool::Textures), false),
-                    ("title memory copies".to_owned(), gib(1.5), pool_colour(Pool::Copies), false),
-                    ("ray tracing".to_owned(), 343 << 20, pool_colour(Pool::RayTracing), false),
-                    ("geometry pieces".to_owned(), 260 << 20, pool_colour(Pool::Geometry), false),
+                    (
+                        "streamed textures".to_owned(),
+                        gib(4.6),
+                        pool_colour(hostmem::HostPool::Streamed),
+                        false,
+                    ),
+                    (
+                        "texture objects".to_owned(),
+                        gib(3.1),
+                        pool_colour(hostmem::HostPool::Textures),
+                        false,
+                    ),
+                    (
+                        "title memory copies".to_owned(),
+                        gib(1.5),
+                        pool_colour(hostmem::HostPool::Copies),
+                        false,
+                    ),
+                    (
+                        "ray tracing".to_owned(),
+                        343 << 20,
+                        pool_colour(hostmem::HostPool::RayTracing),
+                        false,
+                    ),
+                    (
+                        "geometry pieces".to_owned(),
+                        260 << 20,
+                        pool_colour(hostmem::HostPool::Geometry),
+                        false,
+                    ),
                 ],
                 pools_unnamed: gib(0.8),
                 cpu_game_pct: 58.0,
@@ -1246,7 +1462,7 @@ mod sampler {
                 pipelines_ready: 90556,
                 pipelines_making: 0,
                 pipelines_waiting: 0,
-                specs: crate::overlay::specs::lines(COLUMNS_FULL as usize),
+                specs: crate::overlay::specs::lines(COLS_EXTENDED as usize),
                 fps_ceiling: 60,
                 hist_fps: wave(0.70, 0.08, 0.0),
                 hist_cpu: wave(0.56, 0.10, 1.1),
@@ -1260,7 +1476,10 @@ mod sampler {
             assert_eq!(OverlayStyle::default(), OverlayStyle::Extended);
             assert_eq!(OverlayStyle::parse("simple"), Some(OverlayStyle::Simple));
             assert_eq!(OverlayStyle::parse("MEDIUM"), Some(OverlayStyle::Medium));
-            assert_eq!(OverlayStyle::parse("extended"), Some(OverlayStyle::Extended));
+            assert_eq!(
+                OverlayStyle::parse("extended"),
+                Some(OverlayStyle::Extended)
+            );
             assert_eq!(OverlayStyle::parse("invalid"), None);
             assert_eq!(OverlayStyle::Simple.next(), OverlayStyle::Medium);
             assert_eq!(OverlayStyle::Medium.next(), OverlayStyle::Extended);
@@ -1273,7 +1492,7 @@ mod sampler {
             for i in 0..240 {
                 push_ring(&mut ring, f64::from(i) / 240.0);
             }
-            assert_eq!(ring.len(), GRAPH_HISTORY);
+            assert_eq!(ring.len(), HISTORY_CAP);
             assert!(ring.front().unwrap() > &0);
             assert_eq!(ring.back().copied(), Some(254));
         }
@@ -1286,29 +1505,48 @@ mod sampler {
             let extended = build_panel(OverlayStyle::Extended, &snap);
 
             assert_eq!(simple.rows.len(), 1);
-            assert!(matches!(simple.rows[0].band, Band::Pill(ref segs) if segs.len() >= 6));
-            assert!(!medium.rows.iter().any(|r| matches!(r.band, Band::StripGraph { .. } | Band::Meter { .. })));
+            assert!(matches!(simple.rows[0].look, RowStyle::Pill(ref segs) if segs.len() >= 6));
+            assert!(
+                !medium.rows.iter().any(|r| matches!(
+                    r.look,
+                    RowStyle::StripGraph { .. } | RowStyle::Meter { .. }
+                ))
+            );
             let strip_count = extended
                 .rows
                 .iter()
-                .filter(|r| matches!(r.band, Band::StripGraph { .. }))
+                .filter(|r| matches!(r.look, RowStyle::StripGraph { .. }))
                 .count();
             assert_eq!(strip_count, 4);
-            assert!(extended.rows.iter().any(|r| matches!(r.band, Band::Meter { .. })));
+            assert!(
+                extended
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.look, RowStyle::Meter { .. }))
+            );
 
-            let has_text = |panel: &Panel, needle: &str| {
+            let has_text = |panel: &Card, needle: &str| {
                 panel
                     .rows
                     .iter()
-                    .flat_map(|r| &r.spans)
+                    .flat_map(|r| &r.pieces)
                     .any(|s| s.text.contains(needle))
             };
             assert!(has_text(&medium, "PegasusVI 2.0"));
-            assert!(has_text(&medium, "SCENE") && has_text(&medium, "DROPPED") && !has_text(&medium, "THREADS"));
-            assert!(has_text(&extended, "0.1% LOW") && has_text(&extended, "THREADS") && has_text(&extended, "DXR 1.2 ON"));
+            assert!(
+                has_text(&medium, "SCENE")
+                    && has_text(&medium, "DROPPED")
+                    && !has_text(&medium, "THREADS")
+            );
+            assert!(
+                has_text(&extended, "0.1% LOW")
+                    && has_text(&extended, "THREADS")
+                    && has_text(&extended, "DXR 1.2 ON")
+            );
 
-            let proof_dir = std::env::var_os("PEGASUS_VISUAL_PROOF_DIR").map(std::path::PathBuf::from);
-            let write_png = |name: &str, panel: &Panel| {
+            let proof_dir =
+                std::env::var_os("PEGASUS_VISUAL_PROOF_DIR").map(std::path::PathBuf::from);
+            let write_png = |name: &str, panel: &Card| {
                 let bytes = crate::overlay::encode_png(panel, 1.25);
                 assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
                 if let Some(dir) = &proof_dir {

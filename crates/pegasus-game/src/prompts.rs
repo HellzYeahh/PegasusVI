@@ -23,10 +23,11 @@ use pegasus_formats::gfx::{
 };
 
 #[cfg(windows)]
-mod font;
-#[cfg(windows)]
 pub mod hook;
 mod playstation;
+#[cfg(windows)]
+#[path = "prompts/font.rs"]
+mod sys_font;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,14 +39,14 @@ pub enum Style {
 }
 
 /// User prompt preference (`PEGASUS_PROMPTS=auto|pc|xbox|playstation` and `F1 -> Controls`).
+#[repr(u8)] // stored in AtomicU8 by prompts::hook
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(u8)]
 pub enum PromptPreference {
     /// Automatically swap to PC key caps on KB+M input and Xbox / PlayStation on gamepad input.
     #[default]
     Auto = 0,
     /// Force PC keyboard & mouse key caps.
-    Pc = 1,
+    Pc = 1u8,
     /// Keep stock Xbox button icons.
     Xbox = 2,
     /// Force PlayStation button symbols.
@@ -208,7 +209,7 @@ pub(crate) type EmPoint = [f64; 2];
 
 /// A character's outline, outer contours clockwise, and how far the pen
 /// moves after it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Glyph {
     pub(crate) contours: Vec<Contour<EmPoint>>,
     pub(crate) advance_ems: f64,
@@ -289,7 +290,9 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         }
         b'A'..=b'Z' => {
             // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
+            let letter = PRINTED
+                .get()
+                .map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
             let at = usize::from(letter.wrapping_sub(b'A'));
             LETTERS.get(at..=at)?
         }
@@ -363,12 +366,10 @@ fn labels_for(
             .map(|&control| key_label(fallback_key(control)))
             .collect();
     };
+    // The first key bound to `control` that has a printable cap.
     let first_vk = |control: PadControl| -> Option<u8> {
-        bound
-            .iter()
-            .filter(|(bound_to, _)| *bound_to == control)
-            .flat_map(|(_, keys)| keys)
-            .copied()
+        let rows = bound.iter().filter(|(to, _)| *to == control);
+        rows.flat_map(|(_, keys)| keys.iter().copied())
             .find(|&key| key_label(key).is_some())
     };
     // Collapse multi-direction mouse-axis right-stick icons into crisp single caps.
@@ -384,8 +385,9 @@ fn labels_for(
     }
     if controls.len() == 2 {
         match (first_vk(controls[0]), first_vk(controls[1])) {
-            (Some(VK_MOUSE_UP), Some(VK_MOUSE_DOWN))
-            | (Some(VK_MOUSE_DOWN), Some(VK_MOUSE_UP)) => return Some(vec!["M\u{2191}\u{2193}"]),
+            (Some(VK_MOUSE_UP), Some(VK_MOUSE_DOWN)) | (Some(VK_MOUSE_DOWN), Some(VK_MOUSE_UP)) => {
+                return Some(vec!["M\u{2191}\u{2193}"]);
+            }
             (Some(VK_MOUSE_LEFT), Some(VK_MOUSE_RIGHT))
             | (Some(VK_MOUSE_RIGHT), Some(VK_MOUSE_LEFT)) => {
                 return Some(vec!["M\u{2190}\u{2192}"]);
@@ -575,7 +577,7 @@ pub(crate) enum Refusal {
     /// It is not the icon movie.
     NotIconMovie,
     /// It is the icon movie, but it places something this module cannot read.
-    Unreadable,
+    UnreadableStructure,
     /// It is the icon movie, but no icon of it could be drawn: a glyph is
     /// missing, or a shape is drawn elsewhere too.
     NothingDrawn,
@@ -583,8 +585,7 @@ pub(crate) enum Refusal {
 
 /// The icon movie, read: the movie, and each icon that may be drawn anew,
 /// as its number and its shapes back to front. An icon is left out when a
-/// shape of it is drawn elsewhere too, or is not one shape this module
-/// writes.
+/// shape of it is drawn elsewhere too, or is not a supported shape type.
 struct Icons<'a> {
     movie: Movie<'a>,
     icons: Vec<(u32, Vec<u16>)>,
@@ -614,11 +615,11 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
         return Err(Refusal::NotIconMovie);
     }
     if movie.defines_buttons() {
-        return Err(Refusal::Unreadable);
+        return Err(Refusal::UnreadableStructure);
     }
-    let sprites = movie.sprites().ok_or(Refusal::Unreadable)?;
-    let timeline = movie.timeline().ok_or(Refusal::Unreadable)?;
-    let uses = uses(&sprites, &timeline).ok_or(Refusal::Unreadable)?;
+    let sprites = movie.sprites().ok_or(Refusal::UnreadableStructure)?;
+    let timeline = movie.timeline().ok_or(Refusal::UnreadableStructure)?;
+    let uses = uses(&sprites, &timeline).ok_or(Refusal::UnreadableStructure)?;
     let mut icons: Vec<(u32, Vec<u16>)> = sprites
         .iter()
         .filter_map(|sprite| Some((wanted.remove(&sprite.id)?, still_shapes(sprite)?)))
@@ -677,16 +678,18 @@ pub(crate) fn key_caps(
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
         // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
+        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::UnreadableStructure)?);
         bodies.push(label);
         for &shape in rest {
-            bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
+            bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::UnreadableStructure)?);
         }
     }
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    movie
+        .replace_shapes(&bodies)
+        .ok_or(Refusal::UnreadableStructure)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -776,13 +779,13 @@ pub(crate) mod fixtures {
     }
 
     /// The parts of a movie, for a test to change before it is built.
-    pub(crate) struct Parts {
+    pub(crate) struct MovieParts {
         pub(crate) shapes: Vec<u16>,
         pub(crate) sprites: Vec<(u16, Vec<Vec<u8>>)>,
         pub(crate) classes: Vec<(u16, String)>,
     }
 
-    impl Parts {
+    impl MovieParts {
         pub(crate) fn movie(&self) -> Vec<u8> {
             movie(&self.shapes, &self.sprites, &self.classes)
         }
@@ -790,7 +793,7 @@ pub(crate) mod fixtures {
 
     /// The parts of a movie of `icons`, each a sprite placing its shapes at
     /// depths 1, 2 and so on, with a class named for its number.
-    pub(crate) fn parts(icons: &[(u32, Vec<u16>)]) -> Parts {
+    pub(crate) fn parts(icons: &[(u32, Vec<u16>)]) -> MovieParts {
         let mut shapes: Vec<u16> = icons
             .iter()
             .flat_map(|(_, shapes)| shapes.clone())
@@ -811,7 +814,7 @@ pub(crate) mod fixtures {
             .enumerate()
             .map(|(index, (number, _))| (sprite(index), format!("icon_{number}")))
             .collect();
-        Parts {
+        MovieParts {
             shapes,
             sprites,
             classes,
@@ -836,7 +839,9 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{
+        Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label,
+    };
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -988,7 +993,7 @@ mod tests {
         let button = tag(34, &[1, 0, 0, 0, 0, 0]);
         let movie = with_first_tag(&icon_movie(&known_icons()), &button);
 
-        assert_eq!(key_caps(&movie, &square), Err(Refusal::Unreadable));
+        assert_eq!(key_caps(&movie, &square), Err(Refusal::UnreadableStructure));
     }
 
     #[test]
@@ -1025,11 +1030,8 @@ mod tests {
         let redrawn = key_caps(&movie, &square);
 
         assert!(redrawn.is_ok());
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[test]
@@ -1116,7 +1118,10 @@ mod tests {
             .sprites
             .push((100, vec![tag(PLACE_OBJECT_3, &[0, 0, 1, 0])]));
 
-        assert_eq!(key_caps(&parts.movie(), &square), Err(Refusal::Unreadable));
+        assert_eq!(
+            key_caps(&parts.movie(), &square),
+            Err(Refusal::UnreadableStructure)
+        );
     }
 
     #[test]
@@ -1199,8 +1204,8 @@ mod tests {
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
-        use pegasus_core::pad::{VK_MOUSE_DOWN, VK_MOUSE_LEFT, VK_MOUSE_RIGHT, VK_MOUSE_UP};
         use super::labels_for;
+        use pegasus_core::pad::{VK_MOUSE_DOWN, VK_MOUSE_LEFT, VK_MOUSE_RIGHT, VK_MOUSE_UP};
         let bound = vec![
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
@@ -1212,19 +1217,37 @@ mod tests {
             (PadControl::RightStickLeft, vec![VK_MOUSE_LEFT]),
             (PadControl::RightStickRight, vec![VK_MOUSE_RIGHT]),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::A]),
+            Some(vec!["Shift"])
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::RightTrigger]),
+            Some(vec!["LMB"])
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
+            Some(vec!["Space", "5"])
+        );
         // Explicitly unbound controls render `-` so no stray Xbox icon stays in PC mode.
         assert_eq!(labels_for(Some(&bound), &[PadControl::B]), Some(vec!["-"]));
         // Mouse-axis right-stick directions collapse cleanly into Mouse / M↑↓ / M←→ / M↑.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), Some(vec!["M\u{2191}"]));
         assert_eq!(
-            labels_for(Some(&bound), &[PadControl::RightStickUp, PadControl::RightStickDown]),
+            labels_for(Some(&bound), &[PadControl::RightStickUp]),
+            Some(vec!["M\u{2191}"])
+        );
+        assert_eq!(
+            labels_for(
+                Some(&bound),
+                &[PadControl::RightStickUp, PadControl::RightStickDown]
+            ),
             Some(vec!["M\u{2191}\u{2193}"])
         );
         assert_eq!(
-            labels_for(Some(&bound), &[PadControl::RightStickLeft, PadControl::RightStickRight]),
+            labels_for(
+                Some(&bound),
+                &[PadControl::RightStickLeft, PadControl::RightStickRight]
+            ),
             Some(vec!["M\u{2190}\u{2192}"])
         );
         assert_eq!(
@@ -1258,7 +1281,10 @@ mod tests {
         for &(icon_id, icon_controls) in ICONS {
             let labels = labels_for(Some(&full_bound), icon_controls)
                 .unwrap_or_else(|| panic!("icon {icon_id} produced no PC key-cap label"));
-            assert!(!labels.is_empty(), "icon {icon_id} produced empty label list");
+            assert!(
+                !labels.is_empty(),
+                "icon {icon_id} produced empty label list"
+            );
             assert!(
                 labels.iter().all(|l| !l.is_empty()),
                 "icon {icon_id} produced empty label"

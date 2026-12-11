@@ -1,10 +1,11 @@
-//! Xbox Series shaders to host shaders.
+//! Xbox Series shader translation pipeline: converts console DXBC/DXIL
+//! packages and embedded GFX10/RDNA2 machine code into validated PC SM 6.6
+//! DXIL containers.
 //!
-//! An Xbox Series shader is a standard DXBC container ([`dxbc`]). Its `DXIL`
-//! part ([`dxil`]) may carry Xbox additions around the LLVM bitcode: an
-//! `XDAT` table before it indexing blobs after it, among them `xbop`
-//! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
-//! console-only intrinsics, so the GFX10 code is translated in general.
+//! Console shader containers ([`dxbc`]) carry Xbox-specific `XDAT` metadata
+//! inside the `DXIL` chunk ([`dxil`]), referencing compiler option blobs
+//! (`xbop`) and zlib-compressed GFX10 ISA. Because console bitcode uses
+//! Xbox-only intrinsics, PegasusVI translates the precompiled GFX10 program.
 
 pub mod bvh;
 pub mod dxbc;
@@ -37,90 +38,80 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
-/// The translator's own sources, by which translations kept on disk tell
-/// whether this translator made them (`pegasus-gpu` `shader_cache`): a
-/// rebuild that changed no file here keeps them. Every source file of the
-/// crate but the data files of the rules by hash (`emit/by_hash/*.rs` and
-/// `emit/sites/table.rs`, the tables read by the code of `emit::by_hash`
-/// and `emit::sites`): each translation is kept by what of them applies to
-/// its program instead ([`emit::rules_for`]).
-pub fn sources() -> &'static [&'static str] {
-    &[
-        include_str!("bvh.rs"),
-        include_str!("dxbc.rs"),
-        include_str!("dxil.rs"),
-        include_str!("emit/alike.rs"),
-        include_str!("emit/bitcode.rs"),
-        include_str!("emit/bitcode/opt.rs"),
-        include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/by_hash.rs"),
-        include_str!("emit/container.rs"),
-        include_str!("emit/counted.rs"),
-        include_str!("emit/halves.rs"),
-        include_str!("emit/host.rs"),
-        include_str!("emit/intersect.rs"),
-        include_str!("emit/lower.rs"),
-        include_str!("emit/lower/perm.rs"),
-        include_str!("emit/made.rs"),
-        include_str!("emit/mod.rs"),
-        include_str!("emit/own_bits.rs"),
-        include_str!("emit/rect.rs"),
-        include_str!("emit/rayquery.rs"),
-        include_str!("emit/sampler.rs"),
-        include_str!("emit/shader.rs"),
-        include_str!("emit/sites.rs"),
-        include_str!("emit/threading.rs"),
-        include_str!("emit/validator.rs"),
-        include_str!("emit/wave.rs"),
-        include_str!("gfx10/fields.rs"),
-        include_str!("gfx10/mod.rs"),
-        include_str!("gfx10/opcodes.rs"),
-        include_str!("gfx10/sp3.rs"),
-        include_str!("io.rs"),
-        include_str!("ir.rs"),
-        include_str!("lib.rs"),
-        include_str!("native.rs"),
-        include_str!("resource.rs"),
-        include_str!("spill.rs"),
-        include_str!("structure.rs"),
-    ]
+macro_rules! register_compiler_sources {
+    ($($rel:literal),* $(,)?) => {
+        &[$(include_str!($rel)),*]
+    };
 }
 
-/// The switches the translation of a shader reads (`PEGASUS_...`): part of
-/// what a kept translation was made with.
-pub const SWITCHES: &[&str] = &[
+/// Complete list of translator source files hashed into disk cache keys by
+/// `pegasus-gpu` (`shader_cache`). Static per-program rule tables under
+/// `emit/by_hash/` and `emit/sites/table.rs` are excluded because each
+/// translated shader hashes only the rules matched by [`emit::rules_for`].
+const COMPILER_SOURCES: &[&str] = register_compiler_sources![
+    "bvh.rs",
+    "dxbc.rs",
+    "dxil.rs",
+    "emit/alike.rs",
+    "emit/bitcode.rs",
+    "emit/bitcode/opt.rs",
+    "emit/bitcode/pairs.rs",
+    "emit/bitcode/pegasus_opt.rs",
+    "emit/by_hash.rs",
+    "emit/container.rs",
+    "emit/corpus_xray.rs",
+    "emit/counted.rs",
+    "emit/halves.rs",
+    "emit/host.rs",
+    "emit/intersect.rs",
+    "emit/lower.rs",
+    "emit/lower/perm.rs",
+    "emit/made.rs",
+    "emit/mod.rs",
+    "emit/own_bits.rs",
+    "emit/pegasus_lower.rs",
+    "emit/rayquery.rs",
+    "emit/rect.rs",
+    "emit/sampler.rs",
+    "emit/shader.rs",
+    "emit/sites.rs",
+    "emit/threading.rs",
+    "emit/validator.rs",
+    "emit/wave.rs",
+    "gfx10/fields.rs",
+    "gfx10/mod.rs",
+    "gfx10/opcodes.rs",
+    "gfx10/sp3.rs",
+    "io.rs",
+    "ir.rs",
+    "lib.rs",
+    "native.rs",
+    "resource.rs",
+    "spill.rs",
+    "structure.rs",
+];
+
+#[inline]
+pub fn sources() -> &'static [&'static str] {
+    COMPILER_SOURCES
+}
+
+/// Environment variables consulted during shader translation and folded into
+/// the persistent translation cache fingerprint.
+pub const SWITCHES: &'static [&'static str] = &[
     "PEGASUS_LOOP_REPORT",
     "PEGASUS_MESH_EDGE_FLAGS",
     "PEGASUS_SHADER_LOOP_LIMIT",
     "PEGASUS_SHADER_OPT",
 ];
 
-pub(crate) fn env_var(name: &str) -> Result<String, std::env::VarError> {
-    if let Ok(v) = std::env::var(name)
-        && !v.trim().is_empty()
-    {
-        return Ok(v);
+pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
+    match std::env::var(key) {
+        Ok(val) if !val.trim().is_empty() => Ok(val),
+        _ => Err(std::env::VarError::NotPresent),
     }
-    if let Some(suffix) = name.strip_prefix("PEGASUS_") {
-        let legacy = format!("LARP_{suffix}");
-        if let Ok(v) = std::env::var(legacy)
-            && !v.trim().is_empty()
-        {
-            return Ok(v);
-        }
-    }
-    Err(std::env::VarError::NotPresent)
 }
 
-pub(crate) fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
-    if let Some(v) = std::env::var_os(name).filter(|v| !v.is_empty()) {
-        return Some(v);
-    }
-    if let Some(suffix) = name.strip_prefix("PEGASUS_") {
-        let legacy = format!("LARP_{suffix}");
-        if let Some(v) = std::env::var_os(legacy).filter(|v| !v.is_empty()) {
-            return Some(v);
-        }
-    }
-    None
+pub(crate) fn env_var_os(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(key).filter(|val| !val.is_empty())
 }

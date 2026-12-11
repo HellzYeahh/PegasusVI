@@ -1,24 +1,41 @@
-//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! Build script for `pegasus-gpu`.
+//!
+//! On a Windows target it builds the vendored D3D12 Memory Allocator and the small C shim over it
+//! that `src/texheap.rs` calls. Every target also gets the checkout's short git hash in
+//! `PEGASUS_GIT_SHA` (or `dev` when git cannot tell).
+
+/// Folder with the allocator sources and the shim, relative to this crate.
+const ALLOCATOR_DIR: &str = "d3d12ma";
+/// The C++ files that go into the static library.
+const ALLOCATOR_SOURCES: [&str; 2] = ["d3d12ma/D3D12MemAlloc.cpp", "d3d12ma/shim.cpp"];
+/// The static library's name; `texheap.rs` links to the functions in it.
+const ALLOCATOR_LIB: &str = "pegasus_d3d12ma";
 
 fn main() {
-    println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed={ALLOCATOR_DIR}");
     emit_git_sha();
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    // D3D12 exists only on Windows, so other targets build without the allocator.
+    let target_has_d3d12 = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    if target_has_d3d12 {
+        build_allocator();
     }
-    cc::Build::new()
-        .cpp(true)
-        .std("c++17")
-        .include("d3d12ma")
-        .file("d3d12ma/D3D12MemAlloc.cpp")
-        .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("pegasus_d3d12ma");
+}
+
+fn build_allocator() {
+    let mut allocator = cc::Build::new();
+    allocator.cpp(true);
+    allocator.std("c++17");
+    allocator.include(ALLOCATOR_DIR);
+    allocator.files(ALLOCATOR_SOURCES);
+    // The vendored allocator's own warnings are not ours to fix; keep them out of the build log.
+    allocator.warnings(false);
+    allocator.compile(ALLOCATOR_LIB);
 }
 
 fn emit_git_sha() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
     let head = repo.join(".git").join("HEAD");
     if head.exists() {
         println!("cargo:rerun-if-changed={}", head.display());
@@ -32,7 +49,13 @@ fn emit_git_sha() {
         }
     }
     let sha = std::process::Command::new("git")
-        .args(["-C", &repo.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "rev-parse",
+            "--short",
+            "HEAD",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())

@@ -1,194 +1,279 @@
-//! Views of a texture in another format. The
-//! title packs light as R9G9B9E5 into R32_UINT textures with compute
-//! shaders and reads them through shader views it places at the textures'
-//! addresses in R9G9B9E5. Such a texture's host copy is made castable to
-//! the other format (`crate::resource` `host_texture`), and the placed view
-//! is made a view of it (`crate::resource::cast_at`,
-//! `crate::descriptor::host::placed_texture`): the view names the texture
-//! the shaders write, whose state the title's own barriers set. Without
-//! the host's answer the view has a texture of its own, copied into from
-//! the written one (`crate::texture::alias`).
+//! Cross-family texture format casting policy and telemetry.
+//!
+//! Console titles commonly pack lighting data as `R9G9B9E5_SHAREDEXP` bit
+//! patterns into `R32_UINT` compute UAV textures and later sample those same
+//! addresses via placed `R9G9B9E5` SRVs. When the host driver exposes
+//! `ID3D12Device10` with Relaxed Format Casting, this module selects the
+//! castable format list passed to `CreateCommittedResource3`, letting placed
+//! views alias the written host texture directly without an intermediate copy.
+//! Hosts lacking relaxed casting automatically fall back to the copy-alias path
+//! in [`crate::texture::alias`].
 
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
+use windows::Win32::Graphics::Direct3D12::ID3D12Device10 as HostDevice10;
 
-/// The pairs (format written, format read through a placed view): the
-/// title states one (R32_UINT written, R9G9B9E5 read).
-/// A pair is added only when a copy's first line ("read
-/// from that texture by a copy on the host") names it.
-const CASTS: [(u32, u32); 1] = [(42, 67)];
+/// Resource flag bit positions matching `D3D12_RESOURCE_FLAGS`.
+const FLAG_DEPTH_STENCIL: u32 = 0x2;
+const FLAG_UNORDERED_ACCESS: u32 = 0x4;
 
-/// The host device to make castable textures with: if the host has
-/// `ID3D12Device10` and reports relaxed format casting. Asked once
-/// (`Host::format_casting`), and said.
-pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
-    static SAID: std::sync::Once = std::sync::Once::new();
+/// A validated cross-family cast pair `(written_storage_dxgi, sampled_view_dxgi)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CastPair {
+    storage_dxgi: u32,
+    sampled_dxgi: u32,
+}
+
+/// Known cross-family aliases used by the title:
+/// - `DXGI_FORMAT_R32_UINT` (42) written by compute -> `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` (67) sampled.
+const KNOWN_CAST_PAIRS: &[CastPair] = &[CastPair {
+    storage_dxgi: 42,
+    sampled_dxgi: 67,
+}];
+
+/// Returns the host `ID3D12Device10` interface when relaxed format casting is
+/// supported by the active adapter and runtime. Logs capability status once.
+pub(crate) fn casting() -> Option<&'static HostDevice10> {
+    static LOG_CAP: Once = Once::new();
     let host = crate::host::host()?;
-    let (device, relaxed, device10) = host.format_casting();
-    SAID.call_once(|| {
+    let (dev10, relaxed_supported, has_dev10) = host.format_casting();
+    LOG_CAP.call_once(|| {
         tracing::info!(
-            relaxed_format_casting = relaxed,
-            device10,
-            "format views: a texture shaders write in a format the pair table casts is made castable to the format it \
-             is read in, and the views placed at its memory in that format are views of it (without the host's \
-             answer: copied into a texture of their own)"
+            relaxed_format_casting = relaxed_supported,
+            has_device10 = has_dev10,
+            "formatviews: probed relaxed format casting (cross-family views alias directly when supported, else copy)"
         );
     });
-    device
+    dev10
 }
 
-/// Whether the pair table casts textures written as `written` to `read`.
-pub(crate) fn pair(written: u32, read: u32) -> bool {
-    CASTS.contains(&(written, read))
+/// Returns `true` when `(written, read)` is a configured cross-family cast pair.
+#[inline]
+pub(crate) fn pair(storage_fmt: u32, sampled_fmt: u32) -> bool {
+    KNOWN_CAST_PAIRS
+        .iter()
+        .any(|p| p.storage_dxgi == storage_fmt && p.sampled_dxgi == sampled_fmt)
 }
 
-/// The formats outside its family a host texture of `format` (the host's),
-/// with resource `flags` and `samples`, is made castable to: those the pair
-/// table pairs with its format, for a texture shaders write (unordered
-/// access) that is no depth texture and has one sample; and the title's own
-/// castable list `title` (`crate::resource::create_committed3`), in the
-/// host's formats.
-pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
-    const DEPTH: u32 = 0x2;
-    const UNORDERED: u32 = 0x4;
-    let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
-        CASTS.iter().filter(|c| c.0 == format).map(|c| c.1).collect()
-    } else {
-        Vec::new()
-    };
-    for f in title.iter().map(|&f| crate::resource::pc_format(f)) {
-        if f != 0 && f != format && !casts.contains(&f) {
-            casts.push(f);
+/// Builds the deduplicated list of host DXGI formats outside `host_fmt`'s own
+/// typeless family that a texture should declare as castable upon creation.
+pub(crate) fn casts_for(
+    host_fmt: u32,
+    res_flags: u32,
+    sample_count: u32,
+    title_casts: &[u32],
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let auto_eligible = (res_flags & FLAG_UNORDERED_ACCESS) != 0
+        && (res_flags & FLAG_DEPTH_STENCIL) == 0
+        && sample_count <= 1;
+
+    if auto_eligible {
+        for entry in KNOWN_CAST_PAIRS {
+            if entry.storage_dxgi == host_fmt && entry.sampled_dxgi != host_fmt {
+                out.push(entry.sampled_dxgi);
+            }
         }
     }
-    casts
+
+    for &title_fmt in title_casts {
+        let converted = crate::resource::pc_format(title_fmt);
+        if converted != 0 && converted != host_fmt && !out.contains(&converted) {
+            out.push(converted);
+        }
+    }
+
+    out
 }
 
-/// Counts: since the start unless said.
+/// Counter discriminants for format-view creation, usage, and fallback telemetry.
 #[derive(Clone, Copy)]
-pub(crate) enum N {
-    /// Host textures made castable.
-    Made,
-    /// Of them alive, their bytes, and those alive with a cast view made.
-    Alive,
-    AliveBytes,
-    AliveViewed,
-    /// Host textures that would have been castable, made as before: the
-    /// host has no answer; its creation failed.
-    NoCap,
-    Failed,
-    /// Slots of cast views made: views of the written texture.
-    Views,
-    /// Slots of views of a pair at a texture the host writes left to the
-    /// copy: shapes the rule does not take, the texture's host copy not
-    /// castable.
-    LeftShape,
-    LeftNotCastable,
-    /// Per frame: the copies `crate::texture::alias` recorded.
-    Copies,
-    /// Per frame: commands that write a texture and read it through a cast
-    /// view.
+#[repr(usize)]
+pub(crate) enum Metric {
+    // format-view metrics
+    Created = 0,
+    Alive = 1,
+    AliveBytes = 2,
+    AliveViewed = 3,
+    NoCap = 4,
+    Failed = 5,
+    Views = 6,
+    LeftShape = 7,
+    LeftNotCastable = 8,
+    Copies = 9,
     #[cfg(feature = "diagnostics")]
-    Both,
-    /// Views refused as of another family (`crate::descriptor::host` `fits`).
-    OtherFamily,
-    /// Same-family views given the texture's own format, past the first
-    /// 16 pairs.
+    Both = 10,
+    OtherFamily = 11,
     #[cfg(feature = "diagnostics")]
-    SameFamilyOther,
-    /// The title's committed resources (device 0x3f8) with a castable list.
-    TitleLists,
-}
-const COUNTS: usize = 14;
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-
-pub(crate) fn add(n: N, by: u64) {
-    COUNT[n as usize].fetch_add(by, Relaxed);
+    SameFamilyOther = 12,
+    TitleLists = 13,
 }
 
-pub(crate) fn sub(n: N, by: u64) {
-    COUNT[n as usize].fetch_sub(by, Relaxed);
+const METRIC_SLOTS: usize = 14;
+static METRICS: [AtomicU64; METRIC_SLOTS] = [const { AtomicU64::new(0) }; METRIC_SLOTS];
+
+#[inline]
+pub(crate) fn add(metric: Metric, delta: u64) {
+    METRICS[metric as usize].fetch_add(delta, Ordering::Relaxed);
 }
 
-/// The programs of [`N::Both`] commands, the first 16, with their counts.
-#[cfg(feature = "diagnostics")]
-static BOTH: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+#[inline]
+pub(crate) fn sub(metric: Metric, delta: u64) {
+    METRICS[metric as usize].fetch_sub(delta, Ordering::Relaxed);
+}
 
-/// Same-family views given the texture's own format, by (texture format,
-/// view format), the first 16 pairs, with their counts.
 #[cfg(feature = "diagnostics")]
-static SAME: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
+const SAMPLE_CAP: usize = 16;
 
-/// A command (program `name`) writes a texture and reads it through a cast
-/// view ([`N::Both`]).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn both_ways(name: &str) {
-    add(N::Both, 1);
-    let mut both = BOTH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = both.iter_mut().find(|e| e.0 == name) {
-        e.1 += 1;
-    } else if both.len() < 16 {
-        both.push((name.to_owned(), 1));
+struct BoundedTally<K: Eq> {
+    entries: Vec<(K, u64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl<K: Eq> BoundedTally<K> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Increments `key` if present or inserts it while under `SAMPLE_CAP`.
+    /// Returns `false` if the table is full and `key` was not recorded.
+    fn bump(&mut self, key: K) -> bool {
+        if let Some((_, count)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *count += 1;
+            return true;
+        }
+        if self.entries.len() < SAMPLE_CAP {
+            self.entries.push((key, 1));
+            return true;
+        }
+        false
     }
 }
 
-/// A view of a texture of format `own` in `view`, another format of its
-/// family, was given the texture's format (`fits`).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn same_family(own: u32, view: u32) {
-    let mut same = SAME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = same.iter_mut().find(|e| e.0 == (own, view)) {
-        e.1 += 1;
-    } else if same.len() < 16 {
-        same.push(((own, view), 1));
-    } else {
-        add(N::SameFamilyOther, 1);
+static READ_WRITE_PROGRAMS: Mutex<BoundedTally<String>> = Mutex::new(BoundedTally::new());
+
+#[cfg(feature = "diagnostics")]
+static SAME_FAMILY_REWRITES: Mutex<BoundedTally<(u32, u32)>> = Mutex::new(BoundedTally::new());
+
+/// Records a command whose shader both writes a texture and samples a cast view of it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn both_ways(program_name: &str) {
+    METRICS[Metric::Both as usize].fetch_add(1, Ordering::Relaxed);
+    let mut table = READ_WRITE_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, count)) = table.entries.iter_mut().find(|(k, _)| k == program_name) {
+        *count += 1;
+    } else if table.entries.len() < SAMPLE_CAP {
+        table.entries.push((program_name.to_owned(), 1));
     }
 }
 
-/// The diagnostics report's line.
+/// Records a same-family view format coerced to its owning texture's format.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
-    let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let (copies, both) = (per_frame(N::Copies), per_frame(N::Both));
-    let programs: Vec<String> = BOTH
+pub(crate) fn same_family(texture_fmt: u32, view_fmt: u32) {
+    let mut table = SAME_FAMILY_REWRITES
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(name, n)| format!("{name} ({n})"))
-        .collect();
-    let same: Vec<String> = SAME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|((own, view), n)| format!("{own}->{view} ({n})"))
-        .collect();
-    let at = |n: N| c[n as usize];
+        .unwrap_or_else(|e| e.into_inner());
+    if !table.bump((texture_fmt, view_fmt)) {
+        METRICS[Metric::SameFamilyOther as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frame_count: f64) {
+    let denom = frame_count.max(1.0);
+    let snap: [u64; METRIC_SLOTS] = std::array::from_fn(|i| METRICS[i].load(Ordering::Relaxed));
+    let avg = |m: Metric| METRICS[m as usize].swap(0, Ordering::Relaxed) as f64 / denom;
+    let val = |m: Metric| snap[m as usize];
+
+    let copies_per_frame = avg(Metric::Copies);
+    let rw_per_frame = avg(Metric::Both);
+
+    let rw_summary = {
+        let guard = READ_WRITE_PROGRAMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.entries.is_empty() {
+            String::from("none")
+        } else {
+            let items: Vec<String> = guard
+                .entries
+                .iter()
+                .map(|(n, h)| format!("{n}({h})"))
+                .collect();
+            items.join("; ")
+        }
+    };
+
+    let coerced_summary = {
+        let guard = SAME_FAMILY_REWRITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.entries.is_empty() {
+            String::from("none")
+        } else {
+            let items: Vec<String> = guard
+                .entries
+                .iter()
+                .map(|((own, view), h)| format!("{own}->{view}({h})"))
+                .collect();
+            items.join("; ")
+        }
+    };
+
     tracing::debug!(
-        "  format views: castable host textures made {}, alive {} ({:.1} MB), alive with a cast view {}; made \
-         not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
-         castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
-         {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
-         texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
-        at(N::Made),
-        at(N::Alive),
-        at(N::AliveBytes) as f64 / 1e6,
-        at(N::AliveViewed),
-        at(N::NoCap),
-        at(N::Failed),
-        at(N::Views),
-        at(N::LeftShape),
-        at(N::LeftNotCastable),
-        copies,
-        both,
-        if programs.is_empty() { "none".into() } else { programs.join(", ") },
-        at(N::OtherFamily),
-        if same.is_empty() { "none".into() } else { same.join(", ") },
-        at(N::SameFamilyOther),
-        at(N::TitleLists),
+        "  formatviews: castable_made={} alive={}({:.1}MB) alive_viewed={} nocap={} fail={} cast_views={} | fallback_shape={} fallback_nocast={} | /frame: alias_copies={:.1} rw_cast={:.1} [{}] | other_family_rejected={} same_family=[{}] (+{} overflow) title_lists={}",
+        val(Metric::Created),
+        val(Metric::Alive),
+        val(Metric::AliveBytes) as f64 / 1e6,
+        val(Metric::AliveViewed),
+        val(Metric::NoCap),
+        val(Metric::Failed),
+        val(Metric::Views),
+        val(Metric::LeftShape),
+        val(Metric::LeftNotCastable),
+        copies_per_frame,
+        rw_per_frame,
+        rw_summary,
+        val(Metric::OtherFamily),
+        coerced_summary,
+        val(Metric::SameFamilyOther),
+        val(Metric::TitleLists),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_recognizes_r32_uint_to_r9g9b9e5() {
+        assert!(pair(42, 67));
+        assert!(!pair(67, 42));
+        assert!(!pair(28, 29));
+    }
+
+    #[test]
+    fn casts_for_filters_uav_depth_msaa_and_deduplicates_title_list() {
+        // Eligible single-sample non-depth R32_UINT UAV receives R9G9B9E5 (67).
+        assert_eq!(casts_for(42, FLAG_UNORDERED_ACCESS, 1, &[]), vec![67]);
+        // Depth-stencil or MSAA textures never receive automatic cross-family casts.
+        assert!(casts_for(42, FLAG_UNORDERED_ACCESS | FLAG_DEPTH_STENCIL, 1, &[]).is_empty());
+        assert!(casts_for(42, FLAG_UNORDERED_ACCESS, 4, &[]).is_empty());
+        // Read-only texture without title list has no auto casts.
+        assert!(casts_for(42, 0, 1, &[]).is_empty());
+        // Title castable formats are deduplicated and skip zero and self.
+        assert_eq!(
+            casts_for(42, FLAG_UNORDERED_ACCESS, 1, &[0, 42, 67, 41, 41]),
+            vec![67, 41]
+        );
+    }
 }

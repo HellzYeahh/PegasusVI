@@ -1,36 +1,25 @@
-//! Loops that count to a literal: a loop whose one back edge is taken on a
-//! compare of a counter with a constant, where the counter starts at a
-//! constant and is stepped by a constant once a pass, ends after a number
-//! of passes the code states. The lowering leaves the iteration limit
-//! (`lower::LOOP_LIMIT`) off such a loop: the limit is for a loop whose end
-//! depends on data, and it cut these short where the title counts past it
-//! (three pixel programs that take 1,024 samples a pixel were left after
-//! 128: a run's loop report).
+//! Static trip-count analysis for scalar counted loops.
 //!
-//! The shape, on the IR's values: the header has one back edge, from a
-//! block that ends in `s_cbranch_scc0` or `s_cbranch_scc1`; SCC there is
-//! made by `s_cmp_*` or `s_cmpk_*` (32 bits) of a value with a constant;
-//! that value is one of the header's joins plus a constant (through
-//! `s_add_*`, `s_sub_*`, `s_addk_i32` of constants and plain copies: a
-//! loop the title's compiler unrolled steps its counter several times a
-//! pass), and the join takes a constant from every entry and itself plus a
-//! constant from the back edge. The values are SSA, so each is that
-//! function of the join wherever its instruction stands in the loop; a
-//! scalar instruction runs in every thread that reaches it
-//! (`structure::Structured::guards`), so every thread makes the same
-//! passes.
+//! Loops controlled by a single SSA induction variable initialized to a scalar
+//! constant, updated by a constant additive stride on a single back edge, and
+//! tested against a 32-bit constant via `s_cmp_*`/`s_cmpk_*` + `s_cbranch_scc*`
+//! terminate after a compile-time-known number of iterations. The lowering omits
+//! its runtime iteration guard (`lower::LOOP_LIMIT`) on such loops so shaders
+//! that legitimately iterate past the guard threshold run to completion.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Exit, Inst, Program, Reg, Value};
+use crate::ir::{self, Program as IrProgram, Value as SsaVal};
 
-/// The most passes a count is followed for. A loop that counts further is
-/// not told from one that does not end, and keeps the limit.
-const FOLLOWED: u32 = 1 << 20;
+/// Upper bound on simulated iterations before treating a loop as unbounded.
+const MAX_SIMULATED_TRIPS: u32 = 1 << 20;
+const MAX_COPY_HOPS: usize = 8;
+const MAX_AFFINE_STEPS: usize = 64;
 
 #[derive(Clone, Copy)]
-enum Rel {
+enum CmpOp {
     Eq,
     Ne,
     Gt,
@@ -39,196 +28,319 @@ enum Rel {
     Le,
 }
 
-fn holds(rel: Rel, signed: bool, a: u32, b: u32) -> bool {
-    let order = if signed { (a as i32).cmp(&(b as i32)) } else { a.cmp(&b) };
-    match rel {
-        Rel::Eq => order.is_eq(),
-        Rel::Ne => order.is_ne(),
-        Rel::Gt => order.is_gt(),
-        Rel::Ge => order.is_ge(),
-        Rel::Lt => order.is_lt(),
-        Rel::Le => order.is_le(),
-    }
-}
-
-fn immediate(op: Operand) -> Option<u32> {
-    match op {
-        // (the integers 0 to 64 and -1 to -16; not the floats and the flags)
-        Operand::Const(c @ 128..=208) => crate::resource::inline(c),
-        Operand::Literal(n) => Some(n),
-        _ => None,
-    }
-}
-
-/// A 32-bit scalar compare of a register with a constant: the relation,
-/// whether it is signed, the constant, and the register's value.
-fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
-    let name = inst.name();
-    let (immediate_form, rest) = match name.strip_prefix("s_cmpk_") {
-        Some(rest) => (true, rest),
-        None => (false, name.strip_prefix("s_cmp_")?),
-    };
-    let (rel, ty) = rest.split_once('_')?;
-    let signed = match ty {
-        "i32" => true,
-        "u32" => false,
-        _ => return None,
-    };
-    let rel = match rel {
-        "eq" => Rel::Eq,
-        "lg" => Rel::Ne,
-        "gt" => Rel::Gt,
-        "ge" => Rel::Ge,
-        "lt" => Rel::Lt,
-        "le" => Rel::Le,
-        _ => return None,
-    };
-    let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
-    let k = match (immediate_form, src.as_slice(), imm) {
-        (true, [Operand::Scalar { dwords: 1, .. }], Some(k)) => {
-            if signed {
-                *k as i16 as i32 as u32
-            } else {
-                u32::from(*k)
-            }
-        }
-        (false, [Operand::Scalar { dwords: 1, .. }, k], _) => immediate(*k)?,
-        _ => return None,
-    };
-    let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
-    Some((rel, signed, k, *v))
-}
-
-/// A register stepped by a constant: the value stepped and the step.
-fn stepped(inst: &Inst) -> Option<(Value, u32)> {
-    let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
-    let [(Reg::S(_), from)] = inst.reads.as_slice() else { return None };
-    let step = match (inst.name(), src.as_slice(), imm) {
-        ("s_add_i32" | "s_add_u32", [Operand::Scalar { dwords: 1, .. }, k], _)
-        | ("s_add_i32" | "s_add_u32", [k, Operand::Scalar { dwords: 1, .. }], _) => immediate(*k)?,
-        ("s_sub_i32" | "s_sub_u32", [Operand::Scalar { dwords: 1, .. }, k], _) => immediate(*k)?.wrapping_neg(),
-        ("s_addk_i32", [], Some(k)) => *k as i16 as i32 as u32,
-        _ => return None,
-    };
-    (step != 0).then_some((*from, step))
-}
-
-/// A program's values by the instruction that makes each.
-pub(super) struct Counted<'a> {
-    p: &'a Program,
-    made: HashMap<Value, (usize, usize)>,
-}
-
-impl<'a> Counted<'a> {
-    pub(super) fn new(p: &'a Program) -> Self {
-        let mut made = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, v) in &inst.writes {
-                    made.insert(v, (b, i));
-                }
-            }
-        }
-        Self { p, made }
-    }
-
-    fn inst(&self, v: Value) -> Option<&'a Inst> {
-        let &(b, i) = self.made.get(&v)?;
-        Some(&self.p.blocks[b].insts[i])
-    }
-
-    /// `v`, or the value it is a plain copy of (`s_mov_b32` of a register).
-    fn source(&self, mut v: Value) -> Value {
-        for _ in 0..8 {
-            let Some(inst) = self.inst(v) else { break };
-            let Fields::Sop { src, .. } = &inst.fields else { break };
-            let ("s_mov_b32", [Operand::Scalar { dwords: 1, .. }], [(Reg::S(_), from)]) =
-                (inst.name(), src.as_slice(), inst.reads.as_slice())
-            else {
-                break;
-            };
-            v = *from;
-        }
-        v
-    }
-
-    /// `v` as a value plus a constant: the value under its constant steps
-    /// and plain copies.
-    fn plus(&self, v: Value) -> (Value, u32) {
-        let (mut v, mut by) = (self.source(v), 0u32);
-        for _ in 0..64 {
-            let Some((from, step)) = self.inst(v).and_then(stepped) else { break };
-            by = by.wrapping_add(step);
-            v = self.source(from);
-        }
-        (v, by)
-    }
-
-    /// The constant `v` is, where one instruction says so.
-    fn constant(&self, v: Value) -> Option<u32> {
-        let inst = self.inst(self.source(v))?;
-        let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
-        match (inst.name(), src.as_slice(), imm) {
-            ("s_mov_b32", [k], _) => immediate(*k),
-            ("s_movk_i32", [], Some(k)) => Some(*k as i16 as i32 as u32),
+impl CmpOp {
+    fn from_mnemonic(op_name: &str) -> Option<Self> {
+        match op_name {
+            "eq" => Some(Self::Eq),
+            "lg" => Some(Self::Ne),
+            "gt" => Some(Self::Gt),
+            "ge" => Some(Self::Ge),
+            "lt" => Some(Self::Lt),
+            "le" => Some(Self::Le),
             _ => None,
         }
     }
 
-    /// The passes the loop at `header` makes each time it is entered, if it
-    /// counts to a literal (the module's comment). `back` tells the
-    /// header's predecessors that are back edges.
-    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
-        let h = &self.p.blocks[header];
-        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
-        let (at, &latch) = latches.next()?;
-        if latches.next().is_some() {
-            return None;
-        }
-        let l = &self.p.blocks[latch];
-        let Exit::Branch { taken, not_taken } = l.exit else { return None };
-        if (taken == header) == (not_taken == header) {
-            return None;
-        }
-        let branch = l.insts.last()?;
-        let on = match branch.name() {
-            "s_cbranch_scc1" => true,
-            "s_cbranch_scc0" => false,
-            _ => return None,
+    fn eval(self, signed: bool, lhs: u32, rhs: u32) -> bool {
+        let ord = if signed {
+            (lhs as i32).cmp(&(rhs as i32))
+        } else {
+            lhs.cmp(&rhs)
         };
-        // The back edge is taken while the compare gives this.
-        let stays = on == (taken == header);
-        let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
-        let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
-        // The join the test reads, and what the back edge gives it.
-        let (join, ahead) = self.plus(tested);
-        let join = h.phis.iter().find(|f| f.value == join)?;
-        if join.args.len() != h.preds.len() {
-            return None;
+        match self {
+            Self::Eq => ord == Ordering::Equal,
+            Self::Ne => ord != Ordering::Equal,
+            Self::Gt => ord == Ordering::Greater,
+            Self::Ge => ord != Ordering::Less,
+            Self::Lt => ord == Ordering::Less,
+            Self::Le => ord != Ordering::Greater,
         }
-        let (mut start, mut step) = (None, 0);
-        for (i, &arg) in join.args.iter().enumerate() {
-            if i == at {
-                let (from, by) = self.plus(arg);
-                if from != join.value || by == 0 {
-                    return None;
-                }
-                step = by;
-            } else {
-                let c = self.constant(arg)?;
-                if start.is_some_and(|s| s != c) {
-                    return None;
-                }
-                start = Some(c);
+    }
+}
+
+/// Decoded 32-bit scalar comparison against a constant bound.
+struct ScalarCmp {
+    op: CmpOp,
+    signed: bool,
+    bound: u32,
+    tested: SsaVal,
+}
+
+/// Affine expression `base + delta (mod 2^32)` traced through copies and steps.
+struct AffineVal {
+    base: SsaVal,
+    delta: u32,
+}
+
+/// Latch branch semantics for a single-latch loop.
+struct LatchSpec {
+    cmp: ScalarCmp,
+    continue_when_true: bool,
+}
+
+/// Resolved induction variable parameters for simulation.
+struct InductionLoop {
+    initial: u32,
+    stride: u32,
+    test_offset: u32,
+}
+
+impl InductionLoop {
+    fn simulate_trips(&self, latch: &LatchSpec) -> Option<u32> {
+        let mut iv = self.initial;
+        for trip in 1..=MAX_SIMULATED_TRIPS {
+            let probe = iv.wrapping_add(self.test_offset);
+            let cmp_result = latch.cmp.op.eval(latch.cmp.signed, probe, latch.cmp.bound);
+            if cmp_result != latch.continue_when_true {
+                return Some(trip);
             }
-        }
-        let mut c = start?;
-        for n in 1..=FOLLOWED {
-            if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
-                return Some(n);
-            }
-            c = c.wrapping_add(step);
+            iv = iv.wrapping_add(self.stride);
         }
         None
+    }
+}
+
+fn decode_scalar_imm(operand: Operand) -> Option<u32> {
+    match operand {
+        // Inline integer constants [0..=64] and [-1..-16], excluding floats/flags.
+        Operand::Const(code @ 128..=208) => crate::resource::inline(code),
+        Operand::Literal(lit) => Some(lit),
+        _ => None,
+    }
+}
+
+fn decode_scalar_cmp(inst: &ir::Inst) -> Option<ScalarCmp> {
+    let mnemonic = inst.name();
+    let (uses_imm16, tail) = if let Some(rest) = mnemonic.strip_prefix("s_cmpk_") {
+        (true, rest)
+    } else {
+        (false, mnemonic.strip_prefix("s_cmp_")?)
+    };
+
+    let (op_tag, width_tag) = tail.split_once('_')?;
+    let signed = if width_tag == "i32" {
+        true
+    } else if width_tag == "u32" {
+        false
+    } else {
+        return None;
+    };
+    let op = CmpOp::from_mnemonic(op_tag)?;
+
+    let Fields::Sop { src, imm, .. } = &inst.fields else {
+        return None;
+    };
+    let bound = match (uses_imm16, src.as_slice(), imm) {
+        (true, [Operand::Scalar { dwords: 1, .. }], Some(imm16)) => {
+            if signed {
+                (*imm16 as i16) as i32 as u32
+            } else {
+                u32::from(*imm16)
+            }
+        }
+        (false, [Operand::Scalar { dwords: 1, .. }, rhs], _) => decode_scalar_imm(*rhs)?,
+        _ => return None,
+    };
+
+    let [(ir::Reg::S(_), tested)] = inst.reads.as_slice() else {
+        return None;
+    };
+    Some(ScalarCmp {
+        op,
+        signed,
+        bound,
+        tested: *tested,
+    })
+}
+
+fn decode_const_step(inst: &ir::Inst) -> Option<(SsaVal, u32)> {
+    let Fields::Sop { src, imm, .. } = &inst.fields else {
+        return None;
+    };
+    let [(ir::Reg::S(_), prev)] = inst.reads.as_slice() else {
+        return None;
+    };
+    let delta = match (inst.name(), imm, src.as_slice()) {
+        ("s_add_i32" | "s_add_u32", _, [Operand::Scalar { dwords: 1, .. }, rhs]) => {
+            decode_scalar_imm(*rhs)?
+        }
+        ("s_add_i32" | "s_add_u32", _, [lhs, Operand::Scalar { dwords: 1, .. }]) => {
+            decode_scalar_imm(*lhs)?
+        }
+        ("s_sub_i32" | "s_sub_u32", _, [Operand::Scalar { dwords: 1, .. }, rhs]) => {
+            decode_scalar_imm(*rhs)?.wrapping_neg()
+        }
+        ("s_addk_i32", Some(imm16), []) => (*imm16 as i16) as i32 as u32,
+        _ => return None,
+    };
+    if delta == 0 {
+        None
+    } else {
+        Some((*prev, delta))
+    }
+}
+
+/// SSA definition index enabling constant trip-count recognition per loop header.
+pub(in crate::emit) struct Counted<'p> {
+    program: &'p IrProgram,
+    def_map: HashMap<SsaVal, (usize, usize)>,
+}
+
+impl<'p> Counted<'p> {
+    pub(in crate::emit) fn new(program: &'p IrProgram) -> Self {
+        let mut def_map = HashMap::new();
+        for (blk_idx, block) in program.blocks.iter().enumerate() {
+            for (inst_idx, inst) in block.insts.iter().enumerate() {
+                for &(_, val) in &inst.writes {
+                    def_map.insert(val, (blk_idx, inst_idx));
+                }
+            }
+        }
+        Self { program, def_map }
+    }
+
+    fn def_inst(&self, val: SsaVal) -> Option<&'p ir::Inst> {
+        let &(blk_idx, inst_idx) = self.def_map.get(&val)?;
+        Some(&self.program.blocks[blk_idx].insts[inst_idx])
+    }
+
+    fn strip_scalar_copies(&self, mut val: SsaVal) -> SsaVal {
+        for _ in 0..MAX_COPY_HOPS {
+            let Some(inst) = self.def_inst(val) else {
+                break;
+            };
+            let Fields::Sop { src, .. } = &inst.fields else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            match (src.as_slice(), inst.reads.as_slice()) {
+                ([Operand::Scalar { dwords: 1, .. }], [(ir::Reg::S(_), src_val)]) => {
+                    val = *src_val;
+                }
+                _ => break,
+            }
+        }
+        val
+    }
+
+    fn trace_affine(&self, val: SsaVal) -> AffineVal {
+        let mut cur = self.strip_scalar_copies(val);
+        let mut total_delta = 0u32;
+        for _ in 0..MAX_AFFINE_STEPS {
+            let Some((prev, step)) = self.def_inst(cur).and_then(decode_const_step) else {
+                break;
+            };
+            total_delta = total_delta.wrapping_add(step);
+            cur = self.strip_scalar_copies(prev);
+        }
+        AffineVal {
+            base: cur,
+            delta: total_delta,
+        }
+    }
+
+    fn resolve_const_u32(&self, val: SsaVal) -> Option<u32> {
+        let inst = self.def_inst(self.strip_scalar_copies(val))?;
+        let Fields::Sop { src, imm, .. } = &inst.fields else {
+            return None;
+        };
+        match (inst.name(), imm, src.as_slice()) {
+            ("s_mov_b32", _, [operand]) => decode_scalar_imm(*operand),
+            ("s_movk_i32", Some(imm16), []) => Some((*imm16 as i16) as i32 as u32),
+            _ => None,
+        }
+    }
+
+    fn inspect_latch(&self, header_blk: usize, latch: usize) -> Option<LatchSpec> {
+        let latch_blk = &self.program.blocks[latch];
+        let ir::Exit::Branch { taken, not_taken } = latch_blk.exit else {
+            return None;
+        };
+        let taken_loops = taken == header_blk;
+        let fallthrough_loops = not_taken == header_blk;
+        if taken_loops == fallthrough_loops {
+            return None;
+        }
+        let terminator = latch_blk.insts.last()?;
+        let branch_on_one = if terminator.name() == "s_cbranch_scc1" {
+            true
+        } else if terminator.name() == "s_cbranch_scc0" {
+            false
+        } else {
+            return None;
+        };
+        let scc_val = terminator
+            .reads
+            .iter()
+            .find_map(|&(reg, v)| (reg == ir::Reg::Scc).then_some(v))?;
+        let cmp = decode_scalar_cmp(self.def_inst(scc_val)?)?;
+        Some(LatchSpec {
+            cmp,
+            continue_when_true: branch_on_one == taken_loops,
+        })
+    }
+
+    fn resolve_induction(
+        &self,
+        header_blk: usize,
+        latch_edge: usize,
+        tested: AffineVal,
+    ) -> Option<InductionLoop> {
+        let hdr = &self.program.blocks[header_blk];
+        let phi = hdr.phis.iter().find(|p| p.value == tested.base)?;
+        if phi.args.len() != hdr.preds.len() {
+            return None;
+        }
+
+        let mut initial_val: Option<u32> = None;
+        let mut stride = 0u32;
+        for (edge_idx, &incoming) in phi.args.iter().enumerate() {
+            if edge_idx == latch_edge {
+                let back_affine = self.trace_affine(incoming);
+                if back_affine.base != phi.value || back_affine.delta == 0 {
+                    return None;
+                }
+                stride = back_affine.delta;
+            } else {
+                let c = self.resolve_const_u32(incoming)?;
+                match initial_val {
+                    Some(prev) if prev != c => return None,
+                    None => initial_val = Some(c),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        Some(InductionLoop {
+            initial: initial_val?,
+            stride,
+            test_offset: tested.delta,
+        })
+    }
+
+    /// Computes the exact per-entry trip count for the natural loop headed at
+    /// `header`, given a predicate identifying back-edge predecessors.
+    pub(super) fn passes(
+        &self,
+        header: usize,
+        is_back_edge: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        let hdr = &self.program.blocks[header];
+        let mut back_preds = hdr
+            .preds
+            .iter()
+            .enumerate()
+            .filter(|&(_, &pred)| is_back_edge(pred));
+        let (latch_edge, &latch_blk) = back_preds.next()?;
+        if back_preds.next().is_some() {
+            return None;
+        }
+
+        let latch_spec = self.inspect_latch(header, latch_blk)?;
+        let tested_affine = self.trace_affine(latch_spec.cmp.tested);
+        let iv = self.resolve_induction(header, latch_edge, tested_affine)?;
+        iv.simulate_trips(&latch_spec)
     }
 }

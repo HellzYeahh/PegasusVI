@@ -1,46 +1,44 @@
-//! On-screen overlays rendered on the host over the presented swap-chain buffer:
-//! - `F1` Settings Menu ([`menu_ui`]) centered on screen (`Place::Middle`)
-//! - `F2` Performance HUD ([`perf`]) in the top-left corner (`Place::Corner`)
-//! - Pipeline compilation progress pill (`crate::pipeline`) centered at top (`Place::Top`)
+//! PegasusVI on-screen overlay compositor (`F1` Settings Menu, `F2` Perf HUD,
+//! and top pipeline compilation bar).
 //!
-//! All text uses the anti-aliased TrueType engine ([`font`]: `Bahnschrift` for UI and
-//! `Cascadia Mono` / `Consolas` for tabular numeric telemetry). When no overlay is shown,
-//! present checks a single atomic flag with zero overhead.
+//! Renders anti-aliased TrueType UI panels into RGB surfaces, packs them into
+//! the swap-chain back-buffer format on a background worker thread (for the
+//! corner HUD) or on change (for modal/top layers), and blits via an async
+//! D3D12 upload ring with zero overhead when hidden.
 
 pub mod draw;
 pub mod font;
 pub mod menu_ui;
-pub mod perf;
+pub mod perf; // F2 performance telemetry HUD
 mod specs;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{self, Ordering};
 
-use draw::{
-    Rect, draw_sparkline, fill_gradient_bar, fill_rounded_rect, stroke_rounded_rect,
-};
+use draw::{Rect, draw_sparkline, fill_gradient_bar, fill_rounded_rect, stroke_rounded_rect};
 use font::FontRole;
 pub use menu_ui::{
-    BadgeKind, ControlKind, DropdownPopupView, FooterFit, MenuHit, MenuLayout, MenuRowView, MenuScreenRect,
-    MenuView, compute_layout, footer_fit, live_menu_rect, menu_scale,
+    BadgeKind, ControlKind, DropdownPopupView, FooterFit, MenuHit, MenuLayout, MenuRowView,
+    MenuScreenRect, MenuView, compute_layout, footer_fit, live_menu_rect, menu_scale,
 };
 
 /// Semantic text color token for HUD / status panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Heading,
-    Text,
-    Dim,
+pub enum Shade {
+    // overlay semantic color palette
+    Heading, // bright title text
+    Text,    // primary label text
+    Dim,     // subdued secondary text
     /// Primary highlighted metric value (warm gold).
-    Value,
+    Value, // warm gold value
     /// Warning / elevated state (amber).
-    Fixed,
+    Fixed, // amber warning
     /// Active / healthy state (emerald mint).
-    Now,
+    Active, // emerald active
     /// Secondary notice (amber).
-    Later,
+    Later, // deferred restart notice
     /// Explicit RGB color (e.g. VRAM pool or alert crimson).
-    Rgb([u8; 3]),
+    Rgb([u8; 3]), // explicit sRGB triplet
 }
 
 /// One labeled metric segment inside the sleek horizontal `Simple` HUD pill.
@@ -48,19 +46,20 @@ pub enum Tone {
 pub struct PillSegment {
     pub label: String,
     pub value: String,
-    pub value_tone: Tone,
+    pub value_tone: Shade,
 }
 
 /// Row layout variants for HUD and progress panels.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Band {
-    Plain,
-    /// Panel title band.
+pub enum RowStyle {
+    // panel row style
+    Body,
+    /// Card title band.
     Title,
     /// Subtle horizontal divider rule.
-    Rule,
+    Divider, // horizontal hairline divider
     /// Hero FPS header row (`big_value`, optional `(fg_fps)`, `"FPS"`, optional right badge).
-    Head,
+    Head, // large FPS header banner
     /// Single-row sleek horizontal telemetry pill (`Simple` F2 HUD).
     Pill(Vec<PillSegment>),
     /// Stacked horizontal meter bar (parts in 1/65535ths of width, optional vertical mark).
@@ -71,8 +70,8 @@ pub enum Band {
     },
     /// Smooth anti-aliased rolling sparkline area + trace graph.
     StripGraph {
-        label: String,
-        samples: Vec<u8>,
+        label: String,    // graph corner chip
+        samples: Vec<u8>, // normalized 0..=255 samples
         capacity: usize,
         colour: [u8; 3],
     },
@@ -80,147 +79,165 @@ pub enum Band {
 
 /// Text span inside a panel row (`column == 0` left-aligned, `column > 0` right-aligned or positioned).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Span {
-    pub column: u16,
-    pub text: String,
-    pub tone: Tone,
+pub struct Piece {
+    // positioned text run
+    pub column: u16,  // logical column index
+    pub text: String, // display text
+    pub tone: Shade,  // semantic color token
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub band: Band,
-    pub spans: Vec<Span>,
+pub struct Line {
+    // single panel row
+    pub look: RowStyle,     // row layout variant
+    pub pieces: Vec<Piece>, // text spans in row
 }
 
 /// A corner HUD or top progress panel.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Panel {
-    pub columns: u16,
-    pub rows: Vec<Row>,
+pub struct Card {
+    // structured overlay panel
+    pub columns: u16,    // logical width in columns
+    pub rows: Vec<Line>, // ordered row list
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Content {
-    Panel(Panel),
+enum OverlayPayload {
+    Card(Card),
     Menu(MenuView),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Middle = 0,
-    Corner = 1,
-    Top = 2,
+enum AnchorSlot {
+    Center = 0,
+    TopLeft = 1,
+    TopCenter = 2,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const ALL_ANCHORS: [AnchorSlot; 3] = [
+    AnchorSlot::Center,
+    AnchorSlot::TopLeft,
+    AnchorSlot::TopCenter,
+];
 
-struct Slot {
-    shown: AtomicBool,
-    latest: AtomicU64,
-    content: Mutex<Option<(u64, Content)>>,
+struct LayerSlot {
+    visible: atomic::AtomicBool,
+    revision: atomic::AtomicU64,
+    payload: Mutex<Option<(u64, OverlayPayload)>>,
 }
 
-static SLOTS: [Slot; 3] = [const {
-    Slot {
-        shown: AtomicBool::new(false),
-        latest: AtomicU64::new(0),
-        content: Mutex::new(None),
-    }
-}; 3];
-static SHOWN: AtomicBool = AtomicBool::new(false);
-static CHANGING: Mutex<()> = Mutex::new(());
-static NUMBER: AtomicU64 = AtomicU64::new(0);
+static LAYERS: [LayerSlot; 3] = [
+    LayerSlot {
+        visible: atomic::AtomicBool::new(false),
+        revision: atomic::AtomicU64::new(0),
+        payload: Mutex::new(None),
+    },
+    LayerSlot {
+        visible: atomic::AtomicBool::new(false),
+        revision: atomic::AtomicU64::new(0),
+        payload: Mutex::new(None),
+    },
+    LayerSlot {
+        visible: atomic::AtomicBool::new(false),
+        revision: atomic::AtomicU64::new(0),
+        payload: Mutex::new(None),
+    },
+];
+static ANY_VISIBLE: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static VISIBILITY_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_REVISION: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
-fn put(place: Place, content: Content) {
-    let slot = &SLOTS[place as usize];
-    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.content.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, content));
-    slot.latest.store(number, Ordering::Release);
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+fn publish_layer(anchor: AnchorSlot, payload: OverlayPayload) {
+    let layer = &LAYERS[anchor as usize];
+    let rev = NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    *layer.payload.lock().unwrap_or_else(|p| p.into_inner()) = Some((rev, payload));
+    layer.revision.store(rev, Ordering::Release);
+    let _vis = VISIBILITY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    layer.visible.store(true, Ordering::Release);
+    ANY_VISIBLE.store(true, Ordering::Release);
 }
 
-fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    if place == Place::Middle {
+fn clear_layer(anchor: AnchorSlot) {
+    let _vis = VISIBILITY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    LAYERS[anchor as usize]
+        .visible
+        .store(false, Ordering::Release);
+    if anchor == AnchorSlot::Center {
         menu_ui::set_live_menu_rect(None);
     }
-    SHOWN.store(
-        SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)),
-        Ordering::Release,
-    );
+    let still_any = LAYERS.iter().any(|l| l.visible.load(Ordering::Acquire));
+    ANY_VISIBLE.store(still_any, Ordering::Release);
 }
 
 /// Shows the interactive `F1` Settings Menu in the center of the output.
 pub fn show_menu(view: MenuView) {
-    put(Place::Middle, Content::Menu(view));
+    publish_layer(AnchorSlot::Center, OverlayPayload::Menu(view));
 }
 
 /// Hides the `F1` Settings Menu.
-pub fn hide() {
-    take_away(Place::Middle);
+pub fn hide_all() {
+    clear_layer(AnchorSlot::Center);
 }
 
 /// Shows `panel` in the top-left corner (`F2` Performance HUD).
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, Content::Panel(panel));
+pub(crate) fn pin_corner_card(panel: Card) {
+    publish_layer(AnchorSlot::TopLeft, OverlayPayload::Card(panel));
 }
 
 /// Hides the top-left corner panel.
-pub(crate) fn hide_corner() {
-    take_away(Place::Corner);
+pub(crate) fn clear_corner_card() {
+    clear_layer(AnchorSlot::TopLeft);
 }
 
 /// Shows `panel` centered at the top edge (pipeline compilation bar).
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, Content::Panel(panel));
+pub(crate) fn pin_top_card(panel: Card) {
+    publish_layer(AnchorSlot::TopCenter, OverlayPayload::Card(panel));
 }
 
 /// Hides the top progress panel.
-pub(crate) fn hide_top() {
-    take_away(Place::Top);
+pub(crate) fn clear_top_card() {
+    clear_layer(AnchorSlot::TopCenter);
 }
 
 /// Returns `true` if any overlay is currently visible.
-pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+pub(crate) fn menu_visible() -> bool {
+    ANY_VISIBLE.load(Ordering::Acquire)
 }
 
 // Obsidian & Gold Glass HUD palette (matches menu_ui.rs)
 const FRAME_BG: [u8; 3] = [9, 11, 14];
-const CARD_BG: [u8; 3] = [14, 16, 20]; // #0E1014
-const HEADER_BG: [u8; 3] = [22, 26, 33]; // #161A21
-const BORDER: [u8; 3] = [42, 48, 60]; // #2A303C
+const CARD_BG: [u8; 3] = [14, 16, 20];
+const HEADER_BG: [u8; 3] = [22, 26, 33];
+const BORDER: [u8; 3] = [42, 48, 60];
 const RULE: [u8; 3] = [38, 44, 56];
 const TRACK_BG: [u8; 3] = [24, 29, 38];
 const MARK: [u8; 3] = [242, 244, 248];
 const ACCENT_LEFT: [u8; 3] = [158, 118, 56];
-const ACCENT_MID: [u8; 3] = [229, 184, 105]; // #E5B869
+const ACCENT_MID: [u8; 3] = [229, 184, 105];
 const ACCENT_RIGHT: [u8; 3] = [248, 232, 198];
 const GRAPH_BG: [u8; 3] = [17, 21, 28];
 const GRAPH_BORDER: [u8; 3] = [42, 48, 60];
 const CHIP_BG: [u8; 3] = [14, 17, 22];
 
-fn tone(t: Tone) -> [u8; 3] {
+fn tone_rgb(t: Shade) -> [u8; 3] {
     match t {
-        Tone::Heading => [242, 244, 248],
-        Tone::Text => [216, 222, 234],
-        Tone::Dim => [140, 149, 166],
-        Tone::Value => [229, 184, 105],
-        Tone::Fixed => [251, 191, 36],
-        Tone::Now => [110, 231, 183],
-        Tone::Later => [251, 191, 36],
-        Tone::Rgb(colour) => colour,
+        Shade::Heading => [242, 244, 248],
+        Shade::Text => [216, 222, 234],
+        Shade::Dim => [140, 149, 166],
+        Shade::Value => [229, 184, 105],
+        Shade::Fixed => [251, 191, 36],
+        Shade::Active => [110, 231, 183],
+        Shade::Later => [251, 191, 36],
+        Shade::Rgb(rgb) => rgb,
     }
 }
 
 /// Rasterized RGB image ready for upload to D3D12 or PNG export.
-pub(crate) struct Picture {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) pixels: Vec<[u8; 3]>,
+pub(crate) struct Bitmap {
+    // CPU RGB raster image
+    pub(crate) width: u32,           // pixel width
+    pub(crate) height: u32,          // pixel height
+    pub(crate) texels: Vec<[u8; 3]>, // row-major RGB8 buffer
 }
 
 const HUD_PAD_X: i32 = 16;
@@ -231,15 +248,14 @@ const HUD_RULE_H: i32 = 10;
 const HUD_STRIP_H: i32 = 36;
 const HUD_PILL_H: i32 = 38;
 
-fn panel_logical_size(panel: &Panel) -> (i32, i32) {
-    // Sleek horizontal pill layout for Simple F2 HUD.
+fn panel_logical_size(panel: &Card) -> (i32, i32) {
     if panel.rows.len() == 1
-        && let Band::Pill(segments) = &panel.rows[0].band
+        && let RowStyle::Pill(segments) = &panel.rows[0].look
     {
-        let mut w = 24; // 12px left + 12px right padding
-        for (i, seg) in segments.iter().enumerate() {
-            if i > 0 {
-                w += 14; // divider spacing
+        let mut w = 24;
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx != 0 {
+                w += 14;
             }
             if !seg.label.is_empty() {
                 w += font::measure_text(FontRole::UiSemibold, 11, &seg.label).0 as i32 + 5;
@@ -250,23 +266,23 @@ fn panel_logical_size(panel: &Panel) -> (i32, i32) {
     }
 
     let base_w = (i32::from(panel.columns) * 9 + HUD_PAD_X * 2).clamp(280, 460);
-    let mut h = 6 + HUD_PAD_Y; // frame + top accent + top pad
-    for row in &panel.rows {
-        h += match &row.band {
-            Band::Title => 30,
-            Band::Head => HUD_HEAD_H,
-            Band::Rule => HUD_RULE_H,
-            Band::Pill(_) => HUD_PILL_H,
-            Band::Meter { thick, .. } => i32::from(*thick) + 8,
-            Band::StripGraph { .. } => HUD_STRIP_H + 4,
-            Band::Plain => HUD_ROW_H,
+    let mut h = 6 + HUD_PAD_Y;
+    for item in &panel.rows {
+        h += match &item.look {
+            RowStyle::Title => 30,
+            RowStyle::Head => HUD_HEAD_H,
+            RowStyle::Divider => HUD_RULE_H,
+            RowStyle::Pill(_) => HUD_PILL_H,
+            RowStyle::Meter { thick, .. } => i32::from(*thick) + 8,
+            RowStyle::StripGraph { .. } => HUD_STRIP_H + 4,
+            RowStyle::Body => HUD_ROW_H,
         };
     }
     h += HUD_PAD_Y + 2;
     (base_w, h)
 }
 
-fn raster_panel(panel: &Panel, scale: f32) -> Picture {
+fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
     let s = scale.clamp(0.65, 2.25);
     let (lw, lh) = panel_logical_size(panel);
     let width = (lw as f32 * s).round().max(1.0) as u32;
@@ -276,29 +292,45 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
     let si = |v: i32| (v as f32 * s).round() as i32;
 
     let card = Rect::new(1, 1, width as i32 - 2, height as i32 - 2);
-    let is_pill = panel.rows.len() == 1 && matches!(panel.rows[0].band, Band::Pill(_));
+    let is_pill = panel.rows.len() == 1 && matches!(panel.rows[0].look, RowStyle::Pill(_));
     let radius = if is_pill { 12.0 * s } else { 9.0 * s };
     fill_rounded_rect(&mut pixels, width, height, card, radius, CARD_BG, 1.0);
-    stroke_rounded_rect(&mut pixels, width, height, card, radius, (1.15 * s).max(1.0), BORDER, 1.0);
+    stroke_rounded_rect(
+        &mut pixels,
+        width,
+        height,
+        card,
+        radius,
+        (1.15 * s).max(1.0),
+        BORDER,
+        1.0,
+    );
 
-    // Top warm-gold accent strip.
     let accent = Rect::new(card.x + si(8), card.y + 1, card.w - si(16), spx(2.5) as i32);
-    fill_gradient_bar(&mut pixels, width, height, accent, ACCENT_LEFT, ACCENT_MID, ACCENT_RIGHT);
+    fill_gradient_bar(
+        &mut pixels,
+        width,
+        height,
+        accent,
+        ACCENT_LEFT,
+        ACCENT_MID,
+        ACCENT_RIGHT,
+    );
 
-    if is_pill && let Band::Pill(segments) = &panel.rows[0].band {
+    if is_pill && let RowStyle::Pill(segments) = &panel.rows[0].look {
         let lbl_px = spx(11.0);
         let val_px = spx(14.0);
         let mut x = card.x + si(12);
         let mid_y = card.y + card.h / 2 + 1;
-        for (i, seg) in segments.iter().enumerate() {
-            if i > 0 {
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx != 0 {
                 let div_x = x + si(6);
                 let div = Rect::new(div_x, card.y + si(10), spx(1.0) as i32, card.h - si(20));
                 fill_rounded_rect(&mut pixels, width, height, div, 0.0, BORDER, 0.9);
                 x += si(14);
             }
             if !seg.label.is_empty() {
-                let (w_l, h_l) = font::draw_text(
+                let (w_l, _) = font::draw_text(
                     &mut pixels,
                     width,
                     height,
@@ -308,9 +340,8 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
                     FontRole::UiSemibold,
                     lbl_px,
                     &seg.label,
-                    tone(Tone::Dim),
+                    tone_rgb(Shade::Dim),
                 );
-                let _ = h_l;
                 x += w_l as i32 + si(5);
             }
             let (w_v, _) = font::draw_text(
@@ -323,18 +354,22 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
                 FontRole::MonoSemibold,
                 val_px,
                 &seg.value,
-                tone(seg.value_tone),
+                tone_rgb(seg.value_tone),
             );
             x += w_v as i32;
         }
-        return Picture { width, height, pixels };
+        return Bitmap {
+            width,
+            height,
+            texels: pixels,
+        };
     }
 
     let pad_x = si(HUD_PAD_X);
     let inner_l = card.x + pad_x;
     let inner_r = card.right() - pad_x;
     let inner_w = (inner_r - inner_l).max(16);
-    let mut y = card.y + si(6) + si(HUD_PAD_Y / 2);
+    let mut cursor_y = card.y + si(6) + si(HUD_PAD_Y / 2);
 
     let label_px = spx(14.0);
     let value_px = spx(14.0);
@@ -342,22 +377,42 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
     let sub_head_px = spx(15.0);
     let chip_px = spx(11.0);
 
-    for row in &panel.rows {
-        match &row.band {
-            Band::Title => {
+    for item in &panel.rows {
+        let step_h = match &item.look {
+            RowStyle::Title => {
                 let rh = si(30);
-                let band_r = Rect::new(card.x + 2, y, card.w - 4, rh);
+                let band_r = Rect::new(card.x + 2, cursor_y, card.w - 4, rh);
                 fill_rounded_rect(&mut pixels, width, height, band_r, 4.0 * s, HEADER_BG, 1.0);
-                draw_row_spans(&mut pixels, width, height, inner_l, inner_r, y, rh, &row.spans, spx(15.0), spx(14.0), true);
-                y += rh;
+                draw_row_spans(
+                    &mut pixels,
+                    width,
+                    height,
+                    inner_l,
+                    inner_r,
+                    cursor_y,
+                    rh,
+                    &item.pieces,
+                    spx(15.0),
+                    spx(14.0),
+                    true,
+                );
+                rh
             }
-            Band::Head => {
+            RowStyle::Head => {
                 let rh = si(HUD_HEAD_H);
-                let head_bg = Rect::new(card.x + si(6), y, card.w - si(12), rh);
-                fill_rounded_rect(&mut pixels, width, height, head_bg, 6.0 * s, HEADER_BG, 0.88);
+                let head_bg = Rect::new(card.x + si(6), cursor_y, card.w - si(12), rh);
+                fill_rounded_rect(
+                    &mut pixels,
+                    width,
+                    height,
+                    head_bg,
+                    6.0 * s,
+                    HEADER_BG,
+                    0.88,
+                );
                 let mut x = inner_l + si(4);
-                let baseline_center = y + rh / 2;
-                for (i, sp) in row.spans.iter().enumerate() {
+                let baseline_center = cursor_y + rh / 2;
+                for (i, sp) in item.pieces.iter().enumerate() {
                     if i == 0 {
                         let (w, h) = font::measure_text(FontRole::MonoBold, head_px, &sp.text);
                         font::draw_text(
@@ -370,17 +425,39 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
                             FontRole::MonoBold,
                             head_px,
                             &sp.text,
-                            tone(sp.tone),
+                            tone_rgb(sp.tone),
                         );
                         x += w as i32 + si(8);
-                    } else if i == row.spans.len() - 1 && sp.column > panel.columns / 2 {
-                        // Right-aligned status badge (e.g., `FG 2X (DLSS)`).
-                        let (bw, bh) = font::measure_text(FontRole::UiSemibold, spx(12.0), &sp.text);
+                    } else if i == item.pieces.len() - 1 && sp.column > panel.columns / 2 {
+                        let (bw, bh) =
+                            font::measure_text(FontRole::UiSemibold, spx(12.0), &sp.text);
                         let pill_w = bw as i32 + si(14);
                         let pill_h = bh as i32 + si(6);
-                        let pill = Rect::new(inner_r - pill_w - si(4), baseline_center - pill_h / 2, pill_w, pill_h);
-                        fill_rounded_rect(&mut pixels, width, height, pill, 5.0 * s, [18, 43, 35], 1.0);
-                        stroke_rounded_rect(&mut pixels, width, height, pill, 5.0 * s, (1.0 * s).max(1.0), [31, 84, 66], 1.0);
+                        let pill = Rect::new(
+                            inner_r - pill_w - si(4),
+                            baseline_center - pill_h / 2,
+                            pill_w,
+                            pill_h,
+                        );
+                        fill_rounded_rect(
+                            &mut pixels,
+                            width,
+                            height,
+                            pill,
+                            5.0 * s,
+                            [18, 43, 35],
+                            1.0,
+                        );
+                        stroke_rounded_rect(
+                            &mut pixels,
+                            width,
+                            height,
+                            pill,
+                            5.0 * s,
+                            (1.0 * s).max(1.0),
+                            [31, 84, 66],
+                            1.0,
+                        );
                         font::draw_text(
                             &mut pixels,
                             width,
@@ -391,11 +468,15 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
                             FontRole::UiSemibold,
                             spx(12.0),
                             &sp.text,
-                            tone(sp.tone),
+                            tone_rgb(sp.tone),
                         );
                     } else {
-                        let role = if sp.text.starts_with('(') { FontRole::MonoSemibold } else { FontRole::UiSemibold };
-                        let (w, h) = font::measure_text(role, sub_head_px, &sp.text);
+                        let font_role = if sp.text.starts_with('(') {
+                            FontRole::MonoSemibold
+                        } else {
+                            FontRole::UiSemibold
+                        };
+                        let (w, h) = font::measure_text(font_role, sub_head_px, &sp.text);
                         font::draw_text(
                             &mut pixels,
                             width,
@@ -403,61 +484,96 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
                             x,
                             baseline_center - h as i32 / 2 + si(3),
                             0,
-                            role,
+                            font_role,
                             sub_head_px,
                             &sp.text,
-                            tone(sp.tone),
+                            tone_rgb(sp.tone),
                         );
                         x += w as i32 + si(6);
                     }
                 }
-                y += rh;
+                rh
             }
-            Band::Rule => {
+            RowStyle::Divider => {
+                // horizontal rule band
                 let rh = si(HUD_RULE_H);
-                let line = Rect::new(inner_l, y + rh / 2, inner_w, spx(1.0) as i32);
+                let line = Rect::new(inner_l, cursor_y + rh / 2, inner_w, spx(1.0) as i32);
                 fill_rounded_rect(&mut pixels, width, height, line, 0.0, RULE, 0.9);
-                y += rh;
+                rh
             }
-            Band::Meter { parts, mark, thick } => {
-                let rh = si(i32::from(*thick) + 8);
-                let bar_h = si(i32::from(*thick).max(3)).max(3);
-                let bar_y = y + (rh - bar_h) / 2;
+            RowStyle::Meter {
+                parts: segs,
+                mark: marker,
+                thick: px_h,
+            } => {
+                let rh = si(i32::from(*px_h) + 8);
+                let bar_h = si(i32::from(*px_h).max(3)).max(3);
+                let bar_y = cursor_y + (rh - bar_h) / 2;
                 let track = Rect::new(inner_l, bar_y, inner_w, bar_h);
                 let rad = (bar_h as f32 * 0.45).min(4.0 * s);
                 fill_rounded_rect(&mut pixels, width, height, track, rad, TRACK_BG, 1.0);
-                let along = |at: u64| inner_l + (at * inner_w as u64 / u64::from(u16::MAX)) as i32;
-                let mut at = 0u64;
-                for &(len, colour) in parts {
-                    let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    let x0 = along(at);
-                    let x1 = along(next);
+                let x_for =
+                    |pos: u64| inner_l + (pos * inner_w as u64 / u64::from(u16::MAX)) as i32;
+                let mut accum = 0u64;
+                for &(span_len, rgb) in segs {
+                    let end_pos = (accum + u64::from(span_len)).min(u64::from(u16::MAX));
+                    let x0 = x_for(accum);
+                    let x1 = x_for(end_pos);
                     if x1 > x0 {
-                        fill_rounded_rect(&mut pixels, width, height, Rect::new(x0, bar_y, x1 - x0, bar_h), rad, colour, 1.0);
+                        fill_rounded_rect(
+                            &mut pixels,
+                            width,
+                            height,
+                            Rect::new(x0, bar_y, x1 - x0, bar_h),
+                            rad,
+                            rgb,
+                            1.0,
+                        );
                     }
-                    at = next;
+                    accum = end_pos;
                 }
-                if let Some(m) = mark {
-                    let mx = along(u64::from(*m)).clamp(inner_l, inner_r - 2);
-                    fill_rounded_rect(&mut pixels, width, height, Rect::new(mx, bar_y - 2, spx(1.5) as i32, bar_h + 4), 1.0, MARK, 0.95);
+                if let Some(m) = marker {
+                    let mx = x_for(u64::from(*m)).clamp(inner_l, inner_r - 2);
+                    fill_rounded_rect(
+                        &mut pixels,
+                        width,
+                        height,
+                        Rect::new(mx, bar_y - 2, spx(1.5) as i32, bar_h + 4),
+                        1.0,
+                        MARK,
+                        0.95,
+                    );
                 }
-                y += rh;
+                rh
             }
-            Band::StripGraph {
+            RowStyle::StripGraph {
                 label,
-                samples,
+                samples: pts,
                 capacity,
                 colour,
             } => {
                 let rh = si(HUD_STRIP_H + 4);
-                let box_r = Rect::new(inner_l, y + si(2), inner_w, si(HUD_STRIP_H));
+                let box_r = Rect::new(inner_l, cursor_y + si(2), inner_w, si(HUD_STRIP_H));
                 fill_rounded_rect(&mut pixels, width, height, box_r, 5.0 * s, GRAPH_BG, 1.0);
-                stroke_rounded_rect(&mut pixels, width, height, box_r, 5.0 * s, (1.0 * s).max(1.0), GRAPH_BORDER, 1.0);
-                draw_sparkline(&mut pixels, width, height, box_r, samples, *capacity, *colour);
+                stroke_rounded_rect(
+                    &mut pixels,
+                    width,
+                    height,
+                    box_r,
+                    5.0 * s,
+                    (1.0 * s).max(1.0),
+                    GRAPH_BORDER,
+                    1.0,
+                );
+                draw_sparkline(&mut pixels, width, height, box_r, pts, *capacity, *colour);
 
-                // Crisp top-left TrueType label chip.
                 let (cw, ch) = font::measure_text(FontRole::UiSemibold, chip_px, label);
-                let chip = Rect::new(box_r.x + si(4), box_r.y + si(3), cw as i32 + si(10), ch as i32 + si(3));
+                let chip = Rect::new(
+                    box_r.x + si(4),
+                    box_r.y + si(3),
+                    cw as i32 + si(10),
+                    ch as i32 + si(3),
+                );
                 fill_rounded_rect(&mut pixels, width, height, chip, 4.0 * s, CHIP_BG, 0.88);
                 font::draw_text(
                     &mut pixels,
@@ -469,19 +585,36 @@ fn raster_panel(panel: &Panel, scale: f32) -> Picture {
                     FontRole::UiSemibold,
                     chip_px,
                     label,
-                    tone(Tone::Heading),
+                    tone_rgb(Shade::Heading),
                 );
-                y += rh;
+                rh
             }
-            Band::Plain | Band::Pill(_) => {
+            RowStyle::Body | RowStyle::Pill(_) => {
                 let rh = si(HUD_ROW_H);
-                draw_row_spans(&mut pixels, width, height, inner_l, inner_r, y, rh, &row.spans, label_px, value_px, false);
-                y += rh;
+                draw_row_spans(
+                    &mut pixels,
+                    width,
+                    height,
+                    inner_l,
+                    inner_r,
+                    cursor_y,
+                    rh,
+                    &item.pieces,
+                    label_px,
+                    value_px,
+                    false,
+                );
+                rh
             }
-        }
+        };
+        cursor_y += step_h;
     }
 
-    Picture { width, height, pixels }
+    Bitmap {
+        width,
+        height,
+        texels: pixels,
+    }
 }
 
 fn h_from(role: FontRole, px: u32, text: &str) -> i32 {
@@ -490,14 +623,14 @@ fn h_from(role: FontRole, px: u32, text: &str) -> i32 {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_row_spans(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     inner_l: i32,
     inner_r: i32,
     y: i32,
     rh: i32,
-    spans: &[Span],
+    spans: &[Piece],
     label_px: u32,
     value_px: u32,
     bold_left: bool,
@@ -508,21 +641,39 @@ fn draw_row_spans(
     let avail = (inner_r - inner_l).max(20) as u32;
     if spans.len() == 1 {
         let sp = &spans[0];
-        let role = if bold_left { FontRole::UiSemibold } else { FontRole::UiRegular };
-        let h = h_from(role, label_px, &sp.text);
-        font::draw_text(pixels, cw, ch, inner_l, y + (rh - h) / 2, avail, role, label_px, &sp.text, tone(sp.tone));
+        let face = if bold_left {
+            FontRole::UiSemibold
+        } else {
+            FontRole::UiRegular
+        };
+        let h = h_from(face, label_px, &sp.text);
+        font::draw_text(
+            canvas,
+            cw,
+            ch,
+            inner_l,
+            y + (rh - h) / 2,
+            avail,
+            face,
+            label_px,
+            &sp.text,
+            tone_rgb(sp.tone),
+        );
         return;
     }
 
-    // Two-column telemetry row: left Bahnschrift label, right Cascadia Mono tabular readout.
     let left = &spans[0];
     let right = &spans[spans.len() - 1];
     let (rw, rh_txt) = font::measure_text(FontRole::MonoSemibold, value_px, &right.text);
     let max_left = avail.saturating_sub(rw + 10).max(40);
-    let l_role = if bold_left { FontRole::UiSemibold } else { FontRole::UiRegular };
+    let l_role = if bold_left {
+        FontRole::UiSemibold
+    } else {
+        FontRole::UiRegular
+    };
     let lh_txt = h_from(l_role, label_px, &left.text);
     font::draw_text(
-        pixels,
+        canvas,
         cw,
         ch,
         inner_l,
@@ -531,10 +682,10 @@ fn draw_row_spans(
         l_role,
         label_px,
         &left.text,
-        tone(left.tone),
+        tone_rgb(left.tone),
     );
     font::draw_text(
-        pixels,
+        canvas,
         cw,
         ch,
         (inner_r - rw as i32).max(inner_l),
@@ -543,12 +694,12 @@ fn draw_row_spans(
         FontRole::MonoSemibold,
         value_px,
         &right.text,
-        tone(right.tone),
+        tone_rgb(right.tone),
     );
 }
 
-/// Rasterizes a HUD/progress `Panel` and encodes it as an 8-bit RGB PNG.
-pub fn encode_png(panel: &Panel, scale: f32) -> Vec<u8> {
+/// Rasterizes a HUD/progress `Card` and encodes it as an 8-bit RGB PNG.
+pub fn encode_png(panel: &Card, scale: f32) -> Vec<u8> {
     let pic = raster_panel(panel, scale);
     encode_picture_png(&pic)
 }
@@ -559,12 +710,12 @@ pub fn encode_menu_png(view: &MenuView, scale: f32) -> Vec<u8> {
     encode_picture_png(&pic)
 }
 
-fn encode_picture_png(pic: &Picture) -> Vec<u8> {
+fn encode_picture_png(pic: &Bitmap) -> Vec<u8> {
     let stride = pic.width as usize * 3;
     let mut raw = Vec::with_capacity((1 + stride) * pic.height as usize);
     for y in 0..pic.height as usize {
         raw.push(0);
-        for &[r, g, b] in &pic.pixels[y * pic.width as usize..(y + 1) * pic.width as usize] {
+        for &[r, g, b] in &pic.texels[y * pic.width as usize..(y + 1) * pic.width as usize] {
             raw.extend_from_slice(&[r, g, b]);
         }
     }
@@ -602,160 +753,162 @@ fn png_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// How a back buffer's texel is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Texel {
-    Rgba8,
-    Bgra8,
-    Rgb10a2,
-    /// Four half floats; the colours are made linear.
-    Rgba16f,
+enum SurfaceFormat {
+    Rgba8Unorm,
+    Bgra8Unorm,
+    Rgb10A2Unorm,
+    Rgba16Float,
 }
 
-impl Texel {
-    pub(crate) fn bytes(self) -> usize {
-        if self == Texel::Rgba16f { 8 } else { 4 }
+impl SurfaceFormat {
+    fn stride_bytes(self) -> usize {
+        match self {
+            Self::Rgba16Float => 8,
+            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::Rgb10A2Unorm => 4,
+        }
     }
 }
 
-fn half(v: f32) -> u16 {
-    if v <= 0.0 {
+fn f32_to_ieee_f16(val: f32) -> u16 {
+    if val <= 0.0f32 {
         return 0;
     }
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    if exp <= 0 {
+    let raw = val.to_bits();
+    let biased_exp = ((raw >> 23) & 0xFF) as i32 - 112;
+    if biased_exp <= 0 {
         return 0;
     }
-    ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
+    let mantissa = ((raw >> 13) & 0x3FF) as u16;
+    ((biased_exp as u16) << 10) | mantissa
 }
 
-fn srgb_to_f16_lut() -> &'static [u16; 256] {
-    static LUT: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let c = i as f32 / 255.0;
-            let lin = if c <= 0.04045 {
-                c / 12.92
+fn srgb8_to_linear_f16_table() -> &'static [u16; 256] {
+    static TABLE: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut lut = [0u16; 256];
+        for (idx, slot) in lut.iter_mut().enumerate() {
+            let srgb = idx as f32 / 255.0;
+            let linear = if srgb <= 0.04045 {
+                srgb * (1.0 / 12.92)
             } else {
-                ((c + 0.055) / 1.055).powf(2.4)
+                ((srgb + 0.055) / 1.055).powf(2.4f32)
             };
-            half(lin)
-        })
+            *slot = f32_to_ieee_f16(linear);
+        }
+        lut
     })
 }
 
-/// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
+/// Packs an RGB `Bitmap` into a D3D12 upload buffer row-by-row in `fmt`.
 ///
 /// # Safety
-/// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
-/// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let w = picture.width as usize;
-    let h = picture.height as usize;
-    match texel {
-        Texel::Rgba8 => {
-            for y in 0..h {
-                let row = &picture.pixels[y * w..(y + 1) * w];
-                // SAFETY: inside the caller's rows.
-                let out = unsafe { to.add(y * pitch) };
-                for (x, &[r, g, b]) in row.iter().enumerate() {
-                    // SAFETY: `x` is below picture width.
-                    unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, 255]) };
+/// `dst` must be valid for writes across `row_pitch * pic.height` bytes, and
+/// `row_pitch >= pic.width * fmt.stride_bytes()`.
+unsafe fn pack_rgb_surface(pic: &Bitmap, fmt: SurfaceFormat, dst: *mut u8, row_pitch: usize) {
+    let w = pic.width as usize;
+    let h = pic.height as usize;
+    for row_idx in 0..h {
+        let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+        // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+        let dst_row = unsafe { dst.add(row_idx * row_pitch) };
+        match fmt {
+            SurfaceFormat::Rgba8Unorm => {
+                for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        std::ptr::write_unaligned(dst_row.add(col * 4).cast(), [r, g, b, 0xFF])
+                    };
                 }
             }
-        }
-        Texel::Bgra8 => {
-            for y in 0..h {
-                let row = &picture.pixels[y * w..(y + 1) * w];
-                // SAFETY: inside the caller's rows.
-                let out = unsafe { to.add(y * pitch) };
-                for (x, &[r, g, b]) in row.iter().enumerate() {
-                    // SAFETY: `x` is below picture width.
-                    unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, 255]) };
+            SurfaceFormat::Bgra8Unorm => {
+                for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        std::ptr::write_unaligned(dst_row.add(col * 4).cast(), [b, g, r, 0xFF])
+                    };
                 }
             }
-        }
-        Texel::Rgb10a2 => {
-            for y in 0..h {
-                let row = &picture.pixels[y * w..(y + 1) * w];
-                // SAFETY: inside the caller's rows.
-                let out = unsafe { to.add(y * pitch) };
-                for (x, &[r, g, b]) in row.iter().enumerate() {
-                    let v = (u32::from(r) * 1023 / 255)
+            SurfaceFormat::Rgb10A2Unorm => {
+                for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                    let packed = (u32::from(r) * 1023 / 255)
                         | ((u32::from(g) * 1023 / 255) << 10)
                         | ((u32::from(b) * 1023 / 255) << 20)
-                        | (3 << 30);
-                    // SAFETY: `x` is below picture width.
-                    unsafe { out.add(4 * x).cast::<u32>().write_unaligned(v) };
+                        | (0x3u32 << 30);
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
                 }
             }
-        }
-        Texel::Rgba16f => {
-            let lut = srgb_to_f16_lut();
-            let one = half(1.0);
-            for y in 0..h {
-                let row = &picture.pixels[y * w..(y + 1) * w];
-                // SAFETY: inside the caller's rows.
-                let out = unsafe { to.add(y * pitch) };
-                for (x, &[r, g, b]) in row.iter().enumerate() {
-                    let v = [lut[usize::from(r)], lut[usize::from(g)], lut[usize::from(b)], one];
-                    // SAFETY: `x` is below picture width.
-                    unsafe { out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v) };
+            SurfaceFormat::Rgba16Float => {
+                let lut = srgb8_to_linear_f16_table();
+                let alpha_one = f32_to_ieee_f16(1.0);
+                for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                    let half4 = [
+                        lut[usize::from(r)],
+                        lut[usize::from(g)],
+                        lut[usize::from(b)],
+                        alpha_one,
+                    ];
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        dst_row
+                            .add(col * 8)
+                            .cast::<[u16; 4]>()
+                            .write_unaligned(half4)
+                    };
                 }
             }
         }
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use uploader::record_overlays as record;
 
-mod copy {
+mod uploader {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Direct3D12 as d3d12;
+    use windows::Win32::Graphics::Dxgi::Common as dxgi;
 
     use super::{
-        Content, MenuScreenRect, PLACES, Picture, Place, SLOTS, Texel, encode, menu_ui, panel_logical_size,
-        raster_panel,
+        ALL_ANCHORS, AnchorSlot, Bitmap, LAYERS, MenuScreenRect, OverlayPayload, SurfaceFormat,
+        menu_ui, pack_rgb_surface, panel_logical_size, raster_panel,
     };
 
-    /// Retires alongside a submission that copied from a ring upload buffer so
-    /// [`UploadSlot::in_flight`] drops back to strong count 1 only once every
-    /// GPU command list referencing that slot has finished.
-    pub(crate) struct OverlayHold(#[allow(dead_code)] ID3D12Resource, #[allow(dead_code)] Arc<()>);
+    /// Keep-alive token retired when the GPU finishes executing an overlay copy.
+    pub(crate) struct OverlayHold(
+        #[allow(dead_code)] d3d12::ID3D12Resource,
+        #[allow(dead_code)] Arc<()>,
+    );
 
-    struct UploadSlot {
-        resource: ID3D12Resource,
-        data: *mut u8,
+    struct RingBuffer {
+        backing: d3d12::ID3D12Resource,
+        mapped: *mut u8,
         capacity: u64,
-        in_flight: Arc<()>,
+        lease: Arc<()>,
     }
 
-    // SAFETY: `data` is a persistently mapped D3D12 UPLOAD heap pointer whose
-    // lifetime is tied to `resource` and only written under `DRAWN[place]` when
-    // `Arc::strong_count(&in_flight) == 1`.
-    unsafe impl Send for UploadSlot {}
+    // SAFETY: `mapped` is persistently mapped from `backing` and only mutated under mutex when `strong_count == 1`.
+    unsafe impl Send for RingBuffer {}
 
-    struct Drawn {
-        output: (u32, u32, i32),
-        ring: Vec<UploadSlot>,
-        active: Option<(usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
-        number: u64,
-        requested: u64,
-        inset: u32,
-        scale: f32,
+    struct AnchorSurface {
+        target_key: (u32, u32, i32),
+        ring: Vec<RingBuffer>,
+        active: Option<(usize, d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        drawn_rev: u64,
+        requested_rev: u64,
+        margin_px: u32,
+        ui_scale: f32,
     }
 
-    const CORNER_INSET: f32 = 16.0;
-    const MAX_RING_SLOTS: usize = 4;
+    const CORNER_MARGIN: f32 = 16.0;
+    const MAX_RING_BUFFERS: usize = 4;
 
-    fn hud_scale(back_height: u32) -> f32 {
-        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
-        let stretch = if client_height > 0 {
-            back_height as f32 / client_height as f32
+    fn compute_hud_scale(back_h: u32) -> f32 {
+        let (dpi, client_h) = crate::host::window_dpi().unwrap_or((96u32, back_h));
+        let stretch = if client_h > 0 {
+            back_h as f32 / client_h as f32
         } else {
             1.0
         };
@@ -763,67 +916,68 @@ mod copy {
         ((raw * 8.0).round() / 8.0).clamp(0.75, 2.25)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static SURFACES: [Mutex<Option<AnchorSurface>>; 3] = [const { Mutex::new(None) }; 3];
 
-    struct CornerJob {
-        number: u64,
+    struct HudRasterJob {
+        rev: u64,
         width: u32,
         height: u32,
-        format: DXGI_FORMAT,
-        texel: Texel,
-        content: Content,
+        dxgi_fmt: dxgi::DXGI_FORMAT,
+        surf_fmt: SurfaceFormat,
+        payload: OverlayPayload,
     }
 
-    struct CornerEncoded {
-        number: u64,
-        output: (u32, u32, i32),
+    struct HudPackedFrame {
+        rev: u64,
+        target_key: (u32, u32, i32),
         pic_w: u32,
         pic_h: u32,
-        pitch: u64,
-        scale: f32,
-        inset: u32,
-        bytes: Vec<u8>,
+        row_pitch: u64,
+        ui_scale: f32,
+        margin_px: u32,
+        staging: Vec<u8>,
     }
 
-    struct CornerAsync {
-        pending: Mutex<Option<CornerJob>>,
-        wake: Condvar,
-        ready: Mutex<Option<CornerEncoded>>,
+    struct HudWorkerState {
+        pending: Mutex<Option<HudRasterJob>>,
+        signal: Condvar,
+        ready: Mutex<Option<HudPackedFrame>>,
         recycle: Mutex<Option<Vec<u8>>>,
     }
 
-    fn corner_async() -> &'static Arc<CornerAsync> {
-        static WORKER: OnceLock<Arc<CornerAsync>> = OnceLock::new();
+    fn hud_worker() -> &'static Arc<HudWorkerState> {
+        static WORKER: OnceLock<Arc<HudWorkerState>> = OnceLock::new();
         WORKER.get_or_init(|| {
-            let state = Arc::new(CornerAsync {
+            let shared = Arc::new(HudWorkerState {
                 pending: Mutex::new(None),
-                wake: Condvar::new(),
+                signal: Condvar::new(),
                 ready: Mutex::new(None),
                 recycle: Mutex::new(None),
             });
-            let bg = Arc::clone(&state);
+            let bg = Arc::clone(&shared);
             let _ = std::thread::Builder::new()
                 .name("pegasus-overlay".into())
-                .spawn(move || corner_worker_loop(bg));
-            state
+                .spawn(move || hud_worker_loop(bg));
+            shared
         })
     }
 
-    fn corner_worker_loop(state: Arc<CornerAsync>) {
+    fn hud_worker_loop(state: Arc<HudWorkerState>) {
         let mut scratch: Vec<u8> = Vec::new();
         loop {
             let job = {
-                let mut guard = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = state.pending.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
                     if let Some(j) = guard.take() {
                         break j;
                     }
-                    guard = state.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    guard = state.signal.wait(guard).unwrap_or_else(|p| p.into_inner());
                 }
             };
-            let (pic, scale) = raster_content(&job.content, job.width, job.height);
-            let pitch = (u64::from(pic.width) * job.texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            let (pic, ui_scale) = rasterize_payload(&job.payload, job.width, job.height);
+            let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let pitch =
+                (u64::from(pic.width) * job.surf_fmt.stride_bytes() as u64).next_multiple_of(align);
             let total = (pitch * u64::from(pic.height)) as usize;
             if let Ok(mut rec) = state.recycle.try_lock()
                 && let Some(buf) = rec.take()
@@ -835,34 +989,38 @@ mod copy {
             } else {
                 scratch.truncate(total);
             }
-            // SAFETY: `scratch` has at least `pitch * pic.height` bytes.
-            unsafe { encode(&pic, job.texel, scratch.as_mut_ptr(), pitch as usize) };
-            let encoded = CornerEncoded {
-                number: job.number,
-                output: (job.width, job.height, job.format.0),
+            // SAFETY: `scratch` holds at least `pitch * pic.height` bytes.
+            unsafe { pack_rgb_surface(&pic, job.surf_fmt, scratch.as_mut_ptr(), pitch as usize) };
+            let packed = HudPackedFrame {
+                rev: job.rev,
+                target_key: (job.width, job.height, job.dxgi_fmt.0),
                 pic_w: pic.width,
                 pic_h: pic.height,
-                pitch,
-                scale,
-                inset: (CORNER_INSET * scale).round() as u32,
-                bytes: std::mem::take(&mut scratch),
+                row_pitch: pitch,
+                ui_scale,
+                margin_px: (CORNER_MARGIN * ui_scale).round() as u32,
+                staging: std::mem::take(&mut scratch),
             };
-            let prev = state.ready.lock().unwrap_or_else(|e| e.into_inner()).replace(encoded);
+            let prev = state
+                .ready
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replace(packed);
             if let Some(old) = prev {
-                scratch = old.bytes;
+                scratch = old.staging;
             }
         }
     }
 
-    fn raster_content(content: &Content, width: u32, height: u32) -> (Picture, f32) {
-        match content {
-            Content::Menu(view) => {
+    fn rasterize_payload(payload: &OverlayPayload, width: u32, height: u32) -> (Bitmap, f32) {
+        match payload {
+            OverlayPayload::Menu(view) => {
                 let s = menu_ui::menu_scale(width, height);
                 (menu_ui::raster_menu(view, s), s)
             }
-            Content::Panel(panel) => {
+            OverlayPayload::Card(panel) => {
                 let (lw, lh) = panel_logical_size(panel);
-                let mut s = hud_scale(height);
+                let mut s = compute_hud_scale(height);
                 let max_w = width.saturating_sub(32) as f32 / lw.max(1) as f32;
                 let max_h = height.saturating_sub(32) as f32 / lh.max(1) as f32;
                 s = s.min(max_w).min(max_h).clamp(0.65, 2.25);
@@ -871,231 +1029,284 @@ mod copy {
         }
     }
 
-    fn texel(format: DXGI_FORMAT) -> Option<Texel> {
-        Some(match format {
-            DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
-            DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
-            DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
-            DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
-            _ => return None,
-        })
+    fn surface_format_for(fmt: dxgi::DXGI_FORMAT) -> Option<SurfaceFormat> {
+        match fmt {
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM => Some(SurfaceFormat::Rgba8Unorm),
+            dxgi::DXGI_FORMAT_B8G8R8A8_UNORM => Some(SurfaceFormat::Bgra8Unorm),
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM => Some(SurfaceFormat::Rgb10A2Unorm),
+            dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT => Some(SurfaceFormat::Rgba16Float),
+            _ => None,
+        }
     }
 
-    pub(crate) fn record(
+    /// Records D3D12 copy commands for every currently visible overlay layer.
+    pub(crate) fn record_overlays(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        format: DXGI_FORMAT,
+        cmd_list: &d3d12::ID3D12GraphicsCommandList,
+        back: &d3d12::ID3D12Resource,
+        dxgi_fmt: dxgi::DXGI_FORMAT,
         width: u32,
         height: u32,
     ) -> Option<Vec<OverlayHold>> {
-        let texel = texel(format)?;
-        let buffers: Vec<OverlayHold> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+        let surf_fmt = surface_format_for(dxgi_fmt)?;
+        let mut holds = Vec::new();
+        for &anchor in &ALL_ANCHORS {
+            if LAYERS[anchor as usize].visible.load(Ordering::Acquire)
+                && let Some(h) = record_anchor(
+                    host, cmd_list, back, dxgi_fmt, surf_fmt, width, height, anchor,
+                )
+            {
+                holds.push(h);
+            }
+        }
+        (!holds.is_empty()).then_some(holds)
     }
 
-    fn acquire_ring_slot(host: &crate::host::Host, d: &mut Drawn, needed: u64) -> Option<usize> {
-        let active_idx = d.active.map(|(i, _)| i);
-        // Prefer an idle slot already large enough (zero allocation).
-        if let Some(idx) = d.ring.iter().enumerate().position(|(i, s)| {
-            Some(i) != active_idx && Arc::strong_count(&s.in_flight) == 1 && s.capacity >= needed
+    fn acquire_ring_slot(
+        host: &crate::host::Host,
+        surf: &mut AnchorSurface,
+        needed: u64,
+    ) -> Option<usize> {
+        let active_idx = surf.active.map(|(i, _)| i);
+        if let Some(idx) = surf.ring.iter().enumerate().position(|(i, s)| {
+            Some(i) != active_idx && Arc::strong_count(&s.lease) == 1 && s.capacity >= needed
         }) {
             return Some(idx);
         }
-        // Otherwise replace an undersized idle slot if one exists.
-        if let Some(idx) = d.ring.iter().enumerate().position(|(i, s)| {
-            Some(i) != active_idx && Arc::strong_count(&s.in_flight) == 1
-        }) {
+        if let Some(idx) = surf
+            .ring
+            .iter()
+            .enumerate()
+            .position(|(i, s)| Some(i) != active_idx && Arc::strong_count(&s.lease) == 1)
+        {
             let alloc_bytes = needed.next_multiple_of(64 << 10);
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, alloc_bytes)?;
-            d.ring[idx] = UploadSlot { resource, data, capacity: alloc_bytes, in_flight: Arc::new(()) };
+            let (backing, mapped) =
+                host.upload_buffer(crate::hostmem::HostPool::Upload, alloc_bytes)?;
+            surf.ring[idx] = RingBuffer {
+                backing,
+                mapped,
+                capacity: alloc_bytes,
+                lease: Arc::new(()),
+            };
             return Some(idx);
         }
-        // Or grow the ring up to MAX_RING_SLOTS.
-        if d.ring.len() < MAX_RING_SLOTS {
+        if surf.ring.len() < MAX_RING_BUFFERS {
             let alloc_bytes = needed.next_multiple_of(64 << 10);
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, alloc_bytes)?;
-            d.ring.push(UploadSlot { resource, data, capacity: alloc_bytes, in_flight: Arc::new(()) });
-            return Some(d.ring.len() - 1);
+            let (backing, mapped) =
+                host.upload_buffer(crate::hostmem::HostPool::Upload, alloc_bytes)?;
+            surf.ring.push(RingBuffer {
+                backing,
+                mapped,
+                capacity: alloc_bytes,
+                lease: Arc::new(()),
+            });
+            return Some(surf.ring.len() - 1);
         }
-        // All 4 slots are currently in flight on the GPU: wait for next frame rather than stalling.
         None
     }
 
-    fn raster_if_changed(place: Place, drawn_num: u64, width: u32, height: u32) -> Option<(u64, Picture, f32)> {
-        if SLOTS[place as usize].latest.load(Ordering::Acquire) == drawn_num {
+    fn raster_if_dirty(
+        anchor: AnchorSlot,
+        drawn_rev: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<(u64, Bitmap, f32)> {
+        if LAYERS[anchor as usize].revision.load(Ordering::Acquire) == drawn_rev {
             return None;
         }
-        let (number, content) = {
-            let guard = SLOTS[place as usize].content.lock().unwrap_or_else(|e| e.into_inner());
-            let (n, c) = guard.as_ref()?;
-            if *n == drawn_num {
+        let (rev, payload) = {
+            let guard = LAYERS[anchor as usize]
+                .payload
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (r, p) = guard.as_ref()?;
+            if *r == drawn_rev {
                 return None;
             }
-            (*n, c.clone())
+            (*r, p.clone())
         };
-        let (pic, s) = raster_content(&content, width, height);
-        Some((number, pic, s))
+        let (pic, scale) = rasterize_payload(&payload, width, height);
+        Some((rev, pic, scale))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_one(
+    fn record_anchor(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        format: DXGI_FORMAT,
-        texel: Texel,
+        cmd_list: &d3d12::ID3D12GraphicsCommandList,
+        back: &d3d12::ID3D12Resource,
+        dxgi_fmt: dxgi::DXGI_FORMAT,
+        surf_fmt: SurfaceFormat,
         width: u32,
         height: u32,
-        place: Place,
+        anchor: AnchorSlot,
     ) -> Option<OverlayHold> {
-        let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let output = (width, height, format.0);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
+        let mut guard = SURFACES[anchor as usize]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let target_key = (width, height, dxgi_fmt.0);
+        if guard.as_ref().is_some_and(|s| s.target_key != target_key) {
+            *guard = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn {
-            output,
+        let surf = guard.get_or_insert_with(|| AnchorSurface {
+            target_key,
             ring: Vec::new(),
             active: None,
-            number: 0,
-            requested: 0,
-            inset: 0,
-            scale: 1.0,
+            drawn_rev: 0,
+            requested_rev: 0,
+            margin_px: 0,
+            ui_scale: 1.0,
         });
 
-        if place == Place::Corner {
-            // Non-blocking async path for periodic 250ms Perf HUD: rasterization & encoding
-            // run entirely on `pegasus-overlay`, so the Submit/Present thread never stalls.
-            let worker = corner_async();
+        if anchor == AnchorSlot::TopLeft {
+            let worker = hud_worker();
             if let Ok(mut ready) = worker.ready.try_lock()
                 && let Some(enc) = ready.take()
             {
-                if enc.output == output && enc.number > d.number {
-                    let needed = enc.bytes.len() as u64;
-                    if let Some(slot_idx) = acquire_ring_slot(host, d, needed) {
-                        // SAFETY: `slot` is idle (`strong_count == 1`) with `capacity >= needed`.
+                if enc.target_key == target_key && enc.rev > surf.drawn_rev {
+                    let needed = enc.staging.len() as u64;
+                    if let Some(slot_idx) = acquire_ring_slot(host, surf, needed) {
+                        // SAFETY: idle slot with `capacity >= needed`.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(enc.bytes.as_ptr(), d.ring[slot_idx].data, enc.bytes.len());
+                            std::ptr::copy_nonoverlapping(
+                                enc.staging.as_ptr(),
+                                surf.ring[slot_idx].mapped,
+                                enc.staging.len(),
+                            );
                         }
-                        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        let footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                             Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: format,
+                            Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: dxgi_fmt,
                                 Width: enc.pic_w,
                                 Height: enc.pic_h,
                                 Depth: 1,
-                                RowPitch: enc.pitch as u32,
+                                RowPitch: enc.row_pitch as u32,
                             },
                         };
-                        d.active = Some((slot_idx, footprint));
-                        d.number = enc.number;
-                        d.scale = enc.scale;
-                        d.inset = enc.inset;
+                        surf.active = Some((slot_idx, footprint));
+                        surf.drawn_rev = enc.rev;
+                        surf.ui_scale = enc.ui_scale;
+                        surf.margin_px = enc.margin_px;
                     } else {
-                        // Ring momentarily full: keep ready buffer for the next present.
                         *ready = Some(enc);
-                        return emit_active(d, list, back, width, height, place);
+                        return emit_copy(surf, cmd_list, back, width, height, anchor);
                     }
                 }
                 if let Ok(mut rec) = worker.recycle.try_lock() {
-                    *rec = Some(enc.bytes);
+                    *rec = Some(enc.staging);
                 }
             }
-            let latest = SLOTS[place as usize].latest.load(Ordering::Acquire);
-            if latest != d.requested && latest != 0 {
-                let maybe_content = SLOTS[place as usize]
-                    .content
+            let latest = LAYERS[anchor as usize].revision.load(Ordering::Acquire);
+            if latest != surf.requested_rev && latest != 0 {
+                let snap = LAYERS[anchor as usize]
+                    .payload
                     .try_lock()
                     .ok()
                     .and_then(|g| g.clone());
-                if let Some((num, content)) = maybe_content {
-                    d.requested = num;
-                    let mut pend = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    *pend = Some(CornerJob { number: num, width, height, format, texel, content });
-                    worker.wake.notify_one();
+                if let Some((rev, payload)) = snap {
+                    surf.requested_rev = rev;
+                    let mut pend = worker.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    *pend = Some(HudRasterJob {
+                        rev,
+                        width,
+                        height,
+                        dxgi_fmt,
+                        surf_fmt,
+                        payload,
+                    });
+                    worker.signal.notify_one();
                 }
             }
-        } else if let Some((number, picture, s)) = raster_if_changed(place, d.number, width, height) {
-            let pitch = (u64::from(picture.width) * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let needed = pitch * u64::from(picture.height);
-            if let Some(slot_idx) = acquire_ring_slot(host, d, needed) {
-                // SAFETY: `slot` is idle (`strong_count == 1`) with `capacity >= needed`.
-                unsafe { encode(&picture, texel, d.ring[slot_idx].data, pitch as usize) };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        } else if let Some((rev, pic, scale)) =
+            raster_if_dirty(anchor, surf.drawn_rev, width, height)
+        {
+            let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let row_pitch =
+                (u64::from(pic.width) * surf_fmt.stride_bytes() as u64).next_multiple_of(align);
+            let needed = row_pitch * u64::from(pic.height);
+            if let Some(slot_idx) = acquire_ring_slot(host, surf, needed) {
+                // SAFETY: idle slot with `capacity >= needed`.
+                unsafe {
+                    pack_rgb_surface(
+                        &pic,
+                        surf_fmt,
+                        surf.ring[slot_idx].mapped,
+                        row_pitch as usize,
+                    )
+                };
+                let footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: format,
-                        Width: picture.width,
-                        Height: picture.height,
+                    Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: dxgi_fmt,
+                        Width: pic.width,
+                        Height: pic.height,
                         Depth: 1,
-                        RowPitch: pitch as u32,
+                        RowPitch: row_pitch as u32,
                     },
                 };
-                d.active = Some((slot_idx, footprint));
-                d.number = number;
-                d.scale = s;
-                d.inset = if place == Place::Middle {
+                surf.active = Some((slot_idx, footprint));
+                surf.drawn_rev = rev;
+                surf.ui_scale = scale;
+                surf.margin_px = if anchor == AnchorSlot::Center {
                     0
                 } else {
-                    (CORNER_INSET * s).round() as u32
+                    (CORNER_MARGIN * scale).round() as u32
                 };
             }
         }
 
-        emit_active(d, list, back, width, height, place)
+        emit_copy(surf, cmd_list, back, width, height, anchor)
     }
 
-    fn emit_active(
-        d: &Drawn,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+    fn emit_copy(
+        surf: &AnchorSurface,
+        cmd_list: &d3d12::ID3D12GraphicsCommandList,
+        back: &d3d12::ID3D12Resource,
         width: u32,
         height: u32,
-        place: Place,
+        anchor: AnchorSlot,
     ) -> Option<OverlayHold> {
-        let (slot_idx, footprint) = d.active?;
-        let slot = &d.ring[slot_idx];
-        let f = footprint.Footprint;
-        let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
+        let (slot_idx, footprint) = surf.active?;
+        let slot = &surf.ring[slot_idx];
+        let sub = footprint.Footprint;
+        let pad = surf.margin_px;
+        if sub.Width.saturating_add(pad) > width || sub.Height.saturating_add(pad) > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let (dst_x, dst_y) = match anchor {
+            AnchorSlot::Center => ((width - sub.Width) / 2, (height - sub.Height) / 2),
+            AnchorSlot::TopLeft => (pad, pad),
+            AnchorSlot::TopCenter => ((width - sub.Width) / 2, pad),
         };
-        if place == Place::Middle {
+        if anchor == AnchorSlot::Center {
             menu_ui::set_live_menu_rect(Some(MenuScreenRect {
                 back_w: width,
                 back_h: height,
-                modal_x: x as i32,
-                modal_y: y as i32,
-                modal_w: f.Width,
-                modal_h: f.Height,
-                scale: d.scale,
+                modal_x: dst_x as i32,
+                modal_y: dst_y as i32,
+                modal_w: sub.Width,
+                modal_h: sub.Height,
+                scale: surf.ui_scale,
             }));
         }
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed pointer not released by the copy location.
-            pResource: unsafe { std::mem::transmute_copy(&slot.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        let src_loc = d3d12::D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed non-owning COM pointer for the CopyTextureRegion call.
+            pResource: unsafe { std::mem::transmute_copy(&slot.backing) },
+            Type: d3d12::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
         };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed pointer not released by the copy location.
-            pResource: unsafe { std::mem::transmute_copy(back) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        let dst_loc = d3d12::D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed non-owning COM pointer for the CopyTextureRegion call.
+            pResource: unsafe { std::mem::transmute_copy::<d3d12::ID3D12Resource, _>(back) },
+            Type: d3d12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
-        // SAFETY: open command list; back buffer is in copy-destination state and bounds-checked.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(OverlayHold(slot.resource.clone(), Arc::clone(&slot.in_flight)))
+        // SAFETY: open command list; back buffer in COPY_DEST state and destination rect bounds-checked.
+        unsafe { cmd_list.CopyTextureRegion(&dst_loc, dst_x, dst_y, 0, &src_loc, None) };
+        Some(OverlayHold(slot.backing.clone(), Arc::clone(&slot.lease)))
     }
 }

@@ -1,648 +1,1159 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! Persistent disk cache for BCPack-decompressed DirectStorage payloads.
 //!
-//! An entry is keyed by what decides its bytes: the file as the title
-//! opened it (its path, size and modification time), the source offset and
-//! size, the size between the zlib and BCPack stages (with zlib), the
-//! options' decoding bits and the destination size. A request from a
-//! memory source is never served, and a decode that failed is never
-//! stored.
+//! Only file-backed BCPack requests (with or without a preceding zlib stage)
+//! are cached; plain copies, zlib-only requests, and memory-backed sources are
+//! bypassed. Failed decodes are never persisted.
 //!
-//! Two files in `dstorage` of the cache: `data.bin`, records appended one
-//! after another (magic, path length, key, path, decoded bytes), and
-//! `index.bin`, one fixed record per entry (key, where its data record
-//! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
-//! written after the data record. Both start with the store's identity: a
-//! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
-//! At the start the index is read whole: a record whose CRC fails or that
-//! points past the data is ignored, a torn record at the end and data no
-//! record names (a run killed while writing) are cut off. A hit reads the
-//! record and checks its magic, key, path and CRC before it is served; one
-//! that fails is dropped from the index and decoded again.
+//! On disk inside the cache subdirectory, two append-only binary files are
+//! maintained:
+//! - `data.bin`: a 64-byte CRC-protected header followed by variable-length
+//!   self-verifying payload frames (`PGDS` magic, length, payload CRC-32,
+//!   frame header CRC-32, 256-bit BLAKE3 cache key, and decoded bytes).
+//! - `index.bin`: a 64-byte CRC-protected header followed by fixed 52-byte
+//!   catalog records (`cache_key`, `data_offset`, `payload_len`,
+//!   `payload_crc`, and `record_crc`), written strictly after the data frame.
 //!
-//! Entries are written by one thread from a queue of at most 256 MiB of
-//! decoded bytes; a result that does not fit is not stored (counted). The
-//! store stops taking entries at `PEGASUS_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! Both file headers embed the format version, file role, and a BLAKE3
+//! fingerprint of the BCPack decoder source, built-in tables, and BC7 mode.
+//! A header mismatch resets both files cleanly so incompatible or legacy cache
+//! files are reclaimed automatically. Torn tails from abrupt termination are
+//! detected and truncated on mount.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::fs as host_fs;
+use std::io::{self, ErrorKind};
+use std::os::windows::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
-use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+use super::{OPT_BCPACK_MASK, OPT_SRC_MEMORY, OPT_ZLIB, RawRequest};
 
-/// `PEGASUS_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
-/// as well and the two compared.
-pub(crate) fn check() -> bool {
-    static CHECK: OnceLock<bool> = OnceLock::new();
-    cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| pegasus_core::env::var_os("PEGASUS_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
-}
+const CACHE_FILE_MAGIC: &[u8; 16] = b"PEGASUS_DSBC_01\0";
+const CACHE_FORMAT_VERSION: u32 = 2;
+const FILE_ROLE_DATA: u32 = 1;
+const FILE_ROLE_INDEX: u32 = 2;
+const FILE_HEADER_LEN: usize = 64;
 
-const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
-/// The layout of the two files.
-const FORMAT: u32 = 1;
-/// Magic and identity.
-const HEADER: u64 = 48;
-const KEY: usize = 48;
-/// Key, data offset, path length, decoded length, decoded CRC, own CRC.
-const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
-const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
-/// Magic, path length, key.
-const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+const FRAME_MAGIC: [u8; 4] = *b"PGDS";
+const FRAME_HEADER_LEN: usize = 48;
+const INDEX_RECORD_LEN: usize = 52;
 
-const FILE_SHARE_READ: u32 = 1;
-const FILE_SHARE_WRITE: u32 = 2;
+const MAX_PENDING_BYTES: u64 = 256 << 20;
+const DEFAULT_CAP_GIB: u64 = 256;
 
-/// Not opened yet, being read, serving, or failed to open (nothing served
-/// or stored).
-const OFF: u8 = 0;
-const LOADING: u8 = 1;
-const READY: u8 = 2;
-const FAILED: u8 = 3;
-static STATE: AtomicU8 = AtomicU8::new(OFF);
-/// Cleared when a write fails or the cap is reached: nothing more is stored.
-static WRITING: AtomicBool = AtomicBool::new(true);
-static FULL: AtomicBool = AtomicBool::new(false);
-static PENDING: AtomicU64 = AtomicU64::new(0);
+const WIN_SHARE_READ: u32 = 1;
+const WIN_SHARE_WRITE: u32 = 2;
 
-// Counts since the last report (the last two are the store's size).
-static HITS: AtomicU64 = AtomicU64::new(0);
-static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
-static BAD: AtomicU64 = AtomicU64::new(0);
-static MEMORY: AtomicU64 = AtomicU64::new(0);
-static UNREADY: AtomicU64 = AtomicU64::new(0);
-static UNKNOWN_FILE: AtomicU64 = AtomicU64::new(0);
-static STORED: AtomicU64 = AtomicU64::new(0);
-static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
-static DUPLICATES: AtomicU64 = AtomicU64::new(0);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-static OVER_CAP: AtomicU64 = AtomicU64::new(0);
-static CHECKED: AtomicU64 = AtomicU64::new(0);
-static DIFFERENT: AtomicU64 = AtomicU64::new(0);
-static ENTRIES: AtomicU64 = AtomicU64::new(0);
-static DATA_END: AtomicU64 = AtomicU64::new(0);
+const STATE_IDLE: u8 = 0;
+const STATE_MOUNTING: u8 = 1;
+const STATE_ACTIVE: u8 = 2;
+const STATE_DISABLED: u8 = 3;
 
-struct Store {
-    data: PathBuf,
-    cap: u64,
-    /// By the hash of the key: where the entry's data record is.
-    index: RwLock<HashMap<u64, Loc>>,
-    queue: Mutex<VecDeque<Entry>>,
-    wake: Condvar,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Loc {
-    offset: u64,
-    path_len: u32,
-    len: u32,
-    crc: u32,
-}
-
-impl Loc {
-    fn record_len(&self) -> u64 {
-        (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+/// Returns whether cache-hit verification (`PEGASUS_DSTORAGE_CACHE_CHECK=1`)
+/// is active in `diagnostics` builds.
+pub(super) fn verify_mode() -> bool {
+    if !cfg!(feature = "diagnostics") {
+        return false;
     }
-}
-
-struct Entry {
-    key: Key,
-    path: Box<str>,
-    bytes: Kept,
-}
-
-static STORE: OnceLock<Store> = OnceLock::new();
-
-/// Keeps decoded results in `dir` (a folder of the cache) across runs. The
-/// store is read on a thread of its own; until it is, nothing is served.
-pub(crate) fn open(dir: PathBuf) {
-    let cap = pegasus_core::env::var("PEGASUS_DSTORAGE_CACHE_GB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        << 30;
-    let store = Store {
-        data: dir.join("data.bin"),
-        cap,
-        index: RwLock::new(HashMap::new()),
-        queue: Mutex::new(VecDeque::new()),
-        wake: Condvar::new(),
-    };
-    if STORE.set(store).is_err() {
-        return;
-    }
-    STATE.store(LOADING, Relaxed);
-    let started = std::thread::Builder::new()
-        .name("dstorage store".into())
-        .spawn(move || {
-            let Some(store) = STORE.get() else { return };
-            match load(store, &dir) {
-                Ok(files) => {
-                    STATE.store(READY, Relaxed);
-                    write(store, files);
-                }
-                Err(error) => {
-                    STATE.store(FAILED, Relaxed);
-                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
-                }
-            }
-        });
-    if started.is_err() {
-        STATE.store(FAILED, Relaxed);
-    }
-}
-
-/// The store's identity: its format and the decoder (its source and
-/// tables), which fix an entry's bytes. A change to what a key means or
-/// to the stages before the decoder (`super::unpacked_source`) raises
-/// [`FORMAT`].
-fn identity() -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&FORMAT.to_le_bytes());
-    for part in pegasus_formats::bcpack::IDENTITY {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    // the A/B switch changes what the decoder writes for BC7
-    hash.update(&[u8::from(pegasus_formats::bcpack::old_bc7_reading())]);
-    *hash.finalize().as_bytes()
-}
-
-/// The open data and index files and where each ends.
-struct Files {
-    data: std::fs::File,
-    index: std::fs::File,
-    data_end: u64,
-    index_end: u64,
-}
-
-fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
-    while !out.is_empty() {
-        match file.seek_read(out, at)? {
-            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            n => {
-                out = &mut out[n..];
-                at += n as u64;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        match file.seek_write(bytes, at)? {
-            0 => return Err(std::io::ErrorKind::WriteZero.into()),
-            n => {
-                bytes = &bytes[n..];
-                at += n as u64;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Opens the two files (emptied if another identity made them) and reads
-/// the index.
-fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
-    let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
-    };
-    let (data, index) = (open("data.bin")?, open("index.bin")?);
-    let mut header = [0u8; HEADER as usize];
-    header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
-        let had = data.metadata()?.len();
-        data.set_len(0)?;
-        index.set_len(0)?;
-        write_all_at(&data, &header, 0)?;
-        write_all_at(&index, &header, 0)?;
-        tracing::info!(
-            dir = %dir.display(),
-            emptied_mb = had >> 20,
-            "dstorage store: new (another decoder, format or none before)"
-        );
-        return Ok(Files {
-            data,
-            index,
-            data_end: HEADER,
-            index_end: HEADER,
-        });
-    }
-    let data_len = data.metadata()?.len();
-    let index_len = index.metadata()?.len();
-    let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut records = vec![0u8; whole * INDEX_RECORD];
-    read_all_at(&index, &mut records, HEADER)?;
-    let mut map = HashMap::with_capacity(whole);
-    let (mut data_end, mut bad) = (HEADER, 0u64);
-    for record in records.chunks_exact(INDEX_RECORD) {
-        let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
-        let own = word(INDEX_RECORD - 4);
-        let loc = Loc {
-            offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
-            path_len: word(KEY + 8),
-            len: word(KEY + 12),
-            crc: word(KEY + 16),
-        };
-        if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
-            || loc.offset < HEADER
-            || loc.offset.saturating_add(loc.record_len()) > data_len
-        {
-            bad += 1;
-            continue;
-        }
-        let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
-        // A later record of a key (one stored again after a bad read) wins.
-        map.insert(key.hash(), loc);
-        data_end = data_end.max(loc.offset + loc.record_len());
-    }
-    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
-    if index_len > index_end {
-        index.set_len(index_end)?;
-    }
-    if data_len > data_end {
-        data.set_len(data_end)?;
-    }
-    ENTRIES.store(map.len() as u64, Relaxed);
-    DATA_END.store(data_end, Relaxed);
-    tracing::info!(
-        dir = %dir.display(),
-        entries = map.len(),
-        mb = data_end >> 20,
-        cap_gb = store.cap >> 30,
-        bad_records = bad,
-        torn_index_bytes = index_len - index_end,
-        unindexed_data_bytes = data_len - data_end,
-        "dstorage store: read"
-    );
-    *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
-    Ok(Files {
-        data,
-        index,
-        data_end,
-        index_end,
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        pegasus_core::env::var_os("PEGASUS_DSTORAGE_CACHE_CHECK").is_some_and(|val| val == "1")
     })
 }
 
-/// The writer: appends each queued entry not already stored, data record
-/// first, then its index record, then makes it visible.
-fn write(store: &Store, mut files: Files) {
-    loop {
-        let entry = {
-            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                match queue.pop_front() {
-                    Some(entry) => break entry,
-                    None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
-                }
-            }
-        };
-        let hash = entry.key.hash();
-        if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&hash) {
-            DUPLICATES.fetch_add(1, Relaxed);
-            continue;
-        }
-        let bytes = &entry.bytes.0;
-        let loc = Loc {
-            offset: files.data_end,
-            path_len: entry.path.len() as u32,
-            len: bytes.len() as u32,
-            crc: zlib_rs::crc32::crc32(0, bytes),
-        };
-        if files.data_end + loc.record_len() > store.cap {
-            if !FULL.swap(true, Relaxed) {
-                tracing::debug!(
-                    cap_gb = store.cap >> 30,
-                    "dstorage store: full (PEGASUS_DSTORAGE_CACHE_GB); nothing more is stored"
-                );
-            }
-            OVER_CAP.fetch_add(1, Relaxed);
-            continue;
-        }
-        let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
-        head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-        head.extend_from_slice(&loc.path_len.to_le_bytes());
-        head.extend_from_slice(&entry.key.0);
-        head.extend_from_slice(entry.path.as_bytes());
-        let mut record = Vec::with_capacity(INDEX_RECORD);
-        record.extend_from_slice(&entry.key.0);
-        record.extend_from_slice(&loc.offset.to_le_bytes());
-        for word in [loc.path_len, loc.len, loc.crc] {
-            record.extend_from_slice(&word.to_le_bytes());
-        }
-        record.extend_from_slice(&zlib_rs::crc32::crc32(0, &record).to_le_bytes());
-        let written = write_all_at(&files.data, &head, loc.offset)
-            .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
-            .and_then(|()| write_all_at(&files.index, &record, files.index_end));
-        if let Err(error) = written {
-            WRITING.store(false, Relaxed);
-            tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            continue;
-        }
-        files.data_end += loc.record_len();
-        files.index_end += INDEX_RECORD as u64;
-        let entries = {
-            let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-            index.insert(hash, loc);
-            index.len()
-        };
-        STORED.fetch_add(1, Relaxed);
-        STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
-        ENTRIES.store(entries as u64, Relaxed);
-        DATA_END.store(files.data_end, Relaxed);
-    }
+/// Identity of an opened title file used to key cached BCPack decodes.
+#[derive(Clone)]
+pub(super) struct SourceFileTag {
+    lower_path: Arc<str>,
+    file_size: u64,
+    last_write_time: u64,
 }
 
-/// A file the title opened, as the store tells it apart: its path as the
-/// title gave it (lower case), its size and its modification time.
-pub(crate) struct FileId {
-    path: Box<str>,
-    path_hash: u64,
-    size: u64,
-    time: u64,
-}
-
-impl FileId {
-    pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
-        let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
-        Some(FileId {
-            path_hash: fnv(path.as_bytes()),
-            path,
-            size: meta.file_size(),
-            time: meta.last_write_time(),
+impl SourceFileTag {
+    /// Captures the lowercase path, byte size, and Windows modification
+    /// timestamp for an open file handle.
+    pub(super) fn from_open_file(path: &str, file: &host_fs::File) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
+        Some(Self {
+            lower_path: Arc::from(path.to_lowercase()),
+            file_size: metadata.file_size(),
+            last_write_time: metadata.last_write_time(),
         })
     }
-}
 
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
-/// What decides a request's decoded bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Key([u8; KEY]);
-
-impl Key {
-    fn of(file: &FileId, request: &Request) -> Key {
-        let mut key = [0u8; KEY];
-        let decoding = request.options & (ZLIB | BCPACK);
-        let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
-        let words = [file.path_hash, file.size, file.time, request.offset];
-        for (i, w) in words.iter().enumerate() {
-            key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    #[cfg(test)]
+    fn synthetic(path: &str, file_size: u64, last_write_time: u64) -> Self {
+        Self {
+            lower_path: Arc::from(path.to_lowercase()),
+            file_size,
+            last_write_time,
         }
-        let small = [request.source_size, intermediate, request.destination_size, decoding as u32];
-        for (i, w) in small.iter().enumerate() {
-            key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        Key(key)
-    }
-
-    fn hash(&self) -> u64 {
-        fnv(&self.0)
     }
 }
 
-/// A request the store could serve or keep.
-pub(crate) struct Wanted<'a> {
-    key: Key,
-    file: &'a FileId,
+/// 256-bit BLAKE3 digest uniquely identifying a file-backed BCPack request.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct CacheKey([u8; 32]);
+
+impl CacheKey {
+    fn compute(file: &SourceFileTag, req: &RawRequest) -> Self {
+        let decode_bits = (req.options & (OPT_ZLIB | OPT_BCPACK_MASK)) as u32;
+        let inter_size = if (req.options & OPT_ZLIB) != 0 {
+            req.intermediate_size
+        } else {
+            0
+        };
+        let path_bytes = file.lower_path.as_bytes();
+
+        let mut state = blake3::Hasher::new();
+        state.update(&(path_bytes.len() as u64).to_le_bytes());
+        state.update(path_bytes);
+        state.update(&file.file_size.to_le_bytes());
+        state.update(&file.last_write_time.to_le_bytes());
+        state.update(&req.offset.to_le_bytes());
+        state.update(&req.source_size.to_le_bytes());
+        state.update(&inter_size.to_le_bytes());
+        state.update(&req.destination_size.to_le_bytes());
+        state.update(&decode_bits.to_le_bytes());
+        Self(*state.finalize().as_bytes())
+    }
+
+    /// 128-bit prefix used as the compact in-memory catalog key.
+    #[inline]
+    fn short_tag(&self) -> [u8; 16] {
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&self.0[..16]);
+        tag
+    }
 }
 
-/// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
-pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+/// Location and verification metadata of a payload frame inside `data.bin`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct SlotLoc {
+    data_offset: u64,
+    payload_len: u32,
+    payload_crc: u32,
+}
+
+impl SlotLoc {
+    #[inline]
+    fn frame_len(self) -> u64 {
+        (FRAME_HEADER_LEN as u64) + u64::from(self.payload_len)
+    }
+}
+
+/// Computes the 256-bit fingerprint of the cache format and active BCPack decoder.
+fn decoder_fingerprint() -> [u8; 32] {
+    let mut state = blake3::Hasher::new();
+    state.update(&CACHE_FORMAT_VERSION.to_le_bytes());
+    for artifact in pegasus_formats::bcpack::IDENTITY {
+        state.update(&(artifact.len() as u64).to_le_bytes());
+        state.update(artifact);
+    }
+    state.update(&[u8::from(pegasus_formats::bcpack::old_bc7_reading())]);
+    *state.finalize().as_bytes()
+}
+
+fn encode_file_header(role: u32, fingerprint: &[u8; 32]) -> [u8; FILE_HEADER_LEN] {
+    let mut hdr = [0u8; FILE_HEADER_LEN];
+    hdr[0..16].copy_from_slice(CACHE_FILE_MAGIC);
+    hdr[16..20].copy_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
+    hdr[20..24].copy_from_slice(&role.to_le_bytes());
+    hdr[24..56].copy_from_slice(fingerprint);
+    let crc = zlib_rs::crc32::crc32(0, &hdr[0..56]);
+    hdr[56..60].copy_from_slice(&crc.to_le_bytes());
+    // Bytes 60..64 remain zero-reserved.
+    hdr
+}
+
+fn encode_frame_header(
+    key: &CacheKey,
+    payload_len: u32,
+    payload_crc: u32,
+) -> [u8; FRAME_HEADER_LEN] {
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+    hdr[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[8..12].copy_from_slice(&payload_crc.to_le_bytes());
+    hdr[16..48].copy_from_slice(&key.0);
+
+    let mut crc = zlib_rs::crc32::crc32(0, &hdr[0..12]);
+    crc = zlib_rs::crc32::crc32(crc, &hdr[16..48]);
+    hdr[12..16].copy_from_slice(&crc.to_le_bytes());
+    hdr
+}
+
+fn encode_index_record(key: &CacheKey, slot: SlotLoc) -> [u8; INDEX_RECORD_LEN] {
+    let mut rec = [0u8; INDEX_RECORD_LEN];
+    rec[0..32].copy_from_slice(&key.0);
+    rec[32..40].copy_from_slice(&slot.data_offset.to_le_bytes());
+    rec[40..44].copy_from_slice(&slot.payload_len.to_le_bytes());
+    rec[44..48].copy_from_slice(&slot.payload_crc.to_le_bytes());
+    let crc = zlib_rs::crc32::crc32(0, &rec[0..48]);
+    rec[48..52].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+fn decode_index_record(raw: &[u8]) -> Option<(CacheKey, SlotLoc)> {
+    if raw.len() != INDEX_RECORD_LEN {
         return None;
     }
-    match STATE.load(Relaxed) {
-        LOADING | READY => {}
+    let stored_crc = u32::from_le_bytes(raw[48..52].try_into().ok()?);
+    if zlib_rs::crc32::crc32(0, &raw[0..48]) != stored_crc {
+        return None;
+    }
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&raw[0..32]);
+    let data_offset = u64::from_le_bytes(raw[32..40].try_into().ok()?);
+    let payload_len = u32::from_le_bytes(raw[40..44].try_into().ok()?);
+    let payload_crc = u32::from_le_bytes(raw[44..48].try_into().ok()?);
+    Some((
+        CacheKey(key_bytes),
+        SlotLoc {
+            data_offset,
+            payload_len,
+            payload_crc,
+        },
+    ))
+}
+
+fn read_exact_at(file: &host_fs::File, mut dst: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !dst.is_empty() {
+        let got = file.seek_read(dst, offset)?;
+        if got == 0 {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "truncated directstorage cache read",
+            ));
+        }
+        dst = &mut dst[got..];
+        offset += got as u64;
+    }
+    Ok(())
+}
+
+fn write_exact_at(file: &host_fs::File, mut src: &[u8], mut offset: u64) -> io::Result<()> {
+    while !src.is_empty() {
+        let put = file.seek_write(src, offset)?;
+        if put == 0 {
+            return Err(io::Error::new(
+                ErrorKind::WriteZero,
+                "zero-byte directstorage cache write",
+            ));
+        }
+        src = &src[put..];
+        offset += put as u64;
+    }
+    Ok(())
+}
+
+/// Summary reported after opening or resetting a persistent cache directory.
+struct MountSummary {
+    reset: bool,
+    reclaimed_bytes: u64,
+    corrupt_records: u64,
+    torn_index_bytes: u64,
+    unindexed_data_bytes: u64,
+}
+
+/// Writer-owned append handles for `data.bin` and `index.bin`.
+struct DiskJournal {
+    data_file: host_fs::File,
+    index_file: host_fs::File,
+    data_cursor: u64,
+    index_cursor: u64,
+    cap_bytes: u64,
+}
+
+impl DiskJournal {
+    fn mount(
+        dir: &Path,
+        cap_bytes: u64,
+        fingerprint: [u8; 32],
+    ) -> io::Result<(Self, HashMap<[u8; 16], SlotLoc>, MountSummary)> {
+        let open_rw = |filename: &str| {
+            let mut opts = host_fs::OpenOptions::new();
+            // Exclusive write ownership across processes while allowing in-process readers.
+            opts.read(true)
+                .write(true)
+                .create(true)
+                .share_mode(WIN_SHARE_READ)
+                .open(dir.join(filename))
+        };
+
+        let data_file = open_rw("data.bin")?;
+        let index_file = open_rw("index.bin")?;
+
+        let expect_data_hdr = encode_file_header(FILE_ROLE_DATA, &fingerprint);
+        let expect_index_hdr = encode_file_header(FILE_ROLE_INDEX, &fingerprint);
+
+        let header_matches = |file: &host_fs::File, expected: &[u8; FILE_HEADER_LEN]| -> bool {
+            let mut actual = [0u8; FILE_HEADER_LEN];
+            read_exact_at(file, &mut actual, 0).is_ok() && actual == *expected
+        };
+
+        if !header_matches(&data_file, &expect_data_hdr)
+            || !header_matches(&index_file, &expect_index_hdr)
+        {
+            let prev_bytes = data_file.metadata()?.len();
+            data_file.set_len(0)?;
+            index_file.set_len(0)?;
+            write_exact_at(&data_file, &expect_data_hdr, 0)?;
+            write_exact_at(&index_file, &expect_index_hdr, 0)?;
+
+            let header_len = FILE_HEADER_LEN as u64;
+            return Ok((
+                Self {
+                    data_file,
+                    index_file,
+                    data_cursor: header_len,
+                    index_cursor: header_len,
+                    cap_bytes,
+                },
+                HashMap::new(),
+                MountSummary {
+                    reset: true,
+                    reclaimed_bytes: prev_bytes,
+                    corrupt_records: 0,
+                    torn_index_bytes: 0,
+                    unindexed_data_bytes: 0,
+                },
+            ));
+        }
+
+        let header_len = FILE_HEADER_LEN as u64;
+        let data_len = data_file.metadata()?.len();
+        let index_len = index_file.metadata()?.len();
+        let usable_index_bytes = index_len.saturating_sub(header_len);
+        let record_count = (usable_index_bytes as usize) / INDEX_RECORD_LEN;
+
+        let mut raw_index = vec![0u8; record_count * INDEX_RECORD_LEN];
+        read_exact_at(&index_file, &mut raw_index, header_len)?;
+
+        let mut catalog = HashMap::with_capacity(record_count);
+        let mut valid_data_end = header_len;
+        let mut corrupt_records = 0u64;
+
+        for chunk in raw_index.chunks_exact(INDEX_RECORD_LEN) {
+            let Some((key, slot)) = decode_index_record(chunk) else {
+                corrupt_records += 1;
+                continue;
+            };
+            let Some(frame_end) = slot.data_offset.checked_add(slot.frame_len()) else {
+                corrupt_records += 1;
+                continue;
+            };
+            if slot.data_offset < header_len || frame_end > data_len {
+                corrupt_records += 1;
+                continue;
+            }
+            // Newer append overrides any earlier entry for the same key.
+            catalog.insert(key.short_tag(), slot);
+            valid_data_end = valid_data_end.max(frame_end);
+        }
+
+        let valid_index_end = header_len + (record_count * INDEX_RECORD_LEN) as u64;
+        let torn_index_bytes = index_len.saturating_sub(valid_index_end);
+        let unindexed_data_bytes = data_len.saturating_sub(valid_data_end);
+
+        if torn_index_bytes > 0 {
+            index_file.set_len(valid_index_end)?;
+        }
+        if unindexed_data_bytes > 0 {
+            data_file.set_len(valid_data_end)?;
+        }
+
+        Ok((
+            Self {
+                data_file,
+                index_file,
+                data_cursor: valid_data_end,
+                index_cursor: valid_index_end,
+                cap_bytes,
+            },
+            catalog,
+            MountSummary {
+                reset: false,
+                reclaimed_bytes: 0,
+                corrupt_records,
+                torn_index_bytes,
+                unindexed_data_bytes,
+            },
+        ))
+    }
+
+    /// Appends one data frame followed by its catalog record. Returns `Ok(None)`
+    /// if appending would exceed `cap_bytes`.
+    fn append_entry(&mut self, key: &CacheKey, payload: &[u8]) -> io::Result<Option<SlotLoc>> {
+        let Ok(payload_len) = u32::try_from(payload.len()) else {
+            return Ok(None);
+        };
+        let frame_len = (FRAME_HEADER_LEN as u64) + u64::from(payload_len);
+        if self.data_cursor.saturating_add(frame_len) > self.cap_bytes {
+            return Ok(None);
+        }
+
+        let payload_crc = zlib_rs::crc32::crc32(0, payload);
+        let slot = SlotLoc {
+            data_offset: self.data_cursor,
+            payload_len,
+            payload_crc,
+        };
+        let frame_hdr = encode_frame_header(key, payload_len, payload_crc);
+        let index_rec = encode_index_record(key, slot);
+
+        write_exact_at(&self.data_file, &frame_hdr, slot.data_offset)?;
+        write_exact_at(
+            &self.data_file,
+            payload,
+            slot.data_offset + (FRAME_HEADER_LEN as u64),
+        )?;
+        write_exact_at(&self.index_file, &index_rec, self.index_cursor)?;
+
+        self.data_cursor += frame_len;
+        self.index_cursor += INDEX_RECORD_LEN as u64;
+        Ok(Some(slot))
+    }
+}
+
+/// Verified decoded bytes read back from `data.bin`.
+pub(super) struct CachedPayload {
+    raw_frame: Vec<u8>,
+}
+
+impl CachedPayload {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.raw_frame[FRAME_HEADER_LEN..]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadFailure {
+    NoHandle,
+    Corrupt,
+}
+
+fn read_and_verify_frame(
+    reader: &host_fs::File,
+    expected_key: &CacheKey,
+    slot: SlotLoc,
+) -> Result<CachedPayload, ReadFailure> {
+    let total_len = usize::try_from(slot.frame_len()).map_err(|_| ReadFailure::Corrupt)?;
+    let mut raw_frame = vec![0u8; total_len];
+    if read_exact_at(reader, &mut raw_frame, slot.data_offset).is_err() {
+        return Err(ReadFailure::Corrupt);
+    }
+
+    if raw_frame[0..4] != FRAME_MAGIC {
+        return Err(ReadFailure::Corrupt);
+    }
+    let stored_len = u32::from_le_bytes(raw_frame[4..8].try_into().unwrap_or([0; 4]));
+    let stored_crc = u32::from_le_bytes(raw_frame[8..12].try_into().unwrap_or([0; 4]));
+    let stored_hdr_crc = u32::from_le_bytes(raw_frame[12..16].try_into().unwrap_or([0; 4]));
+
+    if stored_len != slot.payload_len || stored_crc != slot.payload_crc {
+        return Err(ReadFailure::Corrupt);
+    }
+    if raw_frame[16..48] != expected_key.0 {
+        return Err(ReadFailure::Corrupt);
+    }
+
+    let mut hdr_crc = zlib_rs::crc32::crc32(0, &raw_frame[0..12]);
+    hdr_crc = zlib_rs::crc32::crc32(hdr_crc, &raw_frame[16..48]);
+    if hdr_crc != stored_hdr_crc {
+        return Err(ReadFailure::Corrupt);
+    }
+
+    let payload = &raw_frame[FRAME_HEADER_LEN..];
+    if zlib_rs::crc32::crc32(0, payload) != slot.payload_crc {
+        return Err(ReadFailure::Corrupt);
+    }
+
+    Ok(CachedPayload { raw_frame })
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+struct CacheCounters {
+    hits: AtomicU64,
+    hit_bytes: AtomicU64,
+    misses: AtomicU64,
+    corrupt: AtomicU64,
+    skipped_memory: AtomicU64,
+    skipped_unready: AtomicU64,
+    skipped_untracked: AtomicU64,
+    stored: AtomicU64,
+    stored_bytes: AtomicU64,
+    duplicates: AtomicU64,
+    queue_dropped: AtomicU64,
+    cap_skipped: AtomicU64,
+    checked_hits: AtomicU64,
+    mismatches: AtomicU64,
+    live_entries: AtomicU64,
+    disk_bytes: AtomicU64,
+}
+
+impl CacheCounters {
+    const fn new() -> Self {
+        Self {
+            hits: AtomicU64::new(0),
+            hit_bytes: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            corrupt: AtomicU64::new(0),
+            skipped_memory: AtomicU64::new(0),
+            skipped_unready: AtomicU64::new(0),
+            skipped_untracked: AtomicU64::new(0),
+            stored: AtomicU64::new(0),
+            stored_bytes: AtomicU64::new(0),
+            duplicates: AtomicU64::new(0),
+            queue_dropped: AtomicU64::new(0),
+            cap_skipped: AtomicU64::new(0),
+            checked_hits: AtomicU64::new(0),
+            mismatches: AtomicU64::new(0),
+            live_entries: AtomicU64::new(0),
+            disk_bytes: AtomicU64::new(0),
+        }
+    }
+}
+
+struct PendingWrite {
+    digest: CacheKey,
+    ticket: WriteTicket,
+}
+
+struct CacheRuntime {
+    data_path: PathBuf,
+    cap_bytes: u64,
+    catalog: RwLock<HashMap<[u8; 16], SlotLoc>>,
+    pending: Mutex<VecDeque<PendingWrite>>,
+    wake_writer: Condvar,
+    writes_enabled: AtomicBool,
+    cap_reached: AtomicBool,
+    pending_bytes: AtomicU64,
+}
+
+static LIFECYCLE: AtomicU8 = AtomicU8::new(STATE_IDLE);
+static COUNTERS: CacheCounters = CacheCounters::new();
+static RUNTIME: OnceLock<CacheRuntime> = OnceLock::new();
+
+/// RAII token holding cloned decoded bytes reserved against the pending
+/// writer queue budget. Releases its byte reservation automatically on drop.
+pub(super) struct WriteTicket {
+    payload: Vec<u8>,
+    budget: &'static AtomicU64,
+}
+
+impl Drop for WriteTicket {
+    fn drop(&mut self) {
+        self.budget
+            .fetch_sub(self.payload.len() as u64, Ordering::Relaxed);
+    }
+}
+
+fn resolve_cap_bytes() -> u64 {
+    let gib = pegasus_core::env::var("PEGASUS_DSTORAGE_CACHE_GB")
+        .ok()
+        .and_then(|val| val.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CAP_GIB);
+    gib.saturating_mul(1u64 << 30)
+}
+
+/// Mounts the persistent DirectStorage decode cache in `dir` on a dedicated
+/// background thread. Safe to call at most once; subsequent calls are no-ops.
+pub(super) fn open(dir: PathBuf) {
+    let cap_bytes = resolve_cap_bytes();
+    let runtime = CacheRuntime {
+        data_path: dir.join("data.bin"),
+        cap_bytes,
+        catalog: RwLock::new(HashMap::new()),
+        pending: Mutex::new(VecDeque::new()),
+        wake_writer: Condvar::new(),
+        writes_enabled: AtomicBool::new(true),
+        cap_reached: AtomicBool::new(false),
+        pending_bytes: AtomicU64::new(0),
+    };
+    if RUNTIME.set(runtime).is_err() {
+        return;
+    }
+
+    LIFECYCLE.store(STATE_MOUNTING, Ordering::Release);
+    let spawned = std::thread::Builder::new()
+        .name(String::from("pegasus-ds-cache"))
+        .spawn(move || writer_thread_main(&dir));
+    if spawned.is_err() {
+        LIFECYCLE.store(STATE_DISABLED, Ordering::Release);
+    }
+}
+
+fn writer_thread_main(dir: &Path) {
+    let Some(rt) = RUNTIME.get() else {
+        return;
+    };
+    let fingerprint = decoder_fingerprint();
+    let (mut journal, catalog, summary) = match DiskJournal::mount(dir, rt.cap_bytes, fingerprint) {
+        Ok(mounted) => mounted,
+        Err(err) => {
+            LIFECYCLE.store(STATE_DISABLED, Ordering::Release);
+            tracing::warn!(
+                cache_dir = %dir.display(),
+                error = %err,
+                "pegasus dstorage cache unavailable; continuing without disk cache"
+            );
+            return;
+        }
+    };
+
+    let entry_count = catalog.len() as u64;
+    let disk_bytes = journal.data_cursor;
+    *rt.catalog
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = catalog;
+    COUNTERS.live_entries.store(entry_count, Ordering::Relaxed);
+    COUNTERS.disk_bytes.store(disk_bytes, Ordering::Relaxed);
+
+    if summary.reset {
+        tracing::info!(
+            cache_dir = %dir.display(),
+            reclaimed_mb = summary.reclaimed_bytes >> 20,
+            cap_gb = rt.cap_bytes >> 30,
+            "pegasus dstorage cache initialized fresh (format/decoder updated or empty)"
+        );
+    } else {
+        tracing::info!(
+            cache_dir = %dir.display(),
+            entries = entry_count,
+            size_mb = disk_bytes >> 20,
+            cap_gb = rt.cap_bytes >> 30,
+            corrupt_records = summary.corrupt_records,
+            torn_index_bytes = summary.torn_index_bytes,
+            unindexed_data_bytes = summary.unindexed_data_bytes,
+            "pegasus dstorage cache mounted"
+        );
+    }
+
+    LIFECYCLE.store(STATE_ACTIVE, Ordering::Release);
+
+    loop {
+        let item = {
+            let mut q = rt
+                .pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if let Some(next) = q.pop_front() {
+                    break next;
+                }
+                q = rt
+                    .wake_writer
+                    .wait(q)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+        };
+
+        let tag = item.digest.short_tag();
+        let already_present = rt
+            .catalog
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&tag);
+        if already_present {
+            COUNTERS.duplicates.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        match journal.append_entry(&item.digest, &item.ticket.payload) {
+            Ok(Some(slot)) => {
+                let total_entries = {
+                    let mut cat = rt
+                        .catalog
+                        .write()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    cat.insert(tag, slot);
+                    cat.len() as u64
+                };
+                COUNTERS.stored.fetch_add(1, Ordering::Relaxed);
+                COUNTERS
+                    .stored_bytes
+                    .fetch_add(u64::from(slot.payload_len), Ordering::Relaxed);
+                COUNTERS
+                    .live_entries
+                    .store(total_entries, Ordering::Relaxed);
+                COUNTERS
+                    .disk_bytes
+                    .store(journal.data_cursor, Ordering::Relaxed);
+            }
+            Ok(None) => {
+                if !rt.cap_reached.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(
+                        cap_gb = rt.cap_bytes >> 30,
+                        "pegasus dstorage cache reached capacity cap (PEGASUS_DSTORAGE_CACHE_GB)"
+                    );
+                }
+                COUNTERS.cap_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                rt.writes_enabled.store(false, Ordering::Relaxed);
+                tracing::warn!(
+                    error = %err,
+                    "pegasus dstorage cache write failed; disabling further writes for this session"
+                );
+                let mut q = rt
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                q.clear();
+            }
+        }
+    }
+}
+
+/// Active cache lookup handle for an eligible file-backed BCPack request.
+pub(super) struct CacheLookup<'a> {
+    digest: CacheKey,
+    file: &'a SourceFileTag,
+}
+
+/// Checks whether `req` is eligible for cache lookup or insertion.
+pub(super) fn probe<'a>(
+    req: &RawRequest,
+    file: Option<&'a SourceFileTag>,
+) -> Option<CacheLookup<'a>> {
+    if (req.options & OPT_BCPACK_MASK) == 0 {
+        return None;
+    }
+    match LIFECYCLE.load(Ordering::Acquire) {
+        STATE_MOUNTING | STATE_ACTIVE => {}
         _ => return None,
     }
-    if request.options & MEMORY_SOURCE != 0 {
-        MEMORY.fetch_add(1, Relaxed);
+    if (req.options & OPT_SRC_MEMORY) != 0 {
+        COUNTERS.skipped_memory.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let Some(file) = file else {
-        UNKNOWN_FILE.fetch_add(1, Relaxed);
+    let Some(fp) = file else {
+        COUNTERS.skipped_untracked.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    Some(Wanted {
-        key: Key::of(file, request),
-        file,
+    Some(CacheLookup {
+        digest: CacheKey::compute(fp, req),
+        file: fp,
     })
 }
 
-/// A stored result read back: the data record, the decoded bytes at its end.
-pub(crate) struct Stored {
-    record: Vec<u8>,
-    start: usize,
-}
-
-impl Stored {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..]
-    }
-}
-
-/// Why a stored result was not served: this thread has no handle on the
-/// data file, or the record did not check (dropped from the index).
-enum Unread {
-    NoReader,
-    Bad,
-}
-
-/// Decoded bytes held for the writer; their room in its queue is given
-/// back when they are dropped.
-pub(crate) struct Kept(Vec<u8>);
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        PENDING.fetch_sub(self.0.len() as u64, Relaxed);
-    }
-}
-
-impl Wanted<'_> {
-    /// The stored result, checked, if there is one.
-    pub(crate) fn get(&self) -> Option<Stored> {
-        if STATE.load(Relaxed) != READY {
-            UNREADY.fetch_add(1, Relaxed);
+impl CacheLookup<'_> {
+    /// Attempts to read and verify a cached decoded payload from disk.
+    pub(super) fn fetch(&self) -> Option<CachedPayload> {
+        if LIFECYCLE.load(Ordering::Acquire) != STATE_ACTIVE {
+            COUNTERS.skipped_unready.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let store = STORE.get()?;
-        let hash = self.key.hash();
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&hash).copied() else {
-            MISSES.fetch_add(1, Relaxed);
+        let rt = RUNTIME.get()?;
+        let tag = self.digest.short_tag();
+        let slot = {
+            let cat = rt
+                .catalog
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            cat.get(&tag).copied()
+        };
+        let Some(slot) = slot else {
+            COUNTERS.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        match self.read(store, loc) {
-            Ok(stored) => {
-                HITS.fetch_add(1, Relaxed);
-                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
-                Some(stored)
+
+        match self.read_via_thread_handle(rt, slot) {
+            Ok(payload) => {
+                COUNTERS.hits.fetch_add(1, Ordering::Relaxed);
+                COUNTERS
+                    .hit_bytes
+                    .fetch_add(u64::from(slot.payload_len), Ordering::Relaxed);
+                Some(payload)
             }
-            Err(Unread::NoReader) => {
-                UNREADY.fetch_add(1, Relaxed);
+            Err(ReadFailure::NoHandle) => {
+                COUNTERS.skipped_unready.fetch_add(1, Ordering::Relaxed);
                 None
             }
-            Err(Unread::Bad) => {
-                BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-                if index.get(&hash) == Some(&loc) {
-                    index.remove(&hash);
+            Err(ReadFailure::Corrupt) => {
+                COUNTERS.corrupt.fetch_add(1, Ordering::Relaxed);
+                let mut cat = rt
+                    .catalog
+                    .write()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if cat.get(&tag) == Some(&slot) {
+                    cat.remove(&tag);
                 }
                 None
             }
         }
     }
 
-    /// Reads and checks the record at `loc`, through this thread's own
-    /// handle on the data file.
-    fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+    fn read_via_thread_handle(
+        &self,
+        rt: &CacheRuntime,
+        slot: SlotLoc,
+    ) -> Result<CachedPayload, ReadFailure> {
         thread_local! {
-            static READER: std::cell::OnceCell<Option<std::fs::File>> = const { std::cell::OnceCell::new() };
+            static THREAD_READER: OnceCell<Option<host_fs::File>> = const { OnceCell::new() };
         }
-        let mut record = vec![0u8; loc.record_len() as usize];
-        let read = READER.with(|reader| {
-            let file = reader.get_or_init(|| {
-                OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .open(&store.data)
+        THREAD_READER.with(|cell| {
+            let handle = cell.get_or_init(|| {
+                let mut opts = host_fs::OpenOptions::new();
+                opts.read(true)
+                    .share_mode(WIN_SHARE_READ | WIN_SHARE_WRITE)
+                    .open(&rt.data_path)
                     .ok()
             });
-            file.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
-        });
-        let Some(read) = read else {
-            return Err(Unread::NoReader);
+            let Some(file) = handle.as_ref() else {
+                return Err(ReadFailure::NoHandle);
+            };
+            read_and_verify_frame(file, &self.digest, slot)
+        })
+    }
+
+    /// Clones decoded `payload` for asynchronous persistence if the writer
+    /// queue has sufficient remaining byte budget.
+    pub(super) fn reserve_write(&self, payload: &[u8]) -> Option<WriteTicket> {
+        let rt = RUNTIME.get()?;
+        if !rt.writes_enabled.load(Ordering::Relaxed)
+            || LIFECYCLE.load(Ordering::Acquire) == STATE_DISABLED
+        {
+            return None;
+        }
+        if rt.cap_reached.load(Ordering::Relaxed) {
+            COUNTERS.cap_skipped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let len = payload.len() as u64;
+        let reserved = rt
+            .pending_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = cur.checked_add(len)?;
+                (next <= MAX_PENDING_BYTES).then_some(next)
+            });
+        if reserved.is_err() {
+            COUNTERS.queue_dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(WriteTicket {
+            payload: payload.to_vec(),
+            budget: &rt.pending_bytes,
+        })
+    }
+
+    /// Submits a previously reserved [`WriteTicket`] to the writer thread.
+    pub(super) fn enqueue_write(self, ticket: WriteTicket) {
+        let Some(rt) = RUNTIME.get() else {
+            return;
         };
-        let start = RECORD_HEAD + loc.path_len as usize;
-        let ok = read
-            && record[..4] == RECORD_MAGIC.to_le_bytes()
-            && record[4..8] == loc.path_len.to_le_bytes()
-            && record[8..RECORD_HEAD] == self.key.0
-            && record[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &record[start..]) == loc.crc;
-        if ok { Ok(Stored { record, start }) } else { Err(Unread::Bad) }
+        {
+            let mut q = rt
+                .pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            q.push_back(PendingWrite {
+                digest: self.digest,
+                ticket,
+            });
+        }
+        rt.wake_writer.notify_one();
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
-    pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Relaxed) || STATE.load(Relaxed) == FAILED {
-            return None;
-        }
-        if FULL.load(Relaxed) {
-            OVER_CAP.fetch_add(1, Relaxed);
-            return None;
-        }
-        let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
-            PENDING.fetch_sub(n, Relaxed);
-            DROPPED.fetch_add(1, Relaxed);
-            return None;
-        }
-        Some(Kept(bytes.to_vec()))
-    }
-
-    /// Hands a request's decoded bytes (its decode and destination done) to
-    /// the writer.
-    pub(crate) fn put(self, bytes: Kept) {
-        let Some(store) = STORE.get() else { return };
-        let entry = Entry {
-            key: self.key,
-            path: self.file.path.clone(),
-            bytes,
-        };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
-        store.wake.notify_one();
-    }
-
-    /// The check's result: the stored bytes against a decode of the same
-    /// request (`None`: the decode failed). The first mismatches are said.
-    pub(crate) fn checked(&self, request: &Request, stored: &[u8], decoded: Option<&[u8]>) {
-        CHECKED.fetch_add(1, Relaxed);
-        if decoded == Some(stored) {
+    /// Compares a cached payload against a fresh decode when cache checking is enabled.
+    pub(super) fn verify_against_decode(
+        &self,
+        req: &RawRequest,
+        cached: &[u8],
+        fresh: Option<&[u8]>,
+    ) {
+        COUNTERS.checked_hits.fetch_add(1, Ordering::Relaxed);
+        if fresh == Some(cached) {
             return;
         }
-        let n = DIFFERENT.fetch_add(1, Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            let first = decoded.map(|d| d.iter().zip(stored).position(|(a, b)| a != b));
+        let count = COUNTERS.mismatches.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 8 || count.is_power_of_two() {
+            let first_diff = fresh.map(|d| d.iter().zip(cached).position(|(a, b)| a != b));
             tracing::warn!(
-                mismatches = n,
-                path = &*self.file.path,
-                offset = request.offset,
-                source_size = request.source_size,
-                destination_size = request.destination_size,
-                options = format_args!("{:#x}", request.options),
-                stored = stored.len(),
-                decoded = ?decoded.map(<[u8]>::len),
-                first_difference = ?first,
-                "dstorage store: a stored result differs from its decode"
+                mismatch_count = count,
+                path = &*self.file.lower_path,
+                offset = req.offset,
+                source_size = req.source_size,
+                destination_size = req.destination_size,
+                options = format_args!("{:#x}", req.options),
+                cached_len = cached.len(),
+                fresh_len = ?fresh.map(<[u8]>::len),
+                first_diff = ?first_diff,
+                "pegasus dstorage cache verification mismatch"
             );
         }
     }
 }
 
-/// The store's line of the diagnostics report.
+/// Emits the cache's diagnostic summary line alongside DirectStorage telemetry.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    let take = |a: &AtomicU64| a.swap(0, Relaxed);
-    let state = match STATE.load(Relaxed) {
-        OFF => "off",
-        LOADING => "being read",
-        READY if FULL.load(Relaxed) => "full",
-        READY if !WRITING.load(Relaxed) => "on, not writing",
-        READY => "on",
-        _ => "failed",
+pub(super) fn emit_report() {
+    let drain = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+    let mb = |bytes: u64| (bytes as f64) / 1_000_000.0;
+
+    let status = match LIFECYCLE.load(Ordering::Acquire) {
+        STATE_IDLE => "idle",
+        STATE_MOUNTING => "mounting",
+        STATE_ACTIVE => match RUNTIME.get() {
+            Some(rt) if rt.cap_reached.load(Ordering::Relaxed) => "active (full)",
+            Some(rt) if !rt.writes_enabled.load(Ordering::Relaxed) => "active (read-only)",
+            _ => "active",
+        },
+        _ => "disabled",
     };
-    let mb = |b: u64| b as f64 / 1e6;
+
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
-         not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB; checked {}, different {}",
-        take(&HITS),
-        mb(take(&HIT_BYTES)),
-        take(&MISSES),
-        take(&BAD),
-        take(&MEMORY),
-        take(&UNREADY),
-        take(&UNKNOWN_FILE),
-        take(&STORED),
-        mb(take(&STORED_BYTES)),
-        take(&DUPLICATES),
-        take(&DROPPED),
-        take(&OVER_CAP),
-        ENTRIES.load(Relaxed),
-        DATA_END.load(Relaxed) as f64 / 1e9,
-        take(&CHECKED),
-        take(&DIFFERENT),
+        "pegasus dstorage cache [{status}]: hits={} ({:.1} MB) misses={} corrupt={} | skipped mem={} unready={} untracked={} | stored={} ({:.1} MB) dup={} q_drop={} cap_skip={} | disk={} entries ({:.2} GB) | checked={} diff={}",
+        drain(&COUNTERS.hits),
+        mb(drain(&COUNTERS.hit_bytes)),
+        drain(&COUNTERS.misses),
+        drain(&COUNTERS.corrupt),
+        drain(&COUNTERS.skipped_memory),
+        drain(&COUNTERS.skipped_unready),
+        drain(&COUNTERS.skipped_untracked),
+        drain(&COUNTERS.stored),
+        mb(drain(&COUNTERS.stored_bytes)),
+        drain(&COUNTERS.duplicates),
+        drain(&COUNTERS.queue_dropped),
+        drain(&COUNTERS.cap_skipped),
+        COUNTERS.live_entries.load(Ordering::Relaxed),
+        (COUNTERS.disk_bytes.load(Ordering::Relaxed) as f64) / 1_000_000_000.0,
+        drain(&COUNTERS.checked_hits),
+        drain(&COUNTERS.mismatches),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_dir(label: &str) -> PathBuf {
+        let stamp_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let folder_name = format!("pegasus_ds_cache_{label}_{}_{stamp_ns}", std::process::id());
+        let dir = std::env::temp_dir().join(folder_name);
+        host_fs::create_dir_all(&dir).expect("create temp cache dir");
+        dir
+    }
+
+    fn sample_req(options: u64, offset: u64, src: u32, inter: u32, dst: u32) -> RawRequest {
+        let dst_ptr = std::ptr::null_mut();
+        let src_ptr = std::ptr::null();
+        RawRequest {
+            options,
+            destination: dst_ptr,
+            page_offset: 0,
+            destination_size: dst,
+            source: src_ptr,
+            offset,
+            source_size: src,
+            intermediate_size: inter,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn cache_key_tracks_all_decoding_inputs_and_ignores_unrelated_fields() {
+        let fp_a = SourceFileTag::synthetic("G:\\Data\\TexA.rpf", 10_000, 123_456);
+        let fp_case = SourceFileTag::synthetic("g:\\data\\texa.rpf", 10_000, 123_456);
+        let fp_mtime = SourceFileTag::synthetic("G:\\Data\\TexA.rpf", 10_000, 999_999);
+
+        let base = sample_req(OPT_ZLIB | (7 << 1), 4096, 512, 1024, 4096);
+        let key_base = CacheKey::compute(&fp_a, &base);
+        assert_eq!(key_base, CacheKey::compute(&fp_case, &base));
+        assert_ne!(key_base, CacheKey::compute(&fp_mtime, &base));
+
+        // Different tag does not alter the decoded output key.
+        let diff_tag = RawRequest {
+            tag: 0xDEAD,
+            ..base
+        };
+        assert_eq!(key_base, CacheKey::compute(&fp_a, &diff_tag));
+
+        // Different offset, intermediate size (when zlib on), or BC format changes key.
+        assert_ne!(
+            key_base,
+            CacheKey::compute(
+                &fp_a,
+                &RawRequest {
+                    offset: 8192,
+                    ..base
+                }
+            )
+        );
+        assert_ne!(
+            key_base,
+            CacheKey::compute(
+                &fp_a,
+                &RawRequest {
+                    intermediate_size: 2048,
+                    ..base
+                }
+            )
+        );
+        assert_ne!(
+            key_base,
+            CacheKey::compute(
+                &fp_a,
+                &RawRequest {
+                    options: OPT_ZLIB | (3 << 1),
+                    ..base
+                }
+            )
+        );
+
+        // When zlib is off, intermediate_size is ignored.
+        let bc_only_1 = sample_req(7 << 1, 4096, 512, 111, 4096);
+        let bc_only_2 = sample_req(7 << 1, 4096, 512, 222, 4096);
+        assert_eq!(
+            CacheKey::compute(&fp_a, &bc_only_1),
+            CacheKey::compute(&fp_a, &bc_only_2)
+        );
+    }
+
+    #[test]
+    fn disk_journal_roundtrips_recovers_torn_tails_and_detects_corruption() {
+        let dir = temp_cache_dir("roundtrip");
+        let fp_hash = [0x5Au8; 32];
+        let file_fp = SourceFileTag::synthetic("G:\\tex.rpf", 65536, 42);
+        let req1 = sample_req(7 << 1, 0, 128, 0, 256);
+        let req2 = sample_req(7 << 1, 128, 128, 0, 512);
+        let key1 = CacheKey::compute(&file_fp, &req1);
+        let key2 = CacheKey::compute(&file_fp, &req2);
+        let payload1: Vec<u8> = (0u8..=255).collect();
+        let payload2: Vec<u8> = (0..512).map(|i| ((i * 13) & 0xFF) as u8).collect();
+
+        // Mount fresh, append two entries, and verify frame reads.
+        let (slot1, slot2) = {
+            let (mut journal, catalog, summary) =
+                DiskJournal::mount(&dir, 64 << 20, fp_hash).expect("initial mount");
+            assert!(summary.reset);
+            assert!(catalog.is_empty());
+
+            let s1 = journal
+                .append_entry(&key1, &payload1)
+                .expect("append 1")
+                .expect("fits cap");
+            let s2 = journal
+                .append_entry(&key2, &payload2)
+                .expect("append 2")
+                .expect("fits cap");
+
+            let mut reader_opts = host_fs::OpenOptions::new();
+            let reader = reader_opts
+                .read(true)
+                .share_mode(WIN_SHARE_READ | WIN_SHARE_WRITE)
+                .open(dir.join("data.bin"))
+                .expect("open reader");
+            assert_eq!(
+                read_and_verify_frame(&reader, &key1, s1)
+                    .expect("read 1")
+                    .as_slice(),
+                &payload1[..]
+            );
+            assert_eq!(
+                read_and_verify_frame(&reader, &key2, s2)
+                    .expect("read 2")
+                    .as_slice(),
+                &payload2[..]
+            );
+            // Wrong key against valid slot must fail verification.
+            assert_eq!(
+                read_and_verify_frame(&reader, &key2, s1).err(),
+                Some(ReadFailure::Corrupt)
+            );
+            (s1, s2)
+        };
+
+        // Append torn trailing bytes to both files to simulate mid-write crash.
+        {
+            let mut rw_opts = host_fs::OpenOptions::new();
+            rw_opts.read(true).write(true);
+            let data_f = rw_opts.open(dir.join("data.bin")).expect("reopen data");
+            let data_len = data_f.metadata().unwrap().len();
+            write_exact_at(&data_f, &[0xCC; 37], data_len).unwrap();
+
+            let idx_f = rw_opts.open(dir.join("index.bin")).expect("reopen index");
+            let idx_len = idx_f.metadata().unwrap().len();
+            write_exact_at(&idx_f, &[0xDD; 19], idx_len).unwrap();
+        }
+
+        // Remount should recover both valid entries and trim both torn tails.
+        {
+            let (_journal, catalog, summary) =
+                DiskJournal::mount(&dir, 64 << 20, fp_hash).expect("remount");
+            assert!(!summary.reset);
+            assert_eq!(summary.corrupt_records, 0);
+            assert_eq!(summary.torn_index_bytes, 19);
+            assert_eq!(summary.unindexed_data_bytes, 37);
+            assert_eq!(catalog.get(&key1.short_tag()), Some(&slot1));
+            assert_eq!(catalog.get(&key2.short_tag()), Some(&slot2));
+        }
+
+        // Flip a byte inside payload1 on disk and confirm CRC catches it.
+        {
+            let mut rw_opts = host_fs::OpenOptions::new();
+            let data_f = rw_opts
+                .read(true)
+                .write(true)
+                .open(dir.join("data.bin"))
+                .expect("corrupt data");
+            let corrupt_pos = slot1.data_offset + (FRAME_HEADER_LEN as u64) + 10;
+            write_exact_at(&data_f, &[payload1[10] ^ 0xFF], corrupt_pos).unwrap();
+            assert_eq!(
+                read_and_verify_frame(&data_f, &key1, slot1).err(),
+                Some(ReadFailure::Corrupt)
+            );
+        }
+
+        // Remounting with a different decoder fingerprint resets cleanly.
+        {
+            let (_journal, catalog, summary) =
+                DiskJournal::mount(&dir, 64 << 20, [0xA5u8; 32]).expect("fingerprint bump");
+            assert!(summary.reset);
+            assert!(summary.reclaimed_bytes > FILE_HEADER_LEN as u64);
+            assert!(catalog.is_empty());
+        }
+
+        let _ = host_fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_journal_enforces_capacity_cap() {
+        let dir = temp_cache_dir("cap");
+        let fp_hash = [0x11u8; 32];
+        let file_fp = SourceFileTag::synthetic("G:\\cap.rpf", 1024, 1);
+        let k1 = CacheKey::compute(&file_fp, &sample_req(7 << 1, 0, 16, 0, 64));
+        let k2 = CacheKey::compute(&file_fp, &sample_req(7 << 1, 16, 16, 0, 64));
+
+        // Exact cap for header (64) + one frame (48 + 64 = 112) = 176 bytes.
+        let cap = (FILE_HEADER_LEN + FRAME_HEADER_LEN + 64) as u64;
+        let (mut journal, _, _) = DiskJournal::mount(&dir, cap, fp_hash).expect("mount");
+        assert!(journal.append_entry(&k1, &[1u8; 64]).unwrap().is_some());
+        assert!(journal.append_entry(&k2, &[2u8; 64]).unwrap().is_none());
+
+        drop(journal);
+        let _ = host_fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_ticket_releases_pending_budget_on_drop() {
+        static TEST_BUDGET: AtomicU64 = AtomicU64::new(0);
+        TEST_BUDGET.store(0, Ordering::Relaxed);
+        {
+            TEST_BUDGET.fetch_add(128, Ordering::Relaxed);
+            let _ticket = WriteTicket {
+                payload: vec![0u8; 128],
+                budget: &TEST_BUDGET,
+            };
+            assert_eq!(TEST_BUDGET.load(Ordering::Relaxed), 128);
+        }
+        assert_eq!(TEST_BUDGET.load(Ordering::Relaxed), 0);
+    }
 }

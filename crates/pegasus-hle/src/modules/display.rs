@@ -71,14 +71,17 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
         tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
         return 1;
     }
-    tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
+    tracing::debug!(preference, "display HDR disabled; presenting SDR");
     2
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
 /// exists here, and the console's are online services.
 extern "system" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char) -> HRESULT {
-    tracing::debug!(uri = text(uri).unwrap_or_default(), "URI: not launched");
+    tracing::debug!(
+        uri = text(uri).unwrap_or_default(),
+        "shell URI launch ignored offline"
+    );
     NOT_SUPPORTED
 }
 
@@ -138,7 +141,7 @@ fn last_error() -> HRESULT {
 // row pitch, bytes) on request, e.g. `pegasus_gpu::last_frame() ->
 // Option<Frame>`, copied from the back buffer after `PresentX`.
 extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
+    tracing::debug!("capture screenshot unsupported");
     NOT_SUPPORTED
 }
 

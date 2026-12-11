@@ -1,7 +1,6 @@
-//! The console GPU's ray-tracing node test, `image_bvh_intersect_ray` and
-//! `image_bvh64_intersect_ray`: the node formats, the descriptor's bits, and
-//! what the instruction returns for one ray and one node. The emitter
-//! lowers the instruction (`emit/intersect.rs`).
+//! RDNA2 hardware ray-BVH intersection ABI (`image_bvh_intersect_ray` and
+//! `image_bvh64_intersect_ray`): node encodings, descriptor control bits, and
+//! per-ray return layouts lowered to DXIL in `emit/intersect.rs`.
 //!
 //! The instruction tests one ray against one 64-byte node of a bounding
 //! volume hierarchy and returns four dwords. Traversal (the stack, instance
@@ -60,11 +59,9 @@
 //! driver for this GPU family (box test and sorting network as there; the
 //! triangle test is the watertight one it uses, Woop, Benthin and Wald,
 //! JCGT 2013), and agree with what the title's own structure
-//! builder writes and its trace programs read. Not known from either: how
-//! the console rounds, which of two boxes entered at the same distance it
-//! returns first, and what it returns for a ray exactly through an edge
-//! (the lowering: a hit in both triangles of the edge) or for kinds 6 and 7
-//! (the lowering: a triangle miss; the title's programs do not read it).
+//! builder writes and its trace programs read. Remaining hardware-undefined edge
+//! cases are normalized by our emitter: rays grazing a shared triangle edge report
+//! hits on both adjacent triangles, while node kinds 6 and 7 return a triangle miss.
 
 /// The result dword for a box the ray misses, or a child that is not there.
 pub const NONE: u32 = 0xffff_ffff;

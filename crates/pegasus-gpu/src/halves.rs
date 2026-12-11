@@ -1,189 +1,333 @@
-//! Buffer views a translated program moves 16-bit halves through as
-//! unsigned integers (`pegasus_shader::emit::HostShader::half_views`).
-//! The translation reads and writes such a view
-//! through an unsigned handle, which an unsigned 16-bit view (the title's
-//! `R16G16B16A16_UINT` and `R16_UINT` buffers) carries as it is. A 16-bit
-//! float or signed buffer view at such a place is shown to the program as
-//! the unsigned format of the same layout ([`twin`], made in a single slot
-//! of the stage's list by `crate::draw`, `table_lists`); the title's own
-//! slot keeps the title's format for the programs that read it as floats.
+//! 16-bit typed buffer view reinterpretation for shaders that move 16-bit
+//! lanes through unsigned integer handles.
+//!
+//! When the shader translator lowers 16-bit half-float or signed-int buffer
+//! accesses onto unsigned integer handles (`HostShader::half_views`), native
+//! `R16*_UINT` views already transport raw bit patterns without conversion.
+//! Typed `R16*_FLOAT` and `R16*_SINT` buffer views require a transient
+//! unsigned-integer twin view of identical lane geometry so reads/writes carry
+//! bit patterns faithfully while preserving the title's original descriptor for
+//! standard floating-point consumers.
 
+use std::sync::Once;
 #[cfg(feature = "diagnostics")]
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::descriptor::View;
 
-/// D3D12's buffer dimension, in a view description's second word (shader
-/// resource and unordered access alike) and in a resource description's
-/// first.
-const BUFFER: u32 = 1;
+/// `D3D12_SRV_DIMENSION_BUFFER` / `D3D12_UAV_DIMENSION_BUFFER` / `D3D12_RESOURCE_DIMENSION_BUFFER`.
+const DIM_BUFFER: u32 = 1;
 
-/// The format of `view` if it is a typed buffer view.
-fn buffer_format(view: &View) -> Option<u32> {
-    match view {
-        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] == BUFFER => {
-            Some(desc[0])
+/// DXGI 16-bit format constants relevant to raw-lane integer transport.
+mod dxgi16 {
+    pub const R16G16B16A16_FLOAT: u32 = 10;
+    pub const R16G16B16A16_UINT: u32 = 12;
+    pub const R16G16B16A16_SINT: u32 = 14;
+
+    pub const R16G16_FLOAT: u32 = 34;
+    pub const R16G16_UINT: u32 = 36;
+    pub const R16G16_SINT: u32 = 38;
+
+    pub const R16_FLOAT: u32 = 54;
+    pub const R16_UINT: u32 = 57;
+    pub const R16_SINT: u32 = 59;
+}
+
+/// Classification of a typed buffer view's DXGI format for 16-bit integer lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HalfViewKind {
+    /// Already an unsigned 16-bit integer format; usable without a twin.
+    NativeUnsigned,
+    /// 16-bit float or signed format with a bit-compatible unsigned twin format.
+    NeedsUnsignedTwin(u32),
+    /// Format cannot be transparently aliased onto a 16-bit unsigned lane view.
+    Incompatible,
+}
+
+#[inline]
+const fn classify_format(dxgi_fmt: u32) -> HalfViewKind {
+    match dxgi_fmt {
+        dxgi16::R16G16B16A16_UINT | dxgi16::R16G16_UINT | dxgi16::R16_UINT => {
+            HalfViewKind::NativeUnsigned
         }
-        View::Placed(_, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => Some(desc[0]),
-        _ => None,
-    }
-    .filter(|&f| f != 0)
-}
-
-/// The unsigned integer format with the layout of a 16-bit float or signed
-/// integer format of one, two or four channels.
-fn unsigned_twin(format: u32) -> Option<u32> {
-    match format {
-        // R16G16B16A16_FLOAT and _SINT: R16G16B16A16_UINT.
-        10 | 14 => Some(12),
-        // R16G16_FLOAT and _SINT: R16G16_UINT.
-        34 | 38 => Some(36),
-        // R16_FLOAT and _SINT: R16_UINT.
-        54 | 59 => Some(57),
-        _ => None,
+        dxgi16::R16G16B16A16_FLOAT | dxgi16::R16G16B16A16_SINT => {
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16G16B16A16_UINT)
+        }
+        dxgi16::R16G16_FLOAT | dxgi16::R16G16_SINT => {
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16G16_UINT)
+        }
+        dxgi16::R16_FLOAT | dxgi16::R16_SINT => HalfViewKind::NeedsUnsignedTwin(dxgi16::R16_UINT),
+        _ => HalfViewKind::Incompatible,
     }
 }
 
-/// The 16-bit unsigned formats, which carry the integers as they are.
-const UNSIGNED: [u32; 3] = [12, 36, 57];
-
-/// `view` as a program that moves halves through it is shown it: a buffer
-/// view in a 16-bit float or signed format, in the unsigned format of the
-/// same layout (the same elements, every 16-bit pattern read and stored as
-/// it is). `None` for every other view.
-pub(crate) fn twin(view: &View) -> Option<View> {
-    let unsigned = unsigned_twin(buffer_format(view)?)?;
-    let mut view = view.clone();
-    match &mut view {
-        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) => desc[0] = unsigned,
-        View::Placed(_, _, desc) => desc[0] = unsigned,
+/// Returns the non-zero DXGI format of `view` when it describes a typed buffer view.
+#[inline]
+fn typed_buffer_dxgi(view: &View) -> Option<u32> {
+    let raw_fmt = match view {
+        View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words))
+            if words[1] == DIM_BUFFER =>
+        {
+            words[0]
+        }
+        View::Placed(_, res_words, view_words)
+            if res_words[0] == DIM_BUFFER && view_words[1] == DIM_BUFFER =>
+        {
+            view_words[0]
+        }
         _ => return None,
-    }
-    Some(view)
+    };
+    (raw_fmt != 0).then_some(raw_fmt)
 }
 
-/// What a half place's view is, counted by [`looked`]: a 16-bit unsigned
-/// view (used as it is), a view with an unsigned twin, or another view
-/// (none at the place, or not a typed buffer view, or of another format:
-/// the integers move unconverted, where the console would convert them).
-pub(crate) fn looked(view: Option<&View>) -> Option<View> {
-    add(N::Looked, 1);
-    let format = view.and_then(buffer_format);
-    #[cfg(feature = "diagnostics")]
-    FORMATS[format.map_or(0, |f| f.min(255)) as usize].fetch_add(1, Relaxed);
-    match format {
-        Some(f) if UNSIGNED.contains(&f) => None,
-        Some(f) => {
-            let twin = view.and_then(twin);
-            if twin.is_none() {
-                add(N::Unhandled, 1);
-                once(f);
-            }
-            twin
+/// Clones `view` with its descriptor format field replaced by `replacement_fmt`.
+fn clone_with_format(view: &View, replacement_fmt: u32) -> Option<View> {
+    let mut cloned = view.clone();
+    match &mut cloned {
+        View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words)) => {
+            words[0] = replacement_fmt;
+            Some(cloned)
         }
-        None => {
-            if view.is_some() {
-                add(N::Unhandled, 1);
-                once(0);
+        View::Placed(_, _, view_words) => {
+            view_words[0] = replacement_fmt;
+            Some(cloned)
+        }
+        _ => None,
+    }
+}
+
+/// Produces an unsigned 16-bit integer twin of `view` when `view` is a typed
+/// 16-bit float or signed-integer buffer view; returns `None` otherwise.
+pub(crate) fn twin(src_view: &View) -> Option<View> {
+    let fmt = typed_buffer_dxgi(src_view)?;
+    match classify_format(fmt) {
+        HalfViewKind::NeedsUnsignedTwin(uint_fmt) => clone_with_format(src_view, uint_fmt),
+        HalfViewKind::NativeUnsigned | HalfViewKind::Incompatible => None,
+    }
+}
+
+/// Inspects the descriptor at a shader half-view binding site, returning a
+/// synthesized unsigned twin if required and updating telemetry.
+pub(crate) fn looked(slot_view: Option<&View>) -> Option<View> {
+    bump_counter(N::Looked, 1);
+    let dxgi = slot_view.and_then(typed_buffer_dxgi);
+
+    #[cfg(feature = "diagnostics")]
+    {
+        let bucket = dxgi.map_or(0, |f| f.min(255)) as usize;
+        TELEMETRY.format_hist[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    let Some(view_ref) = slot_view else {
+        return None;
+    };
+
+    let Some(fmt) = dxgi else {
+        bump_counter(N::Unhandled, 1);
+        warn_unhandled_once(0);
+        return None;
+    };
+
+    match classify_format(fmt) {
+        HalfViewKind::NativeUnsigned => None,
+        HalfViewKind::NeedsUnsignedTwin(_) => {
+            // A view kind that carries no format words cannot be twinned: it
+            // moves unconverted, like an incompatible format.
+            let made = twin(view_ref);
+            if made.is_none() {
+                bump_counter(N::Unhandled, 1);
+                warn_unhandled_once(fmt);
             }
+            made
+        }
+        HalfViewKind::Incompatible => {
+            bump_counter(N::Unhandled, 1);
+            warn_unhandled_once(fmt);
             None
         }
     }
 }
 
-/// Said once: a program moves halves through a view the integers do not
-/// serve as the console's conversion would (`format` 0: not a typed buffer
-/// view).
-fn once(format: u32) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+fn warn_unhandled_once(dxgi_fmt: u32) {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
         tracing::warn!(
-            format,
-            "16-bit halves: a program moves them as unsigned integers through a view that is no 16-bit float, signed \
-             or unsigned buffer view (format 0: not a typed buffer view): they are read and written unconverted, \
-             where the console converts them by the view's format"
+            dxgi_format = dxgi_fmt,
+            "halves: shader performs uint16 lane transport on unsupported view (0 = non-typed/non-buffer); values pass unconverted"
         );
     });
 }
 
-/// A translation that moves halves through table places: said once per
-/// program, and counted.
-pub(crate) fn translated(hash: &str, stage: &str, host: &pegasus_shader::emit::HostShader) {
-    if host.half_views.is_empty() {
+/// Records shader translation metadata for any shader that binds 16-bit
+/// half-view table slots.
+pub(crate) fn translated(
+    shader_hash: &str,
+    stage_label: &str,
+    emitted: &pegasus_shader::emit::HostShader,
+) {
+    if emitted.half_views.is_empty() {
         return;
     }
-    add(N::Programs, 1);
-    add(N::Places, host.half_views.len() as u64);
-    add(N::Accesses, u64::from(host.half_accesses));
+    bump_counter(N::Programs, 1);
+    bump_counter(N::Places, emitted.half_views.len() as u64);
+    bump_counter(N::Accesses, u64::from(emitted.half_accesses));
     tracing::debug!(
-        stage,
-        hash,
-        places = ?host.half_views,
-        accesses = host.half_accesses,
-        "16-bit halves: the shader moves them through table views as unsigned integers (places: root parameter, \
-         dword)"
+        stage = stage_label,
+        shader_hash,
+        slot_coords = ?emitted.half_views,
+        uint16_accesses = emitted.half_accesses,
+        "halves: registered shader using uint16 table-view lowering"
     );
 }
 
-/// Counts: since the start unless said.
+/// Telemetry counters for 16-bit half-view lowering and runtime twin synthesis.
 #[derive(Clone, Copy)]
-pub(crate) enum N {
-    /// Programs translated that name half places, their places, their
-    /// accesses lowered as unsigned integers.
-    Programs,
-    Places,
-    Accesses,
-    /// Per frame: stage binds of such programs, half places looked at,
-    /// unsigned twins made, lists made afresh for them (not kept for other
-    /// stages).
-    Binds,
-    Looked,
-    Twins,
-    Fresh,
-    /// Half places whose view no integer handle serves exactly.
-    Unhandled,
+#[repr(usize)]
+pub(crate) enum HalfCounter {
+    Programs = 0,
+    Places = 1,
+    Accesses = 2,
+    Binds = 3,
+    Looked = 4,
+    Twins = 5,
+    Fresh = 6,
+    Unhandled = 7,
 }
-#[cfg(feature = "diagnostics")]
-const COUNTS: usize = 8;
-#[cfg(feature = "diagnostics")]
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Short name the draw path uses for [`HalfCounter`] (`halves::N::Binds`).
+pub(crate) type N = HalfCounter;
 
 #[inline]
-pub(crate) fn add(_n: N, _by: u64) {
-    #[cfg(feature = "diagnostics")]
-    COUNT[_n as usize].fetch_add(_by, Relaxed);
+fn bump_counter(metric: N, delta: u64) {
+    add(metric, delta);
 }
 
-/// Half places looked at, by the format of their view (0: none, or not a
-/// typed buffer view; 255: 255 and above), since the start.
 #[cfg(feature = "diagnostics")]
-static FORMATS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+struct HalfTelemetry {
+    counters: [AtomicU64; 8],
+    format_hist: [AtomicU64; 256],
+}
 
-/// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let at = |n: N| COUNT[n as usize].load(Relaxed);
-    let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let formats: Vec<String> = FORMATS
-        .iter()
-        .enumerate()
-        .filter_map(|(f, n)| {
-            let n = n.load(Relaxed);
-            (n > 0).then(|| format!("{f}: {n}"))
-        })
-        .collect();
+impl HalfTelemetry {
+    const fn new() -> Self {
+        Self {
+            counters: [const { AtomicU64::new(0) }; 8],
+            format_hist: [const { AtomicU64::new(0) }; 256],
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static TELEMETRY: HalfTelemetry = HalfTelemetry::new();
+
+#[inline]
+pub(crate) fn add(_metric: N, _delta: u64) {
+    #[cfg(feature = "diagnostics")]
+    TELEMETRY.counters[_metric as usize].fetch_add(_delta, Ordering::Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frame_count: f64) {
+    let denom = frame_count.max(1.0);
+    let total = |m: N| TELEMETRY.counters[m as usize].load(Ordering::Relaxed);
+    let avg = |m: N| TELEMETRY.counters[m as usize].swap(0, Ordering::Relaxed) as f64 / denom;
+
+    let mut seen_formats = Vec::new();
+    for (idx, cell) in TELEMETRY.format_hist.iter().enumerate() {
+        let hits = cell.load(Ordering::Relaxed);
+        if hits > 0 {
+            seen_formats.push(format!("{idx}={hits}"));
+        }
+    }
+    let fmt_summary = if seen_formats.is_empty() {
+        String::from("none")
+    } else {
+        seen_formats.join(", ")
+    };
+
     tracing::debug!(
-        "  halves through 16-bit views: programs naming half places {} ({} places, {} accesses as unsigned integers); \
-         per frame: binds {:.1}, places looked at {:.1}, unsigned twins made {:.1}, lists made afresh {:.1}; views at \
-         half places by format since the start (0: none or not a typed buffer view): {}; not served exactly {}",
-        at(N::Programs),
-        at(N::Places),
-        at(N::Accesses),
-        per_frame(N::Binds),
-        per_frame(N::Looked),
-        per_frame(N::Twins),
-        per_frame(N::Fresh),
-        if formats.is_empty() { "none".into() } else { formats.join(", ") },
-        at(N::Unhandled),
+        "  halves[uint16]: shaders={} sites={} ops={} | /frame: binds={:.1} inspected={:.1} twins={:.1} fresh_lists={:.1} | unhandled={} | dxgi_hist=[{}]",
+        total(N::Programs),
+        total(N::Places),
+        total(N::Accesses),
+        avg(N::Binds),
+        avg(N::Looked),
+        avg(N::Twins),
+        avg(N::Fresh),
+        total(N::Unhandled),
+        fmt_summary,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_buffer_srv(fmt: u32) -> View {
+        let mut desc = [0u32; 10];
+        desc[0] = fmt;
+        desc[1] = DIM_BUFFER;
+        View::Shader(0x1000, Some(desc))
+    }
+
+    #[test]
+    fn classifies_all_16bit_variants_correctly() {
+        assert_eq!(
+            classify_format(dxgi16::R16G16B16A16_UINT),
+            HalfViewKind::NativeUnsigned
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16G16_UINT),
+            HalfViewKind::NativeUnsigned
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16_UINT),
+            HalfViewKind::NativeUnsigned
+        );
+
+        assert_eq!(
+            classify_format(dxgi16::R16G16B16A16_FLOAT),
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16G16B16A16_UINT)
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16G16B16A16_SINT),
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16G16B16A16_UINT)
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16G16_FLOAT),
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16G16_UINT)
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16G16_SINT),
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16G16_UINT)
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16_FLOAT),
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16_UINT)
+        );
+        assert_eq!(
+            classify_format(dxgi16::R16_SINT),
+            HalfViewKind::NeedsUnsignedTwin(dxgi16::R16_UINT)
+        );
+
+        assert_eq!(classify_format(28), HalfViewKind::Incompatible);
+        assert_eq!(classify_format(0), HalfViewKind::Incompatible);
+    }
+
+    #[test]
+    fn twin_rewrites_float_and_sint_buffer_views_only() {
+        let float_view = make_buffer_srv(dxgi16::R16G16_FLOAT);
+        let rewritten = twin(&float_view).expect("R16G16_FLOAT should produce uint twin");
+        assert_eq!(typed_buffer_dxgi(&rewritten), Some(dxgi16::R16G16_UINT));
+
+        let uint_view = make_buffer_srv(dxgi16::R16_UINT);
+        assert!(twin(&uint_view).is_none());
+
+        let mut tex_desc = [0u32; 10];
+        tex_desc[0] = dxgi16::R16_FLOAT;
+        tex_desc[1] = 4; // Texture2D
+        let tex_view = View::Shader(0x2000, Some(tex_desc));
+        assert!(twin(&tex_view).is_none());
+    }
 }

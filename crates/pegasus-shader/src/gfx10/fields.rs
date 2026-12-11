@@ -702,11 +702,12 @@ pub(super) fn ds_pair(name: &str) -> bool {
     })
 }
 
-/// Dwords of a type suffix such as `b64` or `f32`.
-pub(super) fn type_dwords(token: &str) -> u8 {
-    match token {
-        "b64" | "u64" | "i64" | "f64" => 2,
-        _ => 1,
+/// Register count in dwords for an ISA type suffix (`b64`/`u64`/`i64`/`f64` -> 2, else 1).
+pub(super) fn type_dwords(suffix: &str) -> u8 {
+    if matches!(suffix, "b64" | "u64" | "i64" | "f64") {
+        2
+    } else {
+        1
     }
 }
 
@@ -725,9 +726,9 @@ fn salu_dwords(name: &str) -> (u8, u8, u8) {
     }
 }
 
-/// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
-pub(super) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
-    match name {
+/// Returns `(dst_dwords, [src0, src1, src2])` register widths for a VALU mnemonic.
+pub(super) fn valu_dwords(mnemonic: &str) -> (u8, [u8; 3]) {
+    match mnemonic {
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
         "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
             (2, [2, 1, 2])
@@ -737,14 +738,18 @@ pub(super) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
         "v_mqsad_u32_u8" => (4, [2, 1, 4]),
         "v_frexp_exp_i32_f64" => (1, [2; 3]),
         _ => {
-            let mut parts = name.split('_');
-            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            // Four-segment conversion mnemonics (`<prefix>_cvt_<dst>_<src>`) use distinct widths.
+            if let Some((_, tail)) = mnemonic.split_once('_')
+                && let Some(cvt_args) = tail.strip_prefix("cvt_")
+                && let Some((dst_ty, src_ty)) = cvt_args.split_once('_')
+                && !src_ty.contains('_')
             {
-                return (type_dwords(dst), [type_dwords(src); 3]);
+                let dst_w = type_dwords(dst_ty);
+                let src_w = type_dwords(src_ty);
+                return (dst_w, [src_w; 3]);
             }
-            let n = type_dwords(name.rsplit('_').next().unwrap_or(""));
-            (n, [n; 3])
+            let width = type_dwords(mnemonic.rsplit('_').next().unwrap_or(""));
+            (width, [width; 3])
         }
     }
 }

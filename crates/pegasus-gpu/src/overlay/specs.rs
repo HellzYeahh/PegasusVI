@@ -48,7 +48,11 @@ fn cached() -> &'static HardwareSpecs {
 pub(crate) fn lines(columns: usize) -> [String; 4] {
     let s = cached();
     let cpu_clock = if s.base_mhz > 0 {
-        format!("CPU {:.2} GHZ  {} THREADS", f64::from(s.base_mhz) / 1000.0, s.threads)
+        format!(
+            "CPU {:.2} GHZ  {} THREADS",
+            f64::from(s.base_mhz) / 1000.0,
+            s.threads
+        )
     } else {
         format!("CPU {} THREADS", s.threads)
     };
@@ -79,7 +83,13 @@ fn drawable(s: &str) -> String {
     let kept: String = s
         .to_ascii_uppercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || ".-/()+,_:%".contains(c) { c } else { ' ' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-/()+,_:%".contains(c) {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -113,7 +123,7 @@ fn short_gpu(name: &str) -> String {
     drawable(&s)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64"))]
 fn cpuid_brand() -> Option<String> {
     use std::arch::x86_64::__cpuid;
     let max_ext = __cpuid(0x8000_0000).eax;
@@ -121,7 +131,10 @@ fn cpuid_brand() -> Option<String> {
         return None;
     }
     let mut bytes = [0u8; 48];
-    for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+    for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+        .into_iter()
+        .enumerate()
+    {
         let r = __cpuid(leaf);
         let base = i * 16;
         bytes[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
@@ -134,7 +147,7 @@ fn cpuid_brand() -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64")))]
 fn cpuid_brand() -> Option<String> {
     None
 }
@@ -144,20 +157,20 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn registry_string(key: &str, value: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    let (key, value) = (wide(key), wide(value));
+    use windows_sys::Win32::System::Registry as reg;
+    let (key_w, val_w) = (wide(key), wide(value));
     let mut buffer = [0u16; 256];
-    let mut bytes = (buffer.len() * 2) as u32;
-    // SAFETY: NUL-terminated names and a buffer of `bytes` bytes.
+    let mut byte_cap = std::mem::size_of_val(&buffer) as u32;
+    // SAFETY: NUL-terminated UTF-16 names and a valid byte capacity for `buffer`.
     let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
+        reg::RegGetValueW(
+            reg::HKEY_LOCAL_MACHINE,
+            key_w.as_ptr(),
+            val_w.as_ptr(),
+            reg::RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
-            &mut bytes,
+            &mut byte_cap,
         )
     };
     if status != 0 {
@@ -168,20 +181,20 @@ fn registry_string(key: &str, value: &str) -> Option<String> {
 }
 
 fn registry_dword(key: &str, value: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
-    let (key, value) = (wide(key), wide(value));
+    use windows_sys::Win32::System::Registry as reg;
+    let (key_w, val_w) = (wide(key), wide(value));
     let mut out = 0u32;
-    let mut bytes = 4u32;
-    // SAFETY: NUL-terminated names and room for a DWORD.
+    let mut byte_cap = std::mem::size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated UTF-16 names and 4-byte output buffer.
     let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_DWORD,
+        reg::RegGetValueW(
+            reg::HKEY_LOCAL_MACHINE,
+            key_w.as_ptr(),
+            val_w.as_ptr(),
+            reg::RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
             (&raw mut out).cast(),
-            &mut bytes,
+            &mut byte_cap,
         )
     };
     (status == 0).then_some(out)
@@ -211,17 +224,23 @@ fn smbios_tables() -> Option<Vec<u8>> {
     if size < 8 {
         return None;
     }
-    let mut data = vec![0u8; size as usize];
+    let mut raw_smbios = vec![0u8; size as usize];
     // SAFETY: as above.
-    let got = unsafe { GetSystemFirmwareTable(RSMB, 0, data.as_mut_ptr(), size) };
-    data.truncate(got.min(size) as usize);
-    Some(data)
+    let got = unsafe { GetSystemFirmwareTable(RSMB, 0, raw_smbios.as_mut_ptr(), size) };
+    raw_smbios.truncate(got.min(size) as usize);
+    Some(raw_smbios)
 }
 
 /// Parses SMBIOS Type 17 memory device tables (after the 8-byte RSMB header) into `(mt_s, sticks)`.
 fn memory_devices(tables: &[u8]) -> Option<(u32, u32)> {
-    let word = |s: &[u8], at: usize| s.get(at..at + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
-    let dword = |s: &[u8], at: usize| s.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let word = |s: &[u8], at: usize| {
+        s.get(at..at + 2)
+            .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    let dword = |s: &[u8], at: usize| {
+        s.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
     let (mut at, mut sticks, mut speed) = (0usize, 0u32, 0u32);
     while at + 4 <= tables.len() {
         let (kind, length) = (tables[at], usize::from(tables[at + 1]));
@@ -237,9 +256,17 @@ fn memory_devices(tables: &[u8]) -> Option<(u32, u32)> {
                     0xFFFF => dword(s, long).unwrap_or(0),
                     v => v,
                 };
-                let configured = if length >= 0x22 { read_speed(0x20, 0x58) } else { 0 };
+                let configured = if length >= 0x22 {
+                    read_speed(0x20, 0x58)
+                } else {
+                    0
+                };
                 let rated = read_speed(0x15, 0x54);
-                let this = if configured != 0 && configured != 0xFFFF { configured } else { rated };
+                let this = if configured != 0 && configured != 0xFFFF {
+                    configured
+                } else {
+                    rated
+                };
                 if this != 0xFFFF {
                     speed = speed.max(this);
                 }
@@ -268,10 +295,14 @@ fn resolve_gpu() -> Option<(String, u64)> {
     // SAFETY: plain adapter enumeration.
     let adapter = unsafe { factory.EnumAdapters1(0) }.ok()?;
     // SAFETY: plain adapter descriptor query.
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..n]);
-    Some((short_gpu(&name), desc.DedicatedVideoMemory as u64))
+    let adapter_desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let n = adapter_desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(adapter_desc.Description.len());
+    let name = String::from_utf16_lossy(&adapter_desc.Description[..n]);
+    Some((short_gpu(&name), adapter_desc.DedicatedVideoMemory as u64))
 }
 
 #[cfg(test)]
@@ -288,7 +319,10 @@ mod tests {
             short_cpu("Intel(R) Core(TM) i9-14900K CPU @ 3.20GHz"),
             "INTEL CORE I9-14900K"
         );
-        assert_eq!(short_gpu("NVIDIA GeForce RTX 4070 [x]"), "GEFORCE RTX 4070 X");
+        assert_eq!(
+            short_gpu("NVIDIA GeForce RTX 4070 [x]"),
+            "GEFORCE RTX 4070 X"
+        );
     }
 
     #[test]
@@ -312,9 +346,21 @@ mod tests {
     fn this_pc_specs_populate_cleanly() {
         let out = lines(38);
         assert!(out[0].starts_with("CPU "), "cpu brand: {:?}", out[0]);
-        assert!(out[0].len() > 6, "cpu brand unexpectedly short: {:?}", out[0]);
+        assert!(
+            out[0].len() > 6,
+            "cpu brand unexpectedly short: {:?}",
+            out[0]
+        );
         assert!(out[1].contains("THREADS"), "cpu threads: {:?}", out[1]);
-        assert!(out[2].starts_with("RAM ") && out[2].contains("GB"), "ram line: {:?}", out[2]);
-        assert!(out[3].starts_with("GPU ") && out[3].contains("GB"), "gpu line: {:?}", out[3]);
+        assert!(
+            out[2].starts_with("RAM ") && out[2].contains("GB"),
+            "ram line: {:?}",
+            out[2]
+        );
+        assert!(
+            out[3].starts_with("GPU ") && out[3].contains("GB"),
+            "gpu line: {:?}",
+            out[3]
+        );
     }
 }

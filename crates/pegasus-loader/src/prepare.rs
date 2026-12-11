@@ -25,9 +25,9 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, unique per original build.
+    /// Deterministic file name for the prepared DLL copy keyed by source digest.
     pub fn file_name(&self) -> String {
-        format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
+        format!("pegasus-image-{}.dll", &self.original_hash.to_hex()[..16])
     }
 }
 

@@ -1,195 +1,178 @@
-//! The submit path's zones in the profiler (builds that are its client,
-//! `pegasus_tracy::ON`; nothing otherwise): the title's queue calls and
-//! present, the frame event wait, the layer's places around a submission
-//! ([`enter`]), the stages of a submission one after another inside it
-//! ([`submission`], [`to`]), and the waits and host calls inside those
-//! ([`within`], [`host`]).
+//! PegasusVI Tracy profiler zones for the host submission pipeline.
 //!
-//! A place entered is a zone until its guard goes; a stage is a zone from
-//! its [`to`] until the next one or the end of the place it is in. A place
-//! entered inside a stage is a zone inside the stage's, its own stages end
-//! with it, and the stage goes on after it: zones end in the order they
-//! began.
-//! A reader of the trace finds the frames by "the title's present".
+//! Maintains a balanced stack of outer scope zones and sequential submission
+//! stage zones per thread so Tracy receives strictly nested enter/exit events.
 
 use std::cell::RefCell;
-use pegasus_tracy::Zone;
 
-/// A place or stage that has a zone.
-#[derive(Clone, Copy)]
-pub(crate) enum Place {
-    // `Host::submit`, stage by stage.
-    /// Waiting for the submission lock.
-    Lock,
-    /// `plan_card_order`.
-    Plan,
-    /// `late_blocked` and the settle or wait it asks for.
-    Blocked,
-    /// The sweep, with the settle made for it.
-    Sweep,
-    /// `make_waiting`, `shadow::preparing`.
-    Begin,
-    /// The one write-watch asking, its rechecks and the settles they ask for.
-    AskOnce,
-    /// `run_deferred` of each list (with its planned fills' wait).
-    Steps,
-    /// `prelude` of each list.
-    Preludes,
-    /// `Batch::flush`.
-    Flush,
-    /// `ask_once_end`, `take_snapshots`, the settle for card results.
-    Snapshots,
-    PiecesSend,
-    TextureSend,
-    SmallSend,
-    CardBefore,
-    /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
-    /// card clock's signal.
-    Execute,
-    /// After the send: the ranges the flight declares, until the return.
-    After,
-    /// A submission that is waited for: from its execute to the return.
-    Sync,
-    // Outside `Host::submit`.
-    /// The title's `ExecuteCommandLists`, outside what is below.
-    Queue,
-    /// `execute_late` around its submission: joining the line of flights.
-    Join,
-    /// `execute_late` after the join: the settle or wait it asks for
-    /// (fewer than 256 lists in the air; bottom-of-pipe writes).
-    Most,
-    /// `land`: landed flights' lists reset and kept.
-    Land,
-    /// `queue::release_held`, outside the submissions it makes.
-    Release,
-    /// The title's present, outside the above.
-    Present,
-    /// The title's queue `Signal`.
-    Signal,
-    /// The title's queue `Wait`.
-    Wait,
-    /// The frame event wait (`frame::wait`, sleeping to the tick).
-    FrameWait,
+/// Named submission pipeline scopes and stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitScope {
+    Lock = 0,
+    Plan = 1,
+    Blocked = 2,
+    Sweep = 3,
+    Begin = 4,
+    AskOnce = 5,
+    Steps = 6,
+    Preludes = 7,
+    Flush = 8,
+    Snapshots = 9,
+    PiecesSend = 10,
+    TextureSend = 11,
+    SmallSend = 12,
+    CardBefore = 13,
+    Execute = 14,
+    After = 15,
+    Sync = 16,
+    Queue = 17,
+    Join = 18,
+    Most = 19,
+    Land = 20,
+    Release = 21,
+    Present = 22,
+    Signal = 23,
+    Wait = 24,
+    FrameWait = 25,
 }
+pub(crate) use SubmitScope as Place;
 
-/// A wait or host call inside a place ([`within`]).
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    /// Waiting for flights to land, or for the card.
-    Landings,
-    /// Waiting for the submission lock outside a submission.
-    Lock,
-    /// A host call of the layer's own: list resets and closes,
-    /// `ExecuteCommandLists`, `UpdateTileMappings`, signals.
-    Host,
+/// Nested wait or D3D12 runtime call markers within a submission stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostOpKind {
+    Landings = 0,
+    Lock = 1,
+    Host = 2,
 }
+pub(crate) use HostOpKind as Kind;
 
 thread_local! {
-    /// The zone of the stage this thread is in.
-    static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    static ACTIVE_STAGE: RefCell<Option<pegasus_tracy::Zone>> = const { RefCell::new(None) };
 }
 
-fn of(place: Place) -> Zone {
-    use pegasus_tracy::location as at;
-    if !pegasus_tracy::connected() {
-        return Zone::off();
+fn open_scope_zone(scope: SubmitScope) -> pegasus_tracy::Zone {
+    let is_live = pegasus_tracy::connected();
+    if !is_live {
+        return pegasus_tracy::Zone::off(); // profiler detached
     }
-    Zone::at(match place {
-        Place::Lock => at!("submit: the submission lock"),
-        Place::Plan => at!("submit: plan_card_order"),
-        Place::Blocked => at!("submit: late_blocked"),
-        Place::Sweep => at!("submit: sweep"),
-        Place::Begin => at!("submit: make_waiting"),
-        Place::AskOnce => at!("submit: the write-watch asking"),
-        Place::Steps => at!("submit: steps (copies, refreshes, fills)"),
-        Place::Preludes => at!("submit: preludes"),
-        Place::Flush => at!("submit: flushes"),
-        Place::Snapshots => at!("submit: snapshots"),
-        Place::PiecesSend => at!("submit: pieces_send"),
-        Place::TextureSend => at!("submit: texture_send"),
-        Place::SmallSend => at!("submit: small_send"),
-        Place::CardBefore => at!("submit: card_before"),
-        Place::Execute => at!("submit: execute and signal"),
-        Place::After => at!("submit: after the send"),
-        Place::Sync => at!("submit: waited-for submission"),
-        Place::Queue => at!("the title's ExecuteCommandLists"),
-        Place::Join => at!("execute_late: join the line"),
-        Place::Most => at!("execute_late: the wait under 256 lists"),
-        Place::Land => at!("land: lists reset"),
-        Place::Release => at!("release_held"),
-        Place::Present => at!("the title's present"),
-        Place::Signal => at!("the title's queue Signal"),
-        Place::Wait => at!("the title's queue Wait"),
-        Place::FrameWait => at!("frame event wait"),
-    })
+    let loc = match scope {
+        SubmitScope::Lock => pegasus_tracy::location!("pegasus submit: lock"),
+        SubmitScope::Plan => pegasus_tracy::location!("pegasus submit: plan card order"),
+        SubmitScope::Blocked => pegasus_tracy::location!("pegasus submit: late blocked"),
+        SubmitScope::Sweep => pegasus_tracy::location!("pegasus submit: sweep"),
+        SubmitScope::Begin => pegasus_tracy::location!("pegasus submit: begin"),
+        SubmitScope::AskOnce => pegasus_tracy::location!("pegasus submit: write-watch query"),
+        SubmitScope::Steps => pegasus_tracy::location!("pegasus submit: deferred steps"),
+        SubmitScope::Preludes => pegasus_tracy::location!("pegasus submit: preludes"),
+        SubmitScope::Flush => pegasus_tracy::location!("pegasus submit: batch flush"),
+        SubmitScope::Snapshots => pegasus_tracy::location!("pegasus submit: snapshots"),
+        SubmitScope::PiecesSend => pegasus_tracy::location!("pegasus submit: pieces upload"),
+        SubmitScope::TextureSend => pegasus_tracy::location!("pegasus submit: texture upload"),
+        SubmitScope::SmallSend => pegasus_tracy::location!("pegasus submit: small upload"),
+        SubmitScope::CardBefore => pegasus_tracy::location!("pegasus submit: card prelude"),
+        SubmitScope::Execute => pegasus_tracy::location!("pegasus submit: execute and signal"),
+        SubmitScope::After => pegasus_tracy::location!("pegasus submit: post-execute"),
+        SubmitScope::Sync => pegasus_tracy::location!("pegasus submit: sync wait"),
+        SubmitScope::Queue => pegasus_tracy::location!("pegasus queue: ExecuteCommandLists"),
+        SubmitScope::Join => pegasus_tracy::location!("pegasus queue: join flight"),
+        SubmitScope::Most => pegasus_tracy::location!("pegasus queue: in-flight cap wait"),
+        SubmitScope::Land => pegasus_tracy::location!("pegasus queue: land reset"),
+        SubmitScope::Release => pegasus_tracy::location!("pegasus queue: release held"),
+        SubmitScope::Present => pegasus_tracy::location!("pegasus queue: present"),
+        SubmitScope::Signal => pegasus_tracy::location!("pegasus queue: signal"),
+        SubmitScope::Wait => pegasus_tracy::location!("pegasus queue: wait"),
+        SubmitScope::FrameWait => pegasus_tracy::location!("pegasus frame: event wait"),
+    };
+    pegasus_tracy::Zone::at(loc)
 }
 
-/// A place's zone and the stage it interrupts, until the guard goes.
-#[must_use]
-pub(crate) struct Opened {
-    zone: Option<Zone>,
-    outer: Option<Zone>,
+/// RAII guard for an active outer scope that suspends and restores any outer stage zone.
+#[must_use = "keep guard alive for the duration of the submission zone"]
+pub(crate) struct ScopeGuard {
+    scope_zone: Option<pegasus_tracy::Zone>,
+    suspended_stage: Option<pegasus_tracy::Zone>,
 }
 
-/// In `place` until the guard goes.
-pub(crate) fn enter(place: Place) -> Opened {
-    if !pegasus_tracy::ON {
-        return Opened { zone: None, outer: None };
-    }
-    let zone = of(place);
-    let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
-}
-
-/// `Host::submit` until the guard goes: its first stage is the lock.
-pub(crate) fn submission() -> Opened {
-    if !pegasus_tracy::ON {
-        return Opened { zone: None, outer: None };
-    }
-    let zone = pegasus_tracy::zone!("submission");
-    let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
-}
-
-impl Drop for Opened {
+impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        if !pegasus_tracy::ON {
+        if !tracy_compiled() {
             return;
         }
-        // Its last stage, then itself, then the stage it interrupted
-        // goes on: zones end in the order they began.
-        drop(STAGE.with(|s| s.take()));
-        drop(self.zone.take());
-        let outer = self.outer.take();
-        STAGE.with(|s| *s.borrow_mut() = outer);
+        let inner_stage = ACTIVE_STAGE.with(|cell| cell.borrow_mut().take());
+        drop(inner_stage);
+        drop(self.scope_zone.take());
+        let restore = self.suspended_stage.take();
+        ACTIVE_STAGE.with(|cell| *cell.borrow_mut() = restore);
     }
 }
 
-/// The next stage of a submission (or the next part of a place).
-pub(crate) fn to(place: Place) {
-    if !pegasus_tracy::ON {
+#[inline]
+const fn tracy_compiled() -> bool {
+    pegasus_tracy::ON
+}
+
+/// Enters a named submission or queue scope until the returned guard drops.
+pub(crate) fn enter(scope: SubmitScope) -> ScopeGuard {
+    if !tracy_compiled() {
+        return ScopeGuard {
+            scope_zone: None,
+            suspended_stage: None,
+        };
+    }
+    let scope_zone = Some(open_scope_zone(scope));
+    let suspended_stage = ACTIVE_STAGE.with(|cell| cell.borrow_mut().take());
+    ScopeGuard {
+        scope_zone,
+        suspended_stage,
+    }
+}
+
+/// Enters a full submission span starting at the `SubmitScope::Lock` stage.
+pub(crate) use open_submission as submission;
+
+pub(crate) fn open_submission() -> ScopeGuard {
+    if !tracy_compiled() {
+        return ScopeGuard {
+            scope_zone: None,
+            suspended_stage: None,
+        };
+    }
+    let scope_zone = Some(pegasus_tracy::zone!("pegasus submission"));
+    let first_stage = open_scope_zone(SubmitScope::Lock);
+    let suspended_stage = ACTIVE_STAGE.with(|cell| cell.borrow_mut().replace(first_stage));
+    ScopeGuard {
+        scope_zone,
+        suspended_stage,
+    }
+}
+
+/// Transitions the current thread's active submission stage to `scope`.
+pub(crate) fn to(scope: SubmitScope) {
+    if !tracy_compiled() {
         return;
     }
-    drop(STAGE.with(|s| s.take()));
-    let next = of(place);
-    STAGE.with(|s| *s.borrow_mut() = Some(next));
+    let prev = ACTIVE_STAGE.with(|cell| cell.borrow_mut().take());
+    drop(prev);
+    let next = open_scope_zone(scope);
+    ACTIVE_STAGE.with(|cell| *cell.borrow_mut() = Some(next));
 }
 
-/// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
-    use pegasus_tracy::location as at;
-    if !pegasus_tracy::connected() {
-        return Zone::off();
+/// Opens a short inner zone for a host call or synchronization wait.
+pub(crate) fn within(op: HostOpKind) -> pegasus_tracy::Zone {
+    let is_live = pegasus_tracy::connected();
+    if !is_live {
+        return pegasus_tracy::Zone::off(); // profiler detached
     }
-    Zone::at(match kind {
-        Kind::Landings => at!("wait: landings or the card"),
-        Kind::Lock => at!("wait: the submission lock"),
-        Kind::Host => at!("host call"),
-    })
+    let loc = match op {
+        HostOpKind::Landings => pegasus_tracy::location!("pegasus wait: GPU flight"),
+        HostOpKind::Lock => pegasus_tracy::location!("pegasus wait: submit mutex"),
+        HostOpKind::Host => pegasus_tracy::location!("pegasus host D3D12 call"),
+    };
+    pegasus_tracy::Zone::at(loc)
 }
 
-/// `f`, a host call of the layer's own ([`Kind::Host`]).
-pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
-    let _host = within(Kind::Host);
-    f()
+/// Executes `call` inside a `HostOpKind::Host` Tracy zone.
+pub(crate) fn host<R>(call: impl FnOnce() -> R) -> R {
+    let _guard = within(HostOpKind::Host);
+    call()
 }

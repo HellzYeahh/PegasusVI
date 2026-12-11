@@ -1,31 +1,24 @@
-//! Microsoft's Agility SDK runtime for the host device.
+//! D3D12 Agility SDK export symbols consumed by the Windows D3D12 loader.
 //!
-//! The D3D12 loader reads two data exports of the program,
-//! `D3D12SDKVersion` and `D3D12SDKPath`, and loads that version's
-//! `D3D12Core.dll` (and `d3d12SDKLayers.dll`, the debug layer of the same
-//! version) from the path, relative to the program, in place of the
-//! system's. `build.rs` exports them. The layer needs it for buffer views
-//! by byte offset (`pegasus_gpu` `byteviews`): the system's runtime of
-//! Windows 11 24H2 has no `ID3D12Device15`.
-//!
-//! With the exports and no such folder the loader makes no device, so the
-//! two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
-//! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
-//! `pegasus.exe`. vkd3d-proton reads neither export.
+//! Exporting `D3D12SDKVersion` and `D3D12SDKPath` (via linker `/EXPORT:...,DATA`
+//! emitted in `build.rs`) directs the host loader to load `D3D12Core.dll` and
+//! `d3d12SDKLayers.dll` from `.\D3D12\` next to `pegasus.exe` rather than the
+//! inbox OS runtime, guaranteeing `ID3D12Device15` / byte-offset buffer view
+//! support across Windows 11 builds. Ignored cleanly under vkd3d-proton.
 
-/// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
-/// 1.621.0).
+/// Agility SDK interface version matching NuGet package `Microsoft.Direct3D.D3D12` 1.621.0.
 #[unsafe(no_mangle)]
 #[used]
 pub static D3D12SDKVersion: u32 = 621;
 
-/// A pointer to a constant string, as the export is declared in C
-/// (`const char*`).
+/// ABI wrapper matching C's `const char *` data export for `D3D12SDKPath`.
 #[repr(transparent)]
-pub struct Path(*const u8);
-// SAFETY: it points to a constant.
-unsafe impl Sync for Path {}
+pub struct AgilitySdkPath(*const std::ffi::c_char);
 
+// SAFETY: Wraps a `'static` NUL-terminated C string literal in read-only memory.
+unsafe impl Sync for AgilitySdkPath {}
+
+/// Relative directory containing the staged Agility SDK binaries beside `pegasus.exe`.
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKPath: Path = Path(c".\\D3D12\\".as_ptr().cast());
+pub static D3D12SDKPath: AgilitySdkPath = AgilitySdkPath(c".\\D3D12\\".as_ptr());

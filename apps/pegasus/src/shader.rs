@@ -42,16 +42,16 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    // Exactly the bytes the parser checked: what follows a container is not
-    // part of it (nor of its hash).
-    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
-        let size = Container::parse(&data[offset..]).ok()?.size;
-        Some(Source::Raw {
-            offset,
-            data: &data[offset..offset + size],
-        })
-    });
-    out.extend(raw);
+    // Slice strictly to the parsed DXBC container extent so trailing bytes are excluded from hashing.
+    for pos in memchr::memmem::find_iter(data, b"DXBC") {
+        if let Ok(parsed) = Container::parse(&data[pos..]) {
+            let end = pos + parsed.size;
+            out.push(Source::Raw {
+                offset: pos,
+                data: &data[pos..end],
+            });
+        }
+    }
     out
 }
 
@@ -125,12 +125,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         *t.unnamed.entry(key).or_default() += 1;
                                     }
                                     if disasm {
-                                        // What a rule that replaces code is keyed by.
-                                        listing.push(format!(
-                                            "    code {} B, FNV-1a {:#018x}",
-                                            n.code.len(),
-                                            pegasus_shader::emit::code_key(&n.code)
-                                        ));
+                                        // Replacement rules identify native shader bodies by FNV-1a digest.
+                                        let key = pegasus_shader::emit::code_key(&n.code);
+                                        let len = n.code.len();
+                                        listing
+                                            .push(format!("    code {len} B, FNV-1a {key:#018x}"));
                                         listing
                                             .extend(n.layout.iter().map(|p| format!("    {p:?}")));
                                         listing.extend(n.used.iter().map(|u| format!("    {u:?}")));

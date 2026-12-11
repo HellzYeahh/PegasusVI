@@ -13,9 +13,14 @@ pub(super) struct Destinations {
 }
 
 impl Destinations {
+    #[inline]
+    fn span_extent(len: usize) -> usize {
+        if len == 0 { 1 } else { len }
+    }
+
     fn key((at, len): (usize, usize)) -> (usize, (usize, usize)) {
-        let len = len.max(1);
-        (len.ilog2() as usize, (at, at.saturating_add(len)))
+        let span = Self::span_extent(len);
+        (span.ilog2() as usize, (at, at.saturating_add(span)))
     }
 
     pub(super) fn add(&mut self, dest: Option<(usize, usize)>) {
@@ -31,20 +36,28 @@ impl Destinations {
         let range = &mut self.ranges[class];
         if let std::collections::btree_map::Entry::Occupied(mut e) = range.entry(key) {
             *e.get_mut() -= 1;
-            if *e.get() == 0 { e.remove(); }
+            if *e.get() == 0 {
+                e.remove();
+            }
         }
-        if range.is_empty() { self.nonempty &= !(1 << class); }
+        if range.is_empty() {
+            self.nonempty &= !(1 << class);
+        }
     }
 
     pub(super) fn meets(&self, at: usize, len: usize) -> bool {
-        let end = at.saturating_add(len.max(1));
+        let end = at.saturating_add(Self::span_extent(len));
         let mut active = self.nonempty;
         while active != 0 {
             let class = active.trailing_zeros() as usize;
             active &= active - 1;
             let max_len = (1usize << (class + 1)) - 1;
             let first = at.saturating_sub(max_len - 1);
-            if self.ranges[class].range((first, 0)..(end, 0)).rev().any(|(&(_, to), _)| at < to) {
+            if self.ranges[class]
+                .range((first, 0)..(end, 0))
+                .rev()
+                .any(|(&(_, to), _)| at < to)
+            {
                 return true;
             }
         }
@@ -57,19 +70,33 @@ mod tests {
     use super::*;
 
     fn scan(live: &[(usize, usize)], at: usize, len: usize) -> bool {
-        live.iter().any(|&(a, n)| a < at.saturating_add(len.max(1)) && at < a.saturating_add(n.max(1)))
+        live.iter()
+            .any(|&(a, n)| a < at.saturating_add(len.max(1)) && at < a.saturating_add(n.max(1)))
     }
 
     #[test]
     fn a_block_is_reusable_only_after_its_last_overlapping_read_lands_or_is_cancelled() {
         let mut idx = Destinations::default();
-        let mut live = vec![(0x18000, 0x24000), (0x20000, 0x200), (0x20000, 0x200), (0x40000, 0)];
-        for &r in &live { idx.add(Some(r)); }
+        let mut live = vec![
+            (0x18000, 0x24000),
+            (0x20000, 0x200),
+            (0x20000, 0x200),
+            (0x40000, 0),
+        ];
+        for &r in &live {
+            idx.add(Some(r));
+        }
         for _ in 0..=live.len() {
-            for at in [0x17fff, 0x18000, 0x20000, 0x201ff, 0x20200, 0x3bfff, 0x3c000, 0x40000, 0x40001] {
-                for len in [0, 1, 0x10000] { assert_eq!(idx.meets(at, len), scan(&live, at, len)); }
+            for at in [
+                0x17fff, 0x18000, 0x20000, 0x201ff, 0x20200, 0x3bfff, 0x3c000, 0x40000, 0x40001,
+            ] {
+                for len in [0, 1, 0x10000] {
+                    assert_eq!(idx.meets(at, len), scan(&live, at, len));
+                }
             }
-            if !live.is_empty() { idx.remove(Some(live.remove(0))); }
+            if !live.is_empty() {
+                idx.remove(Some(live.remove(0)));
+            }
         }
         assert_eq!(idx.nonempty, 0);
         idx.add(Some((usize::MAX - 5, u32::MAX as usize)));
@@ -78,35 +105,66 @@ mod tests {
     }
 
     fn replay(count: usize, probes: usize, timing: bool) {
-        use std::hint::black_box;
         use std::time::Instant;
         let mut rng = 0x1254_ed99u32;
-        let mut next = || { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; rng as usize };
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as usize
+        };
         let mut index = Destinations::default();
-        let live: Vec<_> = (0..count).map(|_| (next() % (192 << 20), 4096 << (next() % 7))).collect();
-        for &dest in &live { index.add(Some(dest)); }
-        let queries: Vec<_> = (0..probes).map(|_| ((next() % 8192) << 16, 65536 << (next() % 3))).collect();
+        let live: Vec<_> = (0..count)
+            .map(|_| (next() % (192 << 20), 4096 << (next() % 7)))
+            .collect();
+        for &dest in &live {
+            index.add(Some(dest));
+        }
+        let queries: Vec<_> = (0..probes)
+            .map(|_| ((next() % 8192) << 16, 65536 << (next() % 3)))
+            .collect();
         let run = |indexed: bool| {
             let start = Instant::now();
-            let results: Vec<_> = queries.iter().map(|&(a,n)| if indexed { black_box(&index).meets(a,n) }
-                else { scan(black_box(&live), a,n) }).collect();
+            let results: Vec<_> = queries
+                .iter()
+                .map(|&(a, n)| {
+                    if indexed {
+                        std::hint::black_box(&index).meets(a, n)
+                    } else {
+                        scan(std::hint::black_box(&live), a, n)
+                    }
+                })
+                .collect();
             (results, start.elapsed())
         };
         let (baseline, _) = run(false);
-        for indexed in if timing { &[false, true, true, false][..] } else { &[true][..] } {
+        for indexed in if timing {
+            &[false, true, true, false][..]
+        } else {
+            &[true][..]
+        } {
             let (result, elapsed) = run(*indexed);
             assert_eq!(baseline, result);
-            if timing { println!("requests={count} probes={probes} indexed={indexed} intersect={} ms={:.3}",
-                result.iter().filter(|&&v| v).count(), elapsed.as_secs_f64() * 1000.0); }
+            if timing {
+                println!(
+                    "requests={count} probes={probes} indexed={indexed} intersect={} ms={:.3}",
+                    result.iter().filter(|&&v| v).count(),
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
         }
     }
 
     #[test]
-    fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() { replay(500, 2048, false); }
+    fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() {
+        replay(500, 2048, false);
+    }
 
     #[test]
     #[ignore = "single-thread CPU timing, no title or GPU"]
     fn compare_chase_sized_stream_batches() {
-        for count in [64, 1024, 4095] { replay(count, 8192, true); }
+        for count in [64, 1024, 4095] {
+            replay(count, 8192, true);
+        }
     }
 }

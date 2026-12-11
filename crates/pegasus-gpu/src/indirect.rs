@@ -1,1124 +1,852 @@
-//! Indirect execution's arguments, bounded before the GPU reads them. The
-//! title's own compute passes write most of them; a pass we drop or
-//! translate wrongly leaves whatever the memory held, and a draw of four
-//! billion vertices or a dispatch past the host's limits runs until the
-//! host resets the display driver. So active records are copied and clamped
-//! on the GPU into a device-local scratch buffer, just before execution, by a
-//! compute shader of ours (HLSL compiled by the system's compiler; a 5.1
-//! shader with its root signature inside), leaving the title's argument and
-//! count buffers untouched.
+//! Bounds on the argument records of indirect execution, applied on the GPU
+//! right before the records are used.
 //!
-//! Each clamp of a recording writes a place of the list's scratch buffer
-//! of its own (`HostList::indirect_slot`), which stays in the common state
-//! as the host copies do: what orders the record's write before the
-//! clamp's read is the title's barrier to execute-indirect, widened to the
-//! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
-//! by atomics only (in the source below), between clamps unordered. The
-//! executions that read the scratch record no barrier of their own.
+//! The title's compute passes write most indirect records. If we drop or
+//! mistranslate one of those passes, the record keeps whatever bytes were
+//! there, and a draw of billions of vertices or a dispatch beyond what the
+//! host accepts keeps the GPU busy until the driver is reset. So each active
+//! record is copied, with its counts clamped, into a device-local scratch
+//! buffer by a compute shader of ours ([`SOURCE`], compiled at
+//! run time by the system's compiler as a 5.1 shader). The title's argument
+//! and count buffers are never written.
 //!
-//! When a count buffer is given, threads at or past `min(max, count)` return
-//! immediately without charging the list's budget or reading uninitialized
-//! tail slots. Each list has a budget (2^27 vertex instances or threads,
-//! groups counted as 64 threads, mesh groups as 128): active records past it
-//! run empty, saturating without 32-bit wraparound so a list of thousands of
-//! garbage records cannot run for seconds either.
+//! **Ordering.** Every clamp in a recording writes its own place in the
+//! list's scratch buffer (`HostList::indirect_slot`), which stays in the
+//! common state like the host copies. The title's barrier before the
+//! execution, widened to cover the clamp's compute read
+//! (`crate::barriers` `Read::widen`), orders the record's write before the
+//! clamp reads it; one global barrier after the clamp
+//! (`crate::barriers::OwnWait::AfterClamp`) orders the clamp's write before the
+//! execution fetches it. The budget words are only touched by the shader's
+//! atomics, unordered between clamps; the executions reading the scratch
+//! add no barrier of their own.
 //!
-//! A draw record of 2^23 or more vertices or indices an instance, and a
-//! mesh record over 65,535 groups, is a slot the title has not filled (it
-//! leaves all ones there): such a record runs empty and charges nothing.
+//! **Counts and budget.** With a count buffer, threads at or past
+//! `min(max, count)` return early: they charge nothing and read no unwritten
+//! tail. Each list has a budget of 2^27 vertex instances or threads (a group
+//! costs 64, a mesh group 128); active records past it run empty. The sum
+//! saturates rather than wrapping, so thousands of garbage records cannot
+//! run for seconds either.
 //!
-//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
-//! instances, 65,535 groups per dimension and 2^20 per dispatch,
-//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
-//! the title needs more.
+//! **Unfilled slots.** A draw record asking 2^23 or more vertices or indices
+//! per instance, or a mesh record over 65,535 groups, is a slot the title
+//! left filled with ones; it runs empty and is not charged.
+//!
+//! The limits (under 2^23 vertices per instance, 2^26 vertex instances,
+//! 65,535 groups per dimension and 2^20 per dispatch, one-dimensional mesh
+//! dispatches, the budget) would also cut genuine work past them; raise
+//! them if the title ever needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicU64;
+
+use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+};
 use windows::core::s;
 
-use crate::host::{HostList, host};
+use crate::barriers::{self, OwnWait};
+use crate::host::HostList;
 
-// Written for both compilers `D3DCompile` may be: Microsoft's and, under
-// Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
-// methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
-// Root SRVs/UAVs take structured word buffers identically.
+/// The clamp shader. `D3DCompile` may be Microsoft's compiler or, under
+/// Wine, vkd3d-shader's, which has no methods on byte-address buffers, no
+/// `[allow_uav_condition]` and no root signature inside the source.
+///
+/// This text has been compiled and run only with Microsoft's compiler (on
+/// the device, by the tests in `clamp_tests`), not with vkd3d-shader. It is
+/// kept to the constructs of the text it replaced, which did run under
+/// Wine: one entry function and no other functions, no macros, the same
+/// intrinsics (`min`, `max`, the `Interlocked` atomics on the budget words,
+/// `GroupMemoryBarrierWithGroupSync`), `uint`, `uint3` and `bool` values,
+/// root views over structured `uint` buffers, group-shared `uint` arrays
+/// and words, and the same statement and operator forms. It uses no
+/// construct that text lacked. Its `SPLIT` must equal ours ([`SPLIT`]).
 const SOURCE: &str = r#"
-cbuffer Record : register(b0) {
-    uint kind;
-    uint stride;
-    uint records;
-    uint args_offset;
-    // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
-    uint has_count;
-    // (In the check: the program's tag.)
-    uint count_offset;
+// One thread per argument record, 64 to a group. Each thread reads its
+// record, bounds it and notes what it costs; the group's first thread
+// charges the group's records to the list's budget with one exchange and
+// finds the first that no longer fits; then each thread writes its record,
+// emptied if it was refused.
+cbuffer ClampJob : register(b0) {
+    // 0 draw, 1 indexed draw, 2 dispatch, anything else a mesh dispatch.
+    uint record_kind;
+    // Bytes from one record to the next, read and written alike.
+    uint record_bytes;
+    // Records asked for; the count word may lower it.
+    uint record_total;
+    // Byte offset of the first record read.
+    uint first_byte;
+    // Bit 0: read the count word. Bit 2: a dispatch written as SPLIT
+    // records of at most PER_DIMENSION groups in x. Bit 3: only look at
+    // one record that runs unchanged.
+    uint mode;
+    // Byte offset of the count word; in the look, the program's tag.
+    uint count_byte;
 };
-StructuredBuffer<uint> src_args : register(t0);
-StructuredBuffer<uint> count_buf : register(t1);
-RWStructuredBuffer<uint> dst_args : register(u0);
-// The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
+StructuredBuffer<uint> records_in : register(t0);
+StructuredBuffer<uint> count_in : register(t1);
+RWStructuredBuffer<uint> records_out : register(u0);
+// The list's words. 0: work charged, in vertex instances or threads.
+// 1 and 2: the most groups one mesh record asked, and all they asked.
+// 5: records that were changed. 6: records looked at. 7 to 9: the look.
 RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
-// The vertices or indices an instance from which a draw record runs empty.
-static const uint MOST_DRAW = 1u << 23;
-// Groups of one dispatch; more run empty.
-static const uint GROUPS = 1u << 20;
-// The parts of a dispatch written in parts (the layer's SPLIT, the same number).
+
+static const uint COUNTED = 1u;
+static const uint IN_PARTS = 4u;
+static const uint LOOK_ONLY = 8u;
+// What a list may run in all (2^27); past it, records run empty.
+static const uint BUDGET = 134217728u;
+// Vertices or indices per instance (2^23) from which a draw record is a
+// slot the title never filled: it runs empty and costs nothing.
+static const uint UNFILLED_DRAW = 8388608u;
+// Vertex instances one draw may run (2^26).
+static const uint DRAW_MOST = 67108864u;
+// Groups in one dimension, and in one whole dispatch (2^20).
+static const uint PER_DIMENSION = 65535u;
+static const uint DISPATCH_MOST = 1048576u;
+// Threads charged for one group of a dispatch and of a mesh dispatch.
+static const uint DISPATCH_GROUP_COST = 64u;
+static const uint MESH_GROUP_COST = 128u;
+// Parts of a dispatch written in parts; it must equal the layer's.
 static const uint SPLIT = 4;
-// Each group charges the budget once: the costs of its records go here,
-// one thread charges their sum, saturating as each record would in lane
-// order, and every thread then reads whether its own record fitted. A
-// compare and swap per record, 64 threads racing for one word, cost a
-// round for each record, and in memory the CPU maps (where the
-// budget was) every atomic crosses the bus on a card of its own.
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint group_all_fit;
-groupshared uint largest_asked;
-groupshared uint all_asked;
-groupshared uint changed_count;
+
+// Per lane, for the first thread: the cost, the mesh groups asked, and
+// whether the record changes if it runs and if it is refused (1 or 0).
+groupshared uint lane_cost[64];
+groupshared uint lane_asked[64];
+groupshared uint lane_moves[64];
+groupshared uint lane_drops[64];
+// Lanes from here on whose record costs anything do not run.
+groupshared uint run_below;
+
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint eff_count = records;
-    // Bit 3: the check of one dispatch record executed as made (one group,
-    // diagnostics): budget word 7 counts a record that asks more than
-    // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
-    // tag of a program whose record did. No record is active then: nothing
-    // else is charged or written.
-    if ((has_count & 8u) != 0) {
-        if (id.x == 0) {
-            uint at = args_offset / 4u;
-            uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
-            uint was;
-            if (max(given.x, max(given.y, given.z)) > 65535u) {
-                InterlockedAdd(budget[7], 1u, was);
-                InterlockedMax(budget[9], count_offset, was);
+void main(uint3 dtid : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    uint record = dtid.x;
+
+    // How many records this dispatch bounds. The look at one record the
+    // layer runs as the title made it bounds none: word 7 counts it when a
+    // dimension passes PER_DIMENSION, word 9 then keeps the largest tag
+    // of such a program, word 8 the largest x seen.
+    uint bound = record_total;
+    if ((mode & LOOK_ONLY) != 0) {
+        if (record == 0) {
+            uint look_at = first_byte / 4u;
+            uint3 seen = uint3(records_in[look_at], records_in[look_at + 1u], records_in[look_at + 2u]);
+            bool past = seen.x > PER_DIMENSION || seen.y > PER_DIMENSION || seen.z > PER_DIMENSION;
+            uint prior;
+            if (past) {
+                InterlockedAdd(budget[7], 1u, prior);
+                InterlockedMax(budget[9], count_byte, prior);
             }
-            InterlockedMax(budget[8], given.x, was);
+            InterlockedMax(budget[8], seen.x, prior);
         }
-        eff_count = 0;
+        bound = 0;
+    } else if ((mode & COUNTED) != 0) {
+        bound = min(bound, count_in[count_byte / 4u]);
     }
-    bool split = (has_count & 4u) != 0;
-    if ((has_count & 1u) != 0) {
-        eff_count = min(eff_count, count_buf[count_offset / 4u]);
+
+    // The group's records; a group past the count has none and leaves
+    // the list's words alone.
+    uint group_first = record - lane;
+    uint n = bound > group_first ? min(bound - group_first, 64u) : 0u;
+    bool has_record = record < bound;
+    uint words = record_bytes / 4u;
+    uint read_at = first_byte / 4u + record * words;
+    uint write_at = record * words;
+    bool draw = record_kind <= 1u;
+    bool in_parts = (mode & IN_PARTS) != 0;
+
+    // Lanes without a record cost nothing and read nothing.
+    uint3 asked = uint3(0u, 0u, 0u);
+    uint3 kept = uint3(0u, 0u, 0u);
+    uint cost = 0u;
+    if (has_record && draw) {
+        // A draw keeps its counts, its instances cut to DRAW_MOST vertex
+        // instances in all, unless it is an unfilled slot.
+        asked = uint3(records_in[read_at], records_in[read_at + 1u], 0u);
+        uint per_instance = asked.x;
+        uint instances = asked.y;
+        if (per_instance >= UNFILLED_DRAW) {
+            per_instance = 0u;
+            instances = 0u;
+        }
+        instances = min(instances, DRAW_MOST / max(per_instance, 1u));
+        kept = uint3(per_instance, instances, 0u);
+        cost = per_instance * instances;
+    } else if (has_record && record_kind == 2u) {
+        // A dispatch: each dimension at most PER_DIMENSION, except x of a
+        // flat one written in parts, which may fill every part (a record
+        // that is not flat there is garbage nothing wrote). Past
+        // DISPATCH_MOST groups in all it runs nothing.
+        asked = uint3(records_in[read_at], records_in[read_at + 1u], records_in[read_at + 2u]);
+        kept = min(asked, uint3(PER_DIMENSION, PER_DIMENSION, PER_DIMENSION));
+        bool flat = kept.y <= 1u && kept.z <= 1u;
+        if (in_parts && flat && asked.x <= SPLIT * PER_DIMENSION) {
+            kept.x = asked.x;
+        }
+        // Both factors are at most PER_DIMENSION, or y is at most 1, so
+        // the plane fits 32 bits; the division keeps the whole product
+        // from having to.
+        uint plane = kept.x * kept.y;
+        if (plane != 0 && kept.z > DISPATCH_MOST / plane) {
+            kept = uint3(0u, 0u, 0u);
+        }
+        cost = kept.x * kept.y * kept.z * DISPATCH_GROUP_COST;
+    } else if (has_record) {
+        // A mesh dispatch: the console's are flat. One asking more groups
+        // in x than a dispatch runs is a slot the title never filled (all
+        // ones): it runs nothing and asks nothing, since as PER_DIMENSION
+        // groups its meshlets would read on through the garbage beside it.
+        asked = uint3(records_in[read_at], records_in[read_at + 1u], records_in[read_at + 2u]);
+        if (asked.x <= PER_DIMENSION) {
+            kept = uint3(asked.x, min(asked.y, 1u), min(asked.z, 1u));
+        }
+        cost = kept.x * kept.y * kept.z * MESH_GROUP_COST;
     }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
-    bool active = id.x < eff_count;
-    uint stride_words = stride / 4u;
-    uint src_at = (args_offset / 4u) + id.x * stride_words;
-    uint dst_at = id.x * stride_words;
-    uint rkind = kind;
-    uint cost = 0;
-    uint asked = 0;
-    uint2 draw_counts = uint2(0, 0);
-    uint3 groups = uint3(0, 0, 0);
-    uint3 orig = uint3(0, 0, 0);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-        changed_count = 0;
-        group_all_fit = 0;
-    }
-    if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
-        uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        orig = uint3(want.x, want.y, 0u);
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (a window checker found 90 records of 2^24
-        // vertices in one list).
-        if (want.x >= MOST_DRAW) {
-            want = uint2(0, 0);
-        }
-        uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        draw_counts = uint2(count, instances);
-    } else if (active && rkind == 2) {
-        uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
-        orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
-        }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 64u;
-        groups = g;
-    } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
-        orig = g;
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
-        // beside it, past every buffer.
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
-        }
-        asked = g.x;
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
-    }
-    costs[gi] = cost;
+    lane_cost[lane] = cost;
+    lane_asked[lane] = (has_record && record_kind > 2u) ? kept.x : 0u;
+    bool moves = kept.x != asked.x || kept.y != asked.y || kept.z != asked.z;
+    bool drops = asked.x != 0 || asked.y != 0 || asked.z != 0;
+    lane_moves[lane] = (has_record && moves) ? 1u : 0u;
+    lane_drops[lane] = (has_record && drops) ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2 && asked != 0) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // Pre-sum the group's cost once, breaking immediately with sticky
-        // `BUDGET + 1u` on overflow so `BUDGET - total_cost` can never
-        // underflow or wrap 32-bit unsigned arithmetic. When the whole group
-        // fits, the CAS retries in O(1) and skips the per-record `fits[]`
-        // pass; otherwise we fall back to the exact lane-order saturating walk.
-        uint total_cost = 0;
-        for (uint j = 0; j < n; j++) {
-            uint c = costs[j];
+
+    // The first thread sums the group's costs (BUDGET + 1 once past
+    // BUDGET), adds them to the list's work up to BUDGET, walks them in
+    // lane order to find the first that no longer fits (from there on only
+    // free records run), and adds the group's numbers to the list's words,
+    // one atomic each.
+    if (lane == 0u && n != 0u) {
+        uint total_cost = 0u;
+        for (uint k = 0u; k < n; k++) {
+            uint c = lane_cost[k];
             if (c > BUDGET - total_cost) {
                 total_cost = BUDGET + 1u;
                 break;
             }
             total_cost += c;
         }
-        if (total_cost == 0) {
-            group_all_fit = 1u;
-        } else {
-            uint before;
-            InterlockedOr(budget[0], 0, before);
-            bool all_fit = false;
-            while (before < BUDGET) {
-                uint next;
-                if (total_cost <= BUDGET - before) {
-                    next = before + total_cost;
-                    all_fit = true;
-                } else {
-                    all_fit = false;
-                    next = before;
-                    for (uint j = 0; j < n; j++) {
-                        uint c = costs[j];
-                        if (c > 0 && next < BUDGET) {
-                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
-                        }
-                    }
+        // Free records need no room, and then the budget is not read.
+        uint room = 0u;
+        if (total_cost != 0) {
+            uint start;
+            InterlockedAdd(budget[0], 0u, start);
+            while (start < BUDGET) {
+                uint target = min(start + total_cost, BUDGET);
+                uint found;
+                InterlockedCompareExchange(budget[0], start, target, found);
+                if (found == start) {
+                    break;
                 }
-                if (next == before) break;
-                uint prev;
-                InterlockedCompareExchange(budget[0], before, next, prev);
-                if (prev == before) break;
-                before = prev;
+                start = found;
             }
-            if (all_fit && before < BUDGET) {
-                group_all_fit = 1u;
-            } else {
-                uint at = before;
-                for (uint k = 0; k < n; k++) {
-                    uint c = costs[k];
-                    uint fit = 1;
-                    if (c > 0) {
-                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
-                    }
-                    fits[k] = fit;
-                }
+            room = start < BUDGET ? BUDGET - start : 0u;
+        }
+        uint refused_from = 64u;
+        uint changed_count = 0u;
+        uint mesh_largest = 0u;
+        uint mesh_total = 0u;
+        for (uint at = 0u; at < n; at++) {
+            uint price = lane_cost[at];
+            bool fits = price <= room;
+            room = fits ? room - price : 0u;
+            if (!fits) {
+                refused_from = min(refused_from, at);
             }
+            changed_count += fits ? lane_moves[at] : lane_drops[at];
+            mesh_largest = max(mesh_largest, lane_asked[at]);
+            mesh_total += lane_asked[at];
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
-    if (active) {
-        // Diagnostics, budget words 5 and 6: aggregate changed records in
-        // group-shared memory instead of issuing per-thread global atomics,
-        // reusing the cached original words instead of re-reading src_args.
-        bool changed;
-        if (rkind <= 1) {
-            uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != orig.x || out2.y != orig.y;
-        } else {
-            uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
-        }
-        if (changed) {
-            uint was;
-            InterlockedAdd(changed_count, 1u, was);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
+        run_below = refused_from;
         uint was;
-        if (rkind > 2 && all_asked != 0) {
-            InterlockedMax(budget[1], largest_asked, was);
-            InterlockedAdd(budget[2], all_asked, was);
+        if (mesh_total != 0) {
+            InterlockedMax(budget[1], mesh_largest, was);
+            InterlockedAdd(budget[2], mesh_total, was);
         }
         InterlockedAdd(budget[6], n, was);
-        if (changed_count != 0) {
+        if (changed_count != 0u) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
-    if (!active) {
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!has_record) {
         return;
     }
-    if (rkind <= 1) {
-        if (over) {
-            draw_counts = uint2(0, 0);
+    if (cost != 0 && lane >= run_below) {
+        kept = uint3(0u, 0u, 0u);
+    }
+    if (!draw && in_parts) {
+        // SPLIT records, three words each: the first PER_DIMENSION groups
+        // in x in the first, the next in the second, and so on; parts past
+        // the groups get none.
+        uint left = kept.x;
+        for (uint part = 0u; part < SPLIT; part++) {
+            uint take = min(left, PER_DIMENSION);
+            uint part_at = write_at + 3u * part;
+            records_out[part_at] = take;
+            records_out[part_at + 1u] = kept.y;
+            records_out[part_at + 2u] = kept.z;
+            left = left - take;
         }
-        dst_args[dst_at] = draw_counts.x;
-        dst_args[dst_at + 1u] = draw_counts.y;
-        for (uint off = 2u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
-        }
-    } else {
-        if (over) {
-            groups = uint3(0, 0, 0);
-        }
-        if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
-                uint before = part * 65535u;
-                uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
-                dst_args[dst_at + part * 3u] = x;
-                dst_args[dst_at + part * 3u + 1u] = groups.y;
-                dst_args[dst_at + part * 3u + 2u] = groups.z;
-            }
-            return;
-        }
-        dst_args[dst_at] = groups.x;
-        dst_args[dst_at + 1u] = groups.y;
-        dst_args[dst_at + 2u] = groups.z;
-        for (uint off = 3u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
-        }
+        return;
+    }
+    // The bounded counts (two for a draw, three otherwise), then the rest
+    // of the record as it was read.
+    uint head = draw ? 2u : 3u;
+    records_out[write_at] = kept.x;
+    records_out[write_at + 1u] = kept.y;
+    if (!draw) {
+        records_out[write_at + 2u] = kept.z;
+    }
+    for (uint word = head; word < words; word += 1u) {
+        records_out[write_at + word] = records_in[read_at + word];
     }
 }
 "#;
 
-struct Clamp {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+/// The compiled clamp: its root signature and compute pipeline.
+struct ClampPso {
+    signature: ID3D12RootSignature,
+    state: ID3D12PipelineState,
 }
 
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Clamp {}
-// SAFETY: as above.
-unsafe impl Sync for Clamp {}
+// SAFETY: D3D12 root signatures and pipeline states are free-threaded.
+unsafe impl Send for ClampPso {}
+// SAFETY: as above; neither is mutated after creation.
+unsafe impl Sync for ClampPso {}
 
-fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-                None
-            }
-        })
-        .as_ref()
+/// The clamp, built once on first use. If it cannot be built, indirect
+/// execution is dropped for the whole run (said once).
+fn pipeline() -> Option<&'static ClampPso> {
+    static BUILT: std::sync::OnceLock<Option<ClampPso>> = std::sync::OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        let made = crate::host::host()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|h| build(&h.device, SOURCE));
+        made.inspect_err(
+            |why| tracing::warn!(error = %why, "no argument clamp: indirect execution dropped"),
+        )
+        .ok()
+    });
+    built.as_ref()
 }
 
-/// The clamp's pipeline: one of our own that any run can make, for what
-/// the host says of itself in a pipeline's cached blob
-/// (`crate::pipeline::blobs`).
-pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
-    clamp().map(|c| &c.pso)
+/// The clamp's pipeline state. Every run can create it, so
+/// `crate::pipeline::blobs` uses it to learn what the host writes about
+/// itself into a cached pipeline blob.
+pub(crate) fn clamp_pipeline() -> Option<&'static ID3D12PipelineState> {
+    pipeline().map(|p| &p.state)
 }
 
-fn make() -> windows::core::Result<Clamp> {
-    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+/// The bytes a blob holds.
+///
+/// # Safety
+/// The blob must be alive for the returned slice's lifetime.
+unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: a blob's pointer and size describe its own buffer.
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
 }
 
-fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
-}
-
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
+/// Compiles `source` and creates the clamp on `device`: compilation first,
+/// then the root signature, then the pipeline.
+fn build(device: &ID3D12Device, source: &str) -> windows::core::Result<ClampPso> {
+    let mut bytecode: Option<ID3DBlob> = None;
+    let mut messages: Option<ID3DBlob> = None;
+    // SAFETY: `source` and the literal names outlive the call; the out
+    // pointers are our locals.
+    let result = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("clamp"),
+            s!("indirect_clamp"),
             None,
             None,
             s!("main"),
             s!("cs_5_1"),
             0,
             0,
-            &mut code,
-            Some(&mut errors),
+            &mut bytecode,
+            Some(&mut messages),
         )
     };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+    if let Err(failure) = result {
+        if let Some(messages) = &messages {
+            // SAFETY: `messages` is alive here.
+            let log = String::from_utf8_lossy(unsafe { blob_bytes(messages) });
+            tracing::warn!("argument clamp: its shader did not compile: {log}");
         }
-        return Err(e);
+        return Err(failure);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
-    // SAFETY: the blob's own bytes.
-    unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+    let bytecode = bytecode.ok_or_else(windows::core::Error::empty)?;
+    let signature = root_layout(device)?;
+    // SAFETY: `bytecode` lives through the call; the description borrows the
+    // root signature without adding a reference, as D3D12 expects.
+    let state = unsafe {
+        let program = blob_bytes(&bytecode);
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&signature),
             CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
+                pShaderBytecode: program.as_ptr().cast(),
+                BytecodeLength: program.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
-    }
+        };
+        device.CreateComputePipelineState(&desc)?
+    };
+    Ok(ClampPso { signature, state })
 }
 
-/// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
-fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
-    crate::host::root_signature_from_params(
-        device,
-        &[
-            crate::host::root_param_constants(0, 6),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
-        ],
-    )
+/// Root parameter slots, in the shader's register order.
+mod slot {
+    /// Six constants at b0.
+    pub(super) const CONSTANTS: u32 = 0;
+    /// The records read (t0) and the count buffer (t1).
+    pub(super) const RECORDS: u32 = 1;
+    pub(super) const COUNT: u32 = 2;
+    /// The records written (u0) and the list's budget words (u1).
+    pub(super) const OUT: u32 = 3;
+    pub(super) const BUDGET: u32 = 4;
 }
 
-/// Minimum record byte stride for a supported PC indirect argument `kind`.
-fn min_stride(kind: u32) -> Option<u32> {
-    match kind {
-        0 => Some(16),
-        1 => Some(20),
-        2 | 10 => Some(12),
-        _ => None,
-    }
+/// Words of constants the shader takes.
+const CONSTANT_WORDS: u32 = 6;
+
+/// Constants at b0, then SRVs t0 and t1, then UAVs u0 and u1.
+fn root_layout(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    use crate::host::{root_constants, root_signature_of, root_view};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_TYPE_SRV as SRV,
+        D3D12_ROOT_PARAMETER_TYPE_UAV as UAV,
+    };
+    let views = [(SRV, 0), (SRV, 1), (UAV, 0), (UAV, 1)];
+    let parameters: Vec<D3D12_ROOT_PARAMETER> = std::iter::once(root_constants(0, CONSTANT_WORDS))
+        .chain(views.map(|(kind, register)| root_view(kind, register)))
+        .collect();
+    root_signature_of(device, &parameters)
 }
 
-/// Validates record alignment and returns the scratch byte size `stride * records`.
+/// Record kinds the clamp knows: draws (0), indexed draws (1), dispatches
+/// (2), and mesh dispatches (anything above 2; the host's is 10).
+const DISPATCH: u32 = 2;
+
+/// The smallest record of a kind, in bytes; `None` for a kind we never clamp.
+fn record_size(kind: u32) -> Option<u32> {
+    let words = match kind {
+        0 => 4,
+        1 => 5,
+        DISPATCH | 10 => 3,
+        _ => return None,
+    };
+    Some(words * 4)
+}
+
+/// The scratch bytes a clamp of `records` records of `kind`, `stride` bytes
+/// apart, needs: `None` when the stride is too short or off four bytes,
+/// either offset is off four bytes, or the total passes 32 bits.
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
-    let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    let aligned = |value: u64| value % 4 == 0;
+    let fits = stride >= record_size(kind)?
+        && aligned(u64::from(stride))
+        && aligned(src_offset)
+        && count_offset.is_none_or(aligned);
+    if !fits {
         return None;
     }
-    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
-        return None;
-    }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
-    (bytes <= u64::from(u32::MAX)).then_some(bytes)
+    let total = u64::from(stride).checked_mul(u64::from(records))?;
+    (total <= u64::from(u32::MAX)).then_some(total)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them. Four parts run 262,140 groups in x: the
-/// records of [`OVER`] reach 129,600 at a 3840x2160 scene (two parts held
-/// 131,070, with no room above that size).
+/// A buffer address the shader can index in 32-bit words: the buffer's
+/// base with the offset passed as a constant when `offset + span` fits 32
+/// bits, else the base moved up to the offset (`None` on overflow) and 0.
+fn window(base: u64, offset: u64, span: u64) -> Option<(u64, u32)> {
+    let small = offset
+        .checked_add(span)
+        .is_some_and(|end| end <= u64::from(u32::MAX));
+    if small {
+        Some((base, offset as u32))
+    } else {
+        Some((base.checked_add(offset)?, 0))
+    }
+}
+
+/// How many parts [`bound_split`] cuts a dispatch into, the most groups in
+/// x each part runs, and the bytes of one part's record. Four parts give
+/// 262,140 groups in x; the programs of [`OVER`] ask up to 129,600 at a
+/// 3840x2160 scene (two parts gave 131,070, with no headroom past that).
 pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
-/// Records, in `list`, the non-destructive clamp of the record at `src` of
-/// one dispatch that a program with a group base runs
-/// (`pegasus_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
-/// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
-/// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
-    let spec = (2, 12, 1);
-    validate_layout(spec, src.1, None)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
-}
-
-/// Bits of the clamp's `has_count`.
+/// Flags added to the shader's `has_count` word: the dispatch is written in
+/// parts.
 const IN_PARTS: u32 = 4;
-/// The check of a record executed as made ([`record_check`]).
+/// Flag for the check of a record executed unchanged ([`record_check`]).
 #[cfg(feature = "diagnostics")]
-const CHECK: u32 = 8;
+const CHECK_ONLY: u32 = 1 << 3;
 
-/// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]): what keeps its record at
-/// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
-/// says it can pass them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Bound {
-    /// The CPU writes the count and caps it: the batch cull's blocks
-    /// (at most 17 and 1,024).
-    Cpu = 0,
-    /// The writer adds a fixed amount once per group of a dispatch of its
-    /// own (the classified gathers, at most 9,180 at 2160p; the
-    /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
-    Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
-    Screen = 2,
-    /// No bound is read for it, and nothing read says its record can pass
-    /// the limit (it is not one of [`OVER`]); a diagnostics build checks
-    /// every such record ([`record_check`]).
-    Unread = 3,
+/// Records into `list` the clamp of one dispatch record at `src`, of a
+/// program with a group base (`pegasus_shader::emit::USER_GROUP_BASE`) that
+/// is one of [`OVER`]. The record is written as [`SPLIT`] consecutive
+/// records into the list's scratch: the first runs the first [`PART`]
+/// groups in x, the next the following ones, and so on (empty when none are
+/// left). The console runs up to 115,200 groups in one such dispatch (the
+/// final gather of indirect light: 8 per 16x16 tile at 2560x1440); clamped
+/// to one host dispatch, the bottom tiles of the screen kept stale light.
+/// Returns the scratch buffer and the offset of the first part.
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+) -> Option<(ID3D12Resource, u64)> {
+    let layout = (DISPATCH, PART_BYTES as u32, 1);
+    validate_layout(layout, src.1, None)?;
+    let clamp = pipeline()?;
+    let budget = list.budget()?;
+    let (scratch, offset) = list.indirect_slot(u64::from(SPLIT) * PART_BYTES)?;
+    let target = (&scratch, offset);
+    clamp_then_order(list, clamp, target, budget, src, None, layout, IN_PARTS)
+        .then_some((scratch, offset))
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+/// Why an indirect dispatch of a program with a group base runs as the
+/// title made it rather than in parts ([`bounded`]): what keeps its record
+/// at or under [`PART`] groups in x at every render size we use (at most
+/// 3840x2160, 240 x 136 tiles of 16 pixels), or that nothing read says it
+/// can pass that. Its value indexes the diagnostics counts in `crate::draw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountBound {
+    /// The CPU writes the count and caps it (the batch cull's blocks: 17
+    /// and 1,024 at most).
+    CpuCapped,
+    /// Its writer adds a fixed amount once per group of a dispatch of its own
+    /// (classified gathers, up to 9,180 at 2160p; reconstruction, 1,170 at
+    /// 1080p; water simulation, 1,024).
+    PerGroup,
+    /// Its writer adds once per 16x16 screen tile (up to 32,640).
+    PerTile,
+    /// No bound was read and nothing read says the record can pass the limit
+    /// (it is not in [`OVER`]); diagnostics builds check each such record
+    /// ([`record_check`]).
+    Unchecked,
+}
+
+/// Programs whose indirect dispatches run in parts ([`bound_split`]):
+/// their writer's arithmetic lets the record pass [`PART`] groups in x at a
+/// render size we use. Sorted by hash.
+static OVER: [&str; 11] = [
+    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked (seen from its content)
+    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized (129,600 at 2160p)
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0 (115,200 at 1440p)
+    "34992f2b65a789a5", // TemporalResolve1_Alpha (129,600 at 2160p)
+    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard (seen from its content)
+    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics (129,600 at 2160p)
+    "940c2635dc1312f4", // FinalGather_1_1_1_0 (115,200 at 1440p)
+    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized (as its scalar twin)
+    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized (as its scalar twin)
+    "cad2edef5ecea3ba", // Transmission (129,600 at 2160p)
+    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized (as the reduce pass)
 ];
 
-/// The programs whose record's bound is read ([`Bound`]), by hash, in
-/// order.
-const BOUNDED: &[(&str, Bound)] = &[
-    ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
-    ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
-    ("06796b9a23b4a7b1", Bound::Writer), // GatherRaymarchedLocalLightsClassified13
-    ("0a4eca09cad151c0", Bound::Writer), // Gather_Classified_31
-    ("0d6e8ac93ccea91b", Bound::Writer), // GatherRaymarchedLocalLightsClassified6
-    ("13f18b271bfdaca6", Bound::Writer), // GatherRaymarchedLocalLightsClassified28
-    ("1ac5f63486c4698b", Bound::Writer), // GatherRaymarchedLocalLightsClassified30
-    ("20ab5ea44cad8dca", Bound::Writer), // GatherRaymarchedLocalLightsClassified3
-    ("26cf79a814c4a7c8", Bound::Writer), // Gather_Classified_25
-    ("2854b7f2e22168ed", Bound::Screen), // NearPlaneTileClassificationSingleRender_UseEarlyOut
-    ("2862e80ae0bfbd1f", Bound::Writer), // Gather_Classified_5
-    ("2d1a812e23c2b70f", Bound::Writer), // GatherRaymarchedLocalLightsClassified11
-    ("2dc1a06791036e46", Bound::Writer), // GatherRaymarchedLocalLightsClassified8
-    ("374e035a642e7955", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck_UseEarlyOut
-    ("38c735dff962d023", Bound::Writer), // Sweep
-    ("3b471c122be79b3e", Bound::Cpu), // BatchCullMeshlets
-    ("481d8caa494c661c", Bound::Writer), // Gather_Classified_22
-    ("4a88a9732b2f30c4", Bound::Writer), // GatherRaymarchedLocalLightsClassified10
-    ("4c97c2ac777ebc3c", Bound::Writer), // GatherRaymarchedLocalLightsClassified5
-    ("4c9cd93d98b9347f", Bound::Writer), // GatherRaymarchedLocalLightsClassified15
-    ("4fed4bf6248dbea2", Bound::Writer), // GatherRaymarchedLocalLightsClassified29
-    ("542917a7b1af4dcd", Bound::Writer), // GatherRaymarchedLocalLightsClassified21
-    ("5b919f378a79b1a1", Bound::Writer), // GatherRaymarchedLocalLightsClassified19
-    ("5d31643ffcd84085", Bound::Writer), // Gather_Classified_27
-    ("5d6ccbb896943e8f", Bound::Screen), // NearPlaneTileClassificationSingleRender
-    ("5e197ce95da2d6ad", Bound::Writer), // GatherRaymarchedLocalLightsClassified22
-    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std
-    ("6697dff15287e544", Bound::Writer), // GatherRaymarchedLocalLightsClassified16
-    ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
-    ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
-    ("756fa3f4e4b4e935", Bound::Writer), // Gather_Classified_29
-    ("764ca63daec9c616", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows
-    ("776d835da5ffa646", Bound::Writer), // Gather_Classified_18
-    ("782e8e19cfa21ce1", Bound::Writer), // GatherRaymarchedLocalLightsClassified12
-    ("7a071f906f98311b", Bound::Writer), // GatherRaymarchedLocalLightsClassified20
-    ("7c1419b5888b6d38", Bound::Writer), // Gather_Classified_4
-    ("7cd148448c6f5f5e", Bound::Screen), // ClearTileSingleRender
-    ("84eafa50504bc9ef", Bound::Writer), // Gather_Classified_16
-    ("85f8e9aba7fde2a6", Bound::Writer), // Gather_Classified_20
-    ("87df99711607dd60", Bound::Writer), // Gather_Classified_19
-    ("8a7b68076089f7a8", Bound::Writer), // Gather_Classified_17
-    ("8bbcbda6008eaa37", Bound::Writer), // Gather_Classified_2
-    ("8d0899ce5fcf72a7", Bound::Writer), // GatherRaymarchedLocalLightsClassified9
-    ("90f66a7ce8cd6085", Bound::Writer), // Gather_Classified_7
-    ("9146291b38ea9ce1", Bound::Cpu), // BatchCullInitArgs
-    ("915ed81ea580a276", Bound::Writer), // Gather_Classified_3
-    ("919bafe017d59512", Bound::Writer), // Gather_Classified_11
-    ("95233550c259a69e", Bound::Writer), // GatherRaymarchedLocalLightsClassified31
-    ("962a7cfc5520cf4f", Bound::Writer), // GatherRaymarchedLocalLightsClassified7
-    ("982f3cccd5c04294", Bound::Writer), // ReconstructRaymarchClassifiedNoAlpha
-    ("9c15f00bc28065f6", Bound::Writer), // GatherRaymarchedLocalLightsClassified0
-    ("9c6637ef8c1f1d96", Bound::Writer), // Gather_Classified_13
-    ("a76402b7158613cf", Bound::Writer), // Gather_Classified_23
-    ("a9983f75e1e974a1", Bound::Writer), // GatherRaymarchedLocalLightsClassified14
-    ("aa1b3f9d32f16240", Bound::Screen), // FillTileSingleRender
-    ("ab8bd5a9904baf76", Bound::Writer), // GatherRaymarchedLocalLightsClassified2
-    ("b3077d23eaff71b8", Bound::Writer), // Gather_Classified_14
-    ("b461734931c923ed", Bound::Writer), // GatherRaymarchedLocalLightsClassified18
-    ("b4939788e50c1ed7", Bound::Writer), // Gather_Classified_12
-    ("b90ad53ea8b086b0", Bound::Writer), // GatherRaymarchedLocalLightsClassified26
-    ("bba90b2f0ff2eada", Bound::Writer), // Gather_Classified_9
-    ("bc6ca78d5425c179", Bound::Writer), // Gather_Classified_1
-    ("c33149466b5352ed", Bound::Writer), // Gather_Classified_28
-    ("c5c4a7e31b5aa399", Bound::Writer), // GatherRaymarchedLocalLightsClassified27
-    ("c7feccae4e01e454", Bound::Writer), // Gather_Classified_0
-    ("ce30cb330ef34306", Bound::Writer), // Gather_Classified_10
-    ("d1934235b4c1a802", Bound::Writer), // GatherRaymarchedLocalLightsClassified17
-    ("d6328cc01ebc6026", Bound::Screen), // FillTileSingleRender_BoundsCheck
-    ("d650520811a54b13", Bound::Screen), // ClearTileSingleRender_BoundsCheck
-    ("d9978c76c746d809", Bound::Writer), // ReconstructRaymarchClassifiedFull
-    ("dafaedf3b3cf3c09", Bound::Writer), // GatherRaymarchedLocalLightsClassified1
-    ("db18772fff8e2c62", Bound::Writer), // Gather_Classified_21
-    ("dd1a1a8167ae636e", Bound::Writer), // Gather_Classified_24
-    ("df3aef23e6df0b24", Bound::Writer), // Gather_Classified_6
-    ("e1efefa86dc88889", Bound::Writer), // ComputeTimestep
-    ("e5008781a83e9e6d", Bound::Writer), // Gather_Classified_26
-    ("e510f34f4e2abadb", Bound::Writer), // GatherRaymarchedLocalLightsClassified23
-    ("e71c92f2a86c8760", Bound::Writer), // GatherRaymarchedLocalLightsClassified24
-    ("e8dae012dd07a9ba", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows_Prev
-    ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
-    ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
-    ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
-    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
+/// Programs whose record bound was read ([`CountBound`]). Sorted by hash.
+static BOUNDED: [(&str, CountBound); 83] = [
+    ("0184869d6e47e5fa", CountBound::PerGroup), // classified gather 8
+    ("037ba4fa5aecbf89", CountBound::PerGroup), // classified gather 15
+    ("06796b9a23b4a7b1", CountBound::PerGroup), // raymarched local lights, classified 13
+    ("0a4eca09cad151c0", CountBound::PerGroup), // classified gather 31
+    ("0d6e8ac93ccea91b", CountBound::PerGroup), // raymarched local lights, classified 6
+    ("13f18b271bfdaca6", CountBound::PerGroup), // raymarched local lights, classified 28
+    ("1ac5f63486c4698b", CountBound::PerGroup), // raymarched local lights, classified 30
+    ("20ab5ea44cad8dca", CountBound::PerGroup), // raymarched local lights, classified 3
+    ("26cf79a814c4a7c8", CountBound::PerGroup), // classified gather 25
+    ("2854b7f2e22168ed", CountBound::PerTile),  // near-plane tile classification, early out
+    ("2862e80ae0bfbd1f", CountBound::PerGroup), // classified gather 5
+    ("2d1a812e23c2b70f", CountBound::PerGroup), // raymarched local lights, classified 11
+    ("2dc1a06791036e46", CountBound::PerGroup), // raymarched local lights, classified 8
+    ("374e035a642e7955", CountBound::PerTile), // near-plane tile classification, bounds check, early out
+    ("38c735dff962d023", CountBound::PerGroup), // water sweep
+    ("3b471c122be79b3e", CountBound::CpuCapped), // batch cull of meshlets
+    ("481d8caa494c661c", CountBound::PerGroup), // classified gather 22
+    ("4a88a9732b2f30c4", CountBound::PerGroup), // raymarched local lights, classified 10
+    ("4c97c2ac777ebc3c", CountBound::PerGroup), // raymarched local lights, classified 5
+    ("4c9cd93d98b9347f", CountBound::PerGroup), // raymarched local lights, classified 15
+    ("4fed4bf6248dbea2", CountBound::PerGroup), // raymarched local lights, classified 29
+    ("542917a7b1af4dcd", CountBound::PerGroup), // raymarched local lights, classified 21
+    ("5b919f378a79b1a1", CountBound::PerGroup), // raymarched local lights, classified 19
+    ("5d31643ffcd84085", CountBound::PerGroup), // classified gather 27
+    ("5d6ccbb896943e8f", CountBound::PerTile), // near-plane tile classification
+    ("5e197ce95da2d6ad", CountBound::PerGroup), // raymarched local lights, classified 22
+    ("63381c3250b287fa", CountBound::PerTile), // standard spatial filter
+    ("6697dff15287e544", CountBound::PerGroup), // raymarched local lights, classified 16
+    ("6f47c21364591991", CountBound::PerTile), // near-plane tile classification, bounds check
+    ("7398df71d31fc190", CountBound::PerGroup), // raymarched local lights, classified 4
+    ("756fa3f4e4b4e935", CountBound::PerGroup), // classified gather 29
+    ("764ca63daec9c616", CountBound::CpuCapped), // batch cull of meshlets, paraboloid shadows
+    ("776d835da5ffa646", CountBound::PerGroup), // classified gather 18
+    ("782e8e19cfa21ce1", CountBound::PerGroup), // raymarched local lights, classified 12
+    ("7a071f906f98311b", CountBound::PerGroup), // raymarched local lights, classified 20
+    ("7c1419b5888b6d38", CountBound::PerGroup), // classified gather 4
+    ("7cd148448c6f5f5e", CountBound::PerTile), // tile clear
+    ("84eafa50504bc9ef", CountBound::PerGroup), // classified gather 16
+    ("85f8e9aba7fde2a6", CountBound::PerGroup), // classified gather 20
+    ("87df99711607dd60", CountBound::PerGroup), // classified gather 19
+    ("8a7b68076089f7a8", CountBound::PerGroup), // classified gather 17
+    ("8bbcbda6008eaa37", CountBound::PerGroup), // classified gather 2
+    ("8d0899ce5fcf72a7", CountBound::PerGroup), // raymarched local lights, classified 9
+    ("90f66a7ce8cd6085", CountBound::PerGroup), // classified gather 7
+    ("9146291b38ea9ce1", CountBound::CpuCapped), // batch cull argument setup
+    ("915ed81ea580a276", CountBound::PerGroup), // classified gather 3
+    ("919bafe017d59512", CountBound::PerGroup), // classified gather 11
+    ("95233550c259a69e", CountBound::PerGroup), // raymarched local lights, classified 31
+    ("962a7cfc5520cf4f", CountBound::PerGroup), // raymarched local lights, classified 7
+    ("982f3cccd5c04294", CountBound::PerGroup), // raymarch reconstruction, classified, no alpha
+    ("9c15f00bc28065f6", CountBound::PerGroup), // raymarched local lights, classified 0
+    ("9c6637ef8c1f1d96", CountBound::PerGroup), // classified gather 13
+    ("a76402b7158613cf", CountBound::PerGroup), // classified gather 23
+    ("a9983f75e1e974a1", CountBound::PerGroup), // raymarched local lights, classified 14
+    ("aa1b3f9d32f16240", CountBound::PerTile), // tile fill
+    ("ab8bd5a9904baf76", CountBound::PerGroup), // raymarched local lights, classified 2
+    ("b3077d23eaff71b8", CountBound::PerGroup), // classified gather 14
+    ("b461734931c923ed", CountBound::PerGroup), // raymarched local lights, classified 18
+    ("b4939788e50c1ed7", CountBound::PerGroup), // classified gather 12
+    ("b90ad53ea8b086b0", CountBound::PerGroup), // raymarched local lights, classified 26
+    ("bba90b2f0ff2eada", CountBound::PerGroup), // classified gather 9
+    ("bc6ca78d5425c179", CountBound::PerGroup), // classified gather 1
+    ("c33149466b5352ed", CountBound::PerGroup), // classified gather 28
+    ("c5c4a7e31b5aa399", CountBound::PerGroup), // raymarched local lights, classified 27
+    ("c7feccae4e01e454", CountBound::PerGroup), // classified gather 0
+    ("ce30cb330ef34306", CountBound::PerGroup), // classified gather 10
+    ("d1934235b4c1a802", CountBound::PerGroup), // raymarched local lights, classified 17
+    ("d6328cc01ebc6026", CountBound::PerTile), // tile fill, bounds check
+    ("d650520811a54b13", CountBound::PerTile), // tile clear, bounds check
+    ("d9978c76c746d809", CountBound::PerGroup), // raymarch reconstruction, classified, full
+    ("dafaedf3b3cf3c09", CountBound::PerGroup), // raymarched local lights, classified 1
+    ("db18772fff8e2c62", CountBound::PerGroup), // classified gather 21
+    ("dd1a1a8167ae636e", CountBound::PerGroup), // classified gather 24
+    ("df3aef23e6df0b24", CountBound::PerGroup), // classified gather 6
+    ("e1efefa86dc88889", CountBound::PerGroup), // water timestep
+    ("e5008781a83e9e6d", CountBound::PerGroup), // classified gather 26
+    ("e510f34f4e2abadb", CountBound::PerGroup), // raymarched local lights, classified 23
+    ("e71c92f2a86c8760", CountBound::PerGroup), // raymarched local lights, classified 24
+    ("e8dae012dd07a9ba", CountBound::CpuCapped), // batch cull of meshlets, paraboloid shadows, previous
+    ("ede59e0c382bd4d9", CountBound::PerGroup),  // classified gather 30
+    ("fb251bdc3c450bd3", CountBound::PerGroup),  // raymarched local lights, classified 25
+    ("fc5e66f8f873d3bb", CountBound::CpuCapped), // batch cull of meshlets, previous
+    ("ff6fdf23ce0b9048", CountBound::PerTile),   // spatial filter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+/// For the program of hash `program`: `None` if its indirect dispatches run in parts (it is
+/// in [`OVER`]), else why they may run as the title made them.
+pub(crate) fn bounded(program: &str) -> Option<CountBound> {
+    if OVER.binary_search(&program).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    let read = BOUNDED.binary_search_by(|entry| entry.0.cmp(program));
+    Some(read.map_or(CountBound::Unchecked, |at| BOUNDED[at].1))
 }
 
-/// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
-/// the record and notes in the list's budget words whether a dimension
-/// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. The title's barrier that
-/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
-/// orders it. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). False, with nothing recorded, if the
-/// record or the clamp is not there.
+/// Diagnostics: before a record at `src` of a program [`bounded`] lets run
+/// unchanged is executed, one group of the clamp reads it and notes in the
+/// list's budget words whether any dimension passes [`PART`] (word 7), the
+/// largest x (word 8) and, for one that passed, `tag` (word 9). It writes no
+/// record and charges nothing, so no barrier follows it; the title's barrier
+/// widened for the clamp (`crate::barriers` `Read::widen`) orders its read.
+/// The list's compute root signature and pipeline are replaced (callers set
+/// theirs afterwards). False, with nothing recorded, when the record or the
+/// clamp is missing.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
-    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
-    // SAFETY: a live D3D12 buffer resource.
-    let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+pub(crate) fn record_check(
+    list: &HostList,
+    (record, record_offset): (&ID3D12Resource, u64),
+    tag: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((DISPATCH, PART_BYTES as u32, 1), record_offset, None) else {
+        return false;
     };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let (Some(clamp), Some(budget)) = (pipeline(), list.budget()) else {
+        return false;
+    };
+    // SAFETY: `record` is a live buffer.
+    let base = unsafe { record.GetGPUVirtualAddress() };
+    let (address, offset) =
+        window(base, record_offset, bytes).unwrap_or_else(|| (base + record_offset, 0));
+    if address % 4 != 0 || budget % 4 != 0 {
         return false;
     }
-    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
-    // SAFETY: an open list; our root signature and pipeline; the record's
-    // buffer and the list's budget words, live. Nothing is written but the
-    // budget's words 7 and 8, by atomics.
+    list.note_op(|| {
+        String::from("check (ours): group counts of a record run as made, by its count's bound")
+    });
+    let constants: [u32; 6] = [DISPATCH, PART_BYTES as u32, 1, offset, CHECK_ONLY, tag];
+    let l = &list.list;
+    // SAFETY: an open list, our own root signature and pipeline, and live
+    // buffers. In check mode the shader writes only budget words 7 to 9, by
+    // atomics.
     unsafe {
-        let l = &list.list;
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, src_gpu);
-        l.SetComputeRootShaderResourceView(2, src_gpu);
-        // Not written in the check mode.
-        l.SetComputeRootUnorderedAccessView(3, budget);
+        l.SetComputeRootSignature(&clamp.signature);
+        l.SetPipelineState(&clamp.state);
+        l.SetComputeRootUnorderedAccessView(slot::BUDGET, budget);
+        l.SetComputeRoot32BitConstants(
+            slot::CONSTANTS,
+            CONSTANT_WORDS,
+            constants.as_ptr().cast(),
+            0,
+        );
+        l.SetComputeRootShaderResourceView(slot::RECORDS, address);
+        l.SetComputeRootShaderResourceView(slot::COUNT, address);
+        // The output is never written in check mode.
+        l.SetComputeRootUnorderedAccessView(slot::OUT, budget);
         l.Dispatch(1, 1, 1);
     }
     true
 }
 
-/// Diagnostics, from the budget words of a list's last run (word 7: exempt
-/// records that asked more than [`PART`] groups in a dimension; word 8: the
-/// largest x one asked; word 9: the tag of a program one of them was of,
-/// its hash's first eight digits), since the last report.
+/// Diagnostics, read from the budget words of each list's last run since
+/// the last report: exempt records that asked more than [`PART`] groups in a
+/// dimension (word 7), the largest x asked (word 8), and the tag of a
+/// program that did (word 9: its hash's first eight digits).
 #[cfg(feature = "diagnostics")]
-pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static EXEMPT_ASKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
-/// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// Records the clamp into the list's scratch `target` (a place no earlier
+/// clamp of this recording wrote: `HostList::indirect_slot`) and then the
+/// one global barrier that orders it before the execution's fetch. The
+/// scratch stays common and nothing orders the clamp after earlier work
+/// (the title's widened barrier covers the record it reads).
 #[allow(clippy::too_many_arguments)]
-fn clamp_into_at(
+fn clamp_then_order(
     list: &HostList,
-    c: &Clamp,
-    (dst, at): (&ID3D12Resource, u64),
+    clamp: &ClampPso,
+    target: (&ID3D12Resource, u64),
     budget: u64,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
-    spec: (u32, u32, u32),
-    how: u32,
+    layout: (u32, u32, u32),
+    flags: u32,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
-    if recorded {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
-    }
-    recorded
-}
-
-/// Records the clamp, the records written from `dst_at` bytes into `dst`,
-/// with no barrier and no transition ([`record_passes`]). `how`:
-/// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
-/// with nothing recorded, if the layout or the addresses do not fit the
-/// clamp.
-#[allow(clippy::too_many_arguments)]
-fn record_clamp_at(
-    c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
-    (dst, dst_at): (&ID3D12Resource, u64),
-    budget: u64,
-    (src, src_offset): (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    (kind, stride, records): (u32, u32, u32),
-    how: u32,
-) -> bool {
-    let Some(bytes) = validate_layout(
-        (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
-    ) else {
-        return false;
-    };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if !record_clamp(clamp, &list.list, target, budget, src, count, layout, flags) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    barriers::wait(list, OwnWait::AfterClamp);
     true
 }
 
-/// One pass of the clamp: the source, count (or table) and destination
-/// GPU addresses, its constants, and its records.
-type Pass = (u64, u64, u64, [u32; 6], u32);
+/// Records the clamp alone into `cmd` (no barrier, no transition), writing
+/// the clamped records at `target`. `flags`: [`IN_PARTS`] for one dispatch
+/// written in parts, else 0. False, with nothing recorded, when the layout
+/// or an address does not suit the shader.
+#[allow(clippy::too_many_arguments)]
+fn record_clamp(
+    clamp: &ClampPso,
+    cmd: &ID3D12GraphicsCommandList,
+    (out, out_offset): (&ID3D12Resource, u64),
+    budget: u64,
+    (records_buffer, records_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    layout: (u32, u32, u32),
+    flags: u32,
+) -> bool {
+    let count_at = count.map(|(_, offset)| offset);
+    let Some(bytes) = validate_layout(layout, records_offset, count_at) else {
+        return false;
+    };
+    // SAFETY: both are live buffers.
+    let (records_base, out_address) = unsafe {
+        let records_base = records_buffer.GetGPUVirtualAddress();
+        (records_base, out.GetGPUVirtualAddress() + out_offset)
+    };
+    if [records_base, out_address, budget]
+        .iter()
+        .any(|a| a % 4 != 0)
+    {
+        return false;
+    }
+    let Some((records_address, records_word)) = window(records_base, records_offset, bytes) else {
+        return false;
+    };
+    // Without a count buffer the shader is given the records' address for
+    // its (unread) count slot.
+    let mut count_address = records_address;
+    let mut count_flag = 0u32;
+    let mut count_word = 0u32;
+    if let Some((buffer, offset)) = count {
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        if base % 4 != 0 {
+            return false;
+        }
+        let Some((address, word)) = window(base, offset, 4) else {
+            return false;
+        };
+        (count_address, count_flag, count_word) = (address, 1, word);
+    }
+    let (kind, stride, records) = layout;
+    let constants: [u32; 6] = [
+        kind,
+        stride,
+        records,
+        records_word,
+        count_flag | flags,
+        count_word,
+    ];
+    dispatch(
+        clamp,
+        cmd,
+        budget,
+        [records_address, count_address, out_address],
+        constants,
+        records,
+    );
+    true
+}
 
-/// Records `passes` into `l`, the passes alone (the caller orders them,
-/// [`clamp_into_at`]).
-fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
-    // Diagnostics: counted.
+/// Binds the clamp and dispatches one thread per record (none when there
+/// are no records). `addresses`: records read, count, records written.
+fn dispatch(
+    clamp: &ClampPso,
+    cmd: &ID3D12GraphicsCommandList,
+    budget: u64,
+    addresses: [u64; 3],
+    constants: [u32; 6],
+    records: u32,
+) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
-    // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
-    // scratch destination stays `COMMON`, as the host copies do.
+    // One thread per record, 64 to a group.
+    let groups = records.div_ceil(64);
+    if groups == 0 {
+        return;
+    }
+    let [records_address, count_address, out_address] = addresses;
+    // SAFETY: an open list, our own root signature and pipeline, and live
+    // buffers. The records and count stay in `COMMON` or `GENERIC_READ` by
+    // implicit promotion, and the scratch stays `COMMON`, like host copies.
     unsafe {
-        let mut bound = false;
-        for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
-            if records == 0 {
-                continue;
-            }
-            if !bound {
-                l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
-                l.SetComputeRootUnorderedAccessView(4, budget);
-                bound = true;
-            }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.Dispatch(records.div_ceil(64), 1, 1);
-        }
+        cmd.SetComputeRootSignature(&clamp.signature);
+        cmd.SetPipelineState(&clamp.state);
+        cmd.SetComputeRootUnorderedAccessView(slot::BUDGET, budget);
+        cmd.SetComputeRoot32BitConstants(
+            slot::CONSTANTS,
+            CONSTANT_WORDS,
+            constants.as_ptr().cast(),
+            0,
+        );
+        cmd.SetComputeRootShaderResourceView(slot::RECORDS, records_address);
+        cmd.SetComputeRootShaderResourceView(slot::COUNT, count_address);
+        cmd.SetComputeRootUnorderedAccessView(slot::OUT, out_address);
+        cmd.Dispatch(groups, 1, 1);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The clamp's shader writes as many parts as the layer executes.
-    #[test]
-    fn the_clamps_parts_are_the_layers() {
-        let line = SOURCE
-            .lines()
-            .find(|l| l.trim_start().starts_with("static const uint SPLIT"))
-            .expect("the shader's SPLIT");
-        let parts: u32 = line
-            .split('=')
-            .nth(1)
-            .and_then(|v| v.trim().trim_end_matches(';').trim().parse().ok())
-            .expect("a number");
-        assert_eq!(parts, SPLIT);
-    }
-
-    /// The parts hold the largest records of [`OVER`] at a 3840x2160 scene:
-    /// the final gather's 8 groups for each 16x16 tile, and a group for each
-    /// 8x8 tile of the resolves.
-    #[test]
-    fn the_parts_hold_the_listed_records_at_a_2160p_scene() {
-        let most = u64::from(SPLIT) * u64::from(PART);
-        assert_eq!(most, 262_140);
-        assert!(most >= 8 * (3840 / 16) * (2160 / 16));
-        assert!(most >= (3840 / 8) * (2160 / 8));
-        // Below the most groups the clamp lets one dispatch run (its GROUPS).
-        assert!(most <= 1 << 20);
-        assert_eq!(u64::from(SPLIT) * PART_BYTES, 48);
-    }
-
-    /// The lists are searched by halves.
-    #[test]
-    fn the_lists_of_programs_are_in_order() {
-        assert!(OVER.windows(2).all(|w| w[0] < w[1]));
-        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(OVER.iter().all(|h| bounded(h).is_none()));
-    }
-}
+mod clamp_tests;
 
 #[cfg(test)]
-mod clamp_shader_tests {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    use windows::core::{Interface, PCSTR, s};
-
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
-
-    #[test]
-    fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
-        assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
-        assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
-        assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
-        assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
-        assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
-
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
-    }
-
-    #[test]
-    #[ignore = "requires a D3D12 device"]
-    fn clamp_shader_executes_bit_exact_on_hardware() {
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation on the default adapter.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
-            .expect("D3D12CreateDevice failed");
-        let device = device.expect("D3D12 device");
-        let clamp = make_for(&device).expect("compile clamp pipeline");
-
-        // Helper for a mapped shared UAV buffer (CPU write-back + GPU read/write).
-        let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
-            let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            };
-            let mut buf: Option<ID3D12Resource> = None;
-            let mut ptr = std::ptr::null_mut();
-            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
-            unsafe {
-                device
-                    .CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut buf,
-                    )
-                    .expect("CreateCommittedResource failed");
-                let b = buf.unwrap();
-                b.Map(0, None, Some(&mut ptr)).expect("Map failed");
-                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
-                (b, ptr.cast::<u32>())
-            }
-        };
-
-        // 1. Multi-group draw clamping fast path (70 records across 2 groups: 69 valid + 1 sentinel).
-        let (src, src_p) = make_shared(4096);
-        let (dst, dst_p) = make_shared(4096);
-        let (budget, budget_p) = make_shared(256);
-        // SAFETY: writing within the 4096-byte mapped src buffer (70 * 16 = 1120 bytes).
-        unsafe {
-            for i in 0..70u32 {
-                let base = (i * 4) as usize;
-                if i == 5 {
-                    *src_p.add(base) = 1 << 24;
-                    *src_p.add(base + 1) = 1;
-                } else {
-                    *src_p.add(base) = 100;
-                    *src_p.add(base + 1) = 3;
-                }
-                *src_p.add(base + 2) = 7;
-                *src_p.add(base + 3) = 11;
-            }
-        }
-
-        // 1b. Single-group budget saturation slow path (deterministic lane order).
-        let (ov_src, ov_src_p) = make_shared(256);
-        let (ov_dst, ov_dst_p) = make_shared(256);
-        let (ov_budget, ov_budget_p) = make_shared(256);
-        // SAFETY: writing 4 draw records (64 bytes) and pre-seeding budget[0].
-        unsafe {
-            for i in 0..4u32 {
-                let base = (i * 4) as usize;
-                *ov_src_p.add(base) = if i == 3 { 0 } else { 500 };
-                *ov_src_p.add(base + 1) = if i == 3 { 0 } else { 2 };
-                *ov_src_p.add(base + 2) = i;
-                *ov_src_p.add(base + 3) = i + 10;
-            }
-            *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
-        }
-
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
-        let (split_src, split_src_p) = make_shared(256);
-        let (split_dst, split_dst_p) = make_shared(256);
-        let (split_budget, split_budget_p) = make_shared(256);
-        // SAFETY: writing 3 dwords into 256-byte buffer.
-        unsafe {
-            *split_src_p.add(0) = 115_200;
-            *split_src_p.add(1) = 1;
-            *split_src_p.add(2) = 1;
-        }
-
-        // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
-        let (mesh_src, mesh_src_p) = make_shared(256);
-        let (mesh_dst, mesh_dst_p) = make_shared(256);
-        let (mesh_budget, mesh_budget_p) = make_shared(256);
-        // SAFETY: writing 9 dwords into 256-byte buffer.
-        unsafe {
-            *mesh_src_p.add(0) = 10;
-            *mesh_src_p.add(1) = 1;
-            *mesh_src_p.add(2) = 1;
-            *mesh_src_p.add(3) = 50;
-            *mesh_src_p.add(4) = 1;
-            *mesh_src_p.add(5) = 1;
-            *mesh_src_p.add(6) = u32::MAX;
-            *mesh_src_p.add(7) = 1;
-            *mesh_src_p.add(8) = 1;
-        }
-
-        // 4. Upper-bound saturation stress test: 64 active draw records each at 2^26.
-        let (wrap_src, wrap_src_p) = make_shared(4096);
-        let (wrap_dst, wrap_dst_p) = make_shared(4096);
-        let (wrap_budget, wrap_budget_p) = make_shared(256);
-        // SAFETY: writing 64 * 16 = 1024 bytes into 4096-byte buffer.
-        unsafe {
-            for i in 0..64u32 {
-                let base = (i * 4) as usize;
-                *wrap_src_p.add(base) = 1;
-                *wrap_src_p.add(base + 1) = 1u32 << 26;
-                *wrap_src_p.add(base + 2) = i;
-                *wrap_src_p.add(base + 3) = i + 1;
-            }
-        }
-
-        // SAFETY: plain D3D12 command queue/list execution and fence sync.
-        unsafe {
-            let queue: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .expect("CreateCommandQueue");
-            let alloc: ID3D12CommandAllocator = device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .expect("CreateCommandAllocator");
-            let list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                .expect("CreateCommandList");
-
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&dst, 0),
-                budget.GetGPUVirtualAddress(),
-                (&src, 0),
-                None,
-                (0, 16, 70),
-                0,
-            ));
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&ov_dst, 0),
-                ov_budget.GetGPUVirtualAddress(),
-                (&ov_src, 0),
-                None,
-                (0, 16, 4),
-                0,
-            ));
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&split_dst, 0),
-                split_budget.GetGPUVirtualAddress(),
-                (&split_src, 0),
-                None,
-                (2, 12, 1),
-                IN_PARTS,
-            ));
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&mesh_dst, 0),
-                mesh_budget.GetGPUVirtualAddress(),
-                (&mesh_src, 0),
-                None,
-                (10, 12, 3),
-                0,
-            ));
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&wrap_dst, 0),
-                wrap_budget.GetGPUVirtualAddress(),
-                (&wrap_src, 0),
-                None,
-                (0, 16, 64),
-                0,
-            ));
-
-            list.Close().expect("Close");
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
-            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
-            queue.Signal(&fence, 1).expect("Signal");
-            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
-            WaitForSingleObject(event, INFINITE);
-            let _ = CloseHandle(event);
-
-            assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));
-            assert_eq!((*dst_p.add(5 * 4), *dst_p.add(5 * 4 + 1)), (0, 0));
-            assert_eq!((*dst_p.add(69 * 4), *dst_p.add(69 * 4 + 1)), (100, 3));
-            assert_eq!(*budget_p.add(0), 69 * 300);
-            assert_eq!(*budget_p.add(1), 0, "non-mesh dispatch must not touch largest_asked");
-            assert_eq!(*budget_p.add(2), 0, "non-mesh dispatch must not touch all_asked");
-            assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
-            assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
-
-            assert_eq!((*ov_dst_p.add(0), *ov_dst_p.add(1)), (500, 2));
-            assert_eq!((*ov_dst_p.add(4), *ov_dst_p.add(5)), (500, 2));
-            assert_eq!((*ov_dst_p.add(8), *ov_dst_p.add(9)), (0, 0));
-            assert_eq!((*ov_dst_p.add(12), *ov_dst_p.add(13)), (0, 0));
-            assert_eq!(*ov_budget_p.add(0), 1u32 << 27, "budget should saturate cleanly");
-            assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
-            assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
-
-            assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
-            assert_eq!(*split_budget_p.add(5), 0);
-            assert_eq!(*split_budget_p.add(6), 1);
-
-            assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
-            assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
-            assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
-            assert_eq!(*mesh_budget_p.add(0), 60 * 128);
-            assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
-            assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
-            assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
-            assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
-
-            for i in 0..64usize {
-                let expected = if i < 2 { (1, 1u32 << 26) } else { (0, 0) };
-                assert_eq!(
-                    (*wrap_dst_p.add(i * 4), *wrap_dst_p.add(i * 4 + 1)),
-                    expected,
-                    "record {i} mismatch in 64x2^26 upper-bound saturation test"
-                );
-            }
-            assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
-            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
-            assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
-        }
-    }
-}
+mod pins;

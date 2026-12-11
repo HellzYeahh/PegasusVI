@@ -75,7 +75,9 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         .iter()
         .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
     else {
-        return Err(unsupported("a rectangle list without a four-component position"));
+        return Err(unsupported(
+            "a rectangle list without a four-component position",
+        ));
     };
     for e in &mut outputs {
         // Interpolation as `emit_program` declares a vertex shader's
@@ -253,12 +255,7 @@ fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
     } else {
         ("loadInput.i32", s.t.i32)
     };
-    let args = [
-        s.m.i32(id as u32),
-        s.m.i32(0),
-        s.m.i8(col),
-        s.m.i32(vertex),
-    ];
+    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
     let entry = s.entry;
     s.op(entry, name, Attr::ReadNone, ty, 4, &args)
 }
@@ -289,7 +286,16 @@ mod tests {
     use super::*;
     use crate::emit::validator::Validator;
 
-    fn sig_elem(name: &str, index: u32, kind: u8, comp: u8, interp: u8, row: u32, col: u8, cols: u8) -> SigElement {
+    fn sig_elem(
+        name: &str,
+        index: u32,
+        kind: u8,
+        comp: u8,
+        interp: u8,
+        row: u32,
+        col: u8,
+        cols: u8,
+    ) -> SigElement {
         SigElement {
             name: name.to_owned(),
             index,
@@ -320,9 +326,21 @@ mod tests {
         let prim_id = sig_elem("SV_PrimitiveID", 0, 10, 5, 1, 3, 0, 1);
 
         let vs_float_only = minimal_stage(false, Vec::new(), vec![pos.clone(), uv.clone()]);
-        let vs_with_int = minimal_stage(false, Vec::new(), vec![pos.clone(), uv.clone(), flat_id.clone()]);
-        let ps_plain = minimal_stage(true, vec![pos.clone(), uv.clone(), flat_id.clone()], Vec::new());
-        let ps_prim = minimal_stage(true, vec![pos.clone(), uv.clone(), flat_id.clone(), prim_id], Vec::new());
+        let vs_with_int = minimal_stage(
+            false,
+            Vec::new(),
+            vec![pos.clone(), uv.clone(), flat_id.clone()],
+        );
+        let ps_plain = minimal_stage(
+            true,
+            vec![pos.clone(), uv.clone(), flat_id.clone()],
+            Vec::new(),
+        );
+        let ps_prim = minimal_stage(
+            true,
+            vec![pos.clone(), uv.clone(), flat_id.clone(), prim_id],
+            Vec::new(),
+        );
 
         let cases: [(&str, &[u8], Option<&[u8]>, usize); 3] = [
             ("float_only", &vs_float_only, None, 2),
@@ -330,8 +348,7 @@ mod tests {
             ("with_sv_primitive_id", &vs_with_int, Some(&ps_prim), 4),
         ];
 
-        let mut validator = Validator::default_path()
-            .and_then(|p| Validator::load(Some(&p)).ok());
+        let mut validator = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
 
         for (label, vs, ps, expected_outputs) in cases {
             let mut gs = rect_list_gs(vs, ps)
@@ -343,7 +360,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("rect_list_gs({label}) missing OSG1"));
             let out_elems = super::super::signature(osg.data)
                 .unwrap_or_else(|e| panic!("rect_list_gs({label}) OSG1 decode failed: {e}"));
-            assert_eq!(out_elems.len(), expected_outputs, "unexpected output count for {label}");
+            assert_eq!(
+                out_elems.len(),
+                expected_outputs,
+                "unexpected output count for {label}"
+            );
 
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut gs)

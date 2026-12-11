@@ -1,6 +1,6 @@
-//! The DXIL validator in `dxil.dll` (`IDxcValidator`), for the offline
-//! batch. Translated shaders do not need it: they carry the
-//! container hash we compute (`container::hash`).
+//! Offline `IDxcValidator` wrapper backed by `dxil.dll` for corpus verification.
+//! Runtime translation bypasses `dxil.dll` because [`container::hash`] signs emitted
+//! DXBC containers directly.
 //!
 //! The DLL is found at `PEGASUS_DXIL` if set, else the newest Windows SDK's
 //! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.

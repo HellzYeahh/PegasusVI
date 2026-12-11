@@ -75,7 +75,7 @@ fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) 
 /// Draws an anti-aliased filled rounded rectangle.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_rounded_rect(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     rect: Rect,
@@ -97,48 +97,50 @@ pub fn fill_rounded_rect(
     let r = radius.min(hx).min(hy).max(0.0);
 
     // Interior band where `d <= -0.5` identically (full coverage = `alpha`), avoiding per-pixel SDF.
-    let y_in0 = ((rect.y as f32 + r.max(1.0) + 1.0).ceil() as i32).clamp(y0 as i32, y1 as i32) as u32;
-    let y_in1 = ((rect.bottom() as f32 - r.max(1.0) - 1.0).floor() as i32).clamp(y_in0 as i32, y1 as i32) as u32;
+    let y_in0 =
+        ((rect.y as f32 + r.max(1.0) + 1.0).ceil() as i32).clamp(y0 as i32, y1 as i32) as u32;
+    let y_in1 = ((rect.bottom() as f32 - r.max(1.0) - 1.0).floor() as i32)
+        .clamp(y_in0 as i32, y1 as i32) as u32;
     let x_in0 = (rect.x + 1).clamp(x0 as i32, x1 as i32) as u32;
     let x_in1 = (rect.right() - 1).clamp(x_in0 as i32, x1 as i32) as u32;
     let opaque = alpha >= 0.999;
 
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * cw) as usize;
-        if y >= y_in0 && y < y_in1 && x_in0 < x_in1 {
-            for x in x0..x_in0 {
-                let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+    for py_u in y0..y1 {
+        let py = py_u as f32 + 0.5;
+        let row = (py_u * cw) as usize;
+        if py_u >= y_in0 && py_u < y_in1 && x_in0 < x_in1 {
+            for px_u in x0..x_in0 {
+                let d = sd_rounded_box(px_u as f32 + 0.5, py, cx, cy, hx, hy, r);
                 if d < 0.5 {
                     let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
                     if cov > 0.001 {
-                        blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                        blend_pixel(&mut canvas[row + px_u as usize], colour, cov);
                     }
                 }
             }
             if opaque {
-                pixels[row + x_in0 as usize..row + x_in1 as usize].fill(colour);
+                canvas[row + x_in0 as usize..row + x_in1 as usize].fill(colour);
             } else {
-                for px in &mut pixels[row + x_in0 as usize..row + x_in1 as usize] {
+                for px in &mut canvas[row + x_in0 as usize..row + x_in1 as usize] {
                     blend_pixel(px, colour, alpha);
                 }
             }
-            for x in x_in1..x1 {
-                let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+            for px_u in x_in1..x1 {
+                let d = sd_rounded_box(px_u as f32 + 0.5, py, cx, cy, hx, hy, r);
                 if d < 0.5 {
                     let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
                     if cov > 0.001 {
-                        blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                        blend_pixel(&mut canvas[row + px_u as usize], colour, cov);
                     }
                 }
             }
         } else {
-            for x in x0..x1 {
-                let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
+            for px_u in x0..x1 {
+                let d = sd_rounded_box(px_u as f32 + 0.5, py, cx, cy, hx, hy, r);
                 if d < 0.5 {
                     let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
                     if cov > 0.001 {
-                        blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                        blend_pixel(&mut canvas[row + px_u as usize], colour, cov);
                     }
                 }
             }
@@ -149,7 +151,7 @@ pub fn fill_rounded_rect(
 /// Draws an anti-aliased rounded rectangle outline of thickness `stroke_px`.
 #[allow(clippy::too_many_arguments)]
 pub fn stroke_rounded_rect(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     rect: Rect,
@@ -175,9 +177,11 @@ pub fn stroke_rounded_rect(
     // Hollow interior guaranteed to satisfy `d < -(stroke_px + 0.5)`: skip completely.
     let margin = r.max(stroke_px) + 1.5;
     let hol_x0 = ((rect.x as f32 + margin).ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
-    let hol_x1 = ((rect.right() as f32 - margin).floor() as i32).clamp(hol_x0 as i32, x1 as i32) as u32;
+    let hol_x1 =
+        ((rect.right() as f32 - margin).floor() as i32).clamp(hol_x0 as i32, x1 as i32) as u32;
     let hol_y0 = ((rect.y as f32 + margin).ceil() as i32).clamp(y0 as i32, y1 as i32) as u32;
-    let hol_y1 = ((rect.bottom() as f32 - margin).floor() as i32).clamp(hol_y0 as i32, y1 as i32) as u32;
+    let hol_y1 =
+        ((rect.bottom() as f32 - margin).floor() as i32).clamp(hol_y0 as i32, y1 as i32) as u32;
 
     let mut eval = |row: usize, x: u32, py: f32| {
         let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);
@@ -187,24 +191,24 @@ pub fn stroke_rounded_rect(
             let inner = (d + stroke_px + 0.5).clamp(0.0, 1.0);
             let cov = outer.min(inner) * alpha;
             if cov > 0.001 {
-                blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                blend_pixel(&mut canvas[row + x as usize], colour, cov);
             }
         }
     };
 
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * cw) as usize;
-        if y >= hol_y0 && y < hol_y1 && hol_x0 < hol_x1 {
-            for x in x0..hol_x0 {
-                eval(row, x, py);
+    for py_u in y0..y1 {
+        let py = py_u as f32 + 0.5;
+        let row = (py_u * cw) as usize;
+        if py_u >= hol_y0 && py_u < hol_y1 && hol_x0 < hol_x1 {
+            for px_u in x0..hol_x0 {
+                eval(row, px_u, py);
             }
-            for x in hol_x1..x1 {
-                eval(row, x, py);
+            for px_u in hol_x1..x1 {
+                eval(row, px_u, py);
             }
         } else {
-            for x in x0..x1 {
-                eval(row, x, py);
+            for px_u in x0..x1 {
+                eval(row, px_u, py);
             }
         }
     }
@@ -213,7 +217,7 @@ pub fn stroke_rounded_rect(
 /// Draws a soft drop shadow behind an elevated rounded surface (e.g. dropdown popup).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_drop_shadow(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     rect: Rect,
@@ -237,17 +241,17 @@ pub fn draw_drop_shadow(
     let cy = shifted.y as f32 + hy;
     let r = radius.min(hx).min(hy).max(0.0);
 
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * cw) as usize;
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
+    for py_u in y0..y1 {
+        let py = py_u as f32 + 0.5;
+        let row = (py_u * cw) as usize;
+        for px_u in x0..x1 {
+            let px = px_u as f32 + 0.5;
             let d = sd_rounded_box(px, py, cx, cy, hx, hy, r);
             if d < spread {
                 let t = (1.0 - (d.max(0.0) / spread)).clamp(0.0, 1.0);
                 let cov = t * t * max_alpha;
                 if cov > 0.001 {
-                    blend_pixel(&mut pixels[row + x as usize], [2, 3, 5], cov);
+                    blend_pixel(&mut canvas[row + px_u as usize], [2, 3, 5], cov);
                 }
             }
         }
@@ -256,7 +260,7 @@ pub fn draw_drop_shadow(
 
 /// Draws a horizontal three-stop gradient bar (used for the top Obsidian & Gold accent).
 pub fn fill_gradient_bar(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     rect: Rect,
@@ -272,15 +276,15 @@ pub fn fill_gradient_bar(
     let x1 = rect.right().min(cw as i32).max(0) as u32;
     let y1 = rect.bottom().min(ch as i32).max(0) as u32;
     let span = (x1.saturating_sub(x0).saturating_sub(1)).max(1) as f32;
-    for x in x0..x1 {
-        let t = (x - x0) as f32 / span;
+    for px_u in x0..x1 {
+        let t = (px_u - x0) as f32 / span;
         let colour = if t <= 0.5 {
             lerp_rgb(left, mid, t * 2.0)
         } else {
             lerp_rgb(mid, right, (t - 0.5) * 2.0)
         };
-        for y in y0..y1 {
-            pixels[(y * cw + x) as usize] = colour;
+        for py_u in y0..y1 {
+            canvas[(py_u * cw + px_u) as usize] = colour;
         }
     }
 }
@@ -288,7 +292,7 @@ pub fn fill_gradient_bar(
 /// Draws an anti-aliased line segment of thickness `thickness` pixels.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_line(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     x0: f32,
@@ -330,7 +334,7 @@ pub fn draw_line(
             if dist2 < max_d2 {
                 let cov = (max_d - dist2.sqrt()).clamp(0.0, 1.0) * alpha;
                 if cov > 0.001 {
-                    blend_pixel(&mut pixels[row + x as usize], colour, cov);
+                    blend_pixel(&mut canvas[row + x as usize], colour, cov);
                 }
             }
         }
@@ -340,7 +344,7 @@ pub fn draw_line(
 /// Draws a crisp anti-aliased dropdown chevron (`up == false` points down `v`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_chevron(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     cx: f32,
@@ -353,18 +357,62 @@ pub fn draw_chevron(
     let half_h = size * 0.28;
     let stroke = (size * 0.17).clamp(1.3, 2.4);
     if up {
-        draw_line(pixels, cw, ch, cx - half_w, cy + half_h, cx, cy - half_h, stroke, colour, 1.0);
-        draw_line(pixels, cw, ch, cx, cy - half_h, cx + half_w, cy + half_h, stroke, colour, 1.0);
+        draw_line(
+            canvas,
+            cw,
+            ch,
+            cx - half_w,
+            cy + half_h,
+            cx,
+            cy - half_h,
+            stroke,
+            colour,
+            1.0,
+        );
+        draw_line(
+            canvas,
+            cw,
+            ch,
+            cx,
+            cy - half_h,
+            cx + half_w,
+            cy + half_h,
+            stroke,
+            colour,
+            1.0,
+        );
     } else {
-        draw_line(pixels, cw, ch, cx - half_w, cy - half_h, cx, cy + half_h, stroke, colour, 1.0);
-        draw_line(pixels, cw, ch, cx, cy + half_h, cx + half_w, cy - half_h, stroke, colour, 1.0);
+        draw_line(
+            canvas,
+            cw,
+            ch,
+            cx - half_w,
+            cy - half_h,
+            cx,
+            cy + half_h,
+            stroke,
+            colour,
+            1.0,
+        );
+        draw_line(
+            canvas,
+            cw,
+            ch,
+            cx,
+            cy + half_h,
+            cx + half_w,
+            cy - half_h,
+            stroke,
+            colour,
+            1.0,
+        );
     }
 }
 
 /// Draws a crisp anti-aliased `×` icon centered at `(cx, cy)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_close_x(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     cx: f32,
@@ -374,14 +422,36 @@ pub fn draw_close_x(
 ) {
     let half = size * 0.42;
     let stroke = (size * 0.16).clamp(1.4, 2.4);
-    draw_line(pixels, cw, ch, cx - half, cy - half, cx + half, cy + half, stroke, colour, 1.0);
-    draw_line(pixels, cw, ch, cx + half, cy - half, cx - half, cy + half, stroke, colour, 1.0);
+    draw_line(
+        canvas,
+        cw,
+        ch,
+        cx - half,
+        cy - half,
+        cx + half,
+        cy + half,
+        stroke,
+        colour,
+        1.0,
+    );
+    draw_line(
+        canvas,
+        cw,
+        ch,
+        cx + half,
+        cy - half,
+        cx - half,
+        cy + half,
+        stroke,
+        colour,
+        1.0,
+    );
 }
 
 /// Draws a crisp anti-aliased checkmark centered at `(cx, cy)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_checkmark(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     cx: f32,
@@ -396,14 +466,14 @@ pub fn draw_checkmark(
     let y1 = cy + size * 0.36;
     let x2 = cx + size * 0.46;
     let y2 = cy - size * 0.34;
-    draw_line(pixels, cw, ch, x0, y0, x1, y1, stroke, colour, 1.0);
-    draw_line(pixels, cw, ch, x1, y1, x2, y2, stroke, colour, 1.0);
+    draw_line(canvas, cw, ch, x0, y0, x1, y1, stroke, colour, 1.0);
+    draw_line(canvas, cw, ch, x1, y1, x2, y2, stroke, colour, 1.0);
 }
 
 /// Draws a smooth anti-aliased rolling sparkline area + trace graph inside `rect`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sparkline(
-    pixels: &mut [[u8; 3]],
+    canvas: &mut [[u8; 3]],
     cw: u32,
     ch: u32,
     rect: Rect,
@@ -426,7 +496,7 @@ pub fn draw_sparkline(
         let row = (mid_y as u32 * cw) as usize;
         for x in inner.x.max(0)..inner.right().min(cw as i32) {
             if (x - inner.x) % 4 < 2 {
-                blend_pixel(&mut pixels[row + x as usize], [56, 64, 78], 0.45);
+                blend_pixel(&mut canvas[row + x as usize], [56, 64, 78], 0.45);
             }
         }
     }
@@ -446,9 +516,9 @@ pub fn draw_sparkline(
         let t = back_f - idx_lo as f32;
         let get = |back: usize| -> Option<f32> {
             samples
-                .len()
-                .checked_sub(1 + back)
-                .and_then(|k| samples.get(k))
+                .iter()
+                .rev()
+                .nth(back)
                 .map(|&v| f32::from(v) / 255.0)
         };
         let norm = match (get(idx_lo), get(idx_hi)) {
@@ -475,7 +545,11 @@ pub fn draw_sparkline(
         for py in y_start..y_end {
             let depth = ((py as f32 - top_y) / span).clamp(0.0, 1.0);
             let alpha = 0.28 * (1.0 - depth * 0.72);
-            blend_pixel(&mut pixels[(py as u32 * cw + px as u32) as usize], line_colour, alpha);
+            blend_pixel(
+                &mut canvas[(py as u32 * cw + px as u32) as usize],
+                line_colour,
+                alpha,
+            );
         }
     }
 
@@ -484,7 +558,7 @@ pub fn draw_sparkline(
         if let (Some(y0), Some(y1)) = (ys[dx - 1], ys[dx]) {
             let x0 = (inner.x + dx as i32 - 1) as f32;
             let x1 = (inner.x + dx as i32) as f32;
-            draw_line(pixels, cw, ch, x0, y0, x1, y1, 1.6, line_colour, 0.96);
+            draw_line(canvas, cw, ch, x0, y0, x1, y1, 1.6, line_colour, 0.96);
         }
     }
 }
@@ -503,16 +577,16 @@ mod tests {
     #[test]
     fn fast_fill_and_stroke_rounded_rect_match_reference() {
         let (cw, ch) = (120u32, 96u32);
-        let rect = Rect::new(8, 10, 96, 72);
+        let area = Rect::new(8, 10, 96, 72);
         let radius = 12.0;
         let stroke_px = 2.0;
         let bg = [10, 12, 16];
 
         let mut fast_fill = vec![bg; (cw * ch) as usize];
         let mut ref_fill = vec![bg; (cw * ch) as usize];
-        fill_rounded_rect(&mut fast_fill, cw, ch, rect, radius, [229, 184, 105], 0.85);
-        let (hx, hy) = (rect.w as f32 * 0.5, rect.h as f32 * 0.5);
-        let (cx, cy) = (rect.x as f32 + hx, rect.y as f32 + hy);
+        fill_rounded_rect(&mut fast_fill, cw, ch, area, radius, [229, 184, 105], 0.85);
+        let (hx, hy) = (area.w as f32 * 0.5, area.h as f32 * 0.5);
+        let (cx, cy) = (area.x as f32 + hx, area.y as f32 + hy);
         let r = radius.min(hx).min(hy).max(0.0);
         for y in 0..ch {
             for x in 0..cw {
@@ -529,12 +603,23 @@ mod tests {
 
         let mut fast_stroke = vec![bg; (cw * ch) as usize];
         let mut ref_stroke = vec![bg; (cw * ch) as usize];
-        stroke_rounded_rect(&mut fast_stroke, cw, ch, rect, radius, stroke_px, [42, 48, 60], 1.0);
+        stroke_rounded_rect(
+            &mut fast_stroke,
+            cw,
+            ch,
+            area,
+            radius,
+            stroke_px,
+            [42, 48, 60],
+            1.0,
+        );
         for y in 0..ch {
             for x in 0..cw {
                 let d = ref_sd_rounded_box(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, r);
                 if d < 0.5 && d > -(stroke_px + 0.5) {
-                    let cov = (0.5 - d).clamp(0.0, 1.0).min((d + stroke_px + 0.5).clamp(0.0, 1.0));
+                    let cov = (0.5 - d)
+                        .clamp(0.0, 1.0)
+                        .min((d + stroke_px + 0.5).clamp(0.0, 1.0));
                     if cov > 0.001 {
                         blend_pixel(&mut ref_stroke[(y * cw + x) as usize], [42, 48, 60], cov);
                     }

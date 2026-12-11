@@ -1,0 +1,232 @@
+//! What keeps a submission from being prepared while flights are in the
+//! air, and the range arithmetic the line keeps its writes in.
+//!
+//! Preparing a submission reads title memory on the CPU (title buffer
+//! copies, fills of upload memory, texture memory, a host copy over the
+//! same bytes) and may run steps of ours that read or write it anywhere.
+//! Whatever the flights still write is not in title memory yet, so such a
+//! submission waits for them unless the card can do the step in order
+//! (`super::card_order`).
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use super::{HostList, LATE_STATS, Late, Step, WHY_READ, WHY_RUN, line, planned, sending_ahead};
+use crate::shadow::Shadow;
+
+/// Whether `[from, to)` overlaps one of `ranges`, which are sorted and
+/// joined. An empty range overlaps nothing.
+pub(super) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    if to <= from {
+        return false;
+    }
+    // The first range ending after `from` is the only candidate.
+    let first = ranges.partition_point(|&(_, end)| end <= from);
+    match ranges.get(first) {
+        Some(&(start, _)) => start < to,
+        None => false,
+    }
+}
+
+/// Whether `[from, to)` of host copy `copy` meets a write in the air that
+/// belongs to a different copy or to a read-back (owner 0).
+pub(super) fn touches_other(
+    in_air: &[(usize, usize)],
+    owners: &[(usize, usize, usize)],
+    mine: usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    if !touches(in_air, from, to) {
+        return false;
+    }
+    owners
+        .iter()
+        .any(|&(owner, start, end)| owner != mine && start < to && from < end)
+}
+
+/// Adds `more` to `ranges` (dropping empty ones) and leaves them sorted,
+/// with ranges that overlap or touch merged.
+pub(super) fn merge_spans(
+    ranges: &mut Vec<(usize, usize)>,
+    more: impl IntoIterator<Item = (usize, usize)>,
+) {
+    ranges.extend(more.into_iter().filter(|&(start, end)| start < end));
+    ranges.sort_unstable();
+    let mut merged = Vec::<(usize, usize)>::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        if let Some(open) = merged.last_mut().filter(|open| start <= open.1) {
+            open.1 = open.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    *ranges = merged;
+}
+
+/// As [`merge_spans`] for (owner, start, end), merging only within one
+/// owner.
+pub(super) fn merge_copy_spans(
+    spans: &mut Vec<(usize, usize, usize)>,
+    extra: impl IntoIterator<Item = (usize, usize, usize)>,
+) {
+    spans.extend(extra.into_iter().filter(|&(_, start, end)| start < end));
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize, usize)> = Vec::with_capacity(spans.len());
+    for &(owner, start, end) in spans.iter() {
+        let same = merged
+            .last_mut()
+            .filter(|open| open.0 == owner && start <= open.2);
+        if let Some(open) = same {
+            open.2 = open.2.max(end);
+        } else {
+            merged.push((owner, start, end));
+        }
+    }
+    *spans = merged;
+}
+
+/// Whether anything of ours is in the air: a flight in the line, or a
+/// settle still landing what it took.
+pub(super) fn flying() -> bool {
+    if !sending_ahead() {
+        return false;
+    }
+    let held = line();
+    held.settling || held.line.iter().any(|item| matches!(item, Late::Run(_)))
+}
+
+/// With flights in the air: why `runs` cannot be prepared before they are
+/// settled, if they cannot.
+pub(super) fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+    let _zone = pegasus_tracy::zone!("blocking::late_blocked");
+    let (in_air, owners) = {
+        let held = line();
+        if held.written.is_empty() {
+            return None;
+        }
+        (held.written.clone(), held.written_by_owner.clone())
+    };
+    blocked_by(&in_air, &owners, runs, true)
+}
+
+/// What the flights in the air do to a run of steps ([`blocked_by_steps`]).
+pub(super) type Verdict = Option<(usize, Option<usize>)>;
+
+/// Why the steps `list_steps` are blocked by writes `in_air` (joined) owned as
+/// in `owners`: `(WHY_RUN, None)` at the first step that runs code of
+/// ours, else `(WHY_READ, slot)` if any step reads what is in the air,
+/// with the `LATE_STATS` slot of the first such read (15 a title buffer
+/// copy, 16 a fill or a CPU read, 17 a refresh over another copy's
+/// writes). A run found after a read still wins.
+pub(super) fn blocked_by_steps<'a>(
+    in_air: &[(usize, usize)],
+    owners: &[(usize, usize, usize)],
+    list_steps: impl IntoIterator<Item = &'a Step>,
+) -> Verdict {
+    if in_air.is_empty() {
+        return None;
+    }
+    let met = |from: usize, len: usize| touches(in_air, from, from + len);
+    let foreign = |copy: &Arc<Shadow>, at: usize, len: usize| {
+        touches_other(in_air, owners, Arc::as_ptr(copy) as usize, at, at + len)
+    };
+    let mut first_read: Option<usize> = None;
+    for step in list_steps {
+        if let Step::Run(_) = step {
+            return Some((WHY_RUN, None));
+        }
+        if first_read.is_some() {
+            continue;
+        }
+        first_read = match *step {
+            // A copy the plan does on the card in queue order is no read.
+            Step::TitleCopy(into, from, len, _) => {
+                let reads = !planned(step) && (met(from, len) || met(into, len));
+                reads.then_some(15)
+            }
+            // Likewise a fill done in the list's prelude.
+            Step::UploadFill(_, from, len, _) => (!planned(step) && met(from, len)).then_some(16),
+            Step::HostRead(from, len, _) => met(from, len).then_some(16),
+            Step::Refresh(ref copy, at, len, _) => {
+                (!planned(step) && foreign(copy, at, len)).then_some(17)
+            }
+            // An exact refresh reads title memory as a refresh does; the
+            // plan never takes it.
+            Step::Exact(ref copy, at, len, _) => foreign(copy, at, len).then_some(17),
+            _ => None,
+        };
+    }
+    first_read.map(|slot| (WHY_READ, Some(slot)))
+}
+
+/// [`late_blocked`] against `in_air` and `owners`, list by list: a run in
+/// any list decides; otherwise the first list's read does, and with
+/// `count` its kind is counted for the frame-rate line.
+pub(super) fn blocked_by(
+    in_air: &[(usize, usize)],
+    owners: &[(usize, usize, usize)],
+    lists: &[&HostList],
+    tally: bool,
+) -> Option<usize> {
+    if in_air.is_empty() {
+        return None;
+    }
+    let mut read: Option<Option<usize>> = None;
+    for each in lists {
+        let work = each.deferred();
+        let Some((why, slot)) = blocked_by_steps(in_air, owners, &work.copies) else {
+            continue;
+        };
+        // A step that runs our code decides at once.
+        if why != WHY_READ {
+            return Some(why);
+        }
+        read.get_or_insert(slot);
+    }
+    let slot = read?;
+    if let Some(at) = slot.filter(|_| tally) {
+        LATE_STATS[at].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(WHY_READ)
+}
+
+/// After the submission's write-watch asking, with flights in the air:
+/// whether `runs` refresh a range of a host copy that flights' shaders may
+/// write and the title wrote since it was last copied, where the title's
+/// changed bytes cannot be merged in beside the flights' writes. A refresh
+/// leaves ranges shaders are writing alone (`Shadow::update`), so those
+/// bytes would otherwise reach the card a submission late.
+pub(super) fn stale_under_flights(runs: &[&HostList]) -> bool {
+    // Per copy with writes pending, the hull of what is refreshed: a flush
+    // brings at most that much up to date. Exact refreshes leave ranges
+    // shaders may be writing alone just as plain ones do.
+    let mut hulls: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            let (copy, at, len) = match *step {
+                Step::Refresh(ref copy, at, len, _) | Step::Exact(ref copy, at, len, _) => {
+                    (copy, at, len)
+                }
+                _ => continue,
+            };
+            if !copy.writes_pending() {
+                continue;
+            }
+            let end = at + len;
+            match hulls.iter_mut().find(|hull| Arc::ptr_eq(&hull.0, copy)) {
+                Some(hull) => {
+                    hull.1 = hull.1.min(at);
+                    hull.2 = hull.2.max(end);
+                }
+                None => hulls.push((Arc::clone(copy), at, end)),
+            }
+        }
+    }
+    // At most this many changed runs are sent up to copies in the card's
+    // memory, each a copy of its own there.
+    let mut budget = 512;
+    hulls
+        .iter()
+        .any(|(copy, start, end)| copy.merge_under_writes(*start, *end - *start, &mut budget))
+}

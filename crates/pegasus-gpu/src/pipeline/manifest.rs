@@ -1,813 +1,999 @@
-//! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
-//! start after the first passes over a pipeline made only for its blob
-//! (`super::make`, `Pending::make`) without translating its shaders or
-//! describing its host pipeline (`HostPipeline::new`) to learn that name.
+//! Warm pipeline manifest mapping title pipeline keys to on-disk blob names.
 //!
-//! A blob's name is a hash of the host description, which follows from the
-//! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
-//! shader replacements, the driver, the static samplers' places
-//! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
-//! with this run's own sampler places is never kept ([`note`]). A pipeline
-//! passed over by the manifest still has its blob checked on disk
-//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
+//! During warm startup, unasked graphics pipelines that only need an on-disk cached blob
+//! (`super::make`) can be skipped without translating their shaders or serializing their
+//! host root signature when the manifest maps their 16-byte title key to a 16-byte blob key
+//! whose file already exists on disk (`super::blobs::on_disk`).
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
-//!
-//! `PEGASUS_WARM_MANIFEST` (read as `pegasus_core::switch::word_in` reads a word):
-//! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
-//! off; `verify` makes each pipeline the manifest would pass over anyway and
-//! warns of an entry whose name differs. Any other value warns and is on. Off
-//! with the blobs off (`PEGASUS_PIPELINE_BLOBS=0`) or kept in process.
+//! The manifest header stores a 32-byte BLAKE3 environment digest covering the executable
+//! binary, translator settings, shader replacements, Full RT configuration, GPU driver and
+//! Blackwell identity, static-sampler table ordering, loaded D3D12 DLL metadata, and all
+//! non-runtime `PEGASUS_*`/`VKD3D_*` environment variables. Any mismatch invalidates the
+//! manifest cleanly on load.
 
-use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
-/// The first of the identity's parts: a change of the format or of what a
-/// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
-const IDENTITY: usize = 32;
-const HEADER: usize = MAGIC.len() + IDENTITY;
-const RECORD: usize = 32;
+const MANIFEST_FILENAME: &str = "warm-manifest-pegasus-v1.bin";
+const MANIFEST_MAGIC: [u8; 8] = *b"PEGMAN01";
+const FORMAT_SALT: &[u8] = b"pegasus-warm-manifest-v1";
+const DIGEST_LEN: usize = 32;
+const HEADER_LEN: usize = 8 + DIGEST_LEN;
+const ENTRY_BYTES: usize = 32;
 
-/// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 35] = [
-    "PEGASUS_PRELOAD",
-    "PEGASUS_KEEP_GRAPHICS_PIPELINES",
-    "PEGASUS_KEEP_DRAWN_PIPELINES",
-    "PEGASUS_KEEP_WORLD_LOAD",
-    "PEGASUS_QUAD_PREWARM",
-    "PEGASUS_QUAD_VARIANT_WAIT",
-    "PEGASUS_PIPELINE_WAIT_MS",
-    "PEGASUS_PIPELINE_HOLD_PRIORITY",
-    "PEGASUS_PIPELINE_BLOBS_MEMORY_MB",
-    "PEGASUS_WORKER_STACK_MB",
-    "PEGASUS_LOG",
-    "PEGASUS_CARD_TIMES",
-    "PEGASUS_WARM_MANIFEST",
-    "PEGASUS_AUTO_A",
-    "PEGASUS_EXIT_AFTER_S",
-    "PEGASUS_CAPTURE",
-    "PEGASUS_DATA_DIR",
-    "PEGASUS_GAME_DIR",
-    "PEGASUS_CACHE_DIR",
-    "PEGASUS_DLSS_PATH",
-    "PEGASUS_FSR_PATH",
-    "PEGASUS_PERF_OVERLAY",
-    "PEGASUS_OVERLAY_STYLE",
-    "PEGASUS_DISPLAY_MODE",
-    "PEGASUS_START_MENU",
-    "PEGASUS_INPUT_SCRIPT",
-    "PEGASUS_CONTROLS",
-    "PEGASUS_PROMPTS",
-    "PEGASUS_LANG",
-    "PEGASUS_D3D_BG_OPT",
-    "PEGASUS_HITCH_LOG",
-    "PEGASUS_UAV_DEPTH",
-    "PEGASUS_CL12_ASYNC",
-    "PEGASUS_WIDE_DISPATCH_1D",
-    "PEGASUS_FAST_HEAP_TABLES",
+/// Our environment variables, named after their `PEGASUS_` prefix, that
+/// change only scheduling, logging or the interface: never translated DXIL,
+/// root signatures or cached pipeline blob names.
+const RUNTIME_ONLY_KNOBS: [&str; 37] = [
+    "PRELOAD",
+    "KEEP_GRAPHICS_PIPELINES",
+    "KEEP_DRAWN_PIPELINES",
+    "KEEP_WORLD_LOAD",
+    "QUAD_PREWARM",
+    "QUAD_VARIANT_WAIT",
+    "PIPELINE_WAIT_MS",
+    "PIPELINE_HOLD_PRIORITY",
+    "PIPELINE_BLOBS_MEMORY_MB",
+    "WORKER_STACK_MB",
+    "LOG",
+    "CARD_TIMES",
+    "RT_STATS",
+    "RT_BUILD",
+    "WARM_MANIFEST",
+    "AUTO_A",
+    "EXIT_AFTER_S",
+    "CAPTURE",
+    "DATA_DIR",
+    "GAME_DIR",
+    "CACHE_DIR",
+    "DLSS_PATH",
+    "FSR_PATH",
+    "PERF_OVERLAY",
+    "OVERLAY_STYLE",
+    "DISPLAY_MODE",
+    "START_MENU",
+    "INPUT_SCRIPT",
+    "CONTROLS",
+    "PROMPTS",
+    "LANG",
+    "D3D_BG_OPT",
+    "HITCH_LOG",
+    "UAV_DEPTH",
+    "CL12_ASYNC",
+    "WIDE_DISPATCH_1D",
+    "FAST_HEAP_TABLES",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["PEGASUS_PRELOAD_", "PEGASUS_LOG_", "PEGASUS_OPT_"];
 
-/// `PEGASUS_WARM_MANIFEST`.
+/// Families of such variables, by what follows `PEGASUS_`.
+const RUNTIME_ONLY_FAMILIES: [&str; 3] = ["PRELOAD_", "LOG_", "OPT_"];
+
+/// Whether `upper`, an upper-case variable name, is one of ours that only
+/// changes how a run goes.
+fn runtime_only(upper: &str) -> bool {
+    upper.strip_prefix("PEGASUS_").is_some_and(|knob| {
+        RUNTIME_ONLY_KNOBS.contains(&knob)
+            || RUNTIME_ONLY_FAMILIES
+                .iter()
+                .any(|family| knob.starts_with(family))
+    })
+}
+
+const ALLOWED_SWITCH_TOKENS: [&str; 9] = [
+    "0", "off", "false", "no", "1", "on", "true", "yes", "verify",
+];
+
+/// Operating mode selected by `PEGASUS_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub(crate) enum ManifestMode {
     Off,
     On,
     Verify,
 }
 
-/// The words `PEGASUS_WARM_MANIFEST` takes.
-const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "verify"];
-
-/// `PEGASUS_WARM_MANIFEST`'s mode: on unless an off word or `verify`; a value
-/// that is none of [`WORDS`] warns (`pegasus_core::switch::word_in`) and is on.
-fn parse_mode(value: Option<&OsStr>) -> Mode {
-    match pegasus_core::switch::word_in("PEGASUS_WARM_MANIFEST", value, &WORDS) {
-        Some("0" | "off" | "false" | "no") => Mode::Off,
-        Some("verify") => Mode::Verify,
-        _ => Mode::On,
-    }
-}
-
-/// What `Pending::make` does with a pipeline.
+/// Decision returned to `Pending::make` for a warmup pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Warm {
-    /// Describes and makes it as without a manifest (`blobs::unless_on_disk`).
-    Normal,
-    /// Passes it over: its blob is on disk under the name the manifest has.
+pub(crate) enum WarmChoice {
+    Build,
     Skip,
-    /// Describes it as without a manifest and checks the name against it.
-    Verify,
+    Recheck,
 }
 
-/// What `Pending::make` does with a pipeline made only for its blob
-/// (`warming`), given whether the manifest has a name for it (`listed`) and
-/// whether a blob of that name is on disk.
-pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bool) -> Warm {
-    if !warming || !listed || !on_disk {
-        return Warm::Normal;
+/// Pipelines skipped undescribed via the warm manifest during this process run.
+pub(crate) static WARM_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Entries flagged as mismatched while running with `PEGASUS_WARM_MANIFEST=verify`.
+pub(crate) static WARM_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+type KeyPair = ([u8; 16], [u8; 16]);
+type ManifestMap = HashMap<[u8; 16], [u8; 16]>;
+
+struct MutableCatalog {
+    mapping: ManifestMap,
+    modified: bool,
+}
+
+struct ActiveManifest {
+    mode: ManifestMode,
+    disk_path: PathBuf,
+    env_digest: [u8; DIGEST_LEN],
+    catalog: Mutex<MutableCatalog>,
+}
+
+static ACTIVE: OnceLock<ActiveManifest> = OnceLock::new();
+static WRITE_SERIALIZER: Mutex<()> = Mutex::new(());
+
+fn lock_catalog(active: &ActiveManifest) -> std::sync::MutexGuard<'_, MutableCatalog> {
+    active.catalog.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn parse_manifest_mode(raw: Option<&OsStr>) -> ManifestMode {
+    let word = pegasus_core::switch::word_in("PEGASUS_WARM_MANIFEST", raw, &ALLOWED_SWITCH_TOKENS);
+    let switched_off = matches!(word, Some("0" | "off" | "false" | "no"));
+    if switched_off {
+        ManifestMode::Off
+    } else if word == Some("verify") {
+        ManifestMode::Verify
+    } else {
+        ManifestMode::On
     }
-    match mode {
-        Mode::Off => Warm::Normal,
-        Mode::On => Warm::Skip,
-        Mode::Verify => Warm::Verify,
-    }
 }
 
-/// Pipelines passed over by the manifest, and entries `verify` found wrong.
-pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
-pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
-
-type Entries = HashMap<[u8; 16], [u8; 16]>;
-
-struct Loaded {
-    mode: Mode,
-    path: PathBuf,
-    identity: [u8; IDENTITY],
-    state: Mutex<State>,
+/// Determines whether a warmup pipeline should skip description, verify against the manifest,
+/// or follow the normal description path.
+pub(crate) fn warm_decision(
+    active_mode: ManifestMode,
+    blob_only_warmup: bool,
+    has_manifest_entry: bool,
+    blob_present_on_disk: bool,
+) -> WarmChoice {
+    let ready = blob_only_warmup && has_manifest_entry && blob_present_on_disk;
+    let instead = match active_mode {
+        ManifestMode::Off => None,
+        ManifestMode::On => Some(WarmChoice::Skip),
+        ManifestMode::Verify => Some(WarmChoice::Recheck),
+    };
+    instead.filter(|_| ready).unwrap_or(WarmChoice::Build)
 }
 
-struct State {
-    entries: Entries,
-    /// Changed since the file was read or written.
-    dirty: bool,
-}
-
-static MANIFEST: OnceLock<Loaded> = OnceLock::new();
-/// One save at a time, in the order their contents were taken.
-static FLUSHING: Mutex<()> = Mutex::new(());
-
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
-pub(crate) fn load() {
-    if MANIFEST.get().is_some() {
+/// Loads and validates the warm manifest for the current build and runtime environment.
+#[inline]
+pub(crate) fn read_in() {
+    if ACTIVE.get().is_some() {
         return;
     }
-    let mode = parse_mode(pegasus_core::env::var_os("PEGASUS_WARM_MANIFEST").as_deref());
-    if mode == Mode::Off {
-        tracing::info!("pipeline warm manifest: off (PEGASUS_WARM_MANIFEST)");
+    let active_mode =
+        parse_manifest_mode(pegasus_core::env::var_os("PEGASUS_WARM_MANIFEST").as_deref());
+    if active_mode == ManifestMode::Off {
+        tracing::info!("warm pipeline manifest disabled via PEGASUS_WARM_MANIFEST");
         return;
     }
-    let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+    let Some(blobs_dir) = super::blobs::blob_folder() else {
+        tracing::debug!("warm pipeline manifest inactive because disk blob cache is disabled");
         return;
     };
-    let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+
+    let started = std::time::Instant::now();
+    let Some(env_digest) = capture_environment_digest(blobs_dir) else {
+        return;
+    };
+    let disk_path = blobs_dir.join(MANIFEST_FILENAME);
+
+    let (mapping, load_status) = match std::fs::read(&disk_path) {
+        Ok(raw_bytes) => match decode_manifest(&raw_bytes, &env_digest) {
+            Some(map) => (map, "matched"),
+            None => (ManifestMap::new(), "stale_digest"),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (ManifestMap::new(), "absent"),
+        Err(err) => {
+            tracing::warn!(
+                reason = %err,
+                file_path = %disk_path.display(),
+                "failed reading warm pipeline manifest; starting fresh"
+            );
+            (ManifestMap::new(), "io_error")
         }
     };
-    let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
-    if MANIFEST.set(loaded).is_err() {
+
+    let entry_count = mapping.len();
+    let loaded = ActiveManifest {
+        mode: active_mode,
+        disk_path,
+        env_digest,
+        catalog: Mutex::new(MutableCatalog {
+            mapping,
+            modified: false,
+        }),
+    };
+    if ACTIVE.set(loaded).is_err() {
         return;
     }
-    let ms = began.elapsed().as_millis() as u64;
-    if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if entry_count > 0 {
+        tracing::info!(
+            entries = entry_count,
+            mode = ?active_mode,
+            elapsed_ms,
+            "warm pipeline manifest active"
+        );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::debug!(
+            status = load_status,
+            mode = ?active_mode,
+            elapsed_ms,
+            "warm pipeline manifest initialized empty"
+        );
     }
 }
 
-/// The mode of a loaded manifest; [`Mode::Off`] without one.
-pub(crate) fn mode() -> Mode {
-    MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+/// Returns the active manifest mode (`ManifestMode::Off` before load or when disabled).
+#[inline]
+pub(crate) fn current_mode() -> ManifestMode {
+    ACTIVE.get().map_or(ManifestMode::Off, |m| m.mode)
 }
 
-/// The blob's name the manifest has for the title pipeline with `key`.
-pub(crate) fn expected(key: &str) -> Option<String> {
-    let loaded = MANIFEST.get()?;
-    let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+/// Looks up the expected 32-hex blob name for title pipeline key `title_key`.
+pub(crate) fn expected(title_key: &str) -> Option<String> {
+    let active = ACTIVE.get()?;
+    let key_bytes = parse_hex16(title_key)?;
+    let blob_bytes = *lock_catalog(active).mapping.get(&key_bytes)?;
+    Some(format_hex16(&blob_bytes))
 }
 
-/// The title pipeline with `key` was made, loaded or passed over under the
-/// blob's name `name` (`blobs::take_last_name`). A key or name that is not
-/// 32 lower-case hex digits is not kept. A name that holds this run's own
-/// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
-/// kept either, and drops the key's entry: a later run never reads that blob,
-/// and would pass the pipeline over for an older one of another name.
-pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
-    let Some(loaded) = MANIFEST.get() else { return };
-    let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
-        state.dirty = true;
+/// Records or invalidates the blob name mapping for `title_key`.
+///
+/// Entries using process-local static sampler slots (`ephemeral_sampler_key == true`) are
+/// never persisted and remove any older mapping for `title_key`.
+pub(crate) fn note(title_key: &str, blob_key: Option<String>, ephemeral_sampler_key: bool) {
+    let Some(active) = ACTIVE.get() else {
+        return;
+    };
+    let mut guard = lock_catalog(active);
+    if apply_observation(
+        &mut guard.mapping,
+        title_key,
+        blob_key.as_deref(),
+        ephemeral_sampler_key,
+    ) {
+        guard.modified = true;
     }
 }
 
-/// [`note`] in `entries`; whether that changed them.
-fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
-    if run_own {
-        return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
+fn apply_observation(
+    table: &mut ManifestMap,
+    title_key: &str,
+    blob_key: Option<&str>,
+    ephemeral: bool,
+) -> bool {
+    if ephemeral {
+        return parse_hex16(title_key).is_some_and(|k| table.remove(&k).is_some());
     }
-    name.is_some_and(|name| note_into(entries, key, name))
+    blob_key.is_some_and(|b| upsert_hex_pair(table, title_key, b))
 }
 
-/// Puts `key`'s `name` in `entries`; whether that changed them.
-fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
-    let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
-    entries.insert(key, name) != Some(name)
+fn upsert_hex_pair(table: &mut ManifestMap, title_key: &str, blob_key: &str) -> bool {
+    let (Some(k_bytes), Some(b_bytes)) = (parse_hex16(title_key), parse_hex16(blob_key)) else {
+        return false;
+    };
+    table.insert(k_bytes, b_bytes) != Some(b_bytes)
 }
 
-/// Drops the entry of the title pipeline with `key`.
-pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
-    let mut state = state(loaded);
-    if state.entries.remove(&key).is_some() {
-        state.dirty = true;
+/// Evicts any warm-manifest mapping for `title_key`.
+pub(crate) fn forget(title_key: &str) {
+    let (Some(active), Some(k_bytes)) = (ACTIVE.get(), parse_hex16(title_key)) else {
+        return;
+    };
+    let mut guard = lock_catalog(active);
+    if guard.mapping.remove(&k_bytes).is_some() {
+        guard.modified = true;
     }
 }
 
-/// `verify`: whether the name the pipeline with `key` was described under
-/// (`actual`) is the one the manifest has; a mismatch is counted and said.
-pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
-    if actual == Some(expected) {
+/// Checks a described blob name against the manifest expectation during `ManifestMode::Verify`.
+pub(crate) fn verified(title_key: &str, expect_blob: &str, actual_blob: Option<&str>) -> bool {
+    if actual_blob == Some(expect_blob) {
         return true;
     }
-    let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
-    if n < 16 {
+    let seen = WARM_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+    if seen < 16 {
         tracing::warn!(
-            pipeline = key,
-            expected,
-            actual = actual.unwrap_or("none"),
-            "pipeline warm manifest: an entry names another blob than the pipeline's (PEGASUS_WARM_MANIFEST=verify), it is replaced"
+            title_key,
+            expected = expect_blob,
+            actual = actual_blob.unwrap_or("none"),
+            "warm pipeline manifest verification mismatch; refreshing entry"
         );
     }
     false
 }
 
-/// Writes the manifest if it changed (`blobs::save_created`): the number of
-/// entries written, `None` without a manifest or a change. A failed write
-/// is tried again at the next save.
-pub(crate) fn flush() -> Option<io::Result<usize>> {
-    let loaded = MANIFEST.get()?;
-    let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
-        let mut state = state(loaded);
-        if !state.dirty {
+/// Atomically flushes the warm manifest to disk if modified since the last write.
+#[inline]
+pub(crate) fn write_out() -> Option<io::Result<usize>> {
+    let active = ACTIVE.get()?;
+    let _write_lock = WRITE_SERIALIZER.lock().unwrap_or_else(|p| p.into_inner());
+    let snapshot: Vec<KeyPair> = {
+        let mut guard = lock_catalog(active);
+        if !guard.modified {
             return None;
         }
-        state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        guard.modified = false;
+        guard.mapping.iter().map(|(&k, &v)| (k, v)).collect()
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
-    match write_whole(&loaded.path, &bytes) {
+
+    let written = snapshot.len();
+    let encoded = encode_manifest(&active.env_digest, snapshot);
+    match write_file_atomic(&active.disk_path, &encoded) {
         Ok(()) => {
+            let skipped = WARM_SKIPS.load(Ordering::Relaxed);
+            let mismatched = WARM_MISMATCHES.load(Ordering::Relaxed);
             tracing::debug!(
-                entries = count,
-                skipped = SKIPPED.load(Ordering::Relaxed),
-                mismatched = MISMATCHED.load(Ordering::Relaxed),
-                "pipeline warm manifest: written"
+                entries = written,
+                skipped,
+                mismatched,
+                "flushed warm pipeline manifest"
             );
-            Some(Ok(count))
+            Some(Ok(written))
         }
-        Err(e) => {
-            state(loaded).dirty = true;
-            Some(Err(e))
+        Err(err) => {
+            lock_catalog(active).modified = true;
+            Some(Err(err))
         }
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+fn decode_manifest(raw: &[u8], expected_digest: &[u8; DIGEST_LEN]) -> Option<ManifestMap> {
+    if raw.len() < HEADER_LEN
+        || raw[..8] != MANIFEST_MAGIC
+        || raw[8..HEADER_LEN] != expected_digest[..]
+    {
         return None;
     }
-    let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
-        let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
-        }
+    let mut table = ManifestMap::new();
+    for rec in raw[HEADER_LEN..].chunks_exact(ENTRY_BYTES) {
+        let k: [u8; 16] = rec[..16].try_into().ok()?;
+        let v: [u8; 16] = rec[16..32].try_into().ok()?;
+        table.insert(k, v);
     }
-    Some(entries)
+    Some(table)
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
-    entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(identity);
-    for (key, name) in entries {
-        bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
-    }
-    bytes
-}
-
-/// Writes `bytes` to a temporary name beside `path`, renamed over it when
-/// whole: the file under `path` is always a whole one.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
-    let written = File::create(&tmp)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_data()
-        })
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-/// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
-    let digits = text.as_bytes();
-    if digits.len() != 32 {
-        return None;
-    }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let mut bytes = [0u8; 16];
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
-    Some(bytes)
-}
-
-fn to_hex(bytes: &[u8; 16]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(32), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    })
-}
-
-/// What a blob's name follows from, beyond the title pipeline's key.
-#[derive(Clone)]
-struct Parts {
-    /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
-    dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// and the package version are in [`Parts::exe`].
-    translation: [u8; 32],
-    diagnostics: bool,
-    /// The shader replacements (`crate::shader_replace::identity`).
-    replacements: [u8; 32],
-    /// Full RT state and parts (`crate::fullrt::identity_bytes`).
-    fullrt: [u8; 6],
-    /// Whether counting RT replacement builds are active (`PEGASUS_RT_COUNTS`).
-    rt_counts: bool,
-    /// The NVIDIA driver's version and whether the GPU is a Blackwell
-    /// (they choose a replacement's variant).
-    driver: Option<u32>,
-    blackwell: bool,
-    /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
-    samplers: &'static [u8],
-    /// The loaded D3D12 runtime's modules: path, size and time.
-    modules: [Vec<u8>; 2],
-    /// The `PEGASUS_` and `VKD3D_` variables that may change a description.
-    env: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-impl Parts {
-    fn identity(&self) -> [u8; IDENTITY] {
-        let mut hash = blake3::Hasher::new();
-        let mut part = |bytes: &[u8]| {
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
-        };
-        part(VERSION);
-        part(&self.dir);
-        part(&self.exe);
-        part(&self.translation);
-        part(&[u8::from(self.diagnostics)]);
-        part(&self.replacements);
-        part(&self.fullrt);
-        part(&[u8::from(self.rt_counts)]);
-        let mut driver = vec![u8::from(self.driver.is_some())];
-        driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
-        driver.push(u8::from(self.blackwell));
-        part(&driver);
-        part(self.samplers);
-        for module in &self.modules {
-            part(module);
-        }
-        part(&(self.env.len() as u64).to_le_bytes());
-        for (key, value) in &self.env {
-            part(key);
-            part(value);
-        }
-        *hash.finalize().as_bytes()
-    }
-}
-
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
-    let host = crate::host::host();
-    let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
-        translation: translation_settings(),
-        diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
-        fullrt: crate::fullrt::identity_bytes(),
-        rt_counts: crate::shader_replace::counting(),
-        driver: host.and_then(|h| h.nvidia_driver_version()),
-        blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
-        // After the host is made: its device primes the samplers.
-        samplers: super::samplers::identity(),
-        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
-        env: blob_env(std::env::vars_os()),
-    };
-    Some(parts.identity())
-}
-
-/// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`pegasus_shader::sources`), its own source, the package version,
-/// the loop limit (`pegasus_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), every switch a translation reads
-/// (`pegasus_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file and the package version are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
-fn translation_settings() -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&pegasus_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(pegasus_shader::emit::host_uses_wave32())]);
-    hash.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(pegasus_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in pegasus_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
-}
-
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
-}
-
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
-fn module(name: &str) -> Vec<u8> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    const ROOM: usize = 32_768;
-    let mut out = name.as_bytes().to_vec();
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: a terminated name; no reference is taken.
-    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
-    if handle.is_null() {
-        out.extend_from_slice(b": not loaded");
-        return out;
-    }
-    let mut path = vec![0u16; ROOM];
-    // SAFETY: a module's handle and a buffer of the length given.
-    let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
-    // The whole buffer: a path cut short.
-    let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
-        out.extend_from_slice(b": no path");
-        return out;
-    };
-    let path = PathBuf::from(OsString::from_wide(path));
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
-        }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+fn encode_manifest(env_digest: &[u8; DIGEST_LEN], mut pairs: Vec<KeyPair>) -> Vec<u8> {
+    pairs.sort_unstable();
+    let mut out = Vec::with_capacity(HEADER_LEN + pairs.len() * ENTRY_BYTES);
+    out.extend_from_slice(&MANIFEST_MAGIC);
+    out.extend_from_slice(env_digest);
+    for (k, v) in pairs {
+        out.extend_from_slice(&k);
+        out.extend_from_slice(&v);
     }
     out
 }
 
-/// Whether the variable `key` may change what a pipeline is described as.
-fn affects_blobs(key: &OsStr) -> bool {
-    let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("PEGASUS_") || key.starts_with("VKD3D_"))
-        && !RUNTIME_ONLY.contains(&key.as_str())
-        && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+fn write_file_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
+    let staged = target.with_file_name(format!("warm-manifest-pegasus.{}.tmp", std::process::id()));
+    let io_res = (|| -> io::Result<()> {
+        let mut out = File::create(&staged)?;
+        out.write_all(payload)?;
+        out.sync_data()?;
+        drop(out);
+        std::fs::rename(&staged, target)?;
+        Ok(())
+    })();
+    if io_res.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    io_res
 }
 
-/// Those of `vars` that [`affects_blobs`], sorted by name and value.
-fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut env: Vec<_> = vars
-        .filter(|(key, _)| affects_blobs(key))
-        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
+fn parse_hex16(hex_text: &str) -> Option<[u8; 16]> {
+    let raw = hex_text.as_bytes();
+    if raw.len() != 32 {
+        return None;
+    }
+    let hex_val = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut decoded = [0u8; 16];
+    for (dst, pair) in decoded.iter_mut().zip(raw.chunks_exact(2)) {
+        *dst = (hex_val(pair[0])? << 4) | hex_val(pair[1])?;
+    }
+    Some(decoded)
+}
+
+fn format_hex16(bytes: &[u8; 16]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut chars = String::with_capacity(32);
+    for &b in bytes {
+        chars.push(DIGITS[usize::from(b >> 4)] as char);
+        chars.push(DIGITS[usize::from(b & 0x0f)] as char);
+    }
+    chars
+}
+
+/// Inputs that uniquely determine the mapping from a console pipeline key to its host blob key.
+#[derive(Clone)]
+struct EnvironmentInputs {
+    blobs_dir: Vec<u8>,
+    exe_digest: [u8; 32],
+    translator_digest: [u8; 32],
+    diagnostics_build: bool,
+    replacements_digest: [u8; 32],
+    fullrt_flags: [u8; 6],
+    rt_counts_active: bool,
+    nv_driver: Option<u32>,
+    nv_blackwell: bool,
+    sampler_order_tag: &'static [u8],
+    d3d12_dlls: [Vec<u8>; 2],
+    sensitive_env: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl EnvironmentInputs {
+    fn compute_digest(&self) -> [u8; DIGEST_LEN] {
+        let mut digest = blake3::Hasher::default();
+        let mut push_slice = |data: &[u8]| {
+            digest.update(&(data.len() as u64).to_le_bytes());
+            digest.update(data);
+        };
+
+        push_slice(FORMAT_SALT);
+        push_slice(&self.blobs_dir);
+        push_slice(&self.exe_digest);
+        push_slice(&self.translator_digest);
+        push_slice(&[u8::from(self.diagnostics_build)]);
+        push_slice(&self.replacements_digest);
+        push_slice(&self.fullrt_flags);
+        push_slice(&[u8::from(self.rt_counts_active)]);
+
+        let mut gpu_meta = [0u8; 6];
+        gpu_meta[0] = u8::from(self.nv_driver.is_some());
+        gpu_meta[1..5].copy_from_slice(&self.nv_driver.unwrap_or(0).to_le_bytes());
+        gpu_meta[5] = u8::from(self.nv_blackwell);
+        push_slice(&gpu_meta);
+
+        push_slice(self.sampler_order_tag);
+        for dll in &self.d3d12_dlls {
+            push_slice(dll);
+        }
+
+        push_slice(&(self.sensitive_env.len() as u64).to_le_bytes());
+        for (env_k, env_v) in &self.sensitive_env {
+            push_slice(env_k);
+            push_slice(env_v);
+        }
+
+        *digest.finalize().as_bytes()
+    }
+}
+
+fn capture_environment_digest(blobs_dir: &Path) -> Option<[u8; DIGEST_LEN]> {
+    let exe_digest = match hash_current_executable() {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::warn!(
+                reason = %err,
+                "unable to hash executable for warm pipeline manifest; manifest disabled"
+            );
+            return None;
+        }
+    };
+    let host_ref = crate::host::host();
+    let inputs = EnvironmentInputs {
+        blobs_dir: blobs_dir.as_os_str().as_encoded_bytes().to_vec(),
+        exe_digest,
+        translator_digest: hash_translator_settings(),
+        diagnostics_build: cfg!(feature = "diagnostics"),
+        replacements_digest: crate::shader_replace::replacements_digest(),
+        fullrt_flags: crate::fullrt::identity_bytes(),
+        rt_counts_active: crate::shader_replace::rt_counts_on(),
+        nv_driver: host_ref.and_then(|h| h.nv_driver()),
+        nv_blackwell: host_ref.is_some_and(|h| h.on_blackwell()),
+        sampler_order_tag: super::samplers::order_identity(),
+        d3d12_dlls: [
+            fingerprint_loaded_module("d3d12.dll"),
+            fingerprint_loaded_module("D3D12Core.dll"),
+        ],
+        sensitive_env: collect_blob_affecting_env(std::env::vars_os()),
+    };
+    Some(inputs.compute_digest())
+}
+
+fn hash_translator_settings() -> [u8; 32] {
+    crate::descriptor::host::probe_view_limit();
+    let mut digest = blake3::Hasher::default();
+    digest.update(&pegasus_shader::emit::loop_limit().to_le_bytes());
+    digest.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
+    digest.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
+    digest.update(&[u8::from(pegasus_shader::emit::host_uses_wave32())]);
+    digest.update(&pegasus_shader::emit::host_float_bits().to_le_bytes());
+    digest.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
+
+    digest.update(&(pegasus_shader::SWITCHES.len() as u64).to_le_bytes());
+    for switch_name in pegasus_shader::SWITCHES {
+        digest.update(&(switch_name.len() as u64).to_le_bytes());
+        digest.update(switch_name.as_bytes());
+        match std::env::var_os(switch_name) {
+            Some(val) => {
+                let raw = val.as_encoded_bytes();
+                digest.update(&[1u8]);
+                digest.update(&(raw.len() as u64).to_le_bytes());
+                digest.update(raw);
+            }
+            None => {
+                digest.update(&[0u8]);
+            }
+        }
+    }
+    *digest.finalize().as_bytes()
+}
+
+fn hash_current_executable() -> io::Result<[u8; 32]> {
+    let exe_file = File::open(std::env::current_exe()?)?;
+    let mut digest = blake3::Hasher::default();
+    digest.update_reader(exe_file)?;
+    Ok(*digest.finalize().as_bytes())
+}
+
+fn fingerprint_loaded_module(dll_name: &str) -> Vec<u8> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::LibraryLoader as loader;
+
+    const MAX_WIDE_LEN: usize = 32_768;
+    let mut info = dll_name.as_bytes().to_vec();
+    let wide_name: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: NUL-terminated UTF-16 module name; returned handle is not refcounted.
+    let module = unsafe { loader::GetModuleHandleW(wide_name.as_ptr()) };
+    if module.is_null() {
+        info.extend_from_slice(b"|unloaded");
+        return info;
+    }
+
+    let mut path_buf = vec![0u16; MAX_WIDE_LEN];
+    // SAFETY: valid HMODULE and writable UTF-16 buffer of MAX_WIDE_LEN elements.
+    let written =
+        unsafe { loader::GetModuleFileNameW(module, path_buf.as_mut_ptr(), MAX_WIDE_LEN as u32) }
+            as usize;
+    let Some(wide_path) = path_buf
+        .get(..written)
+        .filter(|s| !s.is_empty() && s.len() < MAX_WIDE_LEN)
+    else {
+        info.extend_from_slice(b"|path_truncated");
+        return info;
+    };
+
+    let dll_path = PathBuf::from(OsString::from_wide(wide_path));
+    info.extend_from_slice(b"|");
+    info.extend_from_slice(dll_path.as_os_str().as_encoded_bytes());
+    match std::fs::metadata(&dll_path) {
+        Ok(found) => {
+            info.extend_from_slice(&found.len().to_le_bytes());
+            let mtime_ns = found
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            info.extend_from_slice(&mtime_ns.to_le_bytes());
+        }
+        Err(err) => {
+            info.extend_from_slice(format!("|meta_err:{:?}", err.kind()).as_bytes());
+        }
+    }
+    info
+}
+
+fn env_key_affects_pso_blobs(key: &OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    let in_namespace = upper.starts_with("PEGASUS_") || upper.starts_with("VKD3D_");
+    if !in_namespace {
+        return false;
+    }
+    !runtime_only(&upper)
+}
+
+fn collect_blob_affecting_env(
+    iter: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = iter
+        .filter(|(k, _)| env_key_affects_pso_blobs(k))
+        .map(|(k, v)| (k.as_encoded_bytes().to_vec(), v.as_encoded_bytes().to_vec()))
         .collect();
-    env.sort();
-    env
+    pairs.sort();
+    pairs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parts() -> Parts {
-        Parts {
-            dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
-            translation: [2; 32],
-            diagnostics: false,
-            replacements: [3; 32],
-            fullrt: [0; 6],
-            rt_counts: false,
-            driver: Some(61664),
-            blackwell: false,
-            samplers: b"title places",
-            modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
-            env: vec![(b"PEGASUS_X".to_vec(), b"1".to_vec())],
+    fn baseline_inputs() -> EnvironmentInputs {
+        EnvironmentInputs {
+            blobs_dir: b"C:/cache/pipelines/blobs".to_vec(),
+            exe_digest: [0x11; 32],
+            translator_digest: [0x22; 32],
+            diagnostics_build: false,
+            replacements_digest: [0x33; 32],
+            fullrt_flags: [0; 6],
+            rt_counts_active: false,
+            nv_driver: Some(61664),
+            nv_blackwell: false,
+            sampler_order_tag: b"title places",
+            d3d12_dlls: [
+                b"d3d12.dll|C:/System32/d3d12.dll".to_vec(),
+                b"D3D12Core.dll|unloaded".to_vec(),
+            ],
+            sensitive_env: vec![(b"PEGASUS_TEST_VAR".to_vec(), b"1".to_vec())],
         }
     }
 
     #[test]
-    fn every_part_changes_the_identity() {
-        type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 18] = [
-            ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
-            ("translation settings", |p| p.translation[0] ^= 1),
-            ("diagnostics", |p| p.diagnostics = true),
-            ("replacements", |p| p.replacements[5] ^= 1),
-            ("fullrt on", |p| p.fullrt[0] = 1),
-            ("fullrt part", |p| p.fullrt[3] = 1),
-            ("rt_counts", |p| p.rt_counts = true),
-            ("driver version", |p| p.driver = Some(61665)),
-            ("driver unknown", |p| p.driver = None),
-            ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: a refused list, or no order kept.
-            ("samplers refused", |p| p.samplers = b"this run's places"),
-            ("samplers unordered", |p| p.samplers = b"unordered"),
-            ("d3d12", |p| p.modules[0].push(b'!')),
-            ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
-            ("env value", |p| p.env[0].1 = b"2".to_vec()),
-            ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
-            // Length prefixes: moving a byte between parts is a change.
-            ("env split", |p| p.env[0] = (b"PEGASUS_X1".to_vec(), Vec::new())),
+    fn every_environment_input_perturbs_digest() {
+        type Mutator = fn(&mut EnvironmentInputs);
+        let mutations: [(&str, Mutator); 18] = [
+            ("blobs_dir", |i| i.blobs_dir.push(b'x')),
+            ("exe_digest", |i| i.exe_digest[0] ^= 1),
+            ("translator_digest", |i| i.translator_digest[31] ^= 1),
+            ("diagnostics_build", |i| i.diagnostics_build = true),
+            ("replacements_digest", |i| i.replacements_digest[7] ^= 1),
+            ("fullrt_on", |i| i.fullrt_flags[0] = 1),
+            ("fullrt_part", |i| i.fullrt_flags[4] = 1),
+            ("rt_counts_active", |i| i.rt_counts_active = true),
+            ("nv_driver_ver", |i| i.nv_driver = Some(61665)),
+            ("nv_driver_none", |i| i.nv_driver = None),
+            ("nv_blackwell", |i| i.nv_blackwell = true),
+            ("sampler_ephemeral", |i| {
+                i.sampler_order_tag = b"this run's places"
+            }),
+            ("sampler_unordered", |i| i.sampler_order_tag = b"unordered"),
+            ("d3d12_dll", |i| i.d3d12_dlls[0].push(b'1')),
+            ("d3d12core_dll", |i| {
+                i.d3d12_dlls[1] = b"D3D12Core.dll|loaded".to_vec()
+            }),
+            ("env_val", |i| i.sensitive_env[0].1 = b"2".to_vec()),
+            ("env_extra", |i| {
+                i.sensitive_env
+                    .push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))
+            }),
+            ("env_boundary", |i| {
+                i.sensitive_env[0] = (b"PEGASUS_TEST_VAR1".to_vec(), Vec::new())
+            }),
         ];
-        let base = parts().identity();
-        assert_eq!(base, parts().identity(), "deterministic");
-        let mut seen = std::collections::HashSet::from([base]);
-        for (name, flip) in flips {
-            let mut p = parts();
-            flip(&mut p);
-            assert!(seen.insert(p.identity()), "{name} did not change the identity");
+
+        let base_digest = baseline_inputs().compute_digest();
+        assert_eq!(base_digest, baseline_inputs().compute_digest());
+        let mut unique = std::collections::HashSet::from([base_digest]);
+        for (label, mutate) in mutations {
+            let mut copy = baseline_inputs();
+            mutate(&mut copy);
+            assert!(
+                unique.insert(copy.compute_digest()),
+                "{label} produced duplicate digest"
+            );
         }
     }
 
     #[test]
-    fn the_environment_leaves_out_runtime_knobs() {
-        let vars = [
-            "PEGASUS_PRELOAD", "PEGASUS_PRELOAD_FLUSH_S", "PEGASUS_KEEP_GRAPHICS_PIPELINES", "PEGASUS_KEEP_DRAWN_PIPELINES",
-            "PEGASUS_KEEP_WORLD_LOAD", "PEGASUS_QUAD_PREWARM", "PEGASUS_QUAD_VARIANT_WAIT", "PEGASUS_PIPELINE_BLOBS_MEMORY_MB",
-            "PEGASUS_PIPELINE_WAIT_MS", "PEGASUS_PIPELINE_HOLD_PRIORITY", "PEGASUS_WORKER_STACK_MB", "PEGASUS_LOG",
-            "PEGASUS_LOG_FILE", "PEGASUS_CARD_TIMES", "PEGASUS_WARM_MANIFEST", "pegasus_log", "PATH", "PEGASUSX",
-            "PEGASUS_SHADER_REPLACE", "VKD3D_CONFIG", "PEGASUS_PRELOADX", "Pegasus_Pipeline_Blobs",
-        ];
-        let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
-        let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"PEGASUS_PRELOADX"[..], b"PEGASUS_SHADER_REPLACE", b"Pegasus_Pipeline_Blobs", b"VKD3D_CONFIG"]);
-    }
-
-    /// No runtime knob, by name or prefix, leaves out of the identity a
-    /// variable a blob's name follows from: the translator's switches, the
-    /// shader replacements, or the blobs' own switch.
-    #[test]
-    fn runtime_knobs_never_name_a_description_input() {
-        let inputs = pegasus_shader::SWITCHES.iter().copied().chain(["PEGASUS_SHADER_REPLACE", "PEGASUS_PIPELINE_BLOBS"]);
-        for input in inputs {
-            assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
-            assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
-        }
-        for knob in RUNTIME_ONLY {
-            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
-        }
-    }
-
-    fn name(n: u8) -> [u8; 16] {
-        [n; 16]
-    }
-
-    #[test]
-    fn the_file_round_trips_and_reads_safely() {
-        let identity = [7u8; IDENTITY];
-        let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
-        let bytes = encode(&identity, entries.clone());
-        assert_eq!(bytes.len(), HEADER + 3 * RECORD);
-        let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
-        // Sorted: one content is one file.
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
-
-        // A torn last record is left out.
-        let mut torn = bytes.clone();
-        torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
-
-        // Another build's, another format's, or no manifest at all.
-        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
-        let mut magic = bytes.clone();
-        magic[0] ^= 1;
-        assert_eq!(decode(&magic, &identity), None);
-        assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
-
-        // Of two records of one key, the later wins.
-        let mut twice = bytes.clone();
-        twice.extend_from_slice(&name(3));
-        twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
-
-        // Written whole and read back.
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("pegasus-manifest-test-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
-        write_whole(&path, &bytes).unwrap();
-        write_whole(&path, &twice).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), twice);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_32_hex_digit_keys_and_names_are_kept() {
-        let key = "0123456789abcdef0123456789abcdef";
-        let name = "fedcba9876543210fedcba9876543210";
-        assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
-        let mut entries = Entries::new();
-        assert!(note_into(&mut entries, key, name));
-        assert!(!note_into(&mut entries, key, name), "the same entry is no change");
-        for bad in [
-            "",
-            "abc",
-            "0123456789abcdef0123456789abcde",
-            "0123456789abcdef0123456789abcdef0",
-            "0123456789ABCDEF0123456789abcdef",
-            "0123456789abcdef0123456789abcdeg",
-            "0123456789abcdef0123456789abcdé",
-        ] {
-            assert_eq!(hex16(bad), None, "{bad:?}");
-            assert!(!note_into(&mut entries, bad, name));
-            assert!(!note_into(&mut entries, key, bad));
-        }
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
-    }
-
-    /// A name with this run's own static sampler places (`super::samplers`)
-    /// is never kept: the next run would find this run's blob on disk under
-    /// it and pass over a pipeline whose name by then is another.
-    #[test]
-    fn a_name_of_this_runs_own_is_never_kept_and_drops_the_entry() {
-        let key = "0123456789abcdef0123456789abcdef";
-        let name = "fedcba9876543210fedcba9876543210";
-        let later = "00112233445566778899aabbccddeeff";
-        let mut entries = Entries::new();
-        assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
-        assert!(entries.is_empty());
-        assert!(described_into(&mut entries, key, Some(name), false));
-        assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
-        // Described again under this run's own name: the older entry goes.
-        assert!(described_into(&mut entries, key, Some(later), true));
-        assert!(entries.is_empty());
-        assert!(!described_into(&mut entries, key, None, true));
-        assert!(!described_into(&mut entries, "not a key", Some(name), true));
-    }
-
-    #[test]
-    fn the_decision_passes_over_only_a_listed_blob_only_pipeline_on_disk() {
-        for mode in [Mode::Off, Mode::On, Mode::Verify] {
-            for warming in [false, true] {
-                for listed in [false, true] {
-                    for on_disk in [false, true] {
-                        let expected = match (mode, warming && listed && on_disk) {
-                            (Mode::On, true) => Warm::Skip,
-                            (Mode::Verify, true) => Warm::Verify,
-                            _ => Warm::Normal,
-                        };
-                        assert_eq!(
-                            warm_decision(mode, warming, listed, on_disk),
-                            expected,
-                            "{mode:?} warming={warming} listed={listed} on_disk={on_disk}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_switch_reads_off_verify_and_on() {
-        let mode = |value: Option<&str>| parse_mode(value.map(OsStr::new));
-        for off in ["0", "off", "OFF", " false ", "no", "No", "0\r"] {
-            assert_eq!(mode(Some(off)), Mode::Off, "{off:?}");
-        }
-        assert_eq!(mode(Some("verify")), Mode::Verify);
-        assert_eq!(mode(Some(" Verify")), Mode::Verify);
-        for on in [None, Some("1"), Some(""), Some(" "), Some("on"), Some("TRUE"), Some("yes")] {
-            assert_eq!(mode(on), Mode::On, "{on:?}");
-        }
-        // Not one of the words: warned of, and on.
-        for bogus in ["2", "disabled", "verify-all", "\"0\""] {
-            assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
-        }
-    }
-
-    #[test]
-    fn runtime_only_vars_do_not_invalidate_manifest_while_rt_vars_do() {
-        for safe in [
-            "PEGASUS_CAPTURE",
-            "PEGASUS_AUTO_A",
-            "PEGASUS_EXIT_AFTER_S",
-            "PEGASUS_PERF_OVERLAY",
-            "PEGASUS_OVERLAY_STYLE",
-            "PEGASUS_DISPLAY_MODE",
-            "PEGASUS_DATA_DIR",
-        ] {
-            assert!(!affects_blobs(OsStr::new(safe)), "{safe} must not invalidate manifest");
-        }
-        for sensitive in [
+    fn runtime_only_env_vars_excluded_while_shader_and_rt_vars_included() {
+        for switch in pegasus_shader::SWITCHES.iter().copied().chain([
+            "PEGASUS_SHADER_REPLACE",
+            "PEGASUS_PIPELINE_BLOBS",
             "PEGASUS_FULL_RT",
             "PEGASUS_FULL_RT_PARTS",
             "PEGASUS_RT_COUNTS",
-            "PEGASUS_SHADER_REPLACE",
             "PEGASUS_HOST_FLOAT",
             "PEGASUS_D3D12_DEBUG",
-        ] {
-            assert!(affects_blobs(OsStr::new(sensitive)), "{sensitive} must invalidate manifest");
+        ]) {
+            assert!(
+                env_key_affects_pso_blobs(OsStr::new(switch)),
+                "{switch} must invalidate manifest"
+            );
+            let knob = switch.strip_prefix("PEGASUS_").unwrap_or(switch);
+            assert!(
+                !RUNTIME_ONLY_KNOBS.contains(&knob),
+                "{switch} is not a runtime knob"
+            );
         }
+
+        for knob in RUNTIME_ONLY_KNOBS.map(|name| format!("PEGASUS_{name}")) {
+            assert!(
+                !env_key_affects_pso_blobs(OsStr::new(&knob)),
+                "{knob} must not invalidate manifest"
+            );
+        }
+
+        let sample_vars = [
+            "PEGASUS_PRELOAD",
+            "PEGASUS_PRELOAD_FLUSH_S",
+            "PEGASUS_LOG_FILE",
+            "PEGASUS_OPT_TEST",
+            "PATH",
+            "PEGASUS_PRELOADX",
+            "PEGASUS_SHADER_REPLACE",
+            "VKD3D_CONFIG",
+        ];
+        let kept = collect_blob_affecting_env(
+            sample_vars
+                .iter()
+                .rev()
+                .map(|k| (OsString::from(k), OsString::from("val"))),
+        );
+        let kept_names: Vec<&[u8]> = kept.iter().map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(
+            kept_names,
+            [
+                &b"PEGASUS_PRELOADX"[..],
+                b"PEGASUS_SHADER_REPLACE",
+                b"VKD3D_CONFIG"
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_manifest_round_trips_ignores_torn_tail_and_writes_atomically() {
+        let digest = [0x5a; DIGEST_LEN];
+        let pairs = vec![
+            ([1u8; 16], [2u8; 16]),
+            ([3u8; 16], [4u8; 16]),
+            ([5u8; 16], [6u8; 16]),
+        ];
+        let raw = encode_manifest(&digest, pairs.clone());
+        assert_eq!(raw.len(), HEADER_LEN + 3 * ENTRY_BYTES);
+
+        let expected: ManifestMap = pairs.iter().copied().collect();
+        assert_eq!(decode_manifest(&raw, &digest), Some(expected.clone()));
+        assert_eq!(
+            raw,
+            encode_manifest(&digest, pairs.iter().rev().copied().collect())
+        );
+
+        let mut torn = raw.clone();
+        torn.extend_from_slice(&[0xff; ENTRY_BYTES - 1]);
+        assert_eq!(decode_manifest(&torn, &digest), Some(expected.clone()));
+
+        assert!(decode_manifest(&raw, &[0x99; DIGEST_LEN]).is_none());
+        let mut wrong_magic = raw.clone();
+        wrong_magic[0] ^= 0xff;
+        assert!(decode_manifest(&wrong_magic, &digest).is_none());
+        assert!(decode_manifest(&raw[..HEADER_LEN - 1], &digest).is_none());
+        assert_eq!(
+            decode_manifest(&raw[..HEADER_LEN], &digest),
+            Some(ManifestMap::new())
+        );
+
+        let mut overridden = raw.clone();
+        overridden.extend_from_slice(&[3u8; 16]);
+        overridden.extend_from_slice(&[9u8; 16]);
+        assert_eq!(
+            decode_manifest(&overridden, &digest)
+                .unwrap()
+                .get(&[3u8; 16]),
+            Some(&[9u8; 16])
+        );
+
+        let since_epoch = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let nonce = since_epoch.as_nanos();
+        let scratch = std::env::temp_dir().join(format!(
+            "pegasus_warm_manifest_test_{}_{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file_path = scratch.join(MANIFEST_FILENAME);
+        write_file_atomic(&file_path, &raw).unwrap();
+        write_file_atomic(&file_path, &overridden).unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), overridden);
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn hex16_validation_and_ephemeral_eviction_work_cleanly() {
+        let k = "0123456789abcdef0123456789abcdef";
+        let v1 = "fedcba9876543210fedcba9876543210";
+        let v2 = "00112233445566778899aabbccddeeff";
+        assert_eq!(parse_hex16(k).map(|b| format_hex16(&b)).as_deref(), Some(k));
+
+        let mut map = ManifestMap::new();
+        assert!(upsert_hex_pair(&mut map, k, v1));
+        assert!(!upsert_hex_pair(&mut map, k, v1));
+
+        let short_by_one = &k[..31];
+        let long_by_one = format!("{k}0");
+        let upper_half = format!("{}{}", k[..16].to_ascii_uppercase(), &k[16..]);
+        let bad_digit = format!("{short_by_one}g");
+        for invalid in [
+            "",
+            "short",
+            short_by_one,
+            &long_by_one,
+            &upper_half,
+            &bad_digit,
+        ] {
+            assert!(parse_hex16(invalid).is_none());
+            assert!(!upsert_hex_pair(&mut map, invalid, v1));
+            assert!(!upsert_hex_pair(&mut map, k, invalid));
+        }
+
+        // Ephemeral sampler observation drops the existing entry and never inserts a new one.
+        assert!(apply_observation(&mut map, k, Some(v2), true));
+        assert!(map.is_empty());
+        assert!(!apply_observation(&mut map, k, Some(v2), true));
+        assert!(apply_observation(&mut map, k, Some(v1), false));
+        assert!(!apply_observation(&mut map, k, None, false));
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn warm_decision_matrix_and_env_switch_parsing() {
+        for m in [ManifestMode::Off, ManifestMode::On, ManifestMode::Verify] {
+            // Every combination of warming, listed and on disk, as bits.
+            for bits in 0..8u8 {
+                let [warming, listed, disk] = [1, 2, 4].map(|bit| bits & bit != 0);
+                // Off, on and verify, in the order `ManifestMode` lists them.
+                let when_ready =
+                    [WarmChoice::Build, WarmChoice::Skip, WarmChoice::Recheck][m as usize];
+                let expect = if bits == 7 {
+                    when_ready
+                } else {
+                    WarmChoice::Build
+                };
+                assert_eq!(warm_decision(m, warming, listed, disk), expect);
+            }
+        }
+
+        for off_tok in ["0", "off", "OFF", " false ", "no", "No", "0\r"] {
+            assert_eq!(
+                parse_manifest_mode(Some(OsStr::new(off_tok))),
+                ManifestMode::Off
+            );
+        }
+        assert_eq!(
+            parse_manifest_mode(Some(OsStr::new("verify"))),
+            ManifestMode::Verify
+        );
+        assert_eq!(
+            parse_manifest_mode(Some(OsStr::new(" Verify "))),
+            ManifestMode::Verify
+        );
+        for on_tok in [
+            None,
+            Some("1"),
+            Some(""),
+            Some("on"),
+            Some("TRUE"),
+            Some("yes"),
+            Some("invalid"),
+        ] {
+            assert_eq!(
+                parse_manifest_mode(on_tok.map(OsStr::new)),
+                ManifestMode::On
+            );
+        }
+    }
+
+    // The cases below were in the tests of the base commit and were left out
+    // when those tests were merged; they are restored with their values.
+
+    #[test]
+    fn switch_words_outside_the_known_set_read_as_on() {
+        assert_eq!(parse_manifest_mode(Some(OsStr::new(" "))), ManifestMode::On);
+        for word in ["2", "disabled", "verify-all", "\"0\""] {
+            assert_eq!(
+                parse_manifest_mode(Some(OsStr::new(word))),
+                ManifestMode::On,
+                "{word:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_env_filter_drops_every_runtime_knob_and_ignores_case() {
+        // Runtime knobs (dropped whatever their case), names outside the
+        // namespace, and four that do shape blobs.
+        let names: Vec<&str> = concat!(
+            "PEGASUS_PRELOAD PEGASUS_PRELOAD_FLUSH_S PEGASUS_KEEP_GRAPHICS_PIPELINES ",
+            "PEGASUS_KEEP_DRAWN_PIPELINES PEGASUS_KEEP_WORLD_LOAD PEGASUS_QUAD_PREWARM ",
+            "PEGASUS_QUAD_VARIANT_WAIT PEGASUS_PIPELINE_BLOBS_MEMORY_MB PEGASUS_PIPELINE_WAIT_MS ",
+            "PEGASUS_PIPELINE_HOLD_PRIORITY PEGASUS_WORKER_STACK_MB PEGASUS_LOG PEGASUS_LOG_FILE ",
+            "PEGASUS_CARD_TIMES PEGASUS_WARM_MANIFEST pegasus_log PATH PEGASUSX PEGASUS_SHADER_REPLACE ",
+            "VKD3D_CONFIG PEGASUS_PRELOADX Pegasus_Pipeline_Blobs"
+        )
+        .split(' ')
+        .collect();
+        let kept = collect_blob_affecting_env(
+            names
+                .iter()
+                .rev()
+                .map(|n| (OsString::from(n), OsString::from("v"))),
+        );
+        let kept: Vec<&[u8]> = kept.iter().map(|(n, _)| n.as_slice()).collect();
+        assert_eq!(
+            kept,
+            [
+                &b"PEGASUS_PRELOADX"[..],
+                b"PEGASUS_SHADER_REPLACE",
+                b"Pegasus_Pipeline_Blobs",
+                b"VKD3D_CONFIG"
+            ]
+        );
+
+        let runtime_only =
+            "CAPTURE AUTO_A EXIT_AFTER_S PERF_OVERLAY OVERLAY_STYLE DISPLAY_MODE DATA_DIR";
+        for runtime in runtime_only
+            .split(' ')
+            .map(|tail| format!("PEGASUS_{tail}"))
+        {
+            assert!(
+                !env_key_affects_pso_blobs(OsStr::new(&runtime)),
+                "{runtime}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_keys_reject_non_ascii_and_keep_one_entry() {
+        let title_key = concat!("0123456789abcdef", "0123456789abcdef");
+        let blob_name = concat!("fedcba9876543210", "fedcba9876543210");
+        let mut map = ManifestMap::new();
+        assert!(upsert_hex_pair(&mut map, title_key, blob_name));
+        let accented = "0123456789abcdef0123456789abcd\u{e9}";
+        assert!(parse_hex16(accented).is_none());
+        assert!(!upsert_hex_pair(&mut map, accented, blob_name));
+        assert!(!upsert_hex_pair(&mut map, title_key, accented));
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.get(&parse_hex16(title_key).unwrap())
+                .map(format_hex16)
+                .as_deref(),
+            Some(blob_name)
+        );
+    }
+
+    #[test]
+    fn a_run_own_sampler_name_never_enters_and_evicts_the_older_entry() {
+        let title_key = concat!("0123456789abcdef", "0123456789abcdef");
+        let blob_name = concat!("fedcba9876543210", "fedcba9876543210");
+        let newer = concat!("0011223344556677", "8899aabbccddeeff");
+        let mut map = ManifestMap::new();
+        assert!(
+            !apply_observation(&mut map, title_key, Some(blob_name), true),
+            "nothing to drop"
+        );
+        assert!(map.is_empty());
+        assert!(apply_observation(
+            &mut map,
+            title_key,
+            Some(blob_name),
+            false
+        ));
+        assert!(
+            !apply_observation(&mut map, title_key, None, false),
+            "no name leaves the entry"
+        );
+        assert_eq!(
+            map.get(&parse_hex16(title_key).unwrap())
+                .map(format_hex16)
+                .as_deref(),
+            Some(blob_name)
+        );
+        assert!(apply_observation(&mut map, title_key, Some(newer), true));
+        assert!(map.is_empty());
+        assert!(!apply_observation(&mut map, title_key, None, true));
+        assert!(!apply_observation(
+            &mut map,
+            "not a key",
+            Some(blob_name),
+            true
+        ));
     }
 }

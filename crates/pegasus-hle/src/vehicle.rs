@@ -9,11 +9,9 @@
 //!   Xbox `A` handbrake (yielding to `X` in Cinematic Camera for Auto Drive), `LMB` fires `RB`
 //!   without `RMB` strobing the `LB` wheel, and optional `horn` / `radio_wheel` / `headlights`
 //!   binds activate in vehicles.
-//! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
-//!   bound by the Classic PC controls profile, unbound by default): in the
-//!   pilot's seat of a plane or helicopter the keys send the title's aircraft
-//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
-//!   [`seat`]'s `AircraftPilot` turns them on.
+//! - Aircraft pilot flight keys (`flight_*` and `flight_gear` in `controls.ini`,
+//!   populated by the Classic PC preset): active whenever [`seat`] resolves to
+//!   `Seat::AircraftPilot`, mapping WASD/numpad pitch & roll, Q/E yaw, and landing gear.
 //! - Vehicle camera auto-center (`controls.ini` `vehicle_auto_center = on|auto|off` or
 //!   `PEGASUS_VEHICLE_AUTO_CENTER`, live-toggleable in `F1 -> Controls` and via `F8`):
 //!   `on` uses stock auto-center, `auto` holds the camera free for 1.5 s after mouse motion
@@ -23,7 +21,7 @@
 
 use std::cell::RefCell;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{self, Ordering};
 use std::time::Instant;
 
 use pegasus_loader::callhook::{self, Regs};
@@ -82,12 +80,12 @@ const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
 /// Mapped title base when build 1.0.2.1 is verified (`0` = inactive).
-static BASE: AtomicUsize = AtomicUsize::new(0);
-static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
-static AC_HOOKED: AtomicBool = AtomicBool::new(false);
-static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
-static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
-static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
+static VEHICLE_IMAGE_BASE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+static AC_AFTER: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+static AC_HOOKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static KEYBOARD_DRIVING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static AUTO_CENTER_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(AutoCenterMode::On as u8);
+static LAST_MOUSE_MOVE_US: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn now_us() -> u64 {
@@ -185,7 +183,7 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 /// Keyboard driving is enabled and the build is supported.
 pub fn keyboard_driving() -> bool {
-    BASE.load(Ordering::Relaxed) != 0 && KEYBOARD_DRIVING.load(Ordering::Relaxed)
+    VEHICLE_IMAGE_BASE.load(Ordering::Relaxed) != 0 && KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
 /// Initializes vehicle/weapon inspection and installs the auto-center hook on
@@ -198,7 +196,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let ac_mode = mouse::vehicle_auto_center_mode();
     KEYBOARD_DRIVING.store(driving, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
-    if mouse::controls_mode() == mouse::ControlsMode::Pad && !mouse::flight_keys_wanted() {
+    let pad_only = matches!(mouse::controls_mode(), mouse::ControlsMode::Pad)
+        && !mouse::flight_overrides_bound();
+    if pad_only {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
@@ -207,7 +207,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         );
         return;
     }
-    BASE.store(base, Ordering::Release);
+    VEHICLE_IMAGE_BASE.store(base, Ordering::Release);
     if driving {
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
@@ -231,13 +231,14 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
     AC_AFTER.store(stub, Ordering::Relaxed);
     // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are
     // that call before writing anything.
-    match unsafe {
+    let hook_res = unsafe {
         callhook::redirect_call(
             base + AUTO_CENTER_CALL_SITE,
             base + AUTO_CENTER_UPDATE,
             ac_entered,
         )
-    } {
+    };
+    match hook_res {
         Ok(()) => {
             AC_HOOKED.store(true, Ordering::Release);
             println!(
@@ -277,7 +278,7 @@ unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
         std::process::abort();
     };
     // SAFETY: the after stub's return-address slot on the stack.
-    unsafe { *slot = ret };
+    unsafe { slot.write(ret) };
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `ac` was checked in `auto_center_state` for this call.
         unsafe { hold(ac, h, p) };
@@ -358,8 +359,8 @@ fn in_play(base: usize) -> bool {
 
 /// Where the local player currently sits (`Seat::None` on foot or out of play).
 pub fn seat() -> Seat {
-    static LAST: AtomicU8 = AtomicU8::new(0);
-    let base = BASE.load(Ordering::Acquire);
+    static LAST: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+    let base = VEHICLE_IMAGE_BASE.load(Ordering::Acquire);
     let seat = if base == 0 || !in_play(base) {
         Seat::None
     } else {
@@ -428,8 +429,8 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay
 /// camera director) is currently rendering.
 pub fn is_cinematic_camera_active() -> bool {
-    static LAST: AtomicBool = AtomicBool::new(false);
-    let base = BASE.load(Ordering::Acquire);
+    static LAST: atomic::AtomicBool = atomic::AtomicBool::new(false);
+    let base = VEHICLE_IMAGE_BASE.load(Ordering::Acquire);
     let (active, director) = if base == 0 || !in_play(base) {
         (false, "inactive")
     } else {
@@ -437,7 +438,11 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        tracing::debug!(
+            cinematic = active,
+            director,
+            "vehicle controls: cinematic camera changed"
+        );
     }
     active
 }
@@ -461,9 +466,8 @@ unsafe fn ecs_slot_ptr_with_size(
     }
     // SAFETY: pointer-checked tables, `comp_id < stride`.
     unsafe {
-        let slot = (map as *const u16)
-            .add(ent_idx * stride + comp_id)
-            .read_unaligned();
+        let slot_ptr = (map as *const u16).add(ent_idx * stride + comp_id);
+        let slot = slot_ptr.read_unaligned();
         if slot == 0xffff {
             return None;
         }
@@ -667,7 +671,7 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
 /// Returns the local player's currently equipped weapon hash from ECS component
 /// `0x4b` (`+0x1714`), or `None` when out of play or on unsupported builds.
 pub fn equipped_weapon_hash() -> Option<u32> {
-    let base = BASE.load(Ordering::Acquire);
+    let base = VEHICLE_IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 || !in_play(base) {
         return None;
     }
@@ -678,7 +682,7 @@ pub fn equipped_weapon_hash() -> Option<u32> {
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
 /// `Some(false)` when holding a weapon, or `None` when unknown / out of play.
 pub fn is_unarmed() -> Option<bool> {
-    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    static LAST: atomic::AtomicU8 = atomic::AtomicU8::new(u8::MAX);
     let unarmed = equipped_weapon_hash().map(|h| h == WEAPON_UNARMED_HASH);
     let code = match unarmed {
         None => 0,
@@ -686,7 +690,10 @@ pub fn is_unarmed() -> Option<bool> {
         Some(true) => 2,
     };
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?unarmed, "vehicle controls: local player unarmed state changed");
+        tracing::debug!(
+            ?unarmed,
+            "vehicle controls: local player unarmed state changed"
+        );
     }
     unarmed
 }
@@ -706,8 +713,16 @@ mod tests {
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
         assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Off,
+            0,
+            10_000_000
+        ));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            0,
+            500_000
+        ));
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
@@ -784,7 +799,11 @@ mod tests {
 
         let elem_size = 0x1930usize;
         let mut comp_pool = vec![0u8; elem_size];
-        write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, WEAPON_UNARMED_HASH);
+        write_u32(
+            &mut comp_pool,
+            PED_WEAPON_HASH_OFF as usize,
+            WEAPON_UNARMED_HASH,
+        );
 
         let mut pools = vec![0u64; stride * 2];
         pools[PED_COMP_WEAPON * 2] = comp_pool.as_ptr() as u64;
@@ -796,9 +815,15 @@ mod tests {
         write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
 
         unsafe {
-            assert_eq!(equipped_weapon_hash_in(arena.as_ptr() as usize), Some(WEAPON_UNARMED_HASH));
+            assert_eq!(
+                equipped_weapon_hash_in(arena.as_ptr() as usize),
+                Some(WEAPON_UNARMED_HASH)
+            );
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0x1b06_d571);
-            assert_eq!(equipped_weapon_hash_in(arena.as_ptr() as usize), Some(0x1b06_d571));
+            assert_eq!(
+                equipped_weapon_hash_in(arena.as_ptr() as usize),
+                Some(0x1b06_d571)
+            );
         }
     }
 }

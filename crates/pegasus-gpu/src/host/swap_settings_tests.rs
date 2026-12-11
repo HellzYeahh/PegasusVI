@@ -1,0 +1,115 @@
+//! Pins what the swap chain is made with: the format a presented texture is copied into, the
+//! chain's and each present's flags with and without tearing, the size the overlay reads, the
+//! states counted as writes, and the window checks. Written against the code before it moved out
+//! of `host.rs`; the expected values are that code's.
+
+use super::*;
+
+/// Every format number the swap chain accepts, with the format it is copied into.
+const ACCEPTED: [(i32, DXGI_FORMAT); 18] = [
+    (9, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (10, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (11, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (12, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (13, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (14, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (23, DXGI_FORMAT_R10G10B10A2_UNORM),
+    (24, DXGI_FORMAT_R10G10B10A2_UNORM),
+    (25, DXGI_FORMAT_R10G10B10A2_UNORM),
+    (27, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (28, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (29, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (30, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (31, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (32, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (87, DXGI_FORMAT_B8G8R8A8_UNORM),
+    (90, DXGI_FORMAT_B8G8R8A8_UNORM),
+    (91, DXGI_FORMAT_B8G8R8A8_UNORM),
+];
+
+#[test]
+fn swap_format_per_format_number() {
+    for number in -4..=300 {
+        let wanted = ACCEPTED
+            .iter()
+            .find(|(accepted, _)| *accepted == number)
+            .map(|(_, format)| *format);
+        assert_eq!(swap_format(DXGI_FORMAT(number)), wanted, "format {number}");
+    }
+    assert_eq!(swap_format(DXGI_FORMAT(i32::MAX)), None);
+    assert_eq!(swap_format(DXGI_FORMAT(i32::MIN)), None);
+}
+
+#[test]
+fn chain_and_present_flags_follow_tearing() {
+    // The only test that writes the switch; it is put back as it was.
+    let before = TEARING.load(Ordering::Relaxed);
+    for tearing in [false, true, false] {
+        TEARING.store(tearing, Ordering::Relaxed);
+        let (chain, present) = (swap_chain_flags(), present_flags());
+        if tearing {
+            assert_eq!(chain, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+            assert_eq!(chain.0, 0x800);
+            assert_eq!(present, DXGI_PRESENT_ALLOW_TEARING);
+            assert_eq!(present.0, 0x200);
+        } else {
+            assert_eq!(chain.0, 0);
+            assert_eq!(present.0, 0);
+        }
+    }
+    TEARING.store(before, Ordering::Relaxed);
+}
+
+#[test]
+fn two_buffers() {
+    assert_eq!(BUFFERS, 2);
+}
+
+#[test]
+fn present_size_reads_width_then_height() {
+    // Only this test writes the size; it is put back as it was.
+    let before = present_size();
+    for (width, height) in [
+        (0, 0),
+        (2560, 1440),
+        (3840, 2160),
+        (1, u32::MAX),
+        (u32::MAX, 7),
+    ] {
+        PRESENT_SIZE[0].store(width, Ordering::Relaxed);
+        PRESENT_SIZE[1].store(height, Ordering::Relaxed);
+        assert_eq!(present_size(), [width, height]);
+    }
+    PRESENT_SIZE[0].store(before[0], Ordering::Relaxed);
+    PRESENT_SIZE[1].store(before[1], Ordering::Relaxed);
+}
+
+#[test]
+fn write_states_are_the_writing_bits() {
+    assert_eq!(WRITE_STATES, 0x00ca_151c);
+    for bit in 0..32 {
+        let state = 1u32 << bit;
+        let reads = use_class(state) == TEXTURE_READ;
+        assert_eq!(reads, WRITE_STATES & state == 0, "state bit {bit}");
+    }
+}
+
+#[test]
+fn window_checks_without_a_window() {
+    assert!(!window_alive(HWND(std::ptr::null_mut())));
+    assert!(!window_alive(HWND(0x7fff_fff0usize as *mut _)));
+    // A test process shows no window of its own.
+    assert_eq!(title_window(), None);
+}
+
+#[test]
+fn compile_returns_bytecode_or_the_error() {
+    use windows::core::s;
+    let source = "RWStructuredBuffer<uint> o : register(u0);\n\
+                  [numthreads(1, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { o[i.x] = i.x; }\n";
+    let code = compile(source, s!("main"), s!("cs_5_1")).expect("a plain compute shader compiles");
+    assert_eq!(&code[..4], b"DXBC");
+    // A missing entry point and broken text both fail.
+    assert!(compile(source, s!("absent"), s!("cs_5_1")).is_err());
+    assert!(compile("this is not HLSL", s!("main"), s!("cs_5_1")).is_err());
+}

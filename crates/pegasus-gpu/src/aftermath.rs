@@ -1,36 +1,9 @@
-//! NVIDIA's Aftermath on Windows (`PEGASUS_AFTERMATH=<folder>`): the card
-//! driver's own record of a fault, taken by the program itself.
+//! PegasusVI NVIDIA Nsight Aftermath GPU crash-dump integration (`feature = "aftermath"`).
 //!
-//! For a device that asked, the driver keeps what the card was at when it
-//! stopped: the kind of fault, the faulting address and the resource it
-//! lay in (alive or destroyed, by the name the layer gave it,
-//! `crate::host::names_on`), and the shaders that ran. NVIDIA's library
-//! (`GFSDK_Aftermath_Lib.x64.dll` of the Aftermath SDK, whose headers are
-//! the source of every declaration here: API version 2.27) asks for that
-//! and is handed the record as a dump. Without the library the record goes
-//! only to Nsight Graphics' crash-dump monitor, which must be installed and
-//! running, with the driver's setting changed for the whole machine.
-//!
-//! The folder then holds, for a fault:
-//! - `larp-<pid>-<date>_<time>.nv-gpudmp`: the dump, as Nsight Graphics
-//!   opens it;
-//! - the same name with `.json`: the dump decoded by the library, without
-//!   the shaders' lines (that needs each shader's code by the driver's hash
-//!   of it, which is not kept);
-//! - `shader-<id>.nvdbg`: the driver's line tables of the shaders in the
-//!   dump, which Nsight Graphics reads beside it.
-//!
-//! Built only with the `aftermath` feature. The library is looked for in
-//! `PEGASUS_AFTERMATH_PATH`, else beside the program. Nothing is loaded
-//! without the switch. Not under Wine, where
-//! D3D12 is vkd3d-proton and not NVIDIA's driver: the library loads there
-//! and refuses to enable crash dumps (driver version not supported, in a
-//! bare prefix of Proton's Wine).
-//!
-//! The driver's features asked for: resource tracking and the shaders'
-//! debug information. Not its shader error reporting, with which the card
-//! stops at reads it otherwise lets pass; not event markers, which the
-//! layer does not set; not call stacks.
+//! Dynamically loads `GFSDK_Aftermath_Lib.x64.dll` (API 2.27) when
+//! `PEGASUS_AFTERMATH=<dir>` is set on native Windows, registers D3D12 resource
+//! tracking and deferred shader debug info callbacks, and writes `.nv-gpudmp`,
+//! decoded `.json`, and `.nvdbg` shader symbol files on a GPU fault.
 
 use std::ffi::{c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -38,371 +11,373 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::core::Interface;
+use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
-/// `GFSDK_Aftermath_Version_API`: the library refuses another.
-const API: u32 = 0x21B;
-const DLL: &str = "GFSDK_Aftermath_Lib.x64.dll";
+const AFTERMATH_API_VERSION: u32 = 0x21B;
+const AFTERMATH_DLL_NAME: &str = "GFSDK_Aftermath_Lib.x64.dll";
+const WATCH_API_DX: u32 = 0x1;
+const FEATURE_DEFER_SHADER_DEBUG: u32 = 0x1;
+const DX12_FEATURES: u32 = 0x2 | 0x8;
+const JSON_DECODE_FLAGS: u32 = 0x3FFF & !0x100;
+const DESC_KEY_APP_NAME: u32 = 0x1;
 
-/// `GFSDK_Aftermath_GpuCrashDumpWatchedApiFlags_DX`.
-const WATCH_DX: u32 = 0x1;
-/// `GFSDK_Aftermath_GpuCrashDumpFeatureFlags_DeferDebugInfoCallbacks`: the
-/// library keeps the shaders' debug information and hands over, at a dump,
-/// only that of the shaders in it (else one call for every shader the
-/// driver compiles).
-const DEFER_DEBUG_INFO: u32 = 0x1;
-/// `GFSDK_Aftermath_FeatureFlags_EnableResourceTracking` and
-/// `_GenerateShaderDebugInfo`.
-const FEATURES: u32 = 0x2 | 0x8;
-/// `GFSDK_Aftermath_GpuCrashDumpDecoderFlags_ALL_INFO` without
-/// `_SHADER_MAPPING_INFO`.
-const DECODE: u32 = 0x3FFF & !0x100;
-/// `GFSDK_Aftermath_GpuCrashDumpDescriptionKey_ApplicationName`.
-const KEY_APPLICATION: u32 = 0x1;
+const DUMP_STATUS_NOT_STARTED: u32 = 0;
+const DUMP_STATUS_FAILED: u32 = 2;
+const DUMP_STATUS_FINISHED: u32 = 4;
+const DUMP_STATUS_UNKNOWN: u32 = 5;
 
-/// `GFSDK_Aftermath_CrashDump_Status`.
-const NOT_STARTED: u32 = 0;
-const COLLECTING_FAILED: u32 = 2;
-const FINISHED: u32 = 4;
-const UNKNOWN: u32 = 5;
+const POST_DUMP_EXIT_GRACE_SECS: u64 = 15;
 
-/// How long after a dump the run is ended if nothing else ended it.
-const END_S: u64 = 15;
+type CrashBlobCallback = unsafe extern "C" fn(*const c_void, u32, *mut c_void);
+type AddDescFn = unsafe extern "C" fn(u32, *const c_char);
+type DescriptionCallback = unsafe extern "C" fn(AddDescFn, *mut c_void);
 
-/// `GFSDK_Aftermath_GpuCrashDumpCb` and `_ShaderDebugInfoCb`: the data, its
-/// size, the user pointer.
-type DataCb = unsafe extern "C" fn(*const c_void, u32, *mut c_void);
-/// `PFN_GFSDK_Aftermath_AddGpuCrashDumpDescription`.
-type AddDescription = unsafe extern "C" fn(u32, *const c_char);
-/// `GFSDK_Aftermath_GpuCrashDumpDescriptionCb`.
-type DescriptionCb = unsafe extern "C" fn(AddDescription, *mut c_void);
+type AftermathRc = u32;
+type FnEnableCrashDumps = unsafe extern "C" fn(
+    u32,
+    u32,
+    u32,
+    Option<CrashBlobCallback>,
+    Option<CrashBlobCallback>,
+    Option<DescriptionCallback>,
+    *const c_void,
+    *mut c_void,
+) -> AftermathRc;
+type FnDx12Init = unsafe extern "C" fn(u32, u32, *mut c_void) -> AftermathRc;
+type FnGetStatus = unsafe extern "C" fn(*mut u32) -> AftermathRc;
+type FnGetShaderId = unsafe extern "C" fn(u32, *const c_void, u32, *mut [u64; 2]) -> AftermathRc;
+type FnCreateDecoder =
+    unsafe extern "C" fn(u32, *const c_void, u32, *mut *mut c_void) -> AftermathRc;
+type FnDestroyDecoder = unsafe extern "C" fn(*mut c_void) -> AftermathRc;
+type FnGenJson = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    u32,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    *mut u32,
+) -> AftermathRc;
+type FnGetJson = unsafe extern "C" fn(*mut c_void, u32, *mut c_char) -> AftermathRc;
 
-/// The library with crash dumps enabled, and the dumps' folder.
-struct Lib {
-    folder: PathBuf,
-    /// `GFSDK_Aftermath_DX12_Initialize(version, flags, device)`.
-    initialize: unsafe extern "C" fn(u32, u32, *mut c_void) -> u32,
-    /// `GFSDK_Aftermath_GetCrashDumpStatus(out status)`.
-    status: unsafe extern "C" fn(*mut u32) -> u32,
-    /// `GFSDK_Aftermath_GetShaderDebugInfoIdentifier(version, data, size, out id)`.
-    identifier: unsafe extern "C" fn(u32, *const c_void, u32, *mut [u64; 2]) -> u32,
-    /// `GFSDK_Aftermath_GpuCrashDump_CreateDecoder(version, dump, size, out decoder)`.
-    create_decoder: unsafe extern "C" fn(u32, *const c_void, u32, *mut *mut c_void) -> u32,
-    /// `GFSDK_Aftermath_GpuCrashDump_DestroyDecoder(decoder)`.
-    destroy_decoder: unsafe extern "C" fn(*mut c_void) -> u32,
-    /// `GFSDK_Aftermath_GpuCrashDump_GenerateJSON(decoder, decoder flags,
-    /// format flags, three lookup callbacks, user pointer, out size)`.
-    generate_json: unsafe extern "C" fn(
-        *mut c_void,
-        u32,
-        u32,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        *mut u32,
-    ) -> u32,
-    /// `GFSDK_Aftermath_GpuCrashDump_GetJSON(decoder, buffer size, buffer)`.
-    get_json: unsafe extern "C" fn(*mut c_void, u32, *mut c_char) -> u32,
+struct AftermathRuntime {
+    output_dir: PathBuf,
+    dx12_init: FnDx12Init,
+    get_status: FnGetStatus,
+    get_shader_id: FnGetShaderId,
+    create_decoder: FnCreateDecoder,
+    destroy_decoder: FnDestroyDecoder,
+    generate_json: FnGenJson,
+    get_json: FnGetJson,
 }
 
-static LIB: OnceLock<Lib> = OnceLock::new();
+static RUNTIME: OnceLock<AftermathRuntime> = OnceLock::new();
 
-/// The dumps' folder, if the switch is set and this is Windows itself.
-fn folder() -> Option<&'static PathBuf> {
-    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOLDER
-        .get_or_init(|| {
-            let folder = pegasus_core::env::var_os("PEGASUS_AFTERMATH").filter(|v| !v.is_empty())?;
-            if crate::host::on_wine() {
-                tracing::warn!("Aftermath (PEGASUS_AFTERMATH): not under Wine; off");
-                return None;
-            }
-            Some(PathBuf::from(folder))
-        })
-        .as_ref()
+fn output_directory() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_AFTERMATH").filter(|s| !s.is_empty())?;
+        let under_wine = crate::host::on_wine();
+        if under_wine {
+            tracing::warn!("pegasus aftermath disabled under Wine/Proton");
+            return None;
+        }
+        Some(PathBuf::from(raw))
+    })
+    .as_ref()
 }
 
-/// Whether Aftermath is asked for: host objects are then named
-/// (`crate::host::names_on`).
+/// Returns true when Aftermath dump capture is requested on native Windows.
 pub(crate) fn wanted() -> bool {
-    folder().is_some()
+    output_directory().is_some()
 }
 
-/// `GFSDK_Aftermath_SUCCEED`.
-fn ok(result: u32) -> bool {
-    result & 0xFFF0_0000 != 0xBAD0_0000
+fn succeeded(code: u32) -> bool {
+    (code & 0xFFF0_0000) != 0xBAD0_0000
 }
 
-/// A `GFSDK_Aftermath_Result` for the log: the failures of enabling and
-/// of the device's initialisation by name.
-fn said(result: u32) -> String {
-    let name = match result {
-        0xBAD0_0001 => "the library is of another API version",
-        0xBAD0_0003 => "not an NVIDIA card",
-        0xBAD0_0007 => "the driver's NvAPI is too old",
-        0xBAD0_0009 => "already initialised",
-        0xBAD0_000B => "the driver failed to initialise it",
-        0xBAD0_000C => "the driver is too old",
-        0xBAD0_0014 => "this D3D12 runtime is not supported",
-        0xBAD0_0015 => "a tool that intercepts D3D12 is in the process (PIX)",
-        0xBAD0_0016 => "forced off for this user (registry, NVIDIA Corporation\\Nsight Aftermath\\ForceOff)",
-        _ => "",
+fn format_error(code: u32) -> String {
+    let label = match code {
+        0xBAD0_0001 => "API version mismatch",
+        0xBAD0_0003 => "non-NVIDIA adapter",
+        0xBAD0_0007 => "NvAPI version too old",
+        0xBAD0_0009 => "already initialized",
+        0xBAD0_000B => "driver initialization failed",
+        0xBAD0_000C => "driver too old",
+        0xBAD0_0014 => "unsupported D3D12 runtime",
+        0xBAD0_0015 => "conflicting D3D12 hook (e.g. PIX) active",
+        0xBAD0_0016 => "disabled via registry ForceOff",
+        _ => "unrecognized error",
     };
-    if name.is_empty() { format!("result {result:#x}") } else { format!("{name} (result {result:#x})") }
+    format!("{label} ({code:#x})")
 }
 
-/// Loads the library and enables crash dumps, if the switch is set; says
-/// why not. Before the host device is made: the library takes no device
-/// made earlier.
-pub(crate) fn enable() {
-    let Some(folder) = folder() else { return };
-    if let Err(error) = std::fs::create_dir_all(folder) {
-        tracing::warn!(folder = %folder.display(), %error, "Aftermath: the dumps' folder cannot be made; off");
+/// Loads `GFSDK_Aftermath_Lib.x64.dll` and enables GPU crash-dump collection before device creation.
+pub(crate) use init_crash_dumps as enable;
+
+pub(crate) fn init_crash_dumps() {
+    let Some(out_dir) = output_directory() else {
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(out_dir) {
+        tracing::warn!(dir = %out_dir.display(), %err, "pegasus aftermath: cannot create dump directory");
         return;
     }
-    let path = match pegasus_core::env::var_os("PEGASUS_AFTERMATH_PATH").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join(DLL),
-        None => PathBuf::from(DLL),
-    };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: a null-terminated path.
-    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+
+    let dll_path =
+        match pegasus_core::env::var_os("PEGASUS_AFTERMATH_PATH").filter(|s| !s.is_empty()) {
+            Some(custom_dir) => PathBuf::from(custom_dir).join(AFTERMATH_DLL_NAME),
+            None => PathBuf::from(AFTERMATH_DLL_NAME),
+        };
+    let wide_path: Vec<u16> = dll_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 DLL path.
+    let module = unsafe { LoadLibraryW(wide_path.as_ptr()) };
     if module.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            path = %path.display(),
-            %error,
-            "Aftermath: the library did not load (PEGASUS_AFTERMATH_PATH names its folder, else it lies beside the program); off"
-        );
+        let err = std::io::Error::last_os_error();
+        tracing::warn!(dll = %dll_path.display(), %err, "pegasus aftermath: failed to load SDK library");
         return;
     }
-    // An export of the library as the function its header declares.
-    macro_rules! export {
-        ($name:literal) => {{
-            // SAFETY: a null-terminated name, a module that stays loaded.
-            match unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) } {
-                // SAFETY: the export has the signature the header gives
-                // it, which the place this goes to declares.
-                Some(export) => unsafe { std::mem::transmute(export) },
-                None => {
-                    tracing::warn!(path = %path.display(), "Aftermath: the library has no {}; off", $name);
-                    return;
-                }
-            }
+
+    macro_rules! load_sym {
+        ($sym:literal, $ty:ty) => {{
+            // SAFETY: NUL-terminated symbol lookup against a pinned module handle.
+            let raw = unsafe { GetProcAddress(module, concat!($sym, "\0").as_ptr()) };
+            let Some(func) = raw else {
+                tracing::warn!(dll = %dll_path.display(), symbol = $sym, "pegasus aftermath: missing export");
+                return;
+            };
+            // SAFETY: ABI matches NVIDIA Nsight Aftermath 2.27 C header declaration.
+            unsafe { std::mem::transmute::<_, $ty>(func) }
         }};
     }
-    // `GFSDK_Aftermath_EnableGpuCrashDumps(version, watched APIs, flags,
-    // dump callback, debug information callback, description callback,
-    // marker callback, user pointer)`.
-    let enable: unsafe extern "C" fn(
-        u32,
-        u32,
-        u32,
-        Option<DataCb>,
-        Option<DataCb>,
-        Option<DescriptionCb>,
-        *const c_void,
-        *mut c_void,
-    ) -> u32 = export!("GFSDK_Aftermath_EnableGpuCrashDumps");
-    let lib = Lib {
-        folder: folder.clone(),
-        initialize: export!("GFSDK_Aftermath_DX12_Initialize"),
-        status: export!("GFSDK_Aftermath_GetCrashDumpStatus"),
-        identifier: export!("GFSDK_Aftermath_GetShaderDebugInfoIdentifier"),
-        create_decoder: export!("GFSDK_Aftermath_GpuCrashDump_CreateDecoder"),
-        destroy_decoder: export!("GFSDK_Aftermath_GpuCrashDump_DestroyDecoder"),
-        generate_json: export!("GFSDK_Aftermath_GpuCrashDump_GenerateJSON"),
-        get_json: export!("GFSDK_Aftermath_GpuCrashDump_GetJSON"),
+
+    let enable_dumps = load_sym!("GFSDK_Aftermath_EnableGpuCrashDumps", FnEnableCrashDumps);
+    let rt = AftermathRuntime {
+        output_dir: out_dir.clone(),
+        dx12_init: load_sym!("GFSDK_Aftermath_DX12_Initialize", FnDx12Init),
+        get_status: load_sym!("GFSDK_Aftermath_GetCrashDumpStatus", FnGetStatus),
+        get_shader_id: load_sym!(
+            "GFSDK_Aftermath_GetShaderDebugInfoIdentifier",
+            FnGetShaderId
+        ),
+        create_decoder: load_sym!(
+            "GFSDK_Aftermath_GpuCrashDump_CreateDecoder",
+            FnCreateDecoder
+        ),
+        destroy_decoder: load_sym!(
+            "GFSDK_Aftermath_GpuCrashDump_DestroyDecoder",
+            FnDestroyDecoder
+        ),
+        generate_json: load_sym!("GFSDK_Aftermath_GpuCrashDump_GenerateJSON", FnGenJson),
+        get_json: load_sym!("GFSDK_Aftermath_GpuCrashDump_GetJSON", FnGetJson),
     };
-    // SAFETY: the call as the header declares it; the callbacks are
-    // functions of ours that live as long as the process. None comes
-    // before a device has faulted, by when `LIB` is set.
-    let result = unsafe {
-        enable(
-            API,
-            WATCH_DX,
-            DEFER_DEBUG_INFO,
-            Some(on_dump),
-            Some(on_debug_info),
-            Some(on_description),
+
+    // SAFETY: static `extern "C"` callbacks remain valid for process lifetime.
+    let status = unsafe {
+        enable_dumps(
+            AFTERMATH_API_VERSION,
+            WATCH_API_DX,
+            FEATURE_DEFER_SHADER_DEBUG,
+            Some(crash_dump_cb),
+            Some(shader_debug_cb),
+            Some(app_desc_cb),
             std::ptr::null(),
             std::ptr::null_mut(),
         )
     };
-    if !ok(result) {
-        tracing::warn!("Aftermath: crash dumps were not enabled: {}; off", said(result));
+    if !succeeded(status) {
+        tracing::warn!(error = %format_error(status), "pegasus aftermath: EnableGpuCrashDumps rejected");
         return;
     }
-    let _ = LIB.set(lib);
+    let _ = RUNTIME.set(rt);
 }
 
-/// Asks the driver for its features on the host device, just made (the
-/// driver tracks the resources made after this).
-pub(crate) fn initialize(device: &ID3D12Device) {
-    let Some(lib) = LIB.get() else { return };
-    // SAFETY: the call as the header declares it, on a live device.
-    let result = unsafe { (lib.initialize)(API, FEATURES, device.as_raw()) };
-    if ok(result) {
-        tracing::debug!(
-            folder = %lib.folder.display(),
-            "Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a fault's dump goes to the folder"
-        );
+/// Attaches Aftermath resource tracking and shader debug symbols to `device`.
+pub(crate) use attach_device as initialize;
+
+pub(crate) fn attach_device(device: &d3d12::ID3D12Device) {
+    let Some(rt) = RUNTIME.get() else {
+        return;
+    };
+    // SAFETY: `device` is a live D3D12 device created after `enable()`.
+    let status = unsafe { (rt.dx12_init)(AFTERMATH_API_VERSION, DX12_FEATURES, device.as_raw()) };
+    if succeeded(status) {
+        tracing::debug!(dir = %rt.output_dir.display(), "pegasus aftermath attached to host D3D12 device");
     } else {
-        tracing::warn!(
-            "Aftermath: the device did not take it: {}; a dump, if one comes, has the fault alone",
-            said(result)
-        );
+        tracing::warn!(error = %format_error(status), "pegasus aftermath DX12 initialization failed");
     }
 }
 
-/// After the host device was found removed: waits until the driver has
-/// handed its dump over and [`on_dump`] has written it, so that the
-/// process does not end under it. 10 s for the driver to say it saw a
-/// fault of the card (a device removed for another reason has none), then
-/// 30 s for the dump.
-pub(crate) fn wait_dump() {
-    let Some(lib) = LIB.get() else { return };
-    let began = Instant::now();
-    let mut status = UNKNOWN;
+/// Waits after device removal for NVIDIA's driver thread to finish writing the crash dump.
+pub(crate) use await_crash_dump as wait_dump;
+
+pub(crate) fn await_crash_dump() {
+    let Some(rt) = RUNTIME.get() else {
+        return;
+    };
+    let start = Instant::now();
+    let mut state = DUMP_STATUS_UNKNOWN;
     loop {
-        // SAFETY: the call as the header declares it.
-        let result = unsafe { (lib.status)(&mut status) };
-        if !ok(result) {
-            tracing::error!("Aftermath: the dump's state was not said: {}", said(result));
+        // SAFETY: polling status pointer into local u32.
+        let rc = unsafe { (rt.get_status)(&mut state) };
+        if !succeeded(rc) {
+            tracing::error!(error = %format_error(rc), "pegasus aftermath status poll failed");
             return;
         }
-        let limit = if status == NOT_STARTED || status == UNKNOWN { 10 } else { 30 };
-        if status == FINISHED || status == COLLECTING_FAILED || began.elapsed() > Duration::from_secs(limit) {
+        let timeout_s = if state == DUMP_STATUS_NOT_STARTED || state == DUMP_STATUS_UNKNOWN {
+            10
+        } else {
+            30
+        };
+        if state == DUMP_STATUS_FINISHED
+            || state == DUMP_STATUS_FAILED
+            || start.elapsed() > Duration::from_secs(timeout_s)
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    match status {
-        // Said by `on_dump`.
-        FINISHED => {}
-        COLLECTING_FAILED => tracing::error!("Aftermath: the driver could not collect its dump"),
-        NOT_STARTED | UNKNOWN => tracing::error!("Aftermath: no dump, the driver named no fault of the card in 10 s"),
-        _ => tracing::error!("Aftermath: the dump was not whole after 30 s (state {status})"),
+
+    match state {
+        DUMP_STATUS_FINISHED => {}
+        DUMP_STATUS_FAILED => tracing::error!("pegasus aftermath driver dump collection failed"),
+        DUMP_STATUS_NOT_STARTED | DUMP_STATUS_UNKNOWN => {
+            tracing::error!("pegasus aftermath timed out after 10s with no GPU fault reported");
+        }
+        other => tracing::error!(
+            state = other,
+            "pegasus aftermath timed out after 30s waiting for dump completion"
+        ),
     }
 }
 
-/// The local time as `<date>_<time>`, as the crash-dump monitor names its
-/// dumps.
-fn stamp() -> String {
-    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-    // SAFETY: a plain query into a structure of ours.
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    format!("{:04}{:02}{:02}_{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+fn local_timestamp() -> String {
+    let mut st = SYSTEMTIME::default();
+    // SAFETY: valid mutable pointer to `SYSTEMTIME`.
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }
 
-impl Lib {
-    /// The dump decoded as JSON text.
-    ///
-    /// # Safety
-    /// `dump` is a dump of `size` bytes, as the library handed it over.
-    unsafe fn json(&self, dump: *const c_void, size: u32) -> Result<Vec<u8>, String> {
-        let mut decoder = std::ptr::null_mut();
-        // SAFETY: the calls as the header declares them; the lookup
-        // callbacks are optional and serve the mapping left out of `DECODE`.
-        unsafe {
-            let result = (self.create_decoder)(API, dump, size, &mut decoder);
-            if !ok(result) {
-                return Err(said(result));
-            }
-            let mut length = 0u32;
-            let mut result = (self.generate_json)(
-                decoder,
-                DECODE,
+impl AftermathRuntime {
+    unsafe fn decode_json(&self, blob: *const c_void, size: u32) -> Result<Vec<u8>, String> {
+        let mut dec_handle: *mut c_void = std::ptr::null_mut();
+        let rc =
+            unsafe { (self.create_decoder)(AFTERMATH_API_VERSION, blob, size, &mut dec_handle) };
+        if !succeeded(rc) {
+            return Err(format_error(rc));
+        }
+
+        let mut json_len = 0u32;
+        let mut status = unsafe {
+            (self.generate_json)(
+                dec_handle,
+                JSON_DECODE_FLAGS,
                 0,
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
-                &mut length,
-            );
-            let mut text = vec![0u8; length as usize];
-            if ok(result) && length > 0 {
-                result = (self.get_json)(decoder, length, text.as_mut_ptr().cast());
-            }
-            (self.destroy_decoder)(decoder);
-            if !ok(result) {
-                return Err(said(result));
-            }
-            // The text ends in a zero.
-            while text.last() == Some(&0) {
-                text.pop();
-            }
-            Ok(text)
+                &mut json_len,
+            )
+        };
+        let mut buf = vec![0u8; json_len as usize];
+        if succeeded(status) && json_len > 0 {
+            status = unsafe { (self.get_json)(dec_handle, json_len, buf.as_mut_ptr().cast()) };
         }
+        unsafe { (self.destroy_decoder)(dec_handle) };
+
+        if !succeeded(status) {
+            return Err(format_error(status));
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        Ok(buf)
     }
 }
 
-/// The driver's dump of a fault, on a thread of the driver's: written to
-/// the folder, and decoded beside it. The card has stopped, and a thread
-/// of ours that waits on it may wait for good: the run is ended from here
-/// [`END_S`] seconds on, if the thread that finds the device removed has
-/// not ended it by then (`crate::host::fail`, which waits for this call
-/// to return).
-unsafe extern "C" fn on_dump(dump: *const c_void, size: u32, _user: *mut c_void) {
-    let Some(lib) = LIB.get() else { return };
-    if dump.is_null() {
+unsafe extern "C" fn crash_dump_cb(blob: *const c_void, size: u32, _ctx: *mut c_void) {
+    let Some(rt) = RUNTIME.get() else {
+        return;
+    };
+    if blob.is_null() {
         return;
     }
-    // SAFETY: the library's data, valid for this call.
-    let bytes = unsafe { std::slice::from_raw_parts(dump.cast::<u8>(), size as usize) };
-    let path = lib.folder.join(format!("larp-{}-{}.nv-gpudmp", std::process::id(), stamp()));
-    match std::fs::write(&path, bytes) {
-        Ok(()) => tracing::error!(path = %path.display(), bytes = size, "Aftermath: the card driver's dump of a fault"),
-        Err(error) => tracing::error!(path = %path.display(), %error, "Aftermath: the dump could not be written"),
+    // SAFETY: Aftermath runtime guarantees `blob` is valid for `size` bytes during callback.
+    let bytes = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), size as usize) };
+    let pid = std::process::id();
+    let dump_path = rt
+        .output_dir
+        .join(format!("pegasus-{pid}-{}.nv-gpudmp", local_timestamp()));
+
+    match std::fs::write(&dump_path, bytes) {
+        Ok(()) => {
+            tracing::error!(path = %dump_path.display(), bytes = size, "pegasus aftermath wrote GPU crash dump")
+        }
+        Err(err) => {
+            tracing::error!(path = %dump_path.display(), %err, "pegasus aftermath failed to save crash dump")
+        }
     }
-    // SAFETY: the dump as handed over.
-    match unsafe { lib.json(dump, size) } {
-        Ok(text) => {
-            let path = path.with_extension("json");
-            match std::fs::write(&path, text) {
-                Ok(()) => tracing::error!(path = %path.display(), "Aftermath: the dump decoded"),
-                Err(error) => tracing::error!(path = %path.display(), %error, "Aftermath: the decoded dump could not be written"),
+
+    // SAFETY: `blob` and `size` remain valid for the duration of the callback.
+    match unsafe { rt.decode_json(blob, size) } {
+        Ok(json_bytes) => {
+            let json_path = dump_path.with_extension("json");
+            match std::fs::write(&json_path, json_bytes) {
+                Ok(()) => {
+                    tracing::error!(path = %json_path.display(), "pegasus aftermath wrote decoded JSON")
+                }
+                Err(err) => {
+                    tracing::error!(path = %json_path.display(), %err, "pegasus aftermath failed to save JSON")
+                }
             }
         }
-        Err(why) => tracing::error!("Aftermath: the dump was not decoded: {why}"),
+        Err(reason) => tracing::error!(%reason, "pegasus aftermath JSON decode failed"),
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(END_S));
-        crate::host::fail(format_args!(
-            "the card driver wrote a fault's dump (Aftermath) {END_S} s ago and the run did not end"
-        ));
+
+    let _ = std::thread::Builder::new().name(String::from("pegasus-aftermath-exit")).spawn(|| {
+        std::thread::sleep(Duration::from_secs(POST_DUMP_EXIT_GRACE_SECS));
+        let msg = format!(
+            "NVIDIA Aftermath wrote a GPU crash dump {POST_DUMP_EXIT_GRACE_SECS}s ago without clean process exit"
+        );
+        crate::host::end_on_gpu_failure(format_args!("{msg}"));
     });
 }
 
-/// The driver's line tables of one shader in a dump (before [`on_dump`]):
-/// written to the folder under the name NVIDIA's sample gives them, the
-/// identifier the dump refers to them by.
-unsafe extern "C" fn on_debug_info(data: *const c_void, size: u32, _user: *mut c_void) {
-    let Some(lib) = LIB.get() else { return };
-    if data.is_null() {
+unsafe extern "C" fn shader_debug_cb(blob: *const c_void, size: u32, _ctx: *mut c_void) {
+    let Some(rt) = RUNTIME.get() else {
+        return;
+    };
+    if blob.is_null() {
         return;
     }
-    let mut id = [0u64; 2];
-    // SAFETY: the call as the header declares it, on the library's data.
-    let result = unsafe { (lib.identifier)(API, data, size, &mut id) };
-    if !ok(result) {
-        tracing::error!("Aftermath: a shader's debug information has no identifier: {}", said(result));
+    let mut shader_id = [0u64; 2];
+    // SAFETY: Aftermath SDK validates `blob` of length `size`.
+    let rc = unsafe { (rt.get_shader_id)(AFTERMATH_API_VERSION, blob, size, &mut shader_id) };
+    if !succeeded(rc) {
+        tracing::error!(error = %format_error(rc), "pegasus aftermath shader debug info id lookup failed");
         return;
     }
-    // SAFETY: the library's data, valid for this call.
-    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-    let path = lib.folder.join(format!("shader-{:016x}-{:016x}.nvdbg", id[0], id[1]));
-    if let Err(error) = std::fs::write(&path, bytes) {
-        tracing::error!(path = %path.display(), %error, "Aftermath: a shader's debug information could not be written");
+    // SAFETY: valid slice for callback duration.
+    let bytes = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), size as usize) };
+    let sym_path = rt.output_dir.join(format!(
+        "shader-{:016x}-{:016x}.nvdbg",
+        shader_id[0], shader_id[1]
+    ));
+    if let Err(err) = std::fs::write(&sym_path, bytes) {
+        tracing::error!(path = %sym_path.display(), %err, "pegasus aftermath failed to write shader debug symbols");
     }
 }
 
-/// What the dump says of the program that made it.
-unsafe extern "C" fn on_description(add: AddDescription, _user: *mut c_void) {
-    // SAFETY: the library's function, called on this thread before the
-    // callback returns, as it asks.
-    unsafe { add(KEY_APPLICATION, c"larp".as_ptr()) };
+unsafe extern "C" fn app_desc_cb(add_desc: AddDescFn, _ctx: *mut c_void) {
+    // SAFETY: static NUL-terminated ASCII string passed synchronously to Aftermath.
+    unsafe { add_desc(DESC_KEY_APP_NAME, c"pegasus".as_ptr()) };
 }

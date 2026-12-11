@@ -216,25 +216,25 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
         Some([fixed(at)?, fixed(at.checked_add(4)?)?])
     };
     let mut found = Vec::new();
-    let mut at = 0usize;
-    while at < bytes.len() {
-        let size = usize::try_from(long(at)?).ok()?;
-        let end = at
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let size = usize::try_from(long(pos)?).ok()?;
+        let end = pos
             .checked_add(size)
             .filter(|&end| size >= 16 && end <= bytes.len())?;
-        let start = point(at + 8)?;
+        let start = point(pos + 8)?;
         let mut edges = Vec::new();
         let mut from = start;
-        let mut record = at + 16;
+        let mut record = pos + 16;
         while record < end {
             let (kind, count) = (u32::from(word(record)?), usize::from(word(record + 2)?));
             let next = record + 4 + count * 8;
             if next > end {
                 return None;
             }
-            let points = (0..count)
+            let points: Vec<_> = (0..count)
                 .map(|i| point(record + 4 + i * 8))
-                .collect::<Option<Vec<_>>>()?;
+                .collect::<Option<_>>()?;
             match kind {
                 TT_PRIM_LINE => edges.extend(points.iter().map(|&to| Edge::Line(to))),
                 // A spline's points are controls, each curve ending midway
@@ -259,7 +259,7 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
             edges.push(Edge::Line(start));
         }
         found.push(Contour { start, edges });
-        at = end;
+        pos = end;
     }
     Some(found)
 }

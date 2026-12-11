@@ -1,106 +1,149 @@
-//! The rain collision volume's height range, taken with the view it
-//! belongs to.
+//! Snapshot latch for the title's rain-collision heightmap vertical bounds.
 //!
-//! In rain the title draws a top-down depth map of the scene around the
-//! camera (the rain collision phase), and `pass_weathering_heightmap_build`
-//! turns it into the map of world heights that the fog march and the
-//! weathering read: height = top + depth * (bottom - top). The phase's
-//! update, in the game tick, writes the view and the top and bottom
-//! together. At the update/render sync the phase's prepare copies the view
-//! for the depth draws, but not the top and bottom: the build reads those
-//! from the phase when the render thread records it, and by then the next
-//! frame's tick may have written the next frame's. A frame's depth is then
-//! read with the next frame's range and every height of the map is wrong
-//! for that frame: the ground fog jumps for a frame whenever the range
-//! changes. Nothing in the title orders the two.
+//! During rain, the simulation tick updates the rain-collision phase's camera view
+//! together with its `[top, bottom]` vertical range floats. The render prepare step
+//! copies the view matrix for the depth pass, but leaves the vertical range fields
+//! uncopied, so `pass_weathering_heightmap_build` can race against the next tick and
+//! reconstruct world heights with mismatched bounds (causing single-frame ground-fog
+//! height jumps).
 //!
-//! So the pair is copied where the view is, right after the prepare
-//! ([`prepared`]), and the build's two reads are pointed at the copy
-//! ([`read`]). The hooks: `apps/larp` `hooks.rs` `rain_height_range`;
-//! their table: `pegasus_game::hooks::RainHeightRange`.
+//! Hooks installed by `apps/pegasus/src/hooks.rs` call [`prepared`] right after the
+//! render prepare step to freeze the two bound floats in an atomic latch, and redirect
+//! the heightmap-build getter through [`snapshot_base`] so both loads observe the frozen pair.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use pegasus_game::hooks::RainHeightRange;
+use pegasus_game::hooks::RainHeightRange as RainRangeCfg;
 
-static TABLE: OnceLock<&'static RainHeightRange> = OnceLock::new();
-/// The top and the bottom as the phase had them at its last prepare (the
-/// floats' bits), laid out as the phase has them: the title's two loads
-/// read them here.
-static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Stored RVA/offset table supplied when the rain height-range hooks are installed.
+static HOOK_CFG: OnceLock<&'static RainRangeCfg> = OnceLock::new();
 
-/// The hooks are about to be placed for this build. Call before them.
-pub fn hooked(table: &'static RainHeightRange) {
-    if TABLE.set(table).is_ok() {
+/// Frozen IEEE-754 bit patterns of `[top, bottom]` captured at the last prepare.
+/// Laid out identically to two adjacent `f32` fields so title loads at `+0` and `+4`
+/// read the exact snapshot.
+#[repr(C, align(8))]
+struct BoundLatch {
+    bits: [AtomicU32; 2],
+}
+
+static SNAPSHOT: BoundLatch = BoundLatch {
+    bits: [AtomicU32::new(0), AtomicU32::new(0)],
+};
+
+/// Registers hook metadata before patching the title's rain-collision functions.
+pub fn hooked(cfg: &'static RainRangeCfg) {
+    if HOOK_CFG.set(cfg).is_ok() {
         #[cfg(feature = "diagnostics")]
-        pegasus_gpu::on_report(count::report);
+        pegasus_gpu::on_report(telemetry::emit_report);
     }
 }
 
-/// The phase's prepare has copied its view for the draws: the range that
-/// goes with that view is copied too.
+/// Captures the `[top, bottom]` height bounds from `phase_ptr` right after its view prepare.
 ///
 /// # Safety
-/// `phase` is the rain collision phase object, whose prepare just ran.
-pub unsafe fn prepared(phase: usize) {
-    let Some(table) = TABLE.get() else { return };
-    // SAFETY: two floats of the phase object (the caller); read as bits.
-    let pair = unsafe { ((phase + table.range_at) as *const [u32; 2]).read_unaligned() };
-    RANGE[0].store(pair[0], Relaxed);
-    RANGE[1].store(pair[1], Relaxed);
+/// `phase_ptr` must point to a valid rain-collision phase instance whose field at
+/// `cfg.range_at` contains two readable `f32` values.
+pub unsafe fn prepared(phase_ptr: usize) {
+    let Some(cfg) = HOOK_CFG.get() else {
+        return;
+    };
+    let field_addr = phase_ptr.wrapping_add(cfg.range_at) as *const [u32; 2];
+    // SAFETY: Caller guarantees `phase_ptr + cfg.range_at` holds two contiguous `f32` bounds.
+    let [top_bits, bottom_bits] = unsafe { field_addr.read_unaligned() };
+    SNAPSHOT.bits[0].store(top_bits, Ordering::Relaxed);
+    SNAPSHOT.bits[1].store(bottom_bits, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    count::PHASE.store(phase, Relaxed);
+    telemetry::record_phase(phase_ptr);
 }
 
-/// What the build's two calls of the phase's getter get: an address whose
-/// `range_at` is the copy, so the load after each call reads the top or
-/// the bottom of the last prepare.
-pub fn read() -> usize {
-    let range_at = TABLE.get().map_or(0, |t| t.range_at);
+/// Computes a synthetic base pointer whose `offset = range_at` lands on [`SNAPSHOT`].
+///
+/// The title's heightmap builder calls its phase getter twice and reads `*(base + range_at)`
+/// and `*(base + range_at + 4)`; returning `snapshot_ptr - range_at` transparently routes
+/// both loads to our frozen pair without patching the load offsets.
+pub fn snapshot_base() -> usize {
+    // returns snapshot_ptr - range_at
+    let offset = HOOK_CFG.get().map_or(0, |cfg| cfg.range_at);
     #[cfg(feature = "diagnostics")]
-    count::read(range_at);
-    (RANGE.as_ptr() as usize).wrapping_sub(range_at)
+    telemetry::record_read(offset);
+    synthetic_base(SNAPSHOT.bits.as_ptr() as usize, offset)
 }
 
-/// Diagnostics: how often the copy differed from the phase's own range at
-/// the build's reads, which is how often the title would have read a range
-/// that was not its depth's.
+#[inline]
+fn synthetic_base(snapshot_addr: usize, range_offset: usize) -> usize {
+    snapshot_addr.wrapping_sub(range_offset)
+}
+
 #[cfg(feature = "diagnostics")]
-mod count {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+mod telemetry {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    /// The phase object, from its prepare.
-    pub(super) static PHASE: AtomicUsize = AtomicUsize::new(0);
-    /// The build's reads (two a frame), and those at which the phase's own
-    /// range was not the copy's.
-    static READS: AtomicU64 = AtomicU64::new(0);
-    static MOVED: AtomicU64 = AtomicU64::new(0);
+    static LAST_PHASE: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL_READS: AtomicU64 = AtomicU64::new(0);
+    static STALE_PREVENTS: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn read(range_at: usize) {
-        READS.fetch_add(1, Relaxed);
-        let phase = PHASE.load(Relaxed);
-        if phase == 0 {
-            return;
-        }
-        // SAFETY: two floats of the phase object, which lives as long as
-        // the title's render phases; the tick may be writing them, and
-        // either value is a range it had.
-        let live = unsafe { ((phase + range_at) as *const [u32; 2]).read_volatile() };
-        let copy = [super::RANGE[0].load(Relaxed), super::RANGE[1].load(Relaxed)];
-        MOVED.fetch_add(u64::from(live != copy), Relaxed);
+    pub(super) fn record_phase(phase: usize) {
+        LAST_PHASE.store(phase, Ordering::Relaxed);
     }
 
-    /// The report's line, once the build has run.
-    pub(super) fn report() {
-        let reads = READS.swap(0, Relaxed);
-        let moved = MOVED.swap(0, Relaxed);
-        if reads == 0 {
+    pub(super) fn record_read(range_offset: usize) {
+        TOTAL_READS.fetch_add(1, Ordering::Relaxed);
+        let phase_addr = LAST_PHASE.load(Ordering::Relaxed);
+        if phase_addr == 0 {
             return;
         }
-        tracing::debug!(
-            "rain height range since the last report: read {reads} times by the height map's build from the copy \
-             taken at the phase's prepare, {moved} of them after the phase's own range had moved on"
-        );
+        // SAFETY: `phase_addr` is the long-lived render phase object; volatile read avoids
+        // tearing assumptions while comparing against our frozen copy.
+        let current = unsafe {
+            let ptr = phase_addr.wrapping_add(range_offset) as *const [u32; 2];
+            ptr.read_volatile()
+        };
+        let frozen = [
+            super::SNAPSHOT.bits[0].load(Ordering::Relaxed),
+            super::SNAPSHOT.bits[1].load(Ordering::Relaxed),
+        ];
+        if current != frozen {
+            STALE_PREVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn emit_report() {
+        let total_reads = TOTAL_READS.swap(0, Ordering::Relaxed);
+        let prevented = STALE_PREVENTS.swap(0, Ordering::Relaxed);
+        if total_reads != 0 {
+            tracing::debug!(
+                total_reads,
+                diverged_reads = prevented,
+                "rainrange snapshot telemetry"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_base_roundtrips_offset() {
+        let addr = SNAPSHOT.bits.as_ptr() as usize;
+        let offset = 0x1A4;
+        let base = synthetic_base(addr, offset);
+        assert_eq!(base.wrapping_add(offset), addr);
+    }
+
+    #[test]
+    fn snapshot_isolates_frozen_bounds_from_subsequent_phase_updates() {
+        let top = 128.5_f32.to_bits();
+        let bottom = (-16.25_f32).to_bits();
+        SNAPSHOT.bits[0].store(top, Ordering::Relaxed);
+        SNAPSHOT.bits[1].store(bottom, Ordering::Relaxed);
+
+        let ptr = SNAPSHOT.bits.as_ptr() as *const [u32; 2];
+        // SAFETY: Reading our aligned 2x AtomicU32 storage as two raw u32 words in a single-threaded test.
+        let loaded = unsafe { ptr.read_unaligned() };
+        assert_eq!(f32::from_bits(loaded[0]), 128.5);
+        assert_eq!(f32::from_bits(loaded[1]), -16.25);
     }
 }

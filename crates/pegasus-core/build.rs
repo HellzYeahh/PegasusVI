@@ -17,7 +17,10 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-        Self { src: src.as_bytes(), pos: 0 }
+        Self {
+            src: src.as_bytes(),
+            pos: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -42,7 +45,10 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(())
             }
-            Some(&b) => Err(format!("expected {:?} at byte {}, got {:?}", expected as char, self.pos, b as char)),
+            Some(&b) => Err(format!(
+                "expected {:?} at byte {}, got {:?}",
+                expected as char, self.pos, b as char
+            )),
             None => Err(format!("expected {:?} at EOF", expected as char)),
         }
     }
@@ -50,7 +56,9 @@ impl<'a> Parser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, String> {
         let mut val = 0u16;
         for _ in 0..4 {
-            let b = *self.src.get(self.pos).ok_or("unexpected EOF in \\u escape")?;
+            let Some(&b) = self.src.get(self.pos) else {
+                return Err("unexpected EOF in \\u escape".to_owned());
+            };
             self.pos += 1;
             let digit = match b {
                 b'0'..=b'9' => b - b'0',
@@ -96,12 +104,15 @@ impl<'a> Parser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err("invalid low surrogate in \\u escape".into());
                             }
-                            let cp = 0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let ch = char::from_u32(cp).ok_or("invalid Unicode scalar value")?;
-                            out.push(ch);
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let scalar =
+                                char::from_u32(cp).ok_or("invalid Unicode scalar value")?;
+                            out.push(scalar);
                         } else {
-                            let ch = char::from_u32(u32::from(code)).ok_or("invalid Unicode scalar value")?;
-                            out.push(ch);
+                            let scalar = char::from_u32(u32::from(code))
+                                .ok_or("invalid Unicode scalar value")?;
+                            out.push(scalar);
                         }
                     }
                     other => return Err(format!("unsupported escape \\{}", other as char)),
@@ -111,28 +122,29 @@ impl<'a> Parser<'a> {
             if b < 0x20 {
                 return Err(format!("unescaped control byte 0x{b:02X} in string"));
             }
-            let rest = std::str::from_utf8(&self.src[self.pos..]).map_err(|e| format!("invalid UTF-8: {e}"))?;
-            let ch = rest.chars().next().unwrap();
-            out.push(ch);
-            self.pos += ch.len_utf8();
+            let rest = std::str::from_utf8(&self.src[self.pos..])
+                .map_err(|e| format!("invalid UTF-8: {e}"))?;
+            let glyph = rest.chars().next().unwrap();
+            out.push(glyph);
+            self.pos += glyph.len_utf8();
         }
         Err("unterminated string".into())
     }
 
     fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
         self.expect(b'[')?;
-        let mut items = Vec::new();
+        let mut entries = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(items);
+            return Ok(entries);
         }
         loop {
-            items.push(self.parse_string()?);
+            entries.push(self.parse_string()?);
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(items);
+                    return Ok(entries);
                 }
                 other => return Err(format!("expected ',' or ']' in array, got {other:?}")),
             }
@@ -188,7 +200,9 @@ impl<'a> Parser<'a> {
                         self.pos += 1;
                         break;
                     }
-                    other => return Err(format!("expected ',' or '}}' at top level, got {other:?}")),
+                    other => {
+                        return Err(format!("expected ',' or '}}' at top level, got {other:?}"));
+                    }
                 }
             }
         } else {
@@ -213,7 +227,10 @@ fn main() {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
         .collect();
     files.sort();
     for path in &files {
@@ -222,7 +239,8 @@ fn main() {
     let locales: Vec<Locale> = files
         .iter()
         .map(|path| {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let text =
+                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             Parser::new(&text)
                 .parse_locale()
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -232,16 +250,19 @@ fn main() {
         .iter()
         .position(|locale| locale.tag == "en")
         .expect("missing English catalog");
-    let mut output = format!("const ENGLISH: usize = {english};\nconst CATALOGS: &[Catalog] = &[\n");
+    let mut output =
+        format!("const ENGLISH: usize = {english};\nconst CATALOGS: &[Catalog] = &[\n");
     for (i, locale) in locales.iter().enumerate() {
         let path = &files[i];
         assert!(
             !locale.tag.trim().is_empty() && !locale.name.trim().is_empty(),
             "{}: missing language tag or name",
-            path.display()
+            files[i].display()
         );
         assert!(
-            !locales[..i].iter().any(|other| other.tag.eq_ignore_ascii_case(&locale.tag)),
+            !locales[..i]
+                .iter()
+                .any(|other| other.tag.eq_ignore_ascii_case(&locale.tag)),
             "{}: duplicate language tag {:?}",
             path.display(),
             locale.tag,

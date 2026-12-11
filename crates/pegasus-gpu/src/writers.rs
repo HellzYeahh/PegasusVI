@@ -1,469 +1,655 @@
-//! Diagnostics: who in the title writes the GPU memory we track, and who
-//! binds root views, by call chain, to find the engine code that knows what
-//! it writes and how big its buffers are (hooks there could replace finding
-//! out after the fact: guards, write watching, snapshots and compares).
+//! Diagnostics: which call chains in the title write the GPU memory the
+//! layer tracks, and which bind root views. The point is to find the engine
+//! code that knows what it writes and how large its buffers are; hooks
+//! there could replace working it out afterwards (guards, write watching,
+//! snapshots and compares).
 //!
-//! A guard fault (`crate::watch`) is the first write to a guarded block of
-//! view memory since it was copied: its chain is unwound from the faulting
-//! context. Memory the kernel write-watches takes no fault, so its writers
-//! are unknown; with `PEGASUS_WRITERS=1` ([`observing`]) its blocks are made
-//! read-only too after each refresh, only to take that fault and name the
-//! writer (`crate::watch::observe`). Chains are kept per reservation
-//! (`crate::regions`), and each is logged at least once. A fault names the
-//! byte written exactly (the fault's address), so each chain's faults are
-//! counted by the creation holding that byte (`crate::bufobj::seen`, either
-//! heap), with the buffer object there and what the title's events say of
-//! the byte at the fault (inside an open write lock, final, ended by a
-//! write of ours, outside any lock, or memory whose locks are not
-//! followed); and, since only a block's first write faults, how many
-//! faults fell in blocks other creations meet too (their later writers go
-//! unseen until a refresh marks the block again). A chain whose nearest
-//! frame in the title's image or the layer's module is the layer's is
-//! marked: a write of the layer's that tells the write watch nothing.
-//! A root view is bound by the title calling the command list
-//! (`crate::list`): its chain is the title's frames above our method, taken
-//! with `PEGASUS_WRITERS=1` only (a stack walk at each of some thousands of
-//! binds a frame, on the recording threads).
-//! Addresses are raw; the log's "image mapped base=..." lines turn them into
-//! offsets in the title's image.
+//! A guard fault (`crate::watch`) is raised by the first write into a
+//! guarded block of view memory after the block was copied; the chain is
+//! unwound from the faulting context. Memory the kernel write-watches takes no fault, so
+//! its writers stay unknown; with `PEGASUS_WRITERS=1` ([`watching_writers`]) those
+//! blocks are also made read-only after each refresh, only so the fault
+//! names the writer (`crate::watch::observe`). Chains are kept per
+//! reservation (`crate::regions`) and each is logged at least once.
+//!
+//! A fault gives the exact byte written, so each chain's faults are also
+//! counted by the creation that holds that byte (`crate::bufobj::seen`,
+//! either heap), with the buffer object there and what the title's events
+//! say of the byte at that moment: inside an open write lock, final, ended
+//! by a write of ours, outside any lock, or in memory whose locks are not
+//! followed. Since only a block's first write faults, the faults that land
+//! in blocks other creations share are counted too: their later writers go
+//! unseen until a refresh marks the block again. A chain whose nearest frame
+//! in the title's image or the layer's module is the layer's own is marked,
+//! as a write of the layer's that the write watch hears nothing of.
+//!
+//! The title binds a root view by calling the command list (`crate::list`);
+//! the chain kept is the title's frames above our method. That is done with
+//! `PEGASUS_WRITERS=1` only, as it walks the stack at each of some
+//! thousands of binds a frame on the recording threads.
+//!
+//! Addresses are logged raw; the log's "image mapped base=..." lines turn
+//! them into offsets in the title's image.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+use windows_sys::Win32::System::Diagnostics::Debug as debug;
+use windows_sys::Win32::System::LibraryLoader as loader;
+
+use crate::bufobj::{
+    self,
+    seen::{Desc, Kind},
 };
-use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
-    GetModuleHandleW,
-};
 
-/// Frames kept per chain.
-pub(crate) const DEPTH: usize = 6;
+/// Frames kept of each chain.
+pub(crate) const CHAIN_DEPTH: usize = 6;
 
+/// Frames of the stack [`caller_chain`] looks through.
+const NEAREST_FRAMES: usize = 16;
+
+/// A chain: return addresses, nearest first, 0 past the last.
+type Chain = [u64; CHAIN_DEPTH];
+
+/// How often something was seen, and the lowest and highest address.
 #[derive(Default, Clone, Copy)]
-struct Seen {
-    count: u64,
-    lowest: u64,
-    highest: u64,
+struct Spread {
+    hits: u64,
+    lowest_at: u64,
+    highest_at: u64,
 }
 
-impl Seen {
-    fn note(&mut self, address: u64) {
-        if self.count == 0 {
-            (self.lowest, self.highest) = (address, address);
+impl Spread {
+    fn add(&mut self, address: u64) {
+        if self.hits == 0 {
+            (self.lowest_at, self.highest_at) = (address, address);
+        } else {
+            self.lowest_at = self.lowest_at.min(address);
+            self.highest_at = self.highest_at.max(address);
         }
-        self.count += 1;
-        self.lowest = self.lowest.min(address);
-        self.highest = self.highest.max(address);
+        self.hits += 1;
     }
 }
 
-/// What the written byte was in at a fault, as the title's events say.
-const ATS: usize = 5;
-const AT_OPEN: usize = 0;
-const AT_FINAL: usize = 1;
-const AT_OURS: usize = 2;
-const AT_OUTSIDE: usize = 3;
-const AT_UNTRACKED: usize = 4;
-const AT_WORDS: [&str; ATS] = [
-    "inside an open write lock",
-    "in a final range",
-    "in bytes a write of ours ended",
-    "outside any open lock",
-    "where locks are not followed",
-];
-
-/// The block [`crate::watch::observe`] marks read-only.
-const BLOCK: usize = 64 * 1024;
-
-/// The faults of one chain into one creation (or into none).
+/// What the written byte lay in at a fault, by the title's events.
 #[derive(Clone, Copy)]
-struct Hit {
-    count: u64,
-    lowest: u64,
-    highest: u64,
-    at: [u64; ATS],
-    /// Of them, into a 64 KiB block that another creation meets too.
-    shared: u64,
-    /// The buffer object of `crate::bufobj` there at the last fault:
-    /// `Some(None)` in the class, `Some(Some(why))` left it.
-    object: Option<Option<&'static str>>,
+enum Lock {
+    OpenLock,
+    FinalRange,
+    OurWrite,
+    Unlocked,
+    Unfollowed,
 }
 
-/// The faults of one chain into one reservation.
+const LOCKS: usize = Lock::Unfollowed as usize + 1;
+
+impl Lock {
+    const ALL: [Lock; LOCKS] = [
+        Lock::OpenLock,
+        Lock::FinalRange,
+        Lock::OurWrite,
+        Lock::Unlocked,
+        Lock::Unfollowed,
+    ];
+
+    fn describe(self) -> &'static str {
+        match self {
+            Lock::OpenLock => "in an open write lock",
+            Lock::FinalRange => "in a final range",
+            Lock::OurWrite => "in bytes one of our writes ended",
+            Lock::Unlocked => "outside every open lock",
+            Lock::Unfollowed => "in memory whose locks are not followed",
+        }
+    }
+}
+
+/// Faults counted by [`Lock`].
+type ByLock = [u64; LOCKS];
+
+/// The block that [`crate::watch::observe`] marks read-only.
+const BLOCK: usize = 64 << 10;
+
+/// A buffer object of `crate::bufobj` at the written byte: `None` if it is
+/// in the class, else why it left.
+type ObjectState = Option<&'static str>;
+
+/// One chain's faults into one creation, or into none.
+#[derive(Clone, Copy, Default)]
+struct IntoCreation {
+    spread: Spread,
+    by_lock: ByLock,
+    /// Faults into a 64 KiB block another creation also meets.
+    in_shared_blocks: u64,
+    /// The buffer object there at the last fault, if one was.
+    object: Option<ObjectState>,
+}
+
+/// One chain's faults into one reservation.
 #[derive(Default)]
-struct Writes {
-    seen: Seen,
-    at: [u64; ATS],
-    /// Faults into a 64 KiB block that another creation meets too.
-    shared: u64,
-    /// By the innermost creation holding the written address
-    /// (`crate::bufobj::seen`; `None`: in none).
-    hits: HashMap<Option<crate::bufobj::seen::Desc>, Hit>,
+struct Faults {
+    spread: Spread,
+    by_lock: ByLock,
+    in_shared_blocks: u64,
+    /// By the innermost creation holding the written byte
+    /// (`crate::bufobj::seen`), or `None` for bytes in no creation.
+    into: HashMap<Option<Desc>, IntoCreation>,
 }
 
-/// By chain and the base of the reservation written (0: in none).
-static FAULTS: Mutex<Option<HashMap<([u64; DEPTH], usize), Writes>>> = Mutex::new(None);
-/// The chains a report has shown.
-static SHOWN: Mutex<Option<std::collections::HashSet<([u64; DEPTH], usize)>>> = Mutex::new(None);
+/// By chain and the reservation written (its base; 0 for none).
+type FaultKey = (Chain, usize);
 
-/// `PEGASUS_WRITERS=1`: the first write to each 64 KiB block of
-/// write-watched title memory after a refresh took it is named too, as the
-/// writes to view memory are. The kernel's write watch stays what the
-/// copies go by; the read-only blocks only tell who writes. Each such write
-/// costs a fault and each refresh a protection change per block opened
-/// since, so a run with it says nothing about frame time. The binders of
-/// root views are named with it too ([`view`]).
-pub(crate) fn observing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pegasus_core::env::var_os("PEGASUS_WRITERS").is_some_and(|v| v == "1"))
+static FAULTS: Mutex<Option<HashMap<FaultKey, Faults>>> = Mutex::new(None);
+/// The chains a report has shown already.
+static SHOWN: Mutex<Option<HashSet<FaultKey>>> = Mutex::new(None);
+
+/// By chain and root slot (graphics, or compute with bit 7 set).
+type BinderKey = (Chain, u8);
+
+static BINDERS: Mutex<Option<HashMap<BinderKey, Spread>>> = Mutex::new(None);
+/// Of those, the binds no hooked engine setter gave a size for
+/// (`crate::rootsize`).
+static SIZELESS: Mutex<Option<HashMap<BinderKey, Spread>>> = Mutex::new(None);
+
+/// Takes `m`'s lock, taking over a poisoned one as it stands.
+fn hold<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-static VIEWS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(None);
-/// Those of them the engine's setters gave no size for (`crate::rootsize`).
-static SIZELESS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(None);
 
-/// A guard fault at `at`, from the faulting thread's `context`: unwinds the
-/// title's frames from it.
-pub(crate) fn fault(context: *const CONTEXT, at: usize) {
-    let mut chain = [0u64; DEPTH];
-    // SAFETY: the system's context of the faulting thread, copied before use.
-    let mut ctx = unsafe { *context };
-    for slot in chain.iter_mut() {
-        let pc = ctx.Rip;
-        if pc == 0 {
+/// `PEGASUS_WRITERS=1`: also name the first write to each 64 KiB block of
+/// write-watched title memory after a refresh, as writes to view memory
+/// are named. The kernel's write watch still decides the copies; the
+/// read-only blocks only reveal who writes. Each such write costs a fault
+/// and each refresh one protection change per block opened since, so a run
+/// with it on says nothing about frame time. Root view binders are named
+/// only with it on ([`view`]).
+pub(crate) fn watching_writers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pegasus_core::env::var_os("PEGASUS_WRITERS").is_some_and(|value| value == "1")
+    })
+}
+
+/// Unwinds up to [`CHAIN_DEPTH`] frames from `context`, a copy of the faulting
+/// thread's.
+fn unwind(mut context: debug::CONTEXT) -> Chain {
+    let mut chain: Chain = [0; CHAIN_DEPTH];
+    for frame in &mut chain {
+        let instruction = context.Rip;
+        if instruction == 0 {
             break;
         }
-        *slot = pc;
-        let mut base = 0u64;
-        // SAFETY: plain lookups and an unwind of a copied context; the
-        // stack it reads is the faulting thread's own, which is live.
+        *frame = instruction;
+        let mut image_base = 0u64;
+        // SAFETY: lookups by address, and an unwind of our own copy of the
+        // context; the stack it reads belongs to the faulting thread, which
+        // is alive and stopped in its fault.
         unsafe {
-            let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
-            if entry.is_null() {
-                // A leaf: its return address is on top of the stack.
-                ctx.Rip = *(ctx.Rsp as *const u64);
-                ctx.Rsp += 8;
+            let function =
+                debug::RtlLookupFunctionEntry(instruction, &mut image_base, std::ptr::null_mut());
+            if function.is_null() {
+                // A leaf function: its caller's address is on top of the stack.
+                context.Rip = *(context.Rsp as *const u64);
+                context.Rsp += 8;
             } else {
-                let mut data = std::ptr::null_mut();
-                let mut frame = 0u64;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &mut ctx, &mut data, &mut frame, std::ptr::null_mut());
+                let mut handler_data = std::ptr::null_mut();
+                let mut establisher = 0u64;
+                debug::RtlVirtualUnwind(
+                    debug::UNW_FLAG_NHANDLER,
+                    image_base,
+                    instruction,
+                    function,
+                    &mut context,
+                    &mut handler_data,
+                    &mut establisher,
+                    std::ptr::null_mut(),
+                );
             }
         }
     }
-    // What the written byte is in now: the creation holding it, the buffer
-    // object there, whether a write lock is open over it. Each lock is
-    // taken alone (the guards' is not held: `crate::watch`'s handler lets
-    // it go first), as the hooks take them.
-    let desc = crate::bufobj::seen::holding(at);
-    let object = crate::bufobj::holding(at);
-    // An object in the class counts its own write locks; one that left it
-    // is a mirrored buffer again, whose locks only the write-combined
-    // heap's hooks follow (`crate::wcheap::locked`).
-    let class = match &object {
-        Some(o) if o.in_class() && o.lock_open() => AT_OPEN,
-        Some(o) if o.in_class() => AT_OUTSIDE,
-        _ if crate::regions::in_wc_heap(at, 1) => match crate::wcheap::states(&[(at, at + 1)]).first() {
-            Some([_, open, _]) if *open > 0 => AT_OPEN,
-            Some([fin, _, _]) if *fin > 0 => AT_FINAL,
-            Some([_, _, ours]) if *ours > 0 => AT_OURS,
-            _ => AT_OUTSIDE,
-        },
-        _ => AT_UNTRACKED,
-    };
-    let block = at & !(BLOCK - 1);
-    let shared = crate::bufobj::seen::meeting(block, block + BLOCK, 0).1 > 1;
-    let state = object.as_ref().map(|o| o.left_words());
-    let key = (chain, crate::regions::base_of(at));
-    let mut map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-    let w = map.get_or_insert_with(HashMap::new).entry(key).or_default();
-    w.seen.note(at as u64);
-    w.at[class] += 1;
-    w.shared += u64::from(shared);
-    let hit = w
-        .hits
-        .entry(desc)
-        .or_insert(Hit { count: 0, lowest: at as u64, highest: at as u64, at: [0; ATS], shared: 0, object: None });
-    hit.count += 1;
-    hit.lowest = hit.lowest.min(at as u64);
-    hit.highest = hit.highest.max(at as u64);
-    hit.at[class] += 1;
-    hit.shared += u64::from(shared);
-    hit.object = state;
+    chain
 }
 
-/// The layer's frame that made a write, if the chain's nearest frame in
-/// the title's image or the layer's module is the layer's (frames in
-/// other modules, such as the runtime's copy routines, are passed over):
-/// its offset in the layer's module.
-fn layers_frame(chain: &[u64; DEPTH]) -> Option<u64> {
-    let ours = ours() as u64;
-    for &f in chain.iter().take_while(|&&f| f != 0) {
-        if module_of(f as usize) as u64 == ours {
-            return Some(f - ours);
+/// A guard fault at `byte_at`, with the faulting thread's `context`: counts it
+/// for the chain unwound from there.
+pub(crate) fn fault(context: *const debug::CONTEXT, byte_at: usize) {
+    // SAFETY: the faulting thread's context as the system gives it; a copy
+    // is taken and only the copy is used.
+    let chain = unwind(unsafe { *context });
+    // What the written byte lies in now: its creation, the buffer object
+    // there, and whether a write lock is open over it. Each lock is taken
+    // on its own, as the hooks take them (the guards' lock is not held:
+    // `crate::watch`'s handler lets it go first).
+    let creation = bufobj::seen::holding(byte_at);
+    let buffer_object = bufobj::holding(byte_at);
+    // A buffer object in the class keeps count of its own write locks; one
+    // that left the class is just a mirrored buffer again, and only the
+    // write-combined heap's hooks follow its locks (`crate::wcheap::locked`).
+    let lock = match &buffer_object {
+        Some(o) if o.still_in_class() => {
+            if o.write_locked() {
+                Lock::OpenLock
+            } else {
+                Lock::Unlocked
+            }
         }
-        if crate::bufobj::rings::in_title(f) != Some(false) {
-            return None;
+        _ if crate::regions::in_wc_heap(byte_at, 1) => {
+            match crate::wcheap::states(&[(byte_at, byte_at + 1)]).first() {
+                Some(&[_, open, _]) if open > 0 => Lock::OpenLock,
+                Some(&[ended, _, _]) if ended > 0 => Lock::FinalRange,
+                Some(&[_, _, ours]) if ours > 0 => Lock::OurWrite,
+                _ => Lock::Unlocked,
+            }
+        }
+        _ => Lock::Unfollowed,
+    };
+    let block_start = byte_at & !(BLOCK - 1);
+    let block_shared = bufobj::seen::meeting(block_start, block_start + BLOCK, 0).1 > 1;
+    let object_state = buffer_object.as_ref().map(|o| o.demotion_words());
+    let key = (chain, crate::regions::base_of(byte_at));
+    let mut all = hold(&FAULTS);
+    let faults = all.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let byte = byte_at as u64;
+    faults.spread.add(byte);
+    faults.by_lock[lock as usize] += 1;
+    faults.in_shared_blocks += u64::from(block_shared);
+    let into = faults.into.entry(creation).or_default();
+    into.spread.add(byte);
+    into.by_lock[lock as usize] += 1;
+    into.in_shared_blocks += u64::from(block_shared);
+    into.object = object_state;
+}
+
+/// If the nearest frame of `chain` in either the title's image or the
+/// layer's module is the layer's (frames in other modules, like the
+/// runtime's copy routines, are passed over): that frame's offset in the
+/// layer's module.
+fn layers_frame(chain: &Chain) -> Option<u64> {
+    let layer_base = layer_module() as u64;
+    for &frame in chain.iter().take_while(|&&f| f != 0) {
+        if module_of(frame as usize) as u64 == layer_base {
+            return Some(frame - layer_base);
+        }
+        if bufobj::rings::in_title(frame) != Some(false) {
+            break;
         }
     }
     None
 }
 
-/// Counts by what the written byte was in, as the lines print them.
-fn at_words(at: &[u64; ATS]) -> String {
-    let parts: Vec<String> =
-        AT_WORDS.iter().zip(at).filter(|(_, n)| **n > 0).map(|(w, n)| format!("{w} {n}")).collect();
-    if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
-}
-
-/// A buffer object's state at the last fault, as the lines print it.
-fn object_words(object: Option<Option<&'static str>>) -> String {
-    match object {
-        None => String::new(),
-        Some(None) => " (a buffer object in the class)".to_owned(),
-        Some(Some(why)) => format!(" (a buffer object that left the class: {why})"),
+/// Faults by lock state, as the lines give them.
+fn lock_words(by_lock: &ByLock) -> String {
+    let listed: Vec<String> = Lock::ALL
+        .iter()
+        .filter(|&&l| by_lock[l as usize] != 0)
+        .map(|&l| format!("{} {}", l.describe(), by_lock[l as usize]))
+        .collect();
+    if listed.is_empty() {
+        "none".into()
+    } else {
+        listed.join(", ")
     }
 }
 
-/// The title bound a root view at `address` (`compute`, root `slot`): the
-/// title's frames above ours. `sizeless`: the hooks in the engine's setters
-/// are in and none of them stored a size for this address, so the chain
-/// leads to a setter not hooked yet. With [`observing`] only: the walk
-/// up the stack is made at every bind.
-pub(crate) fn view(compute: bool, slot: u32, address: u64, sizeless: bool) {
-    if !observing() {
-        return;
+/// A buffer object's state at the last fault, as the lines give it.
+fn object_words(at_fault: Option<ObjectState>) -> String {
+    at_fault.map_or_else(String::new, |state| match state {
+        None => " (in a buffer object of the class)".into(),
+        Some(reason) => format!(" (in a buffer object that left the class: {reason})"),
+    })
+}
+
+/// The title bound a root view at `bound_at` (root `root_slot`, compute if
+/// `on_compute`): keeps the title's frames above ours. `without_size`: the hooks
+/// in the engine's setters are in and none stored a size for this address,
+/// so the chain leads to a setter not hooked yet. Only when [`watching_writers`],
+/// since it walks the stack at every bind.
+pub(crate) fn view(on_compute: bool, root_slot: u32, bound_at: u64, without_size: bool) {
+    if watching_writers() {
+        let key = (
+            caller_chain(),
+            root_slot as u8 | if on_compute { 0x80 } else { 0 },
+        );
+        note_binder(&BINDERS, key, bound_at);
+        if without_size {
+            note_binder(&SIZELESS, key, bound_at);
+        }
     }
-    let chain = title_chain();
-    let key = (chain, (slot as u8) | if compute { 0x80 } else { 0 });
-    let mut map = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
-    drop(map);
-    if sizeless {
-        let mut map = SIZELESS.lock().unwrap_or_else(|e| e.into_inner());
-        map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
-    }
 }
 
-/// The calling thread's frames outside our module, nearest first: the
-/// title's above a method or a detour of ours.
-pub(crate) fn title_chain() -> [u64; DEPTH] {
-    title_chain_within::<16>()
+/// Adds a bind at `bound_at` to `binders` under `key`; the lock is let go
+/// before returning.
+fn note_binder(binders: &Mutex<Option<HashMap<BinderKey, Spread>>>, key: BinderKey, bound_at: u64) {
+    let mut held = hold(binders);
+    let by_key = held.get_or_insert_with(HashMap::new);
+    by_key.entry(key).or_default().add(bound_at);
 }
 
-/// [`title_chain`] from the nearest `FRAMES` frames of the stack, ours
-/// among them: for asks made deep in the layer.
-pub(crate) fn title_chain_within<const FRAMES: usize>() -> [u64; DEPTH] {
-    let mut frames = [std::ptr::null_mut(); FRAMES];
-    // SAFETY: room for the frames asked for.
-    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
-    let ours = ours();
-    let mut chain = [0u64; DEPTH];
-    for (slot, &f) in chain.iter_mut().zip(frames[..n as usize].iter().filter(|&&f| module_of(f as usize) != ours)) {
-        *slot = f as u64;
-    }
-    chain
+/// The title's frames above whichever method or detour of ours is
+/// running: the calling thread's frames outside our module, nearest first.
+pub(crate) fn caller_chain() -> [u64; CHAIN_DEPTH] {
+    title_chain_within::<NEAREST_FRAMES>()
 }
 
-/// A chain as the reports print it.
-pub(crate) fn chain_text(chain: &[u64; DEPTH]) -> String {
-    chain.iter().take_while(|&&f| f != 0).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" < ")
-}
-
-pub(crate) fn module_of(address: usize) -> usize {
-    let mut module = std::ptr::null_mut();
-    // SAFETY: a lookup by address that takes no reference.
-    unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            address as *const u16,
-            &mut module,
+/// [`caller_chain`] from only the nearest `NEAREST` frames of the stack,
+/// ours included: for asks made deep inside the layer.
+pub(crate) fn title_chain_within<const NEAREST: usize>() -> [u64; CHAIN_DEPTH] {
+    let mut captured = [std::ptr::null_mut(); NEAREST];
+    // SAFETY: `captured` has room for the frames asked for; this function's
+    // own frame is skipped.
+    let taken = unsafe {
+        debug::RtlCaptureStackBackTrace(
+            1,
+            NEAREST as u32,
+            captured.as_mut_ptr(),
+            std::ptr::null_mut(),
         )
     };
-    module as usize
+    let layer = layer_module();
+    let outside = captured[..taken as usize]
+        .iter()
+        .map(|&f| f as usize)
+        .filter(|&f| module_of(f) != layer);
+    let mut out_of_layer: Chain = [0; CHAIN_DEPTH];
+    for (into, frame) in out_of_layer.iter_mut().zip(outside) {
+        *into = frame as u64;
+    }
+    out_of_layer
 }
 
-fn ours() -> usize {
-    static OURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: our own executable's handle.
-    *OURS.get_or_init(|| unsafe { GetModuleHandleW(std::ptr::null()) } as usize)
+/// A chain as the lines give it: its frames, nearest first, joined by " < ".
+pub(crate) fn chain_text(frames: &[u64; CHAIN_DEPTH]) -> String {
+    let mut text = String::new();
+    let mut joint = "";
+    for &frame in frames.iter().take_while(|&&f| f != 0) {
+        text.push_str(&format!("{joint}{frame:#x}"));
+        joint = " < ";
+    }
+    text
 }
 
-/// Logs the chains seen since the last report, most frequent first, then
-/// those no report has shown yet, and starts over.
-pub(crate) fn report() {
-    use crate::bufobj::seen::{Desc, Kind};
-    let chain = chain_text;
-    let faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let total: u64 = faults.values().map(|w| w.seen.count).sum();
-    let mut faults: Vec<_> = faults.into_iter().collect();
-    faults.sort_by_key(|(_, w)| std::cmp::Reverse(w.seen.count));
-    let layers: u64 = faults.iter().filter(|(k, _)| layers_frame(&k.0).is_some()).map(|(_, w)| w.seen.count).sum();
+/// The module holding `inside` (its handle, 0 for none), without taking a
+/// reference to it.
+pub(crate) fn module_of(inside: usize) -> usize {
+    let mut handle = std::ptr::null_mut();
+    let flags = loader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        | loader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: a lookup by address; no reference is taken.
+    unsafe { loader::GetModuleHandleExW(flags, inside as *const u16, &mut handle) };
+    handle as usize
+}
+
+/// Our own executable's module handle.
+fn layer_module() -> usize {
+    static OURS: OnceLock<usize> = OnceLock::new();
+    // SAFETY: the handle of the process's own executable.
+    *OURS.get_or_init(|| unsafe { loader::GetModuleHandleW(std::ptr::null()) } as usize)
+}
+
+/// Fault and creation counts of one kind of creation in one reservation,
+/// across chains.
+#[derive(Default)]
+struct ByWhatWritten {
+    fault_count: u64,
+    creations: HashSet<usize>,
+    chains: HashSet<Chain>,
+    by_layer: u64,
+    by_lock: ByLock,
+    in_shared_blocks: u64,
+    /// Smallest and largest creation, and the bytes written.
+    sizes: Option<(usize, usize)>,
+    written: Option<(u64, u64)>,
+    /// Faults into buffer objects that left the class, by why, and into
+    /// ones in it.
+    left: BTreeMap<&'static str, u64>,
+    into_class_objects: u64,
+}
+
+/// Logs the chains seen since the last report, most faults first, and any
+/// no report has shown yet; then the same faults by what they wrote; then,
+/// with [`watching_writers`], the root view binders. Starts the counts over.
+pub(crate) fn say_writers() {
+    let taken = hold(&FAULTS).take().unwrap_or_default();
+    let all_faults: u64 = taken.values().map(|f| f.spread.hits).sum();
+    let mut chains: Vec<(FaultKey, Faults)> = taken.into_iter().collect();
+    chains.sort_by_key(|(_, f)| std::cmp::Reverse(f.spread.hits));
+    let by_layer: u64 = chains
+        .iter()
+        .filter(|((chain, _), _)| layers_frame(chain).is_some())
+        .map(|(_, f)| f.spread.hits)
+        .sum();
     tracing::debug!(
-        "  writers: {total} guard faults in {} chains ({layers} of them by chains whose writing frame is the layer's); \
-         the most frequent follow, each with what the written bytes were in at the fault and the creations they lie in \
-         (each fault's own address; only the first write to a 64 KiB block after a refresh marked it faults)",
-        faults.len()
+        "  writers: {all_faults} guard faults from {} chains ({by_layer} from chains whose writing frame is the \
+         layer's); the most frequent follow, each with what the written bytes lay in at the fault and the \
+         creations they lie in (each fault's own address; only a block's first write after a refresh marked it \
+         faults)",
+        chains.len()
     );
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = shown.get_or_insert_with(Default::default);
-    for (i, (key, w)) in faults.iter().enumerate() {
-        let new = shown.insert(*key);
-        if i < 25 || new {
-            let s = &w.seen;
-            let mut hits: Vec<(&Option<Desc>, &Hit)> = w.hits.iter().collect();
-            hits.sort_by_key(|h| std::cmp::Reverse(h.1.count));
-            let named: Vec<String> = hits
-                .iter()
-                .take(3)
-                .map(|(d, h)| match d {
-                    Some(d) => format!("{}x {}{}", h.count, d.words(), object_words(h.object)),
-                    None => format!("{}x in no creation seen, at {:#x}..={:#x}", h.count, h.lowest, h.highest),
-                })
-                .collect();
-            tracing::debug!(
-                "  writer {}x in {:#x} at {:#x}..={:#x}: {}{}; at the fault: {}; {} in 64 KiB blocks other creations \
-                 meet too; written in {} creations{}: {}{}",
-                s.count,
-                key.1,
-                s.lowest,
-                s.highest,
-                chain(&key.0),
-                match layers_frame(&key.0) {
-                    Some(off) => format!(" (the layer's write, at pegasus.exe+{off:#x})"),
-                    None => String::new(),
-                },
-                at_words(&w.at),
-                w.shared,
-                w.hits.keys().filter(|d| d.is_some()).count(),
-                if w.hits.contains_key(&None) { " and in none" } else { "" },
-                named.join("; "),
-                if hits.len() > 3 { format!("; and {} more", hits.len() - 3) } else { String::new() },
+    // Held to the end of the report, as it always has been.
+    let mut shown_guard = hold(&SHOWN);
+    let shown = shown_guard.get_or_insert_with(HashSet::new);
+    for (rank, (key, faults)) in chains.iter().enumerate() {
+        let first_time = shown.insert(*key);
+        if rank >= 25 && !first_time {
+            continue;
+        }
+        log_chain(key, faults);
+    }
+    log_groups(&chains);
+    if watching_writers() {
+        let binders = hold(&BINDERS).take().unwrap_or_default();
+        log_binders("root view binders", "binder", binders);
+        // Only when the hooks are in: the binds they miss.
+        if let Some(sizeless) = hold(&SIZELESS).take() {
+            log_binders(
+                "root view binders without an engine size",
+                "sizeless binder",
+                sizeless,
             );
         }
     }
-    // By what was written: every kind of creation (all but start and size)
-    // and the bytes in none, per reservation.
-    #[derive(Default)]
-    struct Group {
-        faults: u64,
-        creations: std::collections::HashSet<usize>,
-        chains: std::collections::HashSet<[u64; DEPTH]>,
-        layers: u64,
-        at: [u64; ATS],
-        shared: u64,
-        len: (usize, usize),
-        span: (u64, u64),
-        left: std::collections::BTreeMap<&'static str, u64>,
-        in_class: u64,
-    }
-    let mut groups: HashMap<(usize, Option<Kind>), Group> = HashMap::new();
-    for ((c, base), w) in &faults {
-        let layer = layers_frame(c).is_some();
-        for (d, h) in &w.hits {
-            let g = groups.entry((*base, d.map(|d| d.kind()))).or_default();
-            if g.faults == 0 {
-                g.len = (usize::MAX, 0);
-                g.span = (u64::MAX, 0);
+}
+
+/// One chain's line of the report.
+fn log_chain((frames, reservation): &FaultKey, faults: &Faults) {
+    let mut into: Vec<(&Option<Desc>, &IntoCreation)> = faults.into.iter().collect();
+    into.sort_by_key(|(_, i)| std::cmp::Reverse(i.spread.hits));
+    let more = match into.len() {
+        0..=3 => String::new(),
+        n => format!("; and {} more", n - 3),
+    };
+    into.truncate(3);
+    let top_creations: Vec<String> = into
+        .iter()
+        .map(|(creation, i)| match creation {
+            Some(desc) => format!(
+                "{}x {}{}",
+                i.spread.hits,
+                desc.describe(),
+                object_words(i.object)
+            ),
+            None => format!(
+                "{}x in no creation seen, at {:#x}..={:#x}",
+                i.spread.hits, i.spread.lowest_at, i.spread.highest_at
+            ),
+        })
+        .collect();
+    let creations = faults.into.keys().filter(|c| c.is_some()).count();
+    let in_none = if faults.into.contains_key(&None) {
+        " and in none"
+    } else {
+        ""
+    };
+    // Worked out inside the macro's arguments, so only when the line prints.
+    let layers = || {
+        layers_frame(frames).map_or(String::new(), |offset| {
+            format!(" (the layer's own write, at pegasus.exe+{offset:#x})")
+        })
+    };
+    tracing::debug!(
+        "  writer {}x in {reservation:#x} at {:#x}..={:#x}: {}{}; at the fault: {}; {} in 64 KiB blocks \
+         that other creations also meet; written in {creations} creations{in_none}: {}{more}",
+        faults.spread.hits,
+        faults.spread.lowest_at,
+        faults.spread.highest_at,
+        chain_text(frames),
+        layers(),
+        lock_words(&faults.by_lock),
+        faults.in_shared_blocks,
+        top_creations.join("; "),
+    );
+}
+
+/// The report's lines by what was written: each kind of creation (alike
+/// but for start and size), and bytes in no creation, per reservation.
+fn log_groups(chains: &[(FaultKey, Faults)]) {
+    let mut by_what: HashMap<(usize, Option<Kind>), ByWhatWritten> = HashMap::new();
+    for ((chain, reservation), faults) in chains {
+        let from_layer = layers_frame(chain).is_some();
+        for (creation, i) in &faults.into {
+            let kind = creation.map(|d| d.creation_kind());
+            let group = by_what.entry((*reservation, kind)).or_default();
+            group.fault_count += i.spread.hits;
+            group.chains.insert(*chain);
+            if from_layer {
+                group.by_layer += i.spread.hits;
             }
-            g.faults += h.count;
-            g.chains.insert(*c);
-            g.layers += if layer { h.count } else { 0 };
-            for (a, n) in g.at.iter_mut().zip(h.at) {
-                *a += n;
+            for (sum, n) in group.by_lock.iter_mut().zip(i.by_lock) {
+                *sum += n;
             }
-            if let Some(d) = d {
-                g.creations.insert(d.start);
-                g.len = (g.len.0.min(d.len), g.len.1.max(d.len));
+            if let Some(desc) = creation {
+                group.creations.insert(desc.base);
+                group.sizes = Some(match group.sizes {
+                    Some((low, high)) => (low.min(desc.bytes), high.max(desc.bytes)),
+                    None => (desc.bytes, desc.bytes),
+                });
             }
-            g.span = (g.span.0.min(h.lowest), g.span.1.max(h.highest));
-            g.shared += h.shared;
-            match h.object {
-                Some(Some(why)) => *g.left.entry(why).or_default() += h.count,
-                Some(None) => g.in_class += h.count,
+            group.written = Some(match group.written {
+                Some((low, high)) => (low.min(i.spread.lowest_at), high.max(i.spread.highest_at)),
+                None => (i.spread.lowest_at, i.spread.highest_at),
+            });
+            group.in_shared_blocks += i.in_shared_blocks;
+            match i.object {
+                Some(Some(why)) => *group.left.entry(why).or_insert(0) += i.spread.hits,
+                Some(None) => group.into_class_objects += i.spread.hits,
                 None => {}
             }
         }
     }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|(_, g)| std::cmp::Reverse(g.faults));
+    let mut ranked: Vec<_> = by_what.into_iter().collect();
+    // Most faults first; a stable sort, as before.
+    ranked.sort_by(|a, b| b.1.fault_count.cmp(&a.1.fault_count));
     tracing::debug!(
-        "  writers by what they wrote: {} kinds of creation (alike but for start and size) and memory in none, by \
-         reservation; each with its faults, creations, writer chains, what the bytes were in at the fault",
-        groups.len()
+        "  writers by what they wrote: {} kinds of creation (alike but for start and size) and memory in none, \
+         per reservation; each with its faults, creations, writer chains and what the bytes lay in at the fault",
+        ranked.len()
     );
-    for ((base, kind), g) in &groups {
-        let objects = if g.in_class + g.left.values().sum::<u64>() == 0 {
+    for ((reservation, kind), group) in &ranked {
+        let objects = if group.into_class_objects == 0 && group.left.values().all(|&n| n == 0) {
             String::new()
         } else {
-            let left: Vec<String> = g.left.iter().map(|(w, n)| format!("{n} in one that left it by {w}")).collect();
-            format!(
-                "; buffer objects: {} faults in one in the class{}{}",
-                g.in_class,
-                if left.is_empty() { "" } else { ", " },
-                left.join(", ")
-            )
+            let mut text = format!(
+                "; buffer objects: {} faults in one in the class",
+                group.into_class_objects
+            );
+            for (why, n) in &group.left {
+                text.push_str(&format!(", {n} in one that left it by {why}"));
+            }
+            text
         };
-        let what = match kind {
-            Some(kind) => format!(
-                "{} creations of {}, {}",
-                g.creations.len(),
-                if g.len.0 == g.len.1 { format!("{} B", g.len.0) } else { format!("{} to {} B", g.len.0, g.len.1) },
-                Desc::kind_words(kind)
-            ),
-            None => "in no creation seen".to_owned(),
+        let written_in = match kind {
+            Some(of_kind) => {
+                let (low, high) = group.sizes.unwrap_or((usize::MAX, 0));
+                let sizes = if low == high {
+                    format!("{low} B")
+                } else {
+                    format!("{low} to {high} B")
+                };
+                format!(
+                    "{} creations of {sizes}, {}",
+                    group.creations.len(),
+                    Desc::kind_words(of_kind)
+                )
+            }
+            None => String::from("in no creation seen"),
         };
+        let (low, high) = group.written.unwrap_or((u64::MAX, 0));
         tracing::debug!(
-            "  written in {base:#x}: {}x at {:#x}..={:#x}, by {} chains ({} faults by the layer's writes); at the fault: \
-             {}; {} in 64 KiB blocks other creations meet too{objects}; {what}",
-            g.faults,
-            g.span.0,
-            g.span.1,
-            g.chains.len(),
-            g.layers,
-            at_words(&g.at),
-            g.shared,
+            "  written in {reservation:#x}: {}x at {low:#x}..={high:#x}, by {} chains ({} faults from the layer's \
+             writes); at the fault: {}; {} in 64 KiB blocks that other creations also meet{objects}; {written_in}",
+            group.fault_count,
+            group.chains.len(),
+            group.by_layer,
+            lock_words(&group.by_lock),
+            group.in_shared_blocks,
         );
     }
-    if !observing() {
-        return;
-    }
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let total: u64 = views.values().map(|s| s.count).sum();
-    let mut views: Vec<_> = views.into_iter().collect();
-    views.sort_by_key(|(_, s)| std::cmp::Reverse(s.count));
-    tracing::debug!("  root view binders: {total} binds in {} chains; the most frequent follow", views.len());
-    for ((c, slot), s) in views.iter().take(25) {
-        let kind = if slot & 0x80 != 0 { "compute" } else { "graphics" };
-        tracing::debug!(
-            "  binder {}x {kind} slot {} at {:#x}..={:#x}: {}",
-            s.count,
-            slot & 0x7f,
-            s.lowest,
-            s.highest,
-            chain(c)
-        );
-    }
-    // With the hooks in only: the binds they do not cover.
-    let Some(sizeless) = SIZELESS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return;
-    };
-    let total: u64 = sizeless.values().map(|s| s.count).sum();
-    let mut sizeless: Vec<_> = sizeless.into_iter().collect();
-    sizeless.sort_by_key(|(_, s)| std::cmp::Reverse(s.count));
+}
+
+/// The report's lines of root view binders: a heading `what`, then up to
+/// 25 chains, most binds first, each line starting with `each`.
+fn log_binders(what: &str, each: &str, binders: HashMap<BinderKey, Spread>) {
+    let binds: u64 = binders.values().map(|r| r.hits).sum();
+    let mut binders: Vec<(BinderKey, Spread)> = binders.into_iter().collect();
+    binders.sort_by_key(|(_, r)| std::cmp::Reverse(r.hits));
     tracing::debug!(
-        "  root view binders without an engine size: {total} binds in {} chains; the most frequent follow",
-        sizeless.len()
+        "  {what}: {binds} binds from {} chains; the most frequent follow",
+        binders.len()
     );
-    for ((c, slot), s) in sizeless.iter().take(25) {
-        let kind = if slot & 0x80 != 0 { "compute" } else { "graphics" };
+    for ((frames, root), range) in binders.iter().take(25) {
+        let pipeline = if root & 0x80 == 0 {
+            "graphics"
+        } else {
+            "compute"
+        };
         tracing::debug!(
-            "  sizeless binder {}x {kind} slot {} at {:#x}..={:#x}: {}",
-            s.count,
-            slot & 0x7f,
-            s.lowest,
-            s.highest,
-            chain(c)
+            "  {each} {}x {pipeline} slot {} at {:#x}..={:#x}: {}",
+            range.hits,
+            root & 0x7f,
+            range.lowest_at,
+            range.highest_at,
+            chain_text(frames)
+        );
+    }
+}
+
+#[cfg(test)]
+mod pinned {
+    //! Pinned against the code before the rewrite.
+    use super::*;
+
+    #[test]
+    fn chains_as_text() {
+        assert_eq!(CHAIN_DEPTH, 6);
+        assert_eq!(chain_text(&[0; CHAIN_DEPTH]), "");
+        assert_eq!(chain_text(&[0x1400_0123, 0, 0, 0, 0, 0]), "0x14000123");
+        assert_eq!(
+            chain_text(&[0x10, 0x2f, 0xabc, 0, 0x99, 0]),
+            "0x10 < 0x2f < 0xabc"
+        );
+        assert_eq!(
+            chain_text(&[1, 2, 3, 4, 5, 6]),
+            "0x1 < 0x2 < 0x3 < 0x4 < 0x5 < 0x6"
+        );
+    }
+
+    #[test]
+    fn modules_by_address() {
+        let here = module_of(chains_as_text as fn() as usize);
+        assert_ne!(here, 0);
+        assert_eq!(module_of(modules_by_address as fn() as usize), here);
+        assert_eq!(module_of(0), 0);
+        // This test binary's own frames are left out of a title chain.
+        let walked = caller_chain();
+        assert!(
+            walked
+                .iter()
+                .all(|&f| f == 0 || module_of(f as usize) != here)
+        );
+        let within = title_chain_within::<4>();
+        assert!(
+            within
+                .iter()
+                .all(|&f| f == 0 || module_of(f as usize) != here)
         );
     }
 }

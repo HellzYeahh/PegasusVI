@@ -1,377 +1,374 @@
-/// Hard cap on tracked per-host-queue PIX `BeginEvent` depth so unbalanced
-/// title markers cannot grow the tracking stack without bound.
-pub(crate) const MAX_QUEUE_EVENT_DEPTH: usize = 1024;
+//! PegasusVI multiplexed host-queue PIX scope stack.
+//!
+//! Several guest queues can share a single host `ID3D12CommandQueue`. This
+//! tracker maintains ordered open scopes tagged by guest queue owner ID,
+//! unwinding and re-opening interleaved scopes when an inner owner closes or
+//! drops, and absorbing excess depth per owner up to bounded table limits.
 
-/// Hard cap on distinct queue owners tracked simultaneously in a host queue's
-/// rejected-`BeginEvent` overflow table.
-pub(crate) const MAX_QUEUE_OVERFLOW_OWNERS: usize = MAX_QUEUE_EVENT_DEPTH;
+use std::collections::HashMap;
 
-/// Outcome of [`QueueEventStack::begin`].
+/// Maximum open PIX scopes tracked per host command queue.
+pub(crate) const QUEUE_SCOPE_LIMIT: usize = 1024;
+
+/// Maximum distinct guest queue owners held in the overflow counter table.
+const MAX_OVERFLOW_OWNERS: usize = QUEUE_SCOPE_LIMIT;
+
+/// Classification returned when pushing a scope onto [`HostQueueScopeStack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BeginOutcome {
-    /// Emitted onto the host queue and pushed onto the tracked scope stack.
-    Pushed,
-    /// Not emitted onto the host queue because [`MAX_QUEUE_EVENT_DEPTH`] was
-    /// reached (or `owner` already has an open overflow scope); counted in
-    /// per-owner overflow so the matching `EndEvent` is absorbed cleanly.
-    Overflowed,
-    /// Neither emitted nor counted because [`MAX_QUEUE_OVERFLOW_OWNERS`]
-    /// distinct owners are already overflowing on this host queue.
-    Dropped,
+pub(crate) enum ScopePushOutcome {
+    Pushed = 0,
+    Overflowed = 1,
+    Dropped = 2,
 }
 
-impl BeginOutcome {
-    /// Whether [`QueueEventStack`] now holds tracked scope or overflow state
-    /// for this owner that `EndEvent` / `drop_owner` must inspect.
+impl ScopePushOutcome {
+    /// Returns true if the tracker now holds state (scope or overflow depth) for this owner.
     #[inline]
-    pub(crate) fn is_tracked(self) -> bool {
-        !matches!(self, Self::Dropped)
+    pub(crate) fn holds_state(self) -> bool {
+        self != Self::Dropped
     }
 }
 
-/// Per-host-queue stack of open PIX `BeginEvent` scopes tagged with their
-/// originating title queue owner ID.
-///
-/// Multiple title queues of the same kind share one host `ID3D12CommandQueue`,
-/// so closing an outer owner's scope or dropping a queue unwinds inner scopes
-/// on the host queue and re-opens the remaining owners in order.
+struct ScopeEntry {
+    owner_id: u64,
+    scope_text: String,
+}
+
+/// Ordered stack of host-queue PIX scopes with bounded per-owner overflow absorption.
 #[derive(Default)]
-pub(crate) struct QueueEventStack {
-    entries: Vec<(u64, String)>,
-    /// Per-owner count of `BeginEvent` calls rejected once
-    /// [`MAX_QUEUE_EVENT_DEPTH`] was reached (or nested inside an already
-    /// overflowed scope for that owner). Consumed before [`Self::entries`] on
-    /// `EndEvent` and cleared on [`Self::drop_owner`].
-    overflow: Vec<(u64, u32)>,
+pub(crate) struct HostQueueScopeStack {
+    frames: Vec<ScopeEntry>,
+    overflow_by_owner: HashMap<u64, u32>,
 }
 
-impl QueueEventStack {
-    /// Opens a scope on behalf of `owner` when depth is below
-    /// [`MAX_QUEUE_EVENT_DEPTH`] and `owner` has no open overflow scopes;
-    /// otherwise records a bounded per-owner overflow count without emitting to
-    /// the host queue.
-    pub(crate) fn begin(
+impl HostQueueScopeStack {
+    /// Opens a scope for `owner_id`, absorbing into overflow if at cap or already overflowing.
+    pub(crate) fn open_scope(
         &mut self,
-        owner: u64,
-        name: &str,
-        mut emit_begin: impl FnMut(&str),
-    ) -> BeginOutcome {
-        if let Some((_, count)) = self.overflow.iter_mut().find(|(id, _)| *id == owner) {
-            *count = count.saturating_add(1);
-            return BeginOutcome::Overflowed;
+        owner_id: u64,
+        title: &str,
+        mut on_begin: impl FnMut(&str),
+    ) -> ScopePushOutcome {
+        if let Some(excess) = self.overflow_by_owner.get_mut(&owner_id) {
+            *excess = excess.saturating_add(1);
+            return ScopePushOutcome::Overflowed;
         }
-        if self.entries.len() >= MAX_QUEUE_EVENT_DEPTH {
-            if self.overflow.len() < MAX_QUEUE_OVERFLOW_OWNERS {
-                self.overflow.push((owner, 1));
-                return BeginOutcome::Overflowed;
+        if self.frames.len() >= QUEUE_SCOPE_LIMIT {
+            if self.overflow_by_owner.len() < MAX_OVERFLOW_OWNERS {
+                self.overflow_by_owner.insert(owner_id, 1);
+                return ScopePushOutcome::Overflowed;
             }
-            return BeginOutcome::Dropped;
+            return ScopePushOutcome::Dropped;
         }
-        emit_begin(name);
-        self.entries.push((owner, name.to_owned()));
-        BeginOutcome::Pushed
+        on_begin(title);
+        self.frames.push(ScopeEntry {
+            owner_id,
+            scope_text: String::from(title),
+        });
+        ScopePushOutcome::Pushed
     }
 
-    /// Closes the most recent open scope owned by `owner` — consuming a
-    /// pending overflow count for `owner` first without emitting a host
-    /// `EndEvent`, or otherwise unwinding and re-opening any interleaved scopes
-    /// from other queues above `owner`'s newest tracked scope.
-    pub(crate) fn end(
+    /// Closes the newest scope for `owner_id`, unwinding/re-opening interleaved scopes above it.
+    pub(crate) fn close_scope(
         &mut self,
-        owner: u64,
-        mut emit_begin: impl FnMut(&str),
-        mut emit_end: impl FnMut(),
+        owner_id: u64,
+        mut on_begin: impl FnMut(&str),
+        mut on_end: impl FnMut(),
     ) -> bool {
-        if let Some(pos) = self.overflow.iter().position(|(id, _)| *id == owner) {
-            if self.overflow[pos].1 > 1 {
-                self.overflow[pos].1 -= 1;
+        if let Some(excess) = self.overflow_by_owner.get_mut(&owner_id) {
+            if *excess > 1 {
+                *excess -= 1;
             } else {
-                self.overflow.swap_remove(pos);
+                self.overflow_by_owner.remove(&owner_id);
             }
             return true;
         }
-        let Some(pos) = self.entries.iter().rposition(|(id, _)| *id == owner) else {
+        let Some(target_idx) = self.frames.iter().rposition(|f| f.owner_id == owner_id) else {
             return false;
         };
-        if pos + 1 == self.entries.len() {
-            emit_end();
-            self.entries.pop();
+        if target_idx + 1 == self.frames.len() {
+            on_end();
+            self.frames.pop();
             return true;
         }
-        let tail_len = self.entries.len() - pos - 1;
-        for _ in 0..=tail_len {
-            emit_end();
+        let unwind_count = self.frames.len() - target_idx;
+        for _ in 0..unwind_count {
+            on_end();
         }
-        let reopened: Vec<(u64, String)> = self.entries.drain(pos + 1..).collect();
-        self.entries.pop();
-        for (id, name) in reopened {
-            emit_begin(&name);
-            self.entries.push((id, name));
+        let displaced: Vec<ScopeEntry> = self.frames.drain(target_idx + 1..).collect();
+        self.frames.pop();
+        for frame in displaced {
+            on_begin(&frame.scope_text);
+            self.frames.push(frame);
         }
         true
     }
 
-    /// Clears any overflow count and closes every open tracked scope owned by
-    /// `owner` (e.g. on queue drop), leaving other queues' scopes intact on the
-    /// host queue.
-    pub(crate) fn drop_owner(
+    /// Removes all tracked scopes and overflow counters belonging to `owner_id`.
+    pub(crate) fn forget_owner(
         &mut self,
-        owner: u64,
-        mut emit_begin: impl FnMut(&str),
-        mut emit_end: impl FnMut(),
+        owner_id: u64,
+        mut on_begin: impl FnMut(&str),
+        mut on_end: impl FnMut(),
     ) -> usize {
-        if let Some(pos) = self.overflow.iter().position(|(id, _)| *id == owner) {
-            self.overflow.swap_remove(pos);
-        }
-        let Some(first) = self.entries.iter().position(|(id, _)| *id == owner) else {
+        self.overflow_by_owner.remove(&owner_id);
+        let Some(first_idx) = self.frames.iter().position(|f| f.owner_id == owner_id) else {
             return 0;
         };
-        let unwind_len = self.entries.len() - first;
-        for _ in 0..unwind_len {
-            emit_end();
+        let suffix_len = self.frames.len() - first_idx;
+        for _ in 0..suffix_len {
+            on_end();
         }
-        if self.entries[first..].iter().all(|(id, _)| *id == owner) {
-            self.entries.truncate(first);
-            return unwind_len;
+        if self.frames[first_idx..]
+            .iter()
+            .all(|f| f.owner_id == owner_id)
+        {
+            self.frames.truncate(first_idx);
+            return suffix_len;
         }
-        let mut closed = 0usize;
-        let drained: Vec<(u64, String)> = self.entries.drain(first..).collect();
-        for (id, name) in drained {
-            if id == owner {
-                closed += 1;
+        let drained: Vec<ScopeEntry> = self.frames.drain(first_idx..).collect();
+        let mut closed_cnt = 0usize;
+        for frame in drained {
+            if frame.owner_id == owner_id {
+                closed_cnt += 1;
             } else {
-                emit_begin(&name);
-                self.entries.push((id, name));
+                on_begin(&frame.scope_text);
+                self.frames.push(frame);
             }
         }
-        closed
+        closed_cnt
     }
 
     #[cfg(test)]
-    pub(crate) fn depth(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn open_depth(&self) -> usize {
+        self.frames.len()
     }
 
     #[cfg(test)]
-    pub(crate) fn top(&self) -> Option<(u64, &str)> {
-        self.entries.last().map(|(id, name)| (*id, name.as_str()))
+    pub(crate) fn innermost(&self) -> Option<(u64, &str)> {
+        self.frames
+            .last()
+            .map(|f| (f.owner_id, f.scope_text.as_str()))
     }
 
     #[cfg(test)]
-    pub(crate) fn overflow_count(&self, owner: u64) -> u32 {
-        self.overflow
-            .iter()
-            .find(|(id, _)| *id == owner)
-            .map_or(0, |(_, count)| *count)
+    pub(crate) fn overflow_count(&self, owner_id: u64) -> u32 {
+        self.overflow_by_owner.get(&owner_id).copied().unwrap_or(0)
     }
 
     #[cfg(test)]
-    pub(crate) fn overflow_owners(&self) -> usize {
-        self.overflow.len()
+    pub(crate) fn overflowing_owners(&self) -> usize {
+        self.overflow_by_owner.len()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HostQueueScopeStack, MAX_OVERFLOW_OWNERS, QUEUE_SCOPE_LIMIT, ScopePushOutcome};
+    use std::cell;
 
     #[test]
-    fn host_queue_stack_handles_interleaved_begin_end_and_drop_across_title_queues() {
-        let mut stack = QueueEventStack::default();
-        let ops: std::cell::RefCell<Vec<(char, String)>> = std::cell::RefCell::new(Vec::new());
-        let begin_fn = |n: &str| ops.borrow_mut().push(('B', n.to_owned()));
-        let end_fn = || ops.borrow_mut().push(('E', String::new()));
-
-        assert_eq!(stack.begin(1, "A", begin_fn), BeginOutcome::Pushed);
-        assert_eq!(stack.begin(2, "B", begin_fn), BeginOutcome::Pushed);
-        assert!(stack.end(1, begin_fn, end_fn));
+    fn interleaved_owners_unwind_and_reopen_in_order() {
+        let mut tracker = HostQueueScopeStack::default();
+        let trace: cell::RefCell<Vec<(&'static str, String)>> = cell::RefCell::new(Vec::new());
+        let push_cb = |s: &str| trace.borrow_mut().push(("BEGIN", s.to_owned()));
+        let pop_cb = || trace.borrow_mut().push(("END", String::new()));
 
         assert_eq!(
-            *ops.borrow(),
-            vec![
-                ('B', "A".to_owned()),
-                ('B', "B".to_owned()),
-                ('E', String::new()),
-                ('E', String::new()),
-                ('B', "B".to_owned()),
-            ]
+            tracker.open_scope(10, "PassA", push_cb),
+            ScopePushOutcome::Pushed
         );
-        assert_eq!(stack.depth(), 1);
-
-        ops.borrow_mut().clear();
-        assert_eq!(stack.begin(2, "C", begin_fn), BeginOutcome::Pushed);
-        assert_eq!(stack.begin(1, "D", begin_fn), BeginOutcome::Pushed);
-        let closed = stack.drop_owner(2, begin_fn, end_fn);
-        assert_eq!(closed, 2);
         assert_eq!(
-            *ops.borrow(),
+            tracker.open_scope(20, "PassB", push_cb),
+            ScopePushOutcome::Pushed
+        );
+        assert!(tracker.close_scope(10, push_cb, pop_cb));
+
+        assert_eq!(
+            *trace.borrow(),
             vec![
-                ('B', "C".to_owned()),
-                ('B', "D".to_owned()),
-                ('E', String::new()),
-                ('E', String::new()),
-                ('E', String::new()),
-                ('B', "D".to_owned()),
+                ("BEGIN", "PassA".into()),
+                ("BEGIN", "PassB".into()),
+                ("END", String::new()),
+                ("END", String::new()),
+                ("BEGIN", "PassB".into()),
             ]
         );
-        assert_eq!(stack.depth(), 1);
+        assert_eq!(tracker.open_depth(), 1);
+        assert_eq!(tracker.innermost(), Some((20, "PassB")));
 
-        ops.borrow_mut().clear();
-        assert!(!stack.end(99, begin_fn, end_fn));
-        assert!(ops.borrow().is_empty());
+        trace.borrow_mut().clear();
+        assert_eq!(
+            tracker.open_scope(20, "PassC", push_cb),
+            ScopePushOutcome::Pushed
+        );
+        assert_eq!(
+            tracker.open_scope(10, "PassD", push_cb),
+            ScopePushOutcome::Pushed
+        );
+        assert_eq!(tracker.forget_owner(20, push_cb, pop_cb), 2);
+        // Owner 20 holds PassB and PassC under owner 10's PassD: all three close on the
+        // host, then PassD alone is opened again.
+        assert_eq!(
+            *trace.borrow(),
+            vec![
+                ("BEGIN", "PassC".into()),
+                ("BEGIN", "PassD".into()),
+                ("END", String::new()),
+                ("END", String::new()),
+                ("END", String::new()),
+                ("BEGIN", "PassD".into()),
+            ]
+        );
+        assert_eq!(tracker.open_depth(), 1);
+        assert_eq!(tracker.innermost(), Some((10, "PassD")));
 
-        assert_eq!(stack.drop_owner(1, begin_fn, end_fn), 1);
-        assert_eq!(stack.depth(), 0);
-        assert_eq!(*ops.borrow(), vec![('E', String::new())]);
+        trace.borrow_mut().clear();
+        assert!(!tracker.close_scope(999, push_cb, pop_cb));
+        assert!(
+            trace.borrow().is_empty(),
+            "an unknown owner must not reach the host"
+        );
+        assert_eq!(tracker.forget_owner(10, push_cb, pop_cb), 1);
+        assert_eq!(tracker.open_depth(), 0);
+        assert_eq!(*trace.borrow(), vec![("END", String::new())]);
     }
 
     #[test]
-    fn host_queue_stack_absorbs_single_owner_overflow_without_popping_tracked_scopes() {
-        let mut stack = QueueEventStack::default();
-        let host_begins = std::cell::Cell::new(0usize);
-        let host_ends = std::cell::Cell::new(0usize);
-        let begin_fn = |_: &str| host_begins.set(host_begins.get() + 1);
-        let end_fn = || host_ends.set(host_ends.get() + 1);
+    fn single_and_multi_owner_overflow_stay_bounded_and_balanced() {
+        let mut tracker = HostQueueScopeStack::default();
+        let begins = cell::Cell::new(0usize);
+        let ends = cell::Cell::new(0usize);
+        let on_b = |_: &str| begins.set(begins.get() + 1);
+        let on_e = || ends.set(ends.get() + 1);
 
-        for i in 0..MAX_QUEUE_EVENT_DEPTH {
-            let name = format!("scope-{i}");
-            assert_eq!(stack.begin(1, &name, begin_fn), BeginOutcome::Pushed);
+        for idx in 0..(QUEUE_SCOPE_LIMIT - 1) {
+            assert_eq!(
+                tracker.open_scope(1, &format!("s{idx}"), on_b),
+                ScopePushOutcome::Pushed
+            );
         }
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(stack.top(), Some((1, "scope-1023")));
-        assert_eq!(stack.overflow_count(1), 0);
-        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(host_ends.get(), 0);
-
-        // 1025th and 1026th begins are rejected at the cap without emitting to host.
         assert_eq!(
-            stack.begin(1, "overflow-1024", begin_fn),
-            BeginOutcome::Overflowed
+            tracker.open_scope(2, "outer2", on_b),
+            ScopePushOutcome::Pushed
         );
+        assert_eq!(tracker.open_depth(), QUEUE_SCOPE_LIMIT);
+
+        // Owner 2 overflows at cap, then stays in overflow even if owner 1 pops a slot.
         assert_eq!(
-            stack.begin(1, "overflow-1025", begin_fn),
-            BeginOutcome::Overflowed
+            tracker.open_scope(2, "ov1", on_b),
+            ScopePushOutcome::Overflowed
         );
-        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(host_ends.get(), 0);
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(stack.top(), Some((1, "scope-1023")));
-        assert_eq!(stack.overflow_count(1), 2);
-        assert_eq!(stack.overflow_owners(), 1);
+        assert!(tracker.close_scope(1, on_b, on_e));
+        assert_eq!(tracker.open_depth(), QUEUE_SCOPE_LIMIT - 1);
+        assert_eq!(
+            tracker.open_scope(2, "ov2", on_b),
+            ScopePushOutcome::Overflowed
+        );
+        assert_eq!(tracker.overflow_count(2), 2);
+        assert_eq!(tracker.innermost(), Some((2, "outer2")));
 
-        // Matching EndEvents consume the overflow counts and leave all 1024 scopes intact.
-        assert!(stack.end(1, begin_fn, end_fn));
-        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(host_ends.get(), 0);
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(stack.top(), Some((1, "scope-1023")));
-        assert_eq!(stack.overflow_count(1), 1);
-        assert_eq!(stack.overflow_owners(), 1);
+        assert!(tracker.close_scope(2, on_b, on_e));
+        assert!(tracker.close_scope(2, on_b, on_e));
+        assert_eq!(tracker.overflow_count(2), 0);
+        assert_eq!(
+            tracker.innermost(),
+            Some((2, "outer2")),
+            "overflow ends must not pop real scopes"
+        );
 
-        assert!(stack.end(1, begin_fn, end_fn));
-        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(host_ends.get(), 0);
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(stack.top(), Some((1, "scope-1023")));
-        assert_eq!(stack.overflow_count(1), 0);
-        assert_eq!(stack.overflow_owners(), 0);
-
-        // The next EndEvent closes the 1024th tracked scope.
-        assert!(stack.end(1, begin_fn, end_fn));
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH - 1);
-        assert_eq!(stack.top(), Some((1, "scope-1022")));
-        assert_eq!(host_ends.get(), 1);
-
-        // Drain the remaining 1023 tracked scopes cleanly.
-        for _ in 0..(MAX_QUEUE_EVENT_DEPTH - 1) {
-            assert!(stack.end(1, begin_fn, end_fn));
+        // Fill cap again and exhaust distinct overflow owners.
+        assert_eq!(
+            tracker.open_scope(1, "refill", on_b),
+            ScopePushOutcome::Pushed
+        );
+        assert_eq!(tracker.open_depth(), QUEUE_SCOPE_LIMIT);
+        for oid in 5_000..(5_000 + MAX_OVERFLOW_OWNERS as u64) {
+            assert_eq!(
+                tracker.open_scope(oid, "x", on_b),
+                ScopePushOutcome::Overflowed
+            );
         }
-        assert_eq!(stack.depth(), 0);
-        assert_eq!(stack.top(), None);
-        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
-        assert_eq!(host_ends.get(), MAX_QUEUE_EVENT_DEPTH);
-        assert!(!stack.end(1, begin_fn, end_fn));
-        assert_eq!(host_ends.get(), MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(tracker.overflowing_owners(), MAX_OVERFLOW_OWNERS);
+
+        let dropped = tracker.open_scope(77_777, "excess", on_b);
+        assert_eq!(dropped, ScopePushOutcome::Dropped);
+        assert!(!dropped.holds_state());
+        assert_eq!(tracker.overflowing_owners(), MAX_OVERFLOW_OWNERS);
+        assert!(!tracker.close_scope(77_777, on_b, on_e));
+
+        // Dropping an overflowing owner frees a slot.
+        assert_eq!(tracker.forget_owner(5_000, on_b, on_e), 0);
+        assert_eq!(tracker.overflowing_owners(), MAX_OVERFLOW_OWNERS - 1);
+        assert_eq!(
+            tracker.open_scope(77_777, "fits", on_b),
+            ScopePushOutcome::Overflowed
+        );
+        assert_eq!(tracker.overflowing_owners(), MAX_OVERFLOW_OWNERS);
+        assert_eq!(tracker.forget_owner(77_777, on_b, on_e), 0);
+        for oid in 5_001..(5_000 + MAX_OVERFLOW_OWNERS as u64) {
+            assert_eq!(tracker.forget_owner(oid, on_b, on_e), 0);
+        }
+        assert_eq!(tracker.overflowing_owners(), 0);
+        assert_eq!(tracker.forget_owner(2, on_b, on_e), 1);
+        assert_eq!(tracker.forget_owner(1, on_b, on_e), QUEUE_SCOPE_LIMIT - 1);
+        assert_eq!(tracker.open_depth(), 0);
+        assert_eq!(begins.get(), ends.get());
     }
 
     #[test]
-    fn host_queue_stack_bounds_distinct_overflow_owners_and_nested_overflow_lifetimes() {
-        let mut stack = QueueEventStack::default();
-        let host_begins = std::cell::Cell::new(0usize);
-        let host_ends = std::cell::Cell::new(0usize);
-        let begin_fn = |_: &str| host_begins.set(host_begins.get() + 1);
-        let end_fn = || host_ends.set(host_ends.get() + 1);
+    fn one_owner_past_the_cap_counts_overflow_without_touching_real_scopes() {
+        let mut tracker = HostQueueScopeStack::default();
+        let host_begins = cell::Cell::new(0usize);
+        let host_ends = cell::Cell::new(0usize);
+        let on_b = |_: &str| host_begins.set(host_begins.get() + 1);
+        let on_e = || host_ends.set(host_ends.get() + 1);
+        // Checks the tracker and both host counters in one go.
+        let expect = |t: &HostQueueScopeStack, depth, top: Option<&str>, excess, ends| {
+            assert_eq!(t.open_depth(), depth);
+            assert_eq!(t.innermost(), top.map(|name| (1, name)));
+            assert_eq!(t.overflow_count(1), excess);
+            assert_eq!(host_begins.get(), QUEUE_SCOPE_LIMIT);
+            assert_eq!(host_ends.get(), ends);
+        };
 
-        for i in 0..(MAX_QUEUE_EVENT_DEPTH - 1) {
+        for n in 0..QUEUE_SCOPE_LIMIT {
             assert_eq!(
-                stack.begin(1, &format!("a-{i}"), begin_fn),
-                BeginOutcome::Pushed
+                tracker.open_scope(1, &format!("scope-{n}"), on_b),
+                ScopePushOutcome::Pushed
             );
         }
-        assert_eq!(stack.begin(2, "b-outer", begin_fn), BeginOutcome::Pushed);
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
+        expect(&tracker, QUEUE_SCOPE_LIMIT, Some("scope-1023"), 0, 0);
 
-        // Owner 2 overflows while at cap; Owner 1 then frees a slot on the stack,
-        // and Owner 2 opens a child scope while still inside its unclosed overflow.
+        // Two begins past the cap reach neither the host nor the tracked stack.
         assert_eq!(
-            stack.begin(2, "b-overflow-parent", begin_fn),
-            BeginOutcome::Overflowed
+            tracker.open_scope(1, "past-cap-a", on_b),
+            ScopePushOutcome::Overflowed
         );
-        assert!(stack.end(1, begin_fn, end_fn));
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH - 1);
         assert_eq!(
-            stack.begin(2, "b-overflow-child", begin_fn),
-            BeginOutcome::Overflowed
+            tracker.open_scope(1, "past-cap-b", on_b),
+            ScopePushOutcome::Overflowed
         );
-        assert_eq!(stack.overflow_count(2), 2);
-        assert_eq!(stack.top(), Some((2, "b-outer")));
+        expect(&tracker, QUEUE_SCOPE_LIMIT, Some("scope-1023"), 2, 0);
+        assert_eq!(tracker.overflowing_owners(), 1);
 
-        assert!(stack.end(2, begin_fn, end_fn));
-        assert!(stack.end(2, begin_fn, end_fn));
-        assert_eq!(stack.overflow_count(2), 0);
-        assert_eq!(stack.top(), Some((2, "b-outer")));
+        // Their ends are absorbed one by one, still without a host call.
+        assert!(tracker.close_scope(1, on_b, on_e));
+        expect(&tracker, QUEUE_SCOPE_LIMIT, Some("scope-1023"), 1, 0);
+        assert_eq!(tracker.overflowing_owners(), 1);
+        assert!(tracker.close_scope(1, on_b, on_e));
+        expect(&tracker, QUEUE_SCOPE_LIMIT, Some("scope-1023"), 0, 0);
+        assert_eq!(tracker.overflowing_owners(), 0);
 
-        // Re-fill to cap so we can verify the distinct overflow-owner bound.
-        assert_eq!(stack.begin(1, "a-refill", begin_fn), BeginOutcome::Pushed);
-        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
+        // Only now does an end close a real scope.
+        assert!(tracker.close_scope(1, on_b, on_e));
+        expect(&tracker, QUEUE_SCOPE_LIMIT - 1, Some("scope-1022"), 0, 1);
 
-        for owner in 10_000..(10_000 + MAX_QUEUE_OVERFLOW_OWNERS as u64) {
-            assert_eq!(
-                stack.begin(owner, "over", begin_fn),
-                BeginOutcome::Overflowed
-            );
+        for _ in 1..QUEUE_SCOPE_LIMIT {
+            assert!(tracker.close_scope(1, on_b, on_e));
         }
-        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS);
-
-        // One past MAX_QUEUE_OVERFLOW_OWNERS refuses cleanly without growing.
-        let extra_owner = 99_999;
-        let outcome = stack.begin(extra_owner, "over-cap", begin_fn);
-        assert_eq!(outcome, BeginOutcome::Dropped);
-        assert!(!outcome.is_tracked());
-        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS);
-        assert!(!stack.end(extra_owner, begin_fn, end_fn));
-
-        // Dropping one overflowing owner reclaims its slot.
-        assert_eq!(stack.drop_owner(10_000, begin_fn, end_fn), 0);
-        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS - 1);
-        assert_eq!(
-            stack.begin(extra_owner, "reclaimed", begin_fn),
-            BeginOutcome::Overflowed
-        );
-        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS);
-
-        // Drain everything and check host begin/end balance.
-        assert_eq!(stack.drop_owner(extra_owner, begin_fn, end_fn), 0);
-        for owner in 10_001..(10_000 + MAX_QUEUE_OVERFLOW_OWNERS as u64) {
-            assert_eq!(stack.drop_owner(owner, begin_fn, end_fn), 0);
-        }
-        assert_eq!(stack.overflow_owners(), 0);
-        assert_eq!(stack.drop_owner(2, begin_fn, end_fn), 1);
-        assert_eq!(
-            stack.drop_owner(1, begin_fn, end_fn),
-            MAX_QUEUE_EVENT_DEPTH - 1
-        );
-        assert_eq!(stack.depth(), 0);
-        assert_eq!(host_begins.get(), host_ends.get());
+        expect(&tracker, 0, None, 0, QUEUE_SCOPE_LIMIT);
+        assert!(!tracker.close_scope(1, on_b, on_e));
+        assert_eq!(host_ends.get(), QUEUE_SCOPE_LIMIT);
     }
 }

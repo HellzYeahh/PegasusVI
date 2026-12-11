@@ -1,152 +1,212 @@
-//! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! PegasusVI runtime optimization toggles.
+//!
+//! Performance paths default to enabled unless explicitly opt-in. Any flag can
+//! be flipped via environment variable for A/B profiling without recompiling.
 
+use std::ffi::{self};
 use std::sync::OnceLock;
 
-#[inline]
-pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlagDefault {
+    OnByDefault,
+    OffByDefault,
+}
+
+fn evaluate_env(raw: Option<&ffi::OsStr>, default_state: FlagDefault) -> bool {
+    let trimmed = raw.and_then(ffi::OsStr::to_str).map(str::trim);
+    match default_state {
+        FlagDefault::OnByDefault => {
+            !matches!(trimmed, Some(s) if s == "0" || s.eq_ignore_ascii_case("off"))
+        }
+        FlagDefault::OffByDefault => {
+            matches!(trimmed, Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true"))
+        }
+    }
+}
+
+fn resolve_cached(
+    cell: &OnceLock<bool>,
+    env_name: &str,
+    desc: &str,
+    default_state: FlagDefault,
+) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(pegasus_core::env::var_os(var).as_deref());
-        tracing::info!(on, "perf: {label} ({var})");
-        on
+        let raw = pegasus_core::env::var_os(env_name);
+        let enabled = evaluate_env(raw.as_deref(), default_state);
+        tracing::info!(
+            flag = env_name,
+            enabled,
+            description = desc,
+            "pegasus-gpu perf toggle"
+        );
+        enabled
     })
 }
 
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set PEGASUS_OPT_COPY_BATCH=0 ` in
-/// a `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+macro_rules! perf_toggle {
+    ($fn_name:ident, $env_name:literal, $desc:literal, on) => {
+        #[inline]
+        pub(crate) fn $fn_name() -> bool {
+            static STATE: OnceLock<bool> = OnceLock::new();
+            resolve_cached(&STATE, $env_name, $desc, FlagDefault::OnByDefault)
+        }
+    };
+    ($fn_name:ident, $env_name:literal, $desc:literal, off) => {
+        #[inline]
+        pub(crate) fn $fn_name() -> bool {
+            static STATE: OnceLock<bool> = OnceLock::new();
+            resolve_cached(&STATE, $env_name, $desc, FlagDefault::OffByDefault)
+        }
+    };
 }
 
-#[inline]
-pub(crate) fn fast_heap_tables() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "PEGASUS_FAST_HEAP_TABLES", "fast heap table cache")
-}
-
-#[inline]
-pub(crate) fn opt_copy_batch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "PEGASUS_OPT_COPY_BATCH", "copy-upload batching & coalescing")
-}
-
-#[inline]
-pub(crate) fn opt_view_mirror() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "PEGASUS_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
-}
-
-#[inline]
-pub(crate) fn opt_list_reuse() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "PEGASUS_OPT_LIST_REUSE", "command-list reset/recycle fast path")
-}
-
-#[inline]
-pub(crate) fn opt_release_held() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_OPT_RELEASE_HELD",
-        "non-blocking release_held + bounded COM reaper",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_skip_untouched_lists() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_OPT_SKIP_UNTOUCHED_LISTS",
-        "skip submitting untouched title command lists",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_cl12_async() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_CL12_ASYNC",
-        "Agility 1.620.2+ ID3D12GraphicsCommandList12 batched async copies",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_wide_dispatch_1d() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_WIDE_DISPATCH_1D",
-        "Agility 1.620.2+ OPTIONS22 Max1DDispatchSize single-pass 1D dispatches",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_coalesce_ecl() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_OPT_COALESCE_ECL",
-        "coalesce ahead layer lists into submission ExecuteCommandLists",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_uav_depth() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_UAV_DEPTH",
-        "Agility 1.621 native UAVs of single-plane depth buffers (no colour twin)",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_rt_barriers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_OPT_RT_BARRIERS",
-        "coalesce RT build barriers and skip post-build PCIe writes on BLAS refits",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_barrier_diet() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "PEGASUS_OPT_BARRIER_DIET",
-        "deduplicate and coalesce redundant global barriers per title Barrier call",
-    )
-}
+perf_toggle!(
+    fast_heap_tables,
+    "PEGASUS_FAST_HEAP_TABLES",
+    "fast heap table cache",
+    on
+);
+perf_toggle!(
+    opt_copy_batch,
+    "PEGASUS_OPT_COPY_BATCH",
+    "copy-upload batching and coalescing",
+    on
+);
+perf_toggle!(
+    opt_view_mirror,
+    "PEGASUS_OPT_VIEW_MIRROR",
+    "descriptor view mirror fast path",
+    on
+);
+perf_toggle!(
+    opt_list_reuse,
+    "PEGASUS_OPT_LIST_REUSE",
+    "command-list reset and recycle path",
+    on
+);
+perf_toggle!(
+    opt_release_held,
+    "PEGASUS_OPT_RELEASE_HELD",
+    "non-blocking held release and bounded COM reaper",
+    on
+);
+perf_toggle!(
+    opt_skip_untouched_lists,
+    "PEGASUS_OPT_SKIP_UNTOUCHED_LISTS",
+    "leave title command lists that recorded nothing out of submissions",
+    on
+);
+perf_toggle!(
+    opt_cl12_async,
+    "PEGASUS_CL12_ASYNC",
+    "Agility 1.620.2+ ID3D12GraphicsCommandList12 batched async copies",
+    on
+);
+perf_toggle!(
+    opt_wide_dispatch_1d,
+    "PEGASUS_WIDE_DISPATCH_1D",
+    "Agility 1.620.2+ OPTIONS22 Max1DDispatchSize single-pass 1D dispatches",
+    on
+);
+perf_toggle!(
+    opt_coalesce_ecl,
+    "PEGASUS_OPT_COALESCE_ECL",
+    "coalesce layer lists into ExecuteCommandLists batch",
+    on
+);
+perf_toggle!(
+    opt_uav_depth,
+    "PEGASUS_UAV_DEPTH",
+    "Agility 1.621 native single-plane depth UAVs",
+    on
+);
+perf_toggle!(
+    opt_rt_barriers,
+    "PEGASUS_OPT_RT_BARRIERS",
+    "coalesced RT build barriers and refit skip",
+    on
+);
+perf_toggle!(
+    opt_barrier_diet,
+    "PEGASUS_OPT_BARRIER_DIET",
+    "deduplicate and coalesce global barriers",
+    on
+);
+perf_toggle!(
+    opt_bar_heapfeed,
+    "PEGASUS_OPT_BAR_HEAPFEED",
+    "ReBAR GPU_UPLOAD direct BAR heap feed with automatic fallback",
+    on
+);
+perf_toggle!(
+    opt_async_submit,
+    "PEGASUS_OPT_ASYNC_SUBMIT",
+    "async FIFO ExecuteCommandLists submission pipeline",
+    on
+);
+perf_toggle!(
+    opt_fast_record,
+    "PEGASUS_OPT_FAST_RECORD",
+    "fast standing-table and descriptor recording path",
+    on
+);
+perf_toggle!(
+    opt_bar_per_write_sfence,
+    "PEGASUS_OPT_BAR_SFENCE",
+    "per-write sfence flush on ReBAR BAR writes",
+    off
+);
+perf_toggle!(
+    opt_reflex_no_starve,
+    "PEGASUS_OPT_REFLEX_NO_STARVE",
+    "starvation-free Reflex Boost mode without RAGE main-tick sleep stall",
+    on
+);
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
-    use std::ffi::OsStr;
+    use super::{FlagDefault, evaluate_env};
+    use std::ffi;
 
     #[test]
-    fn unset_or_other_values_leave_the_optimization_on() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new(""))));
+    fn default_on_toggles_stay_active_unless_zero_or_off() {
+        for raw in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some("yes"),
+        ] {
+            assert!(evaluate_env(
+                raw.map(ffi::OsStr::new),
+                FlagDefault::OnByDefault
+            ));
+        }
+        for raw in [
+            "0", "off", "OFF", "Off", " 0 ", "off\r\n", "\t0", "0 ", " 0", "off ", "\t0\r\n",
+        ] {
+            assert!(
+                !evaluate_env(Some(ffi::OsStr::new(raw)), FlagDefault::OnByDefault),
+                "expected {raw:?} to disable default-on toggle"
+            );
+        }
     }
 
     #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
-            assert!(
-                !flag_on(Some(OsStr::new(v))),
-                "{v:?} should turn the flag off"
-            );
+    fn default_off_toggles_need_explicit_opt_in() {
+        assert!(!evaluate_env(None, FlagDefault::OffByDefault));
+        for raw in ["", "0", "off", "false", "disabled", "nope"] {
+            assert!(!evaluate_env(
+                Some(ffi::OsStr::new(raw)),
+                FlagDefault::OffByDefault
+            ));
+        }
+        for raw in ["1", " 1 ", "on", "ON", "true", "True"] {
+            assert!(evaluate_env(
+                Some(ffi::OsStr::new(raw)),
+                FlagDefault::OffByDefault
+            ));
         }
     }
 }

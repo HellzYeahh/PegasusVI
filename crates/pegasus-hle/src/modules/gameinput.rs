@@ -1,11 +1,14 @@
-//! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
-//! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
-//! while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect. `PEGASUS_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! Xbox `gameinput.dll` HLE implementation for PegasusVI.
+//!
+//! Aggregates host input across four gamepad slots plus keyboard and mouse:
+//! - SDL3 runtime backend (`sdl`) when `SDL3.dll` is present, falling back to
+//!   XInput + native PlayStation HID (`host`, `playstation`).
+//! - Mouse & keyboard mapping (`mouse`) and legacy keyboard stand-in fallback
+//!   (`FALLBACK_BUTTONS`) whenever no physical pad is actively driven.
+//! - Optional deterministic script overlay on slot 0 (`script`) and diagnostic
+//!   pipeline telemetry (`stats`).
+//! - Dedicated poll and rumble worker threads isolating blocking host calls
+//!   from title-thread `IGameInput` queries.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -24,27 +27,95 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub(self) mod haptics;
 pub mod mouse;
-mod haptics;
 mod playstation;
-mod ps5_trigger;
-mod script;
-mod sdl;
-mod stats;
+pub(self) mod ps5_trigger;
+pub(self) mod script;
+pub(self) mod sdl;
+pub(self) mod stats;
 mod taps;
-#[cfg(any(windows, test))]
-mod touchpad;
+#[cfg(any(test, windows))]
+pub(self) mod touchpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
-/// Whether PlayStation capacitive touchpad world-map navigation should keep
-/// the `mapmouse` camera hooks installed even under `PEGASUS_CONTROLS=pad`.
-pub(crate) fn playstation_touchpad_map_enabled() -> bool {
-    playstation::touchpad_map_enabled()
+mod pad_lifecycle {
+    /// Reports whether capacitive touchpad map navigation requires keeping
+    /// `mapmouse` hooks active even in pure gamepad controls mode.
+    pub(crate) fn touchpad_map_hooks_needed() -> bool {
+        super::playstation::touchpad_drives_map()
+    }
+
+    /// Silences rumble and resets DualSense adaptive-trigger tension on all open Sony pads.
+    pub fn halt_sony_rumble() -> bool {
+        #[cfg(windows)]
+        {
+            super::playstation::stop_rumble()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Installs DualSense adaptive-trigger, lightbar, and USB PadHaptics hooks
+    /// along with a Win32 console exit handler so triggers release on Ctrl+C/close.
+    pub fn activate_dualsense_hooks() {
+        #[cfg(windows)]
+        {
+            register_console_exit_hook();
+            super::playstation::install_hook();
+            super::haptics::arm_bridge();
+        }
+    }
+
+    /// Halts haptics streaming, resets Sony adaptive triggers/rumble, and zeroes
+    /// all active XInput motor speeds prior to process termination.
+    pub fn release_all_outputs() {
+        #[cfg(windows)]
+        {
+            let _ = super::playstation::stop_rumble();
+            super::haptics::stop();
+            super::host::silence_xinput_motors();
+        }
+    }
+
+    #[cfg(windows)]
+    fn register_console_exit_hook() {
+        use std::sync::Once;
+        const CTRL_CLOSE_EVENT: u32 = 2;
+        type CtrlCallback = unsafe extern "system" fn(u32) -> i32;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(routine: Option<CtrlCallback>, add_flag: i32) -> i32;
+        }
+
+        unsafe extern "system" fn handle_console_signal(signal_kind: u32) -> i32 {
+            if signal_kind <= CTRL_CLOSE_EVENT {
+                release_all_outputs();
+            }
+            // Return FALSE so standard process termination proceeds after motor release.
+            0
+        }
+
+        static CONSOLE_HOOK: Once = Once::new();
+        CONSOLE_HOOK.call_once(|| {
+            // SAFETY: `handle_console_signal` has static lifetime and matches `PHANDLER_ROUTINE`.
+            let _ = unsafe { SetConsoleCtrlHandler(Some(handle_console_signal), 1) };
+        });
+    }
 }
+
+pub use pad_lifecycle::activate_dualsense_hooks as install_dualsense_triggers;
+pub use pad_lifecycle::halt_sony_rumble as stop_playstation_rumble;
+pub use pad_lifecycle::release_all_outputs as shutdown;
+pub(crate) use pad_lifecycle::touchpad_map_hooks_needed as playstation_touchpad_map_enabled;
+
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
@@ -61,68 +132,6 @@ pub fn xinput_pad_present() -> bool {
 #[cfg(not(windows))]
 pub fn xinput_pad_present() -> bool {
     false
-}
-
-/// Stops rumble and releases DualSense adaptive trigger resistance on all open
-/// PlayStation pads before process exit (#875).
-pub fn stop_playstation_rumble() -> bool {
-    #[cfg(windows)]
-    {
-        playstation::stop_rumble()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
-/// control handler so Ctrl+C / console close releases active triggers cleanly.
-pub fn install_dualsense_triggers() {
-    #[cfg(windows)]
-    {
-        playstation::install_hook();
-        haptics::install();
-        install_console_ctrl_handler();
-    }
-}
-
-/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
-/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
-pub fn shutdown() {
-    #[cfg(windows)]
-    {
-        haptics::stop();
-        playstation::stop_rumble();
-        host::stop_xinput_rumble();
-    }
-}
-
-#[cfg(windows)]
-fn install_console_ctrl_handler() {
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(
-            handler: Option<unsafe extern "system" fn(u32) -> i32>,
-            add: i32,
-        ) -> i32;
-    }
-    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
-        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
-        if ctrl_type <= 2 {
-            shutdown();
-        }
-        0 // FALSE: continue to default handler after pads are released.
-    }
-    INSTALLED.call_once(|| {
-        // SAFETY: valid process-lifetime console control handler.
-        unsafe {
-            SetConsoleCtrlHandler(Some(on_ctrl), 1);
-        }
-    });
 }
 
 /// The documented errors.
@@ -161,16 +170,15 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// Bounded reading ring capacity per logical device and poll worker cadence.
+const READING_RING_CAP: usize = 32;
+const POLL_CADENCE: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+/// Legacy keyboard stand-in bindings when KB+M mode is disabled (`PEGASUS_CONTROLS=pad`).
+const LEGACY_KB_BUTTONS: [(u8, u32); 14] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
+    (0x0D, A),    // Return
     (0x08, B),    // Backspace
     (b'X', X),
     (b'Y', Y),
@@ -197,19 +205,21 @@ struct PadState {
     right_y: f32,
 }
 
-impl PadState {
-    /// Whether anything on the pad is pressed or held off its rest.
-    fn pressed(&self) -> bool {
-        self.buttons != 0
-            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
-                .iter()
-                .any(|v| v.abs() > 0.25)
-    }
+const ACTIVE_ANALOG_THRESHOLD: f32 = 0.25;
+
+/// Returns `true` when any digital button is held or any analog axis leaves deadzone rest.
+fn pad_has_input(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || pad.left_trigger.abs() > ACTIVE_ANALOG_THRESHOLD
+        || pad.right_trigger.abs() > ACTIVE_ANALOG_THRESHOLD
+        || pad.left_x.abs() > ACTIVE_ANALOG_THRESHOLD
+        || pad.left_y.abs() > ACTIVE_ANALOG_THRESHOLD
+        || pad.right_x.abs() > ACTIVE_ANALOG_THRESHOLD
+        || pad.right_y.abs() > ACTIVE_ANALOG_THRESHOLD
 }
 
-/// A pad of the host's (not the script, not the keyboard) has pressed
-/// something since the start.
-static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Latches `true` once any physical host gamepad reports active input.
+static HOST_PAD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct PadActivity([AtomicU64; PADS]);
 
@@ -219,7 +229,7 @@ impl PadActivity {
     }
 
     fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
+        if pad_has_input(pad) {
             self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
         }
     }
@@ -230,7 +240,10 @@ impl PadActivity {
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => !self
+                .0
+                .iter()
+                .any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -241,68 +254,73 @@ impl PadActivity {
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    ACTIVITY.maps_keys(
+        mouse::controls_mode(),
+        HOST_PAD_SEEN.load(Ordering::Relaxed),
+        now(),
+    )
 }
-/// Per host slot: the times the host's state for it changed (its packet
-/// number), since the last report.
-static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
-/// Per host slot: by how much its packet number rose, since the last
-/// report (above [`HOST_PACKETS`]: the host's state changed more than once
-/// between two polls).
-static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
-/// What a read of a host slot with a pad feeds besides its state, for
-/// either host source: the counts of its packet number ([`HOST_PACKETS`],
-/// [`HOST_PACKET_STEPS`]), a debug line per press and release, and
-/// [`HOST_PAD_USED`].
+/// Per-slot atomic packet counters drained periodically by `stats::emit_report`.
+static PACKET_CHANGE_COUNTS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+static PACKET_STEP_SUMS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+
+pub(super) fn take_host_packet_telemetry() -> ([u64; PADS], [u64; PADS], bool) {
+    let changes = std::array::from_fn(|i| PACKET_CHANGE_COUNTS[i].swap(0, Ordering::Relaxed));
+    let steps = std::array::from_fn(|i| PACKET_STEP_SUMS[i].swap(0, Ordering::Relaxed));
+    let seen = HOST_PAD_SEEN.load(Ordering::Relaxed);
+    (changes, steps, seen)
+}
+
+/// Tracks per-slot packet numbers, digital edge transitions, and activity
+/// signals for both SDL3 and XInput physical gamepad sources.
 #[derive(Default)]
-struct Packets {
-    /// The packet number last seen per slot.
-    packet: [Option<u32>; PADS],
-    /// Per slot, what was down when last read: XInput's button bits, and
-    /// above them the two triggers past half way.
-    down: [u32; PADS],
+pub(super) struct HostPacketTracker {
+    last_packet: [Option<u32>; PADS],
+    last_edges: [u32; PADS],
 }
 
-impl Packets {
-    /// A read of `slot`: its packet number (a count of the host state's
-    /// changes), what is down (in [`Packets::down`]'s layout), its state.
-    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
-        let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
-        if self.packet[slot] != Some(packet) {
-            self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+impl HostPacketTracker {
+    fn record_sample(&mut self, slot: usize, packet_num: u32, edge_bits: u32, pad: &PadState) {
+        let delta = match self.last_packet[slot] {
+            Some(prev) => packet_num.wrapping_sub(prev),
+            None => 0,
+        };
+        if self.last_packet[slot] != Some(packet_num) {
+            self.last_packet[slot] = Some(packet_num);
+            PACKET_CHANGE_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
+            PACKET_STEP_SUMS[slot].fetch_add(u64::from(delta), Ordering::Relaxed);
         }
-        // A line per press and release, with the log's own time: beside
-        // the kernel's time for the same event (`evtest` on the pad) it
-        // gives the delay below this read.
-        if down != self.down[slot] {
+
+        let prev_edges = self.last_edges[slot];
+        if edge_bits != prev_edges {
             tracing::debug!(
-                "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
-                 packet number up {steps}",
-                self.down[slot] & 0xffff,
-                down & 0xffff,
-                (self.down[slot] >> 16 & 1, self.down[slot] >> 17 & 1),
-                (down >> 16 & 1, down >> 17 & 1),
+                slot,
+                prev_buttons = format_args!("{:#06x}", prev_edges & 0xFFFF),
+                next_buttons = format_args!("{:#06x}", edge_bits & 0xFFFF),
+                prev_lt = (prev_edges >> 16) & 1,
+                prev_rt = (prev_edges >> 17) & 1,
+                next_lt = (edge_bits >> 16) & 1,
+                next_rt = (edge_bits >> 17) & 1,
+                packet_delta = delta,
+                "gamepad digital edge"
             );
-            self.down[slot] = down;
+            self.last_edges[slot] = edge_bits;
         }
+
         ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
+        if pad_has_input(pad) {
             if mouse::controls_mode() != mouse::ControlsMode::Mnk {
                 pegasus_game::prompts::hook::set_active_input(true, playstation_pad_present());
             }
-            if !HOST_PAD_USED.load(Ordering::Relaxed) {
-                HOST_PAD_USED.store(true, Ordering::Relaxed);
+            if !HOST_PAD_SEEN.swap(true, Ordering::Relaxed) {
                 tracing::debug!(slot, "input: first activity on a host pad");
             }
         }
     }
 
-    /// `slot` was found empty: the next pad there starts a count of its own.
-    fn gone(&mut self, slot: usize) {
-        if self.packet[slot].take().is_some() {
+    pub(super) fn mark_disconnected(&mut self, slot: usize) {
+        if self.last_packet[slot].take().is_some() {
             ACTIVITY.gone(slot);
         }
     }
@@ -320,57 +338,56 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
-/// The host's input.
+/// Host device provider abstraction implemented by SDL3, XInput, and scripted wrappers.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// What sets a pad's motor speeds on the host (slot; low frequency,
-    /// left; high frequency, right). Apart from the source: the host's call
-    /// can block, and must not hold up the readings.
-    fn rumbler(&self) -> Rumbler;
+    /// Produces a standalone callback invoked by the asynchronous rumble worker thread.
+    fn create_rumble_sink(&self) -> RumbleSink;
 }
 
-type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+type RumbleSink = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn synthesize_keyboard_pad(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
-    let on = |vk: u8| {
+    let key_axis = |vk: u8| -> f32 {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
             0.0
         }
     };
+    let buttons = LEGACY_KB_BUTTONS
+        .iter()
+        .filter(|&&(vk, _)| key_axis(vk) != 0.0)
+        .fold(0u32, |mask, &(_, bit)| mask | bit);
     PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        buttons,
+        left_trigger: key_axis(b'Z'),
+        right_trigger: key_axis(b'C'),
+        left_x: key_axis(b'D') - key_axis(b'A'),
+        left_y: key_axis(b'W') - key_axis(b'S'),
+        right_x: key_axis(b'L') - key_axis(b'J'),
+        right_y: key_axis(b'I') - key_axis(b'K'),
     }
 }
 
-/// A pad with the keyboard's stand-in state on top: its buttons added, and
-/// a trigger or stick the keys drive taking the keys' value while held.
-fn with_keys(pad: PadState, keys: &PadState) -> PadState {
-    let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+/// Overlays synthesized KB+M pad inputs onto a physical pad state: buttons are
+/// ORed and any non-zero synthesized stick or trigger takes priority while held.
+fn merge_keyboard_overlay(physical: PadState, overlay: &PadState) -> PadState {
+    let pick_axis = |base: f32, kbm: f32| if kbm != 0.0 { kbm } else { base };
     PadState {
-        buttons: pad.buttons | keys.buttons,
-        left_trigger: or(pad.left_trigger, keys.left_trigger),
-        right_trigger: or(pad.right_trigger, keys.right_trigger),
-        left_x: or(pad.left_x, keys.left_x),
-        left_y: or(pad.left_y, keys.left_y),
-        right_x: or(pad.right_x, keys.right_x),
-        right_y: or(pad.right_y, keys.right_y),
+        buttons: physical.buttons | overlay.buttons,
+        left_trigger: pick_axis(physical.left_trigger, overlay.left_trigger),
+        right_trigger: pick_axis(physical.right_trigger, overlay.right_trigger),
+        left_x: pick_axis(physical.left_x, overlay.left_x),
+        left_y: pick_axis(physical.left_y, overlay.left_y),
+        right_x: pick_axis(physical.right_x, overlay.right_x),
+        right_y: pick_axis(physical.right_y, overlay.right_y),
     }
 }
 
@@ -394,7 +411,8 @@ fn auto_a_down() -> bool {
     }
     static START: Mutex<Option<Instant>> = Mutex::new(None);
     let mut start = lock(&START);
-    if pegasus_gpu::pipeline::holding_input() {
+    let prewarming = pegasus_gpu::pipeline::input_held();
+    if prewarming {
         *start = None;
         return false;
     }
@@ -406,171 +424,236 @@ fn auto_a_down() -> bool {
 pub(crate) const SETTINGS_HOTKEY_VK: u8 = 0x70; // VK_F1
 pub(crate) const PERF_HUD_HOTKEY_VK: u8 = 0x71; // VK_F2
 
-/// The performance HUD key (`F2` toggles visibility, `Shift+F2` cycles
-/// `Simple -> Medium -> Extended` live and shows the HUD if hidden). The title
-/// is never given `F2`.
-fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+/// Intercepts `F2` (toggle Perf HUD) and `Shift+F2` (cycle HUD detail level)
+/// on rising edge and strips `F2` from keys delivered to the title.
+fn filter_perf_hotkey(mut held_keys: Vec<KeyState>) -> Vec<KeyState> {
+    use pegasus_gpu::overlay::perf;
+    use std::sync::atomic::AtomicBool;
     const VK_SHIFT: u8 = 0x10;
     const VK_LSHIFT: u8 = 0xA0;
     const VK_RSHIFT: u8 = 0xA1;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == PERF_HUD_HOTKEY_VK);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        let shift = keys
+    static F2_DOWN: AtomicBool = AtomicBool::new(false);
+
+    let is_down = held_keys
+        .iter()
+        .any(|k| k.virtual_key == PERF_HUD_HOTKEY_VK);
+    let was_down = F2_DOWN.swap(is_down, Ordering::Relaxed);
+    if is_down && !was_down {
+        let shift_held = held_keys
             .iter()
             .any(|k| matches!(k.virtual_key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT));
-        if shift {
-            pegasus_gpu::overlay::perf::cycle_style();
+        if shift_held {
+            perf::cycle_style();
         } else {
-            pegasus_gpu::overlay::perf::toggle();
+            perf::toggle_hud();
         }
     }
-    keys.retain(|k| k.virtual_key != PERF_HUD_HOTKEY_VK);
-    keys
+    held_keys.retain(|k| k.virtual_key != PERF_HUD_HOTKEY_VK);
+    held_keys
 }
 
-/// Diagnostics: F7 captures the next frame with its targets
-/// (`pegasus_gpu::capture::key`); F8, while the pass recorder is on
-/// (`pegasus_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
+/// Intercepts diagnostic hotkeys (`F7` frame capture, `F8` pass recorder toggle
+/// when enabled) and strips captured keys from title visibility.
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
-    static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, pegasus_gpu::passrec::on()];
-    for (i, key) in KEYS.into_iter().enumerate() {
-        if !taken[i] {
-            continue;
-        }
-        let held = keys.iter().any(|k| k.virtual_key == key);
-        if HELD[i].swap(held, Ordering::Relaxed) != held && held {
-            if i == 0 {
-                pegasus_gpu::capture::key();
-            } else {
-                pegasus_gpu::passrec::key();
-            }
+fn filter_diagnostic_hotkeys(mut held_keys: Vec<KeyState>) -> Vec<KeyState> {
+    use pegasus_gpu::{capture, passrec};
+    use std::sync::atomic::AtomicBool;
+    const VK_F7: u8 = 0x76;
+    const VK_F8: u8 = 0x77;
+    static F7_DOWN: AtomicBool = AtomicBool::new(false);
+    static F8_DOWN: AtomicBool = AtomicBool::new(false);
+
+    let f7_now = held_keys.iter().any(|k| k.virtual_key == VK_F7);
+    if f7_now && !F7_DOWN.swap(true, Ordering::Relaxed) {
+        capture::on_key();
+    } else if !f7_now {
+        F7_DOWN.store(false, Ordering::Relaxed);
+    }
+
+    let passrec_active = passrec::is_recording();
+    if passrec_active {
+        let f8_now = held_keys.iter().any(|k| k.virtual_key == VK_F8);
+        if f8_now && !F8_DOWN.swap(true, Ordering::Relaxed) {
+            passrec::on_key();
+        } else if !f8_now {
+            F8_DOWN.store(false, Ordering::Relaxed);
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
+
+    held_keys.retain(|k| k.virtual_key != VK_F7 && !(passrec_active && k.virtual_key == VK_F8));
+    held_keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. Returns `true` while the menu owns
-/// Extracts the settings-menu action bitmask, digital gamepad button bitmask
-/// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
-/// a single poll.
-fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
-    use crate::settings as menu;
-    // Virtual keys: F1, F5, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
-        (SETTINGS_HOTKEY_VK, menu::TOGGLE),
-        (0x74, menu::RESTART), // VK_F5
-        (0x26, menu::UP),
-        (0x28, menu::DOWN),
-        (0x25, menu::LEFT),
-        (0x27, menu::RIGHT),
-        (0x0D, menu::CONFIRM),
-        (0x1B, menu::BACK),
-        (0x09, menu::NEXT_PAGE),
-        (0x21, menu::PREV_PAGE),
-        (0x22, menu::NEXT_PAGE),
-    ];
-    const BUTTONS: [(u32, u32); 9] = [
-        (UP, menu::UP),
-        (DOWN, menu::DOWN),
-        (LEFT, menu::LEFT),
-        (RIGHT, menu::RIGHT),
-        (A, menu::CONFIRM),
-        (B, menu::BACK),
-        (Y, menu::RESTART),
-        (LEFT_SHOULDER, menu::PREV_PAGE),
-        (RIGHT_SHOULDER, menu::NEXT_PAGE),
-    ];
-    let mut held = KEYS
-        .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .fold(0, |all, (_, action)| all | action);
-    for pad in pads.iter().flatten() {
-        // Controller toggle for the F1 settings menu:
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
-            held |= menu::TOGGLE;
-        }
-        held |= BUTTONS
-            .iter()
-            .filter(|(bit, _)| pad.buttons & bit != 0)
-            .fold(0, |all, (_, action)| all | action);
-        // The left stick as a d-pad.
-        for (on, action) in [
-            (pad.left_y > 0.5, menu::UP),
-            (pad.left_y < -0.5, menu::DOWN),
-            (pad.left_x < -0.5, menu::LEFT),
-            (pad.left_x > 0.5, menu::RIGHT),
-        ] {
-            if on {
-                held |= action;
-            }
-        }
+/// Snapshot of settings-menu actions, digital gamepad buttons (ignoring analog
+/// stick/trigger drift), and active virtual keys for a single poll step.
+struct MenuPollSnapshot {
+    menu_mask: u32,
+    digital_buttons: u32,
+    held_vks: Vec<u8>,
+}
+
+fn vk_to_menu_action(vk: u8) -> u32 {
+    match vk {
+        SETTINGS_HOTKEY_VK => crate::settings::TOGGLE,
+        0x74 => crate::settings::RESTART, // VK_F5
+        0x26 => crate::settings::UP,
+        0x28 => crate::settings::DOWN,
+        0x25 => crate::settings::LEFT,
+        0x27 => crate::settings::RIGHT,
+        0x0D => crate::settings::CONFIRM,
+        0x1B => crate::settings::BACK,
+        0x09 | 0x22 => crate::settings::NEXT_PAGE, // Tab, PageDown
+        0x21 => crate::settings::PREV_PAGE,        // PageUp
+        _ => 0,
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
-    (held, pad_buttons, raw_vks)
 }
 
-/// input so the title gets pads at rest, no keys, and no mapped mouse buttons.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
-    use crate::settings as menu;
-    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
-    menu::input_with_state(held, pad_buttons, &raw_vks)
+fn pad_to_menu_actions(pad: &PadState) -> u32 {
+    const CHORD_VIEW_MENU: u32 = VIEW | MENU;
+    const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+    const STICK_NAV_THRESHOLD: f32 = 0.5;
+
+    let mut mask = 0u32;
+    if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
+        || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
+    {
+        mask |= crate::settings::TOGGLE;
+    }
+    if pad.buttons & UP != 0 || pad.left_y > STICK_NAV_THRESHOLD {
+        mask |= crate::settings::UP;
+    }
+    if pad.buttons & DOWN != 0 || pad.left_y < -STICK_NAV_THRESHOLD {
+        mask |= crate::settings::DOWN;
+    }
+    if pad.buttons & LEFT != 0 || pad.left_x < -STICK_NAV_THRESHOLD {
+        mask |= crate::settings::LEFT;
+    }
+    if pad.buttons & RIGHT != 0 || pad.left_x > STICK_NAV_THRESHOLD {
+        mask |= crate::settings::RIGHT;
+    }
+    if pad.buttons & A != 0 {
+        mask |= crate::settings::CONFIRM;
+    }
+    if pad.buttons & B != 0 {
+        mask |= crate::settings::BACK;
+    }
+    if pad.buttons & Y != 0 {
+        mask |= crate::settings::RESTART;
+    }
+    if pad.buttons & LEFT_SHOULDER != 0 {
+        mask |= crate::settings::PREV_PAGE;
+    }
+    if pad.buttons & RIGHT_SHOULDER != 0 {
+        mask |= crate::settings::NEXT_PAGE;
+    }
+    mask
+}
+
+fn extract_menu_poll(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> MenuPollSnapshot {
+    let mut menu_mask = 0u32;
+    let mut held_vks = Vec::with_capacity(keys.len());
+    for ks in keys {
+        held_vks.push(ks.virtual_key);
+        menu_mask |= vk_to_menu_action(ks.virtual_key);
+    }
+    let mut digital_buttons = 0u32;
+    for state in pads.iter().flatten() {
+        digital_buttons |= state.buttons;
+        menu_mask |= pad_to_menu_actions(state);
+    }
+    MenuPollSnapshot {
+        menu_mask,
+        digital_buttons,
+        held_vks,
+    }
+}
+
+/// Forwards poll inputs to the settings overlay; returns `true` while the overlay
+/// owns input so title pads, keys, and mapped mouse buttons stay neutral.
+fn poll_settings_menu(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    let snap = extract_menu_poll(pads, keys);
+    crate::settings::input_with_state(snap.menu_mask, snap.digital_buttons, &snap.held_vks)
 }
 
 #[cfg(test)]
 #[test]
-fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
-    use crate::settings as menu;
-    use std::time::{Duration, Instant};
+fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
+    // 0.35 with the chord drifting on one axis was the pre-rewrite input; 0.40
+    // on every axis is the rewrite's. Both sit above the 0.25 analog threshold.
+    for (drift, chord_on_one_axis) in [(0.35f32, true), (0.40, false)] {
+        let base = Instant::now();
+        let shortly = base + Duration::from_millis(20);
+        let make_drifting = |btn_mask: u32| PadState {
+            buttons: btn_mask,
+            left_x: drift,
+            right_y: -drift,
+            left_trigger: drift,
+            ..PadState::default()
+        };
 
-    let t0 = Instant::now();
-    let t1 = t0 + Duration::from_millis(20);
+        let close_with_drift = make_drifting(B);
+        assert!(pad_has_input(&close_with_drift));
+        let snap_close = extract_menu_poll(&[Some(close_with_drift), None, None, None], &[]);
+        assert_eq!(snap_close.menu_mask, crate::settings::BACK);
+        assert_eq!(snap_close.digital_buttons, B);
 
-    let drifting_close = PadState {
-        buttons: B,
-        left_x: 0.35,
-        right_y: -0.35,
-        left_trigger: 0.35,
-        ..Default::default()
-    };
-    assert!(drifting_close.pressed());
-    let (held_close, btns_close, vks_close) = menu_poll_state(&[Some(drifting_close), None, None, None], &[]);
-    assert_eq!((held_close, btns_close), (menu::BACK, B));
-    let sw = menu::Swallow::start(held_close, btns_close, &vks_close, t0);
-    assert!(sw.active(held_close, btns_close, &vks_close, t1));
+        let swallow = crate::settings::CloseHold::start(
+            snap_close.menu_mask,
+            snap_close.digital_buttons,
+            &snap_close.held_vks,
+            base,
+        );
+        assert!(swallow.active(
+            snap_close.menu_mask,
+            snap_close.digital_buttons,
+            &snap_close.held_vks,
+            shortly,
+        ));
 
-    let drifting_idle = PadState {
-        buttons: 0,
-        ..drifting_close
-    };
-    assert!(drifting_idle.pressed());
-    let (held_drift, btns_drift, vks_drift) = menu_poll_state(&[Some(drifting_idle), None, None, None], &[]);
-    assert_eq!((held_drift, btns_drift), (0, 0));
-    assert!(!sw.active(held_drift, btns_drift, &vks_drift, t1));
+        // Releasing B while analog stick drift remains must immediately end the swallow.
+        let drift_only = make_drifting(0);
+        assert!(pad_has_input(&drift_only));
+        let snap_drift = extract_menu_poll(&[Some(drift_only), None, None, None], &[]);
+        assert_eq!((snap_drift.menu_mask, snap_drift.digital_buttons), (0, 0));
+        assert!(!swallow.active(
+            snap_drift.menu_mask,
+            snap_drift.digital_buttons,
+            &snap_drift.held_vks,
+            shortly,
+        ));
 
-    let chord_close = PadState {
-        buttons: VIEW | MENU,
-        left_x: 0.35,
-        ..Default::default()
-    };
-    let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
-    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
-    let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
-    let at_1s = t0 + Duration::from_secs(1);
-    assert!(sw_chord.active(ch, cb, &cv, at_1s));
-    assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+        // Holding a controller toggle chord respects SWALLOW_MAX bound.
+        let chord_pad = if chord_on_one_axis {
+            PadState {
+                buttons: MENU | VIEW,
+                left_x: drift,
+                ..PadState::default()
+            }
+        } else {
+            make_drifting(VIEW | MENU)
+        };
+        let snap_chord = extract_menu_poll(&[Some(chord_pad), None, None, None], &[]);
+        assert_eq!(snap_chord.menu_mask, crate::settings::TOGGLE);
+        assert_eq!(snap_chord.digital_buttons, VIEW | MENU);
+        let chord_swallow = crate::settings::CloseHold::start(
+            snap_chord.menu_mask,
+            snap_chord.digital_buttons,
+            &snap_chord.held_vks,
+            base,
+        );
+        assert!(chord_swallow.active(
+            snap_chord.menu_mask,
+            snap_chord.digital_buttons,
+            &snap_chord.held_vks,
+            base + Duration::from_secs(1),
+        ));
+        assert!(!chord_swallow.active(
+            snap_chord.menu_mask,
+            snap_chord.digital_buttons,
+            &snap_chord.held_vks,
+            base + crate::settings::SWALLOW_MAX,
+        ));
+    }
 }
 
 #[repr(C)]
@@ -627,6 +710,19 @@ fn kind(index: usize) -> u32 {
     }
 }
 
+fn device_rumble_mask(index: usize) -> u32 {
+    if index >= PADS {
+        return 0;
+    }
+    // Expose low/high motors, plus impulse trigger bits whenever DualSense hooks
+    // remain enabled so hot-plugged Sony pads still receive trigger rumble data.
+    if playstation::trigger_hooks_wanted() {
+        0x0F
+    } else {
+        0x03
+    }
+}
+
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
@@ -637,14 +733,7 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus trigger motors when DualSense
-            // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
-            rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
-            } else {
-                0
-            },
+            rumble_motors: device_rumble_mask(index),
             ..Default::default()
         };
         Device {
@@ -771,18 +860,49 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+/// Lock-free mailbox holding the latest pending motor command per pad slot.
+struct RumbleMailbox([AtomicU64; PADS]);
+
+impl RumbleMailbox {
+    const PENDING_FLAG: u64 = 1 << 32;
+
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; PADS])
+    }
+
+    fn quantize(level: f32) -> u16 {
+        (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16
+    }
+
+    fn enqueue(&self, slot: usize, low: f32, high: f32) {
+        let low_u16 = Self::quantize(low);
+        let high_u16 = Self::quantize(high);
+        let packed = Self::PENDING_FLAG | (u64::from(low_u16) << 16) | u64::from(high_u16);
+        self.0[slot].store(packed, Ordering::Relaxed);
+    }
+
+    fn flush_into(&self, sink: &mut RumbleSink) {
+        for (slot, cell) in self.0.iter().enumerate() {
+            let word = cell.swap(0, Ordering::Relaxed);
+            if word & Self::PENDING_FLAG != 0 {
+                let low = ((word >> 16) & 0xFFFF) as u16;
+                let high = (word & 0xFFFF) as u16;
+                sink(slot, low, high);
+            }
+        }
+    }
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
-    /// Sets motor speeds on the host; taken by the rumble thread alone.
-    rumbler: Mutex<Rumbler>,
-    /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
-    rumble: [AtomicU64; PADS],
+    /// Dedicated motor output sink owned exclusively by the rumble worker thread.
+    rumble_sink: Mutex<RumbleSink>,
+    /// Latest queued motor levels per slot waiting to be flushed asynchronously.
+    rumble_queue: RumbleMailbox,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -813,8 +933,8 @@ impl Hub {
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
-            rumbler: Mutex::new(source.rumbler()),
-            rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_sink: Mutex::new(source.create_rumble_sink()),
+            rumble_queue: RumbleMailbox::new(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -839,36 +959,30 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        pegasus_gpu::on_every_report(stats::report);
-        pegasus_gpu::queue::on_present(stats::presented);
+        pegasus_gpu::on_every_report(stats::emit_report);
+        pegasus_gpu::queue::on_present(stats::on_present);
         hub.poll();
         std::thread::spawn(move || {
-            pegasus_tracy::thread_name("gameinput: poll");
-            super::placement::title_thread();
+            pegasus_tracy::thread_name("pegasus-gameinput-poll");
+            crate::modules::placement::pin_title_thread();
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(POLL_CADENCE);
                 hub.poll();
             }
         });
         std::thread::spawn(move || {
-            pegasus_tracy::thread_name("gameinput: rumble");
+            pegasus_tracy::thread_name("pegasus-gameinput-rumble");
             loop {
-                std::thread::sleep(POLL);
-                hub.rumble();
+                std::thread::sleep(POLL_CADENCE);
+                hub.flush_rumble();
             }
         });
         hub
     }
 
-    /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
-        for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
-            }
-        }
+    fn flush_rumble(&self) {
+        let mut sink = lock(&self.rumble_sink);
+        self.rumble_queue.flush_into(&mut sink);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -877,11 +991,11 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        stats::poll_begins();
-        let (pads, keys) = {
-            let asked = Instant::now();
+        stats::record_poll_start();
+        let (pads, raw_keys) = {
+            let lock_start = Instant::now();
             let mut source = lock(&self.source);
-            let wait = asked.elapsed();
+            let lock_wait = lock_start.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             if auto_a_down() {
                 let mut any = false;
@@ -890,7 +1004,10 @@ impl Hub {
                     any = true;
                 }
                 if !any {
-                    pads[0] = Some(PadState { buttons: A, ..Default::default() });
+                    pads[0] = Some(PadState {
+                        buttons: A,
+                        ..Default::default()
+                    });
                 }
             }
             // `PEGASUS_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
@@ -901,20 +1018,20 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
-            let typed = Instant::now();
-            let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            let kb_start = Instant::now();
+            let sampled_keys = source.keys();
+            stats::record_host_poll(lock_wait, kb_start.elapsed());
+            (pads, sampled_keys)
         };
         #[cfg(feature = "diagnostics")]
-        let keys = record_keys(keys);
-        let mut keys = perf_key(keys);
+        let raw_keys = filter_diagnostic_hotkeys(raw_keys);
+        let mut keys = filter_perf_hotkey(raw_keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || pegasus_gpu::pipeline::holding_input();
+        let blocked = poll_settings_menu(&pads, &keys) || pegasus_gpu::pipeline::input_held();
         keys.retain(|k| k.virtual_key != SETTINGS_HOTKEY_VK);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
-        stats::polled();
+        stats::mark_poll_complete();
         self.deliver(events);
     }
 
@@ -974,23 +1091,24 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if mapped {
+            synthesize_keyboard_pad(&keys)
+        } else {
+            PadState::default()
+        };
         if mapped
             && mouse::controls_mode() != mouse::ControlsMode::Pad
-            && (!keys.is_empty() || typed.pressed())
+            && (!keys.is_empty() || pad_has_input(&typed))
         {
             pegasus_game::prompts::hook::set_active_input(false, false);
         }
         let capture = mapped && mouse::mouse_captured();
         let fallback_pad = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback_pad]).enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
+            // Merge KB+M input across every active pad slot so virtual/phantom
+            // HID controllers (e.g. analog keyboards) never lock out keyboard play.
             let mapped_keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &mapped_keys));
+            let pad = pad.map(|p| merge_keyboard_overlay(p, &mapped_keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1014,11 +1132,11 @@ impl State {
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
             slot.sequence += 1;
-            if let Value::Pad(pad) = &value {
-                stats::changed(index, slot.sequence, now, pad);
+            if let Value::Pad(ref pad_state) = value {
+                stats::record_pad_transition(index, slot.sequence, now, pad_state);
             }
-            if slot.history.len() == HISTORY {
-                slot.history.pop_front();
+            if slot.history.len() >= READING_RING_CAP {
+                let _ = slot.history.pop_front();
             }
             slot.history.push_back(Ref::new(Reading {
                 vtable: &READING,
@@ -1030,7 +1148,11 @@ impl State {
             }));
         }
         if was != slot.connected {
-            tracing::debug!(device = index, connected = !was, "input device: connection changed");
+            tracing::debug!(
+                slot = index,
+                connected = slot.connected,
+                "gameinput: device status transition"
+            );
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
             } else {
@@ -1046,26 +1168,26 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
-fn host() -> Box<dyn Source> {
-    match sdl::start() {
-        Ok(sdl) => sdl,
-        Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            Box::new(host::Host::default())
+/// Selects the host gamepad backend: SDL3 when loadable, otherwise XInput + native Sony HID.
+fn select_host_source() -> Box<dyn Source> {
+    match sdl::try_start() {
+        Ok(source) => source,
+        Err(reason) => {
+            tracing::warn!(%reason, "host gamepads: SDL3 unavailable, falling back to XInput + native HID");
+            Box::new(host::XInputHost::default())
         }
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> =
+    LazyLock::new(|| Hub::start(script::attach(select_host_source())));
 
 type This = *const Object;
 type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
-    tracing::debug!("GameInputCreate: called");
+    tracing::debug!("gameinput: GameInputCreate invoked");
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1102,7 +1224,7 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
 }
 
 extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
-    tracing::warn!("input: QueryInterface not implemented");
+    tracing::warn!("gameinput: QueryInterface unsupported");
     fail(out, E_NOINTERFACE)
 }
 /// The input object and devices live as long as the process.
@@ -1111,7 +1233,7 @@ extern "system" fn add_ref(_: *const c_void) -> u32 {
 }
 
 extern "system" fn timestamp(_: This) -> u64 {
-    stats::timestamp();
+    stats::record_timestamp_query();
     now()
 }
 
@@ -1122,7 +1244,8 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
+    let dev_idx = hub.index(device);
+    stats::record_query(stats::QueryOp::Current, dev_idx);
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1136,7 +1259,7 @@ extern "system" fn current_reading(
             .filter_map(newest)
             .max_by_key(|r| r.timestamp)
     } else {
-        match hub.index(device) {
+        match dev_idx {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
             Some(i) => newest(i),
@@ -1144,33 +1267,45 @@ extern "system" fn current_reading(
     };
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
-        device = ?hub.index(device),
+        device = ?dev_idx,
         sequence = found.map(|r| r.sequence),
-        "input: current reading"
+        "gameinput: current reading served"
     );
-    counted(&state, hub.index(device), found, true);
+    record_reading_telemetry(&state, dev_idx, found, true);
     let seen = found.and_then(|r| match r.value {
         Value::Pad(p) => Some((hub.index(r.device)?, p)),
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen {
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+    {
         state.taps[slot].read(pad);
     }
     result
 }
 
-/// Counts what a reading call on `device` answers (`stats`).
-fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: bool) {
-    match found {
-        Some(r) if matches!(r.value, Value::Pad(_)) => {
-            // SAFETY: our readings name one of the hub's devices.
-            let index = unsafe { (*r.device).index };
-            let newest = state.slots[index].sequence;
-            stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
-        }
-        Some(_) => {}
-        None => stats::failed(device, false),
+fn record_reading_telemetry(
+    state: &State,
+    requested_device: Option<usize>,
+    delivered: Option<&Ref>,
+    is_current: bool,
+) {
+    let Some(reading) = delivered else {
+        stats::record_query_miss(requested_device, false);
+        return;
+    };
+    if matches!(reading.value, Value::Pad(_)) {
+        // SAFETY: Every Reading created by this hub points to a static Device inside `Hub::devices`.
+        let slot_idx = unsafe { (*reading.device).index };
+        let head_seq = state.slots[slot_idx].sequence;
+        stats::record_pad_delivery(
+            slot_idx,
+            reading.sequence,
+            reading.timestamp,
+            head_seq,
+            is_current,
+        );
     }
 }
 
@@ -1189,12 +1324,12 @@ fn relative(
     let hub = hub(this);
     // SAFETY: a reading we handed out and the title still holds.
     let reference = unsafe { &*reference };
-    let call = if forward {
-        stats::Call::Next
+    let op = if forward {
+        stats::QueryOp::Next
     } else {
-        stats::Call::Previous
+        stats::QueryOp::Previous
     };
-    stats::call(call, hub.index(reference.device));
+    stats::record_query(op, hub.index(reference.device));
     // shortcut: with no device given only the reference's device is walked,
     // not every device's readings in time order; the title walks
     // only keyboard readings (one device) and the current pad's previous one.
@@ -1206,11 +1341,12 @@ fn relative(
     }
     let state = hub.state();
     let history = &state.slots[index].history;
-    if history
-        .front()
-        .is_none_or(|oldest| reference.sequence < oldest.sequence)
-    {
-        stats::failed(Some(index), true);
+    let is_evicted = match history.front() {
+        Some(oldest) => reference.sequence < oldest.sequence,
+        None => true,
+    };
+    if is_evicted {
+        stats::record_query_miss(Some(index), true);
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -1226,7 +1362,7 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
-    counted(&state, Some(index), found, false);
+    record_reading_telemetry(&state, Some(index), found, false);
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -1255,15 +1391,16 @@ extern "system" fn temporal_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Temporal, hub.index(device));
-    let Some(index) = hub.index(device) else {
+    let dev_idx = hub.index(device);
+    stats::record_query(stats::QueryOp::Temporal, dev_idx);
+    let Some(index) = dev_idx else {
         return fail(out, E_INVALIDARG);
     };
     let state = hub.state();
     let history = &state.slots[index].history;
-    let found = history.iter().rev().find(|r| r.timestamp <= time);
-    counted(&state, Some(index), found, false);
-    hand(out, found)
+    let matched = history.iter().rev().find(|entry| entry.timestamp <= time);
+    record_reading_telemetry(&state, Some(index), matched, false);
+    hand(out, matched)
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1287,7 +1424,7 @@ extern "system" fn register_reading(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
-    tracing::warn!("input: reading callbacks are never called");
+    tracing::warn!("gameinput: RegisterReadingCallback stubbed (title polls)");
     token(out)
 }
 
@@ -1331,7 +1468,7 @@ extern "system" fn register_device(
             kind = format_args!("{kind:#x}"),
             enumeration,
             devices = found.len(),
-            "input: device callback registered"
+            "gameinput: registered device callback"
         );
         state.callbacks.push(registration);
         if enumeration == ASYNC_ENUMERATION {
@@ -1382,7 +1519,10 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
             return true;
         }
         state = match deadline {
-            None => hub.returned.wait(state).unwrap_or_else(PoisonError::into_inner),
+            None => hub
+                .returned
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner),
             Some(deadline) => {
                 let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
@@ -1396,11 +1536,11 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
 extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
-    tracing::warn!("input: dispatcher not implemented");
+    tracing::warn!("gameinput: CreateDispatcher unsupported");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
-    tracing::warn!("input: aggregate device not implemented");
+    tracing::warn!("gameinput: CreateAggregateDevice unsupported");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
@@ -1472,9 +1612,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+/// `IGameInputDevice::SetRumbleState` (vtable offset 0x50).
+/// Forwards impulse trigger intensities to DualSense adaptive-trigger hooks when
+/// active and posts low/high motor speeds into the non-blocking rumble mailbox.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1490,22 +1630,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    // The call returns at once, as the API's does: the levels are left for
-    // the rumble thread, which sets the newest on the host. The title calls
-    // this from its input update; the host's call can block, and under the
-    // source's lock it held up the readings as well.
-    let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
-    stats::rumble(asked.elapsed());
+    let submit_start = Instant::now();
+    device.hub().rumble_queue.enqueue(device.index, low, high);
+    stats::record_rumble_submit(submit_start.elapsed());
 }
 
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
-        "input device: method not implemented"
+        "gameinput: unsupported device vtable slot invoked"
     );
     E_NOTIMPL
 }
@@ -1664,28 +1797,70 @@ mod host {
 
     use super::*;
 
-    /// Asking XInput about an empty slot is slow (up to 67 ms),
-    /// so a thread of its own does it, this often
-    /// ([`empty_slots`]); the poll thread asks only about slots with a pad.
-    const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
-    /// Per host slot: a pad was there when it was last asked about.
-    static CONNECTED: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
-    /// A trigger pressed past this counts as down in the edge lines.
-    const TRIGGER_DOWN: u8 = 128;
+    use std::sync::Once;
+    use std::sync::atomic::AtomicU8;
 
-    /// Asks XInput about every slot that had no pad when last asked.
-    fn empty_slots() {
-        for (slot, connected) in CONNECTED.iter().enumerate() {
-            if connected.load(Ordering::Relaxed) {
+    /// Background probe cadence for vacant XInput slots (avoids ~67 ms empty-slot stalls on the 8 ms poll thread).
+    const VACANT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+    const TRIGGER_HALFWAY: u8 = 128;
+
+    /// Compact atomic bitmask tracking which of the four XInput slots are currently populated.
+    struct XInputSlotMask(AtomicU8);
+
+    impl XInputSlotMask {
+        const fn new() -> Self {
+            Self(AtomicU8::new(0))
+        }
+
+        fn is_attached(&self, slot: usize) -> bool {
+            (self.0.load(Ordering::Relaxed) & (1u8 << slot)) != 0
+        }
+
+        fn attach(&self, slot_idx: usize) {
+            self.0.fetch_or(1u8 << slot_idx, Ordering::Relaxed);
+        }
+
+        fn detach(&self, slot_idx: usize) {
+            self.0.fetch_and(!(1u8 << slot_idx), Ordering::Relaxed);
+        }
+
+        fn take_all(&self) -> u8 {
+            self.0.swap(0, Ordering::AcqRel)
+        }
+    }
+
+    static XINPUT_SLOTS: XInputSlotMask = XInputSlotMask::new();
+
+    fn probe_vacant_xinput_slots() {
+        for slot_idx in 0..PADS {
+            if XINPUT_SLOTS.is_attached(slot_idx) {
                 continue;
             }
             let mut state = XINPUT_STATE::default();
-            let asked = Instant::now();
-            // SAFETY: room for the state.
-            let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
-            stats::get_state(asked.elapsed(), false);
-            connected.store(found, Ordering::Relaxed);
+            let probe_start = Instant::now();
+            // SAFETY: `state` is a valid mutable XINPUT_STATE out buffer.
+            let present = unsafe { XInputGetState(slot_idx as u32, &mut state) == 0 };
+            stats::record_xinput_poll(probe_start.elapsed(), false);
+            if present {
+                XINPUT_SLOTS.attach(slot_idx);
+            }
         }
+    }
+
+    fn ensure_vacant_probe_worker() {
+        static PROBE_STARTED: Once = Once::new();
+        PROBE_STARTED.call_once(|| {
+            probe_vacant_xinput_slots();
+            let _ = std::thread::Builder::new()
+                .name("pegasus-xinput-probe".to_owned())
+                .spawn(|| {
+                    pegasus_tracy::thread_name("pegasus-gameinput-xinput-probe");
+                    loop {
+                        std::thread::sleep(VACANT_PROBE_INTERVAL);
+                        probe_vacant_xinput_slots();
+                    }
+                });
+        });
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -1722,9 +1897,15 @@ mod host {
         }
     }
 
-    /// Our button bits as XInput's.
-    pub(super) fn xinput_buttons(buttons: u32) -> u16 {
-        BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
+    /// Converts PegasusVI GameInput button bits into an XInput `wButtons` mask.
+    pub(super) fn to_xinput_buttons(pad_buttons: u32) -> u16 {
+        let mut mask = 0u16;
+        for &(xinput_bit, gi_bit) in &BUTTONS {
+            if pad_buttons & gi_bit != 0 {
+                mask |= xinput_bit;
+            }
+        }
+        mask
     }
 
     /// Native PlayStation HID pad IDs currently assigned to each slot.
@@ -1738,61 +1919,59 @@ mod host {
     }
 
     #[derive(Default)]
-    pub(super) struct Host {
-        packets: Packets,
+    pub(super) struct XInputHost {
+        tracker: HostPacketTracker,
         ps_cache: Vec<(u64, PadState)>,
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
-            // The slots are asked about once here, so that the first poll
-            // sees the pads there are, then by a thread of their own.
-            static EMPTY: std::sync::Once = std::sync::Once::new();
-            EMPTY.call_once(|| {
-                empty_slots();
-                std::thread::spawn(|| {
-                    pegasus_tracy::thread_name("gameinput: empty slots");
-                    loop {
-                        std::thread::sleep(EMPTY_SLOT_RECHECK);
-                        empty_slots();
-                    }
-                });
-            });
-            if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
-                    self.ps_cache.clear();
-                } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
-                }
+    impl XInputHost {
+        fn refresh_sony_cache(&mut self) {
+            if matches!(super::playstation::mode(), super::playstation::Mode::Off) {
+                self.ps_cache.truncate(0);
+            } else {
+                let cache = &mut self.ps_cache;
+                super::playstation::pads_into(cache);
             }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
+        }
+    }
+
+    impl Source for XInputHost {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            ensure_vacant_probe_worker();
+            if slot == 0 {
+                self.refresh_sony_cache();
+            }
+            if XINPUT_SLOTS.is_attached(slot) {
                 let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
-                if !failed {
+                let query_start = Instant::now();
+                // SAFETY: `state` is a valid mutable XINPUT_STATE buffer.
+                let ok = unsafe { XInputGetState(slot as u32, &mut state) == 0 };
+                stats::record_xinput_poll(query_start.elapsed(), ok);
+                if ok {
                     ps_slot(slot, u64::MAX);
-                    let down = u32::from(state.Gamepad.wButtons)
-                        | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                        | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
+                    let mut edge_bits = u32::from(state.Gamepad.wButtons);
+                    if state.Gamepad.bLeftTrigger >= TRIGGER_HALFWAY {
+                        edge_bits |= 1 << 16;
+                    }
+                    if state.Gamepad.bRightTrigger >= TRIGGER_HALFWAY {
+                        edge_bits |= 1 << 17;
+                    }
+                    let converted = convert(&state.Gamepad);
+                    self.tracker
+                        .record_sample(slot, state.dwPacketNumber, edge_bits, &converted);
+                    return Some(converted);
                 }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
-                self.packets.gone(slot);
+                XINPUT_SLOTS.detach(slot);
+                self.tracker.mark_disconnected(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
+            let empty_before = (0..slot).filter(|&i| !XINPUT_SLOTS.is_attached(i)).count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
-                if ps_pad.pressed() {
+                if pad_has_input(&ps_pad) {
                     pegasus_game::prompts::hook::set_active_input(true, true);
-                    HOST_PAD_USED.store(true, Ordering::Relaxed);
+                    HOST_PAD_SEEN.store(true, Ordering::Relaxed);
                 }
                 return Some(ps_pad);
             }
@@ -1801,54 +1980,64 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            keys()
+            poll_focused_keys()
         }
 
-        fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, low, high| {
-                let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+        fn create_rumble_sink(&self) -> RumbleSink {
+            Box::new(move |slot_idx, left_motor, right_motor| {
+                let ps_id = PS_SLOT_IDS[slot_idx].load(Ordering::Relaxed);
                 if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, low, high);
+                    super::playstation::rumble(ps_id, left_motor, right_motor);
                     return;
                 }
                 let speeds = XINPUT_VIBRATION {
-                    wLeftMotorSpeed: low,
-                    wRightMotorSpeed: high,
+                    wLeftMotorSpeed: left_motor,
+                    wRightMotorSpeed: right_motor,
                 };
-                let asked = Instant::now();
-                // SAFETY: a valid vibration; an empty slot just fails.
-                unsafe { XInputSetState(slot as u32, &speeds) };
-                stats::set_state(asked.elapsed());
+                let write_start = Instant::now();
+                // SAFETY: `speeds` is a valid vibration payload; vacant slots safely return ERROR_DEVICE_NOT_CONNECTED.
+                unsafe { XInputSetState(slot_idx as u32, &speeds) };
+                stats::record_xinput_rumble(write_start.elapsed());
             })
         }
     }
 
-    /// Stops motors on any connected XInput pad on exit (idempotent; no-op when
-    /// no XInput slot was marked connected).
-    pub(super) fn stop_xinput_rumble() {
-        let zero = XINPUT_VIBRATION {
+    /// Zeroes rumble motors across all XInput slots previously observed connected.
+    pub(super) fn silence_xinput_motors() {
+        let active_mask = XINPUT_SLOTS.take_all();
+        if active_mask == 0 {
+            return;
+        }
+        let silent = XINPUT_VIBRATION {
             wLeftMotorSpeed: 0,
             wRightMotorSpeed: 0,
         };
-        for (slot, connected) in CONNECTED.iter().enumerate() {
-            if connected.swap(false, Ordering::AcqRel) {
-                // SAFETY: plain struct; an empty slot just fails.
-                unsafe { XInputSetState(slot as u32, &zero) };
+        for slot_idx in 0..PADS {
+            if (active_mask & (1u8 << slot_idx)) != 0 {
+                // SAFETY: Zeroed XINPUT_VIBRATION buffer for valid slot index 0..4.
+                let _ = unsafe { XInputSetState(slot_idx as u32, &silent) };
             }
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
-    pub(super) fn keys() -> Vec<KeyState> {
+    /// Polls held keyboard virtual keys whenever our process owns the foreground window.
+    pub(super) fn poll_focused_keys() -> Vec<KeyState> {
         if !focused() {
             return Vec::new();
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        let mut active_vks = Vec::with_capacity(8);
+        for vk in 0x08u8..=0xFEu8 {
+            // Skip generic Shift/Ctrl/Alt aliases (0x10..=0x12); report distinct L/R modifiers.
+            if (0x10..=0x12).contains(&vk) {
+                continue;
+            }
+            // SAFETY: Win32 async key state query for valid VK code.
+            let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+            if state < 0 {
+                active_vks.push(vk);
+            }
+        }
+        encode_key_states(&active_vks)
     }
 
     #[cfg(test)]
@@ -1856,27 +2045,44 @@ mod host {
         use super::*;
 
         #[test]
-        fn key_states_preserve_order_and_virtual_keys() {
-            let keys = key_states([b'A', b'B', b'Z'].into_iter());
-
-            assert_eq!(
-                keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
-                [b'A', b'B', b'Z']
+        fn encode_key_states_retains_vk_sequence_and_zero_chars() {
+            let encoded = encode_key_states(&[b'A', b'B', b'Z']);
+            let vks: Vec<u8> = encoded.iter().map(|entry| entry.virtual_key).collect();
+            assert_eq!(vks, vec![b'A', b'B', b'Z']);
+            assert!(
+                encoded
+                    .iter()
+                    .all(|entry| entry.code_point == 0 && !entry.dead_key)
             );
-            assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+
+        #[test]
+        fn xinput_slot_mask_tracks_individual_slots_and_clears_atomically() {
+            let mask = XInputSlotMask::new();
+            assert!(!mask.is_attached(0));
+            mask.attach(0);
+            mask.attach(2);
+            assert!(mask.is_attached(0) && !mask.is_attached(1) && mask.is_attached(2));
+            mask.detach(0);
+            assert!(!mask.is_attached(0) && mask.is_attached(2));
+            assert_eq!(mask.take_all(), 1 << 2);
+            assert_eq!(mask.take_all(), 0);
         }
     }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
-        held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
-            ..Default::default()
-        })
-        .collect()
+    fn encode_key_states(vks: &[u8]) -> Vec<KeyState> {
+        vks.iter()
+            .map(|&vk| {
+                // SAFETY: Pure Win32 VK-to-extended-scancode mapping.
+                let scan_code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                KeyState {
+                    scan_code,
+                    code_point: 0,
+                    virtual_key: vk,
+                    dead_key: false,
+                }
+            })
+            .collect()
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1888,7 +2094,6 @@ mod host {
             process == GetCurrentProcessId()
         }
     }
-
 }
 
 /// `PEGASUS_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
@@ -1910,7 +2115,7 @@ mod menu_share {
     const MENU_BUTTONS: u32 = UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
 
     #[repr(C)]
-    struct Page {
+    struct TrainerSharedPage {
         magic: AtomicU32,
         version: AtomicU32,
         buttons: AtomicU32,
@@ -1918,21 +2123,30 @@ mod menu_share {
         heartbeat: AtomicU32,
     }
 
-    static PAGE: LazyLock<Option<&'static Page>> =
+    static PAGE: LazyLock<Option<&'static TrainerSharedPage>> =
         LazyLock::new(|| if super::super::trainer() { map() } else { None });
     static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 
     #[cfg(windows)]
-    fn map() -> Option<&'static Page> {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    fn map() -> Option<&'static TrainerSharedPage> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
         // SAFETY: a fresh committed page at a fixed address, or null if it is taken.
-        let at = unsafe { VirtualAlloc(ADDRESS as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let at = unsafe {
+            VirtualAlloc(
+                ADDRESS as *const _,
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
         if at as usize != ADDRESS {
             tracing::info!("trainer menu page not mapped (address taken)");
             return None;
         }
         // SAFETY: committed, zeroed, ours for the process' life; only atomics live there.
-        let page = unsafe { &*(at as *const Page) };
+        let page = unsafe { &*(at as *const TrainerSharedPage) };
         page.version.store(1, Ordering::Relaxed);
         page.magic.store(MAGIC, Ordering::Release);
         tracing::info!("trainer menu page mapped (PEGASUS_TRAINER=1)");
@@ -1940,7 +2154,7 @@ mod menu_share {
     }
 
     #[cfg(not(windows))]
-    fn map() -> Option<&'static Page> {
+    fn map() -> Option<&'static TrainerSharedPage> {
         None
     }
 
@@ -1957,7 +2171,10 @@ mod menu_share {
         if last.0 != beat || last.1.is_none() {
             *last = (beat, Some(now));
         }
-        if last.1.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)) {
+        if last
+            .1
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(1))
+        {
             return 0;
         }
         MENU_BUTTONS
@@ -1988,7 +2205,7 @@ mod auto_a_tests {
         assert_eq!(super::SETTINGS_HOTKEY_VK, 0x70);
         assert_eq!(super::PERF_HUD_HOTKEY_VK, 0x71);
         assert!(
-            super::FALLBACK_BUTTONS
+            super::LEGACY_KB_BUTTONS
                 .iter()
                 .all(|&(vk, _)| vk != super::SETTINGS_HOTKEY_VK && vk != super::PERF_HUD_HOTKEY_VK),
             "F1/F2 hotkeys must not conflict with fallback keyboard binds"
@@ -1996,36 +2213,106 @@ mod auto_a_tests {
 
         perf::set_shown(false);
         perf::set_style(OverlayStyle::Extended);
-        let _ = super::perf_key(Vec::new());
+        let _ = super::filter_perf_hotkey(Vec::new());
 
         // Shift+F2 shows HUD if hidden and cycles Extended -> Simple.
-        let out = super::perf_key(vec![key(0xA0), key(super::PERF_HUD_HOTKEY_VK), key(b'W')]);
-        assert!(out.iter().all(|k| k.virtual_key != super::PERF_HUD_HOTKEY_VK));
+        let out =
+            super::filter_perf_hotkey(vec![key(0xA0), key(super::PERF_HUD_HOTKEY_VK), key(b'W')]);
+        assert!(
+            out.iter()
+                .all(|k| k.virtual_key != super::PERF_HUD_HOTKEY_VK)
+        );
         assert!(out.iter().any(|k| k.virtual_key == b'W'));
         assert!(perf::is_shown());
         assert_eq!(perf::style(), OverlayStyle::Simple);
 
         // Release and Shift+F2 again -> Medium -> Extended.
-        let _ = super::perf_key(Vec::new());
-        let _ = super::perf_key(vec![key(0x10), key(super::PERF_HUD_HOTKEY_VK)]);
+        let _ = super::filter_perf_hotkey(Vec::new());
+        let _ = super::filter_perf_hotkey(vec![key(0x10), key(super::PERF_HUD_HOTKEY_VK)]);
         assert_eq!(perf::style(), OverlayStyle::Medium);
-        let _ = super::perf_key(Vec::new());
-        let _ = super::perf_key(vec![key(0xA1), key(super::PERF_HUD_HOTKEY_VK)]);
+        let _ = super::filter_perf_hotkey(Vec::new());
+        let _ = super::filter_perf_hotkey(vec![key(0xA1), key(super::PERF_HUD_HOTKEY_VK)]);
         assert_eq!(perf::style(), OverlayStyle::Extended);
 
         // Plain F2 hides HUD cleanly.
-        let _ = super::perf_key(Vec::new());
-        let _ = super::perf_key(vec![key(super::PERF_HUD_HOTKEY_VK)]);
+        let _ = super::filter_perf_hotkey(Vec::new());
+        let _ = super::filter_perf_hotkey(vec![key(super::PERF_HUD_HOTKEY_VK)]);
         assert!(!perf::is_shown());
-        let _ = super::perf_key(Vec::new());
+        let _ = super::filter_perf_hotkey(Vec::new());
+    }
+
+    #[test]
+    fn rumble_mailbox_packs_latest_command_and_clears_on_flush() {
+        let mailbox = super::RumbleMailbox::new();
+        mailbox.enqueue(1, 0.5, 1.0);
+        mailbox.enqueue(1, 0.0, 0.25);
+        mailbox.enqueue(3, 1.5, -0.5);
+
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec_clone = std::sync::Arc::clone(&received);
+        let mut sink: super::RumbleSink = Box::new(move |slot, low, high| {
+            rec_clone.lock().unwrap().push((slot, low, high));
+        });
+        mailbox.flush_into(&mut sink);
+        drop(sink);
+        let snap = received.lock().unwrap();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].0, 1);
+        assert_eq!(snap[0].1, 0);
+        assert!(snap[0].2 > 16_000 && snap[0].2 < 17_000);
+        assert_eq!(snap[1], (3, u16::MAX, 0));
+
+        // Second flush without new writes must be a no-op.
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = std::sync::Arc::clone(&called);
+        let mut empty_sink: super::RumbleSink = Box::new(move |_, _, _| {
+            called_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        mailbox.flush_into(&mut empty_sink);
+        drop(empty_sink);
+        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn merge_keyboard_overlay_preserves_physical_axes_when_kbm_rests() {
+        let physical = super::PadState {
+            buttons: super::B,
+            left_x: 0.6,
+            left_y: -0.2,
+            right_trigger: 0.4,
+            ..Default::default()
+        };
+        let overlay = super::PadState {
+            buttons: super::A,
+            left_x: -0.9,
+            ..Default::default()
+        };
+        let merged = super::merge_keyboard_overlay(physical, &overlay);
+        assert_eq!(merged.buttons, super::A | super::B);
+        assert_eq!(merged.left_x, -0.9);
+        assert_eq!(merged.left_y, -0.2);
+        assert_eq!(merged.right_trigger, 0.4);
     }
 
     #[test]
     fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-        use super::{A, PadActivity, PadState, mouse::ControlsMode::{Auto, Mnk, Pad}};
+        use super::{
+            A, PadActivity, PadState,
+            mouse::ControlsMode::{Auto, Mnk, Pad},
+        };
         let activity = PadActivity::new();
-        let pressed = PadState { buttons: A, ..Default::default() };
-        activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+        let pressed = PadState {
+            buttons: A,
+            ..Default::default()
+        };
+        activity.observe(
+            0,
+            &PadState {
+                left_x: 0.1,
+                ..Default::default()
+            },
+            10,
+        );
         assert!(activity.maps_keys(Auto, false, 10));
         activity.observe(0, &pressed, 100);
         assert!(!activity.maps_keys(Auto, true, 101));

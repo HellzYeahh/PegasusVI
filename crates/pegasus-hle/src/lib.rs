@@ -32,44 +32,23 @@ mod host;
 pub mod mapmouse;
 pub mod modules;
 pub mod mousehook;
+pub mod rainrange; // rain heightmap snapshot latch
 mod registry;
-pub mod rainrange;
 pub mod runtime;
-pub mod settings;
+pub mod settings; // host runtime settings & F1 menu
 pub mod vehicle;
 
-pub use host::HostPolicy;
-pub use registry::{HleExport, HleModule, registry};
-pub use pegasus_gpu::bvh;
-pub use pegasus_gpu::cardmem;
-pub use pegasus_gpu::cardzones;
-pub use pegasus_gpu::dlss;
-pub use pegasus_gpu::dlssfg;
-pub use pegasus_gpu::ffx;
-pub use pegasus_gpu::frame;
-pub use pegasus_gpu::fsr;
-pub use pegasus_gpu::sharpen;
-pub use pegasus_gpu::console;
-pub use pegasus_gpu::copyback;
-pub use pegasus_gpu::descriptor::translate_as_host;
-pub use pegasus_gpu::reflex;
-pub use modules::xmem::alias_pool_pages;
-pub use pegasus_gpu::title_wc_heap;
-pub use pegasus_gpu::wcdemand;
-pub use pegasus_gpu::descriptor::view_slot_freed;
-pub use pegasus_gpu::descriptor::view_slot_freeing;
-pub use pegasus_gpu::heapfeed;
-pub use pegasus_gpu::mips;
-pub use pegasus_gpu::slotfree;
+pub use crate::host::HostPolicy;
+pub use crate::modules::xmem::alias_pool_pages;
+pub use crate::registry::{HleExport, HleModule, registry};
 #[cfg(feature = "diagnostics")]
 pub use pegasus_gpu::tableslots;
-pub use pegasus_gpu::rootsize;
-pub use pegasus_gpu::pager;
-pub use pegasus_gpu::pieces;
-pub use pegasus_gpu::streamed;
-pub use pegasus_gpu::tablefill;
-pub use pegasus_gpu::texevents;
-pub use pegasus_gpu::wcheap;
+pub use pegasus_gpu::{
+    bvh, cardmem, cardzones, console, copyback,
+    descriptor::{translate_as_host, view_slot_freed, view_slot_freeing},
+    dlss, dlssfg, ffx, frame, fsr, heapfeed, mips, note_title_wc_allocator, pager, pieces, reflex,
+    rootsize, sharpen, slotfree, streamed, tablefill, texevents, wcdemand, wcheap,
+};
 
 use pegasus_loader::{ImportResolver, Provenance, Resolution};
 use pegasus_pe::ImportSymbol;

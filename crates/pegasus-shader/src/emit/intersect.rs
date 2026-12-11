@@ -2,9 +2,9 @@
 //! `image_bvh64_intersect_ray`, as inline DXIL: the host has no instruction
 //! that tests one ray against one node of the title's own structures.
 //!
-//! [`crate::bvh`] says what the instruction computes. The code made here
-//! does its float operations in a fixed order (DXIL float operations carry
-//! no fast-math flags, so the host may not reorder or fuse them).
+//! Node encodings and return layouts are documented in [`crate::bvh`]. All
+//! floating-point arithmetic is emitted in strict IEEE order without DXIL
+//! fast-math flags so host drivers preserve deterministic hit classification.
 //!
 //! The title's nodes are in title memory, named by address: they are read
 //! through the host's copies of title memory ([`Lower::memory`]), one look
@@ -32,9 +32,9 @@ use crate::resource::BvhNodes;
 enum NodeAt {
     /// At this byte of a raw buffer of the host.
     Buffer { handle: V, byte: V },
-    /// In title memory: the raw view of the host copy holding the node's
-    /// first 64 bytes and the node's byte in it ([`Lower::memory`]),
-    /// and the node's address, for the second half of a 128-byte node.
+    /// Resides in title virtual memory: raw view handle and byte offset for the
+    /// initial 64-byte slice resolved via [`Lower::memory`], alongside the 64-bit
+    /// base address needed when fetching the upper half of a 128-byte box node.
     Memory { handle: V, byte: V, low: V, high: V },
 }
 
@@ -134,14 +134,17 @@ impl<'a> Lower<'a> {
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                // Plus the bytes the host's raw view begins early by, as
-                // every raw read through a view from a table or the heap
-                // (`shader.rs` `SLOT_SHIFTS`).
-                let byte = match self.view_shift(src)? {
-                    Some(shift) => self.shifted(byte, shift),
-                    None => byte,
+                // Compensate for any descriptor base offset applied when creating
+                // the host raw buffer view (`SLOT_SHIFTS` in `shader.rs`).
+                let shifted_byte = if let Some(bias) = self.raw_view_bias(src)? {
+                    self.shifted(byte, bias)
+                } else {
+                    byte
                 };
-                NodeAt::Buffer { handle, byte }
+                NodeAt::Buffer {
+                    handle,
+                    byte: shifted_byte,
+                }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
@@ -158,10 +161,10 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.memory(low, high, guard);
+                let (mem_handle, mem_byte) = self.memory(low, high, guard);
                 NodeAt::Memory {
-                    handle,
-                    byte,
+                    handle: mem_handle,
+                    byte: mem_byte,
                     low,
                     high,
                 }
@@ -216,10 +219,9 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// `count` dwords of the node from its byte `base` + `offset` (`base`
-    /// computed, `offset` fixed; none of the node's bytes past 127), read
-    /// four at a time. Bytes from 64 on end in another block
-    /// ([`Lower::memory`]): `self.cur` is where they are.
+    /// Loads `count` dwords starting at `base + offset` in up to 4-dword raw loads.
+    /// Reads crossing byte 64 perform a separate [`Lower::memory`] lookup that may
+    /// advance `self.cur` to a successor basic block.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         // The second half of a 128-byte node may lie in the next 64 KiB
@@ -235,9 +237,10 @@ impl<'a> Lower<'a> {
                 NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
                     let (low, high) = self.address_plus(low, high, 64);
                     // Every lane in this block runs the instruction.
-                    let (handle, byte) = self.memory(low, high, None);
-                    let k64 = self.s.m.i32(64);
-                    (handle, self.s.m.bin(self.cur, Bin::Sub, byte, k64))
+                    let (hi_handle, hi_byte) = self.memory(low, high, None);
+                    let sub64 = self.s.m.i32(64);
+                    let cur_blk = self.cur;
+                    (hi_handle, self.s.m.bin(cur_blk, Bin::Sub, hi_byte, sub64))
                 }),
             };
             let c = self.cur;
@@ -263,9 +266,8 @@ impl<'a> Lower<'a> {
         out
     }
 
-    /// The node's title address: the descriptor's
-    /// base (dword 0 and the low byte of dword 1, in 256-byte units) plus
-    /// `(pointer >> 3) << 6`.
+    /// Computes the 64-bit node address from the descriptor's 256-byte-aligned
+    /// base (dword 0 plus the low byte of dword 1) and `(pointer >> 3) << 6`.
     fn bvh_address(&mut self, word0: V, word1: V, pointer: V, pointer_high: Option<V>) -> (V, V) {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -283,11 +285,9 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
-    /// The box test: four result dwords, the child pointers of the boxes the
-    /// ray enters before its extent ([`bvh::NONE`] for the others), nearest
-    /// entry first when `sort`, in child order otherwise; a box whose
-    /// minimum x is NaN is switched off. Starts in the current block and
-    /// leaves `self.cur` at the block it ends in.
+    /// Evaluates a 4-child BVH box node, returning child pointers for hit boxes
+    /// (sorted nearest-first when `sort` is set) and [`bvh::NONE`] for misses or
+    /// boxes disabled by a NaN minimum X. Updates `self.cur` to the merge block.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let children = self.bvh_node_words(at, None, 0, 4);
         let head = self.cur;
@@ -303,45 +303,49 @@ impl<'a> Lower<'a> {
         let k16 = self.s.m.i32(16);
         let words = self.bvh_node_words(at, None, 16, 24);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        // The second half's look ends in a block of its own.
+        // A second-half memory lookup may split `wide_block` into a later block.
         let wide_end = self.cur;
         self.s.m.terminate(wide_end, Term::Br(join));
-        // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
-        // of a dword first.
+        // 16-bit floats: 24 packed halves across 12 dwords starting at byte 16.
         self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
-        let half_block = self.cur;
+        let packed_words = self.bvh_node_words(at, None, 16, 12);
+        let half_end = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
-        for n in 0..24 {
-            let mut h = words[n / 2];
-            if n % 2 == 1 {
-                h = self.s.m.bin(half_block, Bin::LShr, h, k16);
-            }
-            // The conversion reads the low 16 bits.
-            halves.push(self.s.op(
-                half_block,
+        for &word in &packed_words {
+            let lo_f = self.s.op(
+                half_end,
                 "legacyF16ToF32",
                 Attr::ReadNone,
                 f32t,
                 131,
-                &[h],
-            ));
+                &[word],
+            );
+            let hi_bits = self.s.m.bin(half_end, Bin::LShr, word, k16);
+            let hi_f = self.s.op(
+                half_end,
+                "legacyF16ToF32",
+                Attr::ReadNone,
+                f32t,
+                131,
+                &[hi_bits],
+            );
+            halves.push(lo_f);
+            halves.push(hi_f);
         }
-        self.s.m.terminate(half_block, Term::Br(join));
+        self.s.m.terminate(half_end, Term::Br(join));
         self.cur = join;
         let mut coords = Vec::with_capacity(24);
-        for n in 0..24 {
+        for (&wide_v, &half_v) in floats.iter().zip(&halves) {
             let phi = self.s.m.phi(join, f32t);
             self.s
                 .m
-                .set_phi(phi, vec![(floats[n], wide_end), (halves[n], half_block)]);
+                .set_phi(phi, vec![(wide_v, wide_end), (half_v, half_end)]);
             coords.push(phi);
         }
-        // The inverse direction held finite: an infinite inverse (a
-        // direction component of 0) would turn an origin exactly on a box's
-        // face into a NaN. (Maximum then minimum: a NaN becomes the lower
-        // bound, where a clamp would keep it.)
+        // Clamp inverse ray direction to finite bounds so zero-direction components
+        // do not generate 0 * inf = NaN when the origin sits on a box face.
+        // Applying max-then-min also folds any input NaN to the finite lower bound.
         let (most, least) = (
             self.s.m.f32(f32::MAX.to_bits()),
             self.s.m.f32((-f32::MAX).to_bits()),
@@ -399,13 +403,9 @@ impl<'a> Lower<'a> {
         ids
     }
 
-    /// The triangle test: four result dwords, made in the current block: the
-    /// hit distance's numerator, the denominator, and the numerators of the
-    /// weights I and J; [`bvh::MISS`] otherwise. Watertight: the vertices
-    /// are sheared so the ray runs along its largest axis, and the signs of
-    /// the three edge functions decide, so a ray between two triangles that
-    /// share an edge cannot miss both. Any NaN misses, and so does a
-    /// triangle seen edge-on.
+    /// Emits a watertight Woop-Benthin-Wald ray-triangle intersection test in the
+    /// current block, producing `(t_num, det, u_num, v_num)` on hit or [`bvh::MISS`]
+    /// on miss, NaN input, or degenerate edge-on incidence.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);

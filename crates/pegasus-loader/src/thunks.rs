@@ -48,12 +48,20 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
             if previous == 0 {
-                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called, returning 0");
+                tracing::warn!(
+                    module = %site.dll,
+                    export = %site.symbol,
+                    "unresolved import called; returning 0"
+                );
             }
             0
         }
         UnimplementedPolicy::Trap => {
-            tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called");
+            tracing::error!(
+                module = %site.dll,
+                export = %site.symbol,
+                "unresolved import called under trap policy"
+            );
             // Into the crash log too: `abort` ends the process without
             // running the handlers that write it.
             let (dll, symbol) = (&site.dll, &site.symbol);

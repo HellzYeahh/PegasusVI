@@ -52,7 +52,8 @@ fn folder() -> Option<String> {
     if storage.as_os_str().is_empty() {
         return None;
     }
-    super::files::mount(&storage).map(|letter| format!("{letter}:\\"))
+    let drive = super::files::mount(&storage)?;
+    Some(format!("{drive}:\\"))
 }
 
 extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {

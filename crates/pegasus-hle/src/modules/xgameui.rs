@@ -41,7 +41,7 @@ extern "system" fn profile_card_async(
     _user: *const c_void,
     xuid: u64,
 ) -> HRESULT {
-    tracing::debug!(xuid, "profile card: nothing to show");
+    tracing::debug!(xuid, "xgameui profile card skipped offline");
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -60,18 +60,20 @@ extern "system" fn text_entry_async(
     _scope: u32,
     max_length: u32,
 ) -> HRESULT {
-    let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
-    tracing::debug!(title, description, max_length, "text entry: asked");
+    let [title, description, default] =
+        [title, description, default].map(|t| text(t).unwrap_or_default());
+    tracing::debug!(title, description, max_length, "xgameui text entry opened");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        match dialog::ask(&title, &description, &default, max_length) {
+        let entered = dialog::ask(&title, &description, &default, max_length);
+        match entered {
             Some(typed) => {
-                tracing::debug!(length = typed.chars().count(), "text entry: done");
+                tracing::debug!(chars = typed.chars().count(), "xgameui text entry accepted");
                 let mut bytes = limit(&typed, max_length).into_bytes();
                 bytes.push(0);
                 Ok(bytes)
             }
             None => {
-                tracing::debug!("text entry: cancelled");
+                tracing::debug!("xgameui text entry cancelled");
                 Err(E_ABORT)
             }
         }
@@ -129,7 +131,7 @@ mod dialog {
 
     /// The description, an edit box with the default text, OK and Cancel,
     /// from an in-memory template (dialog units, the system font); Enter
-    /// accepts, Esc cancels; `None` if dismissed.
+    /// Enter confirms input, Escape cancels; returns `None` when closed without confirmation.
     pub(super) fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
         let mut t: Vec<u16> = Vec::new();
         fn dword(t: &mut Vec<u16>, v: u32) {
@@ -164,7 +166,13 @@ mod dialog {
         let ok = wm::BS_DEFPUSHBUTTON as u32 | tab;
         item(ok, [129, 40, 50, 14], wm::IDOK as u16, button, "OK");
         let cancel = wm::BS_PUSHBUTTON as u32 | tab;
-        item(cancel, [183, 40, 50, 14], wm::IDCANCEL as u16, button, "Cancel");
+        item(
+            cancel,
+            [183, 40, 50, 14],
+            wm::IDCANCEL as u16,
+            button,
+            "Cancel",
+        );
         // The template must start on a DWORD.
         let template: Vec<u32> = t
             .chunks(2)
@@ -185,7 +193,12 @@ mod dialog {
         entry.typed
     }
 
-    extern "system" fn procedure(dialog: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    extern "system" fn procedure(
+        dialog: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
         // SAFETY: our dialog; its user data is the `Entry` from `ask`,
         // stored at WM_INITDIALOG.
         unsafe {
@@ -200,12 +213,16 @@ mod dialog {
                     0 // focus set here
                 }
                 wm::WM_COMMAND => {
-                    let entry = &mut *(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA) as *mut Entry);
+                    let stored = wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA) as *mut Entry;
+                    let entry = &mut *stored;
                     match (wparam & 0xffff) as i32 {
                         wm::IDOK => {
-                            let mut buffer = vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
-                            let n = wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
-                            entry.typed = Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
+                            let mut buffer =
+                                vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
+                            let n =
+                                wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
+                            entry.typed =
+                                Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
                             wm::EndDialog(dialog, 1);
                         }
                         wm::IDCANCEL => {

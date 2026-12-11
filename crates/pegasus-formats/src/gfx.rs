@@ -6,7 +6,7 @@
 //! does not interpret scripts, fonts, bitmaps or placement matrices.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops;
 
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
@@ -81,7 +81,7 @@ impl<P: Copy> Edge<P> {
 }
 
 /// One closed outline, in points of some kind `P` (twips for a shape).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contour<P = Point> {
     pub start: P,
     pub edges: Vec<Edge<P>>,
@@ -114,10 +114,10 @@ impl<P: Copy> Contour<P> {
 
 /// The body of a `DefineShape3` tag, made by [`shape`]. It carries the id
 /// of the shape it defines.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShapeBody {
     id: u16,
-    bytes: Vec<u8>,
+    encoded: Vec<u8>,
 }
 
 /// What one placement tag does at its depth.
@@ -151,18 +151,18 @@ pub struct Placement {
 }
 
 /// A sprite and its own timeline.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sprite {
     pub id: u16,
     pub placements: Vec<Placement>,
 }
 
 /// One tag of a tag stream: its code, where its header starts and its body.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Tag {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwfTag {
     code: u16,
     start: usize,
-    body: Range<usize>,
+    body: ops::Range<usize>,
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -175,7 +175,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
 /// `None` when a tag runs past the range.
-fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+fn tags(bytes: &[u8], range: ops::Range<usize>) -> Option<Vec<SwfTag>> {
     let mut found = Vec::new();
     let mut at = range.start;
     while at < range.end {
@@ -189,7 +189,7 @@ fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
             short => (at.checked_add(2)?, usize::from(short)),
         };
         let end = body.checked_add(len).filter(|&end| end <= range.end)?;
-        found.push(Tag {
+        found.push(SwfTag {
             code,
             start: at,
             body: body..end,
@@ -204,7 +204,7 @@ fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
 
 /// The placements among `tags` of `bytes`, frame by frame. `None` when a
 /// placement's body is too short for its fields.
-fn placements(bytes: &[u8], tags: &[Tag]) -> Option<Vec<Placement>> {
+fn placements(bytes: &[u8], tags: &[SwfTag]) -> Option<Vec<Placement>> {
     let mut found = Vec::new();
     let mut frame = 0u16;
     for tag in tags {
@@ -245,7 +245,7 @@ fn placements(bytes: &[u8], tags: &[Tag]) -> Option<Vec<Placement>> {
 }
 
 /// Whether `header` starts an uncompressed movie `len` bytes long.
-#[must_use]
+#[must_use = "checks whether bytes begin with a valid GFX header"]
 pub fn names_movie(header: &[u8; HEADER_BYTES], len: usize) -> bool {
     let [b'G', b'F', b'X', _, length @ ..] = *header else {
         return false;
@@ -255,10 +255,10 @@ pub fn names_movie(header: &[u8; HEADER_BYTES], len: usize) -> bool {
 
 /// An uncompressed movie with its top-level tags listed.
 pub struct Movie<'a> {
-    bytes: &'a [u8],
+    raw: &'a [u8],
     /// Where the first tag starts, after the header.
     first: usize,
-    tags: Vec<Tag>,
+    tags: Vec<SwfTag>,
     /// How many `DefineShape3` tags define each shape id.
     shape_counts: HashMap<u16, usize>,
 }
@@ -267,7 +267,7 @@ impl<'a> Movie<'a> {
     /// Lists the tags of `bytes`. `None` when they are not an uncompressed
     /// movie, the length in the header is not theirs, or a tag runs past
     /// the end.
-    #[must_use]
+    #[must_use = "returns the parsed movie if valid"]
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
         if !names_movie(bytes.first_chunk()?, bytes.len()) {
             return None;
@@ -283,7 +283,7 @@ impl<'a> Movie<'a> {
             *shape_counts.entry(id).or_insert(0) += 1;
         }
         Some(Self {
-            bytes,
+            raw: bytes,
             first,
             tags,
             shape_counts,
@@ -291,22 +291,22 @@ impl<'a> Movie<'a> {
     }
 
     fn bodies(&self, code: u16) -> impl Iterator<Item = &'a [u8]> {
-        let bytes = self.bytes;
+        let raw = self.raw;
         self.tags
             .iter()
             .filter(move |tag| tag.code == code)
-            .filter_map(move |tag| bytes.get(tag.body.clone()))
+            .filter_map(move |tag| raw.get(tag.body.clone()))
     }
 
     /// How many `DefineShape3` tags define each shape id.
-    #[must_use]
+    #[must_use = "returns the shape definition frequency map"]
     pub fn shape_counts(&self) -> &HashMap<u16, usize> {
         &self.shape_counts
     }
 
     /// The bounds and the first fill of the shape `id`, when one
     /// `DefineShape3` defines it and its fields can be read.
-    #[must_use]
+    #[must_use = "returns the shape's bounds and primary fill"]
     pub fn shape_look(&self, id: u16) -> Option<ShapeLook> {
         if self.shape_counts.get(&id) != Some(&1) {
             return None;
@@ -319,7 +319,7 @@ impl<'a> Movie<'a> {
 
     /// Whether the movie defines buttons, whose records place characters
     /// this module does not read.
-    #[must_use]
+    #[must_use = "reports whether button tags are present"]
     pub fn defines_buttons(&self) -> bool {
         self.tags
             .iter()
@@ -328,15 +328,15 @@ impl<'a> Movie<'a> {
 
     /// The placements of the movie's own timeline. `None` when one is too
     /// short for its fields.
-    #[must_use]
+    #[must_use = "returns the parsed timeline placements"]
     pub fn timeline(&self) -> Option<Vec<Placement>> {
-        placements(self.bytes, &self.tags)
+        placements(self.raw, &self.tags)
     }
 
     /// The movie's sprites: an id, a frame count, then tags of their own.
     /// `None` when a sprite's tags run past its body or a placement is too
     /// short.
-    #[must_use]
+    #[must_use = "returns parsed sprites"]
     pub fn sprites(&self) -> Option<Vec<Sprite>> {
         self.bodies(DEFINE_SPRITE)
             .map(|body| {
@@ -352,7 +352,7 @@ impl<'a> Movie<'a> {
     /// The class name the movie gives each character it exports, without
     /// its NUL: a count, then a character id and a name each. `None` when a
     /// table is cut short.
-    #[must_use]
+    #[must_use = "returns exported class symbol mappings"]
     pub fn classes(&self) -> Option<Vec<(u16, &'a [u8])>> {
         let mut found = Vec::new();
         for body in self.bodies(SYMBOL_CLASS) {
@@ -371,28 +371,30 @@ impl<'a> Movie<'a> {
     /// A copy of the movie in which each body replaces the shape it names,
     /// and every other tag is as it was. `None` when two bodies name one
     /// shape, or a body names no `DefineShape3` or more than one.
-    #[must_use]
+    #[must_use = "returns the patched movie bytes"]
     pub fn replace_shapes(&self, bodies: &[ShapeBody]) -> Option<Vec<u8>> {
         let counts = &self.shape_counts;
         let mut by_id = HashMap::with_capacity(bodies.len());
-        for body in bodies {
-            if counts.get(&body.id) != Some(&1) || by_id.insert(body.id, body).is_some() {
+        for replacement in bodies {
+            if counts.get(&replacement.id) != Some(&1)
+                || by_id.insert(replacement.id, replacement).is_some()
+            {
                 return None;
             }
         }
-        let mut out = Vec::with_capacity(self.bytes.len());
-        out.extend(self.bytes.get(..self.first)?);
+        let mut out = Vec::with_capacity(self.raw.len());
+        out.extend(self.raw.get(..self.first)?);
         for tag in &self.tags {
             let id = (tag.code == DEFINE_SHAPE_3)
-                .then(|| u16_at(self.bytes.get(tag.body.clone())?, 0))
+                .then(|| u16_at(self.raw.get(tag.body.clone())?, 0))
                 .flatten();
             match id.and_then(|id| by_id.get(&id)) {
                 Some(body) => {
                     out.extend(((DEFINE_SHAPE_3 << 6) | LONG_TAG).to_le_bytes());
-                    out.extend(u32::try_from(body.bytes.len()).ok()?.to_le_bytes());
-                    out.extend(&body.bytes);
+                    out.extend(u32::try_from(body.encoded.len()).ok()?.to_le_bytes());
+                    out.extend(&body.encoded);
                 }
-                None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+                None => out.extend(self.raw.get(tag.start..tag.body.end)?),
             }
         }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
@@ -453,7 +455,7 @@ fn look(bytes: &[u8]) -> Option<ShapeLook> {
 
 /// Bits written most significant first.
 struct Bits {
-    bytes: Vec<u8>,
+    buf: Vec<u8>,
     /// Bits still free in the last byte.
     free: u32,
 }
@@ -462,11 +464,11 @@ impl Bits {
     fn put(&mut self, value: u32, count: u32) {
         for bit in (0..count).rev() {
             if self.free == 0 {
-                self.bytes.push(0);
+                self.buf.push(0);
                 self.free = 8;
             }
             self.free -= 1;
-            if let Some(last) = self.bytes.last_mut() {
+            if let Some(last) = self.buf.last_mut() {
                 *last |= u8::from((value >> bit) & 1 == 1) << self.free;
             }
         }
@@ -494,7 +496,7 @@ fn delta(from: Point, to: Point) -> Option<[i32; 2]> {
 /// running the other way to the outer contours. Every edge carries the
 /// colour as fill style 0. `None` when a contour does not end where it
 /// starts, or a coordinate does not fit the record's fields.
-#[must_use]
+#[must_use = "returns the encoded DefineShape3 body if valid"]
 pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> {
     if !contours.iter().all(Contour::closed) {
         return None;
@@ -507,7 +509,7 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
         points().map(|p| p.y).max().unwrap_or(0),
     ];
     let mut bits = Bits {
-        bytes: id.to_le_bytes().to_vec(),
+        buf: id.to_le_bytes().to_vec(),
         free: 0,
     };
     let count = field_bits(&bounds);
@@ -521,9 +523,9 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
     // Byte-aligned from here: one solid fill style, no line styles, then
     // one fill-index bit and no line-index bits.
     bits.free = 0;
-    bits.bytes.extend([1, 0]);
-    bits.bytes.extend(rgba);
-    bits.bytes.extend([0, 0x10]);
+    bits.buf.extend([1, 0]);
+    bits.buf.extend(rgba);
+    bits.buf.extend([0, 0x10]);
     for (index, contour) in contours.iter().enumerate() {
         let first = index == 0;
         bits.put(0, 1);
@@ -580,7 +582,7 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
     bits.put(0, 6);
     Some(ShapeBody {
         id,
-        bytes: bits.bytes,
+        encoded: bits.buf,
     })
 }
 
@@ -591,7 +593,7 @@ mod tests {
     use super::{
         Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
         PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, Tag, names_movie, shape, tags,
+        Sprite, SwfTag, names_movie, shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -624,7 +626,7 @@ mod tests {
     fn body(id: u16, bytes: &[u8]) -> ShapeBody {
         ShapeBody {
             id,
-            bytes: bytes.to_vec(),
+            encoded: bytes.to_vec(),
         }
     }
 
@@ -644,12 +646,12 @@ mod tests {
     /// them) and 8 bytes of styles, records of one fill bit and no line
     /// bits.
     fn record_flags(body: &ShapeBody, bounds_bytes: usize) -> Vec<u32> {
-        let bytes = &body.bytes;
+        let raw = &body.encoded;
         let mut at = (2 + bounds_bytes + 8) * 8;
-        let mut take = |count: usize| {
+        let mut take = |bit_len: usize| {
             let mut value = 0;
-            for _ in 0..count {
-                value = (value << 1) | u32::from(bytes[at / 8] >> (7 - at % 8) & 1);
+            for _step in 0..bit_len {
+                value = (value << 1) | u32::from(raw[at / 8] >> (7 - at % 8) & 1);
                 at += 1;
             }
             value
@@ -695,17 +697,17 @@ mod tests {
         assert_eq!(
             parsed.tags,
             [
-                Tag {
+                SwfTag {
                     code: DEFINE_SPRITE,
                     start: 19,
                     body: 21..25
                 },
-                Tag {
+                SwfTag {
                     code: DEFINE_SHAPE_3,
                     start: 25,
                     body: 31..33
                 },
-                Tag {
+                SwfTag {
                     code: END,
                     start: 33,
                     body: 35..35
@@ -796,7 +798,7 @@ mod tests {
         let gradient = [&[8, 0, 0x08, 0][..], &[0xFF, 1, 0, 0x10]].concat();
         let long = [&[9, 0, 0x08, 0][..], &[0xFF, 1, 0, 0, 9, 8, 7, 6]].concat();
         let movie = movie(&[
-            long_tag(DEFINE_SHAPE_3, &written.bytes),
+            long_tag(DEFINE_SHAPE_3, &written.encoded),
             tag(DEFINE_SHAPE_3, &gradient),
             tag(DEFINE_SHAPE_3, &long),
             tag(END, &[]),
@@ -905,7 +907,7 @@ mod tests {
 
         assert_eq!(body.id, 7);
         assert_eq!(
-            body.bytes,
+            body.encoded,
             [
                 0x07, 0x00, // the id
                 0x30, 0x0A, 0x00, 0xA0, // bounds 0..20 by 0..20 in 6-bit fields
@@ -933,7 +935,7 @@ mod tests {
         let body = shape(1, [0, 0, 0, 0xFF], &[leaf]).unwrap();
 
         assert_eq!(
-            body.bytes,
+            body.encoded,
             [
                 0x01, 0x00, // the id
                 0x31, 0x4F, 0x14, 0xF0, // bounds 10..30 by 10..30 in 6-bit fields
@@ -996,7 +998,7 @@ mod tests {
         let body = shape(0x0102, [0, 0, 0, 0xFF], &[]).unwrap();
 
         assert_eq!(
-            body.bytes,
+            body.encoded,
             [
                 0x02, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x10, 0x00
             ]

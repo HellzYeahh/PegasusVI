@@ -1,993 +1,529 @@
-// The entries of `by_hash::CODE`: data only, read by the code there (which says what
-// an entry means); not part of the translator's identity (`crate::sources`): each
-// program's cache key takes what applies to it (`crate::emit::rules_for`).
+// @pegasus-shader-data
+// Unconditional pre-decode GFX10 machine-code patches applied by `replace_code`
+// before IR lifting. Keyed by `(byte_len, fnv1a_64)` of the raw instruction
+// stream; `scope: wave32_only` restricts Wave64-only rewrites to Wave32 hosts.
 {
-// PS_PedTexturedCutOutTint_Zero's entry into its ordered section with no earlier wave to
-// wait for: the stretch of the entries of its ten builds below, from the first read of
-// s18 (+0x00) to the last read of the exiting wave's id (+0x88). The words are those of
-// the title's code but the nine marked.
-const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
-    0xBE81_0380, // +0x00 s_mov_b32 s1, 0 (s_bfe_u32 s1, s18, 28, 2 in the title's code: the packer)
-    0xBF80_0000, // +0x04 s_nop 0 (the literal of the s_bfe_u32)
-    0x7E18_0F0C, // +0x08 v_cvt_u32_f32 v12, v12
-    0x7E1C_0F0E, // +0x0c v_cvt_u32_f32 v14, v14
-    0xBE82_0381, // +0x10 s_mov_b32 s2, 1 (s_bfe_u32 s2, s18, 0, 10: the wave's own id)
-    0xBF80_0000, // +0x14 s_nop 0
-    0x7E16_0F0B, // +0x18 v_cvt_u32_f32 v11, v11
-    0x8F01_8101, // +0x1c s_lshl_b32 s1, s1, 1
-    0x3418_1886, // +0x20 v_lshlrev_b32 v12, 6, v12
-    0x341C_1C8B, // +0x24 v_lshlrev_b32 v14, 11, v14
-    0xBE85_0380, // +0x28 s_mov_b32 s5, 0 (s_bfe_u32 s5, s18, 16, 10: the newest overlapped wave's id)
-    0xBF80_0000, // +0x2c s_nop 0
-    0xBE84_0702, // +0x30 s_not_b32 s4, s2
-    0xBE80_0380, // +0x34 s_mov_b32 s0, 0 (s_lshr_b32 s0, s18, 31: whether an earlier wave overlaps)
-    0x8801_8101, // +0x38 s_or_b32 s1, s1, 1
-    0x8105_0405, // +0x3c s_add_i32 s5, s5, s4
-    0xD772_000B, // +0x40 v_or3_b32 v11, v12, v11, v14
-    0x043A_170C, // +0x44
-    0x7E08_0F04, // +0x48 v_cvt_u32_f32 v4, v4
-    0xBF06_8000, // +0x4c s_cmp_eq_u32 s0, 0
-    0xB981_1019, // +0x50 s_setreg_b32 hwreg(HW_REG_POPS_PACKER, 0, 3), s1
-    0x8580_807E, // +0x54 s_cselect_b64 s[0:1], exec, 0
-    0x8102_0481, // +0x58 s_add_i32 s2, 1, s4 (src_pops_exiting_wave_id for the 1)
-    0x3418_1690, // +0x5c v_lshlrev_b32 v12, 16, v11
-    0x3616_08FF, // +0x60 v_and_b32 v11, lit(0x0000ffff), v4
-    0x0000_FFFF, // +0x64
-    0xBF08_0502, // +0x68 s_cmp_gt_u32 s2, s5
-    0x8582_807E, // +0x6c s_cselect_b64 s[2:3], exec, 0
-    0xD76F_0004, // +0x70 v_lshl_or_b32 v4, v11, 4, 15
-    0x023D_090B, // +0x74
-    0x8880_0200, // +0x78 s_or_b64 s[0:1], s[0:1], s[2:3]
-    0x87EA_007E, // +0x7c s_and_b64 vcc, exec, s[0:1]
-    0xBF87_0004, // +0x80 s_cbranch_vccnz to +0x94 (past the wait)
-    0xBF8E_FFFF, // +0x84 s_sleep 0xffff
-    0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
-];
-&[
-    // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
-    //
-    // What the program does, between its `s_barrier`s (LDS offsets in bytes):
-    //   0x000-0x0b0  thread 0 zeroes LDS[0], [4], [8] and copies six constants to [12]..[32].
-    //   0x0b4-0x5e4  the scan. Threads 0..63 (`v_cmpx_gt_u32 64, v0` at 0xcc: console wave 0)
-    //                walk the heap's blocks up from the first (LDS[20]) and list the free ones
-    //                of two units or more: tag word to LDS[0x2024 + 4n], footer offset to
-    //                LDS[0x3024 + 4n], count in LDS[4]. Threads 64..127 (the other lanes, 0x34c:
-    //                wave 1) walk down from the last block's footer (LDS[16]) and list the used
-    //                ones: tag word to LDS[0x24 + 4n], header offset to LDS[0x1024 + 4n], count
-    //                in LDS[0].
-    //   0x5e8-0x618  thread 0 clamps both counts to the lists' capacity (LDS[12]).
-    //   0x61c-0x8f4  every thread t takes the used blocks t, t + 128, ... and looks for room in
-    //                the free blocks in list order, claiming it with `ds_cmpst_rtn_b32` on the
-    //                free block's word (retried until it holds or the room is gone); a block
-    //                that found room takes a slot of the output with `ds_add_rtn_u32` on LDS[8].
-    //   0x8f8-0xa68  per thread: the lists' tags written back to the heap.
-    //   0xa6c-       thread 0 writes (LDS[8], 1, 1), the number of moves, to a buffer of its
-    //                own (by its shape the arguments of a later dispatch).
-    //
-    // What the two console waves of a group share through LDS. In the scan: nothing but the
-    // constants thread 0 wrote before the first barrier. Wave 0 reads and writes LDS[4] and the
-    // lists at 0x2024 and 0x3024 only; wave 1 LDS[0] and the lists at 0x24 and 0x1024 only.
-    // After the barrier at 0x5e4 they share everything, and the code is written for that: the
-    // counts and the lists are only read (0x624-0x6cc, 0x8cc, 0x900-0xa28) except the free
-    // blocks' words, which change by compare-and-store alone (0x7a4), and LDS[8], by atomic
-    // add alone (0x898). No lane relies on what another lane of its wave did an instruction
-    // earlier, so from 0x5e4 on the program is right a lane at a time, as every multi-wave
-    // program with LDS is translated; the order in which threads win a free block or an output
-    // slot is as open on the console (its two waves race) as on the host.
-    //
-    // The scan is the part that needs a wave of 64, and no exchange between host waves can
-    // give it one: the two console waves run different loops for different numbers of rounds,
-    // so a group barrier inside either would wait for threads that never come. But the scan is
-    // a serial walk that the console only spreads over a wave. Each round takes the next 64
-    // blocks: lane i walks i blocks on from the round's first (0x15c-0x1d0, the loop that ends
-    // for a lane when `s21 >= v0`) and holds block i, or -1 once the walk passes the heap's
-    // end (0x154, 0x1c8); the lanes whose block qualifies (0x214-0x234) take the list slots
-    // LDS[4] + `v_mbcnt` (0x24c-0x26c) and store while the slot is below the capacity
-    // (0x274-0x288); lane 63 adds `s_bcnt1_i32_b64` of them to LDS[4] (0x2b4-0x2c4) and, if
-    // it held a block, the list is not full and the heap not at its end, steps to block 64
-    // (0x2d8-0x31c), which `v_readlane_b32 ..., 63` hands the next round as its first
-    // (0x32c-0x348). So block n of the walk is lane n % 64 of round n / 64, its list slot is
-    // the number of qualifying blocks before it, and the walk goes on, round by round, to the
-    // heap's end or to the first round's end at which the count has reached the capacity
-    // (blocks that qualify past the capacity are counted and not stored; the clamp at 0x5e8
-    // takes the count back). Wave 1's scan (0x34c-0x5d8) is the same downwards with `v0 - 64`
-    // for the lane, a signed compare against the first block (0x3f4, 0x468, 0x578) and "used"
-    // (0x4b8) for the test.
-    //
-    // The replacement is that walk, done once by one lane for each console wave (thread 0
-    // for wave 0, thread 64 for wave 1; all other threads skip it): the same blocks' tags
-    // loaded (each once, where the console's lanes load it up to 64 times over) and no
-    // other dword of the heap, the same words to the same LDS dwords, the same final counts.
-    // It keeps the console's rounds (an inner loop of 64, an outer one), so no loop runs
-    // more often than the console's, which matters where the translation cuts loops short
-    // (`lower::LOOP_LIMIT`). It has no cross-lane instruction, and it is itself valid console
-    // code with the same result. Registers: it writes v5..v12 and s2, s3, which the code after
-    // 0x5dc sets before reading (the console's scan leaves v2, v5..v11, v14, v15 and
-    // s2..s7, s14, s18..s25 behind as scratch too); it reads v0, v4, v24, v25 and the heap's
-    // descriptor (s8..s11) and touches no other register.
-    //
-    // Checked outside the translator by interpreting both codes, the console's in waves of 64
-    // and the replacement a lane at a time, on well-formed and on arbitrary heaps: LDS after
-    // the scan and the heap dwords read are identical, and so are the program's final outputs
-    // wherever the order of the atomics is fixed.
-    // The program 02384a60fda6f2d0 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 2880,
-        fnv: 0xbb0a_7864_d480_5479,
-        from: 0xcc,
-        to: 0x5dc,
-        every_host: false,
-        words: DEFRAG_SCAN,
-    },
-    // The same program in another build, 22338086ea4c5364: 2880 bytes too, and outside
-    // 0xcc..0x5dc its instruction words are those of 02384a60fda6f2d0 but for the payloads of the
-    // two `v_nop`s at 0x0 and 0xc. Inside, the compiler ordered independent instructions
-    // otherwise: the moves at 0x130/0x138, 0x208/0x20c and 0x3d4/0x3d8 swapped, the operands of
-    // `s_and_b64` at 0x230 commuted. So what the replacement reads (v0, v4, v24, v25, s8..s11,
-    // set before 0xcc) and what the code after 0x5dc reads of it are the same.
-    Code {
-        len: 2880,
-        fnv: 0xd18d_1f34_9527_02ae,
-        from: 0xcc,
-        to: 0x5dc,
-        every_host: false,
-        words: DEFRAG_SCAN,
-    },
-    // CalcChunkOffsets (the tessellation's compute pass): the mesh dispatch record it writes.
-    //
-    // A mesh dispatch of the console has one dimension. Its indirect signature is a single
-    // mesh argument of 12 bytes (the title's descriptor at 0x1424794E8), its direct call is
-    // always (x, 1, 1) (`gctx_dispatch_mesh` 0x14555E640), and the console's mesh programs
-    // read the group's x alone: a record means x groups whatever its second and third
-    // dwords hold. On the host the same 12 bytes are the three counts of `DispatchMesh`, and
-    // the dispatch runs x * y * z groups. The host reads the record itself, so the rule
-    // "x groups" can be kept only where a record is written. Every writer of mesh records
-    // stores (x, 1, 1) (the batch cull's InitArgs; the frame heap's defaults, the title's
-    // constant at 0x14615D5E0) but this program: at 0x24c it stores v[4:7] = (the groups of
-    // the three chunk sizes summed at 0x224, 0, 0, 0), the record
-    // `pass_meshlet_tess_draw_groups_q` 0x14325B330 executes, which on the host is a dispatch
-    // of x * 0 * 0 groups: every tessellated draw empty.
-    //
-    // The replacement stores (x, 1, 1, 0): the two moves of 0 into v5 and v6 at 0x1c4 and
-    // 0x1c8 become moves of 1. Nothing reads v5 or v6 between them and the store at 0x24c
-    // (the stores at 0x230-0x240 take v[14:17], v[0:3] and v[10:13]), and v7, the record's
-    // fourth dword, stays 0. On the console the code is as valid and draws the same.
-    // The program 792af18f4ca4c474 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 768,
-        fnv: 0x89a2_528d_b866_59d0,
-        from: 0x1c4,
-        to: 0x1cc,
-        every_host: true,
-        words: &[
-            0x7E0A_0281, // 1c4 v_mov_b32 v5, 1
-            0x7E0C_0281, // 1c8 v_mov_b32 v6, 1
-        ],
-    },
-    // PS_PedTexturedCutOutTint_Zero, ten builds: the console's lowering of rasterizer-ordered
-    // views (primitive-ordered pixel shading). Their stage word SPI_SHADER_PGM_RSRC2_PS (stage
-    // data +0x128) has LOAD_COLLISION_WAVEID (bit 25) set, the only ten of the title's pixel
-    // programs with it, so the hardware loads the collision wave id into s18, the register
-    // after the user registers. The stretch (`POPS_NOTHING_TO_WAIT_FOR`, at 0x2d3c in the
-    // builds of 12,544 bytes of code and at 0x2f94 in those of 13,120; the same words in all
-    // ten) decodes it: bits 28-29 the packer, written to HW_REG_POPS_PACKER (+0x50); bits 0-9
-    // the wave's own id; bits 16-25 the newest earlier wave that covers a pixel of this one;
-    // bit 31 whether there is one. With bit 31 clear, s[0:1] = EXEC (+0x54) and the branch at
-    // +0x80 skips the wait; else, unless the newest overlapped wave has already gone, the wave
-    // sleeps at +0x84 and reads src_pops_exiting_wave_id (operand 239) until it has. Behind
-    // the stretch the program reads and writes three UAVs at the pixel (the images of the
-    // table at 0x1de0, 0x1e00, 0x1e60: loads with glc dlc, stores with glc) and sends
-    // MSG_ORDERED_PS_DONE.
-    //
-    // The host has neither value, and the translator refuses both. The replacement decodes
-    // the collision wave id 1 (wave 1, packer 0, nothing overlapping: bit 31 clear) and reads
-    // 1 for the exiting wave. For a wave that has nothing to wait for, that is the title's own
-    // path: s[0:1] = EXEC, the branch skips the wait. What differs is only in values nothing
-    // reads behind the stretch: s1, s2, s4, s5, SCC and the packer's field (s[0:1], s[4:5] and
-    // VCC are written right after it, s[2:3] before any read on either way on, the fall-through
-    // and the branch to the end of the section). The exiting id is 1 and not 0 so that the
-    // loop, if it were entered, would leave after one round (1 + !1 = 0xffffffff is above
-    // s5 = 0 + !1); with 0 it would never leave.
-    //
-    // Every wave so runs the section at once, with no wait of its own: the ordering the
-    // console's wait gives comes from the three UAVs declared rasterizer ordered
-    // (`by_hash::ORDERED_VIEWS`), under which the host orders the accesses of overlapping
-    // fragments at one pixel in primitive order.
-    // The program 8c5ae9ea0f2158eb (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 12544,
-        fnv: 0xc0b5_fee4_8189_eac6,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, a76619e2dcb45652.
-    Code {
-        len: 12544,
-        fnv: 0x0d3d_a701_c314_2bfc,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, aafcf40b30b9df18.
-    Code {
-        len: 12544,
-        fnv: 0x9dae_2159_b3ba_f2da,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, c1dacd75698a5db8.
-    Code {
-        len: 12544,
-        fnv: 0x360c_f888_fda3_ba53,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, c94ff21793ffd81e.
-    Code {
-        len: 12544,
-        fnv: 0xb9e3_5213_7512_6957,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, f0296ce9fbe481cb.
-    Code {
-        len: 12544,
-        fnv: 0x6e52_c079_642e_05b6,
-        from: 0x2d3c,
-        to: 0x2dc8,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, 09cee52e3ebbdf51.
-    Code {
-        len: 13120,
-        fnv: 0xafe8_a8de_c021_bf16,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, 1b1bee1ab00a82b5.
-    Code {
-        len: 13120,
-        fnv: 0x666d_e27d_4f9d_bbb1,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, 5ac9e7769a54e90c.
-    Code {
-        len: 13120,
-        fnv: 0x05f9_7ee1_33cf_94b3,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // The same, bb3f113d13bd2788.
-    Code {
-        len: 13120,
-        fnv: 0x3865_f318_9dcb_baa7,
-        from: 0x2f94,
-        to: 0x3020,
-        every_host: true,
-        words: POPS_NOTHING_TO_WAIT_FOR,
-    },
-    // PS_VoxelizeVisiblity: v56 is a park for scalars, lanes 0-4 (`v_writelane_b32` /
-    // `v_readlane_b32`, and no other instruction names v56). The lane mask s[34:35] is parked
-    // in lanes 3 and 4 at 0xa18/0xa38 and taken back at 0xe44/0xe4c; later, in the block
-    // 0x2dac-0x31f0, which only the fall-through enters and leaves (no branch from outside
-    // lands in 0x2dfc-0x3188 and none inside leaves it), s59 alone is parked in lane 3
-    // (0x2df8) and taken back (0x3184). Where the two ways meet behind that block (0x3378),
-    // the translator holds lane 3 as a mask on one edge and an opaque scalar on the other, and
-    // refuses the program at 0x1020 ("an opaque lane mask"), though nothing reads lane 3 after
-    // 0x3184 (the only later read of v56 is lane 0, at 0x3c6c, and no branch goes back to
-    // 0xe44).
-    //
-    // The replacement parks s59 in lane 5, which no instruction of the program writes or
-    // reads: the lane operand of the `v_writelane_b32` at 0x2df8 (its second word, 0x2dfc) and
-    // of the `v_readlane_b32` at 0x3184 (0x3188). The write dominates the read and nothing
-    // between writes lane 5, so s59 comes back the same, and lane 3 keeps the mask's low word,
-    // which nothing reads either. On the console the code is as valid and does the same. The
-    // stretch is every word from 0x2df8 to 0x3188 (whole instructions, from the
-    // `v_writelane_b32` to the `v_readlane_b32`), the title's but those two.
-    // The program 405bfb31f54125ae (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 17024,
-        fnv: 0xa936_ffd2_ae90_59be,
-        from: 0x2df8,
-        to: 0x318c,
-        every_host: true,
-        words: &[
-                0xD761_0038, // 2df8 v_writelane_b32 v56, s59 (the lane in the next word)
-                0x0001_0A3B, // 2dfc the lane of v_writelane_b32 v56, s59 at 0x2df8: 5 (3 in the title's code)
-                0xF408_1504, // 2e00 s_load_dwordx4 s[84:87], s[8:9], 0x000060
-                0xFA00_0060, // 2e04
-                0x812E_FF68, // 2e08 s_add_i32 s46, s104, lit(0x00000850)
-                0x0000_0850, // 2e0c
-                0xBE80_045E, // 2e10 s_mov_b64 s[0:1], s[94:95]
-                0xBF8C_C07F, // 2e14 s_waitcnt lgkmcnt(0)
-                0xF430_052A, // 2e18 s_buffer_load_dwordx16 s[20:35], s[84:87], s31
-                0x3E00_0000, // 2e1c
-                0xF430_0C2A, // 2e20 s_buffer_load_dwordx16 s[48:63], s[84:87], s92
-                0xB800_0000, // 2e24
-                0xBF8C_C07F, // 2e28 s_waitcnt lgkmcnt(0)
-                0x7E10_0218, // 2e2c v_mov_b32 v8, s24
-                0x0210_1014, // 2e30 v_cndmask_b32 v8, s20, v8, vcc
-                0xD501_0008, // 2e34 v_cndmask_b32 v8, v8, s28, s[2:3]
-                0x0008_3908, // 2e38
-                0xD501_0008, // 2e3c v_cndmask_b32 v8, v8, s32, s[4:5]
-                0x0010_4108, // 2e40
-                0xD501_0008, // 2e44 v_cndmask_b32 v8, v8, s48, s[6:7]
-                0x0018_6108, // 2e48
-                0xF430_092A, // 2e4c s_buffer_load_dwordx16 s[36:51], s[84:87], s46
-                0x5C00_0000, // 2e50
-                0xD501_0008, // 2e54 v_cndmask_b32 v8, v8, s52, s[18:19]
-                0x0048_6908, // 2e58
-                0xD501_0008, // 2e5c v_cndmask_b32 v8, v8, s56, s[12:13]
-                0x0030_7108, // 2e60
-                0xD501_0008, // 2e64 v_cndmask_b32 v8, v8, s60, s[16:17]
-                0x0040_7908, // 2e68
-                0xF430_0D2A, // 2e6c s_buffer_load_dwordx16 s[52:67], s[84:87], s88
-                0xB000_0000, // 2e70
-                0xBF8C_C07F, // 2e74 s_waitcnt lgkmcnt(0)
-                0xBEC2_047E, // 2e78 s_mov_b64 s[66:67], exec
-                0x3412_1084, // 2e7c v_lshlrev_b32 v9, 4, v8
-                0x7E10_0238, // 2e80 v_mov_b32 v8, s56
-                0x0210_1034, // 2e84 v_cndmask_b32 v8, s52, v8, vcc
-                0xD501_0008, // 2e88 v_cndmask_b32 v8, v8, s60, s[2:3]
-                0x0008_7908, // 2e8c
-                0xD501_0008, // 2e90 v_cndmask_b32 v8, v8, s64, s[4:5]
-                0x0010_8108, // 2e94
-                0xBEC0_047E, // 2e98 s_mov_b64 s[64:65], exec
-                0xD501_0008, // 2e9c v_cndmask_b32 v8, v8, s36, s[6:7]
-                0x0018_4908, // 2ea0
-                0xD501_0008, // 2ea4 v_cndmask_b32 v8, v8, s40, s[18:19]
-                0x0048_5108, // 2ea8
-                0xD501_0008, // 2eac v_cndmask_b32 v8, v8, s44, s[12:13]
-                0x0030_5908, // 2eb0
-                0xD501_0008, // 2eb4 v_cndmask_b32 v8, v8, s48, s[16:17]
-                0x0040_6108, // 2eb8
-                0x341C_1085, // 2ebc v_lshlrev_b32 v14, 5, v8
-                0x7E28_0509, // 2ec0 v_readfirstlane_b32 s20, v9
-                0x7DA4_1214, // 2ec4 v_cmpx_eq_u32 exec, s20, v9
-                0xBEC4_047E, // 2ec8 s_mov_b64 s[68:69], exec
-                0xBEC6_047E, // 2ecc s_mov_b64 s[70:71], exec
-                0x7E30_050E, // 2ed0 v_readfirstlane_b32 s24, v14
-                0x7DA4_1C18, // 2ed4 v_cmpx_eq_u32 exec, s24, v14
-                0xF408_0F07, // 2ed8 s_load_dwordx4 s[60:63], s[14:15], s20
-                0x2800_0000, // 2edc
-                0xF40C_0D31, // 2ee0 s_load_dwordx8 s[52:59], s[98:99], s24
-                0x3000_0000, // 2ee4
-                0xBF8C_C07F, // 2ee8 s_waitcnt lgkmcnt(0)
-                0xBF80_0000, // 2eec s_nop 0x0000
-                0xBF80_0000, // 2ef0 s_nop 0x0000
-                0xF080_010A, // 2ef4 image_sample v8, [v28,v29], s[52:59], s[60:63] dim:SQ_RSRC_IMG_2D
-                0x01ED_081C, // 2ef8
-                0x0000_001D, // 2efc
-                0xBEC6_3A46, // 2f00 s_andn2_wrexec_b64 s[70:71], s[70:71]
-                0xBF89_FFF2, // 2f04 s_cbranch_execnz label_2ED0
-                0xBEFE_0444, // 2f08 s_mov_b64 exec, s[68:69]
-                0xBEC2_3A42, // 2f0c s_andn2_wrexec_b64 s[66:67], s[66:67]
-                0xBF89_FFEB, // 2f10 s_cbranch_execnz label_2EC0
-                0xBEFE_0440, // 2f14 s_mov_b64 exec, s[64:65]
-                0xF430_112A, // 2f18 s_buffer_load_dwordx16 s[68:83], s[84:87], s88
-                0xB000_0000, // 2f1c
-                0x7E12_0219, // 2f20 v_mov_b32 v9, s25
-                0xF430_0D2A, // 2f24 s_buffer_load_dwordx16 s[52:67], s[84:87], s92
-                0xB800_0000, // 2f28
-                0xBE98_047E, // 2f2c s_mov_b64 s[24:25], exec
-                0x0212_1215, // 2f30 v_cndmask_b32 v9, s21, v9, vcc
-                0xBE94_047E, // 2f34 s_mov_b64 s[20:21], exec
-                0xD501_0009, // 2f38 v_cndmask_b32 v9, v9, s29, s[2:3]
-                0x0008_3B09, // 2f3c
-                0xD501_0009, // 2f40 v_cndmask_b32 v9, v9, s33, s[4:5]
-                0x0010_4309, // 2f44
-                0xBF8C_C07F, // 2f48 s_waitcnt lgkmcnt(0)
-                0x7E1C_0249, // 2f4c v_mov_b32 v14, s73
-                0xD501_0009, // 2f50 v_cndmask_b32 v9, v9, s53, s[6:7]
-                0x0018_6B09, // 2f54
-                0x021C_1C45, // 2f58 v_cndmask_b32 v14, s69, v14, vcc
-                0xD501_0009, // 2f5c v_cndmask_b32 v9, v9, s57, s[18:19]
-                0x0048_7309, // 2f60
-                0xD501_000E, // 2f64 v_cndmask_b32 v14, v14, s77, s[2:3]
-                0x0008_9B0E, // 2f68
-                0xD501_0009, // 2f6c v_cndmask_b32 v9, v9, s61, s[12:13]
-                0x0030_7B09, // 2f70
-                0xD501_000E, // 2f74 v_cndmask_b32 v14, v14, s81, s[4:5]
-                0x0010_A30E, // 2f78
-                0xD501_0009, // 2f7c v_cndmask_b32 v9, v9, s65, s[16:17]
-                0x0040_8309, // 2f80
-                0xD501_000E, // 2f84 v_cndmask_b32 v14, v14, s37, s[6:7]
-                0x0018_4B0E, // 2f88
-                0xD501_000E, // 2f8c v_cndmask_b32 v14, v14, s41, s[18:19]
-                0x0048_530E, // 2f90
-                0xD501_000E, // 2f94 v_cndmask_b32 v14, v14, s45, s[12:13]
-                0x0030_5B0E, // 2f98
-                0xD501_000F, // 2f9c v_cndmask_b32 v15, v14, s49, s[16:17]
-                0x0040_630E, // 2fa0
-                0x341C_1284, // 2fa4 v_lshlrev_b32 v14, 4, v9
-                0x341E_1E85, // 2fa8 v_lshlrev_b32 v15, 5, v15
-                0xBF80_0000, // 2fac s_nop 0x0000
-                0x7E38_050E, // 2fb0 v_readfirstlane_b32 s28, v14
-                0x7DA4_1C1C, // 2fb4 v_cmpx_eq_u32 exec, s28, v14
-                0xF408_0F07, // 2fb8 s_load_dwordx4 s[60:63], s[14:15], s28
-                0x3800_0000, // 2fbc
-                0xBE9C_047E, // 2fc0 s_mov_b64 s[28:29], exec
-                0xBEA0_047E, // 2fc4 s_mov_b64 s[32:33], exec
-                0x7E48_050F, // 2fc8 v_readfirstlane_b32 s36, v15
-                0x7DA4_1E24, // 2fcc v_cmpx_eq_u32 exec, s36, v15
-                0xF40C_0D31, // 2fd0 s_load_dwordx8 s[52:59], s[98:99], s36
-                0x4800_0000, // 2fd4
-                0xBF8C_C07F, // 2fd8 s_waitcnt lgkmcnt(0)
-                0xBF80_0000, // 2fdc s_nop 0x0000
-                0xBF80_0000, // 2fe0 s_nop 0x0000
-                0xBF80_0000, // 2fe4 s_nop 0x0000
-                0xF080_010A, // 2fe8 image_sample v9, [v26,v27], s[52:59], s[60:63] dim:SQ_RSRC_IMG_2D
-                0x01ED_091A, // 2fec
-                0x0000_001B, // 2ff0
-                0xBEA0_3A20, // 2ff4 s_andn2_wrexec_b64 s[32:33], s[32:33]
-                0xBF89_FFF3, // 2ff8 s_cbranch_execnz label_2FC8
-                0xBF80_0000, // 2ffc s_nop 0x0000
-                0xBEFE_041C, // 3000 s_mov_b64 exec, s[28:29]
-                0xBE98_3A18, // 3004 s_andn2_wrexec_b64 s[24:25], s[24:25]
-                0xBF89_FFE9, // 3008 s_cbranch_execnz label_2FB0
-                0xBEFE_0414, // 300c s_mov_b64 exec, s[20:21]
-                0xF430_112A, // 3010 s_buffer_load_dwordx16 s[68:83], s[84:87], s88
-                0xB000_0000, // 3014
-                0x7E1C_021A, // 3018 v_mov_b32 v14, s26
-                0xF430_0D2A, // 301c s_buffer_load_dwordx16 s[52:67], s[84:87], s92
-                0xB800_0000, // 3020
-                0xBE94_047E, // 3024 s_mov_b64 s[20:21], exec
-                0xBE98_047E, // 3028 s_mov_b64 s[24:25], exec
-                0x021C_1C16, // 302c v_cndmask_b32 v14, s22, v14, vcc
-                0xD501_000E, // 3030 v_cndmask_b32 v14, v14, s30, s[2:3]
-                0x0008_3D0E, // 3034
-                0xD501_000E, // 3038 v_cndmask_b32 v14, v14, s34, s[4:5]
-                0x0010_450E, // 303c
-                0xBF8C_C07F, // 3040 s_waitcnt lgkmcnt(0)
-                0x7E1E_024A, // 3044 v_mov_b32 v15, s74
-                0xD501_000E, // 3048 v_cndmask_b32 v14, v14, s54, s[6:7]
-                0x0018_6D0E, // 304c
-                0x021E_1E46, // 3050 v_cndmask_b32 v15, s70, v15, vcc
-                0xD501_000E, // 3054 v_cndmask_b32 v14, v14, s58, s[18:19]
-                0x0048_750E, // 3058
-                0xD501_000F, // 305c v_cndmask_b32 v15, v15, s78, s[2:3]
-                0x0008_9D0F, // 3060
-                0xD501_000E, // 3064 v_cndmask_b32 v14, v14, s62, s[12:13]
-                0x0030_7D0E, // 3068
-                0xD501_000F, // 306c v_cndmask_b32 v15, v15, s82, s[4:5]
-                0x0010_A50F, // 3070
-                0xD501_000E, // 3074 v_cndmask_b32 v14, v14, s66, s[16:17]
-                0x0040_850E, // 3078
-                0xD501_000F, // 307c v_cndmask_b32 v15, v15, s38, s[6:7]
-                0x0018_4D0F, // 3080
-                0xD501_000F, // 3084 v_cndmask_b32 v15, v15, s42, s[18:19]
-                0x0048_550F, // 3088
-                0xD501_000F, // 308c v_cndmask_b32 v15, v15, s46, s[12:13]
-                0x0030_5D0F, // 3090
-                0xD501_0010, // 3094 v_cndmask_b32 v16, v15, s50, s[16:17]
-                0x0040_650F, // 3098
-                0x341E_1C84, // 309c v_lshlrev_b32 v15, 4, v14
-                0x3420_2085, // 30a0 v_lshlrev_b32 v16, 5, v16
-                0xBF80_0000, // 30a4 s_nop 0x0000
-                0x7E2C_050F, // 30a8 v_readfirstlane_b32 s22, v15
-                0x7DA4_1E16, // 30ac v_cmpx_eq_u32 exec, s22, v15
-                0xF408_1707, // 30b0 s_load_dwordx4 s[92:95], s[14:15], s22
-                0x2C00_0000, // 30b4
-                0xBE9C_047E, // 30b8 s_mov_b64 s[28:29], exec
-                0xBEA0_047E, // 30bc s_mov_b64 s[32:33], exec
-                0x7E2C_0510, // 30c0 v_readfirstlane_b32 s22, v16
-                0x7DA4_2016, // 30c4 v_cmpx_eq_u32 exec, s22, v16
-                0xF40C_1531, // 30c8 s_load_dwordx8 s[84:91], s[98:99], s22
-                0x2C00_0000, // 30cc
-                0xBF8C_C07F, // 30d0 s_waitcnt lgkmcnt(0)
-                0xBF80_0000, // 30d4 s_nop 0x0000
-                0xBF80_0000, // 30d8 s_nop 0x0000
-                0xBF80_0000, // 30dc s_nop 0x0000
-                0xF080_0108, // 30e0 image_sample v14, v[12:13], s[84:91], s[92:95] dim:SQ_RSRC_IMG_2D
-                0x02F5_0E0C, // 30e4
-                0xBEA0_3A20, // 30e8 s_andn2_wrexec_b64 s[32:33], s[32:33]
-                0xBF89_FFF4, // 30ec s_cbranch_execnz label_30C0
-                0xBEFE_041C, // 30f0 s_mov_b64 exec, s[28:29]
-                0xBE98_3A18, // 30f4 s_andn2_wrexec_b64 s[24:25], s[24:25]
-                0xBF89_FFEB, // 30f8 s_cbranch_execnz label_30A8
-                0xBEFE_0414, // 30fc s_mov_b64 exec, s[20:21]
-                0x7E18_021B, // 3100 v_mov_b32 v12, s27
-                0x7E1A_024B, // 3104 v_mov_b32 v13, s75
-                0xBEDE_0400, // 3108 s_mov_b64 s[94:95], s[0:1]
-                0x0218_1817, // 310c v_cndmask_b32 v12, s23, v12, vcc
-                0x021A_1A47, // 3110 v_cndmask_b32 v13, s71, v13, vcc
-                0xD501_000C, // 3114 v_cndmask_b32 v12, v12, s31, s[2:3]
-                0x0008_3F0C, // 3118
-                0xD501_000D, // 311c v_cndmask_b32 v13, v13, s79, s[2:3]
-                0x0008_9F0D, // 3120
-                0xBE82_047E, // 3124 s_mov_b64 s[2:3], exec
-                0xD501_000C, // 3128 v_cndmask_b32 v12, v12, s35, s[4:5]
-                0x0010_470C, // 312c
-                0xD501_000D, // 3130 v_cndmask_b32 v13, v13, s83, s[4:5]
-                0x0010_A70D, // 3134
-                0xD501_000C, // 3138 v_cndmask_b32 v12, v12, s55, s[6:7]
-                0x0018_6F0C, // 313c
-                0xD501_000D, // 3140 v_cndmask_b32 v13, v13, s39, s[6:7]
-                0x0018_4F0D, // 3144
-                0xD501_000C, // 3148 v_cndmask_b32 v12, v12, s59, s[18:19]
-                0x0048_770C, // 314c
-                0xD501_000D, // 3150 v_cndmask_b32 v13, v13, s43, s[18:19]
-                0x0048_570D, // 3154
-                0xD501_000C, // 3158 v_cndmask_b32 v12, v12, s63, s[12:13]
-                0x0030_7F0C, // 315c
-                0xD501_000D, // 3160 v_cndmask_b32 v13, v13, s47, s[12:13]
-                0x0030_5F0D, // 3164
-                0xBE8C_047E, // 3168 s_mov_b64 s[12:13], exec
-                0xD501_000C, // 316c v_cndmask_b32 v12, v12, s67, s[16:17]
-                0x0040_870C, // 3170
-                0xD501_000F, // 3174 v_cndmask_b32 v15, v13, s51, s[16:17]
-                0x0040_670D, // 3178
-                0x341A_1884, // 317c v_lshlrev_b32 v13, 4, v12
-                0x341E_1E85, // 3180 v_lshlrev_b32 v15, 5, v15
-                0xD760_003B, // 3184 v_readlane_b32 s59, v56, 5 (3 in the title's code)
-                0x0001_0B38, // 3188
-        ],
-    },
-    // CS_TV_Tiled (transmission volumetrics for water): thread groups of 8x8, one console
-    // wave; v0, v1 the thread's x and y in the tile. The lanes taken out of EXEC on the way in
-    // (outside the image at 0x94; the dry pixels at 0x128, by the test of the two gathers at
-    // 0x118 with s6, which store nothing; and at 0x1f0 the lanes whose four texels picked at
-    // 0x130-0x148 are all zero, which have stored their defaults at 0x1d4-0x1e4) are never put
-    // back but for the wave sums of 0x570-0x6f0, which touch no LDS; each of those
-    // `s_cbranch_execz` goes to the `s_endpgm` at 0x3834. So
-    // from 0x1f0 (`s_andn2_b64 exec`) EXEC holds the tile's water lanes, or a part of them, at
-    // every LDS access below. The tile's shared words: at 0x21c-0x238 thread 0 alone
-    // (`v_or_b32 v19, v1, v0`, `v_cmpx_eq_u32 exec, 0, v19` at 0x224, EXEC put back from
-    // s[10:11] at 0x238) writes LDS[0] = 0 and LDS[4] = -1 (`ds_write2_b32` at 0x230): the
-    // identities of the `ds_max_u32` into LDS[0] at 0x440 and the `ds_min_u32` into LDS[4] at
-    // 0x408, whose values are the f16 of a depth over the lane's y and x bytes (0x39c,
-    // 0x3ec-0x3fc, 0x434-0x43c). The `ds_read2_b32` at 0x4c4 reads both words back, and
-    // 0x4fc-0x530 pick the max lane and the min lane by those coordinate bytes. Nothing else
-    // in the program touches LDS.
-    //
-    // When thread 0 of a tile is a dry pixel and other lanes are water, nothing writes the two
-    // words: the min, the max and the two lanes picked from them come from whatever the memory
-    // held, which on the host is undefined (a group's shared memory starts with no value). The
-    // replacement is the `v_cmpx` at 0x224, so that every water lane writes the same two
-    // constants to the same two dwords: the title's initial values in every tile that goes on
-    // to use them, since EXEC at 0x408, 0x440 and 0x4c4 is a part of EXEC at 0x230. Nothing
-    // between 0x224 and 0x238 reads EXEC but the store, v19 and v20 are written again at 0x24c
-    // and 0x254 before any read, and the `v_cmpx` writes no other register. Where thread 0 is
-    // water the words get the values they got before. On the console the code is as valid and
-    // gives the same words.
-    // The program 5dc3b25986622949 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 14528,
-        fnv: 0xdd96_a4a9_16a1_62b7,
-        from: 0x224,
-        to: 0x228,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 224 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
-    // TV_Tiled_LocalLights 6f225b641c5b0708: the same tile and the same words as
-    // CS_TV_Tiled 5dc3b25986622949 above. EXEC holds the water lanes from 0x200
-    // (`s_andn2_b64 exec`; the lanes taken out on the way in are put back only for the wave
-    // sums of 0x580-0x700, which touch no LDS, and their `s_cbranch_execz` go to the
-    // `s_endpgm` at 0x5794); thread 0 alone (`v_cmpx_eq_u32 exec, 0, v19` at 0x238, EXEC put
-    // back at 0x24c) writes LDS[0] = 0 and LDS[4] = -1 (0x244); `ds_min_u32` at 0x41c,
-    // `ds_max_u32` at 0x454, `ds_read2_b32` at 0x4e4, the lanes picked by the coordinate bytes
-    // from 0x520. The replacement is the `v_cmpx` at 0x238, for the same reason; v19 and v20
-    // are written again at 0x260 and 0x268.
-    Code {
-        len: 22592,
-        fnv: 0x8ea4_3934_218a_8a8f,
-        from: 0x238,
-        to: 0x23c,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 238 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
-    // TV_Tiled_LocalLights 6f225b641c5b0708 again (a second stretch of the same code): the loop
-    // over the light bits of one word, 0x3038-0x48bc, inside the loop over the words
-    // 0x2f50-0x48c4 ([`WHOLE`]). On entry s0 is the word's bits in range (0x301c: the
-    // exchanged first-lane read at 0x3018 ANDed with the wave OR at 0x2fe4), and the compiler
-    // carries the bits still to visit through a VGPR: `v_mov_b32 v105, s0` (0x3030) or
-    // `v_mov_b32 v105, s6` (0x3038, s6 = s89 ^ s88 from 0x48b4) and back with
-    // `v_readfirstlane_b32 s88, v105` (0x3040). The loop ends when one bit is left
-    // (`s_cmp_eq_u32 s88, s89`, 0x48b8; s89 = 1 << ff1(s88), 0x3048-0x3050), after at most 32
-    // rounds. EXEC at 0x3030 and 0x3038 is the lanes of the region at 0x2ea4 (none taken out
-    // until 0x3058; 0x48b0 puts back EXEC of 0x3044), never empty there, so the console's s88
-    // is s0, then s6: scalars of the wave. On a host of 32-lane waves the read at 0x3040 stands
-    // where not every lane runs and is the host wave's own first lane; a host wave with no lane
-    // of the region (the other one has them, or the region's lanes skip at 0x3028 when s0 is 0
-    // while the others go round) reads a thread whose v105 the v_movs never wrote. Its s88
-    // then never changes, and unless that stale number has one bit set the loop goes to the
-    // iteration limit and the wave leaves the program before its stores at 0x5774-0x578c.
-    // The replacement moves the scalar itself: s_mov_b32 s88, s0 and s88, s6 in place of the
-    // two v_movs, and no read at 0x3040. v105 is written again at 0x3054 under the same EXEC
-    // before any other read (0x3058; 0x4880 on), so no lane's v105 changes for anything that
-    // reads it. On the console the code gives the same s88.
-    Code {
-        len: 22592,
-        fnv: 0x8ea4_3934_218a_8a8f,
-        from: 0x3030,
-        to: 0x3044,
-        every_host: false,
-        words: &[
-            0xBED8_0300, // 3030 s_mov_b32 s88, s0 (v_mov_b32 v105, s0 in the title's code)
-            0xBF82_0002, // 3034 s_branch 2 (to 0x3040, as in the title's code)
-            0xBED8_0306, // 3038 s_mov_b32 s88, s6 (v_mov_b32 v105, s6)
-            // 303c s_nop 0; 3040 s_nop 0 (v_readfirstlane_b32 s88, v105)
-        ],
-    },
-    // CS_TransmissionVolumetrics 6871d6e4b3ac9a10, the transmission volumetrics for water
-    // run over the whole half-size image (8x8 groups, one console wave, group ids x and y
-    // from s7 and s8), where CS_TV_Tiled 5dc3b25986622949 runs over a tile list: the title
-    // dispatches it directly at ceil(W/8) x ceil(H/8) of the half-size image (140x79 at a
-    // render size of 2227x1252). Each lane gathers two depths at 0xc0
-    // and 0xc8: table +0x160 (the water depth) and +0x100 (a 1x1 fallback texture in the
-    // runs looked at). At 0x100 the lanes whose first gather is all zero branch to 0x108; of them those
-    // whose second is all zero too store their defaults at 0x178-0x180 and leave, the rest
-    // run the first copy of the body (0x194 to 0x587c); the other lanes, those with water,
-    // run the second copy (from 0x5880, EXEC from `s_andn2_b64 exec, s[80:81]`). The two
-    // copies are the same code. Each begins as CS_TV_Tiled's tile does: thread 0 alone
-    // (`v_or_b32 v20, v1, v0`, `v_cmpx_eq_u32 exec, 0, v20`, EXEC put back from s[14:15]
-    // after the store) writes LDS[0] = 0 and LDS[4] = -1 (`ds_write2_b32`, 0x1cc and
-    // 0x58c4), the identities of the `ds_min_u32` into LDS[4] (0x3c0, 0x5ac0) and the
-    // `ds_max_u32` into LDS[0] (0x414, 0x5b18), and the `ds_read2_b32` (0x4b4, 0x5ba8)
-    // reads both back to pick the group's min and max lanes. Nothing else touches LDS.
-    //
-    // A group whose thread 0 is a dry pixel and whose other lanes are water runs the second
-    // copy with nothing having written the two words: the min, the max and the lanes picked
-    // come from undefined memory, and the group's texels of the transmission data are
-    // wrong (CS_Transmission cad2edef5ecea3ba then finds no weight at its taps and writes
-    // black 16x16 blocks of render pixels along the waterline). The replacement is each
-    // `v_cmpx`, as for CS_TV_Tiled: every lane of the copy writes the same two constants
-    // to the same two dwords before its `ds_min`/`ds_max`, since EXEC at those is a part of
-    // EXEC at the store. The first copy has no lanes where the second gather reads a zero
-    // texture, so no group runs both copies and inherits words from the other; where thread
-    // 0 runs the copy the words are those it wrote before. v19 and v20 are written again
-    // before any read (0x1d8 and 0x1e0; 0x5934 and 0x5a88), the `v_cmpx` writes no other
-    // register, and nothing between it and the EXEC restore reads EXEC but the store.
-    Code {
-        len: 44800,
-        fnv: 0x19f9_5310_bb6c_3a94,
-        from: 0x1c0,
-        to: 0x1c4,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 1c0 s_nop 0 (v_cmpx_eq_u32 exec, 0, v20 in the title's code)
-        ],
-    },
-    // CS_TransmissionVolumetrics 6871d6e4b3ac9a10 again: the second copy's thread 0 store.
-    Code {
-        len: 44800,
-        fnv: 0x19f9_5310_bb6c_3a94,
-        from: 0x58b8,
-        to: 0x58bc,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 58b8 s_nop 0 (v_cmpx_eq_u32 exec, 0, v20 in the title's code)
-        ],
-    },
-    // CS_TransmissionVolumetrics_VolumePortalsOnly a10179ab7eda0dc3: the same program with
-    // the same two copies and the same words (first copy `v_cmpx_eq_u32 exec, 0, v19` at
-    // 0x1c0 before the `ds_write2_b32` at 0x1cc, v19 and v20 written again at 0x1e0 and
-    // 0x1e8; second copy from 0x5714, the `v_cmpx` at 0x5728 before the store at 0x5734, v19
-    // and v20 written again at 0x5748 and 0x57b8). The replacement is each `v_cmpx`, for the
-    // same reason.
-    Code {
-        len: 44032,
-        fnv: 0x3167_8bb5_96b1_579e,
-        from: 0x1c0,
-        to: 0x1c4,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 1c0 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
-    Code {
-        len: 44032,
-        fnv: 0x3167_8bb5_96b1_579e,
-        from: 0x5728,
-        to: 0x572c,
-        every_host: true,
-        words: &[
-            0xBF80_0000, // 5728 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
-        ],
-    },
-    // VS_WaterResolveTiled_Variant 24abbd85477b8da6, the vertex program of the four water surface
-    // draws (PS_ResolveDeferred_0..3): six vertices for each 128x128 block of the screen, the
-    // block the vertex number / 6, two triangles that cover it. The corner comes from bits 1
-    // and 0 of the vertex number, after `v_cndmask_b32 v0, v0, v7, vcc` at 0x1d8 adds 2 to it
-    // (v7 = v0 + 2 at 0x1a4) for the vertices whose place in the block, v3 = v0 - 6 * block at
-    // 0x1c8, is above 2 (`v_cmp_lt_u32 vcc, 2, v3` at 0x1cc): places 0..5 take the corners of
-    // vertex numbers 0, 1, 2, 5, 6, 7 of the block's start, and the two triangles cover the
-    // block. The translation rebuilds vcc at 0x1cc from the mask tests whose results vcc held
-    // before (a chain of i1 selects over the block masks' bits and the user data flags, which
-    // reduces to the compare wherever a lane reaches it), and the host runs it as if the compare
-    // were false: in PIX's vertex outputs of a capture (frame at 2304x1296, the first of the four
-    // draws, 1188 vertices) places 3..5 take the corners of numbers 3, 4, 5, the second triangle
-    // of each block crosses the first, and half-blocks along a diagonal are never covered: the
-    // water's stencil and colour have diamond and rectangle holes there.
-    //
-    // The replacement computes the same number without vcc: v3 = ((place + 1) >> 1) & 2 (2 for
-    // places 3, 4, 5, 0 for 0, 1, 2) added to v0, with 6 * block as one `v_mul_u32_u24` (the
-    // block is below 2^24) in place of the shift and `v_lshl_add_u32`, so that the stretch keeps
-    // its length. The other instructions are the title's, in its order but the block product
-    // before the second `v_rcp_f32` that reuses v4. vcc and v7 are read nowhere after 0x1d8, and
-    // v3 and v4 are written again before any other read (0x1dc and 0x1d0).
-    Code {
-        len: 704,
-        fnv: 0x38bf_6bf8_a176_2414,
-        from: 0x1a4,
-        to: 0x1dc,
-        every_host: true,
-        words: &[
-            0x7E0A_540F, // 1a4 v_rcp_f32 v5, s15 (the title's at 0x1a8)
-            0x7E02_0D01, // 1a8 v_cvt_f32_u32 v1, v1 (0x1ac)
-            0x7E04_0D02, // 1ac v_cvt_f32_u32 v2, v2 (0x1b0)
-            0x2C06_0682, // 1b0 v_lshrrev_b32 v3, 2, v3 (0x1b4): the block
-            0x1608_0686, // 1b4 v_mul_u32_u24 v4, 6, v3 (0x1b8 and 0x1bc: 6 * block)
-            0x4C06_0900, // 1b8 v_sub_nc_u32 v3, v0, v4 (0x1c8: the place in the block)
-            0x7E08_540E, // 1bc v_rcp_f32 v4, s14 (0x1c4)
-            0x4A06_0681, // 1c0 v_add_nc_u32 v3, 1, v3
-            0x2C06_0681, // 1c4 v_lshrrev_b32 v3, 1, v3
-            0x3606_0682, // 1c8 v_and_b32 v3, 2, v3
-            0x4A00_0700, // 1cc v_add_nc_u32 v0, v0, v3 (0x1d8, without vcc and v7)
-            0x0E08_08FF, // 1d0 v_mul_legacy_f32 v4, lit(0x43800000), v4 (0x1d0)
-            0x4380_0000, // 1d4
-            // 1d8 s_nop 0
-        ],
-    },
-    // CS_TemporalResolve1_Alpha: the tile's count of traced samples, taken as 0 where the trace
-    // is as large as the output.
-    //
-    // A group of 64 threads resolves 8 x 8 pixels from a cache of 8 x 8 traced samples in LDS
-    // (cell c = 8 * column + row: the sample's place at LDS[4 + 4c], its light at
-    // LDS[260 + 12c], filled by the loop 0x2c8-0x484, one cell a lane). The cache starts two
-    // cells left of and above the tile (0x26c, 0x270); a cell is `s30` trace texels and a
-    // texel `s10` output pixels (s10 = round(output width / trace width), 0x150-0x194). With
-    // the trace at half the output's size the tile is 4 x 4 texels, which the cache holds
-    // with a border of two. `s30` is 1, or 2 where fewer than 5 of the tile's 16 quads of
-    // threads have a traced sample (bit 29 of the packed word clear: the mask in LDS[0],
-    // 0x118-0x138, counted at 0x174 and compared at 0x180). The title's ray budget has then
-    // traced one texel in four, the one at the frame's offset (bits 2 and 3 of the constant
-    // at 0x180), the cache takes those (0x2ec-0x30c), and a thread has a sample of its own
-    // only if its own texel was traced (0x8c4).
-    //
-    // With global illumination quality ultra the trace is as large as the output (s10 = 1)
-    // and the title traces one texel in four at the frame's offset in every tile (measured:
-    // 44,780 of a frame's 44,798 traced words at even x and odd y, the other three words of
-    // each quad marked with bit 29 and without light). A quad of threads is then four texels
-    // and each holds a traced one: the count is 16, `s30` 1, and the cache is the 8 x 8
-    // texels from two left of and above the tile, three in four of them without light. The
-    // threads of the tile's columns and rows 6 and 7 look up cells 8 and 9 (0x798, 0x79c,
-    // 0x8c8-0x8e4): past the cache, light from LDS no lane wrote. On the output that is
-    // speckles of any colour in columns 5 to 7 of every 8 x 8 tile of glass (of one frame's
-    // 29,384 texels far off their neighbours, 25,749 in the tiles of count 16 and 23,522 of
-    // those in columns 5 to 7).
-    //
-    // The replacement multiplies the count by bit 30 of the rounded ratio's float (1.0 is
-    // 0x3f800000, 2.0 and more have the bit): 0 with the trace as large as the output, so
-    // that such a tile takes `s30` = 2 as the title's own tiles of few samples do, and with
-    // them the test at 0x904-0x928 (a count under 5 or over 8); the count itself otherwise.
-    // The words from 0x14c to 0x174 are the title's, moved up over its two `s_waitcnt`
-    // (0x14c, 0x170); the `ds_read_b32` stays at 0x164. v10 holds the ratio only up to the
-    // `v_rndne_f32` and is written again at 0x18c. On the console the code is as valid.
-    // The program 34992f2b65a789a5 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x14c,
-        to: 0x180,
-        every_host: true,
-        words: &[
-            0x7E14_5406, // 14c v_rcp_f32 v10, s6 (the title's at 0x150)
-            0xF420_025E, // 150 s_buffer_load_dword s9, s[60:63], 0x90 (0x154)
-            0xFA00_0090, // 154
-            0xF000_1108, // 158 image_load v11, v6, s[20:27] (0x15c)
-            0x4005_0B06, // 15c
-            0x0E14_142C, // 160 v_mul_legacy_f32 v10, s44, v10 (0x16c)
-            0xD8D8_0000, // 164 ds_read_b32 v6, v6 (0x164)
-            0x0600_0006, // 168
-            0xD764_000D, // 16c v_bcnt_u32_b32 v13, v6, 0 (0x174)
-            0x0001_0106, // 170
-            0x7E0C_470A, // 174 v_rndne_f32 v6, v10 (0x17c)
-            0x2C14_0C9E, // 178 v_lshrrev_b32 v10, 30, v6: 1 for a ratio of 2.0 or more, else 0
-            0x161A_150D, // 17c v_mul_u32_u24 v13, v13, v10: the count, or 0
-        ],
-    },
-    // CS_TemporalResolve2_Opaque_FrameStatistics: the thread's cell in the cache of traced
-    // samples, kept inside the cache.
-    //
-    // The cache of CS_TemporalResolve1_Alpha above (8 x 8 cells from two left of and above
-    // the tile, 0x258 and 0x25c, filled by the loop 0x2a0-0x48c), a cell always one trace
-    // texel: this program counts no samples and has no wider cell. Column = the thread's
-    // texel x - the first column (0x624), row likewise (0x630); the thread's own sample is
-    // read at cell 8 * column + row (0x668-0x684) and the 5 x 5 cells around it at
-    // 0x7e8-0xb5c, each taken only if its light is not 0 (0x82c-0x854) and weighted by the
-    // place stored with it. With the trace at half the output's size column and row are
-    // 2..5. With global illumination quality ultra the trace is as large as the output and
-    // they are 2..9: the threads of the tile's columns and rows 6 and 7 read past the cache
-    // (column 8 and 9: LDS no lane wrote; row 8 and 9: rows 0 and 1 of the next column).
-    //
-    // The replacement keeps column and row at 7 or under: a `v_min_u32` in place of each of
-    // the two `s_waitcnt` at 0x644 and 0x654, behind the last writes of v12 and v11 (0x624,
-    // 0x630) and in front of every read. Those threads then take the cell of the nearest
-    // texel the cache holds, and around it cells whose stored places keep their weights
-    // right; the cells past the cache that the 5 x 5 reads still reach hold no light, by the
-    // program's entry in `UNWRITTEN_LDS`. With column and row 2..5 nothing changes. On the
-    // console the code is as valid.
-    // The program 71883e40620a567a (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x644,
-        to: 0x648,
-        every_host: true,
-        words: &[
-            0x2618_1887, // 644 v_min_u32 v12, 7, v12 (s_waitcnt vmcnt(1) in the title's code)
-        ],
-    },
-    Code {
-        len: 8512,
-        fnv: 0x425f_4f8e_ab8c_7578,
-        from: 0x654,
-        to: 0x658,
-        every_host: true,
-        words: &[
-            0x2616_1687, // 654 v_min_u32 v11, 7, v11 (s_waitcnt vmcnt(0) in the title's code)
-        ],
-    },
-    // CS_Tiling_Generate_Water: the water's four dispatch arguments, with the trace as large as
-    // the output.
-    //
-    // Thread 0 of each 16 x 16 pixel tile that holds water (8 x 8 threads of 2 x 2 pixels)
-    // counts the tile into a buffer of four arguments (the descriptor at table 1 +0x80): four
-    // groups to the first (+0, 0x27c) and eight to the second (+32, 0x2d8) always, with the
-    // tile's place in pixels to one list (table 1 +0x160, 0x31c); and only with the trace
-    // narrower than the output (`v_cmp_ge_f32` of the constants' +0x20 and +0x50 at 0x178, the
-    // branch at 0x184) one group to the third (+64, 0x1c4), two to the fourth (+96, 0x21c) and
-    // the tile's place in trace texels to a second list (table 1 +0x100, 0x240). The title
-    // dispatches CS_TemporalResolve2_Water from the third argument at every size, and with
-    // global illumination quality ultra (the trace as large as the output) nothing writes it:
-    // the resolve runs no group and the water's traced reflections are missing.
-    //
-    // The resolve's own code for that size takes four groups to a tile (its entry below), so
-    // the replacement gives the third argument four groups to a tile there and leaves the rest
-    // of that path out: s70 = 2 with the trace as large as the output, else 0, from the two
-    // widths compared as words (both are positive floats, whose order is their bits' order;
-    // a scalar compare, since a flag taken from the lane mask of the `v_cmp` would be a
-    // wave's value where not every lane runs), in the `s_waitcnt` slot at 0x174 and one
-    // more, the `v_cmp` and the `s_and_b64` moved down over the branch; the tile's count shifted
-    // by s70 before the add to +64 (the moves at 0x1b8-0x1c0, over the `s_nop`); and the branch
-    // to 0x248 behind that add (in place of the `s_waitcnt` at 0x1d4), with VCC as the
-    // `s_and_b64` left it (the `v_cmpx` at 0x1b0 writes EXEC alone). With the trace narrower
-    // s70 is 0 and the code does what it did. v3 and v4 are written again from 0x248; no
-    // instruction of the program names s70. On the console the code is as valid.
-    // The program 5e7cd6d3557a6c35 (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 1344,
-        fnv: 0x837b_25ca_afc3_cdd5,
-        from: 0x174,
-        to: 0x188,
-        every_host: true,
-        words: &[
-            0xBF09_1802, // 174 s_cmp_ge_u32 s2, s24 (s_waitcnt lgkmcnt(0) in the title's code)
-            0x8546_8082, // 178 s_cselect_b32 s70, 2, 0
-            0xD406_0002, // 17c v_cmp_ge_f32 s[2:3], s2, s24 (the title's at 0x178)
-            0x0000_3002, // 180
-            0x87EA_027E, // 184 s_and_b64 vcc, exec, s[2:3] (0x180; the branch to 0x248 is gone)
-        ],
-    },
-    Code {
-        len: 1344,
-        fnv: 0x837b_25ca_afc3_cdd5,
-        from: 0x1bc,
-        to: 0x1c4,
-        every_host: true,
-        words: &[
-            0x8F02_4602, // 1bc s_lshl_b32 s2, s2, s70: the tiles, or four groups to a tile
-            0x7E08_0202, // 1c0 v_mov_b32 v4, s2 (the title's at 0x1bc)
-        ],
-    },
-    Code {
-        len: 1344,
-        fnv: 0x837b_25ca_afc3_cdd5,
-        from: 0x1d4,
-        to: 0x1d8,
-        every_host: true,
-        words: &[
-            0xBF87_001C, // 1d4 s_cbranch_vccnz to 0x248 (s_waitcnt vmcnt(0) in the title's code)
-        ],
-    },
-    // CS_TemporalResolve2_Water: the G-buffer and the output addressed by the pixel, with the
-    // trace as large as the output.
-    //
-    // A group is 8 x 8 threads, a thread one trace texel (v10, v11: the tile's place from the
-    // list, the group's place in the tile, the thread's in the group; 0x138-0x1c4). With the
-    // trace narrower than the output a tile is one group; else four (`s75` = 2 at 0x80, the
-    // group's place (group & 1) * 8, (group >> 1) * 8). Either way the code then takes the four
-    // pixels of the G-buffer at twice the thread's place (0x1d0, 0x1d4; the offsets of the four
-    // from the table behind the code, 0x1d8-0x214) and stores four texels of its output there
-    // (0x12f90-0x131c8). That is right for a trace at half the output's size. With global
-    // illumination quality ultra trace, G-buffer and output are one size, and every store lands
-    // at twice its texel's place (measured: 67 texels of the output's corner written, the rest
-    // outside it).
-    //
-    // The replacement keeps the title's addressing where the trace is narrower and takes the
-    // thread's own pixel where it is not: s70 = 2 - s75 (1 narrower, else 0) and s71 = 2 * s70,
-    // set in the two `v_nop` slots at 0xfc and 0x114, behind the last write of s75's count
-    // (0x80) and ahead of its reuse (0x19c); the two shifts by s70 in place of 1; the table's
-    // index `s74 * s71` in place of `s74 << 1`, which is entry 0, the offsets (0, 0), for all
-    // four pixels where the sizes are equal; and the stores' `+ 1` (0x12f90, 0x13058) `+ s70`.
-    // The four pixels a thread then works out are its own, four times over, with the flag that
-    // marks a pixel as traced already set for all four (0x1b8, 0x338), and the four stores write
-    // one texel the same value. SCC is dead at 0xfc and 0x114 (set again at 0x144), and no
-    // instruction of the program names s70 or s71. On the console the code is as valid.
-    // The program 9a33a94e28209a2f (the first 16 hex digits of its container's BLAKE3).
-    Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
-        from: 0xfc,
-        to: 0x100,
-        every_host: true,
-        words: &[
-            0x81C6_4B82, // fc s_sub_i32 s70, 2, s75 (v_nop in the title's code)
-        ],
-    },
-    Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
-        from: 0x114,
-        to: 0x118,
-        every_host: true,
-        words: &[
-            0x8F47_8146, // 114 s_lshl_b32 s71, s70, 1 (v_nop in the title's code)
-        ],
-    },
-    Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
-        from: 0x1d0,
-        to: 0x1dc,
-        every_host: true,
-        words: &[
-            0x3402_1646, // 1d0 v_lshlrev_b32 v1, s70, v11 (by 1 in the title's code)
-            0x3400_1446, // 1d4 v_lshlrev_b32 v0, s70, v10 (by 1)
-            0x9302_474A, // 1d8 s_mul_i32 s2, s74, s71 (s_lshl_b32 s2, s74, 1)
-        ],
-    },
-    Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
-        from: 0x12f90,
-        to: 0x12f94,
-        every_host: true,
-        words: &[
-            0x4A0C_0046, // 12f90 v_add_nc_u32 v6, s70, v0 (1 in the title's code)
-        ],
-    },
-    Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
-        from: 0x13058,
-        to: 0x1305c,
-        every_host: true,
-        words: &[
-            0x4A02_0246, // 13058 v_add_nc_u32 v1, s70, v1 (1 in the title's code)
-        ],
-    },
-]
+    // POPS critical-section bypass shared by all 10 `PS_PedTexturedCutOutTint_Zero`
+    // builds: substitutes synthetic non-overlapping collision metadata (wave id 1,
+    // packer 0, overlap bit 0) and exiting wave id 1 so the spin-wait loop is
+    // bypassed while host ROV declarations (`ordered_views.rs`) enforce primitive
+    // ordering across overlapping pixel fragments.
+    const POPS_BYPASS_SEQ: &[u32] = gfx10_stream![
+        0x00 => [0xBE81_0380] "s_mov_b32 s1, 0 (packer = 0)",
+        0x04 => [0xBF80_0000] "s_nop 0",
+        0x08 => [0x7E18_0F0C] "v_cvt_u32_f32 v12, v12",
+        0x0c => [0x7E1C_0F0E] "v_cvt_u32_f32 v14, v14",
+        0x10 => [0xBE82_0381] "s_mov_b32 s2, 1 (wave id = 1)",
+        0x14 => [0xBF80_0000] "s_nop 0",
+        0x18 => [0x7E16_0F0B] "v_cvt_u32_f32 v11, v11",
+        0x1c => [0x8F01_8101] "s_lshl_b32 s1, s1, 1",
+        0x20 => [0x3418_1886] "v_lshlrev_b32 v12, 6, v12",
+        0x24 => [0x341C_1C8B] "v_lshlrev_b32 v14, 11, v14",
+        0x28 => [0xBE85_0380] "s_mov_b32 s5, 0 (overlapped wave id = 0)",
+        0x2c => [0xBF80_0000] "s_nop 0",
+        0x30 => [0xBE84_0702] "s_not_b32 s4, s2",
+        0x34 => [0xBE80_0380] "s_mov_b32 s0, 0 (overlap flag = 0)",
+        0x38 => [0x8801_8101] "s_or_b32 s1, s1, 1",
+        0x3c => [0x8105_0405] "s_add_i32 s5, s5, s4",
+        0x40 => [0xD772_000B, 0x043A_170C] "v_or3_b32 v11, v12, v11, v14",
+        0x48 => [0x7E08_0F04] "v_cvt_u32_f32 v4, v4",
+        0x4c => [0xBF06_8000] "s_cmp_eq_u32 s0, 0",
+        0x50 => [0xB981_1019] "s_setreg_b32 hwreg(POPS_PACKER), s1",
+        0x54 => [0x8580_807E] "s_cselect_b64 s[0:1], exec, 0",
+        0x58 => [0x8102_0481] "s_add_i32 s2, 1, s4 (exiting wave = 1)",
+        0x5c => [0x3418_1690] "v_lshlrev_b32 v12, 16, v11",
+        0x60 => [0x3616_08FF, 0x0000_FFFF] "v_and_b32 v11, 0xffff, v4",
+        0x68 => [0xBF08_0502] "s_cmp_gt_u32 s2, s5",
+        0x6c => [0x8582_807E] "s_cselect_b64 s[2:3], exec, 0",
+        0x70 => [0xD76F_0004, 0x023D_090B] "v_lshl_or_b32 v4, v11, 4, 15",
+        0x78 => [0x8880_0200] "s_or_b64 s[0:1], s[0:1], s[2:3]",
+        0x7c => [0x87EA_007E] "s_and_b64 vcc, exec, s[0:1]",
+        0x80 => [0xBF87_0004] "s_cbranch_vccnz +0x04 -> skip wait",
+        0x84 => [0xBF8E_FFFF] "s_sleep 0xffff",
+        0x88 => [0x8100_0481] "s_add_i32 s0, 1, s4 (exiting wave = 1)",
+    ];
+
+    gfx10_patch_table![
+        // `CS_DefragHeap_ComputeRelocations` (128x1x1, two Wave64 groups):
+        // Replaces the Wave64-dependent heap block scan (0x0cc..0x5dc) on Wave32
+        // hosts with single-lane-per-wave walks (`DEFRAG_SCAN_SEQ`) that produce
+        // identical LDS lists and counts without cross-half barriers.
+        patch "CS_DefragHeap_ComputeRelocations#0 (02384a60fda6f2d0)" {
+            program: (2880, 0xbb0a_7864_d480_5479),
+            span: 0x00cc .. 0x05dc,
+            scope: wave32_only,
+            body: DEFRAG_SCAN_SEQ,
+        },
+        patch "CS_DefragHeap_ComputeRelocations#1 (22338086ea4c5364)" {
+            program: (2880, 0xd18d_1f34_9527_02ae),
+            span: 0x00cc .. 0x05dc,
+            scope: wave32_only,
+            body: DEFRAG_SCAN_SEQ,
+        },
+
+        // `CalcChunkOffsets` (792af18f4ca4c474):
+        // Console indirect mesh dispatch ignores Y/Z counts, so the title wrote
+        // (groups, 0, 0, 0). Host D3D12 `DispatchMesh` multiplies X*Y*Z, making
+        // tessellated draws empty unless Y and Z (v5, v6) are initialized to 1.
+        patch "CalcChunkOffsets: fix indirect DispatchMesh Y/Z dimensions" {
+            program: (768, 0x89a2_528d_b866_59d0),
+            span: 0x01c4 .. 0x01cc,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01c4 => [0x7E0A_0281] "v_mov_b32 v5, 1 (was 0)",
+                0x01c8 => [0x7E0C_0281] "v_mov_b32 v6, 1 (was 0)",
+            ],
+        },
+
+        // `PS_PedTexturedCutOutTint_Zero` (10 builds):
+        // Replaces `LOAD_COLLISION_WAVEID` (s18) / `src_pops_exiting_wave_id`
+        // wait loops with `POPS_BYPASS_SEQ`; host primitive ordering is enforced
+        // via ROV UAV handles declared in `ordered_views.rs`.
+        patch "PS_PedTexturedCutOutTint_Zero#0 (8c5ae9ea0f2158eb)" {
+            program: (12544, 0xc0b5_fee4_8189_eac6),
+            span: 0x2d3c .. 0x2dc8,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#1 (a76619e2dcb45652)" {
+            program: (12544, 0x0d3d_a701_c314_2bfc),
+            span: 0x2d3c .. 0x2dc8,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#2 (aafcf40b30b9df18)" {
+            program: (12544, 0x9dae_2159_b3ba_f2da),
+            span: 0x2d3c .. 0x2dc8,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#3 (c1dacd75698a5db8)" {
+            program: (12544, 0x360c_f888_fda3_ba53),
+            span: 0x2d3c .. 0x2dc8,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#4 (c94ff21793ffd81e)" {
+            program: (12544, 0xb9e3_5213_7512_6957),
+            span: 0x2d3c .. 0x2dc8,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#5 (f0296ce9fbe481cb)" {
+            program: (12544, 0x6e52_c079_642e_05b6),
+            span: 0x2d3c .. 0x2dc8,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#6 (09cee52e3ebbdf51)" {
+            program: (13120, 0xafe8_a8de_c021_bf16),
+            span: 0x2f94 .. 0x3020,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#7 (1b1bee1ab00a82b5)" {
+            program: (13120, 0x666d_e27d_4f9d_bbb1),
+            span: 0x2f94 .. 0x3020,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#8 (5ac9e7769a54e90c)" {
+            program: (13120, 0x05f9_7ee1_33cf_94b3),
+            span: 0x2f94 .. 0x3020,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+        patch "PS_PedTexturedCutOutTint_Zero#9 (bb3f113d13bd2788)" {
+            program: (13120, 0x3865_f318_9dcb_baa7),
+            span: 0x2f94 .. 0x3020,
+            scope: all_hosts,
+            body: POPS_BYPASS_SEQ,
+        },
+
+        // `PS_VoxelizeVisiblity` (405bfb31f54125ae):
+        // Relocates scalar spill of s59 in VGPR v56 from lane 3 (previously used
+        // for lane-mask low word s34) to unused lane 5 at 0x2df8 and 0x3184 so
+        // the post-block join no longer merges a lane mask with an opaque scalar.
+        patch "PS_VoxelizeVisiblity: move s59 spill from v56 lane 3 to lane 5" {
+            program: (17024, 0xa936_ffd2_ae90_59be),
+            span: 0x2df8 .. 0x318c,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x2df8 => [0xD761_0038, 0x0001_0A3B] "v_writelane_b32 v56, s59, 5 (was lane 3)",
+                0x2e00 => [0xF408_1504, 0xFA00_0060] "s_load_dwordx4 s[84:87], s[8:9], 0x60",
+                0x2e08 => [0x812E_FF68, 0x0000_0850] "s_add_i32 s46, s104, 0x850",
+                0x2e10 => [0xBE80_045E] "s_mov_b64 s[0:1], s[94:95]",
+                0x2e14 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x2e18 => [0xF430_052A, 0x3E00_0000] "s_buffer_load_dwordx16 s[20:35], s[84:87], s31",
+                0x2e20 => [0xF430_0C2A, 0xB800_0000] "s_buffer_load_dwordx16 s[48:63], s[84:87], s92",
+                0x2e28 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x2e2c => [0x7E10_0218] "v_mov_b32 v8, s24",
+                0x2e30 => [0x0210_1014] "v_cndmask_b32 v8, s20, v8, vcc",
+                0x2e34 => [0xD501_0008, 0x0008_3908] "v_cndmask_b32 v8, v8, s28, s[2:3]",
+                0x2e3c => [0xD501_0008, 0x0010_4108] "v_cndmask_b32 v8, v8, s32, s[4:5]",
+                0x2e44 => [0xD501_0008, 0x0018_6108] "v_cndmask_b32 v8, v8, s48, s[6:7]",
+                0x2e4c => [0xF430_092A, 0x5C00_0000] "s_buffer_load_dwordx16 s[36:51], s[84:87], s46",
+                0x2e54 => [0xD501_0008, 0x0048_6908] "v_cndmask_b32 v8, v8, s52, s[18:19]",
+                0x2e5c => [0xD501_0008, 0x0030_7108] "v_cndmask_b32 v8, v8, s56, s[12:13]",
+                0x2e64 => [0xD501_0008, 0x0040_7908] "v_cndmask_b32 v8, v8, s60, s[16:17]",
+                0x2e6c => [0xF430_0D2A, 0xB000_0000] "s_buffer_load_dwordx16 s[52:67], s[84:87], s88",
+                0x2e74 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x2e78 => [0xBEC2_047E] "s_mov_b64 s[66:67], exec",
+                0x2e7c => [0x3412_1084] "v_lshlrev_b32 v9, 4, v8",
+                0x2e80 => [0x7E10_0238] "v_mov_b32 v8, s56",
+                0x2e84 => [0x0210_1034] "v_cndmask_b32 v8, s52, v8, vcc",
+                0x2e88 => [0xD501_0008, 0x0008_7908] "v_cndmask_b32 v8, v8, s60, s[2:3]",
+                0x2e90 => [0xD501_0008, 0x0010_8108] "v_cndmask_b32 v8, v8, s64, s[4:5]",
+                0x2e98 => [0xBEC0_047E] "s_mov_b64 s[64:65], exec",
+                0x2e9c => [0xD501_0008, 0x0018_4908] "v_cndmask_b32 v8, v8, s36, s[6:7]",
+                0x2ea4 => [0xD501_0008, 0x0048_5108] "v_cndmask_b32 v8, v8, s40, s[18:19]",
+                0x2eac => [0xD501_0008, 0x0030_5908] "v_cndmask_b32 v8, v8, s44, s[12:13]",
+                0x2eb4 => [0xD501_0008, 0x0040_6108] "v_cndmask_b32 v8, v8, s48, s[16:17]",
+                0x2ebc => [0x341C_1085] "v_lshlrev_b32 v14, 5, v8",
+                0x2ec0 => [0x7E28_0509] "v_readfirstlane_b32 s20, v9",
+                0x2ec4 => [0x7DA4_1214] "v_cmpx_eq_u32 exec, s20, v9",
+                0x2ec8 => [0xBEC4_047E] "s_mov_b64 s[68:69], exec",
+                0x2ecc => [0xBEC6_047E] "s_mov_b64 s[70:71], exec",
+                0x2ed0 => [0x7E30_050E] "v_readfirstlane_b32 s24, v14",
+                0x2ed4 => [0x7DA4_1C18] "v_cmpx_eq_u32 exec, s24, v14",
+                0x2ed8 => [0xF408_0F07, 0x2800_0000] "s_load_dwordx4 s[60:63], s[14:15], s20",
+                0x2ee0 => [0xF40C_0D31, 0x3000_0000] "s_load_dwordx8 s[52:59], s[98:99], s24",
+                0x2ee8 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x2eec => [0xBF80_0000] "s_nop 0",
+                0x2ef0 => [0xBF80_0000] "s_nop 0",
+                0x2ef4 => [0xF080_010A, 0x01ED_081C, 0x0000_001D] "image_sample v8, [v28,v29], s[52:59], s[60:63] 2D",
+                0x2f00 => [0xBEC6_3A46] "s_andn2_wrexec_b64 s[70:71], s[70:71]",
+                0x2f04 => [0xBF89_FFF2] "s_cbranch_execnz 0x2ed0",
+                0x2f08 => [0xBEFE_0444] "s_mov_b64 exec, s[68:69]",
+                0x2f0c => [0xBEC2_3A42] "s_andn2_wrexec_b64 s[66:67], s[66:67]",
+                0x2f10 => [0xBF89_FFEB] "s_cbranch_execnz 0x2ec0",
+                0x2f14 => [0xBEFE_0440] "s_mov_b64 exec, s[64:65]",
+                0x2f18 => [0xF430_112A, 0xB000_0000] "s_buffer_load_dwordx16 s[68:83], s[84:87], s88",
+                0x2f20 => [0x7E12_0219] "v_mov_b32 v9, s25",
+                0x2f24 => [0xF430_0D2A, 0xB800_0000] "s_buffer_load_dwordx16 s[52:67], s[84:87], s92",
+                0x2f2c => [0xBE98_047E] "s_mov_b64 s[24:25], exec",
+                0x2f30 => [0x0212_1215] "v_cndmask_b32 v9, s21, v9, vcc",
+                0x2f34 => [0xBE94_047E] "s_mov_b64 s[20:21], exec",
+                0x2f38 => [0xD501_0009, 0x0008_3B09] "v_cndmask_b32 v9, v9, s29, s[2:3]",
+                0x2f40 => [0xD501_0009, 0x0010_4309] "v_cndmask_b32 v9, v9, s33, s[4:5]",
+                0x2f48 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x2f4c => [0x7E1C_0249] "v_mov_b32 v14, s73",
+                0x2f50 => [0xD501_0009, 0x0018_6B09] "v_cndmask_b32 v9, v9, s53, s[6:7]",
+                0x2f58 => [0x021C_1C45] "v_cndmask_b32 v14, s69, v14, vcc",
+                0x2f5c => [0xD501_0009, 0x0048_7309] "v_cndmask_b32 v9, v9, s57, s[18:19]",
+                0x2f64 => [0xD501_000E, 0x0008_9B0E] "v_cndmask_b32 v14, v14, s77, s[2:3]",
+                0x2f6c => [0xD501_0009, 0x0030_7B09] "v_cndmask_b32 v9, v9, s61, s[12:13]",
+                0x2f74 => [0xD501_000E, 0x0010_A30E] "v_cndmask_b32 v14, v14, s81, s[4:5]",
+                0x2f7c => [0xD501_0009, 0x0040_8309] "v_cndmask_b32 v9, v9, s65, s[16:17]",
+                0x2f84 => [0xD501_000E, 0x0018_4B0E] "v_cndmask_b32 v14, v14, s37, s[6:7]",
+                0x2f8c => [0xD501_000E, 0x0048_530E] "v_cndmask_b32 v14, v14, s41, s[18:19]",
+                0x2f94 => [0xD501_000E, 0x0030_5B0E] "v_cndmask_b32 v14, v14, s45, s[12:13]",
+                0x2f9c => [0xD501_000F, 0x0040_630E] "v_cndmask_b32 v15, v14, s49, s[16:17]",
+                0x2fa4 => [0x341C_1284] "v_lshlrev_b32 v14, 4, v9",
+                0x2fa8 => [0x341E_1E85] "v_lshlrev_b32 v15, 5, v15",
+                0x2fac => [0xBF80_0000] "s_nop 0",
+                0x2fb0 => [0x7E38_050E] "v_readfirstlane_b32 s28, v14",
+                0x2fb4 => [0x7DA4_1C1C] "v_cmpx_eq_u32 exec, s28, v14",
+                0x2fb8 => [0xF408_0F07, 0x3800_0000] "s_load_dwordx4 s[60:63], s[14:15], s28",
+                0x2fc0 => [0xBE9C_047E] "s_mov_b64 s[28:29], exec",
+                0x2fc4 => [0xBEA0_047E] "s_mov_b64 s[32:33], exec",
+                0x2fc8 => [0x7E48_050F] "v_readfirstlane_b32 s36, v15",
+                0x2fcc => [0x7DA4_1E24] "v_cmpx_eq_u32 exec, s36, v15",
+                0x2fd0 => [0xF40C_0D31, 0x4800_0000] "s_load_dwordx8 s[52:59], s[98:99], s36",
+                0x2fd8 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x2fdc => [0xBF80_0000] "s_nop 0",
+                0x2fe0 => [0xBF80_0000] "s_nop 0",
+                0x2fe4 => [0xBF80_0000] "s_nop 0",
+                0x2fe8 => [0xF080_010A, 0x01ED_091A, 0x0000_001B] "image_sample v9, [v26,v27], s[52:59], s[60:63] 2D",
+                0x2ff4 => [0xBEA0_3A20] "s_andn2_wrexec_b64 s[32:33], s[32:33]",
+                0x2ff8 => [0xBF89_FFF3] "s_cbranch_execnz 0x2fc8",
+                0x2ffc => [0xBF80_0000] "s_nop 0",
+                0x3000 => [0xBEFE_041C] "s_mov_b64 exec, s[28:29]",
+                0x3004 => [0xBE98_3A18] "s_andn2_wrexec_b64 s[24:25], s[24:25]",
+                0x3008 => [0xBF89_FFE9] "s_cbranch_execnz 0x2fb0",
+                0x300c => [0xBEFE_0414] "s_mov_b64 exec, s[20:21]",
+                0x3010 => [0xF430_112A, 0xB000_0000] "s_buffer_load_dwordx16 s[68:83], s[84:87], s88",
+                0x3018 => [0x7E1C_021A] "v_mov_b32 v14, s26",
+                0x301c => [0xF430_0D2A, 0xB800_0000] "s_buffer_load_dwordx16 s[52:67], s[84:87], s92",
+                0x3024 => [0xBE94_047E] "s_mov_b64 s[20:21], exec",
+                0x3028 => [0xBE98_047E] "s_mov_b64 s[24:25], exec",
+                0x302c => [0x021C_1C16] "v_cndmask_b32 v14, s22, v14, vcc",
+                0x3030 => [0xD501_000E, 0x0008_3D0E] "v_cndmask_b32 v14, v14, s30, s[2:3]",
+                0x3038 => [0xD501_000E, 0x0010_450E] "v_cndmask_b32 v14, v14, s34, s[4:5]",
+                0x3040 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x3044 => [0x7E1E_024A] "v_mov_b32 v15, s74",
+                0x3048 => [0xD501_000E, 0x0018_6D0E] "v_cndmask_b32 v14, v14, s54, s[6:7]",
+                0x3050 => [0x021E_1E46] "v_cndmask_b32 v15, s70, v15, vcc",
+                0x3054 => [0xD501_000E, 0x0048_750E] "v_cndmask_b32 v14, v14, s58, s[18:19]",
+                0x305c => [0xD501_000F, 0x0008_9D0F] "v_cndmask_b32 v15, v15, s78, s[2:3]",
+                0x3064 => [0xD501_000E, 0x0030_7D0E] "v_cndmask_b32 v14, v14, s62, s[12:13]",
+                0x306c => [0xD501_000F, 0x0010_A50F] "v_cndmask_b32 v15, v15, s82, s[4:5]",
+                0x3074 => [0xD501_000E, 0x0040_850E] "v_cndmask_b32 v14, v14, s66, s[16:17]",
+                0x307c => [0xD501_000F, 0x0018_4D0F] "v_cndmask_b32 v15, v15, s38, s[6:7]",
+                0x3084 => [0xD501_000F, 0x0048_550F] "v_cndmask_b32 v15, v15, s42, s[18:19]",
+                0x308c => [0xD501_000F, 0x0030_5D0F] "v_cndmask_b32 v15, v15, s46, s[12:13]",
+                0x3094 => [0xD501_0010, 0x0040_650F] "v_cndmask_b32 v16, v15, s50, s[16:17]",
+                0x309c => [0x341E_1C84] "v_lshlrev_b32 v15, 4, v14",
+                0x30a0 => [0x3420_2085] "v_lshlrev_b32 v16, 5, v16",
+                0x30a4 => [0xBF80_0000] "s_nop 0",
+                0x30a8 => [0x7E2C_050F] "v_readfirstlane_b32 s22, v15",
+                0x30ac => [0x7DA4_1E16] "v_cmpx_eq_u32 exec, s22, v15",
+                0x30b0 => [0xF408_1707, 0x2C00_0000] "s_load_dwordx4 s[92:95], s[14:15], s22",
+                0x30b8 => [0xBE9C_047E] "s_mov_b64 s[28:29], exec",
+                0x30bc => [0xBEA0_047E] "s_mov_b64 s[32:33], exec",
+                0x30c0 => [0x7E2C_0510] "v_readfirstlane_b32 s22, v16",
+                0x30c4 => [0x7DA4_2016] "v_cmpx_eq_u32 exec, s22, v16",
+                0x30c8 => [0xF40C_1531, 0x2C00_0000] "s_load_dwordx8 s[84:91], s[98:99], s22",
+                0x30d0 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x30d4 => [0xBF80_0000] "s_nop 0",
+                0x30d8 => [0xBF80_0000] "s_nop 0",
+                0x30dc => [0xBF80_0000] "s_nop 0",
+                0x30e0 => [0xF080_0108, 0x02F5_0E0C] "image_sample v14, v[12:13], s[84:91], s[92:95] 2D",
+                0x30e8 => [0xBEA0_3A20] "s_andn2_wrexec_b64 s[32:33], s[32:33]",
+                0x30ec => [0xBF89_FFF4] "s_cbranch_execnz 0x30c0",
+                0x30f0 => [0xBEFE_041C] "s_mov_b64 exec, s[28:29]",
+                0x30f4 => [0xBE98_3A18] "s_andn2_wrexec_b64 s[24:25], s[24:25]",
+                0x30f8 => [0xBF89_FFEB] "s_cbranch_execnz 0x30a8",
+                0x30fc => [0xBEFE_0414] "s_mov_b64 exec, s[20:21]",
+                0x3100 => [0x7E18_021B] "v_mov_b32 v12, s27",
+                0x3104 => [0x7E1A_024B] "v_mov_b32 v13, s75",
+                0x3108 => [0xBEDE_0400] "s_mov_b64 s[94:95], s[0:1]",
+                0x310c => [0x0218_1817] "v_cndmask_b32 v12, s23, v12, vcc",
+                0x3110 => [0x021A_1A47] "v_cndmask_b32 v13, s71, v13, vcc",
+                0x3114 => [0xD501_000C, 0x0008_3F0C] "v_cndmask_b32 v12, v12, s31, s[2:3]",
+                0x311c => [0xD501_000D, 0x0008_9F0D] "v_cndmask_b32 v13, v13, s79, s[2:3]",
+                0x3124 => [0xBE82_047E] "s_mov_b64 s[2:3], exec",
+                0x3128 => [0xD501_000C, 0x0010_470C] "v_cndmask_b32 v12, v12, s35, s[4:5]",
+                0x3130 => [0xD501_000D, 0x0010_A70D] "v_cndmask_b32 v13, v13, s83, s[4:5]",
+                0x3138 => [0xD501_000C, 0x0018_6F0C] "v_cndmask_b32 v12, v12, s55, s[6:7]",
+                0x3140 => [0xD501_000D, 0x0018_4F0D] "v_cndmask_b32 v13, v13, s39, s[6:7]",
+                0x3148 => [0xD501_000C, 0x0048_770C] "v_cndmask_b32 v12, v12, s59, s[18:19]",
+                0x3150 => [0xD501_000D, 0x0048_570D] "v_cndmask_b32 v13, v13, s43, s[18:19]",
+                0x3158 => [0xD501_000C, 0x0030_7F0C] "v_cndmask_b32 v12, v12, s63, s[12:13]",
+                0x3160 => [0xD501_000D, 0x0030_5F0D] "v_cndmask_b32 v13, v13, s47, s[12:13]",
+                0x3168 => [0xBE8C_047E] "s_mov_b64 s[12:13], exec",
+                0x316c => [0xD501_000C, 0x0040_870C] "v_cndmask_b32 v12, v12, s67, s[16:17]",
+                0x3174 => [0xD501_000F, 0x0040_670D] "v_cndmask_b32 v15, v13, s51, s[16:17]",
+                0x317c => [0x341A_1884] "v_lshlrev_b32 v13, 4, v12",
+                0x3180 => [0x341E_1E85] "v_lshlrev_b32 v15, 5, v15",
+                0x3184 => [0xD760_003B, 0x0001_0B38] "v_readlane_b32 s59, v56, 5 (was lane 3)",
+            ],
+        },
+
+        // Water transmission tiled passes (`CS_TV_Tiled`, `TV_Tiled_LocalLights`,
+        // `CS_TransmissionVolumetrics`, `_VolumePortalsOnly`):
+        // NOPs the thread-0-only `v_cmpx_eq_u32` guard before `ds_write2_b32` of
+        // LDS[0]=0 / LDS[4]=-1 so every active water lane initializes the shared
+        // min/max identities even when thread 0 is a masked-out dry pixel.
+        patch "CS_TV_Tiled (5dc3b25986622949): unguarded LDS min/max init" {
+            program: (14528, 0xdd96_a4a9_16a1_62b7),
+            span: 0x0224 .. 0x0228,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0224 => [0xBF80_0000] "s_nop 0 (was v_cmpx_eq_u32 exec, 0, v19)",
+            ],
+        },
+        patch "TV_Tiled_LocalLights (6f225b641c5b0708): unguarded LDS min/max init" {
+            program: (22592, 0x8ea4_3934_218a_8a8f),
+            span: 0x0238 .. 0x023c,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0238 => [0xBF80_0000] "s_nop 0 (was v_cmpx_eq_u32 exec, 0, v19)",
+            ],
+        },
+        // `TV_Tiled_LocalLights` light-bit loop on Wave32 hosts:
+        // Keeps the loop's remaining-bit mask in SGPR s88 directly instead of
+        // bouncing s0/s6 through VGPR v105 + `v_readfirstlane_b32`, preventing
+        // an inactive Wave32 half from spinning to the loop limit on stale v105.
+        patch "TV_Tiled_LocalLights (6f225b641c5b0708): keep bit-walk mask scalar" {
+            program: (22592, 0x8ea4_3934_218a_8a8f),
+            span: 0x3030 .. 0x3044,
+            scope: wave32_only,
+            body: gfx10_stream![
+                0x3030 => [0xBED8_0300] "s_mov_b32 s88, s0 (was v_mov_b32 v105, s0)",
+                0x3034 => [0xBF82_0002] "s_branch +2 -> 0x3040",
+                0x3038 => [0xBED8_0306] "s_mov_b32 s88, s6 (was v_mov_b32 v105, s6)",
+            ],
+        },
+        patch "CS_TransmissionVolumetrics (6871d6e4b3ac9a10): copy 0 LDS init" {
+            program: (44800, 0x19f9_5310_bb6c_3a94),
+            span: 0x01c0 .. 0x01c4,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01c0 => [0xBF80_0000] "s_nop 0 (was v_cmpx_eq_u32 exec, 0, v20)",
+            ],
+        },
+        patch "CS_TransmissionVolumetrics (6871d6e4b3ac9a10): copy 1 LDS init" {
+            program: (44800, 0x19f9_5310_bb6c_3a94),
+            span: 0x58b8 .. 0x58bc,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x58b8 => [0xBF80_0000] "s_nop 0 (was v_cmpx_eq_u32 exec, 0, v20)",
+            ],
+        },
+        patch "CS_TransmissionVolumetrics_VolumePortalsOnly (a10179ab7eda0dc3): copy 0 LDS init" {
+            program: (44032, 0x3167_8bb5_96b1_579e),
+            span: 0x01c0 .. 0x01c4,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01c0 => [0xBF80_0000] "s_nop 0 (was v_cmpx_eq_u32 exec, 0, v19)",
+            ],
+        },
+        patch "CS_TransmissionVolumetrics_VolumePortalsOnly (a10179ab7eda0dc3): copy 1 LDS init" {
+            program: (44032, 0x3167_8bb5_96b1_579e),
+            span: 0x5728 .. 0x572c,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x5728 => [0xBF80_0000] "s_nop 0 (was v_cmpx_eq_u32 exec, 0, v19)",
+            ],
+        },
+
+        // `VS_WaterResolveTiled_Variant` (24abbd85477b8da6):
+        // Computes the second-triangle corner offset `((place + 1) >> 1) & 2`
+        // arithmetically without VCC so translated water-tile triangles never
+        // cross diagonally and leave diamond holes on host drivers.
+        patch "VS_WaterResolveTiled_Variant: branchless tile corner offset" {
+            program: (704, 0x38bf_6bf8_a176_2414),
+            span: 0x01a4 .. 0x01dc,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01a4 => [0x7E0A_540F] "v_rcp_f32 v5, s15",
+                0x01a8 => [0x7E02_0D01] "v_cvt_f32_u32 v1, v1",
+                0x01ac => [0x7E04_0D02] "v_cvt_f32_u32 v2, v2",
+                0x01b0 => [0x2C06_0682] "v_lshrrev_b32 v3, 2, v3 (block index)",
+                0x01b4 => [0x1608_0686] "v_mul_u32_u24 v4, 6, v3 (6 * block)",
+                0x01b8 => [0x4C06_0900] "v_sub_nc_u32 v3, v0, v4 (vertex in block)",
+                0x01bc => [0x7E08_540E] "v_rcp_f32 v4, s14",
+                0x01c0 => [0x4A06_0681] "v_add_nc_u32 v3, 1, v3",
+                0x01c4 => [0x2C06_0681] "v_lshrrev_b32 v3, 1, v3",
+                0x01c8 => [0x3606_0682] "v_and_b32 v3, 2, v3",
+                0x01cc => [0x4A00_0700] "v_add_nc_u32 v0, v0, v3",
+                0x01d0 => [0x0E08_08FF, 0x4380_0000] "v_mul_legacy_f32 v4, 256.0f, v4",
+            ],
+        },
+
+        // `CS_TemporalResolve1_Alpha` (34992f2b65a789a5):
+        // At full-resolution GI trace (output/trace ratio == 1.0), zeroes the
+        // traced-sample count via bit 30 of the rounded ratio float so tiles
+        // select wider stride (`s30 = 2`) instead of reading past the 8x8 LDS
+        // cache in columns/rows 6..7.
+        patch "CS_TemporalResolve1_Alpha: select wide cache stride at 1:1 trace ratio" {
+            program: (9728, 0x4a91_3b36_d8c4_f41d),
+            span: 0x014c .. 0x0180,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x014c => [0x7E14_5406] "v_rcp_f32 v10, s6",
+                0x0150 => [0xF420_025E, 0xFA00_0090] "s_buffer_load_dword s9, s[60:63], 0x90",
+                0x0158 => [0xF000_1108, 0x4005_0B06] "image_load v11, v6, s[20:27]",
+                0x0160 => [0x0E14_142C] "v_mul_legacy_f32 v10, s44, v10",
+                0x0164 => [0xD8D8_0000, 0x0600_0006] "ds_read_b32 v6, v6",
+                0x016c => [0xD764_000D, 0x0001_0106] "v_bcnt_u32_b32 v13, v6, 0",
+                0x0174 => [0x7E0C_470A] "v_rndne_f32 v6, v10",
+                0x0178 => [0x2C14_0C9E] "v_lshrrev_b32 v10, 30, v6 (1 if ratio >= 2.0 else 0)",
+                0x017c => [0x161A_150D] "v_mul_u32_u24 v13, v13, v10",
+            ],
+        },
+
+        // `CS_TemporalResolve2_Opaque_FrameStatistics` (71883e40620a567a):
+        // Clamps thread cache column (v12) and row (v11) to <= 7 at 1:1 GI trace
+        // resolution so lookups stay inside the 8x8 LDS sample cache (paired with
+        // `unwritten_lds.rs` boundary 1028).
+        patch "CS_TemporalResolve2_Opaque_FrameStatistics: clamp cache column <= 7" {
+            program: (8512, 0x425f_4f8e_ab8c_7578),
+            span: 0x0644 .. 0x0648,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0644 => [0x2618_1887] "v_min_u32 v12, 7, v12 (was s_waitcnt vmcnt(1))",
+            ],
+        },
+        patch "CS_TemporalResolve2_Opaque_FrameStatistics: clamp cache row <= 7" {
+            program: (8512, 0x425f_4f8e_ab8c_7578),
+            span: 0x0654 .. 0x0658,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0654 => [0x2616_1687] "v_min_u32 v11, 7, v11 (was s_waitcnt vmcnt(0))",
+            ],
+        },
+
+        // `CS_Tiling_Generate_Water` (5e7cd6d3557a6c35):
+        // At 1:1 GI trace resolution, still populates the third indirect dispatch
+        // argument (+64) with 4 groups per tile (shift s70 = 2) before branching
+        // past the half-res-only fourth argument so water reflection resolve runs.
+        patch "CS_Tiling_Generate_Water: compute 1:1 trace shift s70" {
+            program: (1344, 0x837b_25ca_afc3_cdd5),
+            span: 0x0174 .. 0x0188,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0174 => [0xBF09_1802] "s_cmp_ge_u32 s2, s24",
+                0x0178 => [0x8546_8082] "s_cselect_b32 s70, 2, 0",
+                0x017c => [0xD406_0002, 0x0000_3002] "v_cmp_ge_f32 s[2:3], s2, s24",
+                0x0184 => [0x87EA_027E] "s_and_b64 vcc, exec, s[2:3]",
+            ],
+        },
+        patch "CS_Tiling_Generate_Water: scale third dispatch group count by s70" {
+            program: (1344, 0x837b_25ca_afc3_cdd5),
+            span: 0x01bc .. 0x01c4,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01bc => [0x8F02_4602] "s_lshl_b32 s2, s2, s70",
+                0x01c0 => [0x7E08_0202] "v_mov_b32 v4, s2",
+            ],
+        },
+        patch "CS_Tiling_Generate_Water: skip remaining half-res counts after +64 add" {
+            program: (1344, 0x837b_25ca_afc3_cdd5),
+            span: 0x01d4 .. 0x01d8,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01d4 => [0xBF87_001C] "s_cbranch_vccnz +0x1c -> 0x248",
+            ],
+        },
+
+        // `CS_TemporalResolve2_Water` (9a33a94e28209a2f):
+        // Replaces hardcoded 2x pixel-coordinate scaling (half-res trace -> full
+        // output) with dynamic shift `s70 = 2 - s75` (1 at half-res, 0 at 1:1
+        // trace) and offset stride `s71 = 2 * s70` so 1:1 Ultra GI writes directly
+        // to each thread's own output pixel instead of overflowing 2x out of bounds.
+        patch "CS_TemporalResolve2_Water: derive dynamic coordinate shift s70" {
+            program: (78528, 0x50dd_1599_dd20_8467),
+            span: 0x00fc .. 0x0100,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x00fc => [0x81C6_4B82] "s_sub_i32 s70, 2, s75 (was v_nop)",
+            ],
+        },
+        patch "CS_TemporalResolve2_Water: derive table offset multiplier s71" {
+            program: (78528, 0x50dd_1599_dd20_8467),
+            span: 0x0114 .. 0x0118,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0114 => [0x8F47_8146] "s_lshl_b32 s71, s70, 1 (was v_nop)",
+            ],
+        },
+        patch "CS_TemporalResolve2_Water: apply dynamic shift to G-buffer coordinates" {
+            program: (78528, 0x50dd_1599_dd20_8467),
+            span: 0x01d0 .. 0x01dc,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x01d0 => [0x3402_1646] "v_lshlrev_b32 v1, s70, v11",
+                0x01d4 => [0x3400_1446] "v_lshlrev_b32 v0, s70, v10",
+                0x01d8 => [0x9302_474A] "s_mul_i32 s2, s74, s71",
+            ],
+        },
+        patch "CS_TemporalResolve2_Water: dynamic X store step (+s70)" {
+            program: (78528, 0x50dd_1599_dd20_8467),
+            span: 0x12f90 .. 0x12f94,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x12f90 => [0x4A0C_0046] "v_add_nc_u32 v6, s70, v0",
+            ],
+        },
+        patch "CS_TemporalResolve2_Water: dynamic Y store step (+s70)" {
+            program: (78528, 0x50dd_1599_dd20_8467),
+            span: 0x13058 .. 0x1305c,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x13058 => [0x4A02_0246] "v_add_nc_u32 v1, s70, v1",
+            ],
+        },
+    ]
 }

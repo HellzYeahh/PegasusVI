@@ -1,24 +1,25 @@
-//! `pegasus`: the PegasusVI command-line front end.
+//! `pegasus`: PegasusVI v2.0.2 command-line front end and runtime launcher.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! Reads user-supplied title artifacts and restricts writes strictly to stdout
+//! or configured external cache/data directories outside the source tree.
 
 mod advisor;
 mod agility;
 mod census;
-mod copyback;
-mod heap_events;
-mod hooks;
+mod heap_feed_bridge;
 mod inspect;
-mod mips;
+mod mip_bridge;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
-mod pieces;
 mod run;
 mod shader;
-mod subrender;
+mod stream_buffers;
+mod tex_readback;
+mod title_hooks;
+mod title_mem;
 mod translate;
+mod worker_scaling;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "PegasusVI v2.0.2 — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
+    /// Display language tag (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -52,9 +53,8 @@ enum Command {
         #[arg(long)]
         exports: bool,
     },
-    /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the game directory
-    /// (`PEGASUS_GAME_DIR`).
+    /// Aggregate imports of every PE image under the given paths and report
+    /// HLE coverage. Defaults to `PEGASUS_GAME_DIR`.
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -112,25 +112,18 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory). Defaults to
-        /// `PEGASUS_CONSOLE` when set, otherwise `series-x`.
+        /// Console hardware profile exposed to the title (`PEGASUS_CONSOLE` or `series-x`).
         #[arg(long, value_enum)]
         console: Option<Console>,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
-        stream_budget: Option<u64>,
-        /// The budget of the card's memory the layer goes by, in MB, in
-        /// place of the system's where it is lower: for a card other
-        /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
-        card_budget: Option<u64>,
-        /// Arguments for the title, after `--` (it reads the whole command
-        /// line; a title that relaunches itself passes some).
+        /// Cap the title's streamed texture/geometry memory pool in MB (lower only).
+        #[arg(long = "stream-budget", value_name = "MB")]
+        stream_budget_mb: Option<u64>,
+        /// Override the GPU VRAM budget (in MB) used by the translation layer when lower.
+        #[arg(long = "card-budget", value_name = "MB")]
+        card_budget_mb: Option<u64>,
+        /// Extra command-line arguments forwarded to the title after `--`.
         #[arg(last = true)]
-        title_args: Vec<String>,
+        extra_args: Vec<String>,
     },
     /// Show the paths the environment gives (`PEGASUS_GAME_DIR`,
     /// `PEGASUS_CACHE_DIR`, `PEGASUS_DATA_DIR`) and check them.
@@ -143,8 +136,8 @@ enum Command {
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
-        mb: Option<u32>,
+        #[arg(long = "mb", value_name = "MB")]
+        heap_mb: Option<u32>,
         /// Remove the "PegasusVI (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
@@ -155,7 +148,7 @@ enum Command {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum Unimplemented {
+pub enum Unimplemented {
     Trap,
     Zero,
 }
@@ -167,11 +160,14 @@ pub enum Console {
 }
 
 fn main() -> Result<()> {
-    pegasus_core::logging::init();
-    pegasus_tracy::thread_name("pegasus-main");
-    pegasus_tracy::wait_for_profiler();
+    use pegasus_core::logging as core_log;
+    use pegasus_tracy as tracy;
+    core_log::init();
+    tracy::thread_name("pegasus-main");
+    tracy::wait_for_profiler();
     let cli = Cli::parse();
     pegasus_core::i18n::initialize(cli.lang.as_deref());
+
     match cli.command {
         Command::Inspect {
             file,
@@ -196,10 +192,12 @@ fn main() -> Result<()> {
             list,
             jobs,
         } => {
-            // `PEGASUS_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            // there, with the end of the title's slots that follows from it.
-            if let Some(n) = pegasus_core::env::var("PEGASUS_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                pegasus_hle::translate_as_host(n);
+            // Optional host view-heap cap for offline translation (`PEGASUS_VIEW_LIMIT=<null slot>`).
+            if let Some(limit) = pegasus_core::env::var("PEGASUS_VIEW_LIMIT")
+                .ok()
+                .and_then(|val| val.parse::<u32>().ok())
+            {
+                pegasus_hle::translate_as_host(limit);
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
@@ -209,72 +207,83 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
-            stream_budget,
-            card_budget,
-            title_args,
+            stream_budget_mb,
+            card_budget_mb,
+            extra_args,
         } => {
             if execute {
                 advisor::check();
                 mods::load_mfg();
                 mods::load_mods();
             }
-            run::run(
-                &exe,
+            run::launch(run::LaunchOptions {
+                exe: &exe,
                 unimplemented,
                 strict,
                 execute,
                 console,
-                stream_budget,
-                card_budget,
-                &title_args,
-            )
+                stream_budget_mb,
+                card_budget_mb,
+                title_args: &extra_args,
+            })
         }
-        Command::Config => show_config(),
+        Command::Config => print_environment_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
+        Command::NvProfile {
+            heap_mb,
+            remove,
+            exes,
+        } => {
+            let own_exe = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            let targets = nvprofile::exe_names(own_exe.as_deref(), &exes);
             if remove {
                 nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+            } else if let Some(mb) = heap_mb {
+                nvprofile::install(mb, &targets)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&targets)
             }
         }
     }
 }
 
-fn show_config() -> Result<()> {
-    let cfg = pegasus_core::Config::load()?;
-    let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
+fn print_environment_config() -> Result<()> {
+    let config = pegasus_core::Config::load()?;
+    let game_display = match &config.game_dir {
+        Some(dir) if dir.exists() => format!("{}", dir.display()),
+        Some(dir) => format!("{}  (does not exist)", dir.display()),
         None => "(not set)".to_owned(),
     };
-    let tag = pegasus_core::i18n::language();
-    let lang_name = pegasus_core::i18n::language_name(tag).unwrap_or(tag);
-    println!("language    : {tag} ({lang_name})");
-    println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
-        if let Err(e) = pegasus_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
+    let lang_tag = pegasus_core::i18n::language();
+    let lang_label = pegasus_core::i18n::language_name(lang_tag).unwrap_or(lang_tag);
+    println!("language    : {lang_tag} ({lang_label})");
+    println!("game_dir    : {game_display}");
+    println!("cache_dir   : {}", config.cache_dir.display());
+    println!("data_dir    : {}", config.data_dir.display());
+    for dir in config
+        .game_dir
+        .iter()
+        .chain([&config.cache_dir, &config.data_dir])
+    {
+        if let Err(err) = pegasus_core::ensure_outside_repo(dir) {
+            println!("POLICY VIOLATION: {err}");
         }
     }
     Ok(())
 }
 
-/// Paths given on the command line, or the game directory (`PEGASUS_GAME_DIR`).
+/// Returns caller-supplied paths, or falls back to `PEGASUS_GAME_DIR`.
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);
     }
-    let game = pegasus_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and PEGASUS_GAME_DIR is not set");
-    Ok(game.into_iter().collect())
+    let configured = pegasus_core::Config::load()?.game_dir;
+    anyhow::ensure!(
+        configured.is_some(),
+        "no paths given and PEGASUS_GAME_DIR is not set"
+    );
+    Ok(configured.into_iter().collect())
 }

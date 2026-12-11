@@ -1,5 +1,5 @@
-//! Where the user's files live: each from its environment variable, else
-//! the default.
+//! Runtime directory paths resolved from `PEGASUS_*` environment variables
+//! with per-user OS defaults.
 
 use std::path::{Path, PathBuf};
 
@@ -9,32 +9,33 @@ use crate::policy::ensure_outside_repo;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title (`PEGASUS_GAME_DIR`).
+    /// Local title dump directory (`PEGASUS_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`PEGASUS_CACHE_DIR`). Always outside the
-    /// repository.
+    /// Derived cache root (`PEGASUS_CACHE_DIR`), enforced outside the source tree.
     pub cache_dir: PathBuf,
-    /// What titles write and must keep, persistent local storage
-    /// (`PEGASUS_DATA_DIR`). Never inside the cache, which may be deleted at
-    /// any time.
+    /// Persistent title save/data root (`PEGASUS_DATA_DIR`), kept separate from caches.
     pub data_dir: PathBuf,
 }
 
 impl Config {
-    /// Loads configuration from the environment.
+    /// Resolves runtime directories from `PEGASUS_*` environment variables.
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| crate::env::var_os(k).map(PathBuf::from);
         let cache_dir = env_path("PEGASUS_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("PEGASUS_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("PEGASUS_GAME_DIR"), cache_dir, data_dir })
+        Ok(Config {
+            game_dir: env_path("PEGASUS_GAME_DIR"),
+            cache_dir,
+            data_dir,
+        })
     }
 
-    /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
+    /// Ensures `<cache_dir>/<sub>` exists outside the PegasusVI source checkout.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.cache_dir, sub)
     }
 
-    /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
+    /// Ensures `<data_dir>/<sub>` exists outside the PegasusVI source checkout.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }

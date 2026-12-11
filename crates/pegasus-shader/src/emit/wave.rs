@@ -95,6 +95,78 @@ fn buddies(a: u64, b: u64) -> bool {
     }
 }
 
+/// Symbolic 64-bit floating-point wave sum accumulator over a set of lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct F64Reduce {
+    lo_val: Value,
+    hi_val: Value,
+    pred_mask: Value,
+    lane_bits: u64,
+}
+
+impl F64Reduce {
+    fn from_halves(lo_sym: Sym, hi_sym: Sym) -> Option<Self> {
+        match (lo_sym, hi_sym) {
+            (
+                Sym::Red {
+                    op: None,
+                    src: lo_val,
+                    mask: mask_lo,
+                    ident: 0,
+                    lanes: bits_lo,
+                },
+                Sym::Red {
+                    op: None,
+                    src: hi_val,
+                    mask: mask_hi,
+                    ident: 0,
+                    lanes: bits_hi,
+                },
+            ) if mask_lo == mask_hi && bits_lo == bits_hi => Some(Self {
+                lo_val,
+                hi_val,
+                pred_mask: mask_lo,
+                lane_bits: bits_lo,
+            }),
+            (
+                Sym::F64Half {
+                    sum: a,
+                    is_high: false,
+                },
+                Sym::F64Half {
+                    sum: b,
+                    is_high: true,
+                },
+            ) if a == b => Some(a),
+            _ => None,
+        }
+    }
+
+    fn merge(self, rhs: Self) -> Option<Self> {
+        let same_input = self.lo_val == rhs.lo_val
+            && self.hi_val == rhs.hi_val
+            && self.pred_mask == rhs.pred_mask;
+        let disjoint = (self.lane_bits & rhs.lane_bits) == 0;
+        (same_input && disjoint).then_some(Self {
+            lane_bits: self.lane_bits | rhs.lane_bits,
+            ..self
+        })
+    }
+
+    fn split_halves(self) -> (Sym, Sym) {
+        (
+            Sym::F64Half {
+                sum: self,
+                is_high: false,
+            },
+            Sym::F64Half {
+                sum: self,
+                is_high: true,
+            },
+        )
+    }
+}
+
 /// A lane's value inside a section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sym {
@@ -112,14 +184,10 @@ pub(crate) enum Sym {
         ident: u32,
         lanes: u64,
     },
-    /// Low (`!high`) or high (`high`) 32 bits of the 64-bit float sum over
-    /// `lanes` of `mask ? f64(lo, hi) : 0.0`.
-    Red64F {
-        lo: Value,
-        hi: Value,
-        mask: Value,
-        lanes: u64,
-        high: bool,
+    /// Either 32-bit half (`is_high = false` low, `true` high) of an active `f64` sum.
+    F64Half {
+        sum: F64Reduce,
+        is_high: bool,
     },
 }
 
@@ -132,8 +200,8 @@ pub(crate) enum Shape {
     Masked(Value, Value, u32),
     /// `op` over every lane.
     Active(Op, Value, Value, u32),
-    /// Low (`!high`) or high (`high`) 32 bits of the 64-bit float sum over every lane.
-    ActiveF64(Value, Value, Value, bool),
+    /// One 32-bit half of an all-lane `f64` wave sum (`lo, hi, mask, is_high`).
+    ActiveF64(Value, Value, Value, bool), // 64-bit float wave sum half
     /// `op` over the lanes below (`inclusive`: and including) each lane.
     Prefix(Op, Value, Value, u32, bool),
 }
@@ -232,8 +300,17 @@ fn dpp_lane(d: Dpp, l: u32) -> Option<(u32, bool, bool)> {
 }
 
 fn combine(op: Op, a: Sym, b: Sym) -> Sym {
+    if let Sym::K(val) = a
+        && op.identity(val)
+    {
+        return b;
+    }
+    if let Sym::K(val) = b
+        && op.identity(val)
+    {
+        return a;
+    }
     match (a, b) {
-        (Sym::K(k), x) | (x, Sym::K(k)) if op.identity(k) => x,
         (
             Sym::Red {
                 op: oa,
@@ -322,9 +399,11 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 && let Some(w) = inst.write(Reg::S(*dc))
             {
                 let sym = match *s0 {
-                    Operand::Scalar { code, .. } if code != NULL => inst
-                        .read(Reg::S(code))
-                        .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
+                    Operand::Scalar { code, .. } if code != NULL => {
+                        inst.read(Reg::S(code)).map_or(Sym::Unknown, |x| {
+                            uni.get(&x).copied().unwrap_or(Sym::Uni(x))
+                        })
+                    }
                     Operand::Const(c) => crate::resource::inline(c).map_or(Sym::Unknown, Sym::K),
                     Operand::Literal(x) => Sym::K(x),
                     _ => Sym::Unknown,
@@ -385,128 +464,71 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             }
             continue;
         }
-        if name == "v_add_f64"
-            && !modifiers
+        if !modifiers
             && v.dpp.is_none()
-            && let Some(Operand::Vector { reg: dreg, .. }) = v.dst
-            && let (Some(dst_lo), Some(dst_hi)) =
-                (inst.write(Reg::V(dreg)), inst.write(Reg::V(dreg + 1)))
+            && name == "v_add_f64"
+            && let Some(Operand::Vector { reg: dst_reg, .. }) = v.dst
+            && let (Some(w_lo), Some(w_hi)) =
+                (inst.write(Reg::V(dst_reg)), inst.write(Reg::V(dst_reg + 1)))
         {
-            let pair_lanes = |op: Option<&Operand>| -> Option<(Vec<Sym>, Vec<Sym>)> {
-                match *op? {
-                    Operand::Vector { reg, .. } => Some((
-                        lanes(&Operand::Vector { reg, dwords: 1 }, &vec, &uni),
-                        lanes(
-                            &Operand::Vector {
-                                reg: reg + 1,
-                                dwords: 1,
-                            },
-                            &vec,
-                            &uni,
-                        ),
-                    )),
-                    Operand::Scalar { code, .. } if code != NULL => Some((
-                        lanes(&Operand::Scalar { code, dwords: 1 }, &vec, &uni),
-                        lanes(
-                            &Operand::Scalar {
-                                code: code + 1,
-                                dwords: 1,
-                            },
-                            &vec,
-                            &uni,
-                        ),
-                    )),
-                    _ => None,
-                }
+            let load_pair = |arg: Option<&Operand>| -> Option<(Vec<Sym>, Vec<Sym>)> {
+                let (lo_op, hi_op) = match *arg? {
+                    Operand::Vector { reg, .. } => (
+                        Operand::Vector { reg, dwords: 1 },
+                        Operand::Vector {
+                            reg: reg + 1,
+                            dwords: 1,
+                        },
+                    ),
+                    Operand::Scalar { code, .. } if code != NULL => (
+                        Operand::Scalar { code, dwords: 1 },
+                        Operand::Scalar {
+                            code: code + 1,
+                            dwords: 1,
+                        },
+                    ),
+                    _ => return None,
+                };
+                Some((lanes(&lo_op, &vec, &uni), lanes(&hi_op, &vec, &uni)))
             };
-            let old_lo = lanes(
+            let prev_lo = lanes(
                 &Operand::Vector {
-                    reg: dreg,
+                    reg: dst_reg,
                     dwords: 1,
                 },
                 &vec,
                 &uni,
             );
-            let old_hi = lanes(
+            let prev_hi = lanes(
                 &Operand::Vector {
-                    reg: dreg + 1,
+                    reg: dst_reg + 1,
                     dwords: 1,
                 },
                 &vec,
                 &uni,
             );
-            let f64_term = |lo_s: Sym, hi_s: Sym| -> Option<(Value, Value, Value, u64)> {
-                match (lo_s, hi_s) {
-                    (
-                        Sym::Red {
-                            op: None,
-                            src: lo,
-                            mask: ml,
-                            ident: 0,
-                            lanes: ll,
-                        },
-                        Sym::Red {
-                            op: None,
-                            src: hi,
-                            mask: mh,
-                            ident: 0,
-                            lanes: lh,
-                        },
-                    ) if ml == mh && ll == lh => Some((lo, hi, ml, ll)),
-                    (
-                        Sym::Red64F {
-                            lo: lo1,
-                            hi: hi1,
-                            mask: m1,
-                            lanes: l1,
-                            high: false,
-                        },
-                        Sym::Red64F {
-                            lo: lo2,
-                            hi: hi2,
-                            mask: m2,
-                            lanes: l2,
-                            high: true,
-                        },
-                    ) if (lo1, hi1, m1, l1) == (lo2, hi2, m2, l2) => Some((lo1, hi1, m1, l1)),
-                    _ => None,
-                }
-            };
-            let mut out_lo = vec![Sym::Unknown; wave as usize];
-            let mut out_hi = vec![Sym::Unknown; wave as usize];
-            if let (Some((alo, ahi)), Some((blo, bhi))) =
-                (pair_lanes(v.src.first()), pair_lanes(v.src.get(1)))
+            let mut next_lo = vec![Sym::Unknown; wave as usize];
+            let mut next_hi = vec![Sym::Unknown; wave as usize];
+            if let (Some((lhs_lo, lhs_hi)), Some((rhs_lo, rhs_hi))) =
+                (load_pair(v.src.first()), load_pair(v.src.get(1)))
             {
-                for l in 0..wave as usize {
-                    let (rl, rh) = match (f64_term(alo[l], ahi[l]), f64_term(blo[l], bhi[l])) {
-                        (Some((lo1, hi1, m1, la)), Some((lo2, hi2, m2, lb)))
-                            if (lo1, hi1, m1) == (lo2, hi2, m2) && la & lb == 0 =>
-                        {
-                            (
-                                Sym::Red64F {
-                                    lo: lo1,
-                                    hi: hi1,
-                                    mask: m1,
-                                    lanes: la | lb,
-                                    high: false,
-                                },
-                                Sym::Red64F {
-                                    lo: lo1,
-                                    hi: hi1,
-                                    mask: m1,
-                                    lanes: la | lb,
-                                    high: true,
-                                },
-                            )
-                        }
-                        _ => (Sym::Unknown, Sym::Unknown),
-                    };
-                    out_lo[l] = if exec >> l & 1 != 0 { rl } else { old_lo[l] };
-                    out_hi[l] = if exec >> l & 1 != 0 { rh } else { old_hi[l] };
+                for lane_idx in 0..wave as usize {
+                    let active = (exec >> lane_idx) & 1 != 0;
+                    if !active {
+                        next_lo[lane_idx] = prev_lo[lane_idx];
+                        next_hi[lane_idx] = prev_hi[lane_idx];
+                        continue;
+                    }
+                    let combined = F64Reduce::from_halves(lhs_lo[lane_idx], lhs_hi[lane_idx])
+                        .zip(F64Reduce::from_halves(rhs_lo[lane_idx], rhs_hi[lane_idx]))
+                        .and_then(|(a, b)| a.merge(b));
+                    if let Some(sum) = combined {
+                        (next_lo[lane_idx], next_hi[lane_idx]) = sum.split_halves();
+                    }
                 }
             }
-            vec.insert(dst_lo, out_lo);
-            vec.insert(dst_hi, out_hi);
+            vec.insert(w_lo, next_lo);
+            vec.insert(w_hi, next_hi);
             continue;
         }
         let Some(Operand::Vector { reg: dreg, .. }) = v.dst else {
@@ -710,13 +732,12 @@ fn shapes(
             ident,
             lanes,
         } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
-        Sym::Red64F {
-            lo,
-            hi,
-            mask,
-            lanes,
-            high,
-        } if lanes == all => Some(Shape::ActiveF64(lo, hi, mask, high)),
+        Sym::F64Half { sum, is_high } if sum.lane_bits == all => Some(Shape::ActiveF64(
+            sum.lo_val,
+            sum.hi_val,
+            sum.pred_mask,
+            is_high,
+        )),
         _ => None,
     };
     for (v, s) in uni {
@@ -760,13 +781,12 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
                 ident,
                 lanes,
             } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
-            Sym::Red64F {
-                lo,
-                hi,
-                mask,
-                lanes,
-                high,
-            } if lanes == all => Some(Shape::ActiveF64(lo, hi, mask, high)),
+            Sym::F64Half { sum, is_high } if sum.lane_bits == all => Some(Shape::ActiveF64(
+                sum.lo_val,
+                sum.hi_val,
+                sum.pred_mask,
+                is_high,
+            )),
             _ => None,
         };
     }

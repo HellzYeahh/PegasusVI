@@ -14,36 +14,41 @@ use std::time::{Duration, Instant};
 
 use pegasus_game::prompts::PromptPreference;
 use pegasus_game::settings::{Choice, Kind, Page, Setting, Target, When};
+use pegasus_gpu::overlay::menu_ui::{MAX_DROPDOWN_VISIBLE, VISIBLE_ROWS};
 use pegasus_gpu::overlay::{
     self, BadgeKind, ControlKind, DropdownPopupView, MenuHit, MenuRowView, MenuView, compute_layout,
 };
-use pegasus_gpu::overlay::menu_ui::{MAX_DROPDOWN_VISIBLE, VISIBLE_ROWS};
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsMode, Profile};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{
+    ChoicePick, PENDING_PUSH, SettingSlot, SettingsRuntime, apply_layer_target, file, lock_runtime,
+    write_ini_atomic,
+};
 
-/// Keyboard and gamepad action bits forwarded from `gameinput`.
-pub const UP: u32 = 1;
-pub const DOWN: u32 = 2;
-pub const LEFT: u32 = 4;
-pub const RIGHT: u32 = 8;
-pub const CONFIRM: u32 = 0x10;
-pub const BACK: u32 = 0x20;
-pub const PREV_PAGE: u32 = 0x40;
-pub const NEXT_PAGE: u32 = 0x80;
-pub const TOGGLE: u32 = 0x100;
-pub const RESTART: u32 = 0x200;
+/// Input action bitmask flags delivered by `gameinput` to the `F1` Settings Menu.
+pub const UP: u32 = 1 << 0;
+pub const DOWN: u32 = 1 << 1;
+pub const LEFT: u32 = 1 << 2;
+pub const RIGHT: u32 = 1 << 3;
+pub const CONFIRM: u32 = 1 << 4;
+pub const BACK: u32 = 1 << 5;
+pub const PREV_PAGE: u32 = 1 << 6;
+pub const NEXT_PAGE: u32 = 1 << 7;
+pub const TOGGLE: u32 = 1 << 8;
+pub const RESTART: u32 = 1 << 9;
 
-const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
-const REPEAT_AFTER: Duration = Duration::from_millis(350);
-const REPEAT_EVERY: Duration = Duration::from_millis(90);
+const NAV_DIR_MASK: u32 = UP | DOWN | LEFT | RIGHT;
+const KEY_REPEAT_INITIAL: Duration = Duration::from_millis(350);
+const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
 
 const SETTINGS_TABS: [Page; 4] = Page::ALL;
 const TAB_CONTROLS: usize = 4;
 const TABS_COUNT: usize = 5;
 
-const LOOK_SENS_CHOICES: [f32; 12] = [0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00];
+const LOOK_SENS_CHOICES: [f32; 12] = [
+    0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
+];
 const ADS_SENS_CHOICES: [f32; 10] = [0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 1.00, 1.25, 1.50, 2.00];
 
 const VK_ESCAPE: u8 = 0x1B;
@@ -142,64 +147,78 @@ struct RebindState {
     started_by_mouse: bool,
 }
 
-/// Safety cap for post-close input swallowing so a stuck key or held chord can
-/// never wedge title input permanently (#1254).
-pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
+/// Upper bound on post-close input suppression so a stuck button or key chord can
+/// never permanently starve title input after closing the `F1` menu.
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_millis(2_000);
 
-/// Post-close swallow state: tracks only the specific menu actions, digital pad
-/// buttons, and keyboard virtual keys that were held at the moment the `F1`
-/// menu closed, ignoring analog stick drift and unrelated inputs, bounded by
-/// [`SWALLOW_MAX`].
+/// Tracks only the exact menu action bits, digital pad buttons, and virtual-key codes
+/// that were pressed at menu close, expiring once all of them release or [`SWALLOW_MAX`]
+/// elapses. Analog stick noise and unrelated newly pressed keys are ignored.
 #[derive(Clone, Debug)]
-pub(crate) struct Swallow {
-    actions: u32,
-    pad_buttons: u32,
-    vks: Vec<u8>,
-    deadline: Instant,
+pub(crate) struct CloseHold {
+    // post-close input suppression guard
+    held_actions: u32,
+    held_pad_mask: u32,
+    held_vks: Vec<u8>,
+    expires_at: Instant,
 }
 
-impl Swallow {
-    pub(crate) fn start(actions: u32, pad_buttons: u32, vks: &[u8], now: Instant) -> Self {
-        Self {
-            actions,
-            pad_buttons,
-            vks: vks.to_vec(),
-            deadline: now + SWALLOW_MAX,
+impl CloseHold {
+    // post-close input guard methods
+    pub(crate) fn start(
+        action_mask: u32,
+        pad_mask: u32,
+        down_vks: &[u8],
+        opened_at: Instant,
+    ) -> CloseHold {
+        CloseHold {
+            held_actions: action_mask,
+            held_pad_mask: pad_mask,
+            held_vks: down_vks.to_owned(),
+            expires_at: opened_at + SWALLOW_MAX,
         }
     }
 
-    pub(crate) fn active(&self, actions: u32, pad_buttons: u32, vks: &[u8], now: Instant) -> bool {
-        if now >= self.deadline {
+    pub(crate) fn active(
+        &self,
+        action_mask: u32,
+        pad_mask: u32,
+        down_vks: &[u8],
+        poll_time: Instant,
+    ) -> bool {
+        if poll_time >= self.expires_at {
             return false;
         }
-        (actions & self.actions) != 0
-            || (pad_buttons & self.pad_buttons) != 0
-            || vks.iter().any(|vk| self.vks.contains(vk))
+        let action_still_down = (action_mask & self.held_actions) != 0;
+        let pad_still_down = (pad_mask & self.held_pad_mask) != 0;
+        let vk_still_down = down_vks.iter().any(|code| self.held_vks.contains(code));
+        action_still_down || pad_still_down || vk_still_down
     }
 }
 
-/// Advances the post-close swallow window by one poll. Returns `(swallow_title, expired)`.
-fn post_close_step(
-    swallow: &mut Option<Swallow>,
-    held: u32,
-    pad_buttons: u32,
-    raw_vks: &[u8],
-    now: Instant,
+/// Evaluates one poll of post-close suppression, returning `(suppress_title, timed_out)`.
+fn step_post_close_guard(
+    guard: &mut Option<CloseHold>,
+    held_actions: u32,
+    pad_mask: u32,
+    down_vks: &[u8],
+    poll_time: Instant,
 ) -> (bool, bool) {
-    let Some(sw) = swallow.as_ref() else {
-        return (false, false);
+    let Some(active_guard) = guard.as_ref() else {
+        return (false, false); // no suppression active
     };
-    if sw.active(held, pad_buttons, raw_vks, now) {
+    if active_guard.active(held_actions, pad_mask, down_vks, poll_time) {
         return (true, false);
     }
-    let expired = now >= sw.deadline;
-    *swallow = None;
-    (false, expired)
+    let timed_out = poll_time >= active_guard.expires_at;
+    *guard = None;
+    (false, timed_out)
 }
 
 #[derive(Default)]
-pub(super) struct Menu {
-    open: bool,
+pub(super) struct MenuState {
+    // interactive F1 settings menu state
+    pub(super) visible: bool,
     tab: usize,
     cursor: [usize; TABS_COUNT],
     top: [usize; TABS_COUNT],
@@ -215,37 +234,42 @@ pub(super) struct Menu {
     rebind: Option<RebindState>,
     rebind_swallow: bool,
     held: u32,
-    last_pad_buttons: u32,
-    last_vks: Vec<u8>,
-    repeat: Option<(u32, Instant)>,
-    swallow: Option<Swallow>,
-    note: Option<String>,
+    prev_pad_mask: u32,
+    prev_vks: Vec<u8>,
+    nav_repeat: Option<(u32, Instant)>,
+    close_guard: Option<CloseHold>,
+    status_note: Option<String>,
 }
 
-fn on_tab(s: &State, tab: usize) -> Vec<usize> {
+fn on_tab(rt: &SettingsRuntime, tab: usize) -> Vec<usize> {
     if tab >= SETTINGS_TABS.len() {
         return Vec::new();
     }
     let page = SETTINGS_TABS[tab];
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == page)
+    rt.slots
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| (slot.spec.page == page).then_some(idx))
         .collect()
 }
 
-fn tab_row_count(s: &State, tab: usize) -> usize {
+fn tab_row_count(rt: &SettingsRuntime, tab: usize) -> usize {
     if tab == TAB_CONTROLS {
         controls_row_count()
     } else {
-        on_tab(s, tab).len()
+        on_tab(rt, tab).len()
     }
 }
 
-fn index_of(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
+fn pick_to_dropdown_idx(choice: ChoicePick) -> usize {
+    match choice {
+        None => 0,
+        Some(idx) => idx + 1,
+    }
 }
 
-fn pick_of(index: usize) -> Pick {
-    index.checked_sub(1)
+fn dropdown_idx_to_pick(idx: usize) -> ChoicePick {
+    if idx == 0 { None } else { Some(idx - 1) }
 }
 
 fn closest_f32_idx(value: f32, choices: &[f32]) -> usize {
@@ -258,53 +282,55 @@ fn closest_f32_idx(value: f32, choices: &[f32]) -> usize {
 
 /// Returns `true` for simple binary on/off switch settings rendered as a single-click toggle pill.
 fn is_toggle_setting(def: &Setting) -> bool {
-    let is_switch_choices = def.choices.len() == 2
-        && def.choices[0].text == "off"
-        && def.choices[1].text == "on";
+    let is_switch_choices =
+        def.choices.len() == 2 && def.choices[0].text == "off" && def.choices[1].text == "on";
     if !is_switch_choices {
         return false;
     }
     matches!(
         def.target,
         Target::PerfOverlay
-            | Target::Field { kind: Kind::Bool, .. }
+            | Target::Field {
+                kind: Kind::Bool,
+                ..
+            }
             | Target::FrameGenerationEnabled
             | Target::RayReconstruction
             | Target::FullRt
     )
 }
 
-fn toggle_is_on(opt: &super::Opt) -> bool {
-    if let Some((_, v)) = opt.env {
+fn toggle_is_on(opt: &SettingSlot) -> bool {
+    if let Some((_, v)) = opt.env_override {
         return v >= 0.5;
     }
-    match opt.def.target {
+    match opt.spec.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
         Target::FrameGenerationEnabled | Target::RayReconstruction | Target::FullRt => {
-            opt.wanted.is_some_and(|i| opt.def.choices[i].value >= 0.5)
+            opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5)
         }
-        _ => match opt.wanted {
-            Some(i) => opt.def.choices[i].value != 0.0,
-            None => opt.title.is_some_and(|v| v != 0.0),
+        _ => match opt.saved {
+            Some(i) => opt.spec.choices[i].value != 0.0,
+            None => opt.baseline.is_some_and(|v| v != 0.0),
         },
     }
 }
 
-fn selected_dropdown_index(opt: &super::Opt) -> usize {
-    if let Some((_, v)) = opt.env {
-        return index_of(opt.choice_for_value(v));
+fn selected_dropdown_index(opt: &SettingSlot) -> usize {
+    if let Some((_, v)) = opt.env_override {
+        return pick_to_dropdown_idx(opt.choice_for_value(v));
     }
-    match opt.def.target {
+    match opt.spec.target {
         Target::PerfOverlay => usize::from(pegasus_gpu::overlay::perf::is_shown()) + 1,
         Target::OverlayStyle => pegasus_gpu::overlay::perf::style() as usize + 1,
-        _ => index_of(opt.wanted),
+        _ => pick_to_dropdown_idx(opt.saved),
     }
 }
 
-fn dropdown_items(opt: &super::Opt) -> Vec<String> {
-    let mut items = Vec::with_capacity(opt.def.choices.len() + 1);
+fn dropdown_items(opt: &SettingSlot) -> Vec<String> {
+    let mut items = Vec::with_capacity(opt.spec.choices.len() + 1);
     items.push(opt.display_text(None));
-    for i in 0..opt.def.choices.len() {
+    for i in 0..opt.spec.choices.len() {
         items.push(opt.display_text(Some(i)));
     }
     items
@@ -330,10 +356,7 @@ fn control_dropdown_items(row: ControlRow) -> Vec<String> {
             .iter()
             .map(|v| format!("{v:.2}"))
             .collect(),
-        ControlRow::AdsSensitivity => ADS_SENS_CHOICES
-            .iter()
-            .map(|v| format!("{v:.2}"))
-            .collect(),
+        ControlRow::AdsSensitivity => ADS_SENS_CHOICES.iter().map(|v| format!("{v:.2}")).collect(),
         ControlRow::ButtonPrompts => vec![
             t("menu.choice.auto").to_owned(),
             t("controls.choice.pc").to_owned(),
@@ -367,7 +390,9 @@ fn control_selected_index(row: ControlRow) -> usize {
             Profile::Classic => 1,
             Profile::Custom => 2,
         },
-        ControlRow::LookSensitivity => closest_f32_idx(mouse::look_sensitivity(), &LOOK_SENS_CHOICES),
+        ControlRow::LookSensitivity => {
+            closest_f32_idx(mouse::look_sensitivity(), &LOOK_SENS_CHOICES)
+        }
         ControlRow::AdsSensitivity => closest_f32_idx(mouse::ads_sensitivity(), &ADS_SENS_CHOICES),
         ControlRow::ButtonPrompts => match mouse::prompt_preference() {
             PromptPreference::Auto => 0,
@@ -464,7 +489,7 @@ fn control_label(row: ControlRow) -> String {
             let key = format!("controls.bind.{}.label", meta.key);
             pegasus_core::i18n::lookup(&key)
                 .unwrap_or(meta.label)
-                .to_owned()
+                .into()
         }
     }
 }
@@ -489,7 +514,7 @@ fn control_about(row: ControlRow) -> String {
             let key = format!("controls.bind.{}.about", meta.key);
             pegasus_core::i18n::lookup(&key)
                 .unwrap_or(meta.about)
-                .to_owned()
+                .into()
         }
     }
 }
@@ -506,7 +531,9 @@ fn control_status(row: ControlRow) -> Option<String> {
                 Some(t("controls.status.direct_fallback").to_owned())
             }
         }
-        ControlRow::MapMouse => crate::mapmouse::hook_installed().then(|| t("controls.status.map_active").to_owned()),
+        ControlRow::MapMouse => {
+            crate::mapmouse::hook_installed().then(|| t("controls.status.map_active").to_owned())
+        }
         ControlRow::ButtonPrompts => {
             #[cfg(windows)]
             let active = match pegasus_game::prompts::hook::active_style() {
@@ -520,20 +547,30 @@ fn control_status(row: ControlRow) -> Option<String> {
                 PromptPreference::PlayStation => t("controls.choice.playstation"),
                 PromptPreference::Xbox => t("controls.choice.xbox"),
             };
-            Some(pegasus_core::i18n::format("controls.status.prompts_active", &[&active]))
+            Some(pegasus_core::i18n::format(
+                "controls.status.prompts_active",
+                &[&active],
+            ))
         }
         ControlRow::VehicleAutoCenter => Some(t("controls.status.vehicle_f8").to_owned()),
         _ => None,
     }
 }
 
-fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+fn apply_control_choice(s: &mut SettingsRuntime, row: ControlRow, idx: usize) {
     let res = match row {
         ControlRow::InputMode => {
-            let mode = ControlsMode::ALL.get(idx).copied().unwrap_or(ControlsMode::Auto);
+            let mode = ControlsMode::ALL
+                .get(idx)
+                .copied()
+                .unwrap_or(ControlsMode::Auto);
             let res = mouse::set_controls_mode(mode);
-            if mode != ControlsMode::Pad && !crate::mousehook::hook_installed() && s.applied {
-                s.menu.note = Some(pegasus_core::i18n::text("controls.note.hooks_restart").to_owned());
+            if mode != ControlsMode::Pad
+                && !crate::mousehook::hook_installed()
+                && s.first_apply_seen
+            {
+                s.menu.status_note =
+                    Some(pegasus_core::i18n::text("controls.note.hooks_restart").to_owned());
             }
             res
         }
@@ -552,26 +589,33 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::ButtonPrompts => {
             let prev = mouse::prompt_preference();
-            let pref = PromptPreference::ALL.get(idx).copied().unwrap_or(PromptPreference::Auto);
+            let pref = PromptPreference::ALL
+                .get(idx)
+                .copied()
+                .unwrap_or(PromptPreference::Auto);
             let res = mouse::set_prompt_preference(pref);
             if res.is_ok() && pref != prev {
                 s.menu.restart_needed = true;
-                s.menu.note = Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+                s.menu.status_note =
+                    Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
             }
             res
         }
         ControlRow::VehicleAutoCenter => {
-            let mode = AutoCenterMode::ALL.get(idx).copied().unwrap_or(AutoCenterMode::On);
+            let mode = AutoCenterMode::ALL
+                .get(idx)
+                .copied()
+                .unwrap_or(AutoCenterMode::On);
             mouse::set_vehicle_auto_center_mode(mode)
         }
         _ => return,
     };
     if let Err(err) = res {
-        s.menu.note = Some(err);
+        s.menu.status_note = Some(err);
     }
 }
 
-fn toggle_control(s: &mut State, row: ControlRow) {
+fn toggle_control(s: &mut SettingsRuntime, row: ControlRow) {
     let next = !control_toggle_on(row);
     let res = match row {
         ControlRow::KeyboardDriving => mouse::set_keyboard_driving(next),
@@ -582,11 +626,11 @@ fn toggle_control(s: &mut State, row: ControlRow) {
         _ => return,
     };
     if let Err(err) = res {
-        s.menu.note = Some(err);
+        s.menu.status_note = Some(err);
     }
 }
 
-fn start_rebind(s: &mut State, control_idx: usize, started_by_mouse: bool) {
+fn start_rebind(s: &mut SettingsRuntime, control_idx: usize, started_by_mouse: bool) {
     s.menu.dropdown = None;
     s.menu.rebind = Some(RebindState {
         control_idx,
@@ -594,18 +638,18 @@ fn start_rebind(s: &mut State, control_idx: usize, started_by_mouse: bool) {
         started_by_mouse,
     });
     mouse::set_capturing_rebind(true, false);
-    s.menu.note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
+    s.menu.status_note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
 }
 
-fn cancel_rebind(s: &mut State, show_note: bool) {
+fn cancel_rebind(s: &mut SettingsRuntime, show_note: bool) {
     s.menu.rebind = None;
     mouse::set_capturing_rebind(false, false);
     if show_note {
-        s.menu.note = Some(pegasus_core::i18n::text("controls.note.cancelled").to_owned());
+        s.menu.status_note = Some(pegasus_core::i18n::text("controls.note.cancelled").to_owned());
     }
 }
 
-fn commit_rebind_vk(s: &mut State, control_idx: usize, vk: u8) {
+fn commit_rebind_vk(s: &mut SettingsRuntime, control_idx: usize, vk: u8) {
     let meta = &mouse::CONTROLS[control_idx];
     let label = control_label(ControlRow::Bind(control_idx));
     s.menu.rebind = None;
@@ -613,16 +657,16 @@ fn commit_rebind_vk(s: &mut State, control_idx: usize, vk: u8) {
     mouse::set_capturing_rebind(false, false);
     match mouse::rebind_control(meta.key, vk) {
         Ok((bound_name, _)) => {
-            s.menu.note = Some(pegasus_core::i18n::format(
+            s.menu.status_note = Some(pegasus_core::i18n::format(
                 "controls.note.bound",
                 &[&label, &bound_name],
             ));
         }
-        Err(err) => s.menu.note = Some(err),
+        Err(err) => s.menu.status_note = Some(err),
     }
 }
 
-fn clear_rebind(s: &mut State, control_idx: usize) {
+fn clear_rebind(s: &mut SettingsRuntime, control_idx: usize) {
     let meta = &mouse::CONTROLS[control_idx];
     let label = control_label(ControlRow::Bind(control_idx));
     s.menu.rebind = None;
@@ -630,54 +674,58 @@ fn clear_rebind(s: &mut State, control_idx: usize) {
     mouse::set_capturing_rebind(false, false);
     match mouse::clear_control(meta.key) {
         Ok(_) => {
-            s.menu.note = Some(pegasus_core::i18n::format("controls.note.cleared", &[&label]));
+            s.menu.status_note = Some(pegasus_core::i18n::format(
+                "controls.note.cleared",
+                &[&label],
+            ));
         }
-        Err(err) => s.menu.note = Some(err),
+        Err(err) => s.menu.status_note = Some(err),
     }
 }
 
-fn open_menu(s: &mut State) {
-    s.menu.open = true;
-    s.menu.swallow = None;
-    s.menu.rebind = None;
-    s.menu.rebind_swallow = false;
-    s.menu.dragging_scrollbar = false;
+fn open_menu(rt: &mut SettingsRuntime) {
+    rt.menu.visible = true;
+    rt.menu.close_guard = None;
+    rt.menu.rebind = None;
+    rt.menu.rebind_swallow = false;
+    rt.menu.dragging_scrollbar = false;
     mouse::set_capturing_rebind(false, false);
     MENU_OPEN.store(true, Ordering::Release);
-    show(s);
+    present_menu(rt);
     mouse::notify_menu_state_changed(true);
 }
 
-fn close_menu(s: &mut State) {
-    s.menu.open = false;
-    s.menu.dropdown = None;
-    s.menu.rebind = None;
-    s.menu.rebind_swallow = false;
-    s.menu.repeat = None;
-    s.menu.note = None;
-    s.menu.hovered_tab = None;
-    s.menu.hovered_slot = None;
-    s.menu.close_hovered = false;
-    s.menu.reset_hovered = false;
-    s.menu.restart_hovered = false;
-    s.menu.footer_close_hovered = false;
-    s.menu.dragging_scrollbar = false;
-    s.menu.swallow = Some(Swallow::start(
-        s.menu.held,
-        s.menu.last_pad_buttons,
-        &s.menu.last_vks,
-        Instant::now(),
+fn close_menu(rt: &mut SettingsRuntime) {
+    rt.menu.visible = false;
+    rt.menu.dropdown = None;
+    rt.menu.rebind = None;
+    rt.menu.rebind_swallow = false;
+    rt.menu.nav_repeat = None;
+    rt.menu.status_note = None;
+    rt.menu.hovered_tab = None;
+    rt.menu.hovered_slot = None;
+    rt.menu.close_hovered = false;
+    rt.menu.reset_hovered = false;
+    rt.menu.restart_hovered = false;
+    rt.menu.footer_close_hovered = false;
+    rt.menu.dragging_scrollbar = false;
+    let closed_at = Instant::now();
+    rt.menu.close_guard = Some(CloseHold::start(
+        rt.menu.held,
+        rt.menu.prev_pad_mask,
+        &rt.menu.prev_vks,
+        closed_at,
     ));
     mouse::set_capturing_rebind(false, false);
     CURSOR_HAND.store(false, Ordering::Relaxed);
     MENU_OPEN.store(false, Ordering::Release);
-    overlay::hide();
+    pegasus_gpu::overlay::hide_all();
     mouse::notify_menu_state_changed(false);
 }
 
 /// Optional automated startup open hook for headless/live visual verification
 /// (`PEGASUS_START_MENU=1|dropdown|controls|controls_dropdown|controls_rebind`).
-pub(super) fn maybe_auto_open(s: &mut State) {
+pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
     let Ok(val) = pegasus_core::env::var("PEGASUS_START_MENU") else {
         return;
     };
@@ -685,17 +733,20 @@ pub(super) fn maybe_auto_open(s: &mut State) {
     if mode.is_empty() || mode == "0" || mode == "false" || mode == "off" {
         return;
     }
-    s.menu.open = true;
-    s.menu.tab = 0;
+    rt.menu.visible = true;
+    rt.menu.tab = 0;
     MENU_OPEN.store(true, Ordering::Release);
     match mode.as_str() {
         "dropdown" => {
-            let list = on_tab(s, 0);
-            if let Some(pos) = list.iter().position(|&i| s.opts[i].def.key == "upscaler_mode") {
-                s.menu.cursor[0] = pos;
-                s.menu.top[0] = 0;
+            let list = on_tab(rt, 0);
+            if let Some(pos) = list
+                .iter()
+                .position(|&i| rt.slots[i].spec.key == "upscaler_mode")
+            {
+                rt.menu.cursor[0] = pos;
+                rt.menu.top[0] = 0;
                 let opt_idx = list[pos];
-                s.menu.dropdown = Some(OpenDropdown {
+                rt.menu.dropdown = Some(OpenDropdown {
                     target: DropdownTarget::Setting(opt_idx),
                     row_slot: pos,
                     highlighted: 1,
@@ -704,15 +755,15 @@ pub(super) fn maybe_auto_open(s: &mut State) {
             }
         }
         "controls" => {
-            s.menu.tab = TAB_CONTROLS;
-            s.menu.cursor[TAB_CONTROLS] = 0;
-            s.menu.top[TAB_CONTROLS] = 0;
+            rt.menu.tab = TAB_CONTROLS;
+            rt.menu.cursor[TAB_CONTROLS] = 0;
+            rt.menu.top[TAB_CONTROLS] = 0;
         }
         "controls_dropdown" => {
-            s.menu.tab = TAB_CONTROLS;
-            s.menu.cursor[TAB_CONTROLS] = 2; // Profile
-            s.menu.top[TAB_CONTROLS] = 0;
-            s.menu.dropdown = Some(OpenDropdown {
+            rt.menu.tab = TAB_CONTROLS;
+            rt.menu.cursor[TAB_CONTROLS] = 2; // Profile
+            rt.menu.top[TAB_CONTROLS] = 0;
+            rt.menu.dropdown = Some(OpenDropdown {
                 target: DropdownTarget::Control(ControlRow::Profile),
                 row_slot: 2,
                 highlighted: 1,
@@ -720,27 +771,28 @@ pub(super) fn maybe_auto_open(s: &mut State) {
             });
         }
         "controls_rebind" => {
-            s.menu.tab = TAB_CONTROLS;
+            rt.menu.tab = TAB_CONTROLS;
             let bind_row = CONTROL_SETTING_ROWS.len();
-            s.menu.top[TAB_CONTROLS] = bind_row.saturating_sub(2);
-            s.menu.cursor[TAB_CONTROLS] = bind_row;
-            s.menu.rebind = Some(RebindState {
+            rt.menu.top[TAB_CONTROLS] = bind_row.saturating_sub(2);
+            rt.menu.cursor[TAB_CONTROLS] = bind_row;
+            rt.menu.rebind = Some(RebindState {
                 control_idx: 0,
                 wait_release: false,
                 started_by_mouse: false,
             });
-            s.menu.note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
+            rt.menu.status_note =
+                Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
         }
         _ => {}
     }
-    show(s);
+    present_menu(rt);
 }
 
 /// Rebuilds and pushes the overlay view if the `F1` menu is already open
 /// (for example when opened at startup before GPU and settings hooks finish).
-pub(super) fn refresh_if_open(s: &State) {
-    if s.menu.open {
-        show(s);
+pub(super) fn refresh_if_open(rt: &SettingsRuntime) {
+    if rt.menu.visible {
+        present_menu(rt);
     }
 }
 
@@ -754,17 +806,17 @@ enum MouseDownAction {
 fn finish_save_and_restart(snapshot: (std::path::PathBuf, String)) {
     match super::save_and_restart_unlocked(Some(snapshot)) {
         Ok(()) => {
-            let mut guard = state();
-            if let Some(s) = guard.as_mut() {
-                close_menu(s);
+            let mut rt_guard = lock_runtime();
+            if let Some(rt) = rt_guard.as_mut() {
+                close_menu(rt);
             }
         }
-        Err(e) => {
-            let mut guard = state();
-            if let Some(s) = guard.as_mut() {
-                s.menu.note = Some(e);
-                if s.menu.open {
-                    show(s);
+        Err(err) => {
+            let mut rt_guard = lock_runtime();
+            if let Some(rt) = rt_guard.as_mut() {
+                rt.menu.status_note = Some(err);
+                if rt.menu.visible {
+                    present_menu(rt);
                 }
             }
         }
@@ -772,123 +824,126 @@ fn finish_save_and_restart(snapshot: (std::path::PathBuf, String)) {
 }
 
 /// Polled keyboard + gamepad input handler (backwards-compatible wrapper with no raw VKs).
-pub fn input(held: u32, anything: bool) -> bool {
-    input_with_state(held, if anything { held.max(1) } else { 0 }, &[])
+pub fn input(action_bits: u32, any_down: bool) -> bool {
+    let synthesized_pad = if any_down { action_bits.max(1) } else { 0 };
+    input_with_state(action_bits, synthesized_pad, &[])
 }
 
-/// Polled keyboard + gamepad input handler carrying raw keyboard VKs.
-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
-    let pad_buttons = if anything && raw_vks.is_empty() {
-        held.max(1)
+/// Polled keyboard + gamepad handler passing raw virtual-key codes for live rebinding.
+pub fn input_with_keys(action_bits: u32, any_down: bool, down_vks: &[u8]) -> bool {
+    let synthesized_pad = if any_down && down_vks.is_empty() {
+        action_bits.max(1)
     } else {
         0
     };
-    input_with_state(held, pad_buttons, raw_vks)
+    input_with_state(action_bits, synthesized_pad, down_vks)
 }
 
-/// Polled keyboard + gamepad input handler from `gameinput`, carrying digital
-/// gamepad buttons (excluding analog stick drift) and raw keyboard VKs for
-/// live in-game key rebinding on `F1 -> Controls`. Returns `true` while title
-/// input must be swallowed.
-pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-    let mut restart = None;
+/// Main `gameinput` polling entry point carrying digital pad buttons (excluding analog
+/// stick noise) and raw keyboard VKs for live `F1 -> Controls` rebinding. Returns `true`
+/// whenever title input should remain suppressed.
+pub fn input_with_state(action_bits: u32, digital_pad: u32, down_vks: &[u8]) -> bool {
+    let mut pending_restart = None;
     {
-        let mut guard = state();
-        let Some(s) = guard.as_mut() else {
+        let mut rt_guard = lock_runtime();
+        let Some(rt) = rt_guard.as_mut() else {
             return false;
         };
 
-        s.menu.last_pad_buttons = pad_buttons;
-        s.menu.last_vks.clear();
-        s.menu.last_vks.extend_from_slice(raw_vks);
+        rt.menu.prev_pad_mask = digital_pad;
+        rt.menu.prev_vks.clear();
+        rt.menu.prev_vks.extend_from_slice(down_vks);
 
         // Active live key/mouse rebind capture intercepts all raw keys and mouse buttons.
-        if s.menu.open
-            && let Some(rb) = s.menu.rebind
+        if rt.menu.visible
+            && let Some(rb) = rt.menu.rebind
         {
-            s.menu.held = held;
+            rt.menu.held = action_bits;
             if let Some(mouse_vk) = mouse::take_rebind_mouse_vk() {
-                commit_rebind_vk(s, rb.control_idx, mouse_vk);
-                show(s);
+                commit_rebind_vk(rt, rb.control_idx, mouse_vk);
+                present_menu(rt);
                 return true;
             }
             if rb.wait_release {
-                if !rb.started_by_mouse && raw_vks.is_empty() && held == 0 {
-                    if let Some(live_rb) = s.menu.rebind.as_mut() {
+                if !rb.started_by_mouse && down_vks.is_empty() && action_bits == 0 {
+                    if let Some(live_rb) = rt.menu.rebind.as_mut() {
                         live_rb.wait_release = false;
                     }
                     mouse::set_capturing_rebind(true, true);
                 }
                 return true;
             }
-            if let Some(&vk) = raw_vks.first() {
+            if let Some(&vk) = down_vks.first() {
                 if vk == VK_ESCAPE || vk == VK_F1 {
-                    cancel_rebind(s, true);
-                    s.menu.rebind_swallow = true;
+                    cancel_rebind(rt, true);
+                    rt.menu.rebind_swallow = true;
                 } else if vk == VK_DELETE {
-                    clear_rebind(s, rb.control_idx);
+                    clear_rebind(rt, rb.control_idx);
                 } else {
-                    commit_rebind_vk(s, rb.control_idx, vk);
+                    commit_rebind_vk(rt, rb.control_idx, vk);
                 }
-                show(s);
+                present_menu(rt);
             }
             return true;
         }
 
-        if s.menu.rebind_swallow {
-            s.menu.held = held;
-            if !raw_vks.is_empty() || held != 0 {
+        if rt.menu.rebind_swallow {
+            rt.menu.held = action_bits;
+            if !down_vks.is_empty() || action_bits != 0 {
                 return true;
             }
-            s.menu.rebind_swallow = false;
+            rt.menu.rebind_swallow = false;
         }
 
-        let pressed = held & !s.menu.held;
-        s.menu.held = held;
-        if pressed & TOGGLE != 0 {
-            if s.menu.open {
-                close_menu(s);
+        let newly_pressed = action_bits & !rt.menu.held;
+        rt.menu.held = action_bits;
+        if (newly_pressed & TOGGLE) != 0 {
+            if rt.menu.visible {
+                close_menu(rt);
             } else {
-                open_menu(s);
+                open_menu(rt);
             }
             return true;
         }
-        if !s.menu.open {
-            let (swallowing, expired) = post_close_step(
-                &mut s.menu.swallow,
-                held,
-                pad_buttons,
-                raw_vks,
-                Instant::now(),
+        if !rt.menu.visible {
+            let poll_now = Instant::now();
+            let (suppress, timed_out) = step_post_close_guard(
+                &mut rt.menu.close_guard,
+                action_bits,
+                digital_pad,
+                down_vks,
+                poll_now,
             );
-            if expired {
-                tracing::debug!("settings menu: post-close input swallow hit 2s safety cap");
+            if timed_out {
+                tracing::debug!("settings menu post-close suppression hit 2s safety cap");
             }
-            return swallowing;
+            return suppress;
         }
+
         let now = Instant::now();
-        let mut act = pressed;
-        match s.menu.repeat {
-            _ if pressed & DIRECTIONS != 0 => {
-                let d = pressed & DIRECTIONS;
-                s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+        let mut effective_actions = newly_pressed;
+        let newly_nav = newly_pressed & NAV_DIR_MASK;
+        if newly_nav != 0 {
+            let lowest_bit = newly_nav & newly_nav.wrapping_neg();
+            rt.menu.nav_repeat = Some((lowest_bit, now + KEY_REPEAT_INITIAL));
+        } else if let Some((dir_bit, next_tick)) = rt.menu.nav_repeat {
+            if (action_bits & dir_bit) == 0 {
+                rt.menu.nav_repeat = None;
+            } else if now >= next_tick {
+                effective_actions |= dir_bit;
+                rt.menu.nav_repeat = Some((dir_bit, now + KEY_REPEAT_INTERVAL));
             }
-            Some((d, _)) if held & d == 0 => s.menu.repeat = None,
-            Some((d, at)) if now >= at => {
-                act |= d;
-                s.menu.repeat = Some((d, now + REPEAT_EVERY));
-            }
-            _ => {}
         }
-        if act != 0 {
-            if act_on(s, act) {
-                restart = Some(super::restart_snapshot(s));
-            } else if s.menu.open {
-                show(s);
+
+        if effective_actions != 0 {
+            if handle_menu_actions(rt, effective_actions) {
+                pending_restart = Some(super::restart_snapshot(rt));
+            } else if rt.menu.visible {
+                present_menu(rt);
             }
         }
     }
-    if let Some(snapshot) = restart {
+    if let Some(snapshot) = pending_restart {
         finish_save_and_restart(snapshot);
     }
     true
@@ -896,48 +951,54 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 /// Mouse pointer move in logical modal coordinates `(lx, ly)`.
 pub fn on_mouse_move(lx: i32, ly: i32) {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    if !s.menu.open || s.menu.rebind.is_some() {
+    let mut rt_guard = lock_runtime();
+    let Some(rt) = rt_guard.as_mut() else {
+        return;
+    };
+    if !rt.menu.visible || rt.menu.rebind.is_some() {
         return;
     }
-    if apply_mouse_move(s, lx, ly) && s.menu.open {
-        show(s);
+    if apply_mouse_move(rt, lx, ly) && rt.menu.visible {
+        present_menu(rt);
     }
 }
 
 /// Mouse left-button press in logical modal coordinates `(lx, ly)`.
 pub fn on_mouse_down(lx: i32, ly: i32) {
-    let mut restart = None;
+    let mut pending_restart = None;
     {
-        let mut guard = state();
-        let Some(s) = guard.as_mut() else { return };
-        if !s.menu.open {
+        let mut rt_guard = lock_runtime();
+        let Some(rt) = rt_guard.as_mut() else {
+            return;
+        };
+        if !rt.menu.visible {
             return;
         }
-        match apply_mouse_down_action(s, lx, ly) {
+        match apply_mouse_down_action(rt, lx, ly) {
             MouseDownAction::Unchanged => {}
             MouseDownAction::Redraw => {
-                if s.menu.open {
-                    show(s);
+                if rt.menu.visible {
+                    present_menu(rt);
                 }
             }
             MouseDownAction::SaveAndRestart => {
-                restart = Some(super::restart_snapshot(s));
+                pending_restart = Some(super::restart_snapshot(rt));
             }
         }
     }
-    if let Some(snapshot) = restart {
+    if let Some(snapshot) = pending_restart {
         finish_save_and_restart(snapshot);
     }
 }
 
 /// Mouse left-button release.
 pub fn on_mouse_up() {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    s.menu.dragging_scrollbar = false;
-    if let Some(rb) = s.menu.rebind.as_mut()
+    let mut rt_guard = lock_runtime();
+    let Some(rt) = rt_guard.as_mut() else {
+        return;
+    };
+    rt.menu.dragging_scrollbar = false;
+    if let Some(rb) = rt.menu.rebind.as_mut()
         && rb.wait_release
     {
         rb.wait_release = false;
@@ -947,32 +1008,36 @@ pub fn on_mouse_up() {
 
 /// Mouse right-button press: dismisses an open dropdown (or cancels rebind) cleanly without closing the menu.
 pub fn on_right_click() {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    if !s.menu.open {
+    let mut rt_guard = lock_runtime();
+    let Some(rt) = rt_guard.as_mut() else {
+        return;
+    };
+    if !rt.menu.visible {
         return;
     }
-    if s.menu.rebind.is_some() {
-        cancel_rebind(s, true);
-        show(s);
-    } else if s.menu.dropdown.take().is_some() {
-        show(s);
+    if rt.menu.rebind.is_some() {
+        cancel_rebind(rt, true);
+        present_menu(rt);
+    } else if rt.menu.dropdown.take().is_some() {
+        present_menu(rt);
     }
 }
 
 /// Mouse wheel scroll in logical modal coordinates `(lx, ly)` with Win32 wheel `delta` (`+120` = up).
 pub fn on_mouse_wheel(lx: i32, ly: i32, delta: i16) {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
-    if !s.menu.open || delta == 0 || s.menu.rebind.is_some() {
+    let mut rt_guard = lock_runtime();
+    let Some(rt) = rt_guard.as_mut() else {
+        return;
+    };
+    if !rt.menu.visible || delta == 0 || rt.menu.rebind.is_some() {
         return;
     }
-    if apply_mouse_wheel(s, lx, ly, delta) && s.menu.open {
-        show(s);
+    if apply_mouse_wheel(rt, lx, ly, delta) && rt.menu.visible {
+        present_menu(rt);
     }
 }
 
-fn scroll_from_track_y(s: &mut State, track_h: i32, rel_y: i32) -> bool {
+fn scroll_from_track_y(s: &mut SettingsRuntime, track_h: i32, rel_y: i32) -> bool {
     let tab = s.menu.tab;
     let total = tab_row_count(s, tab);
     let max_scroll = total.saturating_sub(VISIBLE_ROWS);
@@ -989,14 +1054,14 @@ fn scroll_from_track_y(s: &mut State, track_h: i32, rel_y: i32) -> bool {
     false
 }
 
-fn dropdown_item_count(s: &State, target: DropdownTarget) -> usize {
-    match target {
-        DropdownTarget::Setting(opt_idx) => s.opts[opt_idx].def.choices.len() + 1,
+fn dropdown_item_count(rt: &SettingsRuntime, dd_target: DropdownTarget) -> usize {
+    match dd_target {
+        DropdownTarget::Setting(opt_idx) => rt.slots[opt_idx].spec.choices.len() + 1,
         DropdownTarget::Control(row) => control_dropdown_items(row).len(),
     }
 }
 
-fn apply_mouse_move(s: &mut State, lx: i32, ly: i32) -> bool {
+fn apply_mouse_move(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
     let view = build_view(s);
     let layout = compute_layout(&view);
 
@@ -1063,11 +1128,14 @@ fn apply_mouse_move(s: &mut State, lx: i32, ly: i32) -> bool {
 }
 
 #[cfg(test)]
-fn apply_mouse_down(s: &mut State, lx: i32, ly: i32) -> bool {
-    !matches!(apply_mouse_down_action(s, lx, ly), MouseDownAction::Unchanged)
+fn apply_mouse_down(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
+    !matches!(
+        apply_mouse_down_action(s, lx, ly),
+        MouseDownAction::Unchanged
+    )
 }
 
-fn apply_mouse_down_action(s: &mut State, lx: i32, ly: i32) -> MouseDownAction {
+fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDownAction {
     if s.menu.rebind.is_some() {
         cancel_rebind(s, true);
         return MouseDownAction::Redraw;
@@ -1075,16 +1143,18 @@ fn apply_mouse_down_action(s: &mut State, lx: i32, ly: i32) -> MouseDownAction {
 
     let view = build_view(s);
     let layout = compute_layout(&view);
-    let hit = layout.hit_test(lx, ly);
+    let hit_target = layout.hit_test(lx, ly);
 
     // Clicking while a floating dropdown is open either selects an item or dismisses the popup.
     if let Some(dd) = s.menu.dropdown {
-        return match hit {
+        return match hit_target {
             MenuHit::DropdownItem(idx) => {
                 s.menu.dropdown = None;
-                s.menu.note = None;
+                s.menu.status_note = None;
                 match dd.target {
-                    DropdownTarget::Setting(opt_idx) => change(s, opt_idx, pick_of(idx)),
+                    DropdownTarget::Setting(opt_idx) => {
+                        commit_setting_change(s, opt_idx, dropdown_idx_to_pick(idx));
+                    }
                     DropdownTarget::Control(row) => apply_control_choice(s, row, idx),
                 }
                 MouseDownAction::Redraw
@@ -1097,8 +1167,8 @@ fn apply_mouse_down_action(s: &mut State, lx: i32, ly: i32) -> MouseDownAction {
         };
     }
 
-    s.menu.note = None;
-    match hit {
+    s.menu.status_note = None;
+    match hit_target {
         MenuHit::HeaderClose | MenuHit::FooterClose => {
             close_menu(s);
             MouseDownAction::Unchanged
@@ -1149,13 +1219,14 @@ fn apply_mouse_down_action(s: &mut State, lx: i32, ly: i32) -> MouseDownAction {
             activate_option(s, opt_idx, slot);
             MouseDownAction::Redraw
         }
-        MenuHit::DropdownItem(_) | MenuHit::DropdownBackground | MenuHit::ModalBody | MenuHit::Outside => {
-            MouseDownAction::Unchanged
-        }
+        MenuHit::DropdownItem(_)
+        | MenuHit::DropdownBackground
+        | MenuHit::ModalBody
+        | MenuHit::Outside => MouseDownAction::Unchanged,
     }
 }
 
-fn apply_mouse_wheel(s: &mut State, _lx: i32, _ly: i32, delta: i16) -> bool {
+fn apply_mouse_wheel(s: &mut SettingsRuntime, _lx: i32, _ly: i32, delta: i16) -> bool {
     let up = delta > 0;
     if let Some(dd) = s.menu.dropdown {
         let total = dropdown_item_count(s, dd.target);
@@ -1201,15 +1272,15 @@ fn apply_mouse_wheel(s: &mut State, _lx: i32, _ly: i32, delta: i16) -> bool {
     false
 }
 
-fn activate_option(s: &mut State, opt_idx: usize, row_slot: usize) {
-    if is_toggle_setting(s.opts[opt_idx].def) {
-        let now_on = toggle_is_on(&s.opts[opt_idx]);
+fn activate_option(s: &mut SettingsRuntime, opt_idx: usize, row_slot: usize) {
+    if is_toggle_setting(s.slots[opt_idx].spec) {
+        let now_on = toggle_is_on(&s.slots[opt_idx]);
         let next_choice = usize::from(!now_on); // 0 = off, 1 = on
-        change(s, opt_idx, Some(next_choice));
+        commit_setting_change(s, opt_idx, Some(next_choice));
         return;
     }
-    let sel = selected_dropdown_index(&s.opts[opt_idx]);
-    let total = s.opts[opt_idx].def.choices.len() + 1;
+    let sel = selected_dropdown_index(&s.slots[opt_idx]);
+    let total = s.slots[opt_idx].spec.choices.len() + 1;
     let max_scroll = total.saturating_sub(MAX_DROPDOWN_VISIBLE);
     let scroll_offset = sel.saturating_sub(MAX_DROPDOWN_VISIBLE / 2).min(max_scroll);
     s.menu.dropdown = Some(OpenDropdown {
@@ -1220,7 +1291,12 @@ fn activate_option(s: &mut State, opt_idx: usize, row_slot: usize) {
     });
 }
 
-fn activate_control(s: &mut State, row: ControlRow, row_slot: usize, started_by_mouse: bool) {
+fn activate_control(
+    s: &mut SettingsRuntime,
+    row: ControlRow,
+    row_slot: usize,
+    started_by_mouse: bool,
+) {
     if control_is_toggle(row) {
         toggle_control(s, row);
         return;
@@ -1244,7 +1320,7 @@ fn activate_control(s: &mut State, row: ControlRow, row_slot: usize, started_by_
     });
 }
 
-fn reset_active_tab(s: &mut State) {
+fn reset_active_tab(s: &mut SettingsRuntime) {
     let tab = s.menu.tab;
     s.menu.dropdown = None;
     cancel_rebind(s, false);
@@ -1254,57 +1330,63 @@ fn reset_active_tab(s: &mut State) {
             Ok(_) => {
                 if prev_prompts != PromptPreference::Auto {
                     s.menu.restart_needed = true;
-                    s.menu.note = Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+                    s.menu.status_note =
+                        Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
                 } else {
-                    s.menu.note = Some(pegasus_core::i18n::text("controls.note.reset").to_owned());
+                    s.menu.status_note =
+                        Some(pegasus_core::i18n::text("controls.note.reset").to_owned());
                 }
             }
-            Err(err) => s.menu.note = Some(err),
+            Err(err) => s.menu.status_note = Some(err),
         }
         return;
     }
     let list = on_tab(s, tab);
     let mut reset_count = 0usize;
     for opt_idx in list {
-        if s.opts[opt_idx].env.is_some()
-            || s.opts[opt_idx].wanted.is_some()
-            || (s.opts[opt_idx].def.target == Target::PerfOverlay && pegasus_gpu::overlay::perf::is_shown())
-            || (s.opts[opt_idx].def.target == Target::OverlayStyle
-                && pegasus_gpu::overlay::perf::style() != pegasus_gpu::overlay::perf::OverlayStyle::Extended)
+        if s.slots[opt_idx].env_override.is_some()
+            || s.slots[opt_idx].saved.is_some()
+            || (s.slots[opt_idx].spec.target == Target::PerfOverlay
+                && pegasus_gpu::overlay::perf::is_shown())
+            || (s.slots[opt_idx].spec.target == Target::OverlayStyle
+                && pegasus_gpu::overlay::perf::style()
+                    != pegasus_gpu::overlay::perf::OverlayStyle::Extended)
         {
-            change(s, opt_idx, None);
+            commit_setting_change(s, opt_idx, None);
             reset_count += 1;
         }
     }
     if reset_count > 0 && !s.menu.restart_needed {
-        s.menu.note = Some(format!("Reset {reset_count} option(s) to default."));
+        s.menu.status_note = Some(format!("Reset {reset_count} option(s) to default."));
     }
 }
 
-fn act_on(s: &mut State, act: u32) -> bool {
-    let tab = s.menu.tab;
-    let total = tab_row_count(s, tab);
+fn handle_menu_actions(rt: &mut SettingsRuntime, action_bits: u32) -> bool {
+    let cur_tab = rt.menu.tab;
+    let total = tab_row_count(rt, cur_tab);
     if total == 0 {
         return false;
     }
-    let at = s.menu.cursor[tab].min(total - 1);
-    s.menu.note = None;
+    let row_idx = rt.menu.cursor[cur_tab].min(total - 1);
+    rt.menu.status_note = None;
 
-    if let Some(mut dd) = s.menu.dropdown {
-        let dd_total = dropdown_item_count(s, dd.target).max(1);
-        if act & (UP | LEFT) != 0 {
+    if let Some(mut dd) = rt.menu.dropdown {
+        let dd_total = dropdown_item_count(rt, dd.target).max(1);
+        if (action_bits & (UP | LEFT)) != 0 {
             dd.highlighted = (dd.highlighted + dd_total - 1) % dd_total;
-        } else if act & (DOWN | RIGHT) != 0 {
+        } else if (action_bits & (DOWN | RIGHT)) != 0 {
             dd.highlighted = (dd.highlighted + 1) % dd_total;
-        } else if act & CONFIRM != 0 {
-            s.menu.dropdown = None;
+        } else if (action_bits & CONFIRM) != 0 {
+            rt.menu.dropdown = None;
             match dd.target {
-                DropdownTarget::Setting(opt_idx) => change(s, opt_idx, pick_of(dd.highlighted)),
-                DropdownTarget::Control(row) => apply_control_choice(s, row, dd.highlighted),
+                DropdownTarget::Setting(opt_idx) => {
+                    commit_setting_change(rt, opt_idx, dropdown_idx_to_pick(dd.highlighted));
+                }
+                DropdownTarget::Control(row) => apply_control_choice(rt, row, dd.highlighted),
             }
             return false;
-        } else if act & BACK != 0 {
-            s.menu.dropdown = None;
+        } else if (action_bits & BACK) != 0 {
+            rt.menu.dropdown = None;
             return false;
         }
         if dd.highlighted < dd.scroll_offset {
@@ -1312,128 +1394,136 @@ fn act_on(s: &mut State, act: u32) -> bool {
         } else if dd.highlighted >= dd.scroll_offset + MAX_DROPDOWN_VISIBLE {
             dd.scroll_offset = dd.highlighted + 1 - MAX_DROPDOWN_VISIBLE;
         }
-        s.menu.dropdown = Some(dd);
+        rt.menu.dropdown = Some(dd);
         return false;
     }
 
-    if act & UP != 0 {
-        s.menu.cursor[tab] = (at + total - 1) % total;
-    } else if act & DOWN != 0 {
-        s.menu.cursor[tab] = (at + 1) % total;
-    } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.tab = (tab + TABS_COUNT - 1) % TABS_COUNT;
-        s.menu.hovered_slot = None;
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.tab = (tab + 1) % TABS_COUNT;
-        s.menu.hovered_slot = None;
-    } else if act & CONFIRM != 0 {
-        let slot = at.saturating_sub(s.menu.top[tab]).min(VISIBLE_ROWS - 1);
-        if tab == TAB_CONTROLS {
-            if let Some(row) = control_row_at(at) {
-                activate_control(s, row, slot, false);
+    if (action_bits & UP) != 0 {
+        rt.menu.cursor[cur_tab] = (row_idx + total - 1) % total;
+    } else if (action_bits & DOWN) != 0 {
+        rt.menu.cursor[cur_tab] = (row_idx + 1) % total;
+    } else if (action_bits & (LEFT | PREV_PAGE)) != 0 {
+        rt.menu.tab = (cur_tab + TABS_COUNT - 1) % TABS_COUNT;
+        rt.menu.hovered_slot = None;
+    } else if (action_bits & (RIGHT | NEXT_PAGE)) != 0 {
+        rt.menu.tab = (cur_tab + 1) % TABS_COUNT;
+        rt.menu.hovered_slot = None;
+    } else if (action_bits & CONFIRM) != 0 {
+        let slot = row_idx
+            .saturating_sub(rt.menu.top[cur_tab])
+            .min(VISIBLE_ROWS - 1);
+        if cur_tab == TAB_CONTROLS {
+            if let Some(row) = control_row_at(row_idx) {
+                activate_control(rt, row, slot, false);
             }
         } else {
-            let list = on_tab(s, tab);
-            if let Some(&opt_idx) = list.get(at) {
-                activate_option(s, opt_idx, slot);
+            let list = on_tab(rt, cur_tab);
+            if let Some(&opt_idx) = list.get(row_idx) {
+                activate_option(rt, opt_idx, slot);
             }
         }
-    } else if act & RESTART != 0 {
+    } else if (action_bits & RESTART) != 0 {
         return true;
-    } else if act & BACK != 0 {
-        close_menu(s);
+    } else if (action_bits & BACK) != 0 {
+        close_menu(rt);
         return false;
     }
 
-    let tab = s.menu.tab;
-    let at = s.menu.cursor[tab];
-    let top = &mut s.menu.top[tab];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE_ROWS {
-        *top = at + 1 - VISIBLE_ROWS;
+    let next_tab = rt.menu.tab;
+    let cursor_row = rt.menu.cursor[next_tab];
+    let scroll_top = &mut rt.menu.top[next_tab];
+    if cursor_row < *scroll_top {
+        *scroll_top = cursor_row;
+    } else if cursor_row >= *scroll_top + VISIBLE_ROWS {
+        *scroll_top = cursor_row + 1 - VISIBLE_ROWS;
     }
     false
 }
 
-fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    let had_env = opt.env.take().is_some();
-    let live_override = matches!(opt.def.target, Target::PerfOverlay | Target::OverlayStyle);
-    if !had_env && opt.wanted == to && !live_override {
+fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: ChoicePick) {
+    let slot = &mut rt.slots[slot_idx];
+    let cleared_env = slot.env_override.take().is_some();
+    let live_override = matches!(slot.spec.target, Target::PerfOverlay | Target::OverlayStyle);
+    if !cleared_env && slot.saved == new_pick && !live_override {
         return;
     }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
+    let prev_label = slot.log_label(slot.saved);
+    let spec = slot.spec;
+    slot.saved = new_pick;
+    let ini_val = match new_pick {
+        Some(idx) => spec.choices[idx].text,
+        None => "default",
+    };
+    rt.doc.upsert(spec.key, ini_val, spec.page);
 
     // Changing Upscaler quality while Render resolution had a fixed size automatically resets
     // Render resolution back to Auto (Upscaler) and persists so scaling takes effect immediately.
-    if def.target == Target::UpscalerScale
-        && to.is_some()
-        && let Some(rr) = s.opts.iter_mut().find(|opt| opt.def.target == Target::RenderResolution)
+    if spec.target == Target::UpscalerScale
+        && new_pick.is_some()
+        && let Some(rr) = rt
+            .slots
+            .iter_mut()
+            .find(|item| item.spec.target == Target::RenderResolution)
     {
-        let had_fixed = rr.env.is_some()
-            || rr
-                .wanted
-                .is_some_and(|i| rr.def.choices[i].value != 0.0);
+        let had_fixed =
+            rr.env_override.is_some() || rr.saved.is_some_and(|i| rr.spec.choices[i].value != 0.0);
         if had_fixed {
-            rr.env = None;
-            rr.wanted = Some(0);
-            rr.running = Some(0);
-            s.file.set(rr.def.key, "auto", rr.def.page);
-            super::ours(Target::RenderResolution, Some(0.0));
+            rr.env_override = None;
+            rr.saved = Some(0);
+            rr.active = Some(0);
+            rt.doc.upsert(rr.spec.key, "auto", rr.spec.page);
+            apply_layer_target(Target::RenderResolution, Some(0.0));
         }
     }
 
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let write_outcome = match write_ini_atomic(&rt.path, &rt.doc.to_ini_string()) {
+        Ok(()) => format!("saved {}", rt.path.display()),
+        Err(err) => format!("save failed {} ({err})", rt.path.display()),
     };
-    let opt = &mut s.opts[o];
-    let opt_when = opt.when(s.live);
-    let when = match opt_when {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            if matches!(def.target, Target::FrameGeneration | Target::FrameGenerationEnabled) {
-                super::sync_frame_generation(&s.opts);
+    let slot = &mut rt.slots[slot_idx];
+    let timing = slot.effective_when(rt.live_hooks);
+    let timing_desc = match timing {
+        when @ (When::Now | When::Reset) if !spec.target.writes_title_block() => {
+            slot.active = new_pick;
+            if matches!(
+                spec.target,
+                Target::FrameGeneration | Target::FrameGenerationEnabled
+            ) {
+                super::sync_frame_generation(&rt.slots);
             } else {
-                let val = match (def.target, to) {
+                let val = match (spec.target, new_pick) {
                     (Target::PerfOverlay, None) => Some(0.0),
                     (Target::OverlayStyle, None) => Some(2.0),
-                    (_, pick) => pick.map(|i| def.choices[i].value),
+                    (_, pick) => pick.map(|i| spec.choices[i].value),
                 };
-                super::ours(def.target, val);
+                apply_layer_target(spec.target, val);
             }
-            if w == When::Now {
-                "at once, by the layer"
+            if when == When::Now {
+                String::from("applied immediately by layer")
             } else {
-                "at the title's frame reset, which the layer asks for"
+                String::from("applied on next layer-requested frame reset")
             }
-            .to_owned()
         }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, Ordering::Release);
-            if w == When::Now {
-                "at once"
+        when @ (When::Now | When::Reset) => {
+            slot.pending_edit = Some(new_pick);
+            PENDING_PUSH.store(true, Ordering::Release);
+            if when == When::Now {
+                String::from("queued for live engine apply")
             } else {
-                "at once, by the title's frame reset"
+                String::from("queued for engine frame reset")
             }
-            .to_owned()
         }
         When::Start(why) => {
-            s.menu.restart_needed = true;
-            s.menu.note = Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
-            format!("at the next start ({why})")
+            rt.menu.restart_needed = true;
+            rt.menu.status_note =
+                Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+            format!("pending restart ({why})")
         }
     };
+    let next_label = rt.slots[slot_idx].log_label(new_pick);
     println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        s.opts[o].text(to)
+        "settings       edit {} ({prev_label} -> {next_label}), {timing_desc}; {write_outcome}",
+        spec.key
     );
 }
 
@@ -1447,11 +1537,11 @@ fn setting_about(def: &Setting) -> &str {
     pegasus_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-fn live_display_text(opt: &super::Opt) -> String {
-    if let Some((_, v)) = opt.env {
+fn live_display_text(opt: &SettingSlot) -> String {
+    if let Some((_, v)) = opt.env_override {
         return opt.display_number(v);
     }
-    match opt.def.target {
+    match opt.spec.target {
         Target::PerfOverlay => {
             let live = pegasus_gpu::overlay::perf::is_shown();
             super::display_choice(Target::PerfOverlay, if live { "on" } else { "off" })
@@ -1459,16 +1549,16 @@ fn live_display_text(opt: &super::Opt) -> String {
         Target::OverlayStyle => {
             use pegasus_gpu::overlay::perf::OverlayStyle;
             let live = pegasus_gpu::overlay::perf::style();
-            let wanted_style = opt
-                .wanted
-                .map_or(OverlayStyle::Extended, |i| OverlayStyle::from_u8(opt.def.choices[i].value as u8));
+            let wanted_style = opt.saved.map_or(OverlayStyle::Extended, |i| {
+                OverlayStyle::from_u8(opt.spec.choices[i].value as u8)
+            });
             if live == wanted_style {
-                opt.display_text(opt.wanted)
+                opt.display_text(opt.saved)
             } else {
                 super::display_choice(Target::OverlayStyle, live.as_str())
             }
         }
-        _ => opt.display_text(opt.wanted),
+        _ => opt.display_text(opt.saved),
     }
 }
 
@@ -1482,18 +1572,24 @@ fn tab_name(tab: usize) -> &'static str {
     }
 }
 
-fn badge_for(opt: &super::Opt, live: bool) -> (BadgeKind, String) {
-    match opt.when(live) {
-        When::Now | When::Reset => (BadgeKind::Live, pegasus_core::i18n::text("menu.badge.live").to_owned()),
-        When::Start(_) => (BadgeKind::Restart, pegasus_core::i18n::text("menu.badge.restart").to_owned()),
+fn badge_for(opt: &SettingSlot, live: bool) -> (BadgeKind, String) {
+    match opt.effective_when(live) {
+        When::Now | When::Reset => (
+            BadgeKind::Live,
+            pegasus_core::i18n::text("menu.badge.live").to_owned(),
+        ),
+        When::Start(_) => (
+            BadgeKind::Restart,
+            pegasus_core::i18n::text("menu.badge.restart").to_owned(),
+        ),
     }
 }
 
-fn show(s: &State) {
-    overlay::show_menu(build_view(s));
+fn present_menu(rt: &SettingsRuntime) {
+    overlay::show_menu(build_view(rt));
 }
 
-fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
+fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     let tab = TAB_CONTROLS;
     let total_rows = controls_row_count();
     let top = s.menu.top[tab].min(total_rows.saturating_sub(VISIBLE_ROWS));
@@ -1542,7 +1638,11 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
                     live_badge.clone(),
                     ControlKind::Toggle {
                         on,
-                        label: if on { on_label.clone() } else { off_label.clone() },
+                        label: if on {
+                            on_label.clone()
+                        } else {
+                            off_label.clone()
+                        },
                     },
                 )
             }
@@ -1597,7 +1697,9 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
     let footer_effect = if is_restart_row {
         pegasus_core::i18n::format(
             "menu.effect.start",
-            &[&pegasus_core::i18n::text("controls.start_reason.button_prompts")],
+            &[&pegasus_core::i18n::text(
+                "controls.start_reason.button_prompts",
+            )],
         )
     } else {
         pegasus_core::i18n::text("menu.effect.now").to_owned()
@@ -1606,7 +1708,7 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
     let mut status_amber = false;
 
     let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart");
-    if let Some(note) = &s.menu.note {
+    if let Some(note) = &s.menu.status_note {
         status = Some(note.clone());
         status_amber = s.menu.rebind.is_some()
             || *note == pegasus_core::i18n::text("controls.note.hooks_restart")
@@ -1649,7 +1751,7 @@ fn build_controls_view(s: &State, tabs: Vec<String>) -> MenuView {
     }
 }
 
-fn build_view(s: &State) -> MenuView {
+fn build_view(s: &SettingsRuntime) -> MenuView {
     let tab = s.menu.tab.min(TABS_COUNT - 1);
     let tabs: Vec<String> = (0..TABS_COUNT).map(|i| tab_name(i).to_owned()).collect();
     if tab == TAB_CONTROLS {
@@ -1667,18 +1769,18 @@ fn build_view(s: &State) -> MenuView {
         let Some(&opt_idx) = list.get(top + slot) else {
             break;
         };
-        let opt = &s.opts[opt_idx];
+        let opt = &s.slots[opt_idx];
         let focused = top + slot == cursor;
         let hovered = s.menu.hovered_slot == Some(slot);
-        let (badge, badge_text) = badge_for(opt, s.live);
+        let (badge, badge_text) = badge_for(opt, s.live_hooks);
         let dd_open = s
             .menu
             .dropdown
             .is_some_and(|dd| dd.target == DropdownTarget::Setting(opt_idx));
 
-        let control = if is_toggle_setting(opt.def) {
+        let control = if is_toggle_setting(opt.spec) {
             let on = toggle_is_on(opt);
-            let label = super::display_choice(opt.def.target, if on { "on" } else { "off" });
+            let label = super::display_choice(opt.spec.target, if on { "on" } else { "off" });
             ControlKind::Toggle { on, label }
         } else {
             ControlKind::Dropdown {
@@ -1688,7 +1790,7 @@ fn build_view(s: &State) -> MenuView {
         };
 
         rows.push(MenuRowView {
-            label: setting_label(opt.def).to_owned(),
+            label: setting_label(opt.spec).to_owned(),
             badge,
             badge_text,
             control,
@@ -1699,7 +1801,7 @@ fn build_view(s: &State) -> MenuView {
 
     let dropdown = s.menu.dropdown.and_then(|dd| match dd.target {
         DropdownTarget::Setting(opt_idx) => {
-            let opt = &s.opts[opt_idx];
+            let opt = &s.slots[opt_idx];
             Some(DropdownPopupView {
                 row_slot: dd.row_slot,
                 items: dropdown_items(opt),
@@ -1717,23 +1819,24 @@ fn build_view(s: &State) -> MenuView {
         .hovered_slot
         .and_then(|slot| list.get(top + slot).copied())
         .or_else(|| list.get(cursor).copied());
-    let inspected = inspected_idx.map(|i| &s.opts[i]);
+    let inspected = inspected_idx.map(|i| &s.slots[i]);
 
-    let footer_description = inspected.map_or_else(String::new, |o| setting_about(o.def).to_owned());
+    let footer_description =
+        inspected.map_or_else(String::new, |o| setting_about(o.spec).to_owned());
     let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart").to_owned();
     let (footer_effect, footer_effect_is_live, mut status, mut status_amber) = match inspected {
-        Some(o) => {
-            let when = o.when(s.live);
-            let is_live = matches!(when, When::Now | When::Reset);
+        Some(slot) => {
+            let eff_when = slot.effective_when(s.live_hooks);
+            let is_live = matches!(eff_when, When::Now | When::Reset);
             let mut amber = false;
-            let st = if !is_live && (o.wanted != o.running || s.menu.restart_needed) {
+            let st = if !is_live && (slot.saved != slot.active || s.menu.restart_needed) {
                 amber = true;
                 saved_restart_note.clone()
             } else {
-                super::status_of(o.def)
+                super::status_of(slot.spec)
             };
             (
-                file::when_localized(when),
+                file::when_localized(eff_when),
                 is_live,
                 (!st.is_empty()).then_some(st),
                 amber,
@@ -1742,10 +1845,11 @@ fn build_view(s: &State) -> MenuView {
         None => (String::new(), true, None, false),
     };
 
-    if let Some(note) = &s.menu.note {
+    if let Some(note) = &s.menu.status_note {
         status = Some(note.clone());
         status_amber = s.menu.restart_needed && *note == saved_restart_note;
-    } else if s.manager.is_none() && inspected.is_some_and(|o| o.def.target.in_block()) {
+    } else if s.mgr_hooks.is_none() && inspected.is_some_and(|o| o.spec.target.writes_title_block())
+    {
         status = Some(pegasus_core::i18n::text("menu.status.no_hooks").to_owned());
         status_amber = true;
     }
@@ -1791,36 +1895,34 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn test_state() -> State {
-        let tmp = std::env::temp_dir().join(format!(
-            "pegasus_menu_test_{}_{}.ini",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        State {
+    fn test_state() -> SettingsRuntime {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!("pegasus_menu_test_{pid}_{nanos}.ini"));
+        SettingsRuntime {
             path: tmp,
-            file: file::File::parse(""),
-            opts: pegasus_game::settings::SETTINGS
+            doc: file::IniDoc::from_str(""),
+            slots: pegasus_game::settings::SETTINGS
                 .iter()
-                .map(|def| super::super::Opt {
-                    def,
-                    wanted: None,
-                    running: None,
-                    queued: None,
-                    title: None,
-                    env: None,
+                .map(|def| SettingSlot {
+                    spec: def,
+                    saved: None,
+                    active: None,
+                    pending_edit: None,
+                    baseline: None,
+                    env_override: None,
                 })
                 .collect(),
-            menu: Menu {
-                open: true,
+            menu: MenuState {
+                visible: true,
                 tab: 0,
                 ..Default::default()
             },
-            manager: None,
-            live: true,
-            applied: true,
+            mgr_hooks: None,
+            live_hooks: true,
+            first_apply_seen: true,
         }
     }
 
@@ -1832,30 +1934,46 @@ mod tests {
         let layout = compute_layout(&build_view(&s));
         assert_eq!(layout.tabs.len(), TABS_COUNT);
         let tab1 = layout.tabs[1];
-        assert!(apply_mouse_down(&mut s, tab1.x + tab1.w / 2, tab1.y + tab1.h / 2));
+        assert!(apply_mouse_down(
+            &mut s,
+            tab1.x + tab1.w / 2,
+            tab1.y + tab1.h / 2
+        ));
         assert_eq!(s.menu.tab, 1, "Overlay tab selected");
 
         // 2. Single-click Performance HUD toggle (slot 0 on Overlay tab).
         let layout = compute_layout(&build_view(&s));
         let toggle_ctrl = layout.control_rects[0];
         let before = pegasus_gpu::overlay::perf::is_shown();
-        assert!(apply_mouse_down(&mut s, toggle_ctrl.x + toggle_ctrl.w / 2, toggle_ctrl.y + toggle_ctrl.h / 2));
+        assert!(apply_mouse_down(
+            &mut s,
+            toggle_ctrl.x + toggle_ctrl.w / 2,
+            toggle_ctrl.y + toggle_ctrl.h / 2
+        ));
         assert_ne!(pegasus_gpu::overlay::perf::is_shown(), before);
         // Restore HUD visibility after test.
         pegasus_gpu::overlay::perf::set_shown(before);
 
         // 3. Switch back to Display tab (index 0) and open Upscaler mode dropdown (slot 3).
         let tab0 = layout.tabs[0];
-        assert!(apply_mouse_down(&mut s, tab0.x + tab0.w / 2, tab0.y + tab0.h / 2));
+        assert!(apply_mouse_down(
+            &mut s,
+            tab0.x + tab0.w / 2,
+            tab0.y + tab0.h / 2
+        ));
         assert_eq!(s.menu.tab, 0);
         let layout = compute_layout(&build_view(&s));
         let ctrl3 = layout.control_rects[3];
-        assert!(apply_mouse_down(&mut s, ctrl3.x + ctrl3.w / 2, ctrl3.y + ctrl3.h / 2));
+        assert!(apply_mouse_down(
+            &mut s,
+            ctrl3.x + ctrl3.w / 2,
+            ctrl3.y + ctrl3.h / 2
+        ));
         let dd = s.menu.dropdown.expect("dropdown opened for upscaler_mode");
         let DropdownTarget::Setting(opt_idx) = dd.target else {
             panic!("expected Setting dropdown target");
         };
-        assert_eq!(s.opts[opt_idx].def.key, "upscaler_mode");
+        assert_eq!(s.slots[opt_idx].spec.key, "upscaler_mode");
 
         // 4. Hover item 1 ("Native (DLAA)") and click it.
         let layout = compute_layout(&build_view(&s));
@@ -1865,42 +1983,69 @@ mod tests {
             .copied()
             .find(|&(idx, _)| idx == 1)
             .expect("item 1 visible");
-        assert!(apply_mouse_move(&mut s, item1_rect.x + 12, item1_rect.y + 10));
+        assert!(apply_mouse_move(
+            &mut s,
+            item1_rect.x + 12,
+            item1_rect.y + 10
+        ));
         assert_eq!(s.menu.dropdown.unwrap().highlighted, 1);
-        assert!(apply_mouse_down(&mut s, item1_rect.x + 12, item1_rect.y + 10));
+        assert!(apply_mouse_down(
+            &mut s,
+            item1_rect.x + 12,
+            item1_rect.y + 10
+        ));
         assert!(s.menu.dropdown.is_none(), "dropdown closes on selection");
-        assert_eq!(s.opts[opt_idx].wanted, Some(0), "first choice (`Native (DLAA)`) applied");
+        assert_eq!(
+            s.slots[opt_idx].saved,
+            Some(0),
+            "first choice (`Native (DLAA)`) applied"
+        );
 
         // 5. Scroll Display tab to reach Gamma (31 choices), open its dropdown, wheel-scroll, and dismiss via outside click.
         assert!(apply_mouse_wheel(&mut s, 300, 300, -120));
         assert!(s.menu.top[0] > 0);
         let list = on_tab(&s, 0);
-        let gamma_pos = list.iter().position(|&i| s.opts[i].def.key == "gamma").unwrap();
+        let gamma_pos = list
+            .iter()
+            .position(|&i| s.slots[i].spec.key == "gamma")
+            .unwrap();
         s.menu.top[0] = gamma_pos.saturating_sub(4);
         let slot = gamma_pos - s.menu.top[0];
         let layout = compute_layout(&build_view(&s));
         let gamma_ctrl = layout.control_rects[slot];
-        assert!(apply_mouse_down(&mut s, gamma_ctrl.x + 10, gamma_ctrl.y + 10));
+        assert!(apply_mouse_down(
+            &mut s,
+            gamma_ctrl.x + 10,
+            gamma_ctrl.y + 10
+        ));
         let dd_gamma = s.menu.dropdown.expect("gamma dropdown opened");
         let before_scroll = dd_gamma.scroll_offset;
-        assert!(apply_mouse_wheel(&mut s, gamma_ctrl.x + 10, gamma_ctrl.y + 10, -120));
+        assert!(apply_mouse_wheel(
+            &mut s,
+            gamma_ctrl.x + 10,
+            gamma_ctrl.y + 10,
+            -120
+        ));
         assert!(s.menu.dropdown.unwrap().scroll_offset > before_scroll);
 
         // Clicking outside dropdown dismisses dropdown without closing the menu.
         assert!(apply_mouse_down(&mut s, 30, 30));
         assert!(s.menu.dropdown.is_none());
-        assert!(s.menu.open, "menu stays open after dismissing dropdown");
+        assert!(s.menu.visible, "menu stays open after dismissing dropdown");
 
         // 6. Save & Restart button hits cleanly in the footer layout.
         let layout = compute_layout(&build_view(&s));
         let rb = layout.restart_btn;
-        assert_eq!(layout.hit_test(rb.x + rb.w / 2, rb.y + rb.h / 2), MenuHit::SaveAndRestart);
+        assert_eq!(
+            layout.hit_test(rb.x + rb.w / 2, rb.y + rb.h / 2),
+            MenuHit::SaveAndRestart
+        );
         assert!(layout.is_interactive(rb.x + rb.w / 2, rb.y + rb.h / 2));
 
         // 7. Clicking header [ x ] closes the menu cleanly.
         let hc = layout.header_close;
         apply_mouse_down(&mut s, hc.x + hc.w / 2, hc.y + hc.h / 2);
-        assert!(!s.menu.open);
+        assert!(!s.menu.visible);
         let _ = std::fs::remove_file(&s.path);
     }
 
@@ -1910,10 +2055,10 @@ mod tests {
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         pegasus_core::i18n::set_language(Some("en"));
         let mut s = test_state();
-        for o in &mut s.opts {
-            if o.def.env.is_some() {
-                let first = o.def.choices[0];
-                o.env = Some((first.text.to_owned(), first.value));
+        for slot in &mut s.slots {
+            if slot.spec.env.is_some() {
+                let first = slot.spec.choices[0];
+                slot.env_override = Some((first.text.to_owned(), first.value));
             }
         }
         // Check every tab has zero LOCKED badges and every row can open/toggle.
@@ -1928,19 +2073,27 @@ mod tests {
             for &opt_idx in &list {
                 s.menu.dropdown = None;
                 activate_option(&mut s, opt_idx, 0);
-                if !is_toggle_setting(s.opts[opt_idx].def) {
-                    assert!(s.menu.dropdown.is_some(), "{} should open dropdown", s.opts[opt_idx].def.key);
+                if !is_toggle_setting(s.slots[opt_idx].spec) {
+                    assert!(
+                        s.menu.dropdown.is_some(),
+                        "{} should open dropdown",
+                        s.slots[opt_idx].spec.key
+                    );
                 }
             }
         }
         s.menu.dropdown = None;
 
         // Changing a When::Start setting (resolution) clears env, writes INI, and marks restart_needed + amber note.
-        let res_idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
-        assert!(s.opts[res_idx].env.is_some());
-        change(&mut s, res_idx, Some(1));
-        assert!(s.opts[res_idx].env.is_none());
-        assert_eq!(s.opts[res_idx].wanted, Some(1));
+        let res_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "resolution")
+            .unwrap();
+        assert!(s.slots[res_idx].env_override.is_some());
+        commit_setting_change(&mut s, res_idx, Some(1));
+        assert!(s.slots[res_idx].env_override.is_none());
+        assert_eq!(s.slots[res_idx].saved, Some(1));
         assert!(s.menu.restart_needed);
         s.menu.tab = 0;
         let view = build_view(&s);
@@ -1957,7 +2110,7 @@ mod tests {
     #[test]
     fn display_and_graphics_tab_exact_order_and_choices() {
         let s = test_state();
-        let display: Vec<&str> = on_tab(&s, 0).iter().map(|&i| s.opts[i].def.key).collect();
+        let display: Vec<&str> = on_tab(&s, 0).iter().map(|&i| s.slots[i].spec.key).collect();
         assert_eq!(
             &display[..10],
             &[
@@ -1973,48 +2126,81 @@ mod tests {
                 "desired_fps",
             ]
         );
-        let graphics: Vec<&str> = on_tab(&s, 2).iter().map(|&i| s.opts[i].def.key).collect();
+        let graphics: Vec<&str> = on_tab(&s, 2).iter().map(|&i| s.slots[i].spec.key).collect();
         assert_eq!(graphics[0], "console_profile");
-        let adv: Vec<&str> = on_tab(&s, 3).iter().map(|&i| s.opts[i].def.key).collect();
+        let adv: Vec<&str> = on_tab(&s, 3).iter().map(|&i| s.slots[i].spec.key).collect();
         assert!(!adv.contains(&"desired_fps"));
 
-        let fg_mult = s.opts.iter().find(|o| o.def.key == "frame_generation").unwrap().def;
+        let fg_mult = s
+            .slots
+            .iter()
+            .find(|o| o.spec.key == "frame_generation")
+            .unwrap()
+            .spec;
         assert_eq!(
             fg_mult.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
             ["2x", "3x", "4x", "5x", "6x"]
         );
-        let fps_cap = s.opts.iter().find(|o| o.def.key == "frame_rate").unwrap().def;
+        let fps_cap = s
+            .slots
+            .iter()
+            .find(|o| o.spec.key == "frame_rate")
+            .unwrap()
+            .spec;
         assert_eq!(
             fps_cap.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
             ["30", "60", "90", "120", "unlocked"]
         );
-        let fps_target = s.opts.iter().find(|o| o.def.key == "desired_fps").unwrap().def;
-        assert_eq!(
-            fps_target.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
-            ["30", "60", "unlocked"]
-        );
+        let fps_target = s
+            .slots
+            .iter()
+            .find(|o| o.spec.key == "desired_fps")
+            .unwrap()
+            .spec;
+        let target_texts: Vec<_> = fps_target.choices.iter().map(|c| c.text).collect();
+        assert_eq!(target_texts, ["30", "60", "unlocked"]);
         let _ = std::fs::remove_file(&s.path);
     }
 
     #[test]
     fn upscaler_quality_resets_fixed_render_resolution_and_fg_toggle_couples_multiplier() {
         let mut s = test_state();
-        let rr_idx = s.opts.iter().position(|o| o.def.key == "render_resolution").unwrap();
-        let mode_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let rr_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "render_resolution")
+            .unwrap();
+        let mode_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "upscaler_mode")
+            .unwrap();
 
-        change(&mut s, rr_idx, Some(3)); // 1920x1080
-        assert_eq!(s.opts[rr_idx].wanted, Some(3));
+        commit_setting_change(&mut s, rr_idx, Some(3)); // 1920x1080
+        assert_eq!(s.slots[rr_idx].saved, Some(3));
 
-        change(&mut s, mode_idx, Some(1)); // Quality
-        assert_eq!(s.opts[rr_idx].wanted, Some(0), "render_resolution auto-reset to Auto (Upscaler)");
-        assert!(s.file.text().contains("render_resolution = auto"));
+        commit_setting_change(&mut s, mode_idx, Some(1)); // Quality
+        assert_eq!(
+            s.slots[rr_idx].saved,
+            Some(0),
+            "render_resolution auto-reset to Auto (Upscaler)"
+        );
+        assert!(s.doc.to_ini_string().contains("render_resolution = auto"));
 
         // Frame generation Off/On coupling + legacy INI compat.
-        let fg_en_idx = s.opts.iter().position(|o| o.def.key == "frame_generation_enabled").unwrap();
-        let fg_mult_idx = s.opts.iter().position(|o| o.def.key == "frame_generation").unwrap();
-        change(&mut s, fg_mult_idx, Some(2)); // 4x (3 generated) while Off
-        super::super::sync_frame_generation(&s.opts);
-        change(&mut s, fg_en_idx, Some(1)); // On -> 4x active
+        let fg_en_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "frame_generation_enabled")
+            .unwrap();
+        let fg_mult_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "frame_generation")
+            .unwrap();
+        commit_setting_change(&mut s, fg_mult_idx, Some(2)); // 4x (3 generated) while Off
+        super::super::sync_frame_generation(&s.slots);
+        commit_setting_change(&mut s, fg_en_idx, Some(1)); // On -> 4x active
         let _ = std::fs::remove_file(&s.path);
     }
 
@@ -2028,11 +2214,18 @@ mod tests {
         // 1. Click Controls tab (index 4).
         let layout = compute_layout(&build_view(&s));
         let tab4 = layout.tabs[TAB_CONTROLS];
-        assert!(apply_mouse_down(&mut s, tab4.x + tab4.w / 2, tab4.y + tab4.h / 2));
+        assert!(apply_mouse_down(
+            &mut s,
+            tab4.x + tab4.w / 2,
+            tab4.y + tab4.h / 2
+        ));
         assert_eq!(s.menu.tab, TAB_CONTROLS);
 
         let view = build_view(&s);
-        assert_eq!(view.total_rows, CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len());
+        assert_eq!(
+            view.total_rows,
+            CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len()
+        );
         assert_eq!(view.rows.len(), VISIBLE_ROWS);
         // Button prompts (slot 5) shows RESTART badge and flags restart_needed on change.
         assert_eq!(view.rows[5].badge, BadgeKind::Restart);
@@ -2048,11 +2241,14 @@ mod tests {
             Some("Saved — click Save & Restart to apply")
         );
         s.menu.restart_needed = false;
-        s.menu.note = None;
+        s.menu.status_note = None;
         let _ = mouse::set_prompt_preference(PromptPreference::Auto);
 
         // Open Map (`map`, default `M`) is visible and live-rebindable in F1 -> Controls.
-        let map_ctrl_idx = mouse::CONTROLS.iter().position(|m| m.key == "map").expect("map row");
+        let map_ctrl_idx = mouse::CONTROLS
+            .iter()
+            .position(|m| m.key == "map")
+            .expect("map row");
         assert_eq!(mouse::format_binding("map"), "M");
         assert!(mouse::rebind_control("map", b'N').is_ok());
         assert_eq!(mouse::format_binding("map"), "N");
@@ -2075,7 +2271,11 @@ mod tests {
             .copied()
             .find(|&(idx, _)| idx == 1)
             .expect("Classic PC item visible");
-        assert!(apply_mouse_down(&mut s, classic_rect.x + 10, classic_rect.y + 10));
+        assert!(apply_mouse_down(
+            &mut s,
+            classic_rect.x + 10,
+            classic_rect.y + 10
+        ));
         assert_eq!(mouse::profile(), Profile::Classic);
         assert_eq!(mouse::format_binding("walk"), "G");
 
@@ -2085,7 +2285,11 @@ mod tests {
         assert!(apply_mouse_down(&mut s, cam_ctrl.x + 12, cam_ctrl.y + 10));
         let layout = compute_layout(&build_view(&s));
         let (_, stick_rect) = layout.dropdown_items[1];
-        assert!(apply_mouse_down(&mut s, stick_rect.x + 10, stick_rect.y + 10));
+        assert!(apply_mouse_down(
+            &mut s,
+            stick_rect.x + 10,
+            stick_rect.y + 10
+        ));
         assert!(!mouse::mouse_camera_direct());
         assert!(mouse::set_mouse_camera_direct(true).is_ok());
 
@@ -2106,12 +2310,15 @@ mod tests {
         let cap_view = build_view(&s);
         assert!(matches!(
             cap_view.rows[0].control,
-            ControlKind::Keybind { capturing: true, .. }
+            ControlKind::Keybind {
+                capturing: true,
+                ..
+            }
         ));
 
         // Put state in global STATE to exercise public on_mouse_up + input_with_keys.
         MENU_OPEN.store(true, Ordering::Release);
-        *state() = Some(s);
+        *lock_runtime() = Some(s);
         on_mouse_up();
         assert!(input_with_keys(0, true, &[b'B']));
         assert_eq!(mouse::format_binding("walk"), "B");
@@ -2130,28 +2337,31 @@ mod tests {
         assert!(input_with_keys(CONFIRM, true, &[0x0D]));
         assert!(input_with_keys(0, false, &[]));
         assert!(input_with_keys(BACK, true, &[VK_ESCAPE]));
-        assert!(state().as_ref().unwrap().menu.rebind.is_none());
-        assert!(is_open(), "Esc during rebind cancels rebind without closing menu");
+        assert!(lock_runtime().as_ref().unwrap().menu.rebind.is_none());
+        assert!(
+            is_open(),
+            "Esc during rebind cancels rebind without closing menu"
+        );
 
         // Reset Tab restores Modern PC defaults.
         {
-            let mut guard = state();
-            let s = guard.as_mut().unwrap();
-            reset_active_tab(s);
+            let mut rt_guard = lock_runtime();
+            let rt = rt_guard.as_mut().unwrap();
+            reset_active_tab(rt);
         }
         assert_eq!(mouse::profile(), Profile::Modern);
         assert!(!mouse::keyboard_driving_wanted());
         assert_eq!(mouse::format_binding("walk"), "(unbound)");
 
-        let path = state().take().unwrap().path;
+        let path = lock_runtime().take().unwrap().path;
         clear_overlay_flags();
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn all_seven_locales_fit_five_tabs_without_clipping_or_counter_overlap() {
-        use pegasus_gpu::overlay::menu_ui::LOGICAL_W;
         use super::super::TEST_STATE_SERIAL;
+        use pegasus_gpu::overlay::menu_ui::LOGICAL_W;
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = test_state();
         s.menu.tab = TAB_CONTROLS;
@@ -2159,7 +2369,11 @@ mod tests {
         for tag in ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"] {
             pegasus_core::i18n::set_language(Some(tag));
             let view = build_view(&s);
-            assert_eq!(view.tabs.len(), TABS_COUNT, "locale {tag} must expose 5 tabs");
+            assert_eq!(
+                view.tabs.len(),
+                TABS_COUNT,
+                "locale {tag} must expose 5 tabs"
+            );
             let layout = compute_layout(&view);
             for pair in layout.tabs.windows(2) {
                 assert!(
@@ -2192,7 +2406,13 @@ mod tests {
 
     #[test]
     fn the_scales_measured_are_the_ones_the_titles_outputs_give() {
-        let outputs = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+        let outputs = [
+            (3840, 2160),
+            (2560, 1440),
+            (1920, 1080),
+            (1664, 936),
+            (1280, 720),
+        ];
         for (w, h) in outputs {
             let scale = overlay::menu_scale(w, h);
             assert!(menu_scales().any(|s| s == scale), "{w}x{h} gives {scale}");
@@ -2216,15 +2436,24 @@ mod tests {
             pegasus_core::i18n::set_language(Some(tag));
             for tab in 0..TABS_COUNT {
                 s.menu.tab = tab;
-                let rows = if tab == TAB_CONTROLS { controls_row_count() } else { on_tab(&s, tab).len() };
+                let rows = if tab == TAB_CONTROLS {
+                    controls_row_count()
+                } else {
+                    on_tab(&s, tab).len()
+                };
                 for pos in 0..rows {
                     s.menu.cursor[tab] = pos;
                     let view = build_view(&s);
-                    assert!(!view.footer_description.is_empty(), "locale {tag}, tab {tab}, row {pos}");
+                    assert!(
+                        !view.footer_description.is_empty(),
+                        "locale {tag}, tab {tab}, row {pos}"
+                    );
                     rows_seen += 1;
                     if let Some((scale, fit)) = menu_scales()
                         .map(|scale| (scale, overlay::footer_fit(&view, scale)))
-                        .find(|(_, fit)| !(fit.description_lines <= 2 && fit.effect_fits && fit.hint_fits))
+                        .find(|(_, fit)| {
+                            !(fit.description_lines <= 2 && fit.effect_fits && fit.hint_fits)
+                        })
                     {
                         lost.push(format!(
                             "{tag}, tab {tab}, row {pos} at scale {scale}: {fit:?}\n    {}\n    {}",
@@ -2238,7 +2467,12 @@ mod tests {
         pegasus_core::i18n::set_language(None);
         let _ = std::fs::remove_file(&s.path);
         assert!(rows_seen >= LOCALES.len() * 60, "{rows_seen} rows seen");
-        assert!(lost.is_empty(), "{} footers lose text:\n{}", lost.len(), lost.join("\n"));
+        assert!(
+            lost.is_empty(),
+            "{} footers lose text:\n{}",
+            lost.len(),
+            lost.join("\n")
+        );
     }
 
     /// The footer's line below the description holds the effect text and a status, which
@@ -2254,7 +2488,15 @@ mod tests {
         const STAND_IN: &str = "0123456789abcdef";
         let fill = |key: &str| format(key, &[&STAND_IN, &STAND_IN, &STAND_IN, &STAND_IN]);
         let status_key = |key: &str| {
-            ["status.", "controls.status.", "controls.note.", "menu.note.", "menu.status."].iter().any(|p| key.starts_with(p))
+            [
+                "status.",
+                "controls.status.",
+                "controls.note.",
+                "menu.note.",
+                "menu.status.",
+            ]
+            .iter()
+            .any(|p| key.starts_with(p))
                 || key == "controls.rebind.prompt"
         };
         let mut lost = Vec::new();
@@ -2262,20 +2504,37 @@ mod tests {
         for tag in LOCALES {
             pegasus_core::i18n::set_language(Some(tag));
             let mut view = build_view(&s);
-            let mut effects = vec![text("menu.effect.now").to_owned(), text("menu.effect.reset").to_owned()];
+            let mut effects = vec![
+                text("menu.effect.now").to_owned(),
+                text("menu.effect.reset").to_owned(),
+            ];
             effects.extend(
-                keys()
-                    .filter(|k| k.starts_with("setting.start_reason.") || k.starts_with("controls.start_reason."))
+                pegasus_core::i18n::keys()
+                    .filter(|k| {
+                        k.starts_with("setting.start_reason.")
+                            || k.starts_with("controls.start_reason.")
+                    })
                     .map(|reason| format("menu.effect.start", &[&text(reason)])),
             );
             let statuses: Vec<String> = keys().filter(|k| status_key(k)).map(fill).collect();
-            let hints: Vec<String> = keys().filter(|k| k.starts_with("menu.hints.")).map(fill).collect();
+            let hints: Vec<String> = keys()
+                .filter(|k| k.starts_with("menu.hints."))
+                .map(fill)
+                .collect();
             for (kind, texts) in [&effects, &statuses, &hints].into_iter().enumerate() {
                 for line in texts {
                     seen[kind] += 1;
-                    view.footer_effect = if kind == 0 { line.clone() } else { String::new() };
+                    view.footer_effect = if kind == 0 {
+                        line.clone()
+                    } else {
+                        String::new()
+                    };
                     view.footer_status = (kind == 1).then(|| line.clone());
-                    view.footer_hint = if kind == 2 { line.clone() } else { String::new() };
+                    view.footer_hint = if kind == 2 {
+                        line.clone()
+                    } else {
+                        String::new()
+                    };
                     if let Some(scale) = menu_scales().find(|&scale| {
                         let fit = overlay::footer_fit(&view, scale);
                         !(fit.effect_fits && fit.status_fits && fit.hint_fits)
@@ -2287,8 +2546,16 @@ mod tests {
         }
         pegasus_core::i18n::set_language(None);
         let _ = std::fs::remove_file(&s.path);
-        assert!(seen[0] >= 7 * 8 && seen[1] >= 7 * 40 && seen[2] >= 7 * 3, "{seen:?} texts seen");
-        assert!(lost.is_empty(), "{} footer lines are cut:\n{}", lost.len(), lost.join("\n"));
+        assert!(
+            seen[0] >= 7 * 8 && seen[1] >= 7 * 40 && seen[2] >= 7 * 3,
+            "{seen:?} texts seen"
+        );
+        assert!(
+            lost.is_empty(),
+            "{} footer lines are cut:\n{}",
+            lost.len(),
+            lost.join("\n")
+        );
     }
 
     /// The effect and the status share the footer's line while both fit it; where they do
@@ -2305,13 +2572,22 @@ mod tests {
             // A short status stands beside the effect, as it always has.
             view.footer_effect = text("menu.effect.now").to_owned();
             view.footer_status = Some(text("status.sharpen_off").to_owned());
-            assert!(menu_scales().all(|scale| overlay::footer_fit(&view, scale).one_line), "locale {tag}");
+            assert!(
+                menu_scales().all(|scale| overlay::footer_fit(&view, scale).one_line),
+                "locale {tag}"
+            );
             let beside = overlay::encode_menu_png(&view, 1.0);
             // The Full ray tracing row while it is on, and a restart row with its change saved:
             // in English too long for one line together at every scale. Whether a locale's
             // pair shares the line or not, nothing of it is cut.
-            let full_rt = format("menu.effect.start", &[&text("setting.start_reason.full_rt")]);
-            for (status, amber) in [(format("status.full_rt_on", &[&3]), false), (text("menu.note.saved_restart").to_owned(), true)] {
+            let full_rt = format(
+                "menu.effect.start",
+                &[&text("setting.start_reason.full_rt")],
+            );
+            for (status, amber) in [
+                (format("status.full_rt_on", &[&3]), false),
+                (text("menu.note.saved_restart").to_owned(), true),
+            ] {
                 view.footer_effect = full_rt.clone();
                 view.footer_status = Some(status);
                 view.footer_status_amber = amber;
@@ -2339,18 +2615,22 @@ mod tests {
         assert!(png_top9.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // Restart highlight proof on Display tab after changing Output resolution.
-        let res_idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        let res_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "resolution")
+            .unwrap();
         s.menu.cursor[0] = 6;
-        change(&mut s, res_idx, Some(0)); // 3840x2160 -> marks restart_needed + amber note
+        commit_setting_change(&mut s, res_idx, Some(0)); // 3840x2160 -> marks restart_needed + amber note
         let png_restart = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_restart.starts_with(b"\x89PNG\r\n\x1a\n"));
-        s.menu.note = None;
+        s.menu.status_note = None;
 
         // Open Upscaler quality dropdown proof.
         let list = on_tab(&s, 0);
         let pos = list
             .iter()
-            .position(|&i| s.opts[i].def.key == "upscaler_mode")
+            .position(|&i| s.slots[i].spec.key == "upscaler_mode")
             .expect("upscaler_mode on Display tab");
         s.menu.cursor[0] = pos;
         s.menu.dropdown = Some(OpenDropdown {
@@ -2378,7 +2658,7 @@ mod tests {
         let list = on_tab(&s, 2);
         let pos = list
             .iter()
-            .position(|&i| s.opts[i].def.key == "full_rt")
+            .position(|&i| s.slots[i].spec.key == "full_rt")
             .expect("full_rt on Graphics tab");
         s.menu.cursor[2] = pos;
         let png_full_rt = overlay::encode_menu_png(&build_view(&s), 1.25);
@@ -2393,7 +2673,10 @@ mod tests {
         assert!(png_controls_top.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // Open Map (`M`) row scrolled into view on Controls tab.
-        let map_bind_idx = mouse::CONTROLS.iter().position(|m| m.key == "map").expect("map row");
+        let map_bind_idx = mouse::CONTROLS
+            .iter()
+            .position(|m| m.key == "map")
+            .expect("map row");
         let map_row = CONTROL_SETTING_ROWS.len() + map_bind_idx;
         s.menu.top[TAB_CONTROLS] = map_row.saturating_sub(4);
         s.menu.cursor[TAB_CONTROLS] = map_row;
@@ -2420,25 +2703,36 @@ mod tests {
             wait_release: false,
             started_by_mouse: false,
         });
-        s.menu.note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
+        s.menu.status_note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
         let png_controls_rebind = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_controls_rebind.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         if let Some(dir) = std::env::var_os("PEGASUS_VISUAL_PROOF_DIR") {
             let dir = Path::new(&dir);
             std::fs::create_dir_all(dir).expect("create visual proof dir");
-            std::fs::write(dir.join("menu_f1_display_top9.png"), &png_top9).expect("write top9 png");
-            std::fs::write(dir.join("menu_f1_display_restart.png"), &png_restart).expect("write restart png");
-            std::fs::write(dir.join("menu_f1_display_dropdown.png"), &png_dd).expect("write dropdown png");
-            std::fs::write(dir.join("menu_f1_overlay.png"), &png_overlay).expect("write overlay tab png");
-            std::fs::write(dir.join("menu_f1_graphics.png"), &png_graphics).expect("write graphics tab png");
-            std::fs::write(dir.join("menu_f1_graphics_full_rt.png"), &png_full_rt).expect("write full rt png");
-            std::fs::write(dir.join("menu_f1_controls_top.png"), &png_controls_top).expect("write controls top png");
-            std::fs::write(dir.join("menu_f1_controls_map.png"), &png_controls_map).expect("write controls map png");
+            std::fs::write(dir.join("menu_f1_display_top9.png"), &png_top9)
+                .expect("write top9 png");
+            std::fs::write(dir.join("menu_f1_display_restart.png"), &png_restart)
+                .expect("write restart png");
+            std::fs::write(dir.join("menu_f1_display_dropdown.png"), &png_dd)
+                .expect("write dropdown png");
+            std::fs::write(dir.join("menu_f1_overlay.png"), &png_overlay)
+                .expect("write overlay tab png");
+            std::fs::write(dir.join("menu_f1_graphics.png"), &png_graphics)
+                .expect("write graphics tab png");
+            std::fs::write(dir.join("menu_f1_graphics_full_rt.png"), &png_full_rt)
+                .expect("write full rt png");
+            std::fs::write(dir.join("menu_f1_controls_top.png"), &png_controls_top)
+                .expect("write controls top png");
+            std::fs::write(dir.join("menu_f1_controls_map.png"), &png_controls_map)
+                .expect("write controls map png");
             std::fs::write(dir.join("menu_f1_controls_dropdown.png"), &png_controls_dd)
                 .expect("write controls dropdown png");
-            std::fs::write(dir.join("menu_f1_controls_rebind.png"), &png_controls_rebind)
-                .expect("write controls rebind png");
+            std::fs::write(
+                dir.join("menu_f1_controls_rebind.png"),
+                &png_controls_rebind,
+            )
+            .expect("write controls rebind png");
         }
         pegasus_core::i18n::set_language(None);
         let _ = std::fs::remove_file(&s.path);
@@ -2450,15 +2744,19 @@ mod tests {
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         pegasus_core::i18n::set_language(Some("en"));
         let mut s = test_state();
-        s.live = false;
+        s.live_hooks = false;
         let pre_hook = build_view(&s);
         let fps_cap_pre = pre_hook.rows.iter().find(|r| r.label == "FPS Cap").unwrap();
         assert_eq!(fps_cap_pre.badge, BadgeKind::Restart);
 
-        s.live = true;
+        s.live_hooks = true;
         refresh_if_open(&s);
         let post_hook = build_view(&s);
-        let fps_cap_post = post_hook.rows.iter().find(|r| r.label == "FPS Cap").unwrap();
+        let fps_cap_post = post_hook
+            .rows
+            .iter()
+            .find(|r| r.label == "FPS Cap")
+            .unwrap();
         assert_eq!(fps_cap_post.badge, BadgeKind::Live);
         pegasus_core::i18n::set_language(None);
         let _ = std::fs::remove_file(&s.path);
@@ -2470,8 +2768,12 @@ mod tests {
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = test_state();
         let path = s.path.clone();
-        let res_idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
-        change(&mut s, res_idx, Some(0)); // 3840x2160
+        let res_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "resolution")
+            .unwrap();
+        commit_setting_change(&mut s, res_idx, Some(0)); // 3840x2160
         let _ = std::fs::remove_file(&path); // Prove Save & Restart itself flushes to disk.
 
         let layout = compute_layout(&build_view(&s));
@@ -2481,8 +2783,10 @@ mod tests {
 
         // 1. Mouse click Save & Restart while STATE is populated (would deadlock if guard stayed held).
         MENU_OPEN.store(true, Ordering::Release);
-        *state() = Some(s);
-        *LAST_RESTART_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock_runtime() = Some(s);
+        *LAST_RESTART_CAPTURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         on_mouse_down(click_x, click_y);
         assert!(
             LAST_RESTART_CAPTURE
@@ -2494,14 +2798,17 @@ mod tests {
         );
         assert!(!is_open(), "menu closes cleanly after restart handoff");
         let saved = std::fs::read_to_string(&path).expect("settings.ini flushed to disk");
-        assert!(saved.contains("resolution = 3840x2160"), "saved INI: {saved}");
+        assert!(
+            saved.contains("resolution = 3840x2160"),
+            "saved INI: {saved}"
+        );
 
         // 2. Keyboard/gamepad RESTART (F5 / Y) through public input() also drops STATE before restarting.
         {
-            let mut guard = state();
-            let s = guard.as_mut().unwrap();
-            s.menu.open = true;
-            s.menu.held = 0;
+            let mut rt_guard = lock_runtime();
+            let rt = rt_guard.as_mut().unwrap();
+            rt.menu.visible = true;
+            rt.menu.held = 0;
         }
         MENU_OPEN.store(true, Ordering::Release);
         let _ = std::fs::remove_file(&path);
@@ -2518,13 +2825,15 @@ mod tests {
         assert!(path.is_file(), "input(RESTART) flushed settings.ini");
 
         // 3. Error path keeps menu open and displays note cleanly without holding lock across save().
-        let missing_dir = path.with_file_name("missing_restart_dir_nonexistent").join("settings.ini");
+        let missing_dir = path
+            .with_file_name("missing_restart_dir_nonexistent")
+            .join("settings.ini");
         {
-            let mut guard = state();
-            let s = guard.as_mut().unwrap();
-            s.menu.open = true;
-            s.menu.held = 0;
-            s.path = missing_dir;
+            let mut rt_guard = lock_runtime();
+            let rt = rt_guard.as_mut().unwrap();
+            rt.menu.visible = true;
+            rt.menu.held = 0;
+            rt.path = missing_dir;
         }
         MENU_OPEN.store(true, Ordering::Release);
         on_mouse_down(click_x, click_y);
@@ -2532,41 +2841,60 @@ mod tests {
             LAST_RESTART_CAPTURE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .take()
                 .is_none(),
             "failed flush must not trigger restart"
         );
         assert!(is_open(), "menu stays open so user sees error note");
         {
-            let guard = state();
-            let note = guard.as_ref().unwrap().menu.note.as_deref().unwrap_or_default();
-            assert!(note.starts_with("failed to write "), "unexpected note: {note}");
+            let rt_guard = lock_runtime();
+            let note = rt_guard
+                .as_ref()
+                .unwrap()
+                .menu
+                .status_note
+                .as_deref()
+                .unwrap_or_default();
+            assert!(
+                note.starts_with("failed to write "),
+                "unexpected note: {note}"
+            );
         }
 
-        *state() = None;
+        *lock_runtime() = None;
         clear_overlay_flags();
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn post_close_swallow_clears_on_release_ignores_unrelated_and_caps_at_2s() {
-        let t0 = Instant::now();
-        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x70], t0));
-        assert_eq!(
-            post_close_step(&mut sw, TOGGLE, 0x3, &[0x70], t0 + Duration::from_millis(50)),
-            (true, false)
+    fn close_suppression_releases_on_key_up_ignores_new_keys_and_times_out() {
+        let base_t = Instant::now();
+        let mut active_guard = Some(CloseHold::start(TOGGLE, 0x3, &[0x70], base_t));
+        let mid_step = step_post_close_guard(
+            &mut active_guard,
+            TOGGLE,
+            0x3,
+            &[0x70],
+            base_t + Duration::from_millis(50),
         );
-        // Unrelated key/button does not keep swallow active once closing inputs release.
-        assert_eq!(
-            post_close_step(&mut sw, 0, 0x4, &[b'W'], t0 + Duration::from_millis(80)),
-            (false, false)
+        assert_eq!(mid_step, (true, false));
+
+        // Once close-time inputs release, unrelated pad bits and keys pass straight through.
+        let release_step = step_post_close_guard(
+            &mut active_guard,
+            0,
+            0x4,
+            &[b'W'],
+            base_t + Duration::from_millis(80),
         );
-        assert!(sw.is_none());
-        // Stuck closing input expires cleanly at SWALLOW_MAX.
-        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x70], t0));
-        assert_eq!(
-            post_close_step(&mut stuck, TOGGLE, 0, &[0x70], t0 + SWALLOW_MAX),
-            (false, true)
-        );
-        assert!(stuck.is_none());
+        assert_eq!(release_step, (false, false));
+        assert!(active_guard.is_none());
+
+        // Permanently held close input still expires at SWALLOW_MAX.
+        let mut jammed = Some(CloseHold::start(TOGGLE, 0, &[0x70], base_t));
+        let expired_step =
+            step_post_close_guard(&mut jammed, TOGGLE, 0, &[0x70], base_t + SWALLOW_MAX);
+        assert_eq!(expired_step, (false, true));
+        assert!(jammed.is_none());
     }
 }

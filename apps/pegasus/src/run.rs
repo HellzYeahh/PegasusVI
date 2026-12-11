@@ -1,37 +1,61 @@
-use std::path::Path;
+//! Title preparation, PE mapping, import binding, hook orchestration, and
+//! runtime launch driver for `pegasus run`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 
 use anyhow::{Context, Result};
+use pegasus_game::prompts::{PromptPreference, Style};
+use pegasus_hle::modules::gameinput::mouse::ControlsMode;
+use pegasus_hle::{HleResolver, HostPolicy};
+use pegasus_loader::{BindReport, LoadedImage, UnimplementedPolicy, WithTitleDlls};
 
-use crate::{Console, Unimplemented};
+use crate::title_mem::{TitleImage, unpoison_mutex};
+use crate::{
+    Console, Unimplemented, heap_feed_bridge, mip_bridge, stream_buffers, tex_readback,
+    title_hooks, worker_scaling,
+};
 
 #[cfg(feature = "pgo-gen")]
 unsafe extern "C" {
     fn __llvm_profile_write_file() -> std::ffi::c_int;
 }
 
-/// Parses `PEGASUS_EXIT_AFTER_S` (`> 0` seconds) for clean timed exit.
-fn parse_exit_after_s(raw: Option<&str>) -> Option<u64> {
-    let secs = raw?.trim().parse::<u64>().ok()?;
-    (secs > 0).then_some(secs)
+/// Parameters controlling a single `pegasus run` invocation.
+pub struct LaunchOptions<'a> {
+    pub exe: &'a Path,
+    pub unimplemented: Unimplemented,
+    pub strict: bool,
+    pub execute: bool,
+    pub console: Option<Console>,
+    pub stream_budget_mb: Option<u64>,
+    pub card_budget_mb: Option<u64>,
+    pub title_args: &'a [String],
+}
+
+/// Parses `PEGASUS_EXIT_AFTER_S` (`> 0` seconds) for clean timed benchmark exits.
+fn parse_timed_exit_secs(raw: Option<&str>) -> Option<u64> {
+    let parsed = raw?.trim().parse::<u64>().ok()?;
+    (parsed > 0).then_some(parsed)
 }
 
 #[cfg(windows)]
-fn start_timed_exit() {
-    let raw = pegasus_core::env::var("PEGASUS_EXIT_AFTER_S")
+fn spawn_timed_exit_watcher() {
+    let env_val = pegasus_core::env::var("PEGASUS_EXIT_AFTER_S")
         .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| pegasus_core::env::var("PEGASUS_EXIT_AFTER_S").ok());
-    let Some(secs) = parse_exit_after_s(raw.as_deref()) else {
+        .filter(|val| !val.trim().is_empty());
+    let Some(secs) = parse_timed_exit_secs(env_val.as_deref()) else {
         return;
     };
     let _ = std::thread::Builder::new()
-        .name("pegasus-timed-exit".into())
+        .name("pegasus-timed-exit".to_owned())
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
-            tracing::info!(secs, "graceful timed exit (EXIT_AFTER_S)");
+            tracing::info!(secs, "graceful timed exit (PEGASUS_EXIT_AFTER_S)");
             #[cfg(feature = "pgo-gen")]
             {
-                // SAFETY: linked from LLVM `profiler_builtins` when built with `-C profile-generate`.
+                // SAFETY: Linked from LLVM `profiler_builtins` under `-C profile-generate`.
                 let rc = unsafe { __llvm_profile_write_file() };
                 tracing::info!(rc, "flushed LLVM PGO profile");
             }
@@ -42,35 +66,38 @@ fn start_timed_exit() {
         });
 }
 
-fn console_from_env_override() -> Option<Console> {
-    if let Ok(v) = pegasus_core::env::var("PEGASUS_CONSOLE_PROFILE")
+#[cfg(not(windows))]
+fn spawn_timed_exit_watcher() {}
+
+fn env_console_override() -> Option<Console> {
+    if let Ok(val) = pegasus_core::env::var("PEGASUS_CONSOLE_PROFILE")
         .or_else(|_| pegasus_core::env::var("PEGASUS_CONSOLE"))
     {
-        return Some(match v.trim().to_ascii_lowercase().as_str() {
+        return Some(match val.trim().to_ascii_lowercase().as_str() {
             "1" | "s" | "series-s" | "series s" | "seriess" | "xbox series s" => Console::SeriesS,
             _ => Console::SeriesX,
         });
     }
-    if let Ok(v) = pegasus_core::env::var("PEGASUS_SERIES_S") {
-        let low = v.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+    if let Ok(val) = pegasus_core::env::var("PEGASUS_SERIES_S") {
+        let lower = val.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
             return Some(Console::SeriesS);
         }
-        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+        if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
             return Some(Console::SeriesX);
         }
     }
     None
 }
 
-fn resolve_console_profile(explicit_cli: Option<Console>, settings_path: &Path) -> Console {
-    if let Some(cli) = explicit_cli {
-        return cli;
+fn select_console_profile(cli_choice: Option<Console>, settings_file: &Path) -> Console {
+    if let Some(explicit) = cli_choice {
+        return explicit;
     }
-    if let Some(env_console) = console_from_env_override() {
-        return env_console;
+    if let Some(from_env) = env_console_override() {
+        return from_env;
     }
-    if let Some(saved) = pegasus_hle::settings::console_profile_from_file(settings_path) {
+    if let Some(saved) = pegasus_hle::settings::console_profile_from_file(settings_file) {
         return match saved {
             pegasus_hle::console::Console::SeriesS => Console::SeriesS,
             pegasus_hle::console::Console::SeriesX => Console::SeriesX,
@@ -79,543 +106,555 @@ fn resolve_console_profile(explicit_cli: Option<Console>, settings_path: &Path) 
     Console::SeriesX
 }
 
-pub fn run(
-    exe: &Path,
-    unimplemented: Unimplemented,
-    strict: bool,
-    execute: bool,
-    console: Option<Console>,
-    stream_budget: Option<u64>,
-    card_budget: Option<u64>,
-    title_args: &[String],
-) -> Result<()> {
-    use std::sync::Arc;
-    use pegasus_hle::{HleResolver, HostPolicy};
-    use pegasus_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
-
-    // A title that relaunched itself: the old process must be gone first.
-    pegasus_hle::modules::lifecycle::wait_for_previous();
-    let cfg = pegasus_core::Config::load()?;
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = pegasus_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
-    let build = pegasus_game::identify(&hash);
-    match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
-    }
-
-    let keep_env = pegasus_core::env::var_os("PEGASUS_KEEP_GRAPHICS_PIPELINES");
-    pegasus_hle::modules::d3d12x::configure_graphics_pipeline_residency(
-        keep_env.as_deref().is_some_and(|v| v == "1"),
-    );
-    let images = cfg.cache_subdir("images")?;
-    pegasus_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    // Our replacement shaders, before the title starts.
-    pegasus_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    // DirectStorage's decoded results, beside the translations.
-    pegasus_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
-    let image = pegasus_loader::load(&prepared, &images)?;
-    // The title's watchdog is fed while a draw or dispatch waits for its
-    // pipeline (`pegasus_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = pegasus_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
-        pegasus_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
-    }
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
-    drop(prepared);
-    drop(original);
-    pegasus_hle::runtime::set_main_image(image.base());
-    pegasus_hle::runtime::set_image_path(image.base(), exe);
-    pegasus_hle::modules::kernel::set_title_args(exe, title_args);
-    println!(
-        "mapped at      {:#x} (preferred {:#x})",
-        image.base(),
-        image.info().image_base
-    );
-    let resolver = HleResolver::new(if strict {
-        HostPolicy::none()
-    } else {
-        HostPolicy::default()
-    });
-    let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = pegasus_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
-        "title          {:08X}, storage {} ({} MB)",
-        title.id,
-        storage.display(),
-        title.storage_bytes >> 20
-    );
-    // The console's fixed drives: the package as `G:`, temporary files `T:`.
-    pegasus_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
-    pegasus_hle::modules::files::mount_at('T', &temp);
-    let title = pegasus_hle::runtime::Title { storage, ..title };
-    let settings_path = title.settings_file();
-    let console = resolve_console_profile(console, &settings_path);
-    // Full ray tracing is fixed here, before any of the title's programs is translated.
-    if pegasus_hle::settings::fix_full_rt(&settings_path) {
-        println!("full rt        on (the settings file's full_rt, or PEGASUS_FULL_RT)");
-    }
-    pegasus_hle::runtime::set_title(title);
-    pegasus_hle::console::set(match console {
-        Console::SeriesX => pegasus_hle::console::Console::SeriesX,
-        Console::SeriesS => pegasus_hle::console::Console::SeriesS,
-    });
-    println!("console        {}", pegasus_hle::console::current().name());
-    pegasus_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
-    let dlls = pegasus_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
-    for (name, dll) in &dlls {
-        println!("title dll      {name} at {:#x}", dll.base());
-        pegasus_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
-    }
-
-    let policy = match unimplemented {
-        Unimplemented::Trap => UnimplementedPolicy::Trap,
-        Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
-    };
-    let with_dlls = WithTitleDlls {
-        inner: &resolver,
-        dlls: &dlls,
-    };
-    let show = |name: &str, report: BindReport| {
-        println!(
-            "bound          {name}: {} hle, {} host, {} title, {} missing",
-            report.hle,
-            report.host,
-            report.title,
-            report.missing.len()
-        );
-        for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
-        }
-    };
-    for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
-    }
-    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
-    if !execute {
-        println!("not executing (pass --execute to start the title)");
-        return Ok(());
-    }
-    // Dynamic PC key-cap / Xbox / PlayStation button prompts:
-    //   PEGASUS_PROMPTS=auto (default): automatically swaps between exact `controls.ini`
-    //     PC key caps when keyboard/mouse is used and PlayStation/Xbox icons on pad input.
-    //   PEGASUS_PROMPTS=pc|keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   PEGASUS_PROMPTS=playstation|ps|dualsense: force PlayStation symbols
-    //   PEGASUS_PROMPTS=xbox: keep stock Xbox prompts
-    {
-        use pegasus_game::prompts::{PromptPreference, Style};
-        let pref = pegasus_hle::modules::gameinput::mouse::prompt_preference();
-        let initial_style = pick_prompt_style(
-            pref,
-            pegasus_hle::modules::gameinput::mouse::controls_mode(),
-            pegasus_hle::modules::gameinput::playstation_pad_present,
-        );
-        let (initial_is_pad, initial_is_ps) = match initial_style {
-            Some(Style::KeyCaps) => (false, false),
-            Some(Style::PlayStation) => (true, true),
-            None => (true, false),
-        };
-        pegasus_game::prompts::use_bound_keys(
-            pegasus_hle::modules::gameinput::mouse::bound_keys(),
-        );
-        if let Some(b) = build {
-            let label = match pref {
-                PromptPreference::Auto => match initial_style {
-                    Some(Style::KeyCaps) => "Auto (PC key caps)",
-                    Some(Style::PlayStation) => "Auto (PlayStation symbols)",
-                    None => "Auto (Xbox stock)",
-                },
-                PromptPreference::Pc => "PC key caps",
-                PromptPreference::PlayStation => "PlayStation symbols",
-                PromptPreference::Xbox => "Xbox (stock)",
-            };
-            // SAFETY: mapped image is live and no title thread has started.
-            match unsafe {
-                pegasus_game::prompts::hook::install_dynamic(
-                    &image,
-                    b.key_prompts,
-                    pref,
-                    initial_is_pad,
-                    initial_is_ps,
-                )
-            } {
-                Ok(()) => println!("prompts        {label}: dynamic hook placed"),
-                Err(refused) => println!("prompts        {label}: {refused}"),
-            }
-        }
-        pegasus_hle::modules::gameinput::install_dualsense_triggers();
-    }
-    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
-    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
-    // heap reservation always fits.
-    pegasus_hle::modules::xmem::reserve_low4g_cushion();
-    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
-    // normally or unwinds after startup.
-    struct PadReleaseGuard;
-    impl Drop for PadReleaseGuard {
-        fn drop(&mut self) {
-            pegasus_hle::modules::gameinput::shutdown();
-        }
-    }
-    let _pad_release = PadReleaseGuard;
-    // Which processors title threads run on, before anything starts one.
-    pegasus_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    pegasus_hle::settings::load(pegasus_hle::runtime::title().settings_file());
-    if let Some(res) = pegasus_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
-    }
-    pegasus_loader::report_crashes();
-    pegasus_loader::log_crashes_to(temp.with_file_name("crashes.log"));
-    pegasus_hle::modules::kernel::report_host_aborts();
-    pegasus_hle::runtime::use_console_timers();
-    // Every thread's stack when the title stops for good (the stall observer).
-    pegasus_hle::modules::d3d12x::stacks_at_stall(pegasus_loader::dump_stacks);
-    #[cfg(feature = "diagnostics")]
-    diagnostics();
-    // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
-    bvh_builder(&image, &hash)?;
-    crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
-    crate::hooks::range_allocator(&hash, image.base());
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::streamed_final(&hash, image.base());
-    crate::hooks::render_phases(&hash, image.base());
-    crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
-    crate::hooks::global_tables(&hash, image.base());
-    crate::hooks::descriptor_tables(&hash, image.base());
-    crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
-    crate::hooks::view_pool_free(&hash, image.base());
-    crate::hooks::stream_band_choice(&hash, image.base());
-    crate::hooks::settings(&hash, image.base());
-    pegasus_hle::settings::refresh_menu();
-    crate::hooks::rain_height_range(&hash, image.base());
-    // Native mouse on the world map (build 1.0.2.1), before the title runs.
-    // SAFETY: mapped title image; no title thread runs yet.
-    unsafe { pegasus_hle::mapmouse::install(image.base()) };
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::mip_counts(&hash, image.base());
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::speech(&hash, image.base());
-    crate::hooks::video_planes(&hash, image.base());
-    crate::heap_events::heap_events(&hash, image.base());
-    crate::hooks::rage_accel(&hash, image.base());
-    // Direct 1:1 raw mouse camera (`PEGASUS_MOUSE_CAMERA=direct|stick`), before the title runs.
-    // SAFETY: mapped title image; no title thread runs yet.
-    unsafe { pegasus_hle::mousehook::install(image.base()) };
-    // Keyboard driving and the vehicle camera auto-center hook (live-configurable via `F1 -> Controls`).
-    // SAFETY: mapped title image; no title thread runs yet.
-    unsafe { pegasus_hle::vehicle::install(&hash, image.base()) };
-    let late = LateDlls {
-        host: resolver.host.clone(),
-        title_dir: title_dir.to_owned(),
-        cache_dir: images,
-        policy,
-        mapped: std::sync::Mutex::new(dlls.clone()),
-        lock: LoaderLock::default(),
-    };
-    pegasus_hle::runtime::set_title_dll_loader(Box::new(move |file| {
-        late.load(file, show).map_err(|e| format!("{e:#}"))
-    }));
-    start_timed_exit();
-    // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, pegasus_hle::modules::placement::title_thread)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
-    Ok(())
-}
-
-/// The title's calls into the console's ray-tracing structure builder
-/// (`XboxBvhBuilder.dll`) go to `pegasus_gpu::bvh`, which answers the prebuild with the host's
-/// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
-/// the DLL's own when the host has no ray tracing), and the title's structure memory is the
-/// layer's buffers (`crate::hooks::bvh_memory`). Only if all four imports are there and both
-/// memory functions are detoured; else no import is touched (a detour placed runs the function
-/// as it was), and nothing builds the title's structures.
-fn bvh_builder(image: &pegasus_loader::LoadedImage, hash: &str) -> Result<()> {
-    use pegasus_hle::bvh;
-    const DLL: &str = "xboxbvhbuilder";
-    const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
-    let imports = [
-        (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
-    ];
-    // All four first: one missing, or bound to nothing (the prebuild's is called without host
-    // ray tracing), leaves every slot as it was.
-    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
-        return Ok(());
-    }
-    if !crate::hooks::bvh_memory(hash, image.base()) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
-        return Ok(());
-    }
-    let mut console_prebuild = 0;
-    for (symbol, entry) in imports {
-        let original = image.hook_import(DLL, symbol, entry)?;
-        if symbol == PREBUILD {
-            console_prebuild = original.unwrap_or(0);
-        }
-        tracing::debug!("hook: {symbol} (host ray tracing)");
-    }
-    bvh::now_hooked(console_prebuild);
-    Ok(())
-}
-
-/// Unless `PEGASUS_UPSCALER=off`: the title's FidelityFX upscaler is answered
-/// by DLSS or FSR (`pegasus_gpu::dlss`, `pegasus_gpu::fsr`): the four
-/// FidelityFX imports go to the layer and the title's upscaler pick is
-/// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX and AMD's runtime on the host device); each of
-/// the two missing is said, and with neither the title is left as it is.
-fn dlss(hash: &str, image: &pegasus_loader::LoadedImage) -> Result<()> {
-    use pegasus_hle::dlss;
-    if !dlss::wanted() {
-        return Ok(());
-    }
-    let not_used = |why: &str| {
-        println!("dlss           not used: {why}");
-        dlss::not_used(why);
-    };
-    const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = pegasus_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
-        not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(());
-    };
-    let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
-        ("ffxDispatch", dlss::dispatch as *const () as usize),
-        ("ffxQuery", dlss::query as *const () as usize),
-    ];
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
-        not_used(&format!("no import {missing}"));
-        return Ok(());
-    }
-    // Each upscaler readied by itself: one missing leaves the other.
-    let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", pegasus_hle::fsr::prepare())] {
-        match prepared {
-            Ok(line) => {
-                println!("dlss           {name}: {line}");
-                ready = true;
-            }
-            Err(why) => {
-                println!("dlss           {name} not there: {why}");
-                dlss::missing(upscaler, &why);
-            }
-        }
-    }
-    if !ready {
-        not_used("neither DLSS nor FSR is there");
-        return Ok(());
-    }
-    // The imports first: only the FidelityFX path calls them, and it is not
-    // taken until the pick is detoured. The console's FidelityFX code is
-    // never called.
-    for (symbol, entry) in imports {
-        image.hook_import(DLL, symbol, entry)?;
-        tracing::debug!("hook: {symbol} (PEGASUS_UPSCALER)");
-    }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
-        // Frame generation goes by the upscaler dispatch's inputs.
-        crate::hooks::camera_source(hash, image.base());
-        // Each generator's answer: NGX's where DLSS's prepare made it
-        // ready, AMD's where its runtime loads (`pegasus_hle::ffx::prepare`).
-        for line in pegasus_hle::dlssfg::prepare() {
-            println!("dlss           {line}");
-        }
-    }
-    Ok(())
-}
-
-/// The debugging aids (README): scheduled stack dumps.
-#[cfg(feature = "diagnostics")]
-fn diagnostics() {
-    pegasus_loader::dump_stacks_on_schedule();
-    pegasus_hle::modules::audio::timing_probe();
-}
-
-/// DLLs the host or our runtime provide are never taken from the title.
-fn title_dll(host: &pegasus_hle::HostPolicy, dll: &str) -> bool {
-    !host.allows(dll) && !pegasus_hle::registry().iter().any(|m| m.serves(dll))
-}
-
-/// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
-/// e.g. The title's upscaler behind its FidelityFX loader.
-struct LateDlls {
-    host: pegasus_hle::HostPolicy,
-    title_dir: std::path::PathBuf,
-    cache_dir: std::path::PathBuf,
-    policy: pegasus_loader::UnimplementedPolicy,
-    /// Every title DLL mapped so far, to bind new ones against.
-    mapped: std::sync::Mutex<Vec<(String, pegasus_loader::LoadedImage)>>,
-    lock: LoaderLock,
-}
-
-impl LateDlls {
-    /// Every `LoadLibrary` of the title comes here first. Returns a title
-    /// image called `file`, mapping it and the title DLLs it needs first,
-    /// binding them and running their `DllMain` on the calling thread, as
-    /// the Windows loader would; `None` if `file` is no title image.
-    fn load(
-        &self,
-        file: &str,
-        show: impl Fn(&str, pegasus_loader::BindReport),
-    ) -> Result<Option<usize>> {
-        use pegasus_hle::runtime::{forget_image, image_named, set_image_path};
-        // Waits while another thread initialises a DLL; a `DllMain` that
-        // loads another DLL re-enters.
-        self.lock.hold(|| {
-            if let Some(base) = image_named(file) {
-                return Ok(Some(base));
-            }
-            let new = {
-                let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
-                let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = pegasus_loader::load_title_dll(
-                    file,
-                    &self.title_dir,
-                    &self.cache_dir,
-                    &wanted,
-                )?;
-                let hle = pegasus_hle::HleResolver::new(self.host.clone());
-                let old = pegasus_loader::WithTitleDlls {
-                    inner: &hle,
-                    dlls: &mapped,
-                };
-                let resolver = pegasus_loader::WithTitleDlls {
-                    inner: &old,
-                    dlls: &new,
-                };
-                for (name, dll) in &new {
-                    println!(
-                        "title dll      {name} at {:#x} (loaded by the title)",
-                        dll.base()
-                    );
-                    show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
-                }
-                // Visible before their `DllMain`s run, which may load more.
-                mapped.extend(new.iter().cloned());
-                new
-            };
-            let failed = new.iter().enumerate().find_map(|(i, (name, dll))| {
-                // SAFETY: bound above, dependencies attached first.
-                let attached = unsafe { dll.attach() };
-                attached
-                    .err()
-                    .map(|e| (i, e.context(format!("attaching {name}"))))
-            });
-            let Some((i, error)) = failed else {
-                return Ok(new.last().map(|(_, dll)| dll.base()));
-            };
-            // As `LoadLibrary` does when a `DllMain` fails: detach what this
-            // load attached (the failed one too) and unmap all of it.
-            let bases: Vec<_> = new.iter().map(|(_, d)| d.base()).collect();
-            self.mapped
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, d)| !bases.contains(&d.base()));
-            for (_, done) in new[..=i].iter().rev() {
-                // SAFETY: attached (or failing to) on this thread just now.
-                unsafe { done.detach() };
-            }
-            for (_, dll) in new {
-                forget_image(dll.base());
-                // SAFETY: detached, and no title code holds it yet.
-                unsafe { dll.unload() };
-            }
-            Err(error)
-        })
-    }
-}
-
-/// The Windows loader lock's shape: one thread at a time, re-entered by
-/// the thread that holds it.
-#[derive(Default)]
-struct LoaderLock {
-    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
-    free: std::sync::Condvar,
-}
-
-impl LoaderLock {
-    fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
-        let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut owner = lock();
-            while owner.0.is_some_and(|o| o != me) {
-                owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
-            }
-            *owner = (Some(me), owner.1 + 1);
-        }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
-    }
-}
-
-/// Initial prompt style at startup:
-/// - Explicit `Pc` / `Xbox` / `PlayStation` always wins immediately without probing pads.
-/// - `Auto` with `Input mode = KB+M` or `Auto` starts with PC key caps so an idle connected
-///   controller on the desk never caches PlayStation/Xbox icons into Scaleform movies on boot
-///   (live gamepad input still switches `Auto` dynamically when `Input mode = Auto`).
-/// - `Auto` with `Input mode = Gamepad` selects PlayStation symbols if a DualSense/DS4 is
-///   connected, else stock Xbox prompts (`None`).
-fn pick_prompt_style(
-    pref: pegasus_game::prompts::PromptPreference,
-    mode: pegasus_hle::modules::gameinput::mouse::ControlsMode,
-    playstation_pad: impl FnOnce() -> bool,
-) -> Option<pegasus_game::prompts::Style> {
-    use pegasus_game::prompts::{PromptPreference, Style};
-    use pegasus_hle::modules::gameinput::mouse::ControlsMode;
+/// Resolves initial HUD button-prompt iconography at startup without letting
+/// an idle desk gamepad override keyboard/mouse defaults.
+fn choose_initial_prompt_style(
+    pref: PromptPreference,
+    mode: ControlsMode,
+    has_playstation_pad: impl FnOnce() -> bool,
+) -> Option<Style> {
     match pref {
         PromptPreference::Pc => Some(Style::KeyCaps),
         PromptPreference::Xbox => None,
         PromptPreference::PlayStation => Some(Style::PlayStation),
         PromptPreference::Auto => match mode {
             ControlsMode::Mnk | ControlsMode::Auto => Some(Style::KeyCaps),
-            ControlsMode::Pad => {
-                if playstation_pad() {
-                    Some(Style::PlayStation)
-                } else {
-                    None
-                }
-            }
+            ControlsMode::Pad => has_playstation_pad().then_some(Style::PlayStation),
         },
+    }
+}
+
+fn print_bind_summary(module_name: &str, report: BindReport) {
+    println!(
+        "bound          {module_name}: {} hle, {} host, {} title, {} missing",
+        report.hle,
+        report.host,
+        report.title,
+        report.missing.len()
+    );
+    for entry in &report.missing {
+        println!("  missing      {}!{}", entry.dll, entry.symbol);
+    }
+}
+
+fn is_title_provided_dll(host_policy: &HostPolicy, dll_name: &str) -> bool {
+    let hle_serves = pegasus_hle::registry()
+        .iter()
+        .any(|module| module.serves(dll_name));
+    !host_policy.allows(dll_name) && !hle_serves
+}
+
+/// Prepares, maps, binds, hooks, and optionally executes a title PE executable.
+pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
+    pegasus_hle::modules::lifecycle::wait_for_previous();
+    let config = pegasus_core::Config::load()?;
+    let raw_image = std::fs::read(opts.exe)
+        .with_context(|| format!("reading title image {}", opts.exe.display()))?;
+    let prepared = pegasus_loader::prepare(&raw_image)?;
+    let build_hash = prepared.original_hash.to_hex();
+    let known_build = pegasus_game::identify(&build_hash);
+    match known_build {
+        Some(info) => println!("build          {} ({build_hash})", info.label),
+        None => println!("build          unknown ({build_hash})"),
+    }
+
+    let keep_pso = pegasus_core::env::var_os("PEGASUS_KEEP_GRAPHICS_PIPELINES")
+        .as_deref()
+        .is_some_and(|val| val == "1");
+    pegasus_hle::modules::d3d12x::keep_pso_resident(keep_pso);
+
+    let images_cache = config.cache_subdir("images")?;
+    pegasus_hle::modules::d3d12x::use_shader_cache(config.cache_subdir("shaders")?);
+    if let Err(err) = pegasus_hle::modules::d3d12x::shader_replace::load_overrides() {
+        return Err(anyhow::Error::msg(err));
+    }
+    pegasus_hle::modules::dstorage::use_cache(config.cache_subdir("dstorage")?);
+
+    let mapped = pegasus_loader::load(&prepared, &images_cache)?;
+    if let Some(hb_addr) =
+        pegasus_loader::watchdog_heartbeat(mapped.base(), &prepared.original_hash)
+    {
+        pegasus_hle::modules::d3d12x::feed_watchdog_at(hb_addr);
+    }
+    // Release raw/patched file buffers (~230 MiB) now that the PE is mapped from disk.
+    drop(prepared);
+    drop(raw_image);
+
+    pegasus_hle::runtime::set_main_image(mapped.base());
+    pegasus_hle::runtime::set_image_path(mapped.base(), opts.exe);
+    pegasus_hle::modules::kernel::set_title_args(opts.exe, opts.title_args);
+    println!(
+        "mapped at      {:#x} (preferred {:#x})",
+        mapped.base(),
+        mapped.info().image_base
+    );
+
+    let resolver = HleResolver::new(if opts.strict {
+        HostPolicy::none()
+    } else {
+        HostPolicy::default()
+    });
+    let title_dir = opts.exe.parent().unwrap_or_else(|| Path::new("."));
+
+    let manifest_xml =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let parsed_title = pegasus_hle::runtime::Title::from_manifest(&manifest_xml);
+    let storage_dir = config.data_subdir(&format!("{:08X}/storage", parsed_title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        parsed_title.id,
+        storage_dir.display(),
+        parsed_title.storage_bytes >> 20
+    );
+
+    pegasus_hle::modules::files::mount_at('G', title_dir);
+    let temp_dir = config.data_subdir(&format!("{:08X}/temp", parsed_title.id))?;
+    pegasus_hle::modules::files::mount_at('T', &temp_dir);
+
+    let title_meta = pegasus_hle::runtime::Title {
+        storage: storage_dir,
+        ..parsed_title
+    };
+    let settings_path = title_meta.settings_file();
+    let console = select_console_profile(opts.console, &settings_path);
+    if pegasus_hle::settings::fix_full_rt(&settings_path) {
+        println!("full rt        on (settings full_rt or PEGASUS_FULL_RT)");
+    }
+    pegasus_hle::runtime::set_title(title_meta);
+    pegasus_hle::console::set(match console {
+        Console::SeriesX => pegasus_hle::console::Console::SeriesX,
+        Console::SeriesS => pegasus_hle::console::Console::SeriesS,
+    });
+    println!("console        {}", pegasus_hle::console::current().name());
+    pegasus_hle::cardmem::ask(opts.card_budget_mb.map(|mb| mb.wrapping_shl(20)));
+
+    let want_dll = |dll: &str| is_title_provided_dll(&resolver.host, dll);
+    let title_dlls =
+        pegasus_loader::load_title_dlls(mapped.info(), title_dir, &images_cache, &want_dll)?;
+    for (dll_name, dll_img) in &title_dlls {
+        println!("title dll      {dll_name} at {:#x}", dll_img.base());
+        pegasus_hle::runtime::set_image_path(dll_img.base(), &title_dir.join(dll_name));
+    }
+
+    let unimpl_policy = match opts.unimplemented {
+        Unimplemented::Trap => UnimplementedPolicy::Trap,
+        Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
+    };
+    let combined_resolver = WithTitleDlls {
+        inner: &resolver,
+        dlls: &title_dlls,
+    };
+    for (dll_name, dll_img) in &title_dlls {
+        print_bind_summary(
+            dll_name,
+            dll_img.bind_imports(&combined_resolver, unimpl_policy)?,
+        );
+    }
+    let exe_label = opts.exe.file_name().unwrap_or_default().to_string_lossy();
+    print_bind_summary(
+        &exe_label,
+        mapped.bind_imports(&combined_resolver, unimpl_policy)?,
+    );
+
+    if !opts.execute {
+        println!("not executing (pass --execute to start the title)");
+        return Ok(());
+    }
+
+    install_button_prompts(&mapped, known_build);
+
+    // Reserve a low-4 GiB cushion before host D3D12 init so 32-bit descriptor heaps fit.
+    use pegasus_hle::modules::{
+        d3d12x as hle_d3d12x, gameinput as hle_input, kernel as hle_kernel, placement as hle_place,
+        xmem as hle_xmem,
+    };
+    hle_xmem::reserve_low_4g_headroom();
+
+    struct GameInputGuard;
+    impl Drop for GameInputGuard {
+        fn drop(&mut self) {
+            hle_input::shutdown();
+        }
+    }
+    let _input_guard = GameInputGuard;
+
+    hle_place::start();
+    let active_settings_file = pegasus_hle::runtime::title().settings_file();
+    pegasus_hle::settings::load(active_settings_file);
+
+    let title_img = TitleImage::new(mapped.base());
+    let image_base = title_img.base();
+    if let Some(custom_res) = pegasus_hle::settings::requested_resolution() {
+        title_hooks::ui_pool_for_resolution(
+            &build_hash,
+            title_img,
+            matches!(console, Console::SeriesS),
+            custom_res,
+        );
+    }
+
+    pegasus_loader::report_crashes();
+    pegasus_loader::log_crashes_to(temp_dir.with_file_name("crashes.log"));
+    hle_kernel::log_crt_aborts();
+    pegasus_hle::runtime::use_console_timers();
+    hle_d3d12x::stacks_at_stall(pegasus_loader::dump_stacks);
+
+    #[cfg(feature = "diagnostics")]
+    start_runtime_diagnostics();
+
+    // Relocate worker arrays before placing any detours that copy instructions.
+    worker_scaling::expand_recording_workers(&build_hash, title_img);
+    hook_bvh_builder(&mapped, &build_hash, title_img)?;
+    title_hooks::constant_uploads(&build_hash, title_img);
+    title_hooks::audio_mix_unlock(&build_hash, title_img);
+    title_hooks::capacities(&build_hash, title_img);
+    title_hooks::range_allocator(&build_hash, title_img);
+    stream_buffers::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
+    title_hooks::stream_pager(
+        &build_hash,
+        title_img,
+        opts.stream_budget_mb.map(|mb| mb.wrapping_shl(20)),
+    )
+    .map_err(anyhow::Error::msg)?;
+    mip_bridge::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
+    title_hooks::streamed_final(&build_hash, title_img);
+    title_hooks::render_phases(&build_hash, title_img);
+    title_hooks::render_phases_create(&build_hash, title_img);
+    title_hooks::reflex(&build_hash, title_img);
+    title_hooks::global_tables(&build_hash, title_img);
+    title_hooks::descriptor_tables(&build_hash, title_img);
+    title_hooks::wcheap_final(&build_hash, title_img);
+    hook_upscaler_stack(&build_hash, &mapped, title_img)?;
+    title_hooks::view_pool_free(&build_hash, title_img);
+    title_hooks::stream_band_choice(&build_hash, title_img);
+    title_hooks::settings(&build_hash, title_img);
+    pegasus_hle::settings::refresh_menu();
+    title_hooks::rain_height_range(&build_hash, title_img);
+    // SAFETY: Mapped title image is live and no title threads are running yet.
+    unsafe { pegasus_hle::mapmouse::install(image_base) };
+    tex_readback::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "diagnostics")]
+    title_hooks::mip_counts(&build_hash, title_img);
+    #[cfg(feature = "diagnostics")]
+    title_hooks::speech(&build_hash, title_img);
+    title_hooks::video_planes(&build_hash, title_img);
+    heap_feed_bridge::install_bridge(&build_hash, title_img);
+    title_hooks::rage_accel(&build_hash, title_img);
+    // SAFETY: Mapped title image is live and no title threads are running yet.
+    unsafe { pegasus_hle::mousehook::install(image_base) };
+    // SAFETY: Mapped title image is live and no title threads are running yet.
+    unsafe { pegasus_hle::vehicle::install(&build_hash, image_base) };
+
+    let dynamic_loader = DynamicDllLoader {
+        host_policy: resolver.host.clone(),
+        title_dir: title_dir.to_path_buf(),
+        cache_dir: images_cache,
+        unimpl_policy,
+        loaded_images: Mutex::new(title_dlls.clone()),
+        reentrant_lock: ReentrantLoaderLock::default(),
+    };
+    pegasus_hle::runtime::set_title_dll_loader(Box::new(move |dll_name| {
+        dynamic_loader
+            .load_module(dll_name, print_bind_summary)
+            .map_err(|err| format!("{err:#}"))
+    }));
+
+    spawn_timed_exit_watcher();
+
+    // SAFETY: All imports bound and pre-launch hooks installed.
+    let main_thread = unsafe {
+        Arc::new(mapped).spawn_main(
+            title_dlls,
+            pegasus_hle::modules::placement::pin_title_thread,
+        )?
+    };
+    let exit_code = main_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    println!("title exited with {exit_code}");
+    Ok(())
+}
+
+fn install_button_prompts(mapped: &LoadedImage, build: Option<&pegasus_game::KnownBuild>) {
+    let pref = pegasus_hle::modules::gameinput::mouse::prompt_preference();
+    let initial = choose_initial_prompt_style(
+        pref,
+        pegasus_hle::modules::gameinput::mouse::controls_mode(),
+        pegasus_hle::modules::gameinput::playstation_pad_present,
+    );
+    let (init_pad, init_ps) = match initial {
+        Some(Style::KeyCaps) => (false, false),
+        Some(Style::PlayStation) => (true, true),
+        None => (true, false),
+    };
+    pegasus_game::prompts::use_bound_keys(pegasus_hle::modules::gameinput::mouse::bound_keys());
+    if let Some(info) = build {
+        let mode_label = match pref {
+            PromptPreference::Auto => match initial {
+                Some(Style::KeyCaps) => "Auto (PC key caps)",
+                Some(Style::PlayStation) => "Auto (PlayStation symbols)",
+                None => "Auto (Xbox stock)",
+            },
+            PromptPreference::Pc => "PC key caps",
+            PromptPreference::PlayStation => "PlayStation symbols",
+            PromptPreference::Xbox => "Xbox (stock)",
+        };
+        // SAFETY: Mapped title image is idle before title threads start.
+        let hook_res = unsafe {
+            pegasus_game::prompts::hook::install_dynamic(
+                mapped,
+                info.key_prompts,
+                pref,
+                init_pad,
+                init_ps,
+            )
+        };
+        match hook_res {
+            Ok(()) => println!("prompts        {mode_label}: dynamic hook placed"),
+            Err(why) => println!("prompts        {mode_label}: {why}"),
+        }
+    }
+    pegasus_hle::modules::gameinput::install_dualsense_triggers();
+}
+
+fn hook_bvh_builder(mapped: &LoadedImage, build_hash: &str, img: TitleImage) -> Result<()> {
+    use pegasus_hle::bvh as hle_bvh;
+    const BVH_DLL: &str = "xboxbvhbuilder";
+    const SYM_PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
+    let import_map = [
+        (SYM_PREBUILD, hle_bvh::prebuild as *const () as usize),
+        (
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            hle_bvh::build as *const () as usize,
+        ),
+        (
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            hle_bvh::rehydrate as *const () as usize,
+        ),
+        (
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@",
+            hle_bvh::copy as *const () as usize,
+        ),
+    ];
+
+    for &(sym, _) in &import_map {
+        let is_bound = mapped
+            .bound_import(BVH_DLL, sym)
+            .is_some_and(|(_, addr)| addr != 0);
+        if !is_bound {
+            tracing::warn!("bvh_bridge: skipping host ray tracing; unbound import {sym}");
+            return Ok(());
+        }
+    }
+    if !title_hooks::bvh_memory(build_hash, img) {
+        tracing::warn!("bvh_bridge: skipping host ray tracing; BVH memory hooks failed");
+        return Ok(());
+    }
+
+    let mut stock_prebuild = 0usize;
+    for (sym, hook_addr) in import_map {
+        let prev = mapped.hook_import(BVH_DLL, sym, hook_addr)?;
+        if sym == SYM_PREBUILD {
+            stock_prebuild = prev.unwrap_or(0);
+        }
+        tracing::debug!("bvh_bridge: hooked {sym}");
+    }
+    hle_bvh::now_hooked(stock_prebuild);
+    Ok(())
+}
+
+fn hook_upscaler_stack(build_hash: &str, mapped: &LoadedImage, img: TitleImage) -> Result<()> {
+    use pegasus_hle::dlss as hle_dlss;
+    if !hle_dlss::upscaler_wanted() {
+        return Ok(());
+    }
+    let report_disabled = |reason: &str| {
+        println!("dlss           not used: {reason}");
+        hle_dlss::not_used(reason);
+    };
+
+    const FFX_DLL: &str = "amd_fidelityfx_loader_xbox";
+    let Some(mode_spec) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.upscaler_mode)
+    else {
+        report_disabled("no upscaler_mode hooks for this build");
+        return Ok(());
+    };
+    let ffx_imports = [
+        (
+            "ffxCreateContext",
+            hle_dlss::create_context as *const () as usize,
+        ),
+        (
+            "ffxDestroyContext",
+            hle_dlss::destroy_context as *const () as usize,
+        ),
+        ("ffxDispatch", hle_dlss::dispatch as *const () as usize),
+        ("ffxQuery", hle_dlss::query as *const () as usize),
+    ];
+    for &(sym, _) in &ffx_imports {
+        if mapped.bound_import(FFX_DLL, sym).is_none() {
+            report_disabled(&format!("missing FidelityFX import {sym}"));
+            return Ok(());
+        }
+    }
+
+    let mut any_backend_ready = false;
+    let backends = [
+        (hle_dlss::DLSS, "DLSS", hle_dlss::load_ngx()),
+        (hle_dlss::FSR, "FSR", pegasus_hle::fsr::load_ffx_upscaler()),
+    ];
+    for (backend_id, label, outcome) in backends {
+        match outcome {
+            Ok(summary) => {
+                println!("dlss           {label}: {summary}");
+                any_backend_ready = true;
+            }
+            Err(why) => {
+                println!("dlss           {label} unavailable: {why}");
+                hle_dlss::missing(backend_id, &why);
+            }
+        }
+    }
+    if !any_backend_ready {
+        report_disabled("neither DLSS nor FSR runtime is available");
+        return Ok(());
+    }
+
+    for (sym, hook_addr) in ffx_imports {
+        mapped.hook_import(FFX_DLL, sym, hook_addr)?;
+        tracing::debug!("upscaler_bridge: hooked {sym}");
+    }
+    if title_hooks::upscaler_mode(img, &mode_spec) {
+        title_hooks::camera_source(build_hash, img);
+        for summary in pegasus_hle::dlssfg::probe_providers() {
+            println!("dlss           {summary}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "diagnostics")]
+fn start_runtime_diagnostics() {
+    use pegasus_hle::modules::audio as hle_audio;
+    pegasus_loader::dump_stacks_on_schedule();
+    hle_audio::sleep_granularity_probe();
+}
+
+/// Handles dynamic `LoadLibrary` calls targeting title-shipped DLLs with
+/// Windows-compatible reentrant loader locking and `DllMain` rollback.
+struct DynamicDllLoader {
+    host_policy: HostPolicy,
+    title_dir: PathBuf,
+    cache_dir: PathBuf,
+    unimpl_policy: UnimplementedPolicy,
+    loaded_images: Mutex<Vec<(String, LoadedImage)>>,
+    reentrant_lock: ReentrantLoaderLock,
+}
+
+impl DynamicDllLoader {
+    fn load_module(
+        &self,
+        dll_name: &str,
+        report_fn: impl Fn(&str, BindReport),
+    ) -> Result<Option<usize>> {
+        use pegasus_hle::runtime::{forget_image, image_named, set_image_path};
+        self.reentrant_lock.with_lock(|| {
+            if let Some(existing_base) = image_named(dll_name) {
+                return Ok(Some(existing_base));
+            }
+            let newly_mapped = {
+                let mut registry = unpoison_mutex(&self.loaded_images);
+                let want_dep = |dep: &str| {
+                    is_title_provided_dll(&self.host_policy, dep) && image_named(dep).is_none()
+                };
+                let loaded_batch = pegasus_loader::load_title_dll(
+                    dll_name,
+                    &self.title_dir,
+                    &self.cache_dir,
+                    &want_dep,
+                )?;
+                let hle = HleResolver::new(self.host_policy.clone());
+                let prior = WithTitleDlls {
+                    inner: &hle,
+                    dlls: &registry,
+                };
+                let full_resolver = WithTitleDlls {
+                    inner: &prior,
+                    dlls: &loaded_batch,
+                };
+                for (name, dll_img) in &loaded_batch {
+                    println!(
+                        "title dll      {name} at {:#x} (loaded by the title)",
+                        dll_img.base()
+                    );
+                    report_fn(
+                        name,
+                        dll_img.bind_imports(&full_resolver, self.unimpl_policy)?,
+                    );
+                    set_image_path(dll_img.base(), &self.title_dir.join(name));
+                }
+                registry.extend(loaded_batch.iter().cloned());
+                loaded_batch
+            };
+
+            let attach_err = newly_mapped
+                .iter()
+                .enumerate()
+                .find_map(|(idx, (name, dll_img))| {
+                    // SAFETY: Dependencies bound and attached in topological order.
+                    unsafe { dll_img.attach() }
+                        .err()
+                        .map(|err| (idx, err.context(format!("attaching {name}"))))
+                });
+            let Some((failed_idx, err)) = attach_err else {
+                return Ok(newly_mapped.last().map(|(_, img)| img.base()));
+            };
+
+            let rollback_bases: Vec<usize> =
+                newly_mapped.iter().map(|(_, img)| img.base()).collect();
+            unpoison_mutex(&self.loaded_images)
+                .retain(|(_, img)| !rollback_bases.contains(&img.base()));
+            for (_, dll_img) in newly_mapped[..=failed_idx].iter().rev() {
+                // SAFETY: Attached on this thread during this load transaction.
+                unsafe { dll_img.detach() };
+            }
+            for (_, dll_img) in newly_mapped {
+                forget_image(dll_img.base());
+                // SAFETY: Detached and unpublished from runtime image table.
+                unsafe { dll_img.unload() };
+            }
+            Err(err)
+        })
+    }
+}
+
+#[derive(Default)]
+struct ReentrantLoaderLock {
+    state: Mutex<(Option<ThreadId>, usize)>,
+    released: Condvar,
+}
+
+impl ReentrantLoaderLock {
+    fn with_lock<T>(&self, action: impl FnOnce() -> T) -> T {
+        let tid = std::thread::current().id();
+        {
+            let mut guard = unpoison_mutex(&self.state);
+            while guard.0.is_some_and(|holder| holder != tid) {
+                guard = self
+                    .released
+                    .wait(guard)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+            *guard = (Some(tid), guard.1 + 1);
+        }
+        let ret_val = action();
+        let mut guard = unpoison_mutex(&self.state);
+        guard.1 -= 1;
+        if guard.1 == 0 {
+            guard.0 = None;
+            self.released.notify_one();
+        }
+        ret_val
     }
 }
 
@@ -624,48 +663,59 @@ mod tests {
     use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
+    use super::{choose_initial_prompt_style, parse_timed_exit_secs};
+
     #[test]
     fn exit_after_s_parses_positive_seconds_and_rejects_zero_or_invalid() {
-        assert_eq!(super::parse_exit_after_s(None), None);
-        assert_eq!(super::parse_exit_after_s(Some("")), None);
-        assert_eq!(super::parse_exit_after_s(Some("0")), None);
-        assert_eq!(super::parse_exit_after_s(Some("abc")), None);
-        assert_eq!(super::parse_exit_after_s(Some("-5")), None);
-        assert_eq!(super::parse_exit_after_s(Some("75")), Some(75));
-        assert_eq!(super::parse_exit_after_s(Some(" 15 ")), Some(15));
+        assert_eq!(parse_timed_exit_secs(None), None);
+        assert_eq!(parse_timed_exit_secs(Some("")), None);
+        assert_eq!(parse_timed_exit_secs(Some("0")), None);
+        assert_eq!(parse_timed_exit_secs(Some("abc")), None);
+        assert_eq!(parse_timed_exit_secs(Some("-5")), None);
+        assert_eq!(parse_timed_exit_secs(Some("75")), Some(75));
+        assert_eq!(parse_timed_exit_secs(Some(" 15 ")), Some(15));
     }
 
     #[test]
     fn prompt_style_startup_selection_prefers_pc_unless_pad_mode_or_explicit() {
-        // Explicit preferences never touch pad checks.
         assert_eq!(
-            super::pick_prompt_style(PromptPreference::Pc, ControlsMode::Pad, || panic!("pad probed")),
+            choose_initial_prompt_style(PromptPreference::Pc, ControlsMode::Pad, || panic!(
+                "pad probed"
+            )),
             Some(Style::KeyCaps)
         );
         assert_eq!(
-            super::pick_prompt_style(PromptPreference::Xbox, ControlsMode::Mnk, || panic!("pad probed")),
+            choose_initial_prompt_style(PromptPreference::Xbox, ControlsMode::Mnk, || panic!(
+                "pad probed"
+            )),
             None
         );
         assert_eq!(
-            super::pick_prompt_style(PromptPreference::PlayStation, ControlsMode::Mnk, || panic!("pad probed")),
-            Some(Style::PlayStation)
-        );
-        // Auto with KB+M or Auto starts with PC key caps even if a controller is connected.
-        assert_eq!(
-            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Mnk, || panic!("pad probed")),
-            Some(Style::KeyCaps)
-        );
-        assert_eq!(
-            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Auto, || panic!("pad probed")),
-            Some(Style::KeyCaps)
-        );
-        // Auto with Gamepad mode selects PlayStation or Xbox based on connected pad.
-        assert_eq!(
-            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || true),
+            choose_initial_prompt_style(
+                PromptPreference::PlayStation,
+                ControlsMode::Mnk,
+                || panic!("pad probed")
+            ),
             Some(Style::PlayStation)
         );
         assert_eq!(
-            super::pick_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || false),
+            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Mnk, || panic!(
+                "pad probed"
+            )),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Auto, || panic!(
+                "pad probed"
+            )),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || true),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || false),
             None
         );
     }

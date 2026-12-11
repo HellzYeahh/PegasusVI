@@ -1,324 +1,401 @@
-//! The sizes of root views, as the engine has them, and the use of them.
+//! Thread-local propagation of engine-known root SRV byte lengths.
 //!
-//! The title binds a root view by address alone, so a view is taken as all
-//! that is left of its buffer (`crate::draw`: `root_srv`, `root_uav`,
-//! `root_view`), and all of that is brought up to date for every draw. The
-//! engine knows the size: its setters store it beside the address before
-//! the bind. The front end replaces those setters (`apps/larp`
-//! `pieces.rs`) and passes on what each stores ([`learned`]): the address
-//! as it will be bound, the size, and whether it is the compute setter or
-//! the graphics one.
-//!
-//! **Carried, not looked up.** What a setter stored is kept for the thread
-//! that ran it and for its kind (compute or graphics), and the next root
-//! shader resource view bind of that kind on that thread takes it if it
-//! binds that very address, in the same frame or the next ([`bound`]); it
-//! is then used up. The size travels with the bound root
-//! (`crate::draw::Root::View`) to every draw or dispatch that uses it. An
-//! address-to-size map, as this module first kept, gave sizes to binds the
-//! setters never saw: the structure builder's compute binds (pulls1: 74 of
-//! its 620 slot 7 binds a frame) matched an address some other view of
-//! some other size once had. The binds are counted both ways in the report
-//! (diagnostics). What is left to chance: code of the title other than the
-//! engine's view setup binding, on the same thread, the same address
-//! between the setter and the engine's own bind; it would take the
-//! engine's size.
-//!
-//! **What it is used for.** A root shader resource view with a size is
-//! brought up to date for exactly that many bytes, copied whole from title
-//! memory with nothing asked of the guards or the write watch
-//! (`crate::host`'s `Step::Exact`, `Shadow::take_exact`); the view itself
-//! still runs to the copy's end. Without a size (no setter ran for it,
-//! another address, a bind on another thread, an unordered access view, a
-//! constant buffer, a build without the hooks) the view is brought up to
-//! date as before, all that is left of its buffer, and counted as a
-//! fallback (diagnostics). With submissions sent ahead the checks of what
-//! flights in the air may write take the exact ranges as reads of title
-//! memory, as they take plain refreshes (`crate::host`: `blocked_by_steps`,
-//! `stale_under_flights`); they are never done on the card behind the
-//! flights.
-//!
-//! What a size cannot cover: memory a shader reaches through a descriptor
-//! table (the title's buffer views there run to the heap's end), through an
-//! unsized root view (the compute views but slot 0, the builder's, every
-//! unordered access view), through a root constant buffer (taken as 64
-//! KiB), through the directory of title memory by address
-//! (`crate::memory`, which takes every copy it names whole), or through
-//! offsets the shader reads from a buffer and adds to an address. All of
-//! that is brought up to date as before.
-//!
-//! What it assumes: a shader reads no further than the engine's size. A
-//! console root view has no bound, and the size is the engine's own
-//! bookkeeping. If a shader reads past it, the bytes there stay what they
-//! were at an earlier refresh, and nothing here can see that. Cutting root
-//! views at 1 MiB once left mesh streams stale ("meshes without bodies,
-//! exploded triangles"); the sizes seen so far reach 0.58 MB.
+//! Console root descriptor binds carry only a GPU virtual address, forcing conservative
+//! full-tail buffer synchronization by default. When the launcher hooks the title's
+//! graphics/compute root-view setters (`apps/pegasus/src/pieces.rs`), each setter records
+//! the `(address, byte_length)` pair on the calling thread via [`learned`]. The immediately
+//! following SRV bind on the same thread and pipeline domain consumes that hint via [`bound`]
+//! (within the current or immediately preceding frame), allowing exact byte-range refreshes
+//! instead of scanning the entire remainder of the backing buffer.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[cfg(feature = "diagnostics")]
 use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-static HOOKED: AtomicBool = AtomicBool::new(false);
-/// Diagnostics: sizes by address, the last one stored for each: only to
-/// count the binds the old rule would have given a size and the carried
-/// one does not.
-#[cfg(feature = "diagnostics")]
-static SIZES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
-#[cfg(feature = "diagnostics")]
-static LEARNED: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: sizes stored by a setter and never taken by a bind
-/// (another stored over them first).
-#[cfg(feature = "diagnostics")]
-static UNCONSUMED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+/// Pipeline domain distinguishing graphics vs. compute root-view setter slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Domain {
+    Graphics = 0,
+    Compute = 1,
+}
+
+impl Domain {
+    #[inline]
+    fn from_flag(is_compute: bool) -> usize {
+        if is_compute {
+            Self::Compute as usize
+        } else {
+            Self::Graphics as usize
+        }
+    }
+}
+
+/// Pending byte-length hint handed off from a hooked engine setter to the next bind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingSizeHint {
+    gpu_va: u64,
+    byte_len: u64,
+    recorded_frame: u64,
+}
+
+static SETTER_HOOKS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// What the setters of each kind (graphics, compute) last stored on
-    /// this thread and no bind has taken yet: (address, size, frame);
-    /// address 0 for none.
-    static SET: [Cell<(u64, u64, u64)>; 2] = const { [Cell::new((0, 0, 0)), Cell::new((0, 0, 0))] };
+    static PENDING_HINTS: [Cell<Option<PendingSizeHint>>; 2] = const { [Cell::new(None), Cell::new(None)] };
 }
 
+/// Enables thread-local consumption of root view byte lengths supplied by setter hooks.
+pub fn note_hooked() {
+    SETTER_HOOKS_ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Returns whether the title's root-view setter hooks are currently active.
 #[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Tally {
-    /// By (compute, unordered access, root parameter).
-    binds: BTreeMap<(bool, bool, u32), Binds>,
-    /// Shader resource views, then unordered access views.
-    uses: [Uses; 2],
-    past: u64,
-    /// The view reaching furthest past its buffer's end: address, size and
-    /// the bytes left there.
-    worst: Option<(u64, u64, u64)>,
-    /// Ranges brought up to date by size, their bytes,
-    /// the bytes of them left alone under shader writes, the time.
-    exact: u64,
-    exact_bytes: u64,
-    exact_busy: u64,
-    exact_us: u64,
+pub(crate) fn hook_installed() -> bool {
+    SETTER_HOOKS_ENABLED.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Binds {
-    sized: u64,
-    unknown: u64,
-    null: u64,
-    /// Of `unknown`, those the old rule (any size ever stored for the
-    /// address) would have given a size.
-    by_address: u64,
-}
-
-/// Views made ready for a draw or a dispatch.
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Uses {
-    sized: u64,
-    /// Bytes of the sized ones by the engine's sizes, and as taken (by
-    /// size for a shader resource view, else all that is left of the
-    /// buffer).
-    engine: u64,
-    taken: u64,
-    smallest: u64,
-    largest: u64,
-    unknown: u64,
-    unknown_taken: u64,
-}
-
-/// The setters are replaced: binds take the sizes they store from here on
-/// (and binds and uses are counted, diagnostics).
-pub fn hooked() {
-    HOOKED.store(true, Relaxed);
-}
-
-/// Whether the setters are replaced.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn is_hooked() -> bool {
-    HOOKED.load(Relaxed)
-}
-
-/// A setter of the compute kind (`compute`) or the graphics one stored
-/// `address` for a bind to come on this thread, with the view's `size` in
-/// bytes.
-pub fn learned(compute: bool, address: u64, size: u64) {
-    if address == 0 {
+/// Records an engine-supplied `(gpu_va, byte_len)` hint on the active thread for `is_compute`
+/// (true = compute setter, false = graphics setter).
+pub fn learned(is_compute: bool, gpu_va: u64, byte_len: u64) {
+    if gpu_va == 0 {
         return;
     }
-    let frame = crate::frame::current();
-    let before = SET.with(|set| set[usize::from(compute)].replace((address, size, frame)));
+    let current_frame = crate::frame::frame_index();
+    let incoming = PendingSizeHint {
+        gpu_va,
+        byte_len,
+        recorded_frame: current_frame,
+    };
+    let domain_idx = Domain::from_flag(is_compute);
+    let displaced = PENDING_HINTS.with(|slots| slots[domain_idx].replace(Some(incoming)));
+
     #[cfg(feature = "diagnostics")]
-    {
-        LEARNED.fetch_add(1, Relaxed);
-        if before.0 != 0 {
-            UNCONSUMED.fetch_add(1, Relaxed);
-        }
-        let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-        sizes.get_or_insert_with(HashMap::new).insert(address, size);
-    }
+    diag::record_hint(gpu_va, byte_len, displaced.is_some());
     #[cfg(not(feature = "diagnostics"))]
-    let _ = before;
+    let _ = displaced;
 }
 
-#[cfg(feature = "diagnostics")]
-fn size_of_view(address: u64) -> Option<u64> {
-    let sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-    sizes.as_ref()?.get(&address).copied()
-}
-
-/// The title bound a root shader resource view (or, with `uav`, an
-/// unordered access view) at `address` at root parameter `slot`, on this
-/// thread. Returns the size the engine's setter of that kind stored on
-/// this thread for this address in this frame or the last, if one did and
-/// no bind took it yet (it is used up now); never for an unordered access
-/// view. Nothing without the hooks.
-pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option<u64> {
-    if !HOOKED.load(Relaxed) {
+/// Attempts to consume a thread-local size hint for a root descriptor bind at `param_slot`.
+///
+/// Always returns `None` when hooks are inactive, for UAV binds, for null addresses,
+/// or when no matching non-zero hint was stored on this thread in the current or previous frame.
+pub(crate) fn bound(is_compute: bool, is_uav: bool, param_slot: u32, gpu_va: u64) -> Option<u64> {
+    if !SETTER_HOOKS_ENABLED.load(Ordering::Relaxed) {
         return None;
     }
-    let size = if uav || address == 0 {
+    let resolved = if is_uav || gpu_va == 0 {
         None
     } else {
-        SET.with(|set| {
-            let entry = &set[usize::from(compute)];
-            let (at, size, frame) = entry.get();
-            (at == address && crate::frame::current().saturating_sub(frame) <= 1).then(|| {
-                entry.set((0, 0, 0));
-                size
-            })
-        })
-        .filter(|&size| size > 0)
+        consume_matching_hint(is_compute, gpu_va, crate::frame::frame_index())
     };
+
     #[cfg(feature = "diagnostics")]
-    tally_bind(compute, uav, slot, address, size);
+    diag::record_bind(is_compute, is_uav, param_slot, gpu_va, resolved);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = slot;
-    size
+    let _ = param_slot;
+
+    resolved
 }
 
-/// Diagnostics: a bind as [`bound`] answered it, counted.
+fn consume_matching_hint(compute: bool, address: u64, now_frame: u64) -> Option<u64> {
+    let domain_idx = Domain::from_flag(compute);
+    PENDING_HINTS.with(|slots| {
+        let slot_cell = &slots[domain_idx];
+        let hint = slot_cell.get()?;
+        let fresh_enough = now_frame.saturating_sub(hint.recorded_frame) <= 1;
+        if hint.gpu_va != address || !fresh_enough {
+            return None;
+        }
+        slot_cell.set(None);
+        (hint.byte_len > 0).then_some(hint.byte_len)
+    })
+}
+
 #[cfg(feature = "diagnostics")]
-fn tally_bind(compute: bool, uav: bool, slot: u32, address: u64, size: Option<u64>) {
-    let by_address = address != 0 && size.is_none() && size_of_view(address).is_some();
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let binds = tally.get_or_insert_with(Tally::default).binds.entry((compute, uav, slot)).or_default();
-    match (address, size) {
-        (0, _) => binds.null += 1,
-        (_, Some(_)) => binds.sized += 1,
-        (_, None) => {
-            binds.unknown += 1;
-            binds.by_address += u64::from(by_address);
+pub(crate) fn used(
+    is_uav: bool,
+    gpu_va: u64,
+    declared_bytes: u64,
+    synced_bytes: u64,
+    tail_bytes: u64,
+) {
+    if !SETTER_HOOKS_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    diag::record_usage(is_uav, gpu_va, declared_bytes, synced_bytes, tail_bytes);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_exact(span_count: usize, copied_bytes: u64, busy_bytes: u64, elapsed_us: u64) {
+    diag::record_exact_copy(span_count, copied_bytes, busy_bytes, elapsed_us);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frame_count: f64) {
+    if !SETTER_HOOKS_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    diag::emit_report(frame_count);
+}
+
+#[cfg(feature = "diagnostics")]
+mod diag {
+    use super::*;
+
+    static HINTS_STORED: AtomicU64 = AtomicU64::new(0);
+    static HINTS_CLOBBERED: AtomicU64 = AtomicU64::new(0);
+    static SEEN_BY_VA: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    static METRICS: Mutex<Option<TelemetryBucket>> = Mutex::new(None);
+
+    #[derive(Default)]
+    struct BindCounters {
+        matched_tls: u64,
+        unmatched: u64,
+        null_va: u64,
+        would_match_va_map: u64,
+    }
+
+    #[derive(Default)]
+    struct UsageCounters {
+        sized_draws: u64,
+        declared_bytes: u64,
+        synced_bytes: u64,
+        min_bytes: u64,
+        max_bytes: u64,
+        unsized_draws: u64,
+        unsized_synced_bytes: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct BoundsOverrun {
+        gpu_va: u64,
+        declared_len: u64,
+        remaining: u64,
+    }
+
+    impl BoundsOverrun {
+        fn excess(self) -> u64 {
+            self.declared_len.saturating_sub(self.remaining)
+        }
+    }
+
+    #[derive(Default)]
+    struct TelemetryBucket {
+        per_slot: BTreeMap<(bool, bool, u32), BindCounters>,
+        per_access: [UsageCounters; 2],
+        overrun_count: u64,
+        largest_overrun: Option<BoundsOverrun>,
+        exact_spans: u64,
+        exact_copied_bytes: u64,
+        exact_skipped_busy_bytes: u64,
+        exact_elapsed_us: u64,
+    }
+
+    pub(super) fn record_hint(va: u64, byte_len: u64, replaced_prior: bool) {
+        HINTS_STORED.fetch_add(1, Ordering::Relaxed);
+        if replaced_prior {
+            HINTS_CLOBBERED.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut table = SEEN_BY_VA.lock().unwrap_or_else(|p| p.into_inner());
+        table.get_or_insert_with(HashMap::new).insert(va, byte_len);
+    }
+
+    fn known_in_va_history(va: u64) -> bool {
+        let table = SEEN_BY_VA.lock().unwrap_or_else(|p| p.into_inner());
+        table.as_ref().is_some_and(|map| map.contains_key(&va))
+    }
+
+    pub(super) fn record_bind(compute: bool, uav: bool, slot: u32, va: u64, matched: Option<u64>) {
+        let legacy_hit = va != 0 && matched.is_none() && known_in_va_history(va);
+        let mut guard = METRICS.lock().unwrap_or_else(|p| p.into_inner());
+        let bucket = guard.get_or_insert_with(TelemetryBucket::default);
+        let entry = bucket.per_slot.entry((compute, uav, slot)).or_default();
+        if va == 0 {
+            entry.null_va += 1;
+        } else if matched.is_some() {
+            entry.matched_tls += 1;
+        } else {
+            entry.unmatched += 1;
+            if legacy_hit {
+                entry.would_match_va_map += 1;
+            }
+        }
+    }
+
+    pub(super) fn record_usage(uav: bool, va: u64, declared: u64, synced: u64, remaining: u64) {
+        let mut guard = METRICS.lock().unwrap_or_else(|p| p.into_inner());
+        let bucket = guard.get_or_insert_with(TelemetryBucket::default);
+        let stats = &mut bucket.per_access[usize::from(uav)];
+        if declared == 0 {
+            stats.unsized_draws += 1;
+            stats.unsized_synced_bytes += synced;
+            return;
+        }
+        if stats.sized_draws == 0 {
+            stats.min_bytes = declared;
+        } else {
+            stats.min_bytes = stats.min_bytes.min(declared);
+        }
+        stats.max_bytes = stats.max_bytes.max(declared);
+        stats.sized_draws += 1;
+        stats.declared_bytes += declared;
+        stats.synced_bytes += synced;
+
+        if declared > remaining {
+            bucket.overrun_count += 1;
+            let candidate = BoundsOverrun {
+                gpu_va: va,
+                declared_len: declared,
+                remaining,
+            };
+            let replace = match bucket.largest_overrun {
+                None => true,
+                Some(prev) => candidate.excess() > prev.excess(),
+            };
+            if replace {
+                bucket.largest_overrun = Some(candidate);
+            }
+        }
+    }
+
+    pub(super) fn record_exact_copy(spans: usize, copied: u64, skipped_busy: u64, elapsed_us: u64) {
+        let mut guard = METRICS.lock().unwrap_or_else(|p| p.into_inner());
+        let bucket = guard.get_or_insert_with(TelemetryBucket::default);
+        bucket.exact_spans += spans as u64;
+        bucket.exact_copied_bytes += copied;
+        bucket.exact_skipped_busy_bytes += skipped_busy;
+        bucket.exact_elapsed_us += elapsed_us;
+    }
+
+    pub(super) fn emit_report(frame_count: f64) {
+        let distinct_vas = SEEN_BY_VA
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, HashMap::len);
+        let snapshot = METRICS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap_or_default();
+
+        let stored_per_frame = HINTS_STORED.swap(0, Ordering::Relaxed) as f64 / frame_count;
+        let clobbered_per_frame = HINTS_CLOBBERED.swap(0, Ordering::Relaxed) as f64 / frame_count;
+        let to_mb_per_frame = |bytes: u64| bytes as f64 / (1_000_000.0 * frame_count);
+
+        tracing::debug!(
+            "  rootsize summary: {stored_per_frame:.0}/frame hints captured, \
+             {clobbered_per_frame:.1}/frame overwritten unused, {distinct_vas} distinct VAs tracked"
+        );
+
+        for (&(is_compute, is_uav, param_slot), counts) in &snapshot.per_slot {
+            let domain_label = if is_compute { "compute" } else { "graphics" };
+            let access_label = if is_uav { "UAV" } else { "SRV" };
+            tracing::debug!(
+                "  rootsize bind [{domain_label} {access_label} param={param_slot}]: \
+                 {:.1}/frame sized, {:.1}/frame fallback ({:.1}/frame va-history hit), {:.1}/frame null",
+                counts.matched_tls as f64 / frame_count,
+                counts.unmatched as f64 / frame_count,
+                counts.would_match_va_map as f64 / frame_count,
+                counts.null_va as f64 / frame_count,
+            );
+        }
+
+        for (access_label, usage) in [
+            ("SRV", &snapshot.per_access[0]),
+            ("UAV", &snapshot.per_access[1]),
+        ] {
+            tracing::debug!(
+                "  rootsize draw [{access_label}]: {:.1}/frame sized (declared {:.3} MB/frame, \
+                 range {}..={} B, synced {:.3} MB/frame); {:.1}/frame unsized (synced {:.3} MB/frame)",
+                usage.sized_draws as f64 / frame_count,
+                to_mb_per_frame(usage.declared_bytes),
+                usage.min_bytes,
+                usage.max_bytes,
+                to_mb_per_frame(usage.synced_bytes),
+                usage.unsized_draws as f64 / frame_count,
+                to_mb_per_frame(usage.unsized_synced_bytes),
+            );
+        }
+
+        tracing::debug!(
+            "  rootsize exact sync: {:.1} spans/frame, {:.3} MB/frame copied in {:.2} ms/frame, \
+             {:.3} MB/frame deferred (GPU busy)",
+            snapshot.exact_spans as f64 / frame_count,
+            to_mb_per_frame(snapshot.exact_copied_bytes),
+            snapshot.exact_elapsed_us as f64 / (1_000.0 * frame_count),
+            to_mb_per_frame(snapshot.exact_skipped_busy_bytes),
+        );
+
+        if let Some(peak) = snapshot.largest_overrun {
+            tracing::debug!(
+                "  rootsize bounds overruns: {} total; max {:#x} B declared at {:#x} with {:#x} B remaining",
+                snapshot.overrun_count,
+                peak.declared_len,
+                peak.gpu_va,
+                peak.remaining,
+            );
+        } else {
+            tracing::debug!("  rootsize bounds overruns: none");
         }
     }
 }
 
-/// A draw or a dispatch reads (or, with `uav`, writes) the root view at
-/// `address`, bound with the engine's `size` (0: none): `taken` bytes are
-/// brought up to date for it, of the `left` that our copy of its buffer
-/// holds from there on (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn used(uav: bool, address: u64, size: u64, taken: u64, left: u64) {
-    if !HOOKED.load(Relaxed) {
-        return;
-    }
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let tally = tally.get_or_insert_with(Tally::default);
-    let uses = &mut tally.uses[usize::from(uav)];
-    if size == 0 {
-        uses.unknown += 1;
-        uses.unknown_taken += taken;
-        return;
-    }
-    if uses.sized == 0 {
-        uses.smallest = size;
-    }
-    uses.sized += 1;
-    uses.engine += size;
-    uses.taken += taken;
-    uses.smallest = uses.smallest.min(size);
-    uses.largest = uses.largest.max(size);
-    if size > left {
-        tally.past += 1;
-        if tally.worst.is_none_or(|(_, s, l)| size - left > s - l) {
-            tally.worst = Some((address, size, left));
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Diagnostics: a submission brought `ranges` ranges of a copy up to date
-/// by size, `bytes` of them copied and `busy` left alone under shader
-/// writes, in `us`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn taken_exact(ranges: usize, bytes: u64, busy: u64, us: u64) {
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let tally = tally.get_or_insert_with(Tally::default);
-    tally.exact += ranges as u64;
-    tally.exact_bytes += bytes;
-    tally.exact_busy += busy;
-    tally.exact_us += us;
-}
+    #[test]
+    fn thread_local_hint_consumes_once_and_separates_domains() {
+        PENDING_HINTS.with(|slots| {
+            slots[0].set(None);
+            slots[1].set(None);
+        });
 
-/// Logs what was counted since the last report, per frame, and starts
-/// over. Nothing without the hooks (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    if !HOOKED.load(Relaxed) {
-        return;
+        let gfx_hint = PendingSizeHint {
+            gpu_va: 0x1000_0000,
+            byte_len: 4096,
+            recorded_frame: 10,
+        };
+        let cs_hint = PendingSizeHint {
+            gpu_va: 0x2000_0000,
+            byte_len: 8192,
+            recorded_frame: 10,
+        };
+        PENDING_HINTS.with(|slots| {
+            slots[Domain::from_flag(false)].set(Some(gfx_hint));
+            slots[Domain::from_flag(true)].set(Some(cs_hint));
+        });
+
+        // Wrong VA leaves the pending hint intact.
+        assert_eq!(consume_matching_hint(false, 0x9999, 10), None);
+        // Too-old frame (>1 frame later) rejects without consuming.
+        assert_eq!(consume_matching_hint(false, 0x1000_0000, 12), None);
+        // Same or next frame consumes cleanly and returns byte_len.
+        assert_eq!(consume_matching_hint(false, 0x1000_0000, 11), Some(4096));
+        // Second consumption returns None.
+        assert_eq!(consume_matching_hint(false, 0x1000_0000, 11), None);
+        // Compute hint stayed isolated.
+        assert_eq!(consume_matching_hint(true, 0x2000_0000, 10), Some(8192));
     }
-    let held = SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
-    let tally = TALLY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    tracing::debug!(
-        "  root view sizes: used, sized views by size; {:.0} a frame stored by the engine's setters, {:.1} a frame \
-         stored over before a bind took them; {held} addresses seen",
-        LEARNED.swap(0, Relaxed) as f64 / frames,
-        UNCONSUMED.swap(0, Relaxed) as f64 / frames
-    );
-    for ((compute, uav, slot), b) in &tally.binds {
-        tracing::debug!(
-            "  root view binds, {} {} slot {slot}: {:.1} a frame with a size carried from the setter on the bind's \
-             thread, {:.1} without ({:.1} of them with a size by address alone), {:.1} null",
-            if *compute { "compute" } else { "graphics" },
-            if *uav { "UAV" } else { "SRV" },
-            b.sized as f64 / frames,
-            b.unknown as f64 / frames,
-            b.by_address as f64 / frames,
-            b.null as f64 / frames
-        );
-    }
-    let mb = |bytes: u64| bytes as f64 / 1e6 / frames;
-    for (kind, u) in ["SRV", "UAV"].iter().zip(&tally.uses) {
-        tracing::debug!(
-            "  root view uses, {kind}: {:.1} a frame with a size, {:.3} MB a frame by the engine's sizes \
-             ({}..={} bytes) and {:.3} MB as taken; {:.1} without (fallbacks: all that is left of the buffer), \
-             {:.3} MB as taken",
-            u.sized as f64 / frames,
-            mb(u.engine),
-            u.smallest,
-            u.largest,
-            mb(u.taken),
-            u.unknown as f64 / frames,
-            mb(u.unknown_taken)
-        );
-    }
-    tracing::debug!(
-        "  root view sizes used: per frame {:.1} ranges brought up to date by size after joining, {:.3} MB copied \
-         whole from title memory in {:.2} ms, {:.3} MB left alone under shader writes",
-        tally.exact as f64 / frames,
-        mb(tally.exact_bytes),
-        tally.exact_us as f64 / 1e3 / frames,
-        mb(tally.exact_busy)
-    );
-    match tally.worst {
-        Some((address, size, left)) => tracing::debug!(
-            "  root view sizes past the end of our copy of the buffer: {} uses; the furthest {size:#x} \
-             bytes at {address:#x}, where {left:#x} are left",
-            tally.past
-        ),
-        None => tracing::debug!("  root view sizes past the end of our copy of the buffer: none"),
+
+    #[test]
+    fn zero_length_hint_yields_none_after_consuming() {
+        PENDING_HINTS.with(|slots| {
+            slots[0].set(Some(PendingSizeHint {
+                gpu_va: 0x4000,
+                byte_len: 0,
+                recorded_frame: 5,
+            }));
+        });
+        assert_eq!(consume_matching_hint(false, 0x4000, 5), None);
+        PENDING_HINTS.with(|slots| assert!(slots[0].get().is_none()));
     }
 }

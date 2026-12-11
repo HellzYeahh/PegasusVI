@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BOX, D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE,
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -27,7 +28,6 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList10_Vtbl, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::Win32::Foundation::RECT;
 use windows::core::{GUID, IUnknown_Vtbl, Interface};
 
 /// `D3D12_FEATURE_FENCE_BARRIERS = 59` (Agility 1.620.2).
@@ -42,9 +42,11 @@ const D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS: D3D12_FEATURE = D3D12_FEATURE(7
 const D3D12_FEATURE_UAV_OF_DEPTH_STENCIL: D3D12_FEATURE = D3D12_FEATURE(81);
 
 /// `D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS = 0x8` (Tier 1 within-queue command-list fence barriers).
-pub(crate) const D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS: D3D12_FENCE_FLAGS = D3D12_FENCE_FLAGS(0x8);
+pub(crate) const D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS: D3D12_FENCE_FLAGS =
+    D3D12_FENCE_FLAGS(0x8);
 /// `D3D12_FENCE_FLAG_ALLOW_QUEUE_AND_CPU_SYNC = 0x10` (Tier 2 cross-queue & CPU sync).
-pub(crate) const D3D12_FENCE_FLAG_ALLOW_QUEUE_AND_CPU_SYNC: D3D12_FENCE_FLAGS = D3D12_FENCE_FLAGS(0x10);
+pub(crate) const D3D12_FENCE_FLAG_ALLOW_QUEUE_AND_CPU_SYNC: D3D12_FENCE_FLAGS =
+    D3D12_FENCE_FLAGS(0x10);
 
 /// `D3D12_ASYNC_COMMANDS_IMPL_NATIVE = 2`.
 pub(crate) const ASYNC_COMMANDS_IMPL_NATIVE: u32 = 2;
@@ -325,7 +327,11 @@ pub(crate) fn init(device: &ID3D12Device) -> Caps {
                     )
                     .is_ok()
             };
-            if ok { (data.fence_barriers_tier, data.support_flags) } else { (0, 0) }
+            if ok {
+                (data.fence_barriers_tier, data.support_flags)
+            } else {
+                (0, 0)
+            }
         };
         let (d_tier, d_flags) = query_fb(D3D12_COMMAND_LIST_TYPE_DIRECT);
         let (c_tier, _) = query_fb(D3D12_COMMAND_LIST_TYPE_COMPUTE);
@@ -467,7 +473,8 @@ pub(crate) fn record_wide_1d_dispatch() {
 
 /// Emits a periodic summary of Agility 1.621.0 CL12, OPTIONS22 & native depth UAV utilization when active.
 pub(crate) fn report_line(frames: f64) {
-    let [bb, br, tb, td, rb, rp, w1d] = [0, 1, 2, 3, 4, 5, 6].map(|i| STATS[i].swap(0, Ordering::Relaxed));
+    let [bb, br, tb, td, rb, rp, w1d] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i| STATS[i].swap(0, Ordering::Relaxed));
     let ndu = STATS[7].load(Ordering::Relaxed);
     if (bb | tb | rb | w1d | ndu) == 0 {
         return;
@@ -495,7 +502,11 @@ impl CommandList11 {
         let mut out: *mut c_void = std::ptr::null_mut();
         // SAFETY: `list` is a live COM object; `QueryInterface` addrefs `out` on `S_OK`.
         let hr = unsafe { list.query(&IID_ID3D12_GRAPHICS_COMMAND_LIST11, &mut out) };
-        if hr.is_ok() && !out.is_null() { Some(Self { ptr: out }) } else { None }
+        if hr.is_ok() && !out.is_null() {
+            Some(Self { ptr: out })
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -513,7 +524,11 @@ impl CommandList11 {
             (self.vtbl().SignalBarrier)(
                 self.ptr,
                 groups.len() as u32,
-                if groups.is_empty() { std::ptr::null() } else { groups.as_ptr() },
+                if groups.is_empty() {
+                    std::ptr::null()
+                } else {
+                    groups.as_ptr()
+                },
                 fence.as_raw(),
                 value,
             );
@@ -531,7 +546,11 @@ impl CommandList11 {
             (self.vtbl().WaitBarrier)(
                 self.ptr,
                 groups.len() as u32,
-                if groups.is_empty() { std::ptr::null() } else { groups.as_ptr() },
+                if groups.is_empty() {
+                    std::ptr::null()
+                } else {
+                    groups.as_ptr()
+                },
                 fences.len() as u32,
                 fences.as_ptr(),
                 values.as_ptr(),
@@ -563,7 +582,11 @@ impl CommandList12 {
         let mut out: *mut c_void = std::ptr::null_mut();
         // SAFETY: `list` is a live COM object; `QueryInterface` addrefs `out` on `S_OK`.
         let hr = unsafe { list.query(&IID_ID3D12_GRAPHICS_COMMAND_LIST12, &mut out) };
-        if hr.is_ok() && !out.is_null() { Some(Self { ptr: out }) } else { None }
+        if hr.is_ok() && !out.is_null() {
+            Some(Self { ptr: out })
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -612,15 +635,15 @@ impl CommandList12 {
     /// contain at most one descriptor per unique destination `ID3D12Resource`
     /// (passing multiple subresources of the same texture in one batch corrupts
     /// earlier subresources silently on `621.47`).
-    pub(crate) unsafe fn copy_texture_regions(&self, descs: &[D3D12_TEXTURE_COPY_DESC]) {
-        if descs.is_empty() {
+    pub(crate) unsafe fn copy_texture_regions(&self, regions: &[D3D12_TEXTURE_COPY_DESC]) {
+        if regions.is_empty() {
             return;
         }
         unsafe {
-            (self.vtbl().CopyTextureRegions)(self.ptr, descs.len() as u32, descs.as_ptr());
+            (self.vtbl().CopyTextureRegions)(self.ptr, regions.len() as u32, regions.as_ptr());
         }
         STATS[2].fetch_add(1, Ordering::Relaxed);
-        STATS[3].fetch_add(descs.len() as u64, Ordering::Relaxed);
+        STATS[3].fetch_add(regions.len() as u64, Ordering::Relaxed);
     }
 
     /// Dispatches a batch of independent whole-resource copies in one native
@@ -703,7 +726,11 @@ impl BufferCopyBatch {
                     &self.sizes,
                 );
             }
-            self.clear();
+            self.dsts.clear();
+            self.dst_offsets.clear();
+            self.srcs.clear();
+            self.src_offsets.clear();
+            self.sizes.clear();
         }
     }
 }
@@ -793,7 +820,10 @@ mod tests {
         assert_eq!(size_of::<D3D12_FEATURE_DATA_FENCE_BARRIERS>(), 16);
         assert_eq!(size_of::<D3D12_FEATURE_DATA_ASYNC_COMMANDS>(), 4);
         assert_eq!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS22>(), 16);
-        assert_eq!(size_of::<D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS>(), 12);
+        assert_eq!(
+            size_of::<D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS>(),
+            12
+        );
         assert_eq!(size_of::<D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL>(), 8);
         assert_eq!(size_of::<D3D12_CLEAR_DATA>(), 16);
 
@@ -804,7 +834,10 @@ mod tests {
         assert_eq!(offset_of!(D3D12_TEXTURE_TEXTURE_COPY_DESC, source), 16);
 
         assert_eq!(size_of::<D3D12_BUFFER_TEXTURE_COPY_DESC>(), 56);
-        assert_eq!(offset_of!(D3D12_BUFFER_TEXTURE_COPY_DESC, placed_footprint), 24);
+        assert_eq!(
+            offset_of!(D3D12_BUFFER_TEXTURE_COPY_DESC, placed_footprint),
+            24
+        );
 
         assert_eq!(size_of::<D3D12_TEXTURE_COPY_DESC>(), 72);
         assert_eq!(align_of::<D3D12_TEXTURE_COPY_DESC>(), 8);
@@ -819,11 +852,13 @@ mod tests {
         // Verify vtable extension sizes: CL11 adds 2 slots over CL10; CL12 adds 10 slots over CL11.
         let ptr = size_of::<*const c_void>();
         assert_eq!(
-            size_of::<ID3D12GraphicsCommandList11_Vtbl>() - size_of::<ID3D12GraphicsCommandList10_Vtbl>(),
+            size_of::<ID3D12GraphicsCommandList11_Vtbl>()
+                - size_of::<ID3D12GraphicsCommandList10_Vtbl>(),
             2 * ptr
         );
         assert_eq!(
-            size_of::<ID3D12GraphicsCommandList12_Vtbl>() - size_of::<ID3D12GraphicsCommandList11_Vtbl>(),
+            size_of::<ID3D12GraphicsCommandList12_Vtbl>()
+                - size_of::<ID3D12GraphicsCommandList11_Vtbl>(),
             10 * ptr
         );
     }

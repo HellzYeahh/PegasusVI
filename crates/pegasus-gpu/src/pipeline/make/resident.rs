@@ -1,0 +1,209 @@
+//! Which built pipelines stay alive, and the Windows commit guard on that.
+//!
+//! By default a graphics pipeline built before any draw needed it is only
+//! wanted for its blob on disk and is dropped right after. Kept alive,
+//! every one of ~95,000 held its own copy of driver code and SPIR-V (11.7 GB
+//! resident in one run) for the few thousand a session draws with. Kept:
+//! compute pipelines (the title creates them all before its world), quad
+//! mask variants, pipelines earlier runs drew with (`drawn-pipelines.txt`),
+//! and everything when `PEGASUS_KEEP_GRAPHICS_PIPELINES=1` asks for it.
+//! Retention of drawn pipelines and quad variants pauses for the rest of
+//! the run once the system's commit headroom drops under 4 GiB, so PCs
+//! with 16-32 GiB cannot run out of commit.
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Commit headroom under which startup warns when everything is kept: the
+/// resident run reached about 65 GiB of private commit.
+const STARTUP_WARNING: u64 = 64 << 30;
+/// Headroom under which a running resident session warns.
+const RUNNING_WARNING: u64 = 8 << 30;
+/// Headroom under which drawn-pipeline and quad-variant retention pauses.
+pub(super) const DRAWN_FLOOR: u64 = 4 << 30;
+/// Kept pipelines between two looks at the commit headroom.
+pub(super) const LOOK_EVERY: u64 = 64;
+const LOOK_PERIOD: Duration = Duration::from_secs(30);
+
+static KEEP_ALL: OnceLock<bool> = OnceLock::new();
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static PAUSE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Sets, once and before any pipeline is built, whether every graphics
+/// pipeline stays resident.
+pub fn keep_pso_resident(keep_all: bool) {
+    if KEEP_ALL.set(keep_all).is_err() {
+        return;
+    }
+    tracing::info!(
+        keep_graphics_pipelines = keep_all,
+        "pipelines: graphics residency chosen"
+    );
+    if !keep_all {
+        return;
+    }
+    match Commit::read() {
+        Some(commit) => commit.say(STARTUP_WARNING, "startup"),
+        None => tracing::warn!("resident graphics pipelines: the system commit could not be read"),
+    }
+}
+
+pub(super) fn keep_all_graphics() -> bool {
+    KEEP_ALL.get() == Some(&true)
+}
+
+/// The system's committed bytes and its commit limit.
+pub(super) struct Commit {
+    pub(super) committed: u64,
+    pub(super) ceiling: u64,
+}
+
+impl Commit {
+    fn read() -> Option<Commit> {
+        use windows_sys::Win32::System::ProcessStatus as status;
+        let bytes = size_of::<status::PERFORMANCE_INFORMATION>() as u32;
+        let mut perf = status::PERFORMANCE_INFORMATION {
+            cb: bytes,
+            ..Default::default()
+        };
+        // SAFETY: `perf` is writable and `bytes` is its size.
+        let ok = unsafe { status::K32GetPerformanceInfo(&mut perf, bytes) } != 0;
+        if !ok || perf.PageSize == 0 || perf.CommitLimit == 0 {
+            return None;
+        }
+        let page = perf.PageSize as u64;
+        Some(Commit {
+            committed: (perf.CommitTotal as u64).saturating_mul(page),
+            ceiling: (perf.CommitLimit as u64).saturating_mul(page),
+        })
+    }
+
+    pub(super) fn spare(&self) -> u64 {
+        self.ceiling.saturating_sub(self.committed)
+    }
+
+    fn say(&self, warn_under: u64, phase: &str) {
+        let (used_mib, limit_mib, spare_mib) =
+            (self.committed >> 20, self.ceiling >> 20, self.spare() >> 20);
+        if self.spare() >= warn_under {
+            tracing::info!(
+                phase,
+                used_mib,
+                limit_mib,
+                spare_mib,
+                "resident graphics pipelines: system commit"
+            );
+            return;
+        }
+        tracing::warn!(
+            phase,
+            used_mib,
+            limit_mib,
+            spare_mib,
+            warn_under_mib = warn_under >> 20,
+            "resident graphics pipelines: little commit headroom left; close other programs, check the page file, \
+             or turn retention off and restart"
+        );
+    }
+}
+
+/// Whether `spare` commit bytes are under the retention floor.
+pub(super) fn under_floor(spare: u64) -> bool {
+    spare < DRAWN_FLOOR
+}
+
+/// Looks at the commit headroom and pauses retention for good when it is
+/// under the floor.
+pub(super) fn recheck() {
+    if PAUSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(commit) = Commit::read() else { return };
+    if !under_floor(commit.spare()) {
+        return;
+    }
+    PAUSED.store(true, Ordering::Relaxed);
+    if !PAUSE_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            used_mib = commit.committed >> 20,
+            limit_mib = commit.ceiling >> 20,
+            spare_mib = commit.spare() >> 20,
+            floor_mib = DRAWN_FLOOR >> 20,
+            "pipelines: commit headroom under 4 GiB; drawn pipelines and quad mask variants are no longer kept"
+        );
+    }
+}
+
+pub(super) fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+/// Drawn-pipeline retention: asked for (default on) and not a preload run.
+pub(super) fn drawn_retention() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_KEEP_DRAWN_PIPELINES").ok();
+        !super::settings::preload_run() && super::settings::drawn_retention_wanted(raw.as_deref())
+    })
+}
+
+/// Whether a quad mask variant stays resident: a variant, while retention
+/// is not paused.
+pub(super) fn keeps_variant(is_variant: bool, paused: bool) -> bool {
+    is_variant && !paused
+}
+
+/// Whether the pipeline with `key` was drawn with in an earlier run and is
+/// to be kept.
+pub(super) fn keeps_drawn(pipeline_key: &str) -> bool {
+    static DRAWN_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    if !drawn_retention() || paused() {
+        return false;
+    }
+    let keys = DRAWN_KEYS.get_or_init(|| {
+            recheck();
+            let earlier = super::super::created::drawn();
+            tracing::info!(
+                count = earlier.len(),
+                "pipelines: those drawn with in earlier runs stay resident (PEGASUS_KEEP_DRAWN_PIPELINES=0 turns it off)"
+            );
+            earlier
+        });
+    keys.contains(pipeline_key)
+}
+
+/// The progress thread's periodic look at the commit headroom.
+pub(super) struct Watch {
+    looked: Instant,
+    warned: bool,
+}
+
+impl Watch {
+    pub(super) fn start() -> Self {
+        Watch {
+            looked: Instant::now(),
+            warned: false,
+        }
+    }
+
+    pub(super) fn tick(&mut self) {
+        let keep_all = keep_all_graphics();
+        if !(keep_all || drawn_retention()) || self.looked.elapsed() < LOOK_PERIOD {
+            return;
+        }
+        self.looked = Instant::now();
+        let Some(commit) = Commit::read() else { return };
+        if keep_all {
+            let low = commit.spare() < RUNNING_WARNING;
+            if low && !self.warned {
+                commit.say(RUNNING_WARNING, "running");
+            }
+            self.warned = low;
+        }
+        if drawn_retention() && under_floor(commit.spare()) {
+            recheck();
+        }
+    }
+}
