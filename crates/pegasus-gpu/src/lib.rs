@@ -61,6 +61,7 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+pub mod low_vram;
 mod made;
 mod memory;
 /// Mip levels streamed onto the card and reached through handles, instead of living in title memory.
@@ -76,6 +77,8 @@ pub mod pager;
 mod passes;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
+mod pegasus_async;
+mod pegasus_coalesce;
 mod pegasus_record;
 mod pegasus_submit;
 mod perf_flags;
@@ -93,6 +96,7 @@ mod queues;
 pub mod reflex;
 pub mod regions;
 mod residency;
+pub mod resident;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

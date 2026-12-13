@@ -1,4 +1,4 @@
-//! PegasusVI 2.0 DXIL lowering primitives (`pegasus_lower`).
+//! Clean-room PegasusVI 2.0 DXIL lowering primitives (`pegasus_lower`).
 //!
 //! Original PegasusVI lowering helpers for:
 //! 1. **Bit-exact 2-op FMA `Unorm`/`Snorm` vertex fetch decoding** (`w = 1..=16`):
@@ -227,11 +227,21 @@ pub(crate) fn emit_raw_load_dwords(
 #[cfg(test)]
 mod tests {
     use super::EXACT_NORM_RECIP;
-    use crate::emit::lower::resolve_host_float_bits_with_caps;
+    use crate::emit::lower::{HOST_FLOAT_DEFAULT, resolve_host_float_bits_with_caps};
+
+    #[test]
+    fn host_float_default_keeps_dynamic_legacy_mul_sound() {
+        assert_eq!(HOST_FLOAT_DEFAULT, 0x3F7);
+        assert_eq!(
+            HOST_FLOAT_DEFAULT & 0x08,
+            0,
+            "bit 0x08 (unsound dynamic legacy_mul -> FMul) must remain disabled by default"
+        );
+    }
 
     #[test]
     fn host_float_caps_gate_native_16bit_and_non_nvidia_cleanly() {
-        // Non-NVIDIA (AMD/Intel) always gets 0 (clean baseline DXIL, for safety).
+        // Non-NVIDIA (AMD/Intel) always gets 0 (clean baseline DXIL, Issue #1 safety).
         assert_eq!(resolve_host_float_bits_with_caps(0x3FF, false, true), 0);
         assert_eq!(resolve_host_float_bits_with_caps(0x3FF, false, false), 0);
         // NVIDIA without SM 6.2 native 16-bit support strips bits 0x40 and 0x200 cleanly.

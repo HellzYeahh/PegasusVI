@@ -8,7 +8,7 @@
 //! - [`upscaling`]: FidelityFX/DLSS/FSR upscaler selection, render scale, reset hooks,
 //!   and viewport camera extraction for frame generation.
 //! - [`platform`]: UI resolution pool sizing, audio mix lock fix, settings manager,
-//!   and RAGE AVX-512 SIMD replacements.
+//!   and Pass 4 RAGE Zen 4 AVX-512 SIMD replacements.
 //! - [`diag`]: diagnostics-only mip streaming and speech instrumentation.
 
 #[cfg(feature = "diagnostics")]

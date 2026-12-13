@@ -170,6 +170,7 @@ pub(super) extern "system" fn barrier(this: This, count: u32, given: *const Barr
         return 0;
     }
     host.barrier_recorded();
+    host.mark_non_pure_barrier();
     #[cfg(feature = "diagnostics")]
     crate::barriers::other_barrier(host);
     // SAFETY: the same layout (asserted above); the resource pointers are

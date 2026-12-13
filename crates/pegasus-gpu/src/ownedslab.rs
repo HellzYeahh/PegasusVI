@@ -79,12 +79,12 @@ fn bump_fit(cursor: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 #[inline]
-fn within_slab_budget(live: u64, kept: u64, incoming: u64) -> bool {
+fn within_slab_budget(live: u64, kept: u64, incoming: u64, headroom: u64) -> bool {
     let projected_kept = kept.saturating_add(SLAB_BYTES);
     let cap = live
         .saturating_add(incoming)
         .saturating_mul(2)
-        .saturating_add(HEADROOM_BYTES);
+        .saturating_add(headroom);
     projected_kept <= cap
 }
 
@@ -134,7 +134,12 @@ impl<H: Clone> SlabAllocator<H> {
         self.active = None;
         let cur_live = self.budget.live_bytes.load(Ordering::Relaxed);
         let cur_kept = self.budget.kept_slab_bytes.load(Ordering::Relaxed);
-        if !within_slab_budget(cur_live, cur_kept, aligned) {
+        let headroom = if crate::resident::is_active() {
+            crate::resident::owned_slab_headroom()
+        } else {
+            HEADROOM_BYTES
+        };
+        if !within_slab_budget(cur_live, cur_kept, aligned, headroom) {
             return None;
         }
 

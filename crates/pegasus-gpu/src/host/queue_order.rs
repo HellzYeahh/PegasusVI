@@ -186,6 +186,9 @@ impl Host {
         }
         let (value, why) = furthest(title, all_sent, sends, shared, unseen.map(|(at, _)| at));
         let put = self.order(COMPUTE, value, why);
+        if crate::pegasus_async::is_active() {
+            crate::pegasus_async::direct_wait_pending(&self.queues[COMPUTE], COMPUTE);
+        }
         if let Some((_, textures)) = unseen
             && textures != [0; 2]
         {
@@ -238,6 +241,9 @@ impl Host {
         } else {
             self.behind_copies(MAIN);
             self.graphics_send(q::SEND_TILES, |_| false);
+            if crate::pegasus_async::is_active() {
+                crate::pegasus_async::direct_wait_pending(&self.queues[MAIN], MAIN);
+            }
         }
         crate::submitzones::host(|| put(&self.queues[MAIN]));
     }

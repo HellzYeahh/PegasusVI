@@ -4,8 +4,8 @@ HLSL of our own for title programs whose translation is the wrong shape: written
 the translation (below, "From a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
 container in place of the translator's code for that program. The layer finds that folder from its executable's
-place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
-names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
+place (or `shader-replace` beside it, a distribution's), and `PEGASUS_SHADER_REPLACE=<folder, as a Windows path>`
+names another. The mechanism, the folder's lookup and what it checks: `crates/pegasus-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
@@ -38,9 +38,9 @@ s0..s-1 space0
 ```
 
 To see it before writing anything, put the translator's own output for the program in a folder of its own under the
-replacement's name (it is saved by `LARP_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
+replacement's name (it is saved by `PEGASUS_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
 program's console container offline
-with that folder named: `LARP_SHADER_REPLACE=<folder> larp translate <hash>.<stage>.cdxil
+with that folder named: `PEGASUS_SHADER_REPLACE=<folder> pegasus translate <hash>.<stage>.cdxil
 --pipelines --list`. The translated program's DXIL, disassembled, shows how it
 reads each binding.
 
@@ -67,7 +67,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
 
-A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,
+A dword not in the list is not filled. Constant numbers: `pegasus_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
 
 ### Descriptors: the heaps, directly indexed
@@ -152,7 +152,7 @@ samplers from the console's sampler words. One the translation uses for comparis
 
 A host ray query traces `t<248+k> space1` (`k` 0 to 3), a root SRV the host binds at each dispatch to the host
 top level of one of the title's structure views (`crate::rt`; a view with no host structure gets an empty top
-level, a miss). The translation declares it only for a program listed in `crates/larp-shader/src/emit/sites.rs`
+level, a miss). The translation declares it only for a program listed in `crates/pegasus-shader/src/emit/sites.rs`
 (`TABLE`) whose substitution of the walk succeeded. For any other program
 the replacement declares it, in `<hash>.<stage>.views` beside its source (copied beside the container by
 the build): one line per structure view,
@@ -199,7 +199,7 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
 ### The hit triangle's positions
 
 The host keeps, per host bottom level, a copy of its
-triangles' positions, and per host top level an instance array (`crates/larp-gpu/src/rt.rs`, `Range`).
+triangles' positions, and per host top level an instance array (`crates/pegasus-gpu/src/rt.rs`, `Range`).
 A view declared with `positions` adds to the interface:
 
 - `u<248+k> space1`, the instance array of the top level bound at `t<248+k>`: dword i, for `InstanceIndex` i, is the
@@ -257,7 +257,7 @@ A program with a spilled user-data table is refused.
 
 Some files here are the translation itself turned into HLSL (dxil-spirv, SPIRV-Cross) with its bindings restored:
 `<hash>.compute.hlsl` and `<hash>.compute.views` for a program whose query sites the translator substitutes by
-host ray queries (an entry in `crates/larp-shader/src/emit/sites/table.rs`). Such a file reads the user data as
+host ray queries (an entry in `crates/pegasus-shader/src/emit/sites/table.rs`). Such a file reads the user data as
 the translation without the entry numbers it, so it is for a build whose table no longer has the entry. The heap's clamps and the heap view's slot are parameterized through `#include "view_heap_layout.hlsli"`
 (`NULL_SLOT`, `TITLE_LIMIT`, `HEAP_VIEW_SLOT` derived from `PEGASUS_VIEW_HEAP_SIZE`, defaulting to
 `1000000u`; never hardcode `999999u`, `606783u`, or `606782u`). Its header comment is the

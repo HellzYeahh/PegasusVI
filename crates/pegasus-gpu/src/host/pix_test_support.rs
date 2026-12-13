@@ -244,6 +244,8 @@ pub(crate) fn mock_host_list() -> (HostList, FakeListJournal) {
         )
     };
     let host_list = HostList::assemble(list, list7, false, None);
+    // Fake lists start open for recording even without an allocator lease.
+    host_list.coalesce.mark_opened();
     (
         host_list,
         FakeListJournal {
@@ -320,5 +322,42 @@ mod tests {
         assert!(!fake.skippable_after_steps());
         crate::query::reset(&fake);
         assert!(fake.skippable_after_steps());
+    }
+
+    #[test]
+    fn recycled_list_can_become_pure_barrier_only_after_prior_texture_uses() {
+        let (mut fake, _log) = mock_host_list();
+        fake.mark_for_title();
+        // Simulate a prior frame where this pooled list had texture uses and pipelines.
+        fake.use_changes
+            .fetch_add(7, std::sync::atomic::Ordering::Relaxed);
+        fake.mark_non_pure_barrier();
+        fake.used_pipeline("opaque");
+        assert!(!fake.is_pure_barrier_only());
+
+        // After recycling via `forget_recording`, monotonic `use_changes` stays > 0,
+        // yet a fresh pure-barrier recording must still classify as `is_pure_barrier_only`.
+        fake.forget_recording();
+        fake.coalesce.mark_opened();
+        assert!(fake.is_gpu_empty());
+
+        let g = crate::barriers::test_global_barrier([0x200, 0x200], [0x0, 0x0]);
+        fake.barrier_recorded();
+        fake.capture_coalesce_barriers(&[g], &[]);
+        assert!(!fake.is_gpu_empty());
+        assert!(fake.is_pure_barrier_only());
+
+        // Recording a non-pure-barrier GPU command (such as inline RT copy)
+        // after an enhanced barrier must disqualify the list from pure-barrier folding.
+        fake.mark_non_pure_barrier();
+        assert!(!fake.is_pure_barrier_only());
+        assert!(!fake.is_gpu_empty());
+
+        // A list carrying a pipeline (e.g. host RT builds) without barriers must
+        // never classify as `is_gpu_empty`.
+        fake.forget_recording();
+        fake.coalesce.mark_opened();
+        fake.used_pipeline("[layer: host ray-tracing builds]");
+        assert!(!fake.is_gpu_empty());
     }
 }

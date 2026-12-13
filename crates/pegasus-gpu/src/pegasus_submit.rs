@@ -1,11 +1,11 @@
-//! PegasusVI Async FIFO Host Submission Pipeline.
+//! Clean-room PegasusVI Async FIFO Host Submission Pipeline.
 //!
 //! Offloads `ID3D12CommandQueue::Wait` / `ExecuteCommandLists` / `Signal` /
 //! COM list release for prepared late graphics submissions onto a single
 //! dedicated, event/condvar-parked worker thread (`pegasus-submit`), keeping
 //! RAGE's submit thread free to prepare subsequent submissions, signal fences,
 //! and reach `Present` without blocking on `nvwgf2umx.dll` / `D3D12Core.dll`
-//! kernel submission latency (`5.5–6.9 ms/frame` measured).
+//! kernel submission latency (`5.5–6.9 ms/frame` measured in Pass 6 Stage 1).
 //!
 //! # Ordering & Multi-Hardware Invariants
 //! 1. **Single-owner D3D12 queue serialization:** `ID3D12CommandQueue` requires
@@ -39,8 +39,8 @@ pub(crate) const MAX_QUEUED_PACKETS: usize = 16;
 pub(crate) struct SubmitPacket {
     pub(crate) queue: usize,
     pub(crate) lists: Vec<Option<ID3D12CommandList>>,
-    pub(crate) ends: Vec<usize>,
-    pub(crate) marks: Vec<u64>,
+    pub(crate) deferred_closes: Vec<crate::pegasus_coalesce::DeferredClose>,
+    pub(crate) ops: Vec<crate::pegasus_async::SubmitOp>,
     pub(crate) final_fence: u64,
     pub(crate) copy_wait: Option<u64>,
     pub(crate) deferred_sends: bool,

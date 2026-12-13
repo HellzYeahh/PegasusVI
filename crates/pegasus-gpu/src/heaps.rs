@@ -204,19 +204,30 @@ impl KindArena {
         }
     }
 
-    fn release_slice(&mut self, slot_idx: usize, offset: u64, len: u64) -> Option<BackingHeap> {
+    fn release_slice(
+        &mut self,
+        slot_idx: usize,
+        offset: u64,
+        len: u64,
+        max_empty_spares: usize,
+    ) -> Option<BackingHeap> {
         let backing = self.heaps_by_slot.get_mut(slot_idx)?.as_mut()?;
         backing.extents.release_coalesced(offset, len);
         if !backing.extents.is_completely_empty() {
             return None;
         }
-        let has_spare_empty = self.heaps_by_slot.iter().enumerate().any(|(idx, entry)| {
-            idx != slot_idx
-                && entry
-                    .as_ref()
-                    .is_some_and(|other| other.extents.is_completely_empty())
-        });
-        if has_spare_empty {
+        let empty_others = self
+            .heaps_by_slot
+            .iter()
+            .enumerate()
+            .filter(|&(idx, entry)| {
+                idx != slot_idx
+                    && entry
+                        .as_ref()
+                        .is_some_and(|other| other.extents.is_completely_empty())
+            })
+            .count();
+        if empty_others >= max_empty_spares {
             self.heaps_by_slot[slot_idx].take()
         } else {
             None
@@ -316,12 +327,50 @@ fn checkout_slice(
 }
 
 fn return_slice(heap_kind: HeapKind, slot_idx: usize, offset: u64, len: u64, count_buffer: bool) {
-    let evicted = lock_arenas()[heap_kind as usize].release_slice(slot_idx, offset, len);
+    let max_empty_spares = if heap_kind == HeapKind::CardMemory {
+        if crate::low_vram::is_active() {
+            crate::low_vram::card_spare_heaps()
+        } else {
+            crate::resident::card_spare_heaps()
+        }
+    } else {
+        1
+    };
+    let evicted =
+        lock_arenas()[heap_kind as usize].release_slice(slot_idx, offset, len, max_empty_spares);
     if count_buffer {
         STATS.buffers_returned.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(heap_to_drop) = evicted {
         hostmem::heap_of_pieces_gone(heap_kind.memory_place(), BACKING_HEAP_BYTES);
+        STATS.heaps_released.fetch_add(1, Ordering::Relaxed);
+        drop(heap_to_drop);
+    }
+}
+
+/// Releases completely-empty `CardMemory` backing heaps beyond `keep_empty` outside the arena lock.
+pub(crate) fn trim_card_spares(keep_empty: usize) {
+    let evicted: Vec<BackingHeap> = {
+        let mut arenas = lock_arenas();
+        let arena = &mut arenas[HeapKind::CardMemory as usize];
+        let mut kept = 0usize;
+        let mut drop_list = Vec::new();
+        for slot in &mut arena.heaps_by_slot {
+            if slot
+                .as_ref()
+                .is_some_and(|b| b.extents.is_completely_empty())
+            {
+                if kept < keep_empty {
+                    kept += 1;
+                } else if let Some(heap) = slot.take() {
+                    drop_list.push(heap);
+                }
+            }
+        }
+        drop_list
+    };
+    for heap_to_drop in evicted {
+        hostmem::heap_of_pieces_gone(HeapKind::CardMemory.memory_place(), BACKING_HEAP_BYTES);
         STATS.heaps_released.fetch_add(1, Ordering::Relaxed);
         drop(heap_to_drop);
     }

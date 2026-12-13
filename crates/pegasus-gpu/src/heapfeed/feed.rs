@@ -84,6 +84,7 @@ pub(super) struct Fill {
     from: usize,
     into: *mut u8,
     bytes: usize,
+    is_bar: bool,
 }
 
 /// Everything the feed holds, behind [`FEED`].
@@ -167,6 +168,7 @@ impl FeedState {
             offset,
             cpu_ptr: data,
             arena_index: arena,
+            is_bar,
         } = self.staged.cut_raw_from(bytes as u64, made_ahead)?;
         let card_at = (from - base) as u64;
         #[cfg(feature = "diagnostics")]
@@ -178,6 +180,9 @@ impl FeedState {
             // SAFETY: `data` is `bytes` bytes of mapped upload memory, apart
             // from the model.
             unsafe { std::ptr::copy_nonoverlapping(mirror.as_ptr(), data, bytes) };
+            if is_bar {
+                crate::bar_memory::flush_wc();
+            }
             self.enqueue(own_buffer, offset, arena, card_at, bytes as u64);
             return Ok(None);
         }
@@ -186,6 +191,7 @@ impl FeedState {
             from,
             into: data,
             bytes,
+            is_bar,
         }))
     }
 }
@@ -222,7 +228,14 @@ pub(super) fn take(from: usize, into: *mut u8, bytes: usize) {
 impl Fill {
     #[inline]
     fn carry_out(self) {
-        take(self.from, self.into, self.bytes);
+        if self.is_bar {
+            if !crate::bar_memory::copy_title_to_bar(self.from as *const u8, self.into, self.bytes)
+            {
+                faulted(1);
+            }
+        } else {
+            take(self.from, self.into, self.bytes);
+        }
     }
 }
 
@@ -449,6 +462,23 @@ impl Announcement {
 /// the lock taken again and the card's own ranges as they are then. Each
 /// piece's upload memory is reserved and its copy queued in one hold of the
 /// lock, so of two copies of the same bytes the later holds later bytes.
+/// True when a direct ReBAR BAR write for `kind` hands off data across CPU cores
+/// or frames and therefore must drain the writing core's x86-64 WC fill buffers.
+#[inline]
+pub(super) const fn direct_bar_needs_wc_flush(kind: FeedEvent) -> bool {
+    matches!(
+        kind,
+        FeedEvent::HeapWriteBack
+            | FeedEvent::FrameFlip
+            | FeedEvent::TransientGivenBack
+            | FeedEvent::TransientKept
+            | FeedEvent::TransientHeld
+            | FeedEvent::MaterialConstants
+            | FeedEvent::Records
+            | FeedEvent::ViewInstances
+    )
+}
+
 pub fn written(at: usize, bytes: usize, kind: FeedEvent) {
     if bytes == 0 || !on() {
         return;
@@ -456,14 +486,10 @@ pub fn written(at: usize, bytes: usize, kind: FeedEvent) {
     let direct = crate::bar_memory::direct_feed();
     if direct.is_active() {
         let outcome = direct.write_range(at, bytes);
-        // Where the bytes change hands between threads or frames, the
-        // write-combining buffers of this core are drained now; the list
-        // close and the host's execute cover the other paths.
-        let handoff = matches!(
-            kind,
-            FeedEvent::FrameFlip | FeedEvent::ViewInstances | FeedEvent::TransientHeld
-        );
-        if outcome.written_bytes > 0 && handoff {
+        // Drain this core's x86-64 write-combining fill buffers on every
+        // cross-thread handoff into ReBAR BAR memory (`_mm_sfence()` only drains
+        // the calling core's WC buffers, never the submitting thread's).
+        if outcome.written_bytes > 0 && direct_bar_needs_wc_flush(kind) {
             crate::bar_memory::flush_wc();
         }
         if outcome.faulted > 0 {
@@ -602,5 +628,31 @@ pub(crate) fn trim_uploads(completed: u64, now_ms: u64) {
             arenas = count,
             "fed graphics heap: released idle upload arenas"
         );
+    }
+}
+
+#[cfg(test)]
+mod wc_flush_tests {
+    use super::direct_bar_needs_wc_flush;
+    use crate::heapfeed::FeedEvent;
+
+    #[test]
+    fn direct_bar_flushes_wc_on_all_cross_thread_title_handoffs() {
+        for kind in [
+            FeedEvent::HeapWriteBack,
+            FeedEvent::FrameFlip,
+            FeedEvent::TransientGivenBack,
+            FeedEvent::TransientKept,
+            FeedEvent::TransientHeld,
+            FeedEvent::MaterialConstants,
+            FeedEvent::Records,
+            FeedEvent::ViewInstances,
+        ] {
+            assert!(
+                direct_bar_needs_wc_flush(kind),
+                "{kind:?} writes cross-thread GPU data and must drain WC fill buffers"
+            );
+        }
+        assert!(!direct_bar_needs_wc_flush(FeedEvent::LayerWrite));
     }
 }

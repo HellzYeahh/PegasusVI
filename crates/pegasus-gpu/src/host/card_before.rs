@@ -103,6 +103,7 @@ impl Host {
         flown: bool,
         host_queue: usize,
         mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>,
+        mut pre_wait_rt: Option<&mut Option<u64>>,
     ) -> (Option<CardPlan>, Option<MutexGuard<'static, u64>>) {
         let _zone = pegasus_tracy::zone!("card_before: copies in the card's memory up");
         let carded: Vec<Declared> = back
@@ -154,6 +155,31 @@ impl Host {
         // front of the submission, `submit` does that before its call.
         if !between.is_empty() && pre_lists.is_none() {
             self.behind_copies(MAIN);
+        }
+        if sending && crate::pegasus_async::is_active() {
+            let mut written: Vec<usize> = Vec::with_capacity(changed.len() + between.len());
+            for (copy, _) in &changed {
+                let raw = copy.buffer.as_raw() as usize;
+                if !written.contains(&raw) {
+                    written.push(raw);
+                }
+            }
+            for step in &between {
+                let raw = step.dst.buffer.as_raw() as usize;
+                if !written.contains(&raw) {
+                    written.push(raw);
+                }
+            }
+            if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&written) {
+                if pre_lists.is_some()
+                    && let Some(slot) = pre_wait_rt.as_deref_mut()
+                {
+                    *slot = Some(slot.map_or(hazard, |cur| cur.max(hazard)));
+                } else {
+                    crate::pegasus_submit::drain();
+                    crate::pegasus_async::direct_wait(&self.queues[MAIN], MAIN, hazard);
+                }
+            }
         }
         let mut borrowed: Vec<(bool, Prelude)> = Vec::new();
         let mut riding = false;

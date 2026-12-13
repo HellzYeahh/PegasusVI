@@ -1,0 +1,688 @@
+//! Clean-room PegasusVI High-VRAM Resident Mode policy and dynamic pressure controller.
+//!
+//! Designed for GPUs with `>= 20 GiB` dedicated VRAM and effective DXGI budget
+//! (e.g., RTX 5090 32 GB, RTX 4090/3090 24 GB, RX 7900 XTX 24 GB). Defaults to
+//! OFF (`false`) for universal out-of-the-box safety on all PC hardware and
+//! strictly refuses activation on adapters below `20 GiB` even when requested
+//! via `settings.ini` or `PEGASUS_HIGH_VRAM_RESIDENT=1`.
+//!
+//! When active, this module coordinates:
+//! - Dynamic VRAM pressure thresholds (`Budget - 2.5 GiB` soft ceiling,
+//!   `Budget - 2.0 GiB` WDDM residency-priority downgrade, `Budget - 1.5 GiB`
+//!   emergency eviction/back-off) with hysteresis on recovery.
+//! - Expanded kept-mip cache, shadow card copies, BAR-mapped windows, sparse
+//!   tile retention, warm backing heaps, and write-only ReBAR `GPU_UPLOAD`
+//!   staging arenas (strictly CPU-write-only + boundary `flush_wc()`).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// Minimum physical adapter `DedicatedVideoMemory` required (`20 GiB`).
+pub const MIN_DEDICATED_BYTES: u64 = 20 * GIB;
+/// Minimum effective DXGI local VRAM budget required (`20 GiB`).
+pub const MIN_BUDGET_BYTES: u64 = 20 * GIB;
+
+/// Safety headroom kept below the DXGI budget during normal Resident operation (`2.5 GiB`).
+pub const SOFT_HEADROOM_BYTES: u64 = 2560 * MIB;
+/// Headroom below which Resident-elevated texture heaps downgrade back to WDDM `NORMAL` (`2.0 GiB`).
+pub const DOWNGRADE_HEADROOM_BYTES: u64 = 2048 * MIB;
+/// Headroom below which emergency eviction and aggressive cache trimming trigger (`1.5 GiB`).
+pub const EMERGENCY_HEADROOM_BYTES: u64 = 1536 * MIB;
+
+/// Minimum and maximum dynamic kept-mip texture cache ceiling in Resident Mode.
+const RESIDENT_KEPT_MIN_BYTES: u64 = 2 * GIB;
+const RESIDENT_KEPT_MAX_BYTES: u64 = 12 * GIB;
+
+/// Minimum free physical system RAM required before extending host-side idle windows.
+const PLENTIFUL_RAM_BYTES: u64 = 6 * GIB;
+
+/// Live VRAM pressure tier derived from DXGI `QueryVideoMemoryInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Pressure {
+    /// `in_use <= Budget - 2.5 GiB`: full Resident Mode caches, `HIGH` priority, BAR uploads.
+    Normal = 0,
+    /// `Budget - 2.5 GiB < in_use <= Budget - 2.0 GiB`: stop optional growth, hold priorities.
+    SoftCapped = 1,
+    /// `Budget - 2.0 GiB < in_use <= Budget - 1.5 GiB`: downgrade Resident priorities to `NORMAL`.
+    PriorityDowngrade = 2,
+    /// `in_use > Budget - 1.5 GiB`: emergency eviction and aggressive pool trimming.
+    EmergencyEvict = 3,
+}
+
+impl Pressure {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Normal,
+            1 => Self::SoftCapped,
+            2 => Self::PriorityDowngrade,
+            _ => Self::EmergencyEvict,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::SoftCapped => "soft-capped",
+            Self::PriorityDowngrade => "priority-downgrade",
+            Self::EmergencyEvict => "emergency-evict",
+        }
+    }
+}
+
+/// Pure eligibility predicate: requires both physical dedicated VRAM and effective
+/// DXGI local budget to be at least `20 GiB`.
+#[inline]
+pub const fn hardware_eligible(dedicated_bytes: u64, effective_budget_bytes: u64) -> bool {
+    dedicated_bytes >= MIN_DEDICATED_BYTES && effective_budget_bytes >= MIN_BUDGET_BYTES
+}
+
+/// Soft Resident VRAM ceiling (`Budget - 2.5 GiB`).
+#[inline]
+pub const fn soft_ceiling(budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_sub(SOFT_HEADROOM_BYTES)
+}
+
+/// Threshold above which Resident-elevated heaps downgrade from `HIGH` to `NORMAL` (`Budget - 2.0 GiB`).
+#[inline]
+pub const fn priority_downgrade_limit(budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_sub(DOWNGRADE_HEADROOM_BYTES)
+}
+
+/// Threshold above which emergency eviction triggers (`Budget - 1.5 GiB`).
+#[inline]
+pub const fn emergency_evict_limit(budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_sub(EMERGENCY_HEADROOM_BYTES)
+}
+
+/// Classifies live VRAM consumption against the dynamic Resident headroom ceilings.
+#[inline]
+pub const fn classify_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pressure {
+    if in_use_bytes > emergency_evict_limit(budget_bytes) {
+        Pressure::EmergencyEvict
+    } else if in_use_bytes > priority_downgrade_limit(budget_bytes) {
+        Pressure::PriorityDowngrade
+    } else if in_use_bytes > soft_ceiling(budget_bytes) {
+        Pressure::SoftCapped
+    } else {
+        Pressure::Normal
+    }
+}
+
+/// Dynamic kept-mip cache ceiling under Resident Mode, honoring any explicit
+/// `PEGASUS_KEPT_MIPS_MB` override.
+#[inline]
+pub const fn kept_mip_ceiling(soft_ceiling_bytes: u64, explicit_cap: Option<u64>) -> u64 {
+    match explicit_cap {
+        Some(bytes) => bytes,
+        None => {
+            let half = soft_ceiling_bytes / 2;
+            if half < RESIDENT_KEPT_MIN_BYTES {
+                RESIDENT_KEPT_MIN_BYTES
+            } else if half > RESIDENT_KEPT_MAX_BYTES {
+                RESIDENT_KEPT_MAX_BYTES
+            } else {
+                half
+            }
+        }
+    }
+}
+
+/// Parses `PEGASUS_HIGH_VRAM_RESIDENT`: `1/on/true/yes` -> `Some(true)`,
+/// `0/off/false/no` -> `Some(false)`, anything else -> `None`.
+pub fn parse_env_flag(raw: Option<&str>) -> Option<bool> {
+    let word = raw?.trim();
+    if word == "1"
+        || ["on", "true", "yes"]
+            .iter()
+            .any(|v| word.eq_ignore_ascii_case(v))
+    {
+        Some(true)
+    } else if word == "0"
+        || ["off", "false", "no"]
+            .iter()
+            .any(|v| word.eq_ignore_ascii_case(v))
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Startup environment override (`PEGASUS_HIGH_VRAM_RESIDENT`), read once.
+fn env_override() -> Option<bool> {
+    static ENV_FLAG: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV_FLAG.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_HIGH_VRAM_RESIDENT").ok();
+        parse_env_flag(raw.as_deref())
+    })
+}
+
+/// Default policy for public builds: strictly OFF unless opted in.
+pub const DEFAULT_ENABLED: bool = false;
+
+static REQUESTED: AtomicBool = AtomicBool::new(DEFAULT_ENABLED);
+static HAS_SAMPLE: AtomicBool = AtomicBool::new(false);
+static ELIGIBLE: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static PRIORITY_ELEVATED: AtomicBool = AtomicBool::new(false);
+static PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
+
+static LAST_DEDICATED: AtomicU64 = AtomicU64::new(0);
+static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LAST_IN_USE: AtomicU64 = AtomicU64::new(0);
+
+static LOGGED_REFUSAL: AtomicBool = AtomicBool::new(false);
+static BAR_UPLOAD_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static BAR_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether High-VRAM Resident Mode is requested by env override or settings.
+#[inline]
+pub fn is_requested() -> bool {
+    env_override().unwrap_or_else(|| REQUESTED.load(Ordering::Relaxed))
+}
+
+/// Updates the user-requested toggle (from `settings.ini` or live `F1` menu).
+/// Immediately re-evaluates eligibility, dynamic residency priority, and spare heap caps.
+pub fn set_requested(want: bool) {
+    let prev = REQUESTED.swap(want, Ordering::Relaxed);
+    if HAS_SAMPLE.load(Ordering::Acquire) {
+        let dedicated = LAST_DEDICATED.load(Ordering::Relaxed);
+        let budget = LAST_BUDGET.load(Ordering::Relaxed);
+        let in_use = LAST_IN_USE.load(Ordering::Relaxed);
+        apply_state(dedicated, budget, in_use);
+    } else if prev != want {
+        tracing::info!(
+            requested = is_requested(),
+            "resident: High-VRAM Resident Mode preference updated (awaiting DXGI probe)"
+        );
+    }
+}
+
+/// Returns whether High-VRAM Resident Mode is currently active (`requested && eligible`).
+#[inline]
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Returns whether the probed GPU hardware meets the `>= 20 GiB` eligibility guard.
+#[inline]
+pub fn is_eligible() -> bool {
+    ELIGIBLE.load(Ordering::Relaxed)
+}
+
+/// Returns the current live VRAM pressure tier.
+#[inline]
+pub fn pressure() -> Pressure {
+    Pressure::from_u8(PRESSURE.load(Ordering::Relaxed))
+}
+
+/// Returns whether Resident Mode should elevate texture/cache heaps to `HIGH` residency priority.
+#[inline]
+pub fn should_elevate_priority() -> bool {
+    PRIORITY_ELEVATED.load(Ordering::Relaxed)
+}
+
+/// Evaluates Resident eligibility, pressure tier, and live priority transitions from
+/// the current DXGI adapter & budget sample (called at most once per frame by `cardmem`).
+pub(crate) fn update_from_sample(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
+    LAST_DEDICATED.store(dedicated_bytes, Ordering::Relaxed);
+    LAST_BUDGET.store(budget_bytes, Ordering::Relaxed);
+    LAST_IN_USE.store(in_use_bytes, Ordering::Relaxed);
+    HAS_SAMPLE.store(true, Ordering::Release);
+    apply_state(dedicated_bytes, budget_bytes, in_use_bytes);
+}
+
+fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
+    let req = is_requested();
+    let elig = hardware_eligible(dedicated_bytes, budget_bytes);
+    ELIGIBLE.store(elig, Ordering::Relaxed);
+
+    if req && !elig && !LOGGED_REFUSAL.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            dedicated_mb = dedicated_bytes >> 20,
+            budget_mb = budget_bytes >> 20,
+            min_required_mb = MIN_DEDICATED_BYTES >> 20,
+            "resident: High-VRAM Resident Mode requested but refused (requires >= 20 GiB dedicated VRAM and budget)"
+        );
+    }
+
+    let now_active = req && elig;
+    let prev_active = ACTIVE.swap(now_active, Ordering::Relaxed);
+    if now_active != prev_active {
+        crate::low_vram::update_from_sample(
+            dedicated_bytes,
+            budget_bytes,
+            in_use_bytes,
+            now_active,
+        );
+    }
+
+    let now_pressure = if now_active {
+        classify_pressure(budget_bytes, in_use_bytes)
+    } else {
+        Pressure::Normal
+    };
+    let prev_pressure = Pressure::from_u8(PRESSURE.swap(now_pressure as u8, Ordering::Relaxed));
+
+    if now_active != prev_active {
+        if now_active {
+            tracing::info!(
+                dedicated_mb = dedicated_bytes >> 20,
+                budget_mb = budget_bytes >> 20,
+                soft_ceiling_mb = soft_ceiling(budget_bytes) >> 20,
+                downgrade_mb = priority_downgrade_limit(budget_bytes) >> 20,
+                emergency_mb = emergency_evict_limit(budget_bytes) >> 20,
+                kept_mip_cap_mb = kept_mip_ceiling(soft_ceiling(budget_bytes), None) >> 20,
+                "resident: High-VRAM Resident Mode ENGAGED"
+            );
+        } else {
+            tracing::info!(
+                dedicated_mb = dedicated_bytes >> 20,
+                budget_mb = budget_bytes >> 20,
+                "resident: High-VRAM Resident Mode disengaged"
+            );
+        }
+    } else if now_active && now_pressure != prev_pressure {
+        tracing::info!(
+            from = prev_pressure.label(),
+            to = now_pressure.label(),
+            in_use_mb = in_use_bytes >> 20,
+            budget_mb = budget_bytes >> 20,
+            soft_ceiling_mb = soft_ceiling(budget_bytes) >> 20,
+            "resident: dynamic VRAM pressure transition"
+        );
+    }
+
+    // Hysteresis on WDDM residency priority elevation:
+    // - Elevate when active & Normal (`in_use <= Budget - 2.5 GiB`).
+    // - Downgrade back to NORMAL when inactive OR `in_use > Budget - 2.0 GiB`.
+    // - Hold previous state across `SoftCapped` to avoid thrashing around the boundary.
+    let was_elevated = PRIORITY_ELEVATED.load(Ordering::Relaxed);
+    let want_elevated = if !now_active || now_pressure >= Pressure::PriorityDowngrade {
+        false
+    } else if now_pressure == Pressure::Normal {
+        true
+    } else {
+        was_elevated
+    };
+
+    if want_elevated != was_elevated {
+        PRIORITY_ELEVATED.store(want_elevated, Ordering::Relaxed);
+        crate::texheap::sync_residency_priority(want_elevated);
+    }
+
+    // Immediately release excess empty 128 MiB CardMemory spare heaps on deactivation or pressure.
+    if (!now_active && prev_active)
+        || (now_active
+            && now_pressure >= Pressure::PriorityDowngrade
+            && prev_pressure < Pressure::PriorityDowngrade)
+    {
+        crate::heaps::trim_card_spares(1);
+    }
+}
+
+/// Whether write-only staging/geometry upload buffers should use ReBAR `GPU_UPLOAD` VRAM.
+/// Strictly requires active Resident Mode, `Normal` pressure, and `cardmem::may_place(bytes)`.
+#[inline]
+pub(crate) fn use_bar_upload(bytes: u64) -> bool {
+    is_active() && pressure() == Pressure::Normal && crate::cardmem::may_place(bytes)
+}
+
+/// Records a write-only `GPU_UPLOAD` BAR staging/upload allocation for telemetry.
+#[inline]
+pub(crate) fn note_bar_upload(bytes: u64) {
+    BAR_UPLOAD_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    BAR_UPLOAD_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Empty spare `128 MiB` `CardMemory` heaps retained by `crate::heaps`.
+#[inline]
+pub(crate) fn card_spare_heaps() -> usize {
+    if is_active() && pressure() == Pressure::Normal {
+        4
+    } else {
+        1
+    }
+}
+
+/// Idle unmap timeout for `crate::sparse` reserved-buffer chunks (microseconds).
+#[inline]
+pub(crate) fn sparse_idle_us() -> u64 {
+    if !is_active() {
+        return 2 * 1_000_000;
+    }
+    match pressure() {
+        Pressure::Normal => 30 * 1_000_000,
+        Pressure::SoftCapped | Pressure::PriorityDowngrade => 5 * 1_000_000,
+        Pressure::EmergencyEvict => 500_000,
+    }
+}
+
+/// Smallest title buffer promoted to a VRAM card copy (`crate::shadow::card`).
+#[inline]
+pub(crate) fn shadow_card_least() -> u64 {
+    if is_active() && pressure() == Pressure::Normal {
+        256 << 10
+    } else {
+        1 << 20
+    }
+}
+
+/// Total VRAM budget for title buffer card sides (`crate::shadow::card`).
+#[inline]
+pub(crate) fn shadow_card_most() -> u64 {
+    if is_active() && pressure() == Pressure::Normal {
+        4 * GIB
+    } else {
+        GIB
+    }
+}
+
+/// Total VRAM budget for ReBAR `GPU_UPLOAD` loose windows (`crate::shadow::card`).
+#[inline]
+pub(crate) fn shadow_window_mapped_most() -> u64 {
+    if is_active() && pressure() == Pressure::Normal {
+        8 * GIB
+    } else {
+        4 * GIB
+    }
+}
+
+/// Idle retention timeout (ms) for loose title-memory shadow windows (`crate::shadow::idle`).
+#[inline]
+pub(crate) fn shadow_idle_ms(avail_phys: Option<u64>) -> u64 {
+    if is_active() {
+        match pressure() {
+            Pressure::EmergencyEvict => return 2_000,
+            Pressure::Normal if avail_phys.is_none_or(|free| free >= PLENTIFUL_RAM_BYTES) => {
+                return 30_000;
+            }
+            _ => {}
+        }
+    }
+    crate::host::ram_idle_ms(avail_phys)
+}
+
+/// Headroom allowance for `16 MiB` GPU-owned shadow slabs (`crate::ownedslab`).
+#[inline]
+pub(crate) fn owned_slab_headroom() -> u64 {
+    if is_active() && pressure() == Pressure::Normal {
+        256 * MIB
+    } else {
+        64 * MIB
+    }
+}
+
+/// Idle retention timeout (ms) for spare upload staging arenas (`crate::staging`).
+#[inline]
+pub(crate) fn staging_spare_idle_ms() -> u64 {
+    if !is_active() {
+        return 5_000;
+    }
+    match pressure() {
+        Pressure::Normal => 30_000,
+        Pressure::SoftCapped | Pressure::PriorityDowngrade => 5_000,
+        Pressure::EmergencyEvict => 2_000,
+    }
+}
+
+/// Spare byte cap for pooled command-list scratch chunks (`crate::host::scratch`).
+#[inline]
+pub(crate) fn list_scratch_spare_most() -> u64 {
+    if is_active() && pressure() == Pressure::Normal {
+        256 * MIB
+    } else {
+        128 * MIB
+    }
+}
+
+/// Background detile read-ahead cap (`crate::texevents::upload`).
+#[inline]
+pub(crate) fn tex_read_ahead_limit(avail_phys: Option<u64>) -> u64 {
+    if is_active()
+        && pressure() == Pressure::Normal
+        && avail_phys.is_none_or(|free| free >= PLENTIFUL_RAM_BYTES)
+    {
+        512 * MIB
+    } else {
+        256 * MIB
+    }
+}
+
+/// Queued geometry-piece upload backpressure cap (`crate::pieces`).
+#[inline]
+pub(crate) fn pieces_queue_cap() -> u64 {
+    if is_active() && pressure() == Pressure::Normal {
+        512 * MIB
+    } else {
+        256 * MIB
+    }
+}
+
+/// Compact badge for the F2 performance HUD (`None` when inactive).
+/// Returns `(label, is_pressure_throttled)`.
+pub(crate) fn hud_status() -> Option<(String, bool)> {
+    if !is_active() {
+        return None;
+    }
+    let budget = LAST_BUDGET.load(Ordering::Relaxed);
+    let ceiling_gib = soft_ceiling(budget) as f64 / (GIB as f64);
+    let p = pressure();
+    if p >= Pressure::PriorityDowngrade {
+        Some((format!("BACK-OFF ({ceiling_gib:.1}G CAP)"), true))
+    } else {
+        Some((format!("ON ({ceiling_gib:.1}G CAP)"), false))
+    }
+}
+
+/// Localized status text for the `F1` Settings Menu footer.
+pub fn status_text() -> String {
+    if !HAS_SAMPLE.load(Ordering::Acquire) {
+        if let Some(host) = crate::host::host_if_made() {
+            let dedicated = host.card_memory_bytes();
+            if dedicated > 0 && dedicated < MIN_DEDICATED_BYTES {
+                let det_gb = format!("{:.1}", dedicated as f64 / (GIB as f64));
+                return pegasus_core::i18n::format(
+                    "status.high_vram_resident_ineligible",
+                    &[&det_gb],
+                );
+            }
+        }
+        return if is_requested() {
+            pegasus_core::i18n::text("status.high_vram_resident_pending").to_owned()
+        } else {
+            String::new()
+        };
+    }
+
+    let dedicated = LAST_DEDICATED.load(Ordering::Relaxed);
+    let budget = LAST_BUDGET.load(Ordering::Relaxed);
+    let in_use = LAST_IN_USE.load(Ordering::Relaxed);
+
+    if !hardware_eligible(dedicated, budget) {
+        let limiting = dedicated.min(budget);
+        let det_gb = format!("{:.1}", limiting as f64 / (GIB as f64));
+        return pegasus_core::i18n::format("status.high_vram_resident_ineligible", &[&det_gb]);
+    }
+
+    if !is_active() {
+        return String::new();
+    }
+
+    let budget_gb = format!("{:.1}", budget as f64 / (GIB as f64));
+    match pressure() {
+        Pressure::Normal | Pressure::SoftCapped => {
+            let ceil_gb = format!("{:.1}", soft_ceiling(budget) as f64 / (GIB as f64));
+            pegasus_core::i18n::format("status.high_vram_resident_active", &[&budget_gb, &ceil_gb])
+        }
+        Pressure::PriorityDowngrade | Pressure::EmergencyEvict => {
+            let used_gb = format!("{:.1}", in_use as f64 / (GIB as f64));
+            pegasus_core::i18n::format(
+                "status.high_vram_resident_pressure",
+                &[&used_gb, &budget_gb],
+            )
+        }
+    }
+}
+
+const TELEMETRY_PERIOD_MS: u64 = Duration::from_secs(15).as_millis() as u64;
+
+/// Emits a concise `INFO` telemetry snapshot every 15 seconds so benchmark runs
+/// capture objective VRAM, SHARED, FREE RAM, kept-mip cache, and BAR upload metrics
+/// even without `RUST_LOG=debug`.
+pub(crate) fn per_second_report() {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+
+    let now_ms = ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let due = NEXT_MS.load(Ordering::Relaxed);
+    if now_ms < due
+        || NEXT_MS
+            .compare_exchange(
+                due,
+                now_ms + TELEMETRY_PERIOD_MS,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        return;
+    }
+
+    let Some(host) = crate::host::host_if_made() else {
+        return;
+    };
+    let Some([local, shared]) = host.video_memory_groups() else {
+        return;
+    };
+    let avail_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20);
+    let game_ram_mb = crate::host::resident_private_bytes() >> 20;
+    let stock = crate::mips::stock_telemetry();
+    let bar_allocs = BAR_UPLOAD_ALLOCS.load(Ordering::Relaxed);
+    let bar_mb = BAR_UPLOAD_BYTES.load(Ordering::Relaxed) >> 20;
+    let [_, _, _, active_heaps, released_heaps] = crate::heaps::heap_counts();
+    let mode = if is_active() {
+        pressure().label()
+    } else if is_requested() {
+        "refused"
+    } else {
+        "off"
+    };
+
+    tracing::info!(
+        mode,
+        vram_mb = local[1] >> 20,
+        vram_budget_mb = local[0] >> 20,
+        shared_mb = shared[1] >> 20,
+        free_ram_mb = avail_ram_mb,
+        game_ram_mb,
+        kept_mips_mb = stock.idle_bytes >> 20,
+        kept_mips_count = stock.idle_count,
+        kept_mips_cap_mb = stock.ceiling >> 20,
+        kept_hits = stock.hits,
+        kept_misses = stock.misses,
+        kept_evictions = stock.evictions,
+        kept_evicted_mb = stock.evicted_bytes >> 20,
+        kept_saved_mb = stock.reads_saved_bytes >> 20,
+        bar_upload_allocs = bar_allocs,
+        bar_upload_mb = bar_mb,
+        heaps_active = active_heaps,
+        heaps_released = released_heaps,
+        "resident: memory telemetry"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eligibility_refuses_sub_20gib_and_accepts_24_and_32gib_gpus() {
+        // 8 GB, 12 GB, 16 GB cards must be strictly refused even when requested.
+        for gib in [8u64, 12, 16, 19] {
+            assert!(
+                !hardware_eligible(gib * GIB, gib * GIB),
+                "{gib} GiB must be refused"
+            );
+        }
+        // Asymmetric cases: e.g. 24 GB card with --card-budget 16 GB or OS budget drop.
+        assert!(!hardware_eligible(24 * GIB, 16 * GIB));
+        assert!(!hardware_eligible(16 * GIB, 24 * GIB));
+        assert!(!hardware_eligible(20 * GIB - 1, 20 * GIB));
+        assert!(!hardware_eligible(20 * GIB, 20 * GIB - 1));
+
+        // 20 GiB boundary, 24 GB (RTX 4090 / 3090 / RX 7900 XTX), and 32 GB (RTX 5090).
+        assert!(hardware_eligible(20 * GIB, 20 * GIB));
+        assert!(hardware_eligible(24 * GIB, 23 * GIB));
+        assert!(hardware_eligible(32 * GIB, 31 * GIB));
+    }
+
+    #[test]
+    fn dynamic_headroom_and_backoff_thresholds_match_spec() {
+        for budget_gib in [24u64, 32] {
+            let budget = budget_gib * GIB;
+            let soft = soft_ceiling(budget);
+            let downgrade = priority_downgrade_limit(budget);
+            let emergency = emergency_evict_limit(budget);
+
+            assert_eq!(budget - soft, 2560 * MIB);
+            assert_eq!(budget - downgrade, 2048 * MIB);
+            assert_eq!(budget - emergency, 1536 * MIB);
+            assert!(soft < downgrade && downgrade < emergency && emergency < budget);
+
+            assert_eq!(classify_pressure(budget, soft), Pressure::Normal);
+            assert_eq!(classify_pressure(budget, soft + 1), Pressure::SoftCapped);
+            assert_eq!(classify_pressure(budget, downgrade), Pressure::SoftCapped);
+            assert_eq!(
+                classify_pressure(budget, downgrade + 1),
+                Pressure::PriorityDowngrade
+            );
+            assert_eq!(
+                classify_pressure(budget, emergency),
+                Pressure::PriorityDowngrade
+            );
+            assert_eq!(
+                classify_pressure(budget, emergency + 1),
+                Pressure::EmergencyEvict
+            );
+            assert_eq!(classify_pressure(budget, budget), Pressure::EmergencyEvict);
+        }
+    }
+
+    #[test]
+    fn kept_mip_ceiling_scales_with_vram_and_honors_explicit_cap() {
+        // 24 GiB budget -> 21.5 GiB soft ceiling -> 10.75 GiB kept-mip cap.
+        let ceil_24 = kept_mip_ceiling(soft_ceiling(24 * GIB), None);
+        assert_eq!(ceil_24, (24 * GIB - 2560 * MIB) / 2);
+        // 32 GiB budget -> 29.5 GiB soft ceiling -> clamped at 12 GiB max.
+        let ceil_32 = kept_mip_ceiling(soft_ceiling(32 * GIB), None);
+        assert_eq!(ceil_32, 12 * GIB);
+        // Explicit PEGASUS_KEPT_MIPS_MB override always wins.
+        assert_eq!(kept_mip_ceiling(soft_ceiling(32 * GIB), Some(0)), 0);
+        assert_eq!(
+            kept_mip_ceiling(soft_ceiling(32 * GIB), Some(4 * GIB)),
+            4 * GIB
+        );
+    }
+
+    #[test]
+    fn default_is_off_and_env_parser_handles_bool_tokens() {
+        assert!(!DEFAULT_ENABLED);
+        assert_eq!(parse_env_flag(None), None);
+        assert_eq!(parse_env_flag(Some("")), None);
+        assert_eq!(parse_env_flag(Some("maybe")), None);
+        for off in ["0", "off", "OFF", "false", "FALSE", " no "] {
+            assert_eq!(parse_env_flag(Some(off)), Some(false), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "TRUE", " yes "] {
+            assert_eq!(parse_env_flag(Some(on)), Some(true), "{on:?}");
+        }
+    }
+}

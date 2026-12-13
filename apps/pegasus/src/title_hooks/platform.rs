@@ -1,4 +1,4 @@
-//! Platform, audio, UI-pool resolution, settings manager, and RAGE native
+//! Platform, audio, UI-pool resolution, settings manager, and Pass 4 RAGE Zen 4
 //! AVX-512 SIMD hot-loop hooks.
 
 use std::sync::OnceLock;
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::title_mem::{TitleImage, TrampolineSlot};
 
-/// Kill-switch for RAGE console-path bypass and AVX-512 SIMD hooks
+/// Kill-switch for Pass 4 RAGE de-consolization and Zen 4 AVX-512 hooks
 /// (`clwb` writeback bypass, 16-wide sphere culling). Defaults to enabled;
 /// set `PEGASUS_RAGE_HOOKS=0` or `off` to fall back to stock console code.
 #[inline]
@@ -298,9 +298,37 @@ pub fn settings(build_hash: &str, img: TitleImage) {
     }
 
     pegasus_hle::settings::hooked(cfg, live_edits);
+
+    // Byte-verify `0x140450701` (`CSettings + 0x2C8` -> `g_SharpenStrength`) so
+    // `sharpen_intensity` mirrors live into the post-process shader constant without a restart.
+    let sharpen_mirror_enabled = pegasus_core::env::var_os("PEGASUS_SHARPEN_MIRROR")
+        .as_deref()
+        .and_then(|raw| raw.to_str())
+        .map(str::trim)
+        .is_none_or(|val| val != "0" && !val.eq_ignore_ascii_case("off"));
+    let sharpen_mirror_addr = if sharpen_mirror_enabled && let Some(mirror) = cfg.sharpen_mirror {
+        // SAFETY: Reads expected `vmovss` bytes inside the mapped retail title image.
+        let live_bytes = unsafe { img.code_slice(mirror.verify_rva, mirror.verify_bytes.len()) };
+        if live_bytes == mirror.verify_bytes {
+            tracing::info!(
+                "title_hooks: verified g_SharpenStrength mirror at title+{:#x}",
+                mirror.global_rva
+            );
+            Some(img.rva(mirror.global_rva))
+        } else {
+            tracing::warn!(
+                "title_hooks: g_SharpenStrength mirror byte mismatch at title+{:#x}; sharpen_intensity will require restart",
+                mirror.verify_rva
+            );
+            None
+        }
+    } else {
+        None
+    };
+    pegasus_hle::settings::set_sharpen_mirror(sharpen_mirror_addr);
 }
 
-// === AVX-512 Sphere Culling Accelerator ===
+// === Pass 4 Zen 4 AVX-512 Sphere Culling Accelerator ===
 
 /// RAGE SoA sphere culling record passed as `r9` to `+0x54C_03E0`.
 #[repr(C)]
@@ -313,7 +341,7 @@ struct SphereSoA {
     r2s: *const f32,
 }
 
-/// Native AVX-512 replacement for `game_scarlett_master.exe+0x54C_03E0`.
+/// Native Zen 4 AVX-512 replacement for `game_scarlett_master.exe+0x54C_03E0`.
 /// Processes 16 spheres per iteration using hardware `vpcompressd` / `vcompressps`
 /// stream compaction plus an 8-wide AVX-512VL tail for an odd remaining chunk,
 /// matching the stock AVX2 FMA evaluation order and signed bounds bit-for-bit.
@@ -436,7 +464,7 @@ extern "system" fn sphere_cull_avx512(
     }
 }
 
-/// Installs native AVX-512 RAGE hot-loop replacements when
+/// Installs Pass 4 Zen 4 / AVX-512 native RAGE hot-loop replacements when
 /// `PEGASUS_RAGE_HOOKS` is enabled and the host CPU supports AVX-512F + VL + FMA.
 pub fn rage_accel(build_hash: &str, img: TitleImage) {
     if !rage_hooks_on() {
@@ -453,7 +481,7 @@ pub fn rage_accel(build_hash: &str, img: TitleImage) {
                 unsafe { img.install_replace(&cull_fn, sphere_cull_avx512 as *const () as usize) };
             match replace_res {
                 Ok(()) => tracing::info!(
-                    "title_hooks: sphere_cull at title+{:#x} replaced with AVX-512 16-wide compress",
+                    "title_hooks: sphere_cull at title+{:#x} replaced with Zen 4 AVX-512 16-wide compress",
                     cull_fn.rva
                 ),
                 Err(err) => tracing::warn!(

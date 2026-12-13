@@ -2063,7 +2063,7 @@ mod tests {
 
     #[test]
     fn zlib_inflate_handles_normal_empty_and_invalid_streams() {
-        let plain = b"PegasusVI DirectStorage round-trip zlib verification payload 0123456789";
+        let plain = b"PegasusVI DirectStorage clean-room zlib verification payload 0123456789";
         let mut comp_buf = vec![0u8; zlib_rs::compress_bound(plain.len())];
         let (compressed, rc) =
             zlib_rs::compress_slice(&mut comp_buf, plain, zlib_rs::DeflateConfig::new(6));

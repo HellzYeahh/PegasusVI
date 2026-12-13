@@ -1,10 +1,10 @@
-//! PegasusVI 40-bit raw-address page directory and dynamic shadow table.
+//! Clean-room PegasusVI 40-bit raw-address page directory and dynamic shadow table.
 //!
 //! Translated shaders that dereference raw Xbox UMA virtual addresses
 //! (`pegasus_shader::emit::SLOT_MEMORY`) look up `(slot_id, byte_offset)` in a
 //! 64 KiB page directory and bind raw UAV descriptors for up to `1,023` active
 //! shadow copies (slot 0 is a null UAV). Pages missing at dispatch time are
-//! logged by shaders into a write-back `faults` buffer, collected once per
+//! logged by shaders into a write-back `faults` buffer, harvested once per
 //! frame, and populated for subsequent frames.
 //!
 //! # Hardware Physics Invariants

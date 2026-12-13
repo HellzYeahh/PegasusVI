@@ -3,7 +3,7 @@
 //! Tracks RAGE's 3-stage frame pipeline (`Update -> Render -> Submit -> Present`)
 //! to emit monotonic simulation, submit, and present latency markers.
 //!
-//! **Anti-Starvation Physics:** When `ReflexMode::Boost` is active with
+//! **Pass 6 Anti-Starvation Physics:** When `ReflexMode::Boost` is active with
 //! `perf_flags::opt_reflex_no_starve()` enabled (default), configures NVAPI with
 //! `(low_latency=false, boost=true, use_markers=false)` and skips `NvAPI_D3D_Sleep()`
 //! on `title-main` so the 3-stage RAGE pipeline is never starved by ~15 ms/frame

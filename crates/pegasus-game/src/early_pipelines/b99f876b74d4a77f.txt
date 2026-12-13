@@ -1,6 +1,6 @@
 # Title pipelines a first run of build b99f876b74d4a77f (1.0.2.1) starts
 # while the title loads, before its world asks for them
-# (larp_game::early_pipelines). One key per line: the key larp-gpu
+# (pegasus_game::early_pipelines). One key per line: the key pegasus-gpu
 # gives a title pipeline (pipeline/make.rs, Pending::new), BLAKE3 of the
 # stage names and the BLAKE3 identities of its shader containers, and of
 # the graphics state the title describes; no byte of the title is in it.

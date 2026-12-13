@@ -1,5 +1,4 @@
-This marker file identifies the root of the PegasusVI source tree.
+PegasusVI workspace root marker.
 
 Tools refuse to write game-derived output (caches, converted assets, prepared
-images, logs containing game data) anywhere below a directory that contains
-this file.
+images, or logs containing game data) below a directory containing this file.

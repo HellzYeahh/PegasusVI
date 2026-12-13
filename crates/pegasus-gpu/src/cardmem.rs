@@ -75,8 +75,16 @@ const ALIAS_SHARE_THRESHOLD: u64 = 10 << 30;
 const MAX_MIP_DROP_LEVELS: u32 = 2;
 
 impl CardFigures {
-    /// Working VRAM ceiling leaving at least 6.25% (minimum 256 MiB) safety headroom.
+    /// Working VRAM ceiling leaving at least 6.25% (minimum 256 MiB) safety headroom,
+    /// `Budget - 2.5 GiB` when High-VRAM Resident Mode is engaged, or `Budget - 1.0 GiB`
+    /// when the 8 GB VRAM Survival Kit is active.
     pub(crate) fn working_ceiling(&self) -> u64 {
+        if crate::resident::is_active() {
+            return crate::resident::soft_ceiling(self.budget_bytes);
+        }
+        if crate::low_vram::is_active() {
+            return crate::low_vram::working_ceiling(self.budget_bytes);
+        }
         let margin = (self.budget_bytes >> 4).max(MIN_TARGET_MARGIN);
         self.budget_bytes.saturating_sub(margin)
     }
@@ -176,18 +184,23 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
     }
 
     let cli_cap = STATE.cli_budget_cap.load(Ordering::Relaxed);
-    let fresh_figs =
-        crate::host::host()
-            .and_then(|h| h.video_memory())
-            .map(|[dxgi_budget, dxgi_used, ..]| CardFigures {
-                budget_bytes: if cli_cap == 0 {
-                    dxgi_budget
-                } else {
-                    dxgi_budget.min(cli_cap)
-                },
-                system_budget: dxgi_budget,
-                in_use: dxgi_used,
-            });
+    let (fresh_figs, dedicated_bytes) = crate::host::host()
+        .map(|h| {
+            let dedicated = h.card_memory_bytes();
+            let figs = h
+                .video_memory()
+                .map(|[dxgi_budget, dxgi_used, ..]| CardFigures {
+                    budget_bytes: if cli_cap == 0 {
+                        dxgi_budget
+                    } else {
+                        dxgi_budget.min(cli_cap)
+                    },
+                    system_budget: dxgi_budget,
+                    in_use: dxgi_used,
+                });
+            (figs, dedicated)
+        })
+        .unwrap_or((None, 0));
     let tex_bytes = crate::texheap::pool_bytes().map_or(0, |[total, _]| total);
 
     guard.frame_id = cur_frame;
@@ -195,6 +208,17 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
     guard.last = fresh_figs;
     guard.texheap_total = tex_bytes;
     STATE.placed_since_sample.store(0, Ordering::Relaxed);
+    drop(guard);
+
+    if let Some(f) = fresh_figs {
+        crate::resident::update_from_sample(dedicated_bytes, f.budget_bytes, f.in_use);
+        crate::low_vram::update_from_sample(
+            dedicated_bytes,
+            f.budget_bytes,
+            f.in_use,
+            crate::resident::is_active(),
+        );
+    }
 
     add(SAMPLE_COUNT, 1);
     if fresh_figs.is_some_and(|f| f.in_use > f.working_ceiling()) {
@@ -224,7 +248,13 @@ pub fn ask_texture_drop(wanted: u32) {
 
 /// Current streamed-texture mip reduction read by the title's stream-band hook.
 pub fn mip_drop() -> u32 {
-    STATE.mip_drop_levels.load(Ordering::Relaxed) as u32
+    let user = STATE.mip_drop_levels.load(Ordering::Relaxed) as u32;
+    if crate::low_vram::is_active() {
+        user.max(crate::low_vram::auto_mip_drop())
+            .min(MAX_MIP_DROP_LEVELS)
+    } else {
+        user
+    }
 }
 
 /// Marks the title's stream-band hook as installed so [`ask_texture_drop`] takes effect.
@@ -251,7 +281,8 @@ pub(crate) fn may_grow(delta_bytes: u64) -> bool {
     figs.in_use + grown_since + delta_bytes <= figs.working_ceiling()
 }
 
-/// Checks whether a placeable GPU allocation of `bytes` fits within 80% of the effective VRAM budget.
+/// Checks whether a placeable GPU allocation of `bytes` fits within the effective VRAM placement limit
+/// (80% normally, or `Budget - 2.5 GiB` under High-VRAM Resident Mode while pressure is normal).
 ///
 /// Reserves `bytes` against `placed_since_sample` when granted so burst allocations during
 /// world loads do not stampede past the threshold before the next DXGI query.
@@ -259,7 +290,16 @@ pub(crate) fn may_place(amount: u64) -> bool {
     let Some(figs) = figures() else {
         return true;
     };
-    let placeable_limit = figs.budget_bytes / 10 * 8;
+    let placeable_limit = if crate::resident::is_active() {
+        if crate::resident::pressure() != crate::resident::Pressure::Normal {
+            return false;
+        }
+        crate::resident::soft_ceiling(figs.budget_bytes)
+    } else if crate::low_vram::is_active() {
+        crate::low_vram::placeable_limit(figs.budget_bytes)
+    } else {
+        figs.budget_bytes / 10 * 8
+    };
     let pending = STATE.placed_since_sample.load(Ordering::Relaxed);
     let allowed = figs.in_use + pending + amount <= placeable_limit;
     if allowed {
@@ -344,8 +384,14 @@ pub(crate) fn line(acct: &HostAccount, kept_mips: u64) -> String {
         ""
     };
 
+    let resident_tag = if crate::resident::is_active() {
+        crate::resident::pressure().label()
+    } else {
+        "off"
+    };
+
     format!(
-        "; cardmem: target {}MB / budget {}MB{cli_tag} ({delta_word} by {}MB) | tiers [{tier_summary}]{texheap_summary} | interval: {}/{} samples over, dropped {} kept ({}MB), past_target {}, own_heap {}, placed {} ({} @4K, saved {}MB)",
+        "; cardmem: target {}MB / budget {}MB{cli_tag} ({delta_word} by {}MB, resident={resident_tag}) | tiers [{tier_summary}]{texheap_summary} | interval: {}/{} samples over, dropped {} kept ({}MB), past_target {}, own_heap {}, placed {} ({} @4K, saved {}MB)",
         to_mb(tgt),
         to_mb(figs.budget_bytes),
         to_mb(figs.in_use.abs_diff(tgt)),

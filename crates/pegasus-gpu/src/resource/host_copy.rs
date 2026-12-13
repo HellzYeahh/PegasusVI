@@ -659,7 +659,7 @@ pub(super) fn host_texture(
     // The pool's heap is counted as a whole, so a texture in it is not.
     if !pooled {
         crate::hostmem::committed(crate::hostmem::HostPool::Textures, &DEFAULT_MEMORY, &made);
-        if let Some(priority) = crate::residency::for_texture_flags(made_as.flags) {
+        if let Some(priority) = crate::residency::for_committed_texture(made_as.flags) {
             crate::residency::set_resource(&host.device, &made, priority);
         }
     }

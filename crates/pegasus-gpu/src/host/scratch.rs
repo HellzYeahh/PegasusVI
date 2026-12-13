@@ -227,8 +227,13 @@ pub(super) fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut spares = SPARE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let spare_most = if crate::resident::is_active() {
+        crate::resident::list_scratch_spare_most()
+    } else {
+        SPARE_MOST
+    };
     for (given, bytes) in chunks {
-        match spares.give(given, bytes, SPARE_MOST) {
+        match spares.give(given, bytes, spare_most) {
             None => alive(SPARES, true, bytes),
             Some(unkept) => {
                 alive(CHUNKS, false, bytes);

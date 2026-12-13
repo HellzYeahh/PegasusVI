@@ -1,11 +1,11 @@
-//! Partitioned frequency-domain overlap-save convolution reverb for
+//! Clean-room partitioned frequency-domain overlap-save convolution reverb for
 //! mono 1024-sample `chad.dll` audio DSP streams.
 //!
 //! Each block transforms 1024 real input samples (zero-padded to 2048) via the
 //! radix-4 real FFT engine in [`super::fft`], stores the resulting 1024-bin
 //! spectrum in a circular frequency-domain delay line (FDL), performs complex
 //! multiply-accumulate across all IR partitions using the best runtime-probed
-//! ISA backend (AVX-512F+FMA, AVX2+FMA, or portable scalar), and
+//! ISA backend (Zen 4/5 AVX-512F+FMA, AVX2+FMA, or portable scalar), and
 //! synthesizes the valid second half (`1024..2048`) with linear per-sample gain
 //! interpolation.
 
@@ -59,7 +59,7 @@ impl MacBackend {
     }
 }
 
-/// Register-tiled AVX-512F + FMA complex multiply-accumulate across all
+/// Register-tiled Zen 4/5 AVX-512F + FMA complex multiply-accumulate across all
 /// `n` frequency-domain partitions (`SPECTRUM_BINS == 1024`, 16 complex bins
 /// per ZMM tile). Holds `acc_re` and `acc_im` live in ZMM registers across all
 /// partitions, avoiding `2 * (n - 1)` redundant output buffer reloads/stores.
@@ -373,7 +373,7 @@ mod tests {
         data
     }
 
-    /// Reference double-precision 2048-point radix-2 complex FFT oracle used
+    /// Clean-room double-precision 2048-point radix-2 complex FFT oracle used
     /// strictly in tests to verify numerical accuracy independently of the
     /// production radix-4 real FFT and SIMD kernels.
     fn oracle_fft_2048_f64(

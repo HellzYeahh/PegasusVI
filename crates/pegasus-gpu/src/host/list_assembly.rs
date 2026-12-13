@@ -44,6 +44,8 @@ impl HostList {
             hudless_copy: AtomicU64::default(),
             repeat_bits: AtomicU8::default(),
             open_events: AtomicU32::default(),
+            coalesce: crate::pegasus_coalesce::ListCoalesce::new(!open),
+            async_rt: Default::default(),
             deferred: Default::default(),
             scratch: Default::default(),
             named: Default::default(),

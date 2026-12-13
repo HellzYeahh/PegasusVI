@@ -12,7 +12,7 @@
 //! back to the emulated right stick.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -39,8 +39,9 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// Radians per mouse count at `sensitivity = 1.0`.
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
+/// The camera counts as live while the title asked for it this recently (250 ms
+/// tolerates brief frametime spikes without dropping high-rate mouse flicks).
+const LIVE_US: u64 = 250_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -55,13 +56,13 @@ static DIRECT_ENABLED: AtomicBool = AtomicBool::new(true);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Raw mouse counts not yet delivered to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse counts not yet delivered to the camera (lock-free 64-bit for 8000 Hz flicks).
+static CAM_DX: AtomicI64 = AtomicI64::new(0);
+static CAM_DY: AtomicI64 = AtomicI64::new(0);
 /// When the title last asked for the camera (µs since [`START`]; `0` = never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for a second camera in blend.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static BLEND_LATCH: Mutex<(usize, u64, i64, i64)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Parses `PEGASUS_MOUSE_CAMERA` / `controls.ini` `mouse_camera` (`direct` vs `stick`).
@@ -148,12 +149,58 @@ fn cached_radial_wheel_active() -> bool {
     }
 }
 
-/// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
-pub fn add_motion(dx: i32, dy: i32) {
+/// Raw mouse motion (64-bit counts), from the dedicated raw-mouse thread or `WM_INPUT`.
+pub fn add_motion_i64(dx: i64, dy: i64) {
     if active() {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        if dx != 0 {
+            CAM_DX.fetch_add(dx, Ordering::Relaxed);
+        }
+        if dy != 0 {
+            CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        }
     }
+}
+
+/// Raw mouse motion (32-bit counts), from `WM_INPUT` while the mouse is captured.
+pub fn add_motion(dx: i32, dy: i32) {
+    add_motion_i64(i64::from(dx), i64::from(dy));
+}
+
+/// Computes uncapped 1:1 direct mouse camera `(dHeading, dPitch)` radian deltas.
+///
+/// Unlike controller right-stick input (which RAGE rate-limits to console turn speeds
+/// inside `look_pull`), PC mouse deltas are applied linearly in `f64` with zero angular
+/// turn-rate clamp, preserving authentic zoom scaling and optional vertical inversion.
+pub fn compute_direct_look_deltas(
+    dx: i64,
+    dy: i64,
+    sens: f32,
+    invert_y: bool,
+    zoom_x: f32,
+    zoom_y: f32,
+) -> (f32, f32) {
+    let sens = if sens.is_finite() && sens > 0.0 {
+        f64::from(sens)
+    } else {
+        f64::from(DEFAULT_CAMERA_SENS)
+    };
+    let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
+        f64::from(zoom_x)
+    } else {
+        1.0
+    };
+    let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) {
+        f64::from(zoom_y)
+    } else {
+        1.0
+    };
+    // Z up, right handed: mouse right (+dx) turns clockwise (-heading),
+    // mouse up (-dy) raises pitch.
+    let dh = -(dx as f64) * sens * sx;
+    let dp = (if invert_y { dy as f64 } else { -(dy as f64) }) * sens * sy;
+    let dh = if dh.is_finite() { dh as f32 } else { 0.0 };
+    let dp = if dp.is_finite() { dp as f32 } else { 0.0 };
+    (dh, dp)
 }
 
 /// Drops motion not yet given to the camera (the mouse was released).
@@ -176,7 +223,7 @@ pub fn camera_live() -> bool {
 /// The motion since the last hand-out; repeated for a second camera that asks
 /// within [`BLEND_US`]. Motion gathered while the camera was not queried
 /// (menus, world map) is dropped so the view never jumps afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+fn take_motion(block: usize) -> (i64, i64) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -187,7 +234,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        (0i32, 0i32)
+        (0i64, 0i64)
     } else {
         (dx, dy)
     };
@@ -239,20 +286,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let zooms = (block as *const u8).add(0x30);
             let zoom_x = std::ptr::read_unaligned(zooms.cast::<f32>());
             let zoom_y = std::ptr::read_unaligned(zooms.add(4).cast::<f32>());
-            let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
-                zoom_x
-            } else {
-                1.0
-            };
-            let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) {
-                zoom_y
-            } else {
-                1.0
-            };
-            // Z up, right handed: mouse right (+dx) turns clockwise (-heading),
-            // mouse up (-dy) raises pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let (dh, dp) = compute_direct_look_deltas(dx, dy, sens, invert_y, zoom_x, zoom_y);
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -440,5 +474,23 @@ mod tests {
         assert_eq!(CAM_DY.load(Ordering::Relaxed), 0);
         assert!(!active());
         set_direct_enabled(prev);
+    }
+
+    #[test]
+    fn direct_look_deltas_are_uncapped_for_high_dpi_flicks_and_honor_zoom_and_invert() {
+        // Fast 180+ degree flick at 8000 Hz / high DPI: zero artificial controller turn-rate clamp.
+        let (dh, dp) = compute_direct_look_deltas(4_000, -1_200, 0.0015, false, 1.0, 1.0);
+        assert!((dh - (-6.0)).abs() < 1e-5, "dh={dh}");
+        assert!((dp - 1.8).abs() < 1e-5, "dp={dp}");
+
+        // Zoom scale and vertical inversion applied linearly.
+        let (dh_z, dp_z) = compute_direct_look_deltas(200, 100, 0.002, true, 0.5, 0.25);
+        assert!((dh_z - (-0.2)).abs() < 1e-6);
+        assert!((dp_z - 0.05).abs() < 1e-6);
+
+        // Out-of-range or NaN zoom safely falls back to 1.0.
+        let (dh_nan, dp_nan) = compute_direct_look_deltas(100, -50, 0.001, false, f32::NAN, 99.0);
+        assert!((dh_nan - (-0.1)).abs() < 1e-6);
+        assert!((dp_nan - 0.05).abs() < 1e-6);
     }
 }

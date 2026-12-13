@@ -77,6 +77,7 @@ pub(super) mod mark {
     }
 
     /// The kind of use the layout names the entry for.
+    #[inline(always)]
     pub(in crate::draw) fn class(e: u32) -> ResourceType {
         let class = (e >> crate::tablefill::CLASS_SHIFT) & 3;
         if class == crate::tablefill::SRV_RUN {
@@ -88,6 +89,7 @@ pub(super) mod mark {
         }
     }
 
+    #[inline(always)]
     pub(in crate::draw) fn kind(e: u32) -> WordKind {
         [
             WordKind::Shared,
@@ -97,6 +99,7 @@ pub(super) mod mark {
         ][(e >> KIND_AT) as usize]
     }
 
+    #[inline(always)]
     pub(in crate::draw) fn keeps(e: u32) -> Keeps {
         let bits = (e >> KEEPS_AT) & 3;
         if bits == Keeps::UntilOpen as u32 {

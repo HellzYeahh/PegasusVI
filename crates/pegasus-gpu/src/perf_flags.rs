@@ -99,13 +99,13 @@ perf_toggle!(
 perf_toggle!(
     opt_cl12_async,
     "PEGASUS_CL12_ASYNC",
-    "Agility 1.620.2+ ID3D12GraphicsCommandList12 batched async copies",
+    "Agility 1.620.2 ID3D12GraphicsCommandList12 batched async copies",
     on
 );
 perf_toggle!(
     opt_wide_dispatch_1d,
     "PEGASUS_WIDE_DISPATCH_1D",
-    "Agility 1.620.2+ OPTIONS22 Max1DDispatchSize single-pass 1D dispatches",
+    "Agility 1.620.2 OPTIONS22 Max1DDispatchSize single-pass 1D dispatches",
     on
 );
 perf_toggle!(
@@ -161,6 +161,18 @@ perf_toggle!(
     "PEGASUS_OPT_REFLEX_NO_STARVE",
     "starvation-free Reflex Boost mode without RAGE main-tick sleep stall",
     on
+);
+perf_toggle!(
+    opt_coalesce_lists,
+    "PEGASUS_OPT_COALESCE_LISTS",
+    "lazy-close command-list barrier fusion and zero-GPU write-only list skipping",
+    on
+);
+perf_toggle!(
+    opt_async_rt,
+    "PEGASUS_OPT_ASYNC_RT",
+    "opt-in host-side hardware async compute RT structure builds without worker loss",
+    off
 );
 
 #[cfg(test)]

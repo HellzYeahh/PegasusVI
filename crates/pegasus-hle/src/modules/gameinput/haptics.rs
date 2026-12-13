@@ -1,6 +1,4 @@
-//! DualSense USB audio-actuator haptics bridge (Windows).
-//! Ported from lobomfz/VIctory-xmem#273
-//! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
+//! Clean-room DualSense USB audio-actuator haptics bridge (Windows).
 //!
 //! The title routes controller-actuator sounds (effect route 7) into its
 //! `PadHaptics` software submix (`256`-sample planar stereo float frames at
@@ -689,6 +687,7 @@ mod wasapi_sink {
     }
 
     pub(super) fn worker_main() {
+        let _audio_rt = crate::audio_rt::AudioRtGuard::enter("pegasus-haptics-wasapi", None);
         // SAFETY: initializes multithreaded COM apartment on our dedicated worker thread.
         if let Err(err) = unsafe { com::CoInitializeEx(None, com::COINIT_MULTITHREADED) }.ok() {
             tracing::warn!(error = %err, "haptics: COM initialization failed; actuators idle");

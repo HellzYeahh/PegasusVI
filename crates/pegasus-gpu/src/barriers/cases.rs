@@ -75,6 +75,33 @@ fn sanitize_sync_strips_graphics_and_maps_shading() {
 }
 
 #[test]
+fn bracket_copy_dest_always_flushes_layout_common_for_same_ecl_reads() {
+    // `holds(COMMON, COPY_DEST)` is true for layout compatibility, yet same-ECL
+    // `object_send` uploads MUST still emit explicit pre/post copy sync barriers.
+    assert!(holds(layout::COMMON, access::COPY_DEST));
+    let (into, out) = super::bracket_copy_dest_ranges(&[
+        (WHOLE, layout::COMMON),
+        (WHOLE, layout::SHADER_RESOURCE),
+        (WHOLE, layout::COPY_DEST),
+    ]);
+    assert_eq!(into.len(), 3);
+    assert_eq!(out.len(), 3);
+    // LAYOUT_COMMON: ALL/COMMON -> COPY/COPY_DEST before, COPY/COPY_DEST -> ALL/COMMON after.
+    assert_eq!(into[0].sync_before, sync::ALL);
+    assert_eq!(into[0].sync_after, sync::COPY);
+    assert_eq!(into[0].access_before, access::COMMON);
+    assert_eq!(into[0].access_after, access::COPY_DEST);
+    assert_eq!(into[0].layout_before, layout::COMMON);
+    assert_eq!(into[0].layout_after, layout::COPY_DEST);
+    assert_eq!(out[0].sync_before, sync::COPY);
+    assert_eq!(out[0].sync_after, sync::ALL);
+    assert_eq!(out[0].access_before, access::COPY_DEST);
+    assert_eq!(out[0].access_after, access::COMMON);
+    assert_eq!(out[0].layout_before, layout::COPY_DEST);
+    assert_eq!(out[0].layout_after, layout::COMMON);
+}
+
+#[test]
 fn sanitize_access_respects_sync_none_and_resource_kind() {
     assert_eq!(
         compute_access(sync::NONE, access::SHADER_RESOURCE, true),

@@ -337,6 +337,7 @@ fn spawn_async_pool(shared: &Arc<Shared>, streams: usize) -> AsyncPool {
         let handle = std::thread::Builder::new()
             .name(format!("pegasus-apu-{worker_id}"))
             .spawn(move || {
+                let _audio_rt = crate::audio_rt::AudioRtGuard::enter("pegasus-apu-worker", None);
                 let mut local_streams: Vec<Option<VoicePipeline>> =
                     (0..local_slots).map(|_| None).collect();
                 let mut decode_scratch = DecodeScratch::new();
@@ -737,6 +738,7 @@ impl VoicePipeline {
         scratch: &mut DecodeScratch,
         res: &mut ApuResult,
     ) {
+        let _mxcsr = crate::audio_rt::MxcsrGuard::enter();
         match self {
             Self::OpusOnly(decoder) => {
                 run_opus_direct(decoder, conn_options, cmd, scratch, res);

@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -130,9 +130,9 @@ pub fn mnk_enabled() -> bool {
     controls_mode() != ControlsMode::Pad
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
-static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+static RAW_DX: AtomicI64 = AtomicI64::new(0);
+static RAW_DY: AtomicI64 = AtomicI64::new(0);
+static WHEEL_ACCUM: AtomicI64 = AtomicI64::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static WAS_CAPTURED_BEFORE_MENU: AtomicBool = AtomicBool::new(false);
@@ -2052,6 +2052,38 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// Cached world-map open hint read by the dedicated raw-mouse thread without touching title memory.
+pub(super) fn map_open_hint() -> bool {
+    MAP_OPEN_HINT.load(Ordering::Relaxed)
+}
+
+/// Whether vertical mouse-wheel inversion is active.
+pub(super) fn wheel_inverted() -> bool {
+    WHEEL_INVERT.load(Ordering::Relaxed)
+}
+
+/// Lock-free ingestion point for the dedicated `HWND_MESSAGE` raw-mouse thread.
+pub(super) fn ingest_raw_mouse_delta(dx: i64, dy: i64, wheel: i64) {
+    if dx != 0 {
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    }
+    if dy != 0 {
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+    if wheel != 0 {
+        WHEEL_ACCUM.fetch_add(wheel, Ordering::Relaxed);
+    }
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+        if controls_mode() != ControlsMode::Pad {
+            pegasus_game::prompts::hook::set_active_input(false, false);
+        }
+        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+            crate::mousehook::add_motion_i64(dx, dy);
+        }
+    }
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -2155,9 +2187,19 @@ fn register_raw_input_for_window(
     let hwnd_val = window as usize;
     let mut tracker = FOCUS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
     if !tracker.should_register_raw(hwnd_val, retarget) {
+        if hwnd_val != 0 && super::raw_mouse::is_active() {
+            super::raw_mouse::set_target_hwnd(hwnd_val);
+        }
         return hwnd_val != 0 && tracker.raw_input_target == hwnd_val;
     }
     let _ = load_config();
+    // Prefer the dedicated `HWND_MESSAGE` raw-mouse thread when enabled and visible.
+    // Because Win32 mouse Raw Input registration is process-wide, do NOT overwrite it
+    // with the presenter HWND once the dedicated sink owns registration.
+    if super::raw_mouse::ensure_started(hwnd_val) {
+        tracker.raw_input_target = hwnd_val;
+        return true;
+    }
     let device = RAWINPUTDEVICE {
         usUsagePage: 0x01,
         usUsage: 0x02,
@@ -2600,6 +2642,7 @@ pub fn handle_window_message(
             if (w_param & 0xFFFF) == 0 {
                 release_focus_if_owner(window);
             } else {
+                super::raw_mouse::set_target_hwnd(window as usize);
                 recenter_if_captured_owner(window);
             }
             false
@@ -2651,12 +2694,12 @@ pub fn handle_window_message(
             false
         }
         win_ui::WM_MOUSEWHEEL => {
-            if mouse_captured() {
+            if mouse_captured() && !super::raw_mouse::is_active() {
                 let delta = ((w_param >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
-                    -i32::from(delta)
+                    -i64::from(delta)
                 } else {
-                    i32::from(delta)
+                    i64::from(delta)
                 };
                 WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
             }
@@ -2704,7 +2747,7 @@ pub fn handle_window_message(
             false
         }
         win_ui::WM_INPUT => {
-            if !mouse_captured() {
+            if !mouse_captured() || super::raw_mouse::is_active() {
                 return false;
             }
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
@@ -2723,17 +2766,7 @@ pub fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE as u32 {
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                            if controls_mode() != ControlsMode::Pad {
-                                pegasus_game::prompts::hook::set_active_input(false, false);
-                            }
-                        }
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
+                        ingest_raw_mouse_delta(i64::from(m.lLastX), i64::from(m.lLastY), 0);
                     }
                 }
             }
@@ -2779,8 +2812,8 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
             f.vy = 0.0;
             return (0.0_f32, 0.0_f32);
         }
-        let weight = 1.0 - (-dt / 0.020).exp();
-        let scale = sens * 0.00125 / dt;
+        let weight = 1.0 - (-dt / 0.008).exp();
+        let scale = sens * 0.00145 / dt;
         let vertical_dir: f32 = if invert_y { 1.0 } else { -1.0 };
         let target_x = dx * scale;
         let target_y = dy * vertical_dir * scale;
@@ -2954,7 +2987,7 @@ fn apply_driving_overrides(
     *ly = on(0x10) - on(0x11);
 }
 
-/// Hold-Start (`MENU`) duration to open the title's World Map directly, and
+/// Hold-Start (`MENU`) duration to open GTA VI's World Map directly, and
 /// close-pulse (`B`) duration when toggling the World Map closed via `map` (`M`).
 const MAP_OPEN_HOLD_US: u64 = 550_000;
 const MAP_CLOSE_PULSE_US: u64 = 150_000;
@@ -3462,7 +3495,7 @@ mod tests {
 
     #[test]
     fn x_key_is_read_before_its_jump_alias() {
-        // Expected values from the bindings before the rewrite.
+        // Expected values from the bindings before the wave 1a rewrite.
         let x_keys = |pairs: &[(&str, &str)]| -> Vec<u8> {
             let custom: HashMap<String, String> = pairs
                 .iter()
@@ -3822,7 +3855,7 @@ mod tests {
         assert_eq!(m.poll(false, false, 559_999), MENU);
         assert_eq!(m.poll(false, false, 560_000), 0);
 
-        // Re-tap while already opening does not extend the 550 ms hold past the title's threshold.
+        // Re-tap while already opening does not extend the 550 ms hold past GTA VI's threshold.
         assert_eq!(m.poll(true, false, 600_000), MENU);
         assert_eq!(m.poll(false, false, 650_000), MENU);
         assert_eq!(m.poll(true, false, 700_000), MENU);

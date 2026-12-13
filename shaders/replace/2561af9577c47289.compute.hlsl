@@ -81,7 +81,7 @@
 // - each entry of a table's list (t252, at ((ud + K) >> 5) << 2) is read once, before its first use (the four
 //   the group's test at 0xd4 needs at the start, the others at the start of the block it guards), with no
 //   bound: the offset is below 2^29. The console reads the descriptor at each use (s_load_dwordx4/x8 of
-//   s[4:5] or s[68:69] + K); the list does not change within a dispatch (larp-gpu draw.rs, table_lists);
+//   s[4:5] or s[68:69] + K); the list does not change within a dispatch (pegasus-gpu draw.rs, table_lists);
 // - each shift of such an entry's slot (t253) is read once with it; its bound min(e, 2097151) stays (a root
 //   view of the layer's), the min(.., 2147483584) after it goes: min(e, 2097151) << 2 is at most 8388604;
 // - a handle's min(entry, 999999) stays.
@@ -160,7 +160,7 @@ void comp_main()
     uint4 _96 = ud[1u];
     uint _97 = _96.y;
     uint _255 = _96.x;
-    // Each entry of a table's list read once (the list does not change within a dispatch: larp-gpu draw.rs,
+    // Each entry of a table's list read once (the list does not change within a dispatch: pegasus-gpu draw.rs,
     // table_lists), and each shift of such an entry's slot, before its first use.
     uint tl_97_224 = table_lists.Load((((_97 + 224u) >> 5u) << 2u));
     uint tl_97_448 = table_lists.Load((((_97 + 448u) >> 5u) << 2u));
@@ -194,7 +194,7 @@ void comp_main()
     uint _238 = _237 + _227;
     if (!((_236 > 6u) || (_160 == 0u)))
     {
-        // Each entry of a table's list read once (the list does not change within a dispatch: larp-gpu draw.rs,
+        // Each entry of a table's list read once (the list does not change within a dispatch: pegasus-gpu draw.rs,
         // table_lists), and each shift of such an entry's slot, before its first use.
         uint tl_255_0 = table_lists.Load(((_255 >> 5u) << 2u));
         uint tl_255_480 = table_lists.Load((((_255 + 480u) >> 5u) << 2u));

@@ -119,7 +119,7 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 // The lists of host view slots view tables are read through (README "Descriptors").
 ByteAddressBuffer table_lists : register(t252, space1);
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS): added to every byte offset through a view from
+// console's view (pegasus_shader::emit::SLOT_SHIFTS): added to every byte offset through a view from
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 

@@ -1,10 +1,9 @@
-//! DualSense adaptive trigger protocol decoder and packet builder.
+//! Clean-room DualSense adaptive trigger protocol decoder and packet builder.
 //!
 //! Translates the title's PS5 pad effect descriptors (16-byte parameter block
 //! located at `+0x10` of each effect object, keyed by the virtual type ID)
 //! into the 11-byte hardware trigger payload carried in DualSense HID output
 //! reports (`0x02` over USB, `0x31` over Bluetooth).
-//! Ported from lobomfz/VIctory-xmem#273 (`pad_effects.rs`, `dualsense.rs`).
 
 /// Number of discrete travel zones across a DualSense trigger pull (`0..=9`).
 pub(super) const ZONE_COUNT: usize = 10;

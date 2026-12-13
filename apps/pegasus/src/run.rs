@@ -53,6 +53,8 @@ fn spawn_timed_exit_watcher() {
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             tracing::info!(secs, "graceful timed exit (PEGASUS_EXIT_AFTER_S)");
+            pegasus_hle::modules::xgamesave::flush_pending_commits();
+            pegasus_hle::modules::gameinput::shutdown();
             #[cfg(feature = "pgo-gen")]
             {
                 // SAFETY: Linked from LLVM `profiler_builtins` under `-C profile-generate`.

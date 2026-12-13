@@ -240,6 +240,7 @@ mod telemetry {
         pub(super) vram_used: Option<u64>,
         pub(super) vram_target: Option<u64>,
         pub(super) vram_budget: Option<u64>,
+        pub(super) resident_hud: Option<(String, bool)>,
         pub(super) shared_used: Option<u64>,
         pub(super) shared_budget: Option<u64>,
         pub(super) pools: Vec<(String, u64, [u8; 3], bool)>,
@@ -601,6 +602,7 @@ mod telemetry {
                 vram_used,
                 vram_target,
                 vram_budget,
+                resident_hud: crate::resident::hud_status(),
                 shared_used,
                 shared_budget,
                 pools,
@@ -1112,6 +1114,18 @@ mod telemetry {
             _ => ("-".to_owned(), Shade::Dim),
         };
         rows.push(kv_row(cols, "VRAM", vram_text, vt));
+        if let Some((ref status, pressure)) = snap.resident_hud {
+            rows.push(kv_row(
+                cols,
+                "RESIDENT",
+                status.as_str(),
+                if pressure {
+                    Shade::Fixed
+                } else {
+                    Shade::Active
+                },
+            ));
+        }
         rows.push(dim_kv_row(
             cols,
             "SHARED",
@@ -1153,7 +1167,7 @@ mod telemetry {
         rows.push(divider_row());
         rows.push(plain_row(vec![make_span(
             0,
-            format!("PegasusVI 2.0 · {}", snap.build_sha),
+            format!("PegasusVI {} · {}", pegasus_core::VERSION, snap.build_sha),
             Shade::Dim,
         )]));
         Card {
@@ -1208,7 +1222,11 @@ mod telemetry {
         rows.push(dim_kv_row(
             cols,
             "BUILD",
-            format!("PEGASUSVI 2.0 {}", snap.build_sha.to_ascii_uppercase()),
+            format!(
+                "PEGASUSVI {} {}",
+                pegasus_core::VERSION,
+                snap.build_sha.to_ascii_uppercase()
+            ),
             Shade::Dim,
         ));
 
@@ -1288,6 +1306,18 @@ mod telemetry {
                 ),
                 vram_tone(used, budget),
             ));
+            if let Some((ref status, pressure)) = snap.resident_hud {
+                rows.push(kv_row(
+                    cols,
+                    "RESIDENT",
+                    status.as_str(),
+                    if pressure {
+                        Shade::Fixed
+                    } else {
+                        Shade::Active
+                    },
+                ));
+            }
             push_vram_pools(&mut rows, cols, snap, budget, used);
             if let (Some(su), Some(sb)) = (snap.shared_used, snap.shared_budget)
                 && su >= (1 << 27)
@@ -1419,6 +1449,7 @@ mod telemetry {
                 vram_used: Some(gib(11.2)),
                 vram_target: Some(gib(28.3)),
                 vram_budget: Some(gib(30.2)),
+                resident_hud: None,
                 shared_used: Some(gib(0.2)),
                 shared_budget: Some(gib(15.6)),
                 pools: vec![
@@ -1532,7 +1563,12 @@ mod telemetry {
                     .flat_map(|r| &r.pieces)
                     .any(|s| s.text.contains(needle))
             };
-            assert!(has_text(&medium, "PegasusVI 2.0"));
+            let expected_medium = format!("PegasusVI {}", pegasus_core::VERSION);
+            let expected_extended = format!("PEGASUSVI {}", pegasus_core::VERSION);
+            assert!(has_text(&medium, &expected_medium));
+            assert!(!has_text(&medium, "PegasusVI 2.0"));
+            assert!(has_text(&extended, &expected_extended));
+            assert!(!has_text(&extended, "PEGASUSVI 2.0"));
             assert!(
                 has_text(&medium, "SCENE")
                     && has_text(&medium, "DROPPED")

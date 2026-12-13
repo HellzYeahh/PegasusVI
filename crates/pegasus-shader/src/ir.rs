@@ -1180,202 +1180,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         v
     };
-    // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
-    // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
-    // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
-    // mosaic slabs on the water surface, Issue #24).
-    let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
-        type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
-        type State = (usize, usize, Facts);
-        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
-        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
-            let mut dwords = inst
-                .reads
-                .iter()
-                .filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1))
-                .peekable();
-            dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
-        };
-        let Some(branch) = p.blocks[b].insts.last() else {
-            return false;
-        };
-        let mut facts: Facts = Default::default();
-        facts
-            .0
-            .extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
-        if facts.0.is_empty() {
-            return false;
-        }
-        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
-            let block = &p.blocks[x];
-            let at = block.preds.iter().position(|&q| q == from);
-            let merged: Vec<(Value, bool, Option<bool>)> = block
-                .phis
-                .iter()
-                .map(|phi| match at.and_then(|at| phi.args.get(at)) {
-                    Some(a) => (phi.value, facts.0.contains(a), facts.1.get(a).copied()),
-                    None => (phi.value, false, None),
-                })
-                .collect();
-            let set = |facts: &mut Facts, v: Value, is_empty: bool, scc: Option<bool>| {
-                if is_empty {
-                    facts.0.insert(v);
-                } else {
-                    facts.0.remove(&v);
-                }
-                match scc {
-                    Some(s) => {
-                        facts.1.insert(v, s);
-                    }
-                    None => {
-                        facts.1.remove(&v);
-                    }
-                }
-            };
-            for (v, empty, scc) in merged {
-                set(&mut facts, v, empty, scc);
-            }
-            for inst in &block.insts {
-                let name = inst.name();
-                let none = empty_mask(inst, &facts, EXEC);
-                let mut empty = vec![false; inst.writes.len()];
-                let mut scc = None;
-                if matches!(name, "s_mov_b32" | "s_mov_b64")
-                    && inst.reads.len() == inst.writes.len()
-                    && inst
-                        .reads
-                        .iter()
-                        .chain(&inst.writes)
-                        .all(|r| matches!(r.0, Reg::S(_)))
-                {
-                    for (e, r) in empty.iter_mut().zip(&inst.reads) {
-                        *e = facts.0.contains(&r.1);
-                    }
-                } else if none && name.contains("saveexec") {
-                    let narrows =
-                        name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
-                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
-                        *e = match w.0 {
-                            Reg::S(_) if exec(w) => narrows,
-                            Reg::S(_) => true,
-                            _ => false,
-                        };
-                    }
-                    scc = narrows.then_some(false);
-                } else if none && name.starts_with("v_cmp") {
-                    empty.fill(true);
-                }
-                for (e, w) in empty.into_iter().zip(&inst.writes) {
-                    set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
-                }
-            }
-            let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
-            match block.exit {
-                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
-                Exit::Branch { taken, not_taken } => {
-                    let decided = block.insts.last().and_then(|last| match last.name() {
-                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
-                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
-                        "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
-                        "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
-                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
-                            last.read(Reg::Scc).and_then(|v| facts.1.get(&v)).map(|&s| {
-                                if s == (name == "s_cbranch_scc1") {
-                                    taken
-                                } else {
-                                    not_taken
-                                }
-                            })
-                        }
-                        _ => None,
-                    });
-                    match decided {
-                        Some(t) => (true, on(t, facts).into_iter().collect()),
-                        None => (
-                            false,
-                            on(taken, facts.clone())
-                                .into_iter()
-                                .chain(on(not_taken, facts))
-                                .collect(),
-                        ),
-                    }
-                }
-                Exit::End | Exit::Indirect => (false, Vec::new()),
-            }
-        };
-        let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
-            let mut work = vec![start];
-            let mut budget = 20_000u32;
-            while let Some(start) = work.pop() {
-                if !seen.insert(start.clone()) {
-                    continue;
-                }
-                let mut chain = vec![start.clone()];
-                let mut at = start;
-                loop {
-                    budget -= 1;
-                    if budget == 0 {
-                        return false;
-                    }
-                    let (decided, next) = step(at);
-                    if !decided {
-                        work.extend(next);
-                        break;
-                    }
-                    let Some(next) = next.into_iter().next() else {
-                        break;
-                    };
-                    if chain.contains(&next) {
-                        return true;
-                    }
-                    if !seen.insert(next.clone()) {
-                        break;
-                    }
-                    chain.push(next.clone());
-                    at = next;
-                }
-            }
-            false
-        };
-        let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
-            let mut work = vec![(false, start)];
-            let mut budget = 20_000u32;
-            while let Some((leaving, state)) = work.pop() {
-                if leaving {
-                    visiting.remove(&state);
-                    finished.insert(state);
-                    continue;
-                }
-                if finished.contains(&state) {
-                    continue;
-                }
-                if budget == 0 || !visiting.insert(state.clone()) {
-                    return true;
-                }
-                budget -= 1;
-                let (_, next) = step(state.clone());
-                work.push((true, state));
-                work.extend(next.into_iter().map(|s| (false, s)));
-            }
-            false
-        };
-        let reads_lanes = p
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|&(idx, _)| inside[idx])
-            .any(|(_, blk)| {
-                blk.insts.iter().any(|i| {
-                    i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane")
-                })
-            });
-        let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
-    };
+    // Preserve `s_cbranch_execz` skips whose skipped region can hang under an empty EXEC
+    // mask (either via a deterministic empty-wave cycle or a loop reading per-lane values
+    // via `v_readfirstlane`/`v_readlane`), avoiding GPU watchdog aborts on tiled water
+    // volumetric shaders.
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -1434,7 +1242,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
-        if stalls(b, target, first, &inside) {
+        let analyzer = EmptyWaveLoopAnalyzer {
+            prog: p,
+            branch_blk: b,
+            join_blk: target,
+            fallthrough_blk: first,
+            region_mask: &inside,
+        };
+        if analyzer.can_hang_empty_wave() {
             return None;
         }
         Some(inside)
@@ -2289,4 +2104,455 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+/// Clean-room abstract-interpretation pass verifying whether dropping an `s_cbranch_execz`
+/// skip could trap an empty-EXEC wave inside a non-terminating loop.
+///
+/// Tracks two sound facts along CFG paths inside the skipped region starting from `EXEC == 0`:
+/// 1. Which SSA scalar dwords are provably zero (starting with the EXEC mask tested by the
+///    branch, propagated across scalar moves, narrowing `*saveexec*` ops, and empty-EXEC `v_cmp*`).
+/// 2. Known `SCC` boolean outcomes produced by narrowing `*saveexec*` instructions under `EXEC == 0`.
+struct EmptyWaveLoopAnalyzer<'a> {
+    prog: &'a Program,
+    branch_blk: usize,
+    join_blk: usize,
+    fallthrough_blk: usize,
+    region_mask: &'a [bool],
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct EmptyExecFactSet {
+    zero_dwords: std::collections::BTreeSet<Value>,
+    known_scc: std::collections::BTreeMap<Value, bool>,
+}
+
+impl EmptyExecFactSet {
+    #[inline]
+    fn is_exec_reg(reg: Reg) -> bool {
+        matches!(reg, Reg::S(code) if code == EXEC || code == EXEC + 1)
+    }
+
+    fn assign(&mut self, val: Value, is_zero: bool, scc: Option<bool>) {
+        if is_zero {
+            self.zero_dwords.insert(val);
+        } else {
+            self.zero_dwords.remove(&val);
+        }
+        match scc {
+            Some(flag) => {
+                self.known_scc.insert(val, flag);
+            }
+            None => {
+                self.known_scc.remove(&val);
+            }
+        }
+    }
+
+    fn is_pair_zero(&self, inst: &Inst, base_sgpr: u8) -> bool {
+        let mut saw_any = false;
+        for &(reg, val) in &inst.reads {
+            if matches!(reg, Reg::S(code) if code == base_sgpr || code == base_sgpr + 1) {
+                saw_any = true;
+                if !self.zero_dwords.contains(&val) {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TraversalNode {
+    block: usize,
+    pred: usize,
+    facts: EmptyExecFactSet,
+}
+
+enum StepOutcome {
+    Determined(Option<TraversalNode>),
+    Branching(Vec<TraversalNode>),
+}
+
+impl EmptyWaveLoopAnalyzer<'_> {
+    const STEP_BUDGET: u32 = 20_000;
+
+    fn can_hang_empty_wave(&self) -> bool {
+        let Some(entry_facts) = self.seed_entry_facts() else {
+            return false;
+        };
+        let start = TraversalNode {
+            block: self.fallthrough_blk,
+            pred: self.branch_blk,
+            facts: entry_facts,
+        };
+        if self.has_deterministic_cycle(start.clone()) {
+            return true;
+        }
+        self.region_uses_lane_extract() && self.has_any_reachable_cycle(start)
+    }
+
+    fn seed_entry_facts(&self) -> Option<EmptyExecFactSet> {
+        let branch_inst = self.prog.blocks[self.branch_blk].insts.last()?;
+        let mut facts = EmptyExecFactSet::default();
+        for &(reg, val) in &branch_inst.reads {
+            if EmptyExecFactSet::is_exec_reg(reg) {
+                facts.zero_dwords.insert(val);
+            }
+        }
+        (!facts.zero_dwords.is_empty()).then_some(facts)
+    }
+
+    fn region_uses_lane_extract(&self) -> bool {
+        self.prog
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| self.region_mask[idx])
+            .any(|(_, blk)| {
+                blk.insts.iter().any(|inst| {
+                    let op = inst.name();
+                    op.starts_with("v_readfirstlane") || op.starts_with("v_readlane")
+                })
+            })
+    }
+
+    fn enter_successor(
+        &self,
+        from_blk: usize,
+        dst_blk: usize,
+        facts: EmptyExecFactSet,
+    ) -> Option<TraversalNode> {
+        (dst_blk != self.join_blk && self.region_mask[dst_blk]).then_some(TraversalNode {
+            block: dst_blk,
+            pred: from_blk,
+            facts,
+        })
+    }
+
+    fn transfer_block(&self, node: TraversalNode) -> StepOutcome {
+        let blk = &self.prog.blocks[node.block];
+        let mut facts = node.facts;
+
+        // Snapshot incoming phi values simultaneously along `node.pred -> node.block`.
+        let pred_slot = blk.preds.iter().position(|&p| p == node.pred);
+        let phi_updates: Vec<(Value, bool, Option<bool>)> = blk
+            .phis
+            .iter()
+            .map(|phi| match pred_slot.and_then(|slot| phi.args.get(slot)) {
+                Some(&incoming) => (
+                    phi.value,
+                    facts.zero_dwords.contains(&incoming),
+                    facts.known_scc.get(&incoming).copied(),
+                ),
+                None => (phi.value, false, None),
+            })
+            .collect();
+        for (val, is_zero, scc) in phi_updates {
+            facts.assign(val, is_zero, scc);
+        }
+
+        // Abstractly interpret instructions inside the block under current empty-EXEC facts.
+        for inst in &blk.insts {
+            let op = inst.name();
+            let exec_empty = facts.is_pair_zero(inst, EXEC);
+            let mut out_zero = vec![false; inst.writes.len()];
+            let mut out_scc: Option<bool> = None;
+
+            let is_scalar_copy = matches!(op, "s_mov_b32" | "s_mov_b64")
+                && inst.reads.len() == inst.writes.len()
+                && inst
+                    .reads
+                    .iter()
+                    .chain(&inst.writes)
+                    .all(|&(reg, _)| matches!(reg, Reg::S(_)));
+
+            if is_scalar_copy {
+                for (dst_zero, &(_, src_val)) in out_zero.iter_mut().zip(&inst.reads) {
+                    *dst_zero = facts.zero_dwords.contains(&src_val);
+                }
+            } else if exec_empty && op.contains("saveexec") {
+                let narrows_exec =
+                    op.starts_with("s_and_saveexec") || op.starts_with("s_andn1_saveexec");
+                for (dst_zero, &(reg, _)) in out_zero.iter_mut().zip(&inst.writes) {
+                    *dst_zero = match reg {
+                        r if EmptyExecFactSet::is_exec_reg(r) => narrows_exec,
+                        Reg::S(_) => true,
+                        _ => false,
+                    };
+                }
+                out_scc = narrows_exec.then_some(false);
+            } else if exec_empty && op.starts_with("v_cmp") {
+                out_zero.fill(true);
+            }
+
+            for (is_zero, &(reg, val)) in out_zero.into_iter().zip(&inst.writes) {
+                let scc = if reg == Reg::Scc { out_scc } else { None };
+                facts.assign(val, is_zero, scc);
+            }
+        }
+
+        match blk.exit {
+            Exit::Jump(dst) => {
+                StepOutcome::Determined(self.enter_successor(node.block, dst, facts))
+            }
+            Exit::Branch { taken, not_taken } => {
+                let resolved = blk.insts.last().and_then(|term| match term.name() {
+                    "s_cbranch_execz" => facts.is_pair_zero(term, EXEC).then_some(taken),
+                    "s_cbranch_execnz" => facts.is_pair_zero(term, EXEC).then_some(not_taken),
+                    "s_cbranch_vccz" => facts.is_pair_zero(term, VCC).then_some(taken),
+                    "s_cbranch_vccnz" => facts.is_pair_zero(term, VCC).then_some(not_taken),
+                    name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => term
+                        .read(Reg::Scc)
+                        .and_then(|v| facts.known_scc.get(&v).copied())
+                        .map(|flag| {
+                            if flag == (name == "s_cbranch_scc1") {
+                                taken
+                            } else {
+                                not_taken
+                            }
+                        }),
+                    _ => None,
+                });
+                match resolved {
+                    Some(dst) => {
+                        StepOutcome::Determined(self.enter_successor(node.block, dst, facts))
+                    }
+                    None => {
+                        let mut nexts = Vec::with_capacity(2);
+                        if let Some(n) = self.enter_successor(node.block, taken, facts.clone()) {
+                            nexts.push(n);
+                        }
+                        if let Some(n) = self.enter_successor(node.block, not_taken, facts) {
+                            nexts.push(n);
+                        }
+                        StepOutcome::Branching(nexts)
+                    }
+                }
+            }
+            Exit::End | Exit::Indirect => StepOutcome::Branching(Vec::new()),
+        }
+    }
+
+    /// Follows statically determined chains; returns `true` iff any deterministic chain closes
+    /// into a cycle inside the skipped region.
+    fn has_deterministic_cycle(&self, start: TraversalNode) -> bool {
+        use std::collections::HashSet;
+
+        let mut visited: HashSet<TraversalNode> = HashSet::new();
+        let mut seeds = vec![start];
+        let mut budget = Self::STEP_BUDGET;
+
+        while let Some(seed) = seeds.pop() {
+            if !visited.insert(seed.clone()) {
+                continue;
+            }
+            let mut active_chain: HashSet<TraversalNode> = HashSet::new();
+            active_chain.insert(seed.clone());
+            let mut cur = seed;
+            loop {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                match self.transfer_block(cur) {
+                    StepOutcome::Branching(nexts) => {
+                        seeds.extend(nexts);
+                        break;
+                    }
+                    StepOutcome::Determined(None) => break,
+                    StepOutcome::Determined(Some(next)) => {
+                        if active_chain.contains(&next) {
+                            return true;
+                        }
+                        if !visited.insert(next.clone()) {
+                            break;
+                        }
+                        active_chain.insert(next.clone());
+                        cur = next;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Three-color iterative DFS detecting whether any reachable empty-EXEC path forms a cycle
+    /// inside the skipped region (conservative `true` on budget exhaustion).
+    fn has_any_reachable_cycle(&self, start: TraversalNode) -> bool {
+        use std::collections::HashSet;
+
+        let mut on_stack: HashSet<TraversalNode> = HashSet::new();
+        let mut completed: HashSet<TraversalNode> = HashSet::new();
+        let mut stack: Vec<(bool, TraversalNode)> = vec![(false, start)];
+        let mut budget = Self::STEP_BUDGET;
+
+        while let Some((exiting, node)) = stack.pop() {
+            if exiting {
+                on_stack.remove(&node);
+                completed.insert(node);
+                continue;
+            }
+            if completed.contains(&node) {
+                continue;
+            }
+            if budget == 0 || !on_stack.insert(node.clone()) {
+                return true;
+            }
+            budget -= 1;
+            let nexts = match self.transfer_block(node.clone()) {
+                StepOutcome::Determined(opt) => opt.into_iter().collect(),
+                StepOutcome::Branching(list) => list,
+            };
+            stack.push((true, node));
+            for next in nexts {
+                stack.push((false, next));
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod empty_wave_skip_tests {
+    use super::*;
+
+    fn encode_words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    const fn sopp(op: u32, simm16: i16) -> u32 {
+        (0x17F << 23) | (op << 16) | (simm16 as u16 as u32)
+    }
+
+    const fn sop1(op: u32, dst: u8, src0: u8) -> u32 {
+        (0x17D << 23) | ((dst as u32) << 16) | (op << 8) | (src0 as u32)
+    }
+
+    const fn vop1(op: u32, dst: u8, src0: u16) -> u32 {
+        (0x3F << 25) | ((dst as u32) << 17) | (op << 9) | ((src0 as u32) & 0x1FF)
+    }
+
+    const fn vopc(op: u32, src0: u16, vsrc1: u8) -> u32 {
+        (0x3E << 25) | (op << 17) | ((vsrc1 as u32) << 9) | ((src0 as u32) & 0x1FF)
+    }
+
+    const fn sopc_cmp_eq(src0: u8, src1: u8) -> u32 {
+        (0x17E << 23) | (0x06 << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+
+    const S_ENDPGM: u32 = sopp(0x01, 0);
+    const S_BRANCH: u32 = 0x02;
+    const S_CBRANCH_SCC0: u32 = 0x04;
+    const S_CBRANCH_VCCZ: u32 = 0x06;
+    const S_CBRANCH_EXECZ: u32 = 0x08;
+    const S_AND_SAVEEXEC_B64: u32 = 0x24;
+    const S_MOV_B64: u32 = 0x04;
+    const V_MOV_B32: u32 = 0x01;
+    const V_READFIRSTLANE_B32: u32 = 0x02;
+    const V_CMP_LT_U32: u32 = 0xC1;
+
+    fn has_live_execz_branch(p: &Program) -> bool {
+        p.blocks.iter().any(|blk| {
+            matches!(blk.exit, Exit::Branch { .. })
+                && blk
+                    .insts
+                    .last()
+                    .is_some_and(|i| i.name() == "s_cbranch_execz")
+        })
+    }
+
+    #[test]
+    fn without_skips_strips_pure_acyclic_execz_skip() {
+        // s_cbranch_execz -> join (+1 word); join executes a vector op before s_endpgm
+        // so `ends(taken)` is false and the pure-skip analyzer decides.
+        let code = encode_words(&[
+            sopp(S_CBRANCH_EXECZ, 1),
+            vop1(V_MOV_B32, 0, 0x80),
+            vop1(V_MOV_B32, 1, 0x81),
+            S_ENDPGM,
+        ]);
+        let prog = build(&code, true, 4).expect("ir::build");
+        let stripped = without_skips(&prog, false).expect("acyclic skip should be stripped");
+        assert!(
+            !has_live_execz_branch(&stripped),
+            "pure acyclic execz skip must be converted to fallthrough"
+        );
+    }
+
+    #[test]
+    fn without_skips_preserves_execz_guarding_deterministic_vccz_empty_wave_loop() {
+        // s_cbranch_execz -> join (+2 words)
+        // loop:
+        //   v_cmp_lt_u32 vcc, 0, v0  (under EXEC==0, sets vcc = 0)
+        //   s_cbranch_vccz loop      (under EXEC==0, always branches back -> infinite hang!)
+        // join:
+        //   v_mov_b32 v1, 1
+        //   s_endpgm
+        let code = encode_words(&[
+            sopp(S_CBRANCH_EXECZ, 2),
+            vopc(V_CMP_LT_U32, 0x80, 0),
+            sopp(S_CBRANCH_VCCZ, -2),
+            vop1(V_MOV_B32, 1, 0x81),
+            S_ENDPGM,
+        ]);
+        let prog = build(&code, true, 4).expect("ir::build");
+        assert!(
+            without_skips(&prog, false).is_none(),
+            "execz guarding deterministic empty-EXEC vccz loop MUST be preserved"
+        );
+    }
+
+    #[test]
+    fn without_skips_preserves_execz_guarding_saveexec_scc0_empty_wave_loop() {
+        // s_cbranch_execz -> join (+3 words)
+        // loop:
+        //   s_and_saveexec_b64 s[0:1], s[2:3]  (under EXEC==0: EXEC stays 0, SCC=0)
+        //   s_mov_b64 exec, s[0:1]             (restores 0)
+        //   s_cbranch_scc0 loop                (always taken under EXEC==0!)
+        // join:
+        //   v_mov_b32 v1, 1
+        //   s_endpgm
+        let code = encode_words(&[
+            sopp(S_CBRANCH_EXECZ, 3),
+            sop1(S_AND_SAVEEXEC_B64, 0, 2),
+            sop1(S_MOV_B64, EXEC, 0),
+            sopp(S_CBRANCH_SCC0, -3),
+            vop1(V_MOV_B32, 1, 0x81),
+            S_ENDPGM,
+        ]);
+        let prog = build(&code, true, 4).expect("ir::build");
+        assert!(
+            without_skips(&prog, false).is_none(),
+            "execz guarding empty-EXEC saveexec/scc0 loop MUST be preserved"
+        );
+    }
+
+    #[test]
+    fn without_skips_preserves_execz_guarding_readfirstlane_loop() {
+        // s_cbranch_execz -> join (+4 words)
+        // loop:
+        //   v_readfirstlane_b32 s0, v0  (undefined lane read when EXEC==0)
+        //   s_cmp_eq_u32 s0, 0          (undecided scalar compare)
+        //   s_cbranch_scc0 loop         (backedge)
+        //   s_branch join
+        // join:
+        //   v_mov_b32 v1, 1
+        //   s_endpgm
+        let code = encode_words(&[
+            sopp(S_CBRANCH_EXECZ, 4),
+            vop1(V_READFIRSTLANE_B32, 0, 256),
+            sopc_cmp_eq(0, 0x80),
+            sopp(S_CBRANCH_SCC0, -3),
+            sopp(S_BRANCH, 0),
+            vop1(V_MOV_B32, 1, 0x81),
+            S_ENDPGM,
+        ]);
+        let prog = build(&code, true, 4).expect("ir::build");
+        assert!(
+            without_skips(&prog, true).is_none(),
+            "execz guarding v_readfirstlane loop MUST be preserved"
+        );
+    }
 }

@@ -264,6 +264,7 @@ pub(crate) fn heap_structures(bind_list: &HostList, program: &str) -> bool {
         Bound::DroppedUnready.note(program);
         return false;
     };
+    bind_list.mark_reads_rt();
     SlotEvent::Dispatches.note();
     // Slots the title has written with another view since are let go.
     let named: Vec<(u64, u64)> = with_registry(|registry| {

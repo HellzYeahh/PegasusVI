@@ -151,6 +151,12 @@ impl Shadow {
         title_va - self.start
     }
 
+    /// Title start address and byte length of this copy.
+    #[inline]
+    pub(crate) fn bounds(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
+
     /// Where the host GPU sees title address `title_va`.
     pub(crate) fn gpu(&self, title_va: u64) -> u64 {
         self.offset(title_va) + self.gpu

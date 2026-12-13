@@ -209,6 +209,7 @@ impl Host {
                 plan.record(run, list, fast.as_ref(), &mut tally);
             }
             drop(fast);
+            crate::bar_memory::flush_wc();
             // SAFETY: our open list, sent on the queue of its type; the
             // caller keeps what it reads and writes until `submission` has
             // finished.
@@ -249,6 +250,16 @@ impl Host {
         let _span = pegasus_tracy::zone!("copy_send");
         if lent.is_empty() {
             return;
+        }
+        if crate::pegasus_async::is_active() {
+            let mut dests: Vec<usize> = Vec::with_capacity(lent.len().min(16));
+            for copy in lent {
+                let raw = copy.dest.as_raw() as usize;
+                if !dests.contains(&raw) {
+                    dests.push(raw);
+                }
+            }
+            crate::pegasus_async::copy_wait_for_writes(&self.copy_queue, &dests);
         }
         let batched = crate::perf_flags::opt_copy_batch();
         let shape = |index: usize| {
@@ -346,7 +357,17 @@ impl Host {
     /// there is seen by all GPU work that has not run, so the title itself
     /// keeps lists still to run from depending on those bytes as they were;
     /// nothing the layer's own work does reads or writes these copies.
-    pub(super) fn small_and_heap_send(&self, submission: u64, mut gathered: Ahead<'_>) {
+    #[cfg(test)]
+    pub(super) fn small_and_heap_send(&self, submission: u64, gathered: Ahead<'_>) {
+        self.small_and_heap_send_with_rt(submission, gathered, None);
+    }
+
+    pub(super) fn small_and_heap_send_with_rt(
+        &self,
+        submission: u64,
+        mut gathered: Ahead<'_>,
+        mut pre_wait_rt: Option<&mut Option<u64>>,
+    ) {
         let _span = pegasus_tracy::zone!("small_and_heap_send");
         let chunks = pieces::take();
         let waiting_sends = if shadow::owned_uploads_pending() {
@@ -415,6 +436,22 @@ impl Host {
         }
         if readbacks.is_empty() {
             return;
+        }
+        if crate::pegasus_async::is_active() {
+            let dests: Vec<usize> = readbacks
+                .iter()
+                .map(|item| item.shadow.buffer.as_raw() as usize)
+                .collect();
+            if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&dests) {
+                if gathered.is_some()
+                    && let Some(slot) = pre_wait_rt.as_deref_mut()
+                {
+                    *slot = Some(slot.map_or(hazard, |cur| cur.max(hazard)));
+                } else {
+                    crate::pegasus_submit::drain();
+                    crate::pegasus_async::direct_wait(&self.queues[MAIN], MAIN, hazard);
+                }
+            }
         }
         self.graphics_send(SEND_READ_BACK_COPIES, |touch| {
             readbacks
@@ -493,6 +530,16 @@ impl Host {
         if readbacks.is_empty() {
             return;
         }
+        if crate::pegasus_async::is_active() {
+            let dests: Vec<usize> = readbacks
+                .iter()
+                .map(|item| item.shadow.buffer.as_raw() as usize)
+                .collect();
+            if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&dests) {
+                crate::pegasus_submit::drain();
+                crate::pegasus_async::direct_wait(&self.queues[MAIN], MAIN, hazard);
+            }
+        }
         self.graphics_send(SEND_READ_BACK_COPIES, |touch| {
             readbacks
                 .iter()
@@ -538,6 +585,7 @@ impl Host {
 /// then each readback object's bytes into its copy, oldest first (a later
 /// send holds later bytes).
 fn record_readbacks(list: &ID3D12GraphicsCommandList, sends: &[QueuedUpload]) {
+    crate::bar_memory::flush_wc();
     let behind_writes = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         ..Default::default()

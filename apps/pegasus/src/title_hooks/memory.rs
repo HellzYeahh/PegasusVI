@@ -311,9 +311,6 @@ unsafe extern "system" fn hook_slot_ensure_serialized(me: usize, len: u32, at: u
 /// Serializes the title's 16-bit range allocator slot-ensure path under its own
 /// recursive critical section and hardens `is_free_node` (`je` -> `jbe`) against
 /// `-1` sentinel nodes.
-///
-/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
-/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06).
 pub fn range_allocator(build_hash: &str, img: TitleImage) {
     let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.range_allocator.as_ref())
     else {

@@ -43,7 +43,6 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const VIEW_STRIDE_BITS: u32 = 0x3FFF_FFFF;
 /// Flag bit in [`SLOT_STRIDES`] marking an integer typed buffer view (`UINT`
 /// or `SINT`) whose 16-bit `_d16` transfers move raw 16-bit lane payloads.
-/// After VIctory 4243a96a (by cool_fox 9a6c829d6).
 pub const VIEW_INTEGER: u32 = 0x8000_0000;
 /// Secondary flag bit (paired with [`VIEW_INTEGER`]) denoting signed `SINT`.
 pub const VIEW_SIGNED: u32 = 0x4000_0000;

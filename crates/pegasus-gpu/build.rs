@@ -11,14 +11,28 @@ const ALLOCATOR_SOURCES: [&str; 2] = ["d3d12ma/D3D12MemAlloc.cpp", "d3d12ma/shim
 /// The static library's name; `texheap.rs` links to the functions in it.
 const ALLOCATOR_LIB: &str = "pegasus_d3d12ma";
 
+/// Static library holding the MSVC SEH PSO-creation isolation trampoline (`seh/pso_seh.c`).
+const SEH_DIR: &str = "seh";
+const SEH_SOURCE: &str = "seh/pso_seh.c";
+const SEH_LIB: &str = "pegasus_pso_seh";
+
 fn main() {
     println!("cargo:rerun-if-changed={ALLOCATOR_DIR}");
+    println!("cargo:rerun-if-changed={SEH_DIR}");
     emit_git_sha();
     // D3D12 exists only on Windows, so other targets build without the allocator.
     let target_has_d3d12 = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     if target_has_d3d12 {
         build_allocator();
+        build_pso_seh();
     }
+}
+
+fn build_pso_seh() {
+    let mut seh = cc::Build::new();
+    seh.file(SEH_SOURCE);
+    seh.warnings(true);
+    seh.compile(SEH_LIB);
 }
 
 fn build_allocator() {

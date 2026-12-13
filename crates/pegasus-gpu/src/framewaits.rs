@@ -26,7 +26,7 @@ pub(crate) enum LayerCall {
 pub(crate) use LayerCall as Call;
 
 const CALL_COUNT: usize = 6;
-/// The calls' names in the report; the benchmark log parser keys its
+/// The calls' names in the report; `tools/bench_gate/bench_parse.py` keys its
 /// per-call series by them, so they stay as earlier runs printed them.
 const CALL_LABELS: [&str; CALL_COUNT] = [
     "ExecuteCommandLists",
@@ -324,7 +324,7 @@ fn emit_sleep_report(denom: f64) {
                 1 => String::from("below the title's image"),
                 k => format!("+{:#x}", k - 1),
             };
-            // The benchmark log parser reads each part by pattern.
+            // `tools/bench_gate/bench_parse.py` reads each part by pattern.
             format!(
                 "{site} Sleep({max_ms}) {:.1} calls, {:.3} ms asleep, {:.3} ms between the calls of a loop",
                 calls as f64 / denom,
@@ -334,7 +334,7 @@ fn emit_sleep_report(denom: f64) {
         })
         .collect();
 
-    // Parsed by the benchmark log parser: the words up to "threads
+    // Parsed by `tools/bench_gate/bench_parse.py`: the words up to "threads
     // added up): " and each part's shape must stay.
     tracing::info!(
         "the title's own Sleep calls (PEGASUS_CARD_TIMES), per frame over {denom:.0} frames, by where in the \
@@ -381,7 +381,7 @@ pub(crate) fn report(frame_count: f64) {
         .filter_map(|(acc, label)| {
             let (cnt, us, peak) = acc.drain();
             (cnt > 0).then(|| {
-                // "<name> <ms> (<calls>, <longest ms>)", as the benchmark log parser reads it.
+                // "<name> <ms> (<calls>, <longest ms>)", as bench_parse.py reads it.
                 format!(
                     "{label} {:.2} ({:.1}, {:.2})",
                     us as f64 / 1000.0 / denom,
@@ -421,7 +421,7 @@ pub(crate) fn report(frame_count: f64) {
     } else {
         fence_lines.join("; ")
     };
-    // Parsed by the benchmark log parser: keep the fixed words
+    // Parsed by `tools/bench_gate/bench_parse.py`: keep the fixed words
     // around each value.
     tracing::info!(
         "the title's frame in the layer (PEGASUS_CARD_TIMES), per frame over {denom:.0} frames: its calls as ms \

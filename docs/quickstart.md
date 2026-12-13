@@ -20,7 +20,7 @@ pegasus-public\
     │   ├── D3D12Core.dll        DirectX 12 Agility SDK 1.621.0 runtime (D3D12SDKVersion = 621)
     │   └── d3d12SDKLayers.dll   DirectX 12 Agility SDK 1.621.0 debug layers (optional/redistributable)
     ├── shader-replace\      Pre-compiled replacement shaders (*.dxil, *.views, *.interface)
-    ├── dlss\                NVIDIA DLSS / Ray Reconstruction / Frame Generation DLLs (included in portable release)
+    ├── dlss\                (Optional) NVIDIA DLSS / FG / RR DLLs (from the optional DLSS release packs)
     └── fsr\                 (Optional) Drop amd_fidelityfx_*_dx12.dll here
 ```
 

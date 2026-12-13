@@ -563,6 +563,7 @@ impl Host {
         if newest > 0 {
             bury(newest);
         }
+        crate::pegasus_async::reclaim_completed();
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Relaxed);
     }
 

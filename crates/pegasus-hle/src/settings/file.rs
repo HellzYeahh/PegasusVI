@@ -200,6 +200,10 @@ fn localize_start_reason(reason: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => {
             "setting.start_reason.no_upscaler_or_reset"
         }
+        "the title reads this setting once, at start" => "setting.start_reason.boot_only",
+        "the title rebuilds these resources only on launch" => {
+            "setting.start_reason.boot_resources"
+        }
         _ => return reason,
     };
     pegasus_core::i18n::text(i18n_key)

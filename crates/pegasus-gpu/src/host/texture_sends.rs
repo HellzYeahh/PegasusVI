@@ -7,15 +7,14 @@
 //! submission's own call where the submission gathers them, else sent
 //! alone (`Host::send_off`).
 //!
-//! Buffer-to-texture copies go through the Agility SDK's batched
-//! `CopyTextureRegions` where the list takes it, with at most one copy per
-//! destination texture in a batch: NVIDIA 621.47 (Agility 1.620.2)
-//! corrupts earlier subresources when one batch writes two subresources of
-//! the same texture ([`OnePerTexture`]). A mip upload, which writes several
-//! subresources of one texture, keeps to `CopyTextureRegion`.
+//! Buffer-to-texture and mip-copy commands use standard
+//! `ID3D12GraphicsCommandList::CopyTextureRegion` (`copy_region`).
+//! `ID3D12GraphicsCommandList12::CopyTextureRegions` on NVIDIA `621.47`
+//! (Agility `1.620.2` / `1.621.0`) silently corrupts `BUFFER_TO_TEXTURE`
+//! uploads — including single-subresource `R8_UNORM` Scaleform glyph atlases
+//! and Bink2 Y/Cb/Cr video planes even with one destination texture per batch.
 
 use std::collections::BTreeSet;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -24,11 +23,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::core::Interface as _;
 
 use super::send_lists::Ahead;
-use super::{FastSet, Host, finished_through, keep_small, retire, transition};
-use crate::agility12::{CommandList12, D3D12_TEXTURE_COPY_DESC, buf_to_tex_desc};
+use super::{Host, finished_through, keep_small, retire, transition};
 use crate::queues::{MAIN, SEND_EVENT_TEXTURES, SEND_MIP_HANDLES, SEND_OBJECT_TEXTURES};
 use crate::texevents::{self, FirstNeed, RegistryTexture};
 use crate::{descriptor, mips, slotfree};
@@ -74,49 +71,6 @@ unsafe fn copy_region(
 ) {
     // SAFETY: promised by the caller.
     unsafe { list.CopyTextureRegion(to, 0, 0, 0, from, None) };
-}
-
-/// Batches of copy descriptions with each destination at most once per
-/// batch: a description whose destination the open batch already writes
-/// sends that batch first and starts the next.
-pub(super) struct OnePerTexture<'b, K, D> {
-    batch: &'b mut Vec<D>,
-    in_batch: FastSet<K>,
-}
-
-impl<'b, K: Eq + Hash + Copy, D> OnePerTexture<'b, K, D> {
-    pub(super) fn new(batch: &'b mut Vec<D>) -> Self {
-        Self {
-            batch,
-            in_batch: FastSet::default(),
-        }
-    }
-
-    /// Adds `desc`, writing `texture`; `send` takes a full batch.
-    pub(super) fn add(&mut self, texture: K, desc: D, mut send: impl FnMut(&[D])) {
-        if !self.in_batch.insert(texture) {
-            send(self.batch);
-            self.batch.clear();
-            self.in_batch.clear();
-            // The new batch opens with this texture's description.
-            self.in_batch.insert(texture);
-        }
-        self.batch.push(desc);
-    }
-
-    /// Sends what is left, if anything.
-    pub(super) fn finish(self, mut send: impl FnMut(&[D])) {
-        if !self.batch.is_empty() {
-            send(self.batch);
-        }
-    }
-}
-
-/// [`OnePerTexture`] on a list's batched texture copies.
-fn send_batch(fast: &CommandList12) -> impl FnMut(&[D3D12_TEXTURE_COPY_DESC]) + '_ {
-    // SAFETY: the list is open; every description names live resources
-    // the caller keeps until its submission has finished.
-    move |descs| unsafe { fast.copy_texture_regions(descs) }
 }
 
 /// A texture a mip list touches, and the state the list leaves it in so
@@ -284,43 +238,19 @@ impl Host {
                 if !into_copy.is_empty() {
                     list.ResourceBarrier(&into_copy);
                 }
-                match CommandList12::from_list(list) {
-                    Some(fast) => crate::agility12::with_texture_batch(|descs| {
-                        let mut batches = OnePerTexture::new(descs);
-                        for queued in &drain.copies {
-                            let Some((buffer, copies)) = queued.copies() else {
-                                continue;
-                            };
-                            let Some(texture) = queued.target.created_texture() else {
-                                continue;
-                            };
-                            let key = texture.as_raw() as usize;
-                            for (index, footprint) in copies {
-                                batches.add(
-                                    key,
-                                    buf_to_tex_desc(buffer, texture, index, footprint),
-                                    send_batch(&fast),
-                                );
-                            }
-                        }
-                        batches.finish(send_batch(&fast));
-                    }),
-                    None => {
-                        for queued in &drain.copies {
-                            let Some((buffer, copies)) = queued.copies() else {
-                                continue;
-                            };
-                            let Some(texture) = queued.target.created_texture() else {
-                                continue;
-                            };
-                            for (index, footprint) in copies {
-                                copy_region(
-                                    list,
-                                    &subresource_of(texture, index),
-                                    &footprint_in(buffer, footprint),
-                                );
-                            }
-                        }
+                for queued in &drain.copies {
+                    let Some((buffer, copies)) = queued.copies() else {
+                        continue;
+                    };
+                    let Some(texture) = queued.target.created_texture() else {
+                        continue;
+                    };
+                    for (index, footprint) in copies {
+                        copy_region(
+                            list,
+                            &subresource_of(texture, index),
+                            &footprint_in(buffer, footprint),
+                        );
                     }
                 }
                 if !out_of_copy.is_empty() {
@@ -384,7 +314,6 @@ impl Host {
         // upload buffers are live (the buffers retired below), footprints
         // and subresources inside them.
         unsafe {
-            let fast = CommandList12::from_list(list);
             let mut moves: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
             for step in &steps {
                 match step {
@@ -421,28 +350,9 @@ impl Host {
                         touched.move_to(source, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut moves);
                         touched.move_to(target, D3D12_RESOURCE_STATE_COPY_DEST, &mut moves);
                         flush_barriers(list, &mut moves);
-                        match fast.as_ref().filter(|_| subresources.len() > 1) {
-                            Some(fast) => crate::agility12::with_texture_batch(|descs| {
-                                descs.extend(subresources.iter().map(|&(read, write)| {
-                                    crate::agility12::tex_to_tex_desc(
-                                        touched.texture(target),
-                                        write,
-                                        touched.texture(source),
-                                        read,
-                                    )
-                                }));
-                                fast.copy_texture_regions(descs);
-                            }),
-                            None => {
-                                for &(read, write) in subresources {
-                                    let to = subresource_of(touched.texture(target), write);
-                                    copy_region(
-                                        list,
-                                        &to,
-                                        &subresource_of(touched.texture(source), read),
-                                    );
-                                }
-                            }
+                        for &(read, write) in subresources {
+                            let to = subresource_of(touched.texture(target), write);
+                            copy_region(list, &to, &subresource_of(touched.texture(source), read));
                         }
                     }
                     DrainStep::Swap {
@@ -455,7 +365,6 @@ impl Host {
                     }
                 }
             }
-            drop(fast);
             for at in 0..touched.0.len() {
                 let rest = touched.0[at].owner.resting_state();
                 touched.move_to(at, rest, &mut moves);
@@ -519,13 +428,14 @@ impl Host {
                 .iter()
                 .any(|queued| touch.textures.contains_key(&key(queued)))
         });
-        // Each texture is taken to the copy layout once and back once.
+        // Each texture is explicitly bracketed into COPY_DEST and back out
+        // (even from LAYOUT_COMMON) so same-ECL title shader reads observe the
+        // flushed copy writes.
         let mut once = BTreeSet::new();
         let mut into_copy = Vec::new();
         let mut out_again = Vec::new();
         for queued in video_ups.iter().filter(|queued| once.insert(key(queued))) {
-            let (there, from_there) =
-                crate::barriers::bracket(&queued.host, crate::barriers::ACCESS_COPY_DEST);
+            let (there, from_there) = crate::barriers::bracket_copy_dest(&queued.host);
             into_copy.extend(there);
             out_again.extend(from_there);
         }
@@ -540,25 +450,10 @@ impl Host {
         // upload buffers are live (retired below), with every footprint
         // inside its buffer.
         unsafe {
-            match CommandList12::from_list(list) {
-                Some(fast) => crate::agility12::with_texture_batch(|descs| {
-                    let mut batches = OnePerTexture::new(descs);
-                    for queued in &video_ups {
-                        let texture = &queued.host.texture;
-                        for &(index, footprint) in &queued.copies {
-                            let desc = buf_to_tex_desc(&queued.buffer, texture, index, footprint);
-                            batches.add(texture.as_raw() as usize, desc, send_batch(&fast));
-                        }
-                    }
-                    batches.finish(send_batch(&fast));
-                }),
-                None => {
-                    for queued in &video_ups {
-                        for &(index, footprint) in &queued.copies {
-                            let to = subresource_of(&queued.host.texture, index);
-                            copy_region(list, &to, &footprint_in(&queued.buffer, footprint));
-                        }
-                    }
+            for queued in &video_ups {
+                for &(index, footprint) in &queued.copies {
+                    let to = subresource_of(&queued.host.texture, index);
+                    copy_region(list, &to, &footprint_in(&queued.buffer, footprint));
                 }
             }
         }
@@ -577,49 +472,5 @@ impl Host {
             retire(queued.buffer);
             retire(queued.host);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::OnePerTexture;
-
-    /// Feeds `(texture, desc)` pairs and returns the batches sent.
-    fn batches(feed: &[(u32, char)]) -> Vec<Vec<char>> {
-        let mut sent = Vec::new();
-        let mut scratch = Vec::new();
-        let mut batch = OnePerTexture::new(&mut scratch);
-        for &(texture, desc) in feed {
-            batch.add(texture, desc, |full| sent.push(full.to_vec()));
-        }
-        batch.finish(|rest| sent.push(rest.to_vec()));
-        sent
-    }
-
-    #[test]
-    fn distinct_textures_share_one_batch() {
-        assert_eq!(
-            batches(&[(1, 'a'), (2, 'b'), (3, 'c')]),
-            vec![vec!['a', 'b', 'c']]
-        );
-    }
-
-    #[test]
-    fn a_texture_written_twice_starts_a_new_batch_at_its_second_copy() {
-        let sent = batches(&[(1, 'a'), (2, 'b'), (1, 'c'), (2, 'd'), (2, 'e')]);
-        assert_eq!(sent, vec![vec!['a', 'b'], vec!['c', 'd'], vec!['e']]);
-    }
-
-    #[test]
-    fn one_texture_written_thrice_is_three_batches() {
-        assert_eq!(
-            batches(&[(7, 'a'), (7, 'b'), (7, 'c')]),
-            vec![vec!['a'], vec!['b'], vec!['c']]
-        );
-    }
-
-    #[test]
-    fn nothing_fed_sends_nothing() {
-        assert!(batches(&[]).is_empty());
     }
 }

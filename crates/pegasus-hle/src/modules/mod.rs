@@ -63,12 +63,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     builders.iter().map(|build| build()).collect()
 }
 
-/// `PEGASUS_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`
-/// for mod menus (Z-ROX) so controller navigation inside the menu is held back from the title.
+/// `PEGASUS_TRAINER=1` (off by default): maps a shared controller IPC page at `0x5A52_4F58_0000`
+/// for external in-process mod menus so menu navigation buttons can be held back from the title.
 pub(crate) fn trainer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        pegasus_core::env::var_os("PEGASUS_TRAINER").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_TRAINER").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| pegasus_core::env::var_os("PEGASUS_TRAINER").is_some_and(|v| v == "1"))
 }

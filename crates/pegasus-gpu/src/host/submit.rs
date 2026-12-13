@@ -32,8 +32,7 @@ use super::line::{
 use super::relay::relay_wait;
 use super::steps::{Batch, Step};
 use super::submit_rules::{
-    Crossing, Cuts, Fate, back_span, crossing, fate, graphics_only, mark_of, note_closed,
-    number_groups, widen,
+    Crossing, Cuts, Fate, back_span, crossing, fate, graphics_only, mark_of, note_closed, widen,
 };
 use super::write_back::{declared_writes, hand_back, read_backs};
 use super::{
@@ -64,9 +63,10 @@ type Lists = Vec<Option<ID3D12CommandList>>;
 type Runs<'r> = &'r [&'r HostList];
 
 /// What sending a submission ahead gives: the fence value behind each
-/// group, the value behind the whole, and when it was sent (or the slot
-/// the submit thread notes that in).
-type Signals = (Vec<u64>, u64, Sending, Option<Arc<SendingSlot>>);
+/// group, the value behind the whole, the highest async-RT compute fence
+/// launched up to this submission, and when it was sent (or the slot the
+/// submit thread notes that in).
+type Signals = (Vec<u64>, u64, u64, Sending, Option<Arc<SendingSlot>>);
 
 /// A lock's value whether or not a holder panicked.
 fn poisoned_too<T>(poison: PoisonError<T>) -> T {
@@ -95,6 +95,17 @@ struct Bundle {
     /// call instead of going to the queue on their own.
     ahead: Lists,
     cuts: Cuts,
+    /// Ordered host-side async-RT launch & wait events attached to `lists` positions.
+    rt_events: Vec<crate::pegasus_async::RtEvent>,
+    /// Optional async-RT fence wait required before `ahead` (e.g., `card_before`
+    /// or readback upload targeting a `Shadow` read by an earlier async-RT batch).
+    pre_wait_rt: Option<u64>,
+    /// Count of resource-write hazard waits added for telemetry.
+    hazard_waits: u64,
+    /// Deferred `Barrier()` + `finish_close()` jobs produced by `Host::gather`,
+    /// finalized on `pegasus-submit` (async late graphics path) or synchronously
+    /// before queue submission.
+    deferred_closes: Vec<crate::pegasus_coalesce::DeferredClose>,
 }
 
 impl Bundle {
@@ -104,6 +115,10 @@ impl Bundle {
             starts: Vec::with_capacity(lists),
             ahead: Vec::new(),
             cuts: Cuts::for_runs(lists),
+            rt_events: Vec::new(),
+            pre_wait_rt: None,
+            hazard_waits: 0,
+            deferred_closes: Vec::new(),
         }
     }
 
@@ -114,7 +129,7 @@ impl Bundle {
     }
 
     /// Puts the lists that ride along in front of the submission's own,
-    /// and moves the cuts to match.
+    /// and moves the cuts and async-RT event positions to match.
     fn join_ahead(&mut self) {
         if self.ahead.is_empty() {
             return;
@@ -124,6 +139,9 @@ impl Bundle {
         joined.append(&mut self.lists);
         self.lists = joined;
         self.cuts.put_ahead(front);
+        for ev in &mut self.rt_events {
+            ev.shift(front);
+        }
     }
 }
 
@@ -310,14 +328,30 @@ impl Host {
             self.settle(&mut held, WHY_MOST);
             paused += from.elapsed();
         }
-        self.uploads_ahead(runs, number, ride, &mut bundle.ahead);
+        self.uploads_ahead(
+            runs,
+            number,
+            ride,
+            &mut bundle.ahead,
+            &mut bundle.pre_wait_rt,
+        );
         zones::to(Place::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write runs behind them in the same call.
         let back = declared_writes(runs);
-        let (card, queue_order) =
-            self.card_before(runs, &back, sent_ahead, host_queue, bundle.ahead_if(ride));
+        let (card, queue_order) = self.card_before(
+            runs,
+            &back,
+            sent_ahead,
+            host_queue,
+            if ride { Some(&mut bundle.ahead) } else { None },
+            if ride {
+                Some(&mut bundle.pre_wait_rt)
+            } else {
+                None
+            },
+        );
         if let Some(compare) = card.as_ref().and_then(|plan| plan.compare_list.clone()) {
             bundle.lists.push(Some(compare));
         }
@@ -534,62 +568,220 @@ impl Host {
                 .values()
                 .any(|step| matches!(step, Planned::AfterLanding(..)))
         });
+        let coalesce_on = crate::perf_flags::opt_coalesce_lists()
+            && sent_ahead
+            && !ours
+            && !crate::pix::capturing();
+        struct OpenPending<'a> {
+            list: Option<&'a HostList>,
+            barriers: crate::pegasus_coalesce::BarrierBatch,
+        }
+        impl<'a> OpenPending<'a> {
+            fn flush(
+                &mut self,
+                out: &mut Lists,
+                closes: &mut Vec<crate::pegasus_coalesce::DeferredClose>,
+            ) {
+                if let Some(open) = self.list.take() {
+                    open.coalesce.set_deferred_close(false);
+                    let barriers = std::mem::take(&mut self.barriers);
+                    closes.push(crate::pegasus_coalesce::DeferredClose::new(open, barriers));
+                    out.push(open.list.cast().ok());
+                    crate::pegasus_coalesce::note_submitted_title_list();
+                } else {
+                    self.barriers.clear();
+                }
+            }
+        }
+        impl Drop for OpenPending<'_> {
+            fn drop(&mut self) {
+                if let Some(open) = self.list.take() {
+                    crate::pegasus_coalesce::DeferredClose::new(
+                        open,
+                        std::mem::take(&mut self.barriers),
+                    )
+                    .finish();
+                }
+            }
+        }
+        let mut pending_open = OpenPending {
+            list: None,
+            barriers: crate::pegasus_coalesce::BarrierBatch::default(),
+        };
+        let mut in_submit_rt_reads: Vec<crate::pegasus_async::ResourceRange> = Vec::new();
         for (index, run) in runs.iter().enumerate() {
             zones::to(Place::Steps);
             if fills_wait {
                 paused += fills_landed(index);
             }
-            let stepped = run.run_deferred(steps);
+            let (had_deferred, has_gpu_deferred) = run.run_deferred_classified(steps);
             zones::to(Place::Preludes);
             bundle.starts.push(bundle.lists.len());
             let rerun = run.repeat();
+            let async_rec = if !rerun.resubmitted {
+                run.async_rt.take_ready()
+            } else {
+                None
+            };
+            let had_async_rec = async_rec.is_some();
             if rerun.resubmitted
                 && rerun.waits_first
                 && let Some(sync) = self.sync_list(number, host_queue == COMPUTE)
             {
+                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
                 bundle.lists.push(Some(sync));
             }
             if let Some(prelude) = run.prelude(notes) {
+                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
                 bundle.lists.push(Some(prelude));
             }
+            if let Some(rec) = async_rec {
+                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                in_submit_rt_reads.extend_from_slice(&rec.read_ranges);
+                bundle
+                    .rt_events
+                    .push(crate::pegasus_async::RtEvent::Launch {
+                        pos: bundle.lists.len(),
+                        rec,
+                    });
+            }
+            if crate::pegasus_async::is_active() {
+                let reads_rt = run.reads_rt();
+                let waits_first = rerun.waits_first;
+                let written_ranges = if !reads_rt && !waits_first {
+                    run.async_rt.written_ranges()
+                } else {
+                    Vec::new()
+                };
+                let intra_hazard = !written_ranges.is_empty()
+                    && crate::pegasus_async::find_range_overlap(
+                        &in_submit_rt_reads,
+                        &written_ranges,
+                    )
+                    .is_some();
+                if reads_rt || waits_first || intra_hazard {
+                    pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                    let pos = bundle.lists.len();
+                    bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
+                        pos,
+                        target: crate::pegasus_async::RtWaitTarget::AllPending,
+                    });
+                    if intra_hazard && !reads_rt && !waits_first {
+                        bundle.hazard_waits += 1;
+                    }
+                } else if let Some(hazard) =
+                    crate::pegasus_async::hazard_fence_for_ranges(&written_ranges)
+                {
+                    pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                    let pos = bundle.lists.len();
+                    bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
+                        pos,
+                        target: crate::pegasus_async::RtWaitTarget::Fence(hazard),
+                    });
+                    bundle.hazard_waits += 1;
+                }
+            }
             cardzones::layers_before(index, host_queue);
-            let destiny = fate(
-                run.given_back(),
-                ours,
-                stepped,
-                crate::perf_flags::opt_skip_untouched_lists,
-                crate::pix::capturing,
-                || run.records_for_title(),
-                || run.skippable_after_steps(),
-            );
+            let closes_at_write = run.closes_at_write();
+            let async_only_shell = had_async_rec
+                && !ours
+                && !closes_at_write
+                && !rerun.resubmitted
+                && !crate::pix::capturing()
+                && run.records_for_title()
+                && run.is_direct_gpu_empty();
+            let effective_steps = if async_only_shell {
+                false
+            } else if coalesce_on && !closes_at_write {
+                has_gpu_deferred
+            } else {
+                had_deferred
+            };
+            let destiny = if async_only_shell && !run.given_back() {
+                Fate::LeftOut
+            } else {
+                fate(
+                    run.given_back(),
+                    ours,
+                    effective_steps,
+                    crate::perf_flags::opt_skip_untouched_lists,
+                    crate::pix::capturing,
+                    || run.records_for_title(),
+                    || run.skippable_after_steps(),
+                )
+            };
             match destiny {
                 // Given back with nothing recorded since: its allocator
                 // may have been reset, so it is not run.
                 Fate::GivenBack => allocators::count_empty_skip(),
-                // An empty title list stays out of the call; the run still
-                // has its allocator reset as usual.
+                // An empty (or zero-GPU CPU-write-only under coalescing) title
+                // list stays out of the call; the run still lands its CPU writes
+                // and has its allocator reset as usual.
                 Fate::LeftOut => {
+                    if had_deferred {
+                        crate::pegasus_coalesce::note_skipped_write_only();
+                    }
                     #[cfg(feature = "diagnostics")]
                     allocators::count_untouched_skip();
-                    cardzones::discard(run);
+                    run.finish_close_discard();
                     crate::hudless::submitted(run.hudless_taken());
                 }
                 Fate::Runs => {
-                    // Its title barriers are counted as run: the texture
-                    // layouts they leave hold from here.
-                    run.layouts_submitted();
-                    bundle.lists.push(run.list.cast().ok());
-                    // Frame generation takes the colour without the
-                    // interface this list copied (`crate::hudless`).
-                    crate::hudless::submitted(run.hudless_taken());
+                    if coalesce_on
+                        && run.records_for_title()
+                        && !has_gpu_deferred
+                        && !rerun.resubmitted
+                        && !closes_at_write
+                        && let Some(open) = pending_open.list
+                        && open.is_compute() == run.is_compute()
+                        && run.is_pure_barrier_only()
+                    {
+                        // Fold this `BARRIER_ONLY` title list directly onto the tail of
+                        // the preceding lazy-open command list, eliminating a D3D12 list
+                        // submission while keeping exact texture layout order and lifetimes.
+                        run.layouts_submitted();
+                        run.coalesce.fold_into(
+                            &open.list_v7,
+                            open.is_compute_type(),
+                            &mut pending_open.barriers,
+                        );
+                        run.finish_close_discard();
+                        crate::pegasus_coalesce::note_folded_barrier_list();
+                        crate::hudless::submitted(run.hudless_taken());
+                    } else {
+                        pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                        if bundle.deferred_closes.iter().any(|c| c.matches(run)) {
+                            crate::pegasus_coalesce::DeferredClose::finish_all(std::mem::take(
+                                &mut bundle.deferred_closes,
+                            ));
+                        }
+                        // Its title barriers are counted as run: the texture
+                        // layouts they leave hold from here.
+                        run.layouts_submitted();
+                        // Frame generation takes the colour without the
+                        // interface this list copied (`crate::hudless`).
+                        crate::hudless::submitted(run.hudless_taken());
+                        if coalesce_on && run.coalesce.is_deferred_open() && !closes_at_write {
+                            pending_open.list = Some(run);
+                        } else {
+                            run.finish_close();
+                            bundle.lists.push(run.list.cast().ok());
+                            if run.records_for_title() {
+                                crate::pegasus_coalesce::note_submitted_title_list();
+                            }
+                        }
+                    }
                 }
             }
             // A list ending at a bottom-of-pipe write a queue may wait for
             // closes a group: the fence is signalled right behind it.
-            bundle
-                .cuts
-                .placed(bundle.lists.len(), sent_ahead && run.closes_at_write());
+            let closes_group = sent_ahead && closes_at_write;
+            if closes_group {
+                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+            }
+            bundle.cuts.placed(bundle.lists.len(), closes_group);
         }
+        pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
         paused
     }
 
@@ -597,7 +789,14 @@ impl Host {
     /// the buffer objects used under an open write lock, the small and fed
     /// heap copies (signalled on the copy queue at once), the title's
     /// texture events, and the tile mappings of reserved buffers.
-    fn uploads_ahead(&self, runs: Runs<'_>, number: u64, ride: bool, ahead: &mut Lists) {
+    fn uploads_ahead(
+        &self,
+        runs: Runs<'_>,
+        number: u64,
+        ride: bool,
+        ahead: &mut Lists,
+        pre_wait_rt: &mut Option<u64>,
+    ) {
         // Without copy batching the pieces go on their own here; with it
         // they go with the small sends.
         if !opt_copy_batch() {
@@ -630,7 +829,11 @@ impl Host {
         bufobj::check::rehash_unlocked();
         zones::to(Place::SmallSend);
         if opt_copy_batch() {
-            self.small_and_heap_send(number, if ride { Some(&mut *ahead) } else { None });
+            self.small_and_heap_send_with_rt(
+                number,
+                if ride { Some(&mut *ahead) } else { None },
+                if ride { Some(pre_wait_rt) } else { None },
+            );
         } else {
             if shadow::owned_uploads_pending() {
                 self.small_send(number);
@@ -711,7 +914,7 @@ impl Host {
             || self.signalled[COMPUTE].load(Acquire),
             crate::perf_flags::opt_async_submit,
         );
-        let (marks, fence, sent_when, sent_slot) = if handed_on {
+        let (marks, fence, async_rt_fence, sent_when, sent_slot) = if handed_on {
             self.hand_on(&mut held, host_queue, &mut bundle, sends_later, queue_order)
         } else {
             self.send_from_here(&mut held, host_queue, &mut bundle, sends_later, queue_order)
@@ -746,6 +949,7 @@ impl Host {
             number: opened.number,
             queue: host_queue,
             fence,
+            async_rt_fence,
             card,
             back,
             closed: closures,
@@ -761,8 +965,9 @@ impl Host {
     }
 
     /// A submission sent ahead handed to the `pegasus-submit` thread: its
-    /// fence values are taken here, the queue's signalled value set, and
-    /// the packet queued (sent from here if the thread will not take it).
+    /// fence values and `SubmitOp` stream are planned here, the queue's
+    /// signalled value set, and the packet queued (sent from here if the
+    /// thread will not take it).
     fn hand_on(
         &self,
         held: &mut [u64; 2],
@@ -773,8 +978,16 @@ impl Host {
     ) -> Signals {
         bundle.cuts.within(bundle.lists.len());
         let ends = std::mem::take(&mut bundle.cuts.ends);
-        let (marks, whole) = number_groups(&mut held[host_queue], ends.len());
         let copy_wait = self.take_copy_wait(host_queue);
+        let (ops, marks, whole, max_rt_fence) = crate::pegasus_async::plan_submission(
+            bundle.lists.len(),
+            &ends,
+            bundle.pre_wait_rt.take(),
+            std::mem::take(&mut bundle.rt_events),
+            copy_wait,
+            &mut held[host_queue],
+            bundle.hazard_waits,
+        );
         // This core's write-combined stores are flushed before the thread
         // takes over.
         let flush_wc = crate::bar_memory::direct_feed().is_active();
@@ -789,8 +1002,8 @@ impl Host {
         let packet = crate::pegasus_submit::SubmitPacket {
             queue: host_queue,
             lists: std::mem::take(&mut bundle.lists),
-            ends,
-            marks: marks.clone(),
+            deferred_closes: std::mem::take(&mut bundle.deferred_closes),
+            ops,
             final_fence: whole,
             copy_wait,
             deferred_sends: sends_later,
@@ -801,11 +1014,17 @@ impl Host {
             self.execute_async_packet(refused);
         }
         drop(queue_order);
-        (marks, whole, cardzones::Sending::default(), slot)
+        (
+            marks,
+            whole,
+            max_rt_fence,
+            cardzones::Sending::default(),
+            slot,
+        )
     }
 
     /// A submission sent ahead sent to its queue from this thread, in its
-    /// groups, each followed by a signal.
+    /// planned `SubmitOp` groups, each followed by its signal.
     fn send_from_here(
         &self,
         held: &mut [u64; 2],
@@ -814,7 +1033,7 @@ impl Host {
         sends_later: bool,
         queue_order: Option<MutexGuard<'static, u64>>,
     ) -> Signals {
-        let signalled = zones::host(|| {
+        let signalled = zones::host(|| -> windows::core::Result<(Vec<u64>, u64, u64)> {
             // One sender at a time between this and the compute lists or
             // the relay's fetch ([`Host::queue_behind_fetch`]).
             let _turn = self.compute_turn(host_queue);
@@ -825,15 +1044,40 @@ impl Host {
             if crate::bar_memory::direct_feed().is_active() {
                 crate::bar_memory::flush_wc();
             }
-            self.behind_copies(host_queue);
-            self.send_groups(held, host_queue, &bundle.lists, &bundle.cuts.ends)
+            let copy_wait = self.take_copy_wait(host_queue);
+            if let Some(copies) = copy_wait {
+                // SAFETY: reads the fence's completed value.
+                if unsafe { self.copy_fence.GetCompletedValue() } < copies {
+                    crate::pegasus_submit::drain();
+                    // SAFETY: our queue and copy fence.
+                    unsafe { self.queues[host_queue].Wait(&self.copy_fence, copies) }?;
+                    super::COPY_WAITS[1].fetch_add(1, Relaxed);
+                    cardzones::behind(host_queue, cardzones::WAIT_COPY);
+                }
+            }
+            let (ops, marks, whole, max_rt_fence) = crate::pegasus_async::plan_submission(
+                bundle.lists.len(),
+                &bundle.cuts.ends,
+                bundle.pre_wait_rt.take(),
+                std::mem::take(&mut bundle.rt_events),
+                copy_wait,
+                &mut held[host_queue],
+                bundle.hazard_waits,
+            );
+            if !bundle.deferred_closes.is_empty() {
+                crate::pegasus_coalesce::DeferredClose::finish_all(std::mem::take(
+                    &mut bundle.deferred_closes,
+                ));
+            }
+            self.execute_ops_sync(host_queue, &bundle.lists, ops)?;
+            Ok((marks, whole, max_rt_fence))
         });
         drop(queue_order);
         self.card_sent(host_queue);
         if self.messages.is_some() {
             self.log_messages();
         }
-        let (marks, whole) = signalled.unwrap_or_else(|why| {
+        let (marks, whole, max_rt_fence) = signalled.unwrap_or_else(|why| {
             end_on_gpu_failure(format_args!(
                 "a submission sent ahead could not be followed by a signal ({why})"
             ))
@@ -841,7 +1085,7 @@ impl Host {
         if sends_later {
             self.sends_at.store(whole, Release);
         }
-        (marks, whole, cardzones::sent_at(), None)
+        (marks, whole, max_rt_fence, cardzones::sent_at(), None)
     }
 
     /// A submission that is waited for: its lists run (each run on its own
@@ -854,32 +1098,74 @@ impl Host {
         mut held: MutexGuard<'_, [u64; 2]>,
         runs: Runs<'_>,
         opened: Opened,
-        bundle: Bundle,
+        mut bundle: Bundle,
         card: Option<CardPlan>,
         back: Vec<Declared>,
         queue_order: Option<MutexGuard<'static, u64>>,
         notes: PreludeTally,
     ) {
         let (number, host_queue) = (opened.number, opened.host_queue);
-        // Diagnostics with `PEGASUS_GPU_TIMING`: one call per run.
-        #[cfg(feature = "diagnostics")]
-        let calls: Vec<&[Option<ID3D12CommandList>]> = if timing() {
-            run_calls(&bundle.starts, bundle.lists.len())
-                .into_iter()
-                .map(|range| &bundle.lists[range])
-                .collect()
-        } else {
-            vec![&bundle.lists[..]]
-        };
-        #[cfg(not(feature = "diagnostics"))]
-        let calls = [&bundle.lists[..]];
         zones::to(Place::Sync);
         note_submit_phase(2, runs.len());
         vmcalls::set(SubmitPhase::CardRun);
         // Behind every copy the copy queue was sent so far.
         self.behind_copies(host_queue);
-        for (index, call) in calls.iter().enumerate() {
-            self.run_call(&mut held, runs, index, call, number, host_queue);
+        if !bundle.deferred_closes.is_empty() {
+            crate::pegasus_coalesce::DeferredClose::finish_all(std::mem::take(
+                &mut bundle.deferred_closes,
+            ));
+        }
+        if !bundle.rt_events.is_empty() {
+            bundle.join_ahead();
+            let (ops, _, whole, _) = crate::pegasus_async::plan_submission(
+                bundle.lists.len(),
+                &[],
+                bundle.pre_wait_rt.take(),
+                std::mem::take(&mut bundle.rt_events),
+                None,
+                &mut held[host_queue],
+                bundle.hazard_waits,
+            );
+            let armed = self
+                .execute_ops_sync(host_queue, &bundle.lists, ops)
+                .and_then(|()| {
+                    self.card_sent(host_queue);
+                    // SAFETY: our fence and event.
+                    unsafe { self.fences[host_queue].SetEventOnCompletion(whole, self.event) }
+                });
+            if let Err(why) = armed {
+                end_on_gpu_failure(format_args!(
+                    "a synchronous submission with async RT could not be sent ({why})"
+                ));
+            }
+            submitter_working(false);
+            let from = Instant::now();
+            {
+                let _landing = zones::within(zones::Kind::Landings);
+                // SAFETY: our own event.
+                unsafe {
+                    WaitForSingleObject(self.event, windows::Win32::System::Threading::INFINITE);
+                }
+            }
+            crate::pegasus_async::wait_idle();
+            submitter_stood(from);
+            submitter_working(true);
+        } else {
+            // Diagnostics with `PEGASUS_GPU_TIMING`: one call per run.
+            #[cfg(feature = "diagnostics")]
+            let calls: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+                run_calls(&bundle.starts, bundle.lists.len())
+                    .into_iter()
+                    .map(|range| &bundle.lists[range])
+                    .collect()
+            } else {
+                vec![&bundle.lists[..]]
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let calls = [&bundle.lists[..]];
+            for (index, call) in calls.iter().enumerate() {
+                self.run_call(&mut held, runs, index, call, number, host_queue);
+            }
         }
         cardzones::layers_unread();
         FINISHED.store(number, SeqCst);

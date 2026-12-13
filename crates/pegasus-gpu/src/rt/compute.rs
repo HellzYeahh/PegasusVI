@@ -8,8 +8,6 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{PCSTR, s};
 
-use crate::host::HostList;
-
 /// Thread groups a pass dispatches in x at most (D3D12's limit); the threads of a pass that
 /// can have more work than that loop by the number of threads dispatched.
 pub(super) const MOST_GROUPS: u32 = 65535;
@@ -21,12 +19,13 @@ pub(super) struct ComputePass {
 }
 
 impl ComputePass {
-    /// Makes this the compute pipeline of `list`.
-    pub(super) fn bind(&self, list: &HostList) {
+    /// Makes this the compute pipeline of an arbitrary open command list
+    /// (including hardware async-compute RT build lists).
+    pub(super) fn bind_on(&self, cmd: &ID3D12GraphicsCommandList) {
         // SAFETY: an open list; the pass lives for the process.
         unsafe {
-            list.list.SetComputeRootSignature(&self.signature);
-            list.list.SetPipelineState(&self.pipeline);
+            cmd.SetComputeRootSignature(&self.signature);
+            cmd.SetPipelineState(&self.pipeline);
         }
     }
 

@@ -1234,7 +1234,7 @@ mod tests {
                 ]
             }
 
-            // 1. Native SM 6.2 `half` ops (`0x200`) vs software (`0x0`) on a live NVIDIA GPU + WARP:
+            // 1. Native SM 6.2 `half` ops (`0x200`) vs software (`0x0`) on live RTX 5090 + WARP:
             //    Pack representative IEEE half values (0, -0, 1.0, -1.0, 0.5, 2.5, -3.25, 100.0, 0.0001).
             let pack = |lo: u16, hi: u16| -> u32 { u32::from(lo) | (u32::from(hi) << 16) };
             let h0 = 0x0000u16; // +0.0

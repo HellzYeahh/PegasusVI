@@ -6,6 +6,15 @@ use crate::mip_catalog::DirectCallSite;
 type JeRel32Code = [u8; 6];
 type UnlockTailCode = [u8; 30];
 
+/// Verified retail `g_SharpenStrength` global mirror (`CSettings + 0x2C8` -> `g_SharpenStrength`),
+/// enabling live mid-frame updates of `sharpen_intensity` without patching title code.
+#[derive(Debug, Clone, Copy)]
+pub struct SharpenMirrorSpec {
+    pub verify_rva: ImgRva,
+    pub verify_bytes: &'static [u8],
+    pub global_rva: ImgRva,
+}
+
 /// Native settings manager hook targets (`pegasus_hle::settings`).
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsMgrSpec {
@@ -17,6 +26,7 @@ pub struct SettingsMgrSpec {
     pub pending_flag_at: StructOff,
     pub restart_flag_at: StructOff,
     pub set_slot: StructOff,
+    pub sharpen_mirror: Option<SharpenMirrorSpec>,
 }
 
 /// Rain collision height-range snapshot hooks (`pegasus_hle::rainrange`).

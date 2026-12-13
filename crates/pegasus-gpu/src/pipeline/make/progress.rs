@@ -65,6 +65,15 @@ pub(super) fn all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: render phases built; the title was held until every queued pipeline was built"
     );
+    // Trim cold driver shader-cache mapped pages accumulated during render-phase PSO loads
+    // asynchronously so we never delay the title thread returning to world load.
+    if super::super::dxcache_trim::enabled() {
+        let _ = std::thread::Builder::new()
+            .name("pegasus-dxcache-trim".into())
+            .spawn(|| {
+                let _ = super::super::dxcache_trim::trim_cold_shader_caches("post-render-phases");
+            });
+    }
 }
 
 /// At the title's first pipeline creation: queue everything earlier runs
@@ -199,6 +208,9 @@ fn end_hold(done: u64) {
     if settings::preload_run() {
         finish_preload(done);
     }
+    // We are already on the background `pegasus-pipelines-progress` thread: trim cold
+    // NVIDIA/AMD/Intel DXCache mapped sections now that initial startup preload is done.
+    let _ = super::super::dxcache_trim::trim_cold_shader_caches("post-preload");
 }
 
 /// The bar: a caption with the count at the right, and a meter under it.

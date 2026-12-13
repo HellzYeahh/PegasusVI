@@ -215,6 +215,7 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(reverb) = stream.reverb.as_mut()
             && !command.input.is_null()
         {
+            let _mxcsr = crate::audio_rt::MxcsrGuard::enter();
             // Phase 1: ingest input into the FDL and convolve before creating
             // any `&mut` reference to `output` (safe even when `input == output`).
             {

@@ -90,6 +90,7 @@ impl HostList {
         needs: u32,
     ) -> bool {
         let allowed = legal_for(host_copy.bind_flags(), needs);
+        self.mark_non_pure_barrier();
         if host_copy.resting_state().is_some() {
             self.move_own(host_copy, needs);
         }

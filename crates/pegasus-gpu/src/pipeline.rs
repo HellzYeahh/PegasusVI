@@ -26,10 +26,12 @@ use crate::resource::PAGEABLE_IIDS;
 
 mod blobs;
 mod created;
+pub(crate) mod dxcache_trim;
 pub(crate) mod host;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
+pub(crate) mod seh_guard;
 
 pub use make::keep_pso_resident;
 
@@ -375,13 +377,7 @@ impl Shader {
     fn quad_translate_cold(&self) -> Option<&Translated> {
         init_timed_slot(&self.masked, || {
             let pixel_stage = self.stage == "pixel";
-            if !pixel_stage || self.translated()?.from_override {
-                if pixel_stage {
-                    tracing::warn!(
-                        hash = %self.hash,
-                        "quad-mask variant unavailable for replaced pixel shader; drawing unmasked"
-                    );
-                }
+            if !pixel_stage {
                 return None;
             }
             let tracy = pegasus_tracy::zone!("pipeline::translate_quad_variant", "{}", self.hash);

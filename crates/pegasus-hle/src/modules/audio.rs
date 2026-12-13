@@ -1313,26 +1313,21 @@ fn wake_decoder() {
     static WAKE_STATE: AtomicU8 = AtomicU8::new(WORKER_ACTIVE);
 
     let worker = DECODER_THREAD.get_or_init(|| {
-        let prio = pegasus_core::env::var("PEGASUS_XMA_PRIORITY")
+        let explicit_prio = pegasus_core::env::var("PEGASUS_XMA_PRIORITY")
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
-            .map_or(1, |val| val.clamp(-2, 2));
-        tracing::info!(
-            prio,
-            "XMA worker priority configured (PEGASUS_XMA_PRIORITY)"
-        );
+            .map(|val| val.clamp(-2, 15));
+        if let Some(prio) = explicit_prio {
+            tracing::info!(
+                prio,
+                "XMA worker priority override configured (PEGASUS_XMA_PRIORITY)"
+            );
+        }
         std::thread::Builder::new()
             .name("pegasus-xma-worker".into())
             .spawn(move || {
-                #[cfg(windows)]
-                if prio != 0 {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread as win_current_thread,
-                        SetThreadPriority as win_set_thread_prio,
-                    };
-                    // SAFETY: adjusts scheduling priority of this worker thread only.
-                    unsafe { win_set_thread_prio(win_current_thread(), prio) };
-                }
+                let _audio_rt =
+                    crate::audio_rt::AudioRtGuard::enter("pegasus-xma-worker", explicit_prio);
                 let mut active_queue: Vec<u32> = Vec::new();
                 loop {
                     WAKE_STATE.store(WORKER_ACTIVE, Ordering::SeqCst);

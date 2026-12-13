@@ -32,6 +32,7 @@ unsafe extern "C" {
         d3d_device: *mut c_void,
         dxgi_adapter: *mut c_void,
         block_size: u64,
+        initial_priority: u32,
         out_pool: *mut *mut c_void,
     ) -> WinHresult;
     #[link_name = "pegasus_d3d12ma_texture"]
@@ -50,7 +51,18 @@ unsafe extern "C" {
     fn ffi_pool_bytes(pool_ptr: *mut c_void, out_total: *mut u64, out_used: *mut u64);
     #[link_name = "pegasus_d3d12ma_blocks"]
     fn ffi_pool_blocks(pool_ptr: *mut c_void, out_count: *mut u64, out_bytes: *mut u64);
+    #[link_name = "pegasus_d3d12ma_set_priority"]
+    fn ffi_set_priority(
+        pool_ptr: *mut c_void,
+        d3d_device: *mut c_void,
+        priority: u32,
+        new_heap_priority: u32,
+    ) -> u32;
 }
+
+/// D3D12 WDDM residency priority constants for live texture-heap elevation/downgrade.
+const WDDM_PRIORITY_NORMAL: u32 = 0x7800_0000;
+const WDDM_PRIORITY_HIGH: u32 = 0xA001_0000;
 
 /// Pool heap block granularity (64 MiB). Textures up to this size suballocate
 /// from pooled heaps; larger textures receive a dedicated heap.
@@ -103,9 +115,23 @@ impl D3d12maPool {
                 unsafe { factory.EnumAdapterByLuid(host.device.GetAdapterLuid()) }?;
             let mut raw_pool: *mut c_void = std::ptr::null_mut();
             let raw_dev = host.device.as_raw();
+            let initial_prio =
+                if crate::residency::enabled() && crate::resident::should_elevate_priority() {
+                    WDDM_PRIORITY_HIGH
+                } else {
+                    0
+                };
             // SAFETY: Valid COM interfaces and writable out-pointer.
-            unsafe { pegasus_d3d12ma_create(raw_dev, adapter.as_raw(), BLOCK, &mut raw_pool) }
-                .ok()?;
+            unsafe {
+                pegasus_d3d12ma_create(
+                    raw_dev,
+                    adapter.as_raw(),
+                    BLOCK,
+                    initial_prio,
+                    &mut raw_pool,
+                )
+            }
+            .ok()?;
             NonNull::new(raw_pool).ok_or_else(|| windows::core::Error::from(WinHresult(-1)))
         })();
 
@@ -247,6 +273,39 @@ pub(crate) fn pool_bytes() -> Option<[u64; 2]> {
 pub(crate) fn pool_blocks() -> Option<[u64; 3]> {
     // block summary
     POOL.get()?.as_ref().map(D3d12maPool::block_stats)
+}
+
+/// Elevates all live D3D12MA texture heaps to WDDM `HIGH` priority when `elevate` is true,
+/// or downgrades them back to `NORMAL` when false (respecting `PEGASUS_RESIDENCY_PRIORITY`).
+pub(crate) fn sync_residency_priority(elevate: bool) {
+    if !crate::residency::enabled() {
+        return;
+    }
+    let Some(pool) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let Some(host) = crate::host::host_if_made() else {
+        return;
+    };
+    let (priority, new_heap_priority) = if elevate {
+        (WDDM_PRIORITY_HIGH, WDDM_PRIORITY_HIGH)
+    } else {
+        (WDDM_PRIORITY_NORMAL, 0)
+    };
+    // SAFETY: Pool and host D3D12 device are live for process lifetime.
+    let updated = unsafe {
+        ffi_set_priority(
+            pool.0.as_ptr(),
+            host.device.as_raw(),
+            priority,
+            new_heap_priority,
+        )
+    };
+    tracing::info!(
+        elevate,
+        heaps_updated = updated,
+        "texheap: updated D3D12MA texture heap WDDM residency priority"
+    );
 }
 
 #[cfg(test)]

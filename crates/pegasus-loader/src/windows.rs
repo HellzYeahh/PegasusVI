@@ -84,6 +84,10 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // Statically patch AMD-only `clzero` instructions on non-CLZERO CPUs (e.g. Intel)
+    // before any title code executes, leaving native CLZERO hosts untouched in `auto` mode.
+    // SAFETY: image is freshly mapped and no threads are executing code inside it yet.
+    let _ = unsafe { crate::clzero_patch::patch_image_if_needed(loaded.base(), &loaded.info) };
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

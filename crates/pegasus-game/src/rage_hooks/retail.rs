@@ -3,7 +3,9 @@
 //! All image RVAs are formatted as 8-digit hex offsets from image base (`0x0000_0000`)
 //! and every displaced prologue or byte rewrite is checked byte-for-byte before patching.
 
-use super::gameplay::{AudioMixUnlockSpec, RainHeightSpec, SettingsMgrSpec, SpeechDiagSpec};
+use super::gameplay::{
+    AudioMixUnlockSpec, RainHeightSpec, SettingsMgrSpec, SharpenMirrorSpec, SpeechDiagSpec,
+};
 use super::memory::{
     BufferPiecesCalls, BufferPiecesGlobals, BufferPiecesSpec, MemoryCapacitiesSpec,
     PagerReadbackCalls, RangeAllocatorSpec, StreamPagerSpec, StreamedChunksSpec, WatchedRingSpec,
@@ -647,6 +649,15 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         pending_flag_at: 0x0000_2488,
         restart_flag_at: 0x0000_248B,
         set_slot: 0x0000_0040,
+        sharpen_mirror: Some(SharpenMirrorSpec {
+            verify_rva: 0x0045_0701,
+            verify_bytes: &[
+                0xC5, 0xFA, 0x10, 0x80, 0xC8, 0x02, 0x00, 0x00, // vmovss xmm0, [rax+0x2c8]
+                0xC5, 0xFA, 0x11, 0x05, 0xF3, 0x60, 0x6F,
+                0x0A, // vmovss [rip+0xa6f60f3], xmm0
+            ],
+            global_rva: 0x0AB4_6804,
+        }),
     }),
     copy_back: Some(RETAIL_COPYBACK),
     mip_counts: Some(RETAIL_MIP_COUNTS),

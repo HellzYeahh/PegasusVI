@@ -190,9 +190,9 @@ impl Deferred {
         self.ends_at_write = false;
     }
 
-    /// Whether the list queued or holds anything its submission must see
-    /// to. Asked before the fills held for the close are run.
-    fn anything(&self) -> bool {
+    /// Whether the list queued or holds any GPU-side work (excluding CPU-landed
+    /// bottom-of-pipe `writes`). Asked before the fills held for the close are run.
+    pub(super) fn has_gpu_work(&self) -> bool {
         !self.copies.is_empty()
             || !self.uploads.is_empty()
             || !self.objects.is_empty()
@@ -200,9 +200,14 @@ impl Deferred {
             || !self.held_batches.is_empty()
             || !self.held.is_empty()
             || !self.textures.is_empty()
-            || !self.writes.is_empty()
             || !self.backs.is_empty()
             || !self.at_close.is_empty()
+    }
+
+    /// Whether the list queued or holds anything its submission must see
+    /// to. Asked before the fills held for the close are run.
+    fn anything(&self) -> bool {
+        self.has_gpu_work() || !self.writes.is_empty()
     }
 }
 
@@ -317,13 +322,20 @@ impl HostList {
     /// `batch` rather than done one by one: most lists of a submission read
     /// the title's big buffers (one of 174 MB), through many ranges.
     ///
-    /// Returns whether the list had anything queued or held, looked at
-    /// before the fills held for a close are run (which empties them).
+    /// Runs the list's deferred steps and returns whether anything was queued
+    /// or held (including CPU-landed bottom-of-pipe writes).
+    #[cfg(test)]
     pub(super) fn run_deferred(&self, batch: &mut Batch) -> bool {
+        self.run_deferred_classified(batch).0
+    }
+
+    /// Returns `(had_deferred, has_gpu_deferred)`, looked at
+    /// before the fills held for a close are run (which empties them).
+    pub(super) fn run_deferred_classified(&self, batch: &mut Batch) -> (bool, bool) {
         let _zone = pegasus_tracy::zone!("list steps at submission");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, super::started_through());
-        let anything = self.settle_close_work();
+        let (anything, has_gpu_work) = self.settle_close_work();
         // Diagnostics: the pass recorder's executions on the list learn
         // their submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
@@ -333,7 +345,7 @@ impl HostList {
         locked(&self.card_declared).clear();
         locked(&self.card_closed).clear();
         if !anything {
-            return false;
+            return (false, false);
         }
         // The step lock stays held across every step.
         let queued = self.deferred();
@@ -381,15 +393,16 @@ impl HostList {
                 bump(&PREPARING[1], bytes as u64);
             }
         }
-        true
+        (true, has_gpu_work)
     }
 
     /// The part of a submission's steps that comes before them: whether
-    /// anything is queued or held, then the fills held for a close that
-    /// did not come; with diagnostics, also the checks that belong to the
-    /// moment of submitting.
-    fn settle_close_work(&self) -> bool {
+    /// anything is queued or held (and whether any of it is GPU work), then
+    /// the fills held for a close that did not come; with diagnostics, also
+    /// the checks that belong to the moment of submitting.
+    fn settle_close_work(&self) -> (bool, bool) {
         let mut queued = self.deferred();
+        let has_gpu_work = queued.has_gpu_work();
         let anything = queued.anything();
         queued.at_close.run(false);
         #[cfg(feature = "diagnostics")]
@@ -403,7 +416,7 @@ impl HostList {
             // before this submission's copies are sent.
             queued.fed_reads.compare_model();
         }
-        anything
+        (anything, has_gpu_work)
     }
 
     /// A title buffer copy. Moved to the card behind the flights when the

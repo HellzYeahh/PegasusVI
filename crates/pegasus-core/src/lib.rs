@@ -17,3 +17,7 @@ pub mod policy;
 pub use config::Config;
 pub use env_switch as switch;
 pub use policy::{PolicyError, ensure_outside_repo};
+
+/// User-facing release version string shared by the CLI, settings menu, and performance HUD.
+/// Kept distinct from workspace `CARGO_PKG_VERSION` (`0.1.0`) so on-disk shader caches remain warm.
+pub const VERSION: &str = "2.4.0";

@@ -19,10 +19,12 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::Duration;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -304,6 +306,89 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Bounded retry budget for transient Windows sharing/access-denied errors
+/// (e.g. AV real-time scanners or Search Indexer holding a brief handle on a
+/// newly written save directory).
+const COMMIT_FS_MAX_RETRIES: usize = 8;
+const COMMIT_FS_BASE_BACKOFF_MS: u64 = 5;
+const COMMIT_FS_MAX_BACKOFF_MS: u64 = 80;
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// Returns `true` when `err` indicates a transient Windows file/directory lock
+/// or access-denied contention that may clear after a brief backoff.
+fn is_transient_fs_lock(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
+        )
+}
+
+/// Short capped exponential backoff: `5, 10, 20, 40, 80, 80, 80, 80` ms.
+fn commit_retry_backoff(retry_index: usize) -> Duration {
+    let shift = retry_index.min(4) as u32;
+    let ms = (COMMIT_FS_BASE_BACKOFF_MS << shift).min(COMMIT_FS_MAX_BACKOFF_MS);
+    Duration::from_millis(ms)
+}
+
+/// Runs a filesystem operation with bounded backoff retries on transient
+/// Windows sharing/access-denied errors, naming `op` (`remove_dir_all` /
+/// `rename`) in warning diagnostics.
+fn retry_transient_fs_with_sleep<F, S>(
+    op: &'static str,
+    path: &Path,
+    mut action: F,
+    mut sleep: S,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(Duration),
+{
+    let mut attempt = 0usize;
+    loop {
+        match action() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_fs_lock(&err) && attempt < COMMIT_FS_MAX_RETRIES => {
+                let delay = commit_retry_backoff(attempt);
+                attempt += 1;
+                tracing::warn!(
+                    op,
+                    path = %path.display(),
+                    attempt,
+                    max_retries = COMMIT_FS_MAX_RETRIES,
+                    backoff_ms = delay.as_millis() as u64,
+                    os_error = err.raw_os_error(),
+                    error = %err,
+                    "xgamesave transient filesystem lock during {op}; retrying"
+                );
+                sleep(delay);
+            }
+            Err(err) => {
+                if attempt > 0 {
+                    tracing::warn!(
+                        op,
+                        path = %path.display(),
+                        attempts = attempt + 1,
+                        os_error = err.raw_os_error(),
+                        error = %err,
+                        "xgamesave {op} still failed after retries"
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn retry_transient_fs<F>(op: &'static str, path: &Path, action: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    retry_transient_fs_with_sleep(op, path, action, std::thread::sleep)
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -314,7 +399,14 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        retry_transient_fs(
+            "remove_dir_all",
+            &staged,
+            || match std::fs::remove_dir_all(&staged) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        )?;
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
@@ -334,7 +426,8 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let target = dir.join(format!("v{number}"));
+    retry_transient_fs("rename", &target, || std::fs::rename(&staged, &target))?;
     Ok(())
 }
 
@@ -409,12 +502,137 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
     /// Blob writes (`Some`) and deletions (`None`), in order.
     changes: Vec<(String, Option<Vec<u8>>)>,
+}
+
+/// Maximum queued background save-commit updates before backpressure stalls the caller.
+const MAX_PENDING_COMMITS: usize = 16;
+
+struct CommitReceipt {
+    done: Mutex<Option<HRESULT>>,
+    cv: Condvar,
+}
+
+impl CommitReceipt {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn finish(&self, hr: HRESULT) {
+        let mut guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(hr);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> HRESULT {
+        let mut guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.unwrap_or(NO_ACCESS)
+    }
+}
+
+struct CommitJob {
+    update: Update,
+    receipt: Arc<CommitReceipt>,
+}
+
+struct CommitQueueState {
+    pending: VecDeque<CommitJob>,
+    in_flight: usize,
+}
+
+struct AsyncCommitWorker {
+    state: Mutex<CommitQueueState>,
+    work_cv: Condvar,
+    space_cv: Condvar,
+    drain_cv: Condvar,
+}
+
+impl AsyncCommitWorker {
+    fn start() -> &'static Arc<Self> {
+        static WORKER: LazyLock<Arc<AsyncCommitWorker>> = LazyLock::new(|| {
+            let shared = Arc::new(AsyncCommitWorker {
+                state: Mutex::new(CommitQueueState {
+                    pending: VecDeque::new(),
+                    in_flight: 0,
+                }),
+                work_cv: Condvar::new(),
+                space_cv: Condvar::new(),
+                drain_cv: Condvar::new(),
+            });
+            let bg = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("pegasus-save-io".into())
+                .spawn(move || bg.run_loop());
+            shared
+        });
+        &WORKER
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let job = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.pending.is_empty() {
+                    st = self.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                let next = st.pending.pop_front();
+                if next.is_some() {
+                    st.in_flight += 1;
+                    self.space_cv.notify_one();
+                }
+                next
+            };
+            let Some(job) = job else { continue };
+            let hr = job.update.submit();
+            job.receipt.finish(hr);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.pending.is_empty() && st.in_flight == 0 {
+                self.drain_cv.notify_all();
+            }
+        }
+    }
+
+    fn enqueue(&self, update: Update) -> Arc<CommitReceipt> {
+        let receipt = CommitReceipt::new();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.pending.len() >= MAX_PENDING_COMMITS {
+            st = self.space_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.pending.push_back(CommitJob {
+            update,
+            receipt: Arc::clone(&receipt),
+        });
+        self.work_cv.notify_one();
+        receipt
+    }
+
+    fn flush(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.pending.is_empty() || st.in_flight > 0 {
+            st = self.drain_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Blocks until all queued asynchronous `XGameSave` commits have flushed to disk.
+///
+/// Called automatically before reads/enumerates/deletes and on clean process shutdown
+/// so saves are never observed stale, lost, or partially written.
+pub fn flush_pending_commits() {
+    AsyncCommitWorker::start().flush();
 }
 
 /// A handle we gave out.
@@ -640,6 +858,128 @@ mod recovery_tests {
 
         let _ = std::fs::remove_dir_all(&scratch);
     }
+
+    #[test]
+    fn transient_fs_retry_recovers_from_sharing_and_permission_errors() {
+        let path = Path::new("v1");
+        let mut attempts = 0usize;
+        let mut delays = Vec::new();
+        let transient_errors = [
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "av scan"),
+            std::io::Error::from_raw_os_error(WIN_ERROR_SHARING_VIOLATION),
+            std::io::Error::from_raw_os_error(WIN_ERROR_LOCK_VIOLATION),
+            std::io::Error::from_raw_os_error(WIN_ERROR_ACCESS_DENIED),
+        ];
+
+        let res = retry_transient_fs_with_sleep(
+            "rename",
+            path,
+            || {
+                let idx = attempts;
+                attempts += 1;
+                if let Some(err) = transient_errors.get(idx) {
+                    Err(match err.raw_os_error() {
+                        Some(code) => std::io::Error::from_raw_os_error(code),
+                        None => std::io::Error::new(err.kind(), "transient"),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+            |d| delays.push(d.as_millis() as u64),
+        );
+
+        assert!(res.is_ok());
+        assert_eq!(attempts, 5);
+        assert_eq!(delays, vec![5, 10, 20, 40]);
+    }
+
+    #[test]
+    fn transient_fs_retry_stops_at_cap_and_skips_non_transient_errors() {
+        let path = Path::new("v2.new");
+        let mut attempts = 0usize;
+        let mut delays = Vec::new();
+        let err = retry_transient_fs_with_sleep(
+            "remove_dir_all",
+            path,
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    WIN_ERROR_SHARING_VIOLATION,
+                ))
+            },
+            |d| delays.push(d.as_millis() as u64),
+        )
+        .expect_err("persistent sharing violation must return error after retry cap");
+
+        assert_eq!(err.raw_os_error(), Some(WIN_ERROR_SHARING_VIOLATION));
+        assert_eq!(attempts, COMMIT_FS_MAX_RETRIES + 1);
+        assert_eq!(delays, vec![5, 10, 20, 40, 80, 80, 80, 80]);
+
+        // Non-transient errors must fail immediately without sleeping.
+        let mut fast_attempts = 0usize;
+        let mut fast_delays = Vec::new();
+        let non_transient = retry_transient_fs_with_sleep(
+            "rename",
+            path,
+            || {
+                fast_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "disk full",
+                ))
+            },
+            |d| fast_delays.push(d),
+        )
+        .expect_err("storage full must not be retried");
+
+        assert_eq!(non_transient.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(fast_attempts, 1);
+        assert!(fast_delays.is_empty());
+    }
+
+    #[test]
+    fn async_commit_worker_preserves_fifo_order_and_flush_barrier() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_micros();
+        let scratch = std::env::temp_dir().join(format!(
+            "pegasus-xgamesave-async-{}-{stamp}",
+            std::process::id()
+        ));
+        let slot_dir = container_dir(&scratch, "slot_fifo");
+        let worker = AsyncCommitWorker::start();
+
+        let mut receipts = Vec::new();
+        for rev in 1u32..=10 {
+            let payload = format!("save-rev-{rev}").into_bytes();
+            let update = Update {
+                name: String::from("slot_fifo"),
+                dir: slot_dir.clone(),
+                display: Some(format!("Rev {rev}")),
+                changes: vec![(String::from("state"), Some(payload))],
+            };
+            receipts.push(worker.enqueue(update));
+        }
+
+        // Strict flush barrier guarantees all 10 queued revisions hit disk in exact FIFO order.
+        flush_pending_commits();
+        for r in receipts {
+            assert_eq!(r.wait(), S_OK);
+        }
+
+        let reader = Container {
+            dir: slot_dir.clone(),
+            name: String::from("slot_fifo"),
+        };
+        let loaded = read(&reader, None).expect("final FIFO save revision readable");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1, b"save-rev-10");
+        assert!(slot_dir.join("v10/manifest").is_file());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }
 
 /// Deletes a container: renamed away (one step), then removed.
@@ -653,7 +993,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = retry_transient_fs("rename", &dir, || std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -814,6 +1154,7 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    flush_pending_commits();
     let result = get(provider)
         .ok_or(E_INVALIDARG)
         .map(|p| xasync::bytes(p.remaining() as i64));
@@ -829,6 +1170,7 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    flush_pending_commits();
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
@@ -850,6 +1192,7 @@ extern "system" fn container_info(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
+    flush_pending_commits();
     let (Some(p), Some(name), Some(callback)) = (get(provider), text(name), callback) else {
         return E_INVALIDARG;
     };
@@ -866,6 +1209,7 @@ extern "system" fn enumerate_containers(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
+    flush_pending_commits();
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
@@ -899,6 +1243,7 @@ extern "system" fn enumerate_blobs(
     context: *mut c_void,
     callback: Option<BlobCallback>,
 ) -> HRESULT {
+    flush_pending_commits();
     let (Some(c), Some(callback)) = (get(container), callback) else {
         return E_INVALIDARG;
     };
@@ -929,6 +1274,7 @@ extern "system" fn read_blobs(
     size: usize,
     out: *mut u8,
 ) -> HRESULT {
+    flush_pending_commits();
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
@@ -956,6 +1302,7 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    flush_pending_commits();
     let result = match get(container) {
         Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
@@ -1060,8 +1407,14 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(snapshot) = get(update).cloned() else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let receipt = AsyncCommitWorker::start().enqueue(snapshot);
+    xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+        let hr = receipt.wait();
+        if hr >= 0 { Ok(Vec::new()) } else { Err(hr) }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

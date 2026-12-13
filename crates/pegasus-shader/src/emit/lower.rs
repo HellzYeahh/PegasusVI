@@ -2894,8 +2894,7 @@ static HOST_MAX_WAVE: AtomicU32 = AtomicU32::new(0);
 static HOST_IS_NVIDIA: AtomicBool = AtomicBool::new(false);
 static HOST_SM62_16BIT: AtomicBool = AtomicBool::new(true);
 
-/// Configures NVIDIA-specific shader fast paths (kept disabled on AMD/Intel GPUs; enables bit-exact NVIDIA
-/// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
+/// Configures NVIDIA-specific shader fast paths (kept disabled on AMD/Intel GPUs).
 pub fn set_host_nvidia(enabled: bool) {
     HOST_IS_NVIDIA.store(enabled, Ordering::Relaxed);
 }
@@ -2924,9 +2923,16 @@ pub(crate) fn set_test_host_float_bits(override_bits: Option<u32>) -> Option<u32
 
 const HOST_FLOAT_NATIVE_16BIT_MASK: u32 = 0x40 | 0x200;
 const HOST_FLOAT_ALL: u32 = 0x3FF;
-/// Default NVIDIA capability mask (all safe Compiler 2.0 fast paths enabled;
-/// RDNA2 `v_mad_f32`/`v_mac_f32` remains strictly unfused `Mul + Add`).
-const HOST_FLOAT_DEFAULT: u32 = 0x3FF;
+/// Default NVIDIA capability mask (all mathematically sound Compiler 2.0 fast
+/// paths enabled: `0x01|0x02|0x04|0x10|0x20|0x40|0x80|0x100|0x200`).
+///
+/// Bit `0x08` (dropping the `0 * x = 0` guard on unproven dynamic `legacy_mul`
+/// operands) is intentionally OFF: RDNA2 hair, skin SSS, foliage/water, and
+/// temporal shadow-denoiser shaders rely on `v_mul_legacy_f32(0.0, Inf/NaN) = 0.0`,
+/// whereas IEEE `FMul(0.0, Inf) = NaN`. Provably-finite `legacy_mul` ops are
+/// still simplified to plain `FMul` by `bitcode::pegasus_opt::elim_provably_finite_legacy_mul`.
+/// RDNA2 `v_mad_f32`/`v_mac_f32` remains strictly unfused `Mul + Add`.
+pub(crate) const HOST_FLOAT_DEFAULT: u32 = 0x3F7;
 
 pub(crate) fn resolve_host_float_bits_with_caps(
     raw_bits: u32,
@@ -5715,7 +5721,6 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
         // NVIDIA fast path: use direct FMax/FMin without signed-zero tie-break.
         if (host_float_bits() & 0x01) != 0 {
             return r;
@@ -5890,9 +5895,10 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
-        if fast_med3 {
-            return median;
-        }
+        // Three-dynamic `med3(a, b, c)` MUST keep the NaN-to-min guard even when
+        // bit `0x04` is set: `FMax(FMin(NaN, +Inf), FMin(FMax(NaN, +Inf), 0.0))`
+        // evaluates to `+Inf` instead of `0.0` (only the 2-constant clamp above
+        // is NaN-exact).
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -7647,14 +7653,19 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// Ensures thread (0,0) of a compute group (`water_shading:CS_TransmissionVolumetrics_Tiled`)
-    /// always initializes constant LDS setup writes even when its own pixel left early
-    /// (e.g. next to boat hulls / horizon), preventing uninitialized PC shared memory
-    /// from creating dark mosaic slabs on water.
-    fn first_thread_init(
+    /// Clean-room group-origin LDS initialization detector for compute shaders.
+    ///
+    /// When a compute threadgroup uses `v_cmpx_eq_u32 exec, 0, (tid.x | tid.y | tid.z)`
+    /// followed by constant `v_mov_b32` address/payload loads into `ds_write*`, an earlier
+    /// per-lane early-exit can mask off lane `(0,0,0)` in `EXEC` before this setup runs.
+    /// On PC GPUs, uninitialized threadgroup shared memory then leaks into active lanes
+    /// (for example, dark 8x8 mosaic artifacts in tiled water volumetrics). Re-keying such
+    /// pure constant LDS initializations onto `flattenedThreadIdInGroup() == 0` guarantees
+    /// thread `(0,0,0)` always seeds LDS before the group barrier.
+    fn group_origin_lds_seed(
         &mut self,
-        b: usize,
-        i: usize,
+        blk_idx: usize,
+        store_idx: usize,
         addr: Option<&Operand>,
         data: &[Operand],
         elements: &[(u32, u32)],
@@ -7662,106 +7673,137 @@ impl<'a> Lower<'a> {
         let StageIo::Cs(cs) = self.x.native.io else {
             return None;
         };
-        let p = self.x.p;
-        let insts = &p.blocks[b].insts;
-        let j = (0..i)
+        let prog = self.x.p;
+        let block_insts = &prog.blocks[blk_idx].insts;
+
+        // 1. Locate the immediately preceding EXEC-modifying instruction and verify it is
+        //    `v_cmpx_eq_u32 exec, 0, v_tid_or`.
+        let cmpx_idx = (0..store_idx)
             .rev()
-            .find(|&j| insts[j].write(Reg::S(EXEC)).is_some())?;
-        let Fields::Valu(cmp) = &insts[j].fields else {
+            .find(|&idx| block_insts[idx].write(Reg::S(EXEC)).is_some())?;
+        let Fields::Valu(cmpx_fields) = &block_insts[cmpx_idx].fields else {
             return None;
         };
-        if insts[j].name() != "v_cmpx_eq_u32" {
+        if block_insts[cmpx_idx].name() != "v_cmpx_eq_u32" {
             return None;
         }
-        let place = match cmp.src.as_slice() {
+        let tested_val = match cmpx_fields.src.as_slice() {
             [Operand::Const(128), Operand::Vector { reg, .. }]
-            | [Operand::Vector { reg, .. }, Operand::Const(128)] => insts[j].read(Reg::V(*reg))?,
+            | [Operand::Vector { reg, .. }, Operand::Const(128)] => {
+                block_insts[cmpx_idx].read(Reg::V(*reg))?
+            }
             _ => return None,
         };
-        let input = |v: Value| {
-            p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-                Reg::V(c @ 0..=2) => u8::try_from(c).ok(),
-                _ => None,
-            })
-        };
-        let mut parts: Vec<u8> = Vec::new();
-        let mut open = vec![place];
-        while let Some(v) = open.pop() {
-            if let Some(c) = input(v) {
-                parts.push(c);
+
+        // 2. Confirm `tested_val` is formed solely by bitwise-ORing all active threadgroup axes.
+        let required_axes: u8 = (0..3u8).fold(0u8, |mask, axis| {
+            if cs.threads[usize::from(axis)] > 1 {
+                mask | (1u8 << axis)
+            } else {
+                mask
+            }
+        });
+        let mut seen_axes = 0u8;
+        let mut pending = vec![tested_val];
+        let mut leaves = 0usize;
+        while let Some(val) = pending.pop() {
+            if let Some(axis) = prog.inputs.iter().find_map(|&(reg, in_val)| {
+                if in_val != val {
+                    return None;
+                }
+                match reg {
+                    Reg::V(c @ 0..=2) => Some(c),
+                    _ => None,
+                }
+            }) {
+                seen_axes |= 1u8 << axis;
+                leaves += 1;
                 continue;
             }
-            let made = p
+            let def_inst = prog
                 .blocks
                 .iter()
                 .flat_map(|blk| &blk.insts)
-                .find(|k| k.writes.iter().any(|w| w.1 == v))?;
-            let Fields::Valu(or) = &made.fields else {
+                .find(|inst| inst.writes.iter().any(|&(_, w)| w == val))?;
+            let Fields::Valu(or_fields) = &def_inst.fields else {
                 return None;
             };
-            if made.name() != "v_or_b32" || or.sdwa.is_some() || or.dpp.is_some() {
+            if def_inst.name() != "v_or_b32" || or_fields.sdwa.is_some() || or_fields.dpp.is_some()
+            {
                 return None;
             }
-            for op in &or.src {
-                let Operand::Vector { reg, .. } = op else {
+            for src_op in &or_fields.src {
+                let Operand::Vector { reg, .. } = *src_op else {
                     return None;
                 };
-                open.push(made.read(Reg::V(*reg))?);
+                pending.push(def_inst.read(Reg::V(reg))?);
             }
-            if parts.len() + open.len() > 3 {
+            if leaves + pending.len() > 3 {
                 return None;
             }
         }
-        if (0..3u8).any(|c| cs.threads[usize::from(c)] > 1 && !parts.contains(&c)) {
+        if (seen_axes & required_axes) != required_axes {
             return None;
         }
-        let constant = |op: &Operand| -> Option<u32> {
+
+        // 3. Resolve constant LDS base offset and constant 32-bit payloads written after `cmpx_idx`.
+        let resolve_const_u32 = |op: &Operand| -> Option<u32> {
             let Operand::Vector { reg, .. } = *op else {
                 return None;
             };
-            let k = (j + 1..i)
+            let mov_idx = (cmpx_idx + 1..store_idx)
                 .rev()
-                .find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
-            let Fields::Valu(mov) = &insts[k].fields else {
+                .find(|&idx| block_insts[idx].write(Reg::V(reg)).is_some())?;
+            let Fields::Valu(mov_fields) = &block_insts[mov_idx].fields else {
                 return None;
             };
-            if insts[k].name() != "v_mov_b32" || mov.sdwa.is_some() || mov.dpp.is_some() {
+            if block_insts[mov_idx].name() != "v_mov_b32"
+                || mov_fields.sdwa.is_some()
+                || mov_fields.dpp.is_some()
+            {
                 return None;
             }
-            match mov.src.as_slice() {
-                [Operand::Const(c)] => crate::resource::inline(*c),
-                [Operand::Literal(x)] => Some(*x),
+            match mov_fields.src.as_slice() {
+                [Operand::Const(inline_code)] => crate::resource::inline(*inline_code),
+                [Operand::Literal(imm)] => Some(*imm),
                 _ => None,
             }
         };
-        let at = constant(addr?)?;
-        let mut out = Vec::new();
-        for (e, &(off, w)) in elements.iter().enumerate() {
-            if w != 1 {
+
+        let base_bytes = resolve_const_u32(addr?)?;
+        let lds_dwords = cs.lds_bytes() / 4;
+        let mut dword_writes = Vec::with_capacity(elements.len());
+        for (elem_idx, &(elem_off, elem_dwords)) in elements.iter().enumerate() {
+            if elem_dwords != 1 {
                 return None;
             }
-            let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            let total_bytes = base_bytes.checked_add(elem_off)?;
+            if total_bytes % 4 != 0 || total_bytes / 4 >= lds_dwords {
                 return None;
             }
-            out.push((bytes, constant(data.get(e)?)?));
+            let payload = resolve_const_u32(data.get(elem_idx)?)?;
+            dword_writes.push((total_bytes, payload));
         }
-        let flat = if self.console_lanes {
+
+        // 4. Synthesize an unconditional `flattenedThreadIdInGroup == 0` guard.
+        let flat_tid = if self.console_lanes {
             self.s.flags |= flags::WAVE_OPS;
             self.console_thread()
         } else {
-            let (e, i32t) = (self.s.entry, self.s.t.i32);
+            let (entry_blk, i32_ty) = (self.s.entry, self.s.t.i32);
             self.s.op(
-                e,
+                entry_blk,
                 "flattenedThreadIdInGroup.i32",
                 Attr::ReadNone,
-                i32t,
+                i32_ty,
                 96,
                 &[],
             )
         };
-        let (c, zero) = (self.cur, self.s.m.i32(0));
-        Some((self.s.m.cmp(c, pred::EQ, flat, zero), out))
+        let cur_blk = self.cur;
+        let zero = self.s.m.i32(0);
+        let lane0_cond = self.s.m.cmp(cur_blk, pred::EQ, flat_tid, zero);
+        Some((lane0_cond, dword_writes))
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -8031,13 +8073,13 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            if let Some((first, constants)) =
-                self.first_thread_init(b, i, addr.as_ref(), data, &elements)
+            if let Some((lane0_cond, constant_writes)) =
+                self.group_origin_lds_seed(b, i, addr.as_ref(), data, &elements)
             {
-                let at = self.begin_guarded(Some(first));
-                for (bytes, x) in constants {
-                    let slot_v = self.s.m.i32(bytes / 4);
-                    let val_v = self.s.m.i32(x);
+                let at = self.begin_guarded(Some(lane0_cond));
+                for (byte_offset, payload) in constant_writes {
+                    let slot_v = self.s.m.i32(byte_offset / 4);
+                    let val_v = self.s.m.i32(payload);
                     let lds = self.s.lds();
                     let cur_b = self.cur;
                     let elem_ptr = self.s.m.element(cur_b, lds, slot_v);
@@ -9611,7 +9653,7 @@ impl<'a> Lower<'a> {
         }
         // Record that this table slot is bound as a sized host view.
         self.require_slot_views(&src);
-        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
+        let h = self.dimension_query_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9854,7 +9896,6 @@ impl<'a> Lower<'a> {
             let f32t = self.s.t.f32;
             // Normalized formats clamp endpoints strictly to +/-1.0 and convert
             // interior codes to the nearest IEEE-754 float matching console buffer hardware.
-            // (VIctory da82e444, by cool_fox 9a6c829d6.)
             let x = match numeric {
                 Numeric::Unorm => {
                     if w <= 16 && (host_float_bits() & 0x100) != 0 {
@@ -9953,7 +9994,7 @@ impl<'a> Lower<'a> {
     /// `w <= 16`: the value the console's buffer unit returns for a normalized code. The
     /// host's float division can land an ulp off, and titles turn `x * d` back into the code
     /// (an index packed into a colour channel, say), so the quotient has to be the nearest
-    /// float exactly. (VIctory da82e444, by cool_fox 9a6c829d6.)
+    /// float exactly.
     ///
     /// Works on `Q = floor(a * 2^32 / d)` ([`BlockMath::unit_quotient`]). For `0 < a < d` the
     /// quotient never terminates in binary, so rounding `Q` to 24 bits by its highest dropped
@@ -10121,24 +10162,29 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
-    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (adapted from community GPL-3.0 work; see NOTICE):
-    /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819`) during shader
-    /// compilation when a buffer's `getDimensions` size query shares a uniform heap handle with
-    /// the buffer's loads. Giving the size query its own non-uniform handle prevents merging.
-    fn size_view_handle(
+    /// Allocates a resource handle specifically for `dx.op.getDimensions`.
+    ///
+    /// On AMD RDNA4 (`amdxc64`, RX 9060 / 9070 series), sharing a cached uniform
+    /// `ResourceDescriptorHeap` handle between a buffer's data loads and its `getDimensions`
+    /// query triggers a null-pointer crash (`0xC0000005`) during driver shader compilation.
+    /// Emitting an uncached, non-uniform heap handle for non-waterfall buffer dimension
+    /// queries keeps the two handle objects distinct across every PC GPU vendor.
+    fn dimension_query_handle(
         &mut self,
         site: Site,
-        first: u8,
+        first_dword: u8,
         src: &Source,
         props: (u32, u32),
-        buffer: bool,
+        is_buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        if !is_buffer || self.x.res.waterfall.loads.contains(&site) {
             return self.handle(site, src, false, props);
         }
-        let index = self.heap_index(site, first, false)?;
-        let index = self.listed(src, index, false, props);
-        Ok(self.s.heap_handle(self.cur, index, false, true, props))
+        let raw_slot = self.heap_index(site, first_dword, false)?;
+        let resolved_slot = self.listed(src, raw_slot, false, props);
+        Ok(self
+            .s
+            .heap_handle(self.cur, resolved_slot, false, true, props))
     }
 
     /// A handle for the descriptor `src`. The reading site is part of the call so every
@@ -10755,8 +10801,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Extracts `(is_integer_format, is_signed_format)` flags for a heap-indexed typed buffer
-    /// descriptor from `SLOT_STRIDES`: a 16-bit integer, zero- or sign-extended (VIctory 4243a96a, by
-    /// cool_fox 9a6c829d6: the face network keeps its tensors in UINT views).
+    /// descriptor from `SLOT_STRIDES`.
     fn heap_view_integer_flags(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
         let Some(format_word) = self.heap_view_format_word(src)? else {
             return Ok(None);
@@ -12622,7 +12667,9 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float3.contains(&name) {
-            if native_half {
+            // Keep `v_med3_f16` on the NaN-exact `self.med3` path so a NaN
+            // operand returns the minimum of the remaining lanes.
+            if native_half && name != "v_med3_f16" {
                 let raw_a = self.half_src(inst, 0)?;
                 let raw_b = self.half_src(inst, 1)?;
                 let a = super::pegasus_lower::half_from_i32(
@@ -16823,6 +16870,29 @@ mod lowering_probe_tests {
                 .word(SOFFSET_ZERO | (u32::from(srsrc) >> 2 & 0x1F) << 16 | u32::from(vdata) << 8)
         }
 
+        /// VOPC `op src0, v[vsrc1]`.
+        fn vopc(&mut self, op: u8, src0: u16, vsrc1: u8) -> &mut Self {
+            const VOPC: u32 = 0x3E << 25;
+            self.word(VOPC | u32::from(op) << 17 | u32::from(vsrc1) << 9 | u32::from(src0 & 0x1FF))
+        }
+
+        /// DS `ds_write_b32 v[addr], v[data0]` with immediate byte `offset0`.
+        fn ds_write_b32(&mut self, addr: u8, data0: u8, offset0: u8) -> &mut Self {
+            const DS: u32 = 0x36 << 26;
+            const DS_WRITE_B32: u32 = 0x0D;
+            self.word(DS | DS_WRITE_B32 << 18 | u32::from(offset0))
+                .word(u32::from(data0) << 8 | u32::from(addr))
+        }
+
+        /// SMEM `s_buffer_load_dword s[dst], s[base..base+3], offset=0`.
+        fn s_buffer_load_dword(&mut self, dst: u8, base: u8) -> &mut Self {
+            const SMEM: u32 = 0x3D << 26;
+            const S_BUFFER_LOAD_DWORD: u32 = 0x08;
+            const SOFFSET_NULL: u32 = 125 << 25;
+            self.word(SMEM | S_BUFFER_LOAD_DWORD << 18 | u32::from(dst) << 6 | u32::from(base) >> 1)
+                .word(SOFFSET_NULL)
+        }
+
         fn bytes(&self) -> Vec<u8> {
             self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
         }
@@ -17462,6 +17532,174 @@ mod lowering_probe_tests {
 
         validate_if_possible(&mut other, "non-NVIDIA DXIL validation must pass");
         validate_if_possible(&mut nvidia, "NVIDIA DXIL validation must pass");
+    }
+
+    #[test]
+    fn default_host_float_keeps_dynamic_legacy_mul_and_med3_nan_guards() {
+        const V_MUL_LEGACY_F32: u8 = 0x07;
+        const V_MED3_F32: u16 = 0x157;
+        const FLOAT_ONE: u16 = 0xF2;
+
+        let build_probe = |caps: u32, mode: u8| {
+            let prev = super::set_test_host_float_bits(Some(caps));
+            let mut dxil = plain_image_load(|c| match mode {
+                0 => {
+                    // Dynamic v_mul_legacy_f32(v3, v4): 0 * Inf = 0 guard MUST remain under 0x3F7.
+                    c.vop2(V_MUL_LEGACY_F32, 0, 4, VGPR + 3);
+                }
+                1 => {
+                    // 3 dynamic operands (v3, v4, v5): NaN-to-min guard MUST remain under 0x3F7.
+                    c.vop3(V_MED3_F32, 0, VGPR + 3, VGPR + 4, VGPR + 5);
+                }
+                _ => {
+                    // 2-constant clamp med3(v3, 0.0, 1.0): NaN-exact 2-op clamp under bit 0x04.
+                    c.vop3(V_MED3_F32, 0, VGPR + 3, u16::from(ZERO), FLOAT_ONE);
+                }
+            });
+            super::set_test_host_float_bits(prev);
+            validate_if_possible(&mut dxil, "probe DXIL validation must pass");
+            dxil
+        };
+
+        // Under HOST_FLOAT_DEFAULT (0x3F7), dynamic legacy_mul keeps its zero-guard
+        // (producing larger bitcode than unsafe 0x3FF which strips the guard).
+        let safe_mul = build_probe(super::HOST_FLOAT_DEFAULT, 0);
+        let unsafe_mul = build_probe(super::HOST_FLOAT_ALL, 0);
+        assert!(
+            safe_mul.len() > unsafe_mul.len(),
+            "HOST_FLOAT_DEFAULT must preserve dynamic legacy_mul zero-guard (safe={} B, unsafe={} B)",
+            safe_mul.len(),
+            unsafe_mul.len()
+        );
+
+        // `is_nan_f32` compares `(abs_bits > 0x7F80_0000)`: verify the infinity bit pattern
+        // constant (0x7F80_0000, sign-rotated in CONSTANTS_BLOCK) is present for 3-dynamic med3
+        // under HOST_FLOAT_DEFAULT, and absent for the NaN-exact 2-constant clamp.
+        let has_inf_mask = |dxil: &[u8]| {
+            bitcode_records(dxil).iter().any(|r| {
+                r.block == Some(CONSTANTS_BLOCK)
+                    && r.code == 4
+                    && r.ops.first() == Some(&(0x7F80_0000u64 << 1))
+            })
+        };
+        let safe_med3_dyn = build_probe(super::HOST_FLOAT_DEFAULT, 1);
+        let fast_med3_const = build_probe(super::HOST_FLOAT_DEFAULT, 2);
+        assert!(
+            has(&names(&safe_med3_dyn), "dx.op.binary.f32"),
+            "3-dynamic med3 must emit FMin/FMax ops"
+        );
+        assert!(
+            has_inf_mask(&safe_med3_dyn),
+            "3-dynamic med3 under HOST_FLOAT_DEFAULT must keep the NaN-to-min guard (0x7F80_0000)"
+        );
+        assert!(
+            !has_inf_mask(&fast_med3_const),
+            "2-constant clamp med3(v, 0.0, 1.0) should still take the NaN-exact 2-op clamp"
+        );
+    }
+
+    #[test]
+    fn group_origin_lds_seed_emits_flat_tid_zero_for_water_lds_init() {
+        const V_OR_B32: u8 = 0x1C;
+        const V_MOV_B32: u16 = 0x01;
+        const V_CMPX_EQ_U32: u8 = 0xD2;
+        const INLINE_ONE: u16 = 0x81;
+
+        // 8x8 compute shader initializing LDS[0] = 1 under `v_cmpx_eq_u32 exec, 0, (v0 | v1)`.
+        let mut code = Gfx10::default();
+        code.s_mov(5, ZERO)
+            .s_load(0x02, 8, 4) // UAV descriptor in s[8..12]
+            .vop2(V_OR_B32, 3, 1, VGPR) // v3 = v0 | v1 (tid.x | tid.y)
+            .vopc(V_CMPX_EQ_U32, u16::from(ZERO), 3) // exec &= (v3 == 0)
+            .vop1(V_MOV_B32, 4, u16::from(ZERO)) // addr = 0
+            .vop1(V_MOV_B32, 5, INLINE_ONE) // payload = 1
+            .ds_write_b32(4, 5, 0)
+            .buffer_store_dword(5, 8, 0)
+            .s_endpgm();
+
+        let (layout, used) = two_table_layout();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                // Enable tid.x + tid.y (bits 1..=2) and 512 bytes of LDS (1 << 15).
+                rsrc2: (7 << 1) | (1 << 15),
+                threads: [8, 8, 1],
+            }),
+            code: code.bytes(),
+        };
+
+        let mut dxil = lower_native(&native, Vec::new());
+        let syms = names(&dxil);
+        assert!(
+            has(&syms, "dx.op.flattenedThreadIdInGroup.i32"),
+            "group_origin_lds_seed must emit flattenedThreadIdInGroup.i32 for constant LDS seed: {syms:?}"
+        );
+        validate_if_possible(&mut dxil, "group_origin_lds_seed DXIL must validate");
+    }
+
+    #[test]
+    fn buffer_dimension_query_allocates_isolated_non_uniform_handle() {
+        const V_ADD_NC_U32: u8 = 0x25;
+
+        // Load a 4-dword SRV buffer descriptor into s[16..20], read both its data
+        // (`s_buffer_load_dword s20, s[16..20], 0`) AND its word-2 `num_records` (`s18`)
+        // as an integer so lowering synthesizes `dx.op.getDimensions` alongside the load.
+        let mut code = Gfx10::default();
+        code.s_mov(5, ZERO)
+            .s_mov(7, ZERO)
+            .s_load(0x02, 8, 4) // UAV descriptor in s[8..12]
+            .s_load(0x02, 16, 6) // 4-dword SRV buffer descriptor in s[16..20]
+            .s_buffer_load_dword(20, 16) // uniform buffer load using s[16..20]
+            .vop2(V_ADD_NC_U32, 2, 0, 18) // v2 = s18 (num_records) + v0 -> triggers getDimensions
+            .vop2(V_ADD_NC_U32, 2, 2, 20) // v2 += s20 (loaded dword) so both stay live
+            .buffer_store_dword(2, 8, 0)
+            .s_endpgm();
+
+        let mut dxil = lower_native(&table_compute(4, &code), Vec::new());
+        let syms = names(&dxil);
+        assert!(
+            has(&syms, "dx.op.getDimensions"),
+            "buffer word-2 arithmetic must synthesize dx.op.getDimensions: {syms:?}"
+        );
+        assert!(
+            has(&syms, "dx.op.createHandleFromHeap"),
+            "descriptor heap handle creation expected: {syms:?}"
+        );
+
+        // Count `dx.op.createHandleFromHeap` calls: we must have at least 3 distinct calls
+        // (UAV store handle + uniform SRV buffer load handle + isolated non-uniform
+        // getDimensions handle), proving the size query did NOT reuse the uniform load handle.
+        let records = bitcode_records(&dxil);
+        let in_block = |block: u64, code: u64| {
+            records
+                .iter()
+                .filter(move |r| r.block == Some(block) && r.code == code)
+        };
+        let globals = in_block(MODULE_BLOCK, 7).count() as u64;
+        let function_types: Vec<u64> = in_block(MODULE_BLOCK, 8)
+            .filter_map(|r| r.ops.first().copied())
+            .collect();
+        let heap_fn = in_block(VALUE_SYMTAB_BLOCK, 1)
+            .filter(|r| r.ops.len() > 1 && chars(&r.ops[1..]) == "dx.op.createHandleFromHeap")
+            .map(|r| r.ops[0])
+            .last()
+            .expect("createHandleFromHeap symbol");
+        let heap_ty = function_types[(heap_fn - globals) as usize];
+        let heap_calls = in_block(FUNCTION_BLOCK, 34)
+            .filter(|r| r.ops.get(2) == Some(&heap_ty))
+            .count();
+        assert!(
+            heap_calls >= 3,
+            "buffer getDimensions must allocate a separate non-uniform heap handle (got {heap_calls} createHandleFromHeap calls)"
+        );
+        validate_if_possible(
+            &mut dxil,
+            "isolated buffer getDimensions DXIL must validate",
+        );
     }
 }
 

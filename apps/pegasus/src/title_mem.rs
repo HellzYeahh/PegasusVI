@@ -4,7 +4,7 @@
 //! Centralizes raw memory accessors, 16-byte aligned ABI scratch buffers,
 //! trampoline function slots, transactional prologue/call-site verification,
 //! TEB static TLS resolution, and unpoisoned lock wrappers so every hook
-//! subsystem builds on one verifiable foundation.
+//! subsystem builds on one auditable foundation.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};

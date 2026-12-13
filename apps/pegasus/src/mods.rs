@@ -67,7 +67,6 @@ fn locate_mfg_unlocker_dll() -> Option<PathBuf> {
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         search_paths.push(local_app_data.join("pegasus").join("mfg").join("winmm.dll"));
-        search_paths.push(local_app_data.join("darner").join("mfg").join("winmm.dll"));
     }
     search_paths
         .into_iter()
@@ -79,7 +78,7 @@ pub fn load_mfg() {
     let Some(dll_path) = locate_mfg_unlocker_dll() else {
         if pegasus_core::env::var("PEGASUS_MFG_UNLOCKER").is_ok_and(|val| val.trim() == "1") {
             tracing::warn!(
-                "PEGASUS_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\pegasus\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
+                "PEGASUS_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\ or %LOCALAPPDATA%\\pegasus\\mfg\\"
             );
         }
         return;

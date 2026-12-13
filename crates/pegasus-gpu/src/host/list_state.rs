@@ -182,6 +182,10 @@ pub(crate) struct HostList {
     /// How many of the title's PIX events are open on the list; the close
     /// ends them.
     pub(super) open_events: AtomicU32,
+    /// Clean-room Strike 7A lazy-close and enhanced-barrier coalescing state.
+    pub(super) coalesce: crate::pegasus_coalesce::ListCoalesce,
+    /// Clean-room Strike 7B hardware async-compute RT recording and hazard tracking.
+    pub(crate) async_rt: crate::pegasus_async::ListAsyncRt,
     /// With `PEGASUS_GPU_TIMING`: a timestamp before each noted command
     /// and one at the end, and the buffer they are resolved into.
     #[cfg(feature = "diagnostics")]

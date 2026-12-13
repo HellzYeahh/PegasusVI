@@ -50,6 +50,13 @@ fn asks_borderless(mode: &str) -> bool {
     BORDERLESS.contains(&mode)
 }
 
+/// Whether the swap-chain presenter should post `WM_APP_BORDERLESS` to the window thread.
+/// Hidden windows (`PEGASUS_HIDDEN_WINDOW=1`) never enter borderless mode so `toggle_borderless`
+/// cannot call `SetWindowPos(..., HWND_TOPMOST, ...)`.
+fn should_post_borderless(hidden: bool, mode: &str) -> bool {
+    !hidden && asks_borderless(mode)
+}
+
 /// Whether a swap chain of `width` by `height` is larger than the monitor `screen` in either
 /// direction.
 fn exceeds_monitor(width: u32, height: u32, screen: RECT) -> bool {
@@ -581,11 +588,12 @@ impl Host {
             // The display mode asked at start (`PEGASUS_DISPLAY_MODE=borderless|fullscreen|
             // windowed`) is posted to the window's thread, never applied from here: the render
             // thread must not wait on the window's message loop (issue #31, Wine PR #23).
+            let hidden = hidden_window_on();
             let display_mode = pegasus_core::env::var("PEGASUS_DISPLAY_MODE")
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            if asks_borderless(&display_mode) {
+            if should_post_borderless(hidden, &display_mode) {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(shown_in),
                     WM_APP_BORDERLESS,
@@ -596,6 +604,8 @@ impl Host {
                     mode = %display_mode,
                     "display mode: borderless full screen posted to the window's thread"
                 );
+            } else if hidden {
+                tracing::info!("window: hidden mode active (PEGASUS_HIDDEN_WINDOW=1)");
             }
             let copy = self.new_list()?;
             copy.close();
@@ -686,6 +696,10 @@ mod tests {
         for mode in ["", "windowed", "window", "Borderless"] {
             assert!(!asks_borderless(mode), "{mode}");
         }
+        assert!(should_post_borderless(false, "borderless"));
+        assert!(!should_post_borderless(true, "borderless"));
+        assert!(!should_post_borderless(true, "fullscreen"));
+        assert!(!should_post_borderless(false, "windowed"));
     }
 
     #[test]

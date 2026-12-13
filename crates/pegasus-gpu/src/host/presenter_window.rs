@@ -45,8 +45,28 @@ pub(super) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(raw as *mut _))
 }
 
+/// Whether `PEGASUS_HIDDEN_WINDOW` asks for an invisible, non-activating presenter window
+/// (used by automated benchmark/verification runs so they never steal focus or cover the desktop).
+pub(super) fn hidden_window_on() -> bool {
+    pegasus_core::switch::on("PEGASUS_HIDDEN_WINDOW")
+}
+
+/// Extended and standard Win32 styles for our presenter window.
+/// When `hidden` is false (default), produces the normal visible desktop window.
+/// When `hidden` is true, omits `WS_VISIBLE` and adds `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+/// so the window never steals focus, never shows a taskbar button, and never renders on screen.
+fn window_creation_styles(hidden: bool) -> (WINDOW_EX_STYLE, WINDOW_STYLE) {
+    if hidden {
+        (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW)
+    } else {
+        (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW | WS_VISIBLE)
+    }
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("PegasusVI");
+    let hidden = hidden_window_on();
+    let (ex_style, window_style) = window_creation_styles(hidden);
     // SAFETY: registers our window class (again is harmless) and creates a
     // window of it; every pointer passed lives through its call.
     unsafe {
@@ -60,19 +80,19 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let style = WS_OVERLAPPEDWINDOW;
+        let frame_style = WS_OVERLAPPEDWINDOW;
         let mut outer = RECT {
             left: 0,
             top: 0,
             right: width as i32,
             bottom: height as i32,
         };
-        AdjustWindowRect(&mut outer, style, false)?;
+        AdjustWindowRect(&mut outer, frame_style, false)?;
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            ex_style,
             CLASS,
             w!("PegasusVI"),
-            style | WS_VISIBLE,
+            window_style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             outer.right - outer.left,
@@ -182,7 +202,7 @@ fn is_shown_in(hwnd: *mut std::ffi::c_void) -> bool {
 pub fn alt_enter(target: *mut std::ffi::c_void, message: u32, word: usize, long: isize) -> bool {
     match message {
         WM_APP_BORDERLESS => {
-            if !borderless_now() {
+            if !hidden_window_on() && !borderless_now() {
                 toggle_borderless(HWND(target));
             }
             true
@@ -488,5 +508,19 @@ mod tests {
         seen().clear();
         assert!(!pass_presenter_message(fake, WM_LBUTTONDOWN, 1, 2));
         assert!(seen().is_empty());
+    }
+
+    #[test]
+    fn hidden_window_styles_omit_visible_and_prevent_activation_or_taskbar_entry() {
+        let (vis_ex, vis_style) = window_creation_styles(false);
+        assert_eq!(vis_ex, WINDOW_EX_STYLE(0));
+        assert_ne!(vis_style.0 & WS_VISIBLE.0, 0);
+        assert_eq!(vis_style, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+
+        let (hid_ex, hid_style) = window_creation_styles(true);
+        assert_eq!(hid_style.0 & WS_VISIBLE.0, 0);
+        assert_eq!(hid_style, WS_OVERLAPPEDWINDOW);
+        assert_ne!(hid_ex.0 & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(hid_ex.0 & WS_EX_TOOLWINDOW.0, 0);
     }
 }

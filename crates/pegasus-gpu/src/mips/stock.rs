@@ -58,6 +58,50 @@ pub(super) struct Name {
 /// read and `shifted` of the handle that brought it.
 pub(super) type Hashes = BTreeMap<Piece, (u64, RangeKind, bool)>;
 
+/// Always-on kept-mip store telemetry counters (populated even in release builds).
+static STOCK_HITS: AtomicU64 = AtomicU64::new(0);
+static STOCK_MISSES: AtomicU64 = AtomicU64::new(0);
+static STOCK_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static STOCK_EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static STOCK_READS_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of kept-mip store residency and hit/eviction counters.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StockTelemetry {
+    pub(crate) idle_count: usize,
+    pub(crate) idle_bytes: u64,
+    pub(crate) ceiling: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+    pub(crate) evicted_bytes: u64,
+    pub(crate) reads_saved_bytes: u64,
+}
+
+pub(super) fn note_read_saved(bytes: u64) {
+    STOCK_READS_SAVED_BYTES.fetch_add(bytes, Relaxed);
+}
+
+pub(crate) fn stock_telemetry() -> StockTelemetry {
+    let (idle_count, idle_bytes, ceiling) = with_layer(|layer| {
+        (
+            layer.store.idle.len(),
+            layer.store.idle_bytes,
+            layer.store.ceiling,
+        )
+    });
+    StockTelemetry {
+        idle_count,
+        idle_bytes,
+        ceiling,
+        hits: STOCK_HITS.load(Relaxed),
+        misses: STOCK_MISSES.load(Relaxed),
+        evictions: STOCK_EVICTIONS.load(Relaxed),
+        evicted_bytes: STOCK_EVICTED_BYTES.load(Relaxed),
+        reads_saved_bytes: STOCK_READS_SAVED_BYTES.load(Relaxed),
+    }
+}
+
 /// Frames after a drop before its bytes count as the allocator's free space:
 /// slots may keep the texture for `crate::texevents`' two frames of linger,
 /// and its memory goes once the submissions running at the drop end
@@ -115,6 +159,7 @@ impl Stock {
     ) -> Option<(Arc<RegistryTexture>, Option<Arc<Hashes>>)> {
         let Some(entry) = self.named.get_mut(&content) else {
             tally(Tally::NotFound, 1);
+            STOCK_MISSES.fetch_add(1, Relaxed);
             return None;
         };
         if entry.desc_key != *wanted {
@@ -125,10 +170,12 @@ impl Stock {
                 )
             });
             tally(Tally::NotFound, 1);
+            STOCK_MISSES.fetch_add(1, Relaxed);
             return None;
         }
         if entry.texture.refused_memory() {
             tally(Tally::NotFound, 1);
+            STOCK_MISSES.fetch_add(1, Relaxed);
             return None;
         }
         if entry.user_count > 0 {
@@ -137,6 +184,7 @@ impl Stock {
             self.idle.remove(&entry.kept_at);
             self.idle_bytes = self.idle_bytes.saturating_sub(entry.size);
             tally(Tally::FromKept, 1);
+            STOCK_HITS.fetch_add(1, Relaxed);
         }
         entry.user_count += 1;
         Some((entry.texture.clone(), entry.fill_hashes.clone()))
@@ -228,7 +276,13 @@ impl Stock {
             self.shrink_to_ceiling(frame);
             return;
         };
-        self.ceiling = ceiling(card.working_ceiling(), cap_from_env());
+        let resident_expanded = crate::resident::is_active()
+            && crate::resident::pressure() < crate::resident::Pressure::EmergencyEvict;
+        self.ceiling = if crate::low_vram::is_active() {
+            crate::low_vram::kept_mip_ceiling(card.budget_bytes, card.in_use, cap_from_env())
+        } else {
+            ceiling_for(card.working_ceiling(), cap_from_env(), resident_expanded)
+        };
         self.shrink_to_ceiling(frame);
         let still_counted: u64 = self.going.iter().map(|g| g.bytes).sum();
         let wanted = card
@@ -269,6 +323,8 @@ impl Stock {
         });
         tally(Tally::DroppedKept, 1);
         tally(Tally::DroppedBytes, bytes);
+        STOCK_EVICTIONS.fetch_add(1, Relaxed);
+        STOCK_EVICTED_BYTES.fetch_add(bytes, Relaxed);
         cardmem::add(cardmem::KEPT_DROPPED, 1);
         cardmem::add(cardmem::KEPT_DROPPED_BYTES, bytes);
         bytes.into()
@@ -281,6 +337,16 @@ pub(super) fn ceiling(target: u64, cap: Option<u64>) -> u64 {
     match cap {
         Some(bytes) => bytes,
         None => (target / 24).clamp(128 << 20, 512 << 20),
+    }
+}
+
+/// Effective kept-mip ceiling: expands to up to 12 GiB under High-VRAM Resident Mode
+/// when VRAM pressure is below emergency back-off.
+fn ceiling_for(target: u64, cap: Option<u64>, resident_expanded: bool) -> u64 {
+    if resident_expanded {
+        crate::resident::kept_mip_ceiling(target, cap)
+    } else {
+        ceiling(target, cap)
     }
 }
 

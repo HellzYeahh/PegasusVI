@@ -24,7 +24,7 @@ use super::card_clock::{submitter_stood, submitter_working};
 use super::{
     COPY_BACK, Declared, LATE_STATS, LATE_WAITED, LINE_LANDED, LINE_MOVED, Late, Line, Prelude,
     RELAY_MOVED, RELAY_STATS, SUBMISSION_US, WHY_FENCE, WHY_SYNC, WHY_VALUE, end_on_gpu_failure,
-    host, landable, line, mark_frame_thread, merge_spans, sending_ahead, touches, wait_card,
+    host, line, mark_frame_thread, merge_spans, sending_ahead, touches, wait_card,
 };
 #[cfg(feature = "diagnostics")]
 use crate::copystat;
@@ -318,12 +318,18 @@ pub(super) struct RelayFetch {
     pub(super) buffer: Option<(ID3D12Resource, usize, u64)>,
 }
 
+/// Which GPU fence `relay_worker` must wait on before the front flight can land.
+enum WaitTarget {
+    Queue(usize, u64),
+    AsyncRt(u64),
+}
+
 /// Takes from the front of the line everything the card has finished
 /// (with the writes and signals behind it), marking a settle under way and
 /// keeping those writes in hand for [`late_met`]. If the front flight is
-/// not finished, returns its queue and fence value instead. Waits while
-/// the line is empty.
-fn take_landable(device: &super::Host) -> Result<Vec<Late>, (usize, u64)> {
+/// not finished (on its host queue OR on `pegasus_async`), returns which fence
+/// to wait for instead. Waits while the line is empty.
+fn take_landable(device: &super::Host) -> Result<Vec<Late>, WaitTarget> {
     let mut held = line();
     loop {
         if held.line.is_empty() {
@@ -331,23 +337,32 @@ fn take_landable(device: &super::Host) -> Result<Vec<Late>, (usize, u64)> {
             held = RELAY_MOVED.wait(held).unwrap_or_else(|e| e.into_inner());
             continue;
         }
-        let flights: Vec<Option<(usize, u64)>> = held
-            .line
-            .iter()
-            .map(|item| match item {
-                Late::Run(f) => Some((f.queue, f.fence)),
-                _ => None,
-            })
-            .collect();
         // SAFETY: plain queries of our own fences.
         let reached = device
             .fences
             .each_ref()
             .map(|f| unsafe { f.GetCompletedValue() });
-        let ready = landable(&flights, reached);
+        let rt_reached = crate::pegasus_async::completed();
+        let mut ready = 0usize;
+        let mut blocker: Option<WaitTarget> = None;
+        for item in &held.line {
+            match item {
+                Late::Run(f) => {
+                    if f.fence > reached[f.queue] {
+                        blocker = Some(WaitTarget::Queue(f.queue, f.fence));
+                        break;
+                    }
+                    if f.async_rt_fence > rt_reached {
+                        blocker = Some(WaitTarget::AsyncRt(f.async_rt_fence));
+                        break;
+                    }
+                    ready += 1;
+                }
+                _ => ready += 1,
+            }
+        }
         if ready == 0 {
-            // The front is a flight the card has not run.
-            return Err(flights[0].unwrap_or((queues::MAIN, 0)));
+            return Err(blocker.unwrap_or(WaitTarget::Queue(queues::MAIN, 0)));
         }
         held.settling = true;
         let taken: Vec<Late> = held.line.drain(..ready).collect();
@@ -386,7 +401,7 @@ fn relay_worker() {
     };
     let mut fetch: Option<RelayFetch> = None;
     loop {
-        let (queue, value) = match take_landable(device) {
+        let blocker = match take_landable(device) {
             Ok(items) => {
                 device.relay_land(items, &mut fetch);
                 continue;
@@ -394,8 +409,13 @@ fn relay_worker() {
             Err(front) => front,
         };
         let since = Instant::now();
-        // SAFETY: the front flight's queue fence and this thread's event.
-        let armed = unsafe { device.fences[queue].SetEventOnCompletion(value, event) };
+        let armed = match blocker {
+            // SAFETY: the front flight's queue fence and this thread's event.
+            WaitTarget::Queue(queue, value) => unsafe {
+                device.fences[queue].SetEventOnCompletion(value, event)
+            },
+            WaitTarget::AsyncRt(value) => crate::pegasus_async::arm_fence_event(value, event),
+        };
         match armed {
             Ok(()) => wait_card(event, "the relay"),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),

@@ -1431,6 +1431,18 @@ fn warn_unknown_desc(op: &str, kind: u64) {
 
 fn log_dlss_error(stage: &str, rc: u32) {
     STAT_FAILED.fetch_add(1, Ordering::Relaxed);
+    if crate::low_vram::is_out_of_vram_result(rc) {
+        static WARNED_VRAM: atomic::AtomicBool = atomic::AtomicBool::new(false);
+        if !WARNED_VRAM.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                stage,
+                rc = %rc_text(rc),
+                "pegasus dlss: non-fatal VRAM pressure (OutOfGPUMemory/eWarnOutOfVRAM); trimming spares and falling back cleanly"
+            );
+        }
+        crate::heaps::trim_card_spares(0);
+        return;
+    }
     static LOGGED: atomic::AtomicBool = atomic::AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
         tracing::error!(stage, rc = %rc_text(rc), "pegasus dlss: NGX call failed (logged once)");
@@ -1961,7 +1973,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 map.set_pointer(c"ViewToClipMatrix", g.view_to_clip.as_ptr().cast());
             }
 
-            // Zone names keep the "layer:" prefix and the words the benchmark log parser groups
+            // Zone names keep the "layer:" prefix and the words bench_parse.py groups
             // as upscaler time.
             let zone_label = if feat.is_rr {
                 "layer: upscaler (DLSS RR)"

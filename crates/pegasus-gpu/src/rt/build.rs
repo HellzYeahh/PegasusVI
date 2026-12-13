@@ -85,6 +85,10 @@ pub(super) struct Job {
     placed_transforms: Vec<TitleTransform>,
     /// A top level's instance descriptions: their host address and its offset from 16 bytes.
     instance_source: Option<(u64, u32)>,
+    /// Original title `Shadow` slice backing `instance_source` (`(copy, descs_addr, len)`).
+    /// Snapshotted into a private pooled buffer on `MAIN` before async compute split so
+    /// subsequent title UAV writes to the 2 MiB instance buffer never stall async TLAS builds.
+    instance_copy: Option<(Arc<Shadow>, u64, u64)>,
     /// A top level's instance array.
     instance_slice: Option<Arc<Slice>>,
     /// The host's sizes of the structure built in full.
@@ -118,6 +122,7 @@ impl Job {
             quantised_streams: Vec::new(),
             placed_transforms: Vec::new(),
             instance_source: None,
+            instance_copy: None,
             instance_slice: None,
             sizes: Default::default(),
             host_block: None,
@@ -140,6 +145,10 @@ thread_local! {
     /// Host copies of title buffers the tasks being made read, with the title range: brought up
     /// to date on the list the tasks are recorded on.
     static TO_REFRESH: RefCell<Vec<(Arc<Shadow>, u64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Host copies of the title's transient scratch buffer, refreshed only when builds run inline
+    /// on `MAIN` (host-side async-compute RT builds use their own private pooled UAV scratch).
+    static TO_REFRESH_SCRATCH: RefCell<Vec<(Arc<Shadow>, u64, u64)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Build descriptions one call is read for at most.
@@ -277,7 +286,7 @@ fn title_scratch(name: u64, scratch_at: u64, call_scratches: &[u64]) -> Option<(
     if host_address % 256 != 0 {
         return refuse(Counted::ScratchUnaligned);
     }
-    TO_REFRESH.with(|pending| pending.borrow_mut().push((owned_copy, scratch_at, bytes)));
+    TO_REFRESH_SCRATCH.with(|pending| pending.borrow_mut().push((owned_copy, scratch_at, bytes)));
     Some((host_address, bytes))
 }
 
@@ -377,6 +386,12 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
     let Some((block, mapping)) = placed(into, bytes, what) else {
         return;
     };
+    let want_async = crate::perf_flags::opt_async_rt()
+        && !crate::pix::capturing()
+        && crate::pegasus_async::available();
+    if want_async {
+        crate::list::split_before_async_rt(title_list as crate::object::This);
+    }
     let recorded = crate::list::with_recording(title_list as crate::object::This, |hl, state| {
         let mut guard = map();
         let records = guard.get_or_insert_with(BTreeMap::new);
@@ -402,10 +417,6 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
             Counted::CompactedFromBytes.note_n(from.bytes);
             Counted::CompactedToBytes.note_n(to);
         }
-        let Ok(l4) = hl.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(records, into);
-            return;
-        };
         // The copy's positions: the destination's own range again where it is large enough,
         // else a new one.
         let new_positions = from_positions.as_ref().and_then(|f| {
@@ -425,26 +436,70 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
             Some(_) => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
             None => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
         };
-        hl.barrier_recorded();
-        // SAFETY: an open title_list; both structures live while the title_list holds them.
-        unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_buffer)]);
-            l4.CopyRaytracingAccelerationStructure(into, from_address, how);
-        }
         let copies_positions = from_positions.as_ref().zip(new_positions.as_ref());
-        if let Some((from_slice, to_slice)) = copies_positions {
-            copy_positions(&setup.copies, hl, from_slice, to_slice);
-            hl.hold(Box::new([Arc::clone(from_slice), Arc::clone(to_slice)]));
-            // The copy pass replaced the list's compute bindings.
-            let () = state.compute_state_taken();
-            Positions::CopiesCopied.note();
-        }
         let pool = &setup.copies.pool.resource;
-        // SAFETY: an open title_list; the barriers name live buffers.
-        unsafe {
-            match copies_positions {
-                Some(_) => l4.ResourceBarrier(&[uav_barrier_for(&block), uav_barrier_for(pool)]),
-                None => l4.ResourceBarrier(&[uav_barrier_for(&block)]),
+
+        let offloaded = want_async
+            && !hl.is_compute()
+            && hl.is_direct_gpu_empty()
+            && hl
+                .async_rt
+                .with_open(|cmd, l4, zones, _| {
+                    crate::cardzones::own_on(cmd, zones, "layer: ray-tracing structure copies");
+                    // SAFETY: open compute command list; both structures live while `hl` holds them.
+                    unsafe {
+                        l4.ResourceBarrier(&[uav_barrier_for(&from_buffer)]);
+                        l4.CopyRaytracingAccelerationStructure(into, from_address, how);
+                    }
+                    if let Some((from_slice, to_slice)) = copies_positions {
+                        copy_positions_on(&setup.copies, cmd, from_slice, to_slice);
+                        hl.hold(Box::new([Arc::clone(from_slice), Arc::clone(to_slice)]));
+                        Positions::CopiesCopied.note();
+                    }
+                    // SAFETY: open compute command list; the barriers name live buffers.
+                    unsafe {
+                        match copies_positions {
+                            Some(_) => l4
+                                .ResourceBarrier(&[uav_barrier_for(&block), uav_barrier_for(pool)]),
+                            None => l4.ResourceBarrier(&[uav_barrier_for(&block)]),
+                        }
+                    }
+                })
+                .is_some();
+
+        if offloaded {
+            hl.async_rt.note_call(1);
+        } else {
+            if want_async {
+                crate::pegasus_async::note_inline_fallback();
+            }
+            hl.mark_reads_rt();
+            let Ok(l4) = hl.list.cast::<ID3D12GraphicsCommandList4>() else {
+                gone(records, into);
+                return;
+            };
+            hl.barrier_recorded();
+            hl.mark_non_pure_barrier();
+            // SAFETY: an open title_list; both structures live while the title_list holds them.
+            unsafe {
+                l4.ResourceBarrier(&[uav_barrier_for(&from_buffer)]);
+                l4.CopyRaytracingAccelerationStructure(into, from_address, how);
+            }
+            if let Some((from_slice, to_slice)) = copies_positions {
+                copy_positions_on(&setup.copies, &hl.list, from_slice, to_slice);
+                hl.hold(Box::new([Arc::clone(from_slice), Arc::clone(to_slice)]));
+                // The copy pass replaced the list's compute bindings.
+                let () = state.compute_state_taken();
+                Positions::CopiesCopied.note();
+            }
+            // SAFETY: an open title_list; the barriers name live buffers.
+            unsafe {
+                match copies_positions {
+                    Some(_) => {
+                        l4.ResourceBarrier(&[uav_barrier_for(&block), uav_barrier_for(pool)])
+                    }
+                    None => l4.ResourceBarrier(&[uav_barrier_for(&block)]),
+                }
             }
         }
         hl.keep(&from_buffer);
@@ -475,19 +530,17 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
 }
 
 /// Records the copy pass that duplicates `from` into `to` in the pool.
-fn copy_positions(copies: &Copies, hl: &HostList, from: &Slice, to: &Slice) {
-    copies.copy.bind(hl);
+fn copy_positions_on(copies: &Copies, cmd: &ID3D12GraphicsCommandList, from: &Slice, to: &Slice) {
+    copies.copy.bind_on(cmd);
     let quads = (from.len / 16) as u32;
     let groups = MOST_GROUPS.min(quads.div_ceil(64).max(1));
     let constants = [from.at as u32, to.at as u32, quads, groups * 64];
     // SAFETY: an open list; the pool lives for the process and both slices while the list
     // holds them.
     unsafe {
-        hl.list
-            .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-        hl.list
-            .SetComputeRootUnorderedAccessView(1, copies.pool.gpu);
-        hl.list.Dispatch(groups, 1, 1);
+        cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        cmd.SetComputeRootUnorderedAccessView(1, copies.pool.gpu);
+        cmd.Dispatch(groups, 1, 1);
     }
 }
 
@@ -536,7 +589,7 @@ fn job_from(dest: u64, inputs: Result<Header, Rejection>) -> Option<Job> {
                 task.read_instances = read;
             }
         }
-        TO_REFRESH.with(|pending| pending.borrow_mut().push((copy, descs, len)));
+        task.instance_copy = Some((copy, descs, len));
         return Some(task);
     }
     let mut refreshes = Vec::new();
@@ -888,18 +941,236 @@ fn place_transforms(hl: &HostList, tasks: &mut Vec<Job>) {
     }
 }
 
-/// Records `tasks` on the host list of the title's list `list`.
-fn record(list: usize, tasks: Vec<Job>, rehydrate: bool) {
+/// Whether a build/rehydrate batch can offload cleanly onto `pegasus_async`'s
+/// hardware `COMPUTE` queue (all GPU commands compute-legal and no non-owned
+/// post-build `CopyBufferRegion` into a mirrored `Shadow` buffer).
+fn can_offload_batch(tasks: &[Job]) -> bool {
+    if !crate::perf_flags::opt_async_rt()
+        || crate::pix::capturing()
+        || !crate::pegasus_async::available()
+    {
+        return false;
+    }
+    !tasks.iter().any(|task| {
+        task.size_asks
+            .iter()
+            .any(|&dest| !crate::pieces::holds(dest, 8) && !crate::regions::owned(dest as usize, 8))
+    })
+}
+
+/// Records `tasks` on the host list of the title's list `list` (or offloads
+/// onto `hl.async_rt`'s hardware compute list when eligible).
+fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
     let refreshes = TO_REFRESH.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    let scratch_refreshes =
+        TO_REFRESH_SCRATCH.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
     if tasks.is_empty() {
         return;
     }
     let Some(setup) = made() else { return };
+    let want_async = can_offload_batch(&tasks);
+
+    // Snapshot top-level instance descriptor inputs into a private fence-gated
+    // pooled buffer on `MAIN` before splitting to async compute. The title
+    // immediately writes its 2 MiB instance buffer via a UAV after the TLAS
+    // build; snapshotting breaks that WAR hazard so the ~30 following graphics
+    // lists overlap with the BLAS + TLAS builds. For card-owned (`only_held`)
+    // instance buffers <= 4 MiB, we snapshot the whole buffer once and cache it
+    // on the open async-RT list so consecutive batched TLAS calls (`16+16+6`)
+    // share a single ~1 us GPU copy and a single split/launch.
+    const WHOLE_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let mut inst_snapshot: Option<crate::pegasus_async::ScratchBuf> = None;
+    let mut new_whole_snaps: Vec<(usize, u64, u64, u64)> = Vec::new();
+    if want_async && tasks.iter().any(|t| t.instance_copy.is_some()) {
+        // Fast path: reuse snapshots already cached on the open async-RT list
+        // when no intervening direct GPU work has run on this `HostList`.
+        crate::list::with_recording(list as crate::object::This, |hl, _| {
+            if hl.is_compute() || !hl.is_direct_gpu_empty() {
+                return;
+            }
+            for task in &mut tasks {
+                if let Some((copy, descs, len)) = &task.instance_copy {
+                    let res_raw = copy.buffer.as_raw() as usize;
+                    if let Some(addr) = hl.async_rt.lookup_inst_snapshot(res_raw, *descs, *len) {
+                        task.instance_source = Some((addr, (addr & 15) as u32));
+                        task.instance_copy = None;
+                    }
+                }
+            }
+        });
+
+        // Snapshot any remaining uncached instance sources once on `MAIN`.
+        if tasks.iter().any(|t| t.instance_copy.is_some()) {
+            let mut whole_copies: Vec<(usize, Arc<Shadow>, u64, u64)> = Vec::new();
+            let mut total_snap = 0u64;
+            for task in &tasks {
+                if let Some((copy, _, len)) = &task.instance_copy {
+                    let (start, full_len) = copy.bounds();
+                    if copy.only_held() && full_len > 0 && full_len <= WHOLE_SNAPSHOT_MAX_BYTES {
+                        let res_raw = copy.buffer.as_raw() as usize;
+                        if !whole_copies.iter().any(|(r, ..)| *r == res_raw) {
+                            whole_copies.push((res_raw, Arc::clone(copy), start, full_len));
+                            total_snap += full_len.next_multiple_of(16);
+                        }
+                    } else {
+                        total_snap += len.next_multiple_of(16);
+                    }
+                }
+            }
+            if total_snap > 0 {
+                crate::list::with_recording(list as crate::object::This, |hl, _| {
+                    if hl.is_compute() {
+                        return;
+                    }
+                    let Some(snap) = crate::pegasus_async::alloc_scratch(total_snap) else {
+                        return;
+                    };
+                    for task in &tasks {
+                        if let Some((copy, descs, len)) = &task.instance_copy {
+                            copy.refresh(hl, *descs, *len, Ask::sized(Asker::RtRange, *len));
+                            hl.keep(&copy.buffer);
+                        }
+                    }
+                    crate::barriers::wait(hl, crate::barriers::OwnWait::AheadOfCopy);
+                    hl.keep(&snap.resource);
+                    let mut cursor = 0u64;
+                    for (res_raw, copy, start, full_len) in &whole_copies {
+                        // SAFETY: open direct list; `snap` and `copy.buffer` are held by `hl`,
+                        // and `full_len` is the copy's exact byte length.
+                        unsafe {
+                            hl.list.CopyBufferRegion(
+                                &snap.resource,
+                                cursor,
+                                &copy.buffer,
+                                0,
+                                *full_len,
+                            );
+                        }
+                        new_whole_snaps.push((*res_raw, *start, snap.gpu + cursor, *full_len));
+                        cursor += full_len.next_multiple_of(16);
+                    }
+                    for task in &mut tasks {
+                        if let Some((copy, descs, len)) = task.instance_copy.take() {
+                            let res_raw = copy.buffer.as_raw() as usize;
+                            if let Some(&(_, start, base_gpu, _)) =
+                                new_whole_snaps.iter().find(|(r, ..)| *r == res_raw)
+                            {
+                                let addr = base_gpu + (descs - start);
+                                task.instance_source = Some((addr, (addr & 15) as u32));
+                            } else {
+                                let src_off = copy.offset(descs);
+                                // SAFETY: open direct list; `snap` and `copy.buffer` are held by `hl`,
+                                // and `copy.left(descs) >= len` was verified in `job_from`.
+                                unsafe {
+                                    hl.list.CopyBufferRegion(
+                                        &snap.resource,
+                                        cursor,
+                                        &copy.buffer,
+                                        src_off,
+                                        len,
+                                    );
+                                }
+                                task.instance_source = Some((snap.gpu + cursor, 0));
+                                cursor += len.next_multiple_of(16);
+                            }
+                        }
+                    }
+                    // Return `snap` explicitly to `COMMON` before `hl` closes so `COMPUTE`
+                    // promotes it cleanly from `COMMON` on every GPU/driver.
+                    // SAFETY: `snap.resource` was implicitly promoted `COMMON -> COPY_DEST` above.
+                    unsafe {
+                        hl.list.ResourceBarrier(&[transition(
+                            &snap.resource,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    }
+                    crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
+                    inst_snapshot = Some(snap);
+                });
+            }
+        }
+    }
+
+    if want_async {
+        crate::list::split_before_async_rt(list as crate::object::This);
+    }
     let recorded = crate::list::with_recording(list as crate::object::This, |hl, state| {
         for (copy, at, len) in &refreshes {
             copy.refresh(hl, *at, *len, Ask::sized(Asker::RtRange, *len));
         }
-        if record_jobs(setup, hl, tasks, rehydrate) {
+        let mut extra_read_ranges = Vec::new();
+        for task in &tasks {
+            if let Some((copy, descs, len)) = &task.instance_copy {
+                copy.refresh(hl, *descs, *len, Ask::sized(Asker::RtRange, *len));
+                extra_read_ranges.push((
+                    copy.buffer.as_raw() as usize,
+                    *descs as usize,
+                    (*descs).saturating_add(*len) as usize,
+                ));
+            }
+        }
+        if want_async && !hl.is_compute() && hl.is_direct_gpu_empty() {
+            // Force private fence-gated pooled UAV scratch on async compute so we never race
+            // with `MAIN` over the title's transient `gbuf_new_rw_transient` buffer.
+            let mut async_tasks = std::mem::take(&mut tasks);
+            for task in &mut async_tasks {
+                task.scratch_slice = None;
+            }
+            let outcome = hl.async_rt.with_open(|cmd, l4, zones, scratches| {
+                if let Some(snap) = inst_snapshot.take() {
+                    scratches.push(snap);
+                }
+                record_jobs_on(
+                    setup,
+                    hl,
+                    cmd,
+                    l4,
+                    Some(zones),
+                    async_tasks,
+                    rehydrate,
+                    Some(scratches),
+                )
+            });
+            if let Some((_, dxr_builds)) = outcome {
+                for &(res_raw, start, base_gpu, full_len) in &new_whole_snaps {
+                    hl.async_rt
+                        .add_inst_snapshot(res_raw, start, base_gpu, full_len);
+                }
+                hl.async_rt.add_read_ranges(
+                    refreshes
+                        .iter()
+                        .map(|(c, at, len)| {
+                            (
+                                c.buffer.as_raw() as usize,
+                                *at as usize,
+                                (*at).saturating_add(*len) as usize,
+                            )
+                        })
+                        .chain(extra_read_ranges),
+                );
+                hl.async_rt.note_call(dxr_builds);
+                return;
+            }
+        }
+        if let Some(snap) = inst_snapshot.take() {
+            // Inline fallback after snapshot copy: keep the COM buffer alive on `hl`
+            // without returning it early to the async scratch pool.
+            hl.keep(&snap.resource);
+            drop(snap);
+        }
+        if want_async {
+            crate::pegasus_async::note_inline_fallback();
+        }
+        hl.mark_reads_rt();
+        for (copy, at, len) in &scratch_refreshes {
+            copy.refresh(hl, *at, *len, Ask::sized(Asker::RtRange, *len));
+        }
+        let Ok(l4) = hl.list.cast::<ID3D12GraphicsCommandList4>() else {
+            return;
+        };
+        let (ran_pass, _) = record_jobs_on(setup, hl, &hl.list, &l4, None, tasks, rehydrate, None);
+        if ran_pass {
             // The layer's passes replaced the list's compute bindings.
             state.compute_state_taken()
         }
@@ -929,7 +1200,7 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], at: &mut usize, wanted: usize) -
 /// `Err(())`: no buffer, and the tasks that needed one were dropped (their records end).
 fn decode_inputs(
     setup: &Setup,
-    hl: &HostList,
+    cmd: &ID3D12GraphicsCommandList,
     tasks: &mut Vec<Job>,
 ) -> Result<Option<ID3D12Resource>, ()> {
     let vertex_bytes = |v: u32| (u64::from(v) * 12).next_multiple_of(256);
@@ -971,15 +1242,14 @@ fn decode_inputs(
     let dispatch = |constants: [u32; 4], source: u64, into: u64, groups: u32| {
         // SAFETY: an open list; the source copy is held by the list, the output by the caller.
         unsafe {
-            hl.list
-                .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            hl.list.SetComputeRootShaderResourceView(1, source);
-            hl.list.SetComputeRootUnorderedAccessView(2, into);
-            hl.list.Dispatch(groups, 1, 1);
+            cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            cmd.SetComputeRootShaderResourceView(1, source);
+            cmd.SetComputeRootUnorderedAccessView(2, into);
+            cmd.Dispatch(groups, 1, 1);
         }
     };
     if tasks.iter().any(|task| !task.packed_streams.is_empty()) {
-        setup.decode.bind(hl);
+        setup.decode.bind_on(cmd);
     }
     for task in tasks.iter_mut() {
         for p in &task.packed_streams {
@@ -999,7 +1269,7 @@ fn decode_inputs(
         }
     }
     if tasks.iter().any(|task| !task.quantised_streams.is_empty()) {
-        setup.positions.bind(hl);
+        setup.positions.bind_on(cmd);
     }
     for task in tasks.iter_mut() {
         for q in &task.quantised_streams {
@@ -1034,6 +1304,7 @@ type InstanceTable = (u64, Arc<BottomKeep>, Arc<Vec<Arc<Slice>>>);
 fn write_instances(
     setup: &Setup,
     hl: &HostList,
+    cmd: &ID3D12GraphicsCommandList,
     tasks: &mut [Job],
 ) -> (Vec<(usize, InstanceTable)>, Option<ID3D12Resource>) {
     let mut tables = Vec::new();
@@ -1118,7 +1389,7 @@ fn write_instances(
             };
             #[cfg(feature = "diagnostics")]
             super::hits::count_instances(&task.read_instances, &table.pairs, &table.copy_offsets);
-            setup.copies.instances.bind(hl);
+            setup.copies.instances.bind_on(cmd);
             let entries = (table.pairs.len() / 2) as u32;
             bottoms = Some((
                 pairs_at,
@@ -1143,23 +1414,20 @@ fn write_instances(
         let pool_barrier = !barriers_merged || !pool_barrier_done || overlaps;
         // SAFETY: an open list; every address is of a live buffer the list holds.
         unsafe {
-            hl.list
-                .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            hl.list
-                .SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            hl.list.SetComputeRootShaderResourceView(2, pairs_at);
-            hl.list.SetComputeRootShaderResourceView(3, offsets_at);
-            hl.list.SetComputeRootUnorderedAccessView(4, into);
-            hl.list.SetComputeRootUnorderedAccessView(5, misses);
-            hl.list
-                .SetComputeRootUnorderedAccessView(6, pool.gpu + array.at);
+            cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            cmd.SetComputeRootShaderResourceView(1, source - u64::from(bias));
+            cmd.SetComputeRootShaderResourceView(2, pairs_at);
+            cmd.SetComputeRootShaderResourceView(3, offsets_at);
+            cmd.SetComputeRootUnorderedAccessView(4, into);
+            cmd.SetComputeRootUnorderedAccessView(5, misses);
+            cmd.SetComputeRootUnorderedAccessView(6, pool.gpu + array.at);
             if pool_barrier {
-                hl.list.ResourceBarrier(&[uav_barrier_for(&pool.resource)]);
+                cmd.ResourceBarrier(&[uav_barrier_for(&pool.resource)]);
                 pool_barrier_done = true;
                 written_since_barrier.clear();
             }
             written_since_barrier.push(slice);
-            hl.list.Dispatch(task.count.div_ceil(64), 1, 1);
+            cmd.Dispatch(task.count.div_ceil(64), 1, 1);
         }
         hl.keep(&setup.counts.resource);
         Positions::ArraysWritten.note();
@@ -1176,15 +1444,23 @@ type PlannedBuild = (
     Option<u32>,
 );
 
-/// [`record`] on the host list `hl`; whether a pass of ours ran.
-fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: bool) -> bool {
+/// [`record`] onto `cmd` (`hl.list` inline, or `hl.async_rt`'s hardware compute
+/// command list when `async_scratches` is `Some`); returns `(ran_pass, dxr_builds)`.
+#[allow(clippy::too_many_arguments)]
+fn record_jobs_on(
+    setup: &Setup,
+    hl: &HostList,
+    cmd: &ID3D12GraphicsCommandList,
+    l4: &ID3D12GraphicsCommandList4,
+    async_zones: Option<&crate::cardzones::ListZones>,
+    mut tasks: Vec<Job>,
+    rehydrate: bool,
+    async_scratches: Option<&mut Vec<crate::pegasus_async::ScratchBuf>>,
+) -> (bool, u32) {
     let _zone = pegasus_tracy::zone!("ray tracing: record host builds");
-    let Ok(l4) = hl.list.cast::<ID3D12GraphicsCommandList4>() else {
-        return false;
-    };
     place_transforms(hl, &mut tasks);
     if tasks.is_empty() {
-        return false;
+        return (false, 0);
     }
     build_stats(tasks.iter().map(|j| Recorded {
         top: j.top,
@@ -1195,11 +1471,11 @@ fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: boo
     let mut ran_pass = false;
     // Buffers our passes wrote, moved to shader reads before the builds.
     let mut to_read: Vec<ID3D12Resource> = Vec::new();
-    if let Ok(Some(decoded)) = decode_inputs(setup, hl, &mut tasks) {
+    if let Ok(Some(decoded)) = decode_inputs(setup, cmd, &mut tasks) {
         ran_pass = true;
         to_read.push(decoded);
     }
-    let (tables, instances_buffer) = write_instances(setup, hl, &mut tasks);
+    let (tables, instances_buffer) = write_instances(setup, hl, cmd, &mut tasks);
     ran_pass |= instances_buffer.is_some();
     to_read.extend(instances_buffer);
     for w in &to_read {
@@ -1469,36 +1745,57 @@ fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: boo
                 )
             }));
             // SAFETY: an open list; the buffers are live and in unordered access.
-            unsafe { hl.list.ResourceBarrier(&barriers) };
+            unsafe { cmd.ResourceBarrier(&barriers) };
         }
-        return ran_pass;
+        return (ran_pass, 0);
     }
-    // The layer's own scratch, for a rehydrate call's builds.
+    // The layer's own scratch (pooled UAV scratch on async compute, or placed/committed for inline rehydrates).
     SCRATCH_PEAK.fetch_max(own_scratch, std::sync::atomic::Ordering::Relaxed);
-    let own_scratch_buffer = match own_scratch {
-        0 => None,
-        bytes => match buffer(
-            bytes,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "ray tracing scratch",
-        ) {
-            Some(made) => Some(made),
-            None => {
-                // The structures are recorded but will not be built this time: they end.
-                let mut guard = map();
-                if let Some(records) = guard.as_mut() {
-                    for (_, index, _) in &planned {
-                        gone(records, tasks[*index].target_name);
+    let (own_base, own_scratch_buffer): (u64, Option<ID3D12Resource>) = match own_scratch {
+        0 => (0, None),
+        bytes => {
+            if let Some(pool_scratches) = async_scratches {
+                match crate::pegasus_async::alloc_scratch(bytes) {
+                    Some(buf) => {
+                        let base = buf.gpu;
+                        pool_scratches.push(buf);
+                        (base, None)
+                    }
+                    None => {
+                        let mut guard = map();
+                        if let Some(records) = guard.as_mut() {
+                            for (_, index, _) in &planned {
+                                gone(records, tasks[*index].target_name);
+                            }
+                        }
+                        return (ran_pass, 0);
                     }
                 }
-                return ran_pass;
+            } else {
+                match buffer(
+                    bytes,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    "ray tracing scratch",
+                ) {
+                    Some(made) => {
+                        // SAFETY: a live buffer.
+                        let base = unsafe { made.GetGPUVirtualAddress() };
+                        (base, Some(made))
+                    }
+                    None => {
+                        // The structures are recorded but will not be built this time: they end.
+                        let mut guard = map();
+                        if let Some(records) = guard.as_mut() {
+                            for (_, index, _) in &planned {
+                                gone(records, tasks[*index].target_name);
+                            }
+                        }
+                        return (ran_pass, 0);
+                    }
+                }
             }
-        },
+        }
     };
-    // SAFETY: a live buffer.
-    let own_base = own_scratch_buffer
-        .as_ref()
-        .map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier before the builds: every earlier UAV write (skinning, decoded inputs, instance
     // tables, pool, counters), the buffers this call's passes wrote to shader reads, and the post-build
     // buffer from common to unordered access.
@@ -1521,12 +1818,25 @@ fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: boo
     // SAFETY: an open list; those buffers are in unordered access and the post-build
     // buffer is new (common).
     unsafe { l4.ResourceBarrier(before.as_slice()) };
-    hl.used_pipeline("[layer: host ray-tracing builds]");
+    if async_zones.is_none() {
+        hl.mark_non_pure_barrier();
+        hl.used_pipeline("[layer: host ray-tracing builds]");
+    }
     if !copies_to_write.is_empty() {
-        write_copies(&setup.copies, hl, &tasks, &copies_to_write);
+        write_copies(
+            &setup.copies,
+            hl,
+            cmd,
+            async_zones,
+            &tasks,
+            &copies_to_write,
+        );
         ran_pass = true;
     }
-    crate::cardzones::own(hl, "layer: ray-tracing structure builds");
+    match async_zones {
+        Some(zones) => crate::cardzones::own_on(cmd, zones, "layer: ray-tracing structure builds"),
+        None => crate::cardzones::own(hl, "layer: ray-tracing structure builds"),
+    }
     // With merged barriers the post-build buffer moves to copy source right after the builds
     // only when some answer is copied on the card.
     let copied_on_card = barriers_merged
@@ -1537,6 +1847,7 @@ fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: boo
                     !crate::pieces::holds(dest, 8) && !crate::regions::owned(dest as usize, 8)
                 })
         });
+    let dxr_builds = planned.len() as u32;
     // SAFETY: an open list; structures, scratch and inputs live while the list holds them and
     // the geometry descriptions live through the calls.
     unsafe {
@@ -1560,7 +1871,7 @@ fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: boo
                 build,
                 size_out.as_ref().map(std::slice::from_ref),
             );
-            if hl.is_compute() {
+            if async_zones.is_none() && hl.is_compute() {
                 crate::queues::record_hw_dxr_build();
             }
         }
@@ -1579,11 +1890,11 @@ fn record_jobs(setup: &Setup, hl: &HostList, mut tasks: Vec<Job>, rehydrate: boo
     for (name, buffer, address, (mapping, keep)) in &tops {
         shown_built(hl, *name, buffer, *address, mapping, keep);
     }
-    answer_size_asks(hl, post.as_ref(), &tasks, &planned, barriers_merged);
+    answer_size_asks(hl, cmd, post.as_ref(), &tasks, &planned, barriers_merged);
     if let Some(scratch) = &own_scratch_buffer {
         hl.keep(scratch);
     }
-    ran_pass
+    (ran_pass, dxr_builds)
 }
 
 /// Remembers a recorded build for the diagnostics report.
@@ -1657,6 +1968,7 @@ fn post_build(qwords: u64) -> Option<Arc<SizeBuffer>> {
 /// card's own memory, or that has none, is not answered (counted).
 fn answer_size_asks(
     hl: &HostList,
+    cmd: &ID3D12GraphicsCommandList,
     post: Option<&Arc<SizeBuffer>>,
     tasks: &[Job],
     planned: &[PlannedBuild],
@@ -1666,7 +1978,7 @@ fn answer_size_asks(
         if !barriers_merged {
             // SAFETY: an open list; this list's builds filled the buffer.
             unsafe {
-                hl.list.ResourceBarrier(&[
+                cmd.ResourceBarrier(&[
                     transition(
                         &sizes.resource,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1726,17 +2038,14 @@ fn answer_size_asks(
             copy.gpu_writes(hl, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is kept
             // by its refresh).
-            unsafe {
-                hl.list
-                    .CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, at, 8)
-            };
+            unsafe { cmd.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, at, 8) };
             copied_any = true;
             Counted::SizeGiven.note();
         }
     }
     if !barriers_merged {
         // SAFETY: an open list.
-        unsafe { hl.list.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { cmd.ResourceBarrier(&[uav_barrier()]) };
     } else if copied_any {
         crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
     }
@@ -1815,10 +2124,24 @@ fn instance_array(task: &Job) -> Option<Arc<Slice>> {
 /// Records the triangles pass for each bottom level of `writes` (its task index, its copy): one
 /// dispatch per geometry, from the geometry descriptions as the build takes them (decoded
 /// indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, hl: &HostList, tasks: &[Job], writes: &[(usize, Arc<Slice>)]) {
-    hl.used_pipeline("[layer: position copies]");
-    crate::cardzones::own(hl, "layer: position copies for the builds");
-    copies.triangles.bind(hl);
+fn write_copies(
+    copies: &Copies,
+    hl: &HostList,
+    cmd: &ID3D12GraphicsCommandList,
+    async_zones: Option<&crate::cardzones::ListZones>,
+    tasks: &[Job],
+    writes: &[(usize, Arc<Slice>)],
+) {
+    if async_zones.is_none() {
+        hl.used_pipeline("[layer: position copies]");
+    }
+    match async_zones {
+        Some(zones) => {
+            crate::cardzones::own_on(cmd, zones, "layer: position copies for the builds")
+        }
+        None => crate::cardzones::own(hl, "layer: position copies for the builds"),
+    }
+    copies.triangles.bind_on(cmd);
     let split = |address: u64| (address & !15, (address & 15) as u32);
     for (index, copy) in writes {
         let task = &tasks[*index];
@@ -1872,14 +2195,12 @@ fn write_copies(copies: &Copies, hl: &HostList, tasks: &[Job], writes: &[(usize,
             // SAFETY: an open list; the inputs live while the list holds them (their copies and
             // the call's decode buffer), the pool for the process.
             unsafe {
-                hl.list
-                    .SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
-                hl.list.SetComputeRootShaderResourceView(1, vertex_view);
-                hl.list.SetComputeRootShaderResourceView(2, index_view);
-                hl.list.SetComputeRootShaderResourceView(3, transform_view);
-                hl.list
-                    .SetComputeRootUnorderedAccessView(4, copies.pool.gpu + copy.at);
-                hl.list.Dispatch(groups, 1, 1);
+                cmd.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
+                cmd.SetComputeRootShaderResourceView(1, vertex_view);
+                cmd.SetComputeRootShaderResourceView(2, index_view);
+                cmd.SetComputeRootShaderResourceView(3, transform_view);
+                cmd.SetComputeRootUnorderedAccessView(4, copies.pool.gpu + copy.at);
+                cmd.Dispatch(groups, 1, 1);
             }
             first_triangle += triangles_here;
         }

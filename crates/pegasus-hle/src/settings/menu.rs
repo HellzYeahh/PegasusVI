@@ -297,6 +297,7 @@ fn is_toggle_setting(def: &Setting) -> bool {
             | Target::FrameGenerationEnabled
             | Target::RayReconstruction
             | Target::FullRt
+            | Target::HighVramResident
     )
 }
 
@@ -306,9 +307,10 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
     }
     match opt.spec.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
-        Target::FrameGenerationEnabled | Target::RayReconstruction | Target::FullRt => {
-            opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5)
-        }
+        Target::FrameGenerationEnabled
+        | Target::RayReconstruction
+        | Target::FullRt
+        | Target::HighVramResident => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
         _ => match opt.saved {
             Some(i) => opt.spec.choices[i].value != 0.0,
             None => opt.baseline.is_some_and(|v| v != 0.0),
@@ -1480,8 +1482,9 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
         Ok(()) => format!("saved {}", rt.path.display()),
         Err(err) => format!("save failed {} ({err})", rt.path.display()),
     };
+    let sharpen_live = rt.sharpen_mirror_addr.is_some();
     let slot = &mut rt.slots[slot_idx];
-    let timing = slot.effective_when(rt.live_hooks);
+    let timing = slot.effective_when(rt.live_hooks, sharpen_live);
     let timing_desc = match timing {
         when @ (When::Now | When::Reset) if !spec.target.writes_title_block() => {
             slot.active = new_pick;
@@ -1572,8 +1575,8 @@ fn tab_name(tab: usize) -> &'static str {
     }
 }
 
-fn badge_for(opt: &SettingSlot, live: bool) -> (BadgeKind, String) {
-    match opt.effective_when(live) {
+fn badge_for(opt: &SettingSlot, live: bool, sharpen_live: bool) -> (BadgeKind, String) {
+    match opt.effective_when(live, sharpen_live) {
         When::Now | When::Reset => (
             BadgeKind::Live,
             pegasus_core::i18n::text("menu.badge.live").to_owned(),
@@ -1726,7 +1729,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     MenuView {
         title: "PegasusVI".to_owned(),
         subtitle: pegasus_core::i18n::text("menu.title").to_owned(),
-        version_badge: "v2.1.0".to_owned(),
+        version_badge: format!("v{}", pegasus_core::VERSION),
         tabs,
         active_tab: tab,
         hovered_tab: s.menu.hovered_tab,
@@ -1772,7 +1775,7 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         let opt = &s.slots[opt_idx];
         let focused = top + slot == cursor;
         let hovered = s.menu.hovered_slot == Some(slot);
-        let (badge, badge_text) = badge_for(opt, s.live_hooks);
+        let (badge, badge_text) = badge_for(opt, s.live_hooks, s.sharpen_mirror_addr.is_some());
         let dd_open = s
             .menu
             .dropdown
@@ -1826,7 +1829,7 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
     let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart").to_owned();
     let (footer_effect, footer_effect_is_live, mut status, mut status_amber) = match inspected {
         Some(slot) => {
-            let eff_when = slot.effective_when(s.live_hooks);
+            let eff_when = slot.effective_when(s.live_hooks, s.sharpen_mirror_addr.is_some());
             let is_live = matches!(eff_when, When::Now | When::Reset);
             let mut amber = false;
             let st = if !is_live && (slot.saved != slot.active || s.menu.restart_needed) {
@@ -1865,7 +1868,7 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
     MenuView {
         title: "PegasusVI".to_owned(),
         subtitle: pegasus_core::i18n::text("menu.title").to_owned(),
-        version_badge: "v2.1.0".to_owned(),
+        version_badge: format!("v{}", pegasus_core::VERSION),
         tabs,
         active_tab: tab,
         hovered_tab: s.menu.hovered_tab,
@@ -1922,6 +1925,7 @@ mod tests {
             },
             mgr_hooks: None,
             live_hooks: true,
+            sharpen_mirror_addr: None,
             first_apply_seen: true,
         }
     }
@@ -2123,12 +2127,13 @@ mod tests {
                 "frame_generation",
                 "resolution",
                 "frame_rate",
-                "desired_fps",
+                "frame_generator",
             ]
         );
         let graphics: Vec<&str> = on_tab(&s, 2).iter().map(|&i| s.slots[i].spec.key).collect();
         assert_eq!(graphics[0], "console_profile");
         let adv: Vec<&str> = on_tab(&s, 3).iter().map(|&i| s.slots[i].spec.key).collect();
+        assert!(!display.contains(&"desired_fps"));
         assert!(!adv.contains(&"desired_fps"));
 
         let fg_mult = s
@@ -2151,14 +2156,16 @@ mod tests {
             fps_cap.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
             ["30", "60", "90", "120", "unlocked"]
         );
-        let fps_target = s
+        let sun = s
             .slots
             .iter()
-            .find(|o| o.spec.key == "desired_fps")
+            .find(|o| o.spec.key == "directional_shadow_quality")
             .unwrap()
             .spec;
-        let target_texts: Vec<_> = fps_target.choices.iter().map(|c| c.text).collect();
-        assert_eq!(target_texts, ["30", "60", "unlocked"]);
+        assert_eq!(
+            sun.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
+            ["1280", "1536", "2048", "4096"]
+        );
         let _ = std::fs::remove_file(&s.path);
     }
 

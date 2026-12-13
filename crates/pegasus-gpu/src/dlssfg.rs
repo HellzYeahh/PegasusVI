@@ -1214,12 +1214,22 @@ fn build_ngx_fg(
     if !dlss::succeeded(rc) || handle.is_null() {
         // SAFETY: parameter map allocated above.
         unsafe { (runtime.destroy)(raw_params) };
-        tracing::error!(
-            rc = %dlss::rc_text(rc),
-            color = format_args!("{}x{} fmt={}", color_sig.0, color_sig.1, color_sig.2),
-            render = format_args!("{}x{}", render_dims[0], render_dims[1]),
-            "pegasus DLSS-G: feature creation failed"
-        );
+        if crate::low_vram::is_out_of_vram_result(rc) {
+            tracing::warn!(
+                rc = %dlss::rc_text(rc),
+                color = format_args!("{}x{} fmt={}", color_sig.0, color_sig.1, color_sig.2),
+                render = format_args!("{}x{}", render_dims[0], render_dims[1]),
+                "pegasus DLSS-G: non-fatal VRAM warning (OutOfGPUMemory/eWarnOutOfVRAM); falling back to native present"
+            );
+            crate::heaps::trim_card_spares(0);
+        } else {
+            tracing::error!(
+                rc = %dlss::rc_text(rc),
+                color = format_args!("{}x{} fmt={}", color_sig.0, color_sig.1, color_sig.2),
+                render = format_args!("{}x{}", render_dims[0], render_dims[1]),
+                "pegasus DLSS-G: feature creation failed"
+            );
+        }
         return None;
     }
     Some(NgxFgHandle {
@@ -1675,6 +1685,17 @@ pub(crate) fn present(
                         for idx in 1..=gen_cnt {
                             let rc = eval_dlss_g(cmd, &ep, idx);
                             if !dlss::succeeded(rc) {
+                                if crate::low_vram::is_out_of_vram_result(rc) {
+                                    static WARNED_FG_VRAM: atomic::AtomicBool =
+                                        atomic::AtomicBool::new(false);
+                                    if !WARNED_FG_VRAM.swap(true, Ordering::Relaxed) {
+                                        tracing::warn!(
+                                            rc = %dlss::rc_text(rc),
+                                            "pegasus DLSS-G: non-fatal VRAM warning (OutOfGPUMemory/eWarnOutOfVRAM); presenting native frame"
+                                        );
+                                    }
+                                    crate::heaps::trim_card_spares(0);
+                                }
                                 eval_err = Some(format_eval_failure(rc));
                                 break;
                             }

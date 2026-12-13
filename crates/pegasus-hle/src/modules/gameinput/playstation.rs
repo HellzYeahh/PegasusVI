@@ -552,7 +552,6 @@ const DEFAULT_LIGHTBAR_RGB: [u8; 3] = [0x00, 0x00, 0x40];
 
 /// Resolves active lightbar RGB: explicit `PEGASUS_DS_LIGHTBAR` override wins
 /// over dynamic colours requested by the title's pad effect system.
-/// From lobomfz/VIctory-xmem#273 (`pad_effects.rs`).
 fn active_lightbar() -> Option<[u8; 3]> {
     configured_lightbar().or_else(|| EFFECTS.load_title_rgb())
 }
@@ -717,7 +716,6 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             unsafe { std::ptr::read_unaligned(obj_bytes.add(0x10).cast::<[u8; 16]>()) };
         record_effect_once(ty, target_id);
         // Target 4 drives the controller RGB lightbar (kind 1 = set RGB, kind 2 = default blue).
-        // 4 the light bar (lobomfz/VIctory-xmem#273).
         if target_id == 4 {
             let rgb = match ty {
                 1 => Some([param_block[0], param_block[1], param_block[2]]),

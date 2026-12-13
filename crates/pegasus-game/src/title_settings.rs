@@ -59,6 +59,8 @@ pub enum SettingTarget {
     ConsoleProfile, // layer-owned Scarlett SKU profile
     /// Streamed texture mip-drop levels (`pegasus_gpu::cardmem`): 0 to 2.
     TextureDetail, // layer-owned mip-drop bias
+    /// High-VRAM Resident Mode (`pegasus_gpu::resident`): 0 off, 1 on (requires >= 20 GiB VRAM).
+    HighVramResident, // layer-owned 24 GB+ VRAM residency toggle
     /// Display language for PegasusVI UI and advisor (`pegasus_core::i18n`).
     Language, // layer-owned UI locale
     /// Performance HUD visibility (`pegasus_gpu::overlay::perf`): 0 off, 1 on.
@@ -87,6 +89,7 @@ impl SettingTarget {
             | Self::FullRt
             | Self::Sharpening
             | Self::FrameGenerationEnabled
+            | Self::HighVramResident
             | Self::PerfOverlay => Some("off"),
             Self::UpscalerScale => Some("performance"),
             Self::Exposure => Some("0.0 EV"),
@@ -192,6 +195,76 @@ const TIER_CHOICES: &[OptionChoice] = &[
     opt("high", 2.0),
     opt("ultra", 3.0),
 ];
+/// Verified ascending sun-shadow resolutions from `.rdata:0x1463DEFF8` (`[1536, 1280, 2048, 4096]`),
+/// remapping Rockstar's inverted raw indices (`1` = 1280, `0` = 1536, `2` = 2048, `3` = 4096).
+const SUN_SHADOW_CHOICES: &[OptionChoice] = &[
+    opt("1280", 1.0),
+    opt("1536", 0.0),
+    opt("2048", 2.0),
+    opt("4096", 3.0),
+];
+/// Verified ascending alpha shadow resolutions (`0x14328F660`: `0`=1/4, `1`=1/2, `2`=Full;
+/// raw `3` downgrades back to 1/2 and is intentionally excluded).
+const ALPHA_SHADOW_CHOICES: &[OptionChoice] =
+    &[opt("quarter", 0.0), opt("half", 1.0), opt("full", 2.0)];
+/// Clamped `[0.0, 1.0]` blend factors read by `0x145AD09F0` (`world_height_shadow_quality`,
+/// `directional_screen_space_shadow_quality`).
+const UNIT_PERCENT_CHOICES: &[OptionChoice] = &[
+    opt("off", 0.0),
+    opt("25%", 0.25),
+    opt("50%", 0.5),
+    opt("75%", 0.75),
+    opt("100%", 1.0),
+];
+/// Verified two-tier (`0` vs `> 0`) engine switches (`reflection_quality`, `lighting_quality`).
+const TWO_TIER_01_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 1.0)];
+/// Verified two-tier (`< 2` vs `>= 2`) engine switches (`subsurface_scatter_quality`,
+/// `decal_quality`, `fur_display_quality`).
+const TWO_TIER_02_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 2.0)];
+/// Verified three-tier imposter settings (`0x145EB78D0`: `0 == 1`, `2`, `3`).
+const IMPOSTER_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 2.0), opt("ultra", 3.0)];
+/// Verified three-tier terrain virtual texture cache (`0x1407A2A60`: `16x16`, `22x22`, `32x32` tiles).
+const TERRAIN_VT_CHOICES: &[OptionChoice] =
+    &[opt("low", 0.0), opt("medium", 1.0), opt("high", 2.0)];
+/// Verified five-tier BVH quality switch (`0x145C137B0`, jump table `0x146756BF4`: cases `0..=4`).
+const BVH_TIER_CHOICES: &[OptionChoice] = &[
+    opt("low", 0.0),
+    opt("medium", 1.0),
+    opt("high", 2.0),
+    opt("ultra", 3.0),
+    opt("extreme", 4.0),
+];
+
+const START_BOOT_ONLY: LabelStr = "the title reads this setting once, at start";
+const START_BOOT_RESOURCES: LabelStr = "the title rebuilds these resources only on launch";
+
+/// Legacy settings keys confirmed to have zero runtime readers in retail `1.0.2.1`.
+/// Hidden from the `F1` menu and silently ignored when loading older `settings.ini` files.
+pub const LEGACY_IGNORED_KEYS: &[&str] = &[
+    "desired_fps",
+    "graphics_quality_preset",
+    "texture_quality",
+    "volumetrics_quality",
+    "water_quality",
+    "async_compute_enabled",
+    "transfer_queues_enabled",
+    "grass_lod",
+    "ped_max_texture_quality",
+    "pom_quality",
+    "rt_lod_light_shadows",
+    "shadow_long_shadows",
+    "ssro_sample_count",
+    "water_reflection_ssr",
+    "map_msaa",
+];
+
+/// Returns `true` when `key` is a retired zero-backing placebo key kept only for
+/// backward-compatible silent skipping during `settings.ini` parsing.
+pub fn is_legacy_ignored_key(key: &str) -> bool {
+    LEGACY_IGNORED_KEYS
+        .iter()
+        .any(|legacy| legacy.eq_ignore_ascii_case(key))
+}
 const DIST_SCALE_STD: &[OptionChoice] = &[
     opt("0.25", 0.25),
     opt("0.5", 0.5),
@@ -521,17 +594,6 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
         Some("PEGASUS_FRAME_RATE"),
     ),
-    block_opt(
-        MenuTab::Display,
-        "desired_fps",
-        "FPS Target",
-        "Auxiliary desired frame-rate target in the title's settings block (30, 60, or Unlocked).",
-        0x49C,
-        FieldKind::U32,
-        &[opt("30", 30.0), opt("60", 60.0), opt("unlocked", 0.0)],
-        ApplyTiming::Now,
-        Some("PEGASUS_DESIRED_FPS"),
-    ),
     make_opt(
         MenuTab::Display,
         "frame_generator",
@@ -561,6 +623,28 @@ pub const SETTINGS: &[OptionSpec] = &[
         SHARPEN_CHOICES,
         ApplyTiming::Now,
         Some("PEGASUS_SHARPENING"),
+    ),
+    block_opt(
+        MenuTab::Display,
+        "internal_sharpen",
+        "Internal sharpening",
+        "Title's native post-process sharpening pass (skipped automatically while DLSS or FSR is active).",
+        0x5B0,
+        FieldKind::Bool,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        None,
+    ),
+    block_opt(
+        MenuTab::Display,
+        "sharpen_intensity",
+        "Internal sharpen strength",
+        "Strength of the title's native sharpening pass when Internal sharpening is On and Upscaler is Off.",
+        0x2C8,
+        FieldKind::F32,
+        SHARPEN_CHOICES,
+        ApplyTiming::Now,
+        None,
     ),
     make_opt(
         MenuTab::Display,
@@ -735,6 +819,16 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
         Some("PEGASUS_TEXTURE_DETAIL"),
     ),
+    make_opt(
+        MenuTab::Graphics,
+        "high_vram_resident",
+        "High-VRAM Resident Mode (24 GB+)",
+        "Keeps mip caches, shadows, and ReBAR staging hot in VRAM on 24 GB+ GPUs (auto-guards < 20 GiB).",
+        SettingTarget::HighVramResident,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_HIGH_VRAM_RESIDENT"),
+    ),
     gfx_field(
         "global_illumination_quality",
         "Global illumination quality",
@@ -745,21 +839,30 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Reset,
     ),
     gfx_field(
-        "lighting_quality",
-        "Lighting quality",
-        "Quality of direct and indirect lighting.",
-        0x4B4,
+        "ambient_lighting_quality",
+        "Ambient lighting quality",
+        "Quality of indirect ambient light probes and update budgets across 4 distinct tiers.",
+        0x494,
         FieldKind::I32,
         TIER_CHOICES,
+        ApplyTiming::Reset,
+    ),
+    gfx_field(
+        "lighting_quality",
+        "Lighting quality",
+        "Quality of direct and indirect lighting (2 active tiers: Low or High).",
+        0x4B4,
+        FieldKind::I32,
+        TWO_TIER_01_CHOICES,
         ApplyTiming::Now,
     ),
     gfx_field(
         "directional_shadow_quality",
         "Sun shadow quality",
-        "Quality of directional sunlight shadows.",
+        "Directional sunlight shadow map resolution in true ascending order (1280 to 4096).",
         0x4A0,
         FieldKind::I32,
-        TIER_CHOICES,
+        SUN_SHADOW_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -774,7 +877,7 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "shadow_soft_shadows",
         "Soft shadows",
-        "Soft shadow penumbra filtering quality.",
+        "Soft shadow penumbra filter: Low (3x3 box), Medium (8-tap), High (16-tap), Ultra (32-tap).",
         0x5AC,
         FieldKind::I32,
         TIER_CHOICES,
@@ -783,10 +886,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "reflection_quality",
         "Reflection quality",
-        "Quality of world and surface reflections.",
+        "World reflection cubemap resolution (Low: 128px / 7 mips, High: 256px / 8 mips).",
         0x4C4,
         FieldKind::I32,
-        TIER_CHOICES,
+        TWO_TIER_01_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -799,13 +902,13 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Reset,
     ),
     gfx_field(
-        "volumetrics_quality",
-        "Volumetrics quality",
-        "Quality of volumetric fog, clouds, and light shafts.",
-        0x4D8,
+        "volumetrics_raymarch_quality",
+        "Volumetric raymarch quality",
+        "Ray-marching step density and detail for volumetric fog, clouds, and atmosphere.",
+        0x5E4,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Reset,
     ),
     gfx_field(
         "volumetrics_lighting_quality",
@@ -817,21 +920,12 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Reset,
     ),
     gfx_field(
-        "water_quality",
-        "Water quality",
-        "Overall water rendering quality.",
-        0x4DC,
-        FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    gfx_field(
         "water_lighting_quality",
         "Water lighting quality",
-        "Quality of lighting and shading on water surfaces.",
+        "Enables full surface lighting and shading on water (Off or On).",
         0x5EC,
         FieldKind::I32,
-        TIER_CHOICES,
+        TOGGLE_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -853,12 +947,39 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
     ),
     gfx_field(
-        "subsurface_scatter_quality",
-        "Subsurface scattering",
-        "Quality of subsurface scattering on skin and foliage.",
-        0x4C8,
+        "particle_lighting_quality",
+        "Particle lighting quality",
+        "Lighting and shading quality for smoke, spray, and particle effects.",
+        0x578,
         FieldKind::I32,
         TIER_CHOICES,
+        ApplyTiming::Reset,
+    ),
+    gfx_field(
+        "hair_display_quality",
+        "Hair display quality",
+        "Strand pool size, LOD bias, and shading quality for character hair.",
+        0x4B0,
+        FieldKind::I32,
+        TIER_CHOICES,
+        ApplyTiming::Reset,
+    ),
+    gfx_field(
+        "terrain_virtual_texture_quality",
+        "Terrain virtual texture",
+        "Virtual texture cache atlas size for terrain detail (Low 16x16, Medium 22x22, High 32x32 tiles).",
+        0x5BC,
+        FieldKind::I32,
+        TERRAIN_VT_CHOICES,
+        ApplyTiming::Reset,
+    ),
+    gfx_field(
+        "subsurface_scatter_quality",
+        "Subsurface scattering",
+        "Subsurface scattering resolution on skin and foliage (Low: half-res, High: full-res).",
+        0x4C8,
+        FieldKind::I32,
+        TWO_TIER_02_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -873,10 +994,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "decal_quality",
         "Decal quality",
-        "Quality of surface decals.",
+        "Surface decal fade distance (Low: 1.0x, High: 1.5x).",
         0x500,
         FieldKind::I32,
-        TIER_CHOICES,
+        TWO_TIER_02_CHOICES,
         ApplyTiming::Now,
     ),
     gfx_field(
@@ -886,15 +1007,6 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x5C8,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    gfx_field(
-        "grass_lod",
-        "Grass detail distance",
-        "Distance scale for grass detail rendering.",
-        0x518,
-        FieldKind::F32,
-        DIST_SCALE_STD,
         ApplyTiming::Now,
     ),
     gfx_field(
@@ -909,26 +1021,6 @@ pub const SETTINGS: &[OptionSpec] = &[
     // =========================================================================
     // Advanced
     // =========================================================================
-    block_opt(
-        MenuTab::Advanced,
-        "async_compute_enabled",
-        "Asynchronous compute",
-        "Lets the title schedule work on its asynchronous compute queue.",
-        0x4F0,
-        FieldKind::Bool,
-        TOGGLE_CHOICES,
-        ApplyTiming::Now,
-        Some("PEGASUS_ASYNC_COMPUTE"),
-    ),
-    adv_field(
-        "transfer_queues_enabled",
-        "Transfer queues",
-        "Lets the title use its copy/transfer queues.",
-        0x5C4,
-        FieldKind::Bool,
-        TOGGLE_CHOICES,
-        ApplyTiming::Now,
-    ),
     adv_field(
         "vrs_enabled",
         "Variable-rate shading",
@@ -936,43 +1028,34 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x619,
         FieldKind::Bool,
         TOGGLE_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "bvh_quality",
         "Ray-tracing structure quality",
-        "Quality of ray-tracing acceleration structures.",
+        "Ray-tracing BVH density and distance caps across 5 engine tiers (Low to Extreme).",
         0x4F8,
         FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
+        BVH_TIER_CHOICES,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "rt_directional_shadows",
         "Ray-traced sun shadows",
-        "Ray-traced directional sun shadows.",
+        "Enables ray-traced directional sun shadows (Off or On).",
         0x588,
         FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
+        TOGGLE_CHOICES,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "rt_local_shadows",
         "Ray-traced local shadows",
-        "Ray-traced shadows from local lights.",
+        "Enables ray-traced shadows from local lights (Off or On).",
         0x58C,
         FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "rt_lod_light_shadows",
-        "Ray-traced distant lights",
-        "Ray-traced shadows from distant lights.",
-        0x590,
-        FieldKind::Bool,
         TOGGLE_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "rt_dynamic_shadows",
@@ -981,15 +1064,15 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x591,
         FieldKind::Bool,
         TOGGLE_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "alpha_transmission",
         "Light through thin surfaces",
-        "Quality of light transmission through foliage and cloth.",
+        "Enables light transmission through foliage and cloth (Off or On).",
         0x4F4,
         FieldKind::I32,
-        TIER_CHOICES,
+        TOGGLE_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
@@ -1013,29 +1096,29 @@ pub const SETTINGS: &[OptionSpec] = &[
     adv_field(
         "directional_screen_space_shadow_quality",
         "Sun screen-space shadows",
-        "Quality of screen-space contact shadows from the sun.",
+        "Screen-space contact shadow intensity from the sun (clamped 0% to 100%).",
         0x50C,
         FieldKind::F32,
-        STEPS_0_TO_3,
+        UNIT_PERCENT_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
         "fur_display_quality",
         "Fur display quality",
-        "Quality of fur rendering.",
+        "Quality of fur rendering (Low or High).",
         0x514,
         FieldKind::I32,
-        TIER_CHOICES,
+        TWO_TIER_02_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
         "hair_gpu_memory_budget",
         "Hair memory budget",
-        "GPU memory budget allocated to strand hair.",
+        "GPU memory budget for strand hair (Low 45 MiB, Med 60 MiB, High 90 MiB, Ultra 120 MiB).",
         0x51C,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "hair_simulation_quality",
@@ -1044,24 +1127,6 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x520,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "pom_quality",
-        "Parallax occlusion quality",
-        "Quality of parallax occlusion mapping.",
-        0x584,
-        FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "ssro_sample_count",
-        "Screen-space samples",
-        "Sample count for screen-space reflections and occlusion.",
-        0x5B8,
-        FieldKind::I32,
-        &[opt("1", 1.0), opt("2", 2.0), opt("4", 4.0), opt("8", 8.0)],
         ApplyTiming::Now,
     ),
     adv_field(
@@ -1085,10 +1150,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     adv_field(
         "imposter_quality",
         "Imposter quality",
-        "Quality of distant imposter billboards.",
+        "Quality of distant imposter billboards (3 active tiers: Low, High, Ultra).",
         0x5D0,
         FieldKind::I32,
-        TIER_CHOICES,
+        IMPOSTER_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
@@ -1112,7 +1177,7 @@ pub const SETTINGS: &[OptionSpec] = &[
             opt("1024", 1024.0),
             opt("2048", 2048.0),
         ],
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "water_reflection_res_y",
@@ -1126,43 +1191,34 @@ pub const SETTINGS: &[OptionSpec] = &[
             opt("512", 512.0),
             opt("1024", 1024.0),
         ],
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "water_reflection_ssr",
-        "Water screen-space reflection",
-        "Enables screen-space reflections on water surfaces.",
-        0x5F8,
-        FieldKind::Bool,
-        TOGGLE_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "water_surface_wave_sim_quality",
         "Water wave simulation",
-        "Quality of surface wave simulation.",
+        "Surface wave simulation grid resolution (256 to 2048 across 4 tiers).",
         0x608,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "water_tessellation_quality",
         "Water tessellation",
-        "Tessellation detail of water geometry.",
+        "Tessellation detail and grid size of water geometry.",
         0x60C,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "shadow_alpha_shadow_quality",
         "See-through shadow quality",
-        "Quality of shadows cast by alpha-tested surfaces.",
+        "Resolution fraction for alpha-tested shadows (Quarter, Half, or Full).",
         0x59C,
         FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
+        ALPHA_SHADOW_CHOICES,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "shadow_alpha_tinted_shadows",
@@ -1176,18 +1232,9 @@ pub const SETTINGS: &[OptionSpec] = &[
     adv_field(
         "shadow_grass_shadows",
         "Grass shadows",
-        "Quality of shadows cast onto grass.",
+        "Enables shadows cast onto grass (Off or On).",
         0x5A4,
         FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "shadow_long_shadows",
-        "Long shadows",
-        "Enables extended long sun shadows at low angles.",
-        0x5A8,
-        FieldKind::Bool,
         TOGGLE_CHOICES,
         ApplyTiming::Now,
     ),
@@ -1203,10 +1250,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     adv_field(
         "world_height_shadow_quality",
         "Height-map shadow quality",
-        "Quality of distant terrain height-map shadows.",
+        "Distant terrain height-map shadow blend quality (clamped 0% to 100%).",
         0x614,
         FieldKind::F32,
-        STEPS_0_TO_3,
+        UNIT_PERCENT_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
@@ -1231,16 +1278,7 @@ pub const SETTINGS: &[OptionSpec] = &[
             opt("3", 3.0),
             opt("4", 4.0),
         ],
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "map_msaa",
-        "Map multisampling",
-        "Enables MSAA on the pause map.",
-        0x618,
-        FieldKind::Bool,
-        TOGGLE_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
     ),
     adv_field(
         "manual_mip_bias",
@@ -1256,7 +1294,7 @@ pub const SETTINGS: &[OptionSpec] = &[
             opt("0.5", 0.5),
             opt("1", 1.0),
         ],
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "texture_streaming_quality",
@@ -1299,22 +1337,13 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
     ),
     adv_field(
-        "ped_max_texture_quality",
-        "People texture limit",
-        "Maximum texture quality for characters.",
-        0x57C,
-        FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
         "ped_prop_max_texture_quality",
         "People props texture limit",
         "Maximum texture quality for character props.",
         0x580,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "vehicle_max_texture_quality",
@@ -1323,7 +1352,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x5D8,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "vehicle_hd_count",
@@ -1340,7 +1369,7 @@ pub const SETTINGS: &[OptionSpec] = &[
             opt("6", 6.0),
             opt("8", 8.0),
         ],
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "vehicle_lod_bias",
@@ -1364,7 +1393,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x610,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
+        ApplyTiming::Start(START_BOOT_ONLY),
     ),
     adv_field(
         "tex_lod_scale_global",
@@ -1539,42 +1568,6 @@ pub const SETTINGS: &[OptionSpec] = &[
         ],
         ApplyTiming::Now,
     ),
-    adv_field(
-        "graphics_quality_preset",
-        "Graphics quality preset",
-        "Numeric graphics preset slot stored in the title's block.",
-        0x4AC,
-        FieldKind::F32,
-        STEPS_0_TO_3,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "texture_quality",
-        "Texture quality",
-        "Auxiliary texture quality enum in the title's settings block.",
-        0x4D4,
-        FieldKind::I32,
-        TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "sharpen_intensity",
-        "Sharpening strength (adv.)",
-        "Secondary sharpening intensity in the title's advanced block.",
-        0x5B4,
-        FieldKind::F32,
-        &[
-            opt("0", 0.0),
-            opt("0.25", 0.25),
-            opt("0.5", 0.5),
-            opt("0.75", 0.75),
-            opt("1", 1.0),
-            opt("1.25", 1.25),
-            opt("1.5", 1.5),
-            opt("2", 2.0),
-        ],
-        ApplyTiming::Now,
-    ),
 ];
 
 #[cfg(test)]
@@ -1627,6 +1620,168 @@ mod tests {
     fn packed_resolution_round_trips_exact_dimensions() {
         for &(w, h) in &[(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
             assert_eq!(unpack_size(pack_size(w, h)), (w, h));
+        }
+    }
+
+    fn find_setting(key: &str) -> &'static OptionSpec {
+        SETTINGS
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("missing setting {key}"))
+    }
+
+    #[test]
+    fn honest_enum_remappings_and_deduplicated_tiers() {
+        let sun = find_setting("directional_shadow_quality");
+        let sun_pairs: Vec<(&str, f64)> = sun.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            sun_pairs,
+            [("1280", 1.0), ("1536", 0.0), ("2048", 2.0), ("4096", 3.0),]
+        );
+
+        let alpha = find_setting("shadow_alpha_shadow_quality");
+        let alpha_pairs: Vec<(&str, f64)> =
+            alpha.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            alpha_pairs,
+            [("quarter", 0.0), ("half", 1.0), ("full", 2.0)]
+        );
+
+        for clamped_key in [
+            "directional_screen_space_shadow_quality",
+            "world_height_shadow_quality",
+        ] {
+            let spec = find_setting(clamped_key);
+            let vals: Vec<f64> = spec.choices.iter().map(|c| c.value).collect();
+            assert_eq!(vals, [0.0, 0.25, 0.5, 0.75, 1.0], "{clamped_key}");
+        }
+
+        for two_tier_01 in ["reflection_quality", "lighting_quality"] {
+            let spec = find_setting(two_tier_01);
+            let vals: Vec<f64> = spec.choices.iter().map(|c| c.value).collect();
+            assert_eq!(vals, [0.0, 1.0], "{two_tier_01}");
+        }
+        for two_tier_02 in [
+            "subsurface_scatter_quality",
+            "decal_quality",
+            "fur_display_quality",
+        ] {
+            let spec = find_setting(two_tier_02);
+            let vals: Vec<f64> = spec.choices.iter().map(|c| c.value).collect();
+            assert_eq!(vals, [0.0, 2.0], "{two_tier_02}");
+        }
+        for bool_enum in [
+            "alpha_transmission",
+            "shadow_grass_shadows",
+            "water_lighting_quality",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+        ] {
+            let spec = find_setting(bool_enum);
+            let pairs: Vec<(&str, f64)> = spec.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(pairs, [("off", 0.0), ("on", 1.0)], "{bool_enum}");
+        }
+
+        let imposter = find_setting("imposter_quality");
+        assert_eq!(
+            imposter.choices.iter().map(|c| c.value).collect::<Vec<_>>(),
+            [0.0, 2.0, 3.0]
+        );
+        let bvh = find_setting("bvh_quality");
+        assert_eq!(
+            bvh.choices.iter().map(|c| c.value).collect::<Vec<_>>(),
+            [0.0, 1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn hidden_dials_unlocked_and_zero_backing_placebos_removed() {
+        let unlocked = [
+            ("ambient_lighting_quality", 0x494, FieldKind::I32, 4),
+            ("volumetrics_raymarch_quality", 0x5E4, FieldKind::I32, 4),
+            ("particle_lighting_quality", 0x578, FieldKind::I32, 4),
+            ("hair_display_quality", 0x4B0, FieldKind::I32, 4),
+            ("terrain_virtual_texture_quality", 0x5BC, FieldKind::I32, 3),
+            ("internal_sharpen", 0x5B0, FieldKind::Bool, 2),
+            ("sharpen_intensity", 0x2C8, FieldKind::F32, 11),
+        ];
+        for (key, offset, kind, count) in unlocked {
+            let spec = find_setting(key);
+            assert_eq!(
+                spec.target,
+                SettingTarget::Field { at: offset, kind },
+                "{key}"
+            );
+            assert_eq!(spec.choices.len(), count, "{key}");
+        }
+
+        assert_eq!(LEGACY_IGNORED_KEYS.len(), 15);
+        for retired in LEGACY_IGNORED_KEYS {
+            assert!(is_legacy_ignored_key(retired));
+            assert!(
+                !SETTINGS.iter().any(|s| s.key == *retired),
+                "retired placebo {retired} must not be exposed in SETTINGS"
+            );
+        }
+    }
+
+    #[test]
+    fn live_apply_vs_restart_classification_matches_binary_truth() {
+        for start_key in [
+            "resolution",
+            "console_profile",
+            "full_rt",
+            "vrs_enabled",
+            "bvh_quality",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+            "rt_dynamic_shadows",
+            "hair_gpu_memory_budget",
+            "water_reflection_res_x",
+            "water_reflection_res_y",
+            "water_surface_wave_sim_quality",
+            "water_tessellation_quality",
+            "shadow_alpha_shadow_quality",
+            "lens_flares_screen_res_div_exponent",
+            "manual_mip_bias",
+            "ped_prop_max_texture_quality",
+            "vehicle_max_texture_quality",
+            "vehicle_hd_count",
+            "weapon_max_texture_quality",
+        ] {
+            assert!(
+                matches!(find_setting(start_key).when, ApplyTiming::Start(_)),
+                "{start_key} must require restart"
+            );
+        }
+        for reset_key in [
+            "ambient_lighting_quality",
+            "volumetrics_raymarch_quality",
+            "particle_lighting_quality",
+            "hair_display_quality",
+            "terrain_virtual_texture_quality",
+            "directional_shadow_quality",
+            "shadow_soft_shadows",
+            "global_illumination_quality",
+        ] {
+            assert_eq!(
+                find_setting(reset_key).when,
+                ApplyTiming::Reset,
+                "{reset_key}"
+            );
+        }
+        for now_key in [
+            "internal_sharpen",
+            "sharpen_intensity",
+            "lighting_quality",
+            "directional_screen_space_shadow_quality",
+            "world_height_shadow_quality",
+            "alpha_transmission",
+            "shadow_grass_shadows",
+            "decal_quality",
+            "imposter_quality",
+        ] {
+            assert_eq!(find_setting(now_key).when, ApplyTiming::Now, "{now_key}");
         }
     }
 }

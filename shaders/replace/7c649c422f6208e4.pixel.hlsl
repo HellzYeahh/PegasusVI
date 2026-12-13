@@ -1,4 +1,4 @@
-// 7c649c422f6208e4, pixel: PegasusVI 2.0 full-screen 4K composite pass
+// 7c649c422f6208e4, pixel: PegasusVI 2.0 clean-room full-screen 4K composite pass
 // (paired with translated vertex shader 7affbd5bbaa830f3 over 3840x2160 SV_Target0).
 //
 // Interface matches the title's root signature & I/O signatures verbatim:
@@ -40,6 +40,18 @@ Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = Resour
 
 float max_zero(float x)   { return x > 0.0f ? x : 0.0f; }
 float3 max_zero3(float3 v) { return float3(max_zero(v.x), max_zero(v.y), max_zero(v.z)); }
+
+// RDNA2 `v_mul_legacy_f32` semantics (`0 * x = 0` even for Inf/NaN) matching
+// the original translated `PS_Composite` around `log2`/`exp2`/exposure edges.
+float legacy_mul(float a, float b) {
+    return ((a == 0.0f) || (b == 0.0f)) ? 0.0f : (a * b);
+}
+float3 legacy_mul3(float3 a, float b) {
+    return float3(legacy_mul(a.x, b), legacy_mul(a.y, b), legacy_mul(a.z, b));
+}
+float3 legacy_mul3_s(float a, float3 b) {
+    return float3(legacy_mul(a, b.x), legacy_mul(a, b.y), legacy_mul(a, b.z));
+}
 
 float eval_curve1d(
     float v,
@@ -216,7 +228,7 @@ PSOutput main(PSInput inp) {
 
         float ev_avg;
         if (use_buf0) {
-            ev_avg = log2(r400.x / max(1e-6f, avg_luma));
+            ev_avg = log2(legacy_mul(r400.x, 1.0f / max(1e-6f, avg_luma)));
             float off_a = r400.z;
             if (asuint(r400.w) == 0u) {
                 float u = (clamp(ev_avg, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
@@ -232,7 +244,7 @@ PSOutput main(PSInput inp) {
 
         float ev_px;
         if (use_buf0) {
-            ev_px = log2(r400.x / max(1e-6f, luma));
+            ev_px = log2(legacy_mul(r400.x, 1.0f / max(1e-6f, luma)));
             float off_p = r400.z;
             if (asuint(r400.w) == 0u) {
                 float u = (clamp(ev_px, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
@@ -289,14 +301,17 @@ PSOutput main(PSInput inp) {
         const float2 jitter_scale = asfloat(heap_bab(min(cb520_hi ? HEAP_VIEW_SLOT : cb520_w, NULL_SLOT)).Load4(cb520_off).xy) * r040.y;
         const float bn_swapped = mad(bn_tex.Load(int4(px.y, px.x, bn_layer, 0)).x, 2.0f, -1.0f);
         const float2 bloom_uv = mad(jitter_scale, float2(bn_primary, bn_swapped), uv);
-        const float3 bloom_rgb = heap_tex2d(min(table_word(tableB, 1248u), NULL_SLOT))
-            .Sample(smp_bloom, bloom_uv).xyz * pre_exp;
+        const float3 bloom_rgb = legacy_mul3(
+            heap_tex2d(min(table_word(tableB, 1248u), NULL_SLOT)).Sample(smp_bloom, bloom_uv).xyz,
+            pre_exp
+        );
 
-        rgb = max_zero3(mad(r040.x, bloom_rgb, rgb * local_gain) * exp_in);
+        rgb = max_zero3(legacy_mul3(mad(r040.x, bloom_rgb, legacy_mul3(rgb, local_gain)), exp_in));
 
         if (asuint(r520.y) != 0u) {
             const float inv_ref = 1.0f / r520.x;
-            rgb = r520.x * exp2(r510.w * log2(rgb * inv_ref));
+            const float3 log_rgb = log2(legacy_mul3(rgb, inv_ref));
+            rgb = legacy_mul3_s(r520.x, exp2(legacy_mul3_s(r510.w, log_rgb)));
         }
 
         if (use_curve1d) {
@@ -396,9 +411,9 @@ PSOutput main(PSInput inp) {
         const float lin_slope = asfloat(cb500.Load4(min(cb500_off + 32u, 2147483584u))).w;
         const float3 srgb_p   = asfloat(cb500.Load4(min(cb500_off + 48u, 2147483584u))).xyz;
         rgb = float3(
-            (rgb.x < 0.003130800090730190277099609375f) ? (rgb.x * lin_slope) : mad(exp2(srgb_p.x * log2(rgb.x)), srgb_p.y, -srgb_p.z),
-            (rgb.y < 0.003130800090730190277099609375f) ? (rgb.y * lin_slope) : mad(exp2(srgb_p.x * log2(rgb.y)), srgb_p.y, -srgb_p.z),
-            (rgb.z < 0.003130800090730190277099609375f) ? (rgb.z * lin_slope) : mad(exp2(srgb_p.x * log2(rgb.z)), srgb_p.y, -srgb_p.z)
+            (rgb.x < 0.003130800090730190277099609375f) ? legacy_mul(rgb.x, lin_slope) : mad(exp2(legacy_mul(srgb_p.x, log2(rgb.x))), srgb_p.y, -srgb_p.z),
+            (rgb.y < 0.003130800090730190277099609375f) ? legacy_mul(rgb.y, lin_slope) : mad(exp2(legacy_mul(srgb_p.x, log2(rgb.y))), srgb_p.y, -srgb_p.z),
+            (rgb.z < 0.003130800090730190277099609375f) ? legacy_mul(rgb.z, lin_slope) : mad(exp2(legacy_mul(srgb_p.x, log2(rgb.z))), srgb_p.y, -srgb_p.z)
         );
     }
 

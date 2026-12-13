@@ -29,7 +29,7 @@ mod presenter_window;
 pub use presenter_window::{
     PresenterMessageHook, alt_enter, on_presenter_message, pass_presenter_message,
 };
-use presenter_window::{WM_APP_BORDERLESS, window};
+use presenter_window::{WM_APP_BORDERLESS, hidden_window_on, window};
 
 mod adapter_names;
 pub(crate) use adapter_names::names_a_blackwell_card;
@@ -210,12 +210,12 @@ use crossing::{LazyTouch, QueueReach};
 use crossing::{TexUse, across, bracketed, meet, ranges_meet, untold};
 mod line;
 #[cfg(test)]
-use line::Closed;
+use line::{Closed, landable};
 use line::{
     Declared, FILL_LATE, INFLIGHT_STATS, LATE_STATS, LATE_WAITED, LINE, LINE_LANDED, LINE_MOVED,
     Late, Line, QUEUE_ORDER, RELAY_FETCH, RELAY_MOVED, RELAY_STATS, RelayMark, SentAhead,
     WHY_FENCE, WHY_READ, WHY_RUN, WHY_SYNC, WHY_VALUE, closed_in_line, flagged_pieces,
-    in_air_changed, landable, line, release,
+    in_air_changed, line, release,
 };
 pub(crate) use line::{
     copies_on_card, fills_on_card, flights_write, flights_write_only, refreshes_on_card,

@@ -1,4 +1,4 @@
-# The translated shader cache hashes these sources verbatim.
+# Translated shader cache hashes these sources verbatim.
 # Keep cache keys stable across Git checkout settings.
 crates/pegasus-shader/src/**/*.rs text eol=lf
 crates/pegasus-gpu/src/shader_cache.rs text eol=lf

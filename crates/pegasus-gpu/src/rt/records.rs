@@ -340,6 +340,9 @@ fn upload_table(
             offsets.len() * 4,
         );
     }
+    // Drain this core's WC fill buffers so the GPU instance-rewrite pass
+    // never observes stale or partially flushed BLAS address/offset entries.
+    crate::bar_memory::flush_wc();
     // SAFETY: a live buffer.
     let base = unsafe { buffer.GetGPUVirtualAddress() };
     Some((buffer, base, base + offsets_at))
@@ -436,6 +439,7 @@ pub(crate) fn structure(
         });
         return None;
     };
+    bind_list.mark_reads_rt();
     let pool_start = setup.copies.pool.gpu;
     let records = map_read();
     let standing = view_name

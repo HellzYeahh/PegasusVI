@@ -14,6 +14,7 @@
 
 mod build_addrs;
 pub mod call_intercept;
+pub mod clzero_patch;
 mod crash;
 mod data_reloc;
 pub mod dualsense_notch;

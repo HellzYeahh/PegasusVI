@@ -1,4 +1,4 @@
-//! PegasusVI ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` BAR Memory Core.
+//! Clean-room PegasusVI ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` BAR Memory Core.
 //!
 //! Provides write-only CPU-to-VRAM direct memory paths for ReBAR-capable GPUs
 //! (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`) with automatic,
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// Maximum inline GPU-owned (`cards_own`) exclusion ranges kept in the
-/// lock-free seqlock snapshot. The title's fed graphics heap uses 2–4 ranges
+/// lock-free seqlock snapshot. GTA VI's fed graphics heap uses 2–4 ranges
 /// (frame heaps 4 and 5); overflow falls back to a mutex-guarded `Vec`.
 const MAX_INLINE_EXCLUSIONS: usize = 8;
 
@@ -575,6 +575,60 @@ pub(crate) fn write_initial_bar(start: usize, end: usize, bar_ptr: *mut u8) -> u
     }
     flush_wc();
     faulted
+}
+
+/// Copies `len` bytes from title virtual address `src` sequentially into a
+/// mapped write-only `D3D12_HEAP_TYPE_GPU_UPLOAD` BAR pointer `dst`, flushing
+/// Write-Combined store buffers before returning.
+///
+/// Fast path uses VEH `safecopy::copy_known` (ERMS/FSRM `rep movsb`). If a
+/// page faults, reads into a system-RAM staging chunk via `host::read_title`
+/// (never passing a BAR pointer to `ReadProcessMemory` and never CPU-reading
+/// from `dst`), then copies sequentially into `dst`.
+pub(crate) fn copy_title_to_bar(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if crate::safecopy::copy_known(src, dst, len) {
+        flush_wc();
+        return true;
+    }
+    let ok = copy_title_to_bar_fault(src, dst, len);
+    flush_wc();
+    ok
+}
+
+#[cold]
+#[inline(never)]
+fn copy_title_to_bar_fault(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_chunk: Vec<u8> = Vec::new();
+    let mut copied = 0usize;
+    let mut all_ok = true;
+    while copied < len {
+        let rem = len - copied;
+        let chunk: &mut [u8] = if rem <= stack_buf.len() {
+            &mut stack_buf[..rem]
+        } else {
+            let sz = rem.min(FALLBACK_CHUNK_BYTES);
+            if heap_chunk.len() < sz {
+                heap_chunk.resize(sz, 0);
+            }
+            &mut heap_chunk[..sz]
+        };
+        // SAFETY: `copied < len`; title address validated safely by `host::read_title`.
+        let src_at = unsafe { src.add(copied) };
+        if !crate::host::read_title(src_at, chunk) {
+            chunk.fill(0);
+            all_ok = false;
+        }
+        // SAFETY: `dst + copied` has `chunk.len()` valid BAR bytes; `chunk` is disjoint RAM.
+        unsafe {
+            std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst.add(copied), chunk.len());
+        }
+        copied += chunk.len();
+    }
+    all_ok
 }
 
 #[cfg(test)]

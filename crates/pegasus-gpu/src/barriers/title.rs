@@ -460,12 +460,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
                 writes,
             );
         }
+        if !call.twin_copies.is_empty() {
+            list.mark_non_pure_barrier();
+        }
         for copy in call.twin_copies.iter().filter(|c| !c.entering) {
             list.twin_out(&call.hosts[copy.host], &copy.twin, copy.range);
         }
         if !call.globals.is_empty() || !call.textures.is_empty() {
             if !call.globals.is_empty() {
                 list.barrier_recorded();
+            }
+            if list.records_for_title()
+                && call.twin_copies.is_empty()
+                && crate::perf_flags::opt_coalesce_lists()
+                && !crate::pix::capturing()
+            {
+                list.capture_coalesce_barriers(&call.globals, &call.textures);
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(super::diag::tallies::SITE_TITLE);

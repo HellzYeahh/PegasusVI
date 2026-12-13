@@ -234,6 +234,38 @@ pub(super) fn write_ends_part(
     tally(WRITE_ENDED);
 }
 
+/// Cuts `this` into a fresh `HostList` right before recording host-side
+/// async-compute RT work when the current `HostList` already recorded direct
+/// GPU commands on `MAIN`. This guarantees every command in `hl.async_rt`
+/// strictly precedes any command in `hl.list` with zero intra-list cycles.
+pub(crate) fn split_before_async_rt(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: check the vtable matches one of our `TitleList` tables first
+    // (same check as `crate::list::with_recording`).
+    if !super::is_our_list(this) {
+        return;
+    }
+    // SAFETY: verified to be one of our lists; recorded by one thread at a time.
+    let list = unsafe { TitleList::at_mut(this) };
+    if list.on_compute() {
+        return;
+    }
+    let Some(recording) = list.host.as_ref() else {
+        return;
+    };
+    if recording.is_direct_gpu_empty() {
+        return;
+    }
+    let Some(next) = handoff::fresh_list(false) else {
+        return;
+    };
+    let forward = crate::pix::forward_enabled();
+    go_on_in(list, next, false, None, forward, |_| {});
+    crate::pegasus_async::note_split();
+}
+
 /// Closes the current host list of `list` as a part and goes on recording
 /// in `next`. The part ends at a bottom-of-pipe write if `at_write`. The
 /// waits in front of the closed part go with it; in front of `next` stands
@@ -256,7 +288,7 @@ fn go_on_in(
     if at_write {
         ending.close_at_write();
     }
-    ending.close();
+    ending.close_immediate();
     say(list.split.closed.len() + 2);
     if let Some(finished) = list.host.replace(next) {
         let gate = &mut list.split.gate;

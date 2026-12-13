@@ -71,6 +71,7 @@ impl Stream {
         device: &ID3D12Device,
         name: &str,
         label: &str,
+        seh_guard_on: bool,
     ) -> windows::core::Result<ID3D12PipelineState> {
         let create = |device2: &ID3D12Device2| {
             super::super::blobs::pipeline(name, label, |blob| {
@@ -86,9 +87,11 @@ impl Stream {
                     pPipelineStateSubobjectStream: stream.words.as_ptr().cast_mut().cast(),
                     SizeInBytes: stream.used_bytes,
                 };
-                // SAFETY: the stream holds whole subobjects, whose pointers
-                // point at data alive for the call, as does the blob.
-                unsafe { device2.CreatePipelineState(&desc) }
+                super::super::seh_guard::create_pso_guarded(name, label, seh_guard_on, || {
+                    // SAFETY: the stream holds whole subobjects, whose pointers
+                    // point at data alive for the call, as does the blob.
+                    unsafe { device2.CreatePipelineState(&desc) }
+                })
             })
         };
         match kept_device2(device) {

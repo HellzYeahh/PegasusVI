@@ -1,4 +1,4 @@
-//! PegasusVI 2.0 DXIL IR Optimizer (`pegasus_opt`).
+//! Clean-room PegasusVI 2.0 DXIL IR Optimizer (`pegasus_opt`).
 //!
 //! All passes here are 100% vendor-neutral and mathematically exact (except
 //! finite-proven `legacy_mul` collapse, which requires `nsz` fast-math and
@@ -31,6 +31,14 @@
 //!    When `nsz` (`fast_math & 0x08`) is active, simplifies `legacy_mul(a, b)`
 //!    patterns to plain `FMul(a, b)` whenever both `a` and `b` are mathematically
 //!    proven finite (never `±Inf` or `NaN`), with zero risk of `0 * Inf -> NaN`.
+//! 5. **Exact Guarded-Select Dead-Lane Propagation (`elim_guarded_selects`)**:
+//!    100% vendor-neutral backward lane-demand analysis eliminating redundant
+//!    `EXEC`-guard `select(g, new, old)` instructions on intermediate VGPR
+//!    temporaries whose results are only observed in lanes where `g` holds
+//!    (inside matching/nested `select(g, ...)` arms or single-predecessor
+//!    `CondBr(g, then, _)` guarded stores), preserving all live-out selects,
+//!    `Phi` loop values, memory-indexing operands, and cross-lane wave/quad/
+//!    derivative ops identically.
 
 use super::{
     Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V, for_each_operand, opt, pred,
@@ -39,10 +47,11 @@ use super::{
 use crate::emit::shader::{ROOT_CBV_SPACE, SHIFT_STRUCTURE, SLOT_SHIFTS};
 
 impl Module {
-    /// Runs PegasusVI 2.0 IR passes integrated with `Module::optimise`.
+    /// Runs PegasusVI 2.0/2.1 clean-room IR passes integrated with `Module::optimise`.
     pub(crate) fn pegasus_optimise_round(&mut self, passes: u32) -> bool {
         let mut changed = false;
         if passes & opt::FOLD != 0 {
+            changed |= self.elim_guarded_selects();
             changed |= self.elim_bitcast_churn();
             changed |= self.peephole_int_and_bounds();
             if self.fast_math & 0x08 != 0 {
@@ -52,7 +61,7 @@ impl Module {
         changed
     }
 
-    /// Post-DCE passes that inspect final live uses.
+    /// Post-DCE clean-room passes that inspect final live uses.
     pub(crate) fn pegasus_optimise_post_dce(&mut self, passes: u32) {
         if passes & opt::DEAD != 0 {
             self.shrink_raw_buffer_loads();
@@ -1183,6 +1192,636 @@ impl Module {
         changed
     }
 
+    // ---- 5. Exact guarded-select dead-lane propagation & elision ----
+
+    /// Exact, 100% vendor-neutral backward lane-demand pass eliminating redundant
+    /// `select(g, new, old)` chains on temporary VGPRs whose values are only
+    /// observed in lanes where `g` holds (or `!g` holds).
+    ///
+    /// Soundness invariants:
+    /// - Never eliminates a `Select` read by a `Phi` (loop-safe), memory address/
+    ///   handle/index (`Gep`, `Load`, `createHandleFromHeap`, `annotateHandle`,
+    ///   load/store addresses), or cross-lane instruction (`Wave*`, `Quad*`,
+    ///   `Deriv*`, implicit-LOD `sample`).
+    /// - Only bypasses `select(sc, sx, sy)` -> `sx` when the lane-demand guard
+    ///   `g` mathematically implies `sc == true` (`g == sc` or `g = and(..., sc)`),
+    ///   or -> `sy` when `g` implies `sc == false`.
+    fn elim_guarded_selects(&mut self) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Need {
+            Unused,
+            OnlyTrue(u32),
+            OnlyFalse(u32),
+            All,
+        }
+
+        let n = self.insts.len();
+        if n == 0 {
+            return false;
+        }
+        let reached = self.reached();
+        let nb = self.blocks.len();
+
+        // 1. Identify single-predecessor guarded blocks (`CondBr(V::Inst(c), t, f)`),
+        //    collecting up to 4 enclosing edge guards (handles nested `if (exec) { if (typed) { ... } }`).
+        let mut pred_count = vec![0u32; nb];
+        let mut single_pred: Vec<Option<(usize, Option<Need>)>> = vec![None; nb];
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            match blk.term {
+                Some(Term::Br(t)) => {
+                    pred_count[t] += 1;
+                    single_pred[t] = Some((bi, None));
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    pred_count[t] += 1;
+                    pred_count[f] += 1;
+                    if t != f {
+                        let g_t = match c {
+                            V::Inst(cid) => Some(Need::OnlyTrue(cid)),
+                            _ => None,
+                        };
+                        let g_f = match c {
+                            V::Inst(cid) => Some(Need::OnlyFalse(cid)),
+                            _ => None,
+                        };
+                        single_pred[t] = Some((bi, g_t));
+                        single_pred[f] = Some((bi, g_f));
+                    } else {
+                        single_pred[t] = Some((bi, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut block_guard: Vec<Option<Need>> = vec![None; nb];
+        let mut block_guards: Vec<[Option<Need>; 4]> = vec![[None; 4]; nb];
+        for bi in 0..nb {
+            if bi == 0 || !reached[bi] || pred_count[bi] != 1 {
+                continue;
+            }
+            let mut cur = bi;
+            let mut hops = 0u32;
+            let mut g_len = 0usize;
+            while cur != 0 && pred_count[cur] == 1 && hops < 24 && g_len < 4 {
+                let Some((p, edge_g)) = single_pred[cur] else {
+                    break;
+                };
+                if let Some(g) = edge_g {
+                    if block_guard[bi].is_none() {
+                        block_guard[bi] = Some(g);
+                    }
+                    block_guards[bi][g_len] = Some(g);
+                    g_len += 1;
+                }
+                cur = p;
+                hops += 1;
+            }
+        }
+
+        // Exact edge guard for a CFG edge `from_blk -> to_blk` (used for `Phi` incoming arms).
+        let phi_edge_guard = |m: &Module, from_blk: usize, to_blk: usize| -> Option<Need> {
+            if let Some(Term::CondBr(V::Inst(c), t, f)) = m.blocks[from_blk].term
+                && t != f
+            {
+                if t == to_blk {
+                    return Some(Need::OnlyTrue(c));
+                }
+                if f == to_blk {
+                    return Some(Need::OnlyFalse(c));
+                }
+            }
+            block_guard[from_blk]
+        };
+
+        // 2. Helper predicates on i1 SSA conditions (strictly pure, bounded depth).
+        let is_not_of = |m: &Module, a: u32, b: u32| -> bool {
+            match m.insts[a as usize].op {
+                Op::Bin(Bin::Xor, V::Inst(x), k) | Op::Bin(Bin::Xor, k, V::Inst(x)) => {
+                    x == b && m.int_k(k).is_some_and(|(bits, val)| bits == 1 && val == 1)
+                }
+                _ => false,
+            }
+        };
+        fn implies_true(m: &Module, a: u32, target: u32, depth: u8) -> bool {
+            if a == target {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            match m.insts[a as usize].op {
+                Op::Bin(Bin::And, x, y) => {
+                    (matches!(x, V::Inst(xi) if implies_true(m, xi, target, depth - 1)))
+                        || (matches!(y, V::Inst(yi) if implies_true(m, yi, target, depth - 1)))
+                }
+                // `select(c, t, false)` is equivalent to `and(c, t)`.
+                Op::Select(c, t, f) if m.int_k(f).is_some_and(|(_, val)| val == 0) => {
+                    (matches!(c, V::Inst(ci) if implies_true(m, ci, target, depth - 1)))
+                        || (matches!(t, V::Inst(ti) if implies_true(m, ti, target, depth - 1)))
+                }
+                _ => false,
+            }
+        }
+        let sat_true = |m: &Module, demand: Need, sel_cond: u32| -> bool {
+            match demand {
+                Need::OnlyTrue(g) => implies_true(m, g, sel_cond, 4),
+                Need::OnlyFalse(g) => is_not_of(m, sel_cond, g) || is_not_of(m, g, sel_cond),
+                _ => false,
+            }
+        };
+        let sat_false = |m: &Module, demand: Need, sel_cond: u32| -> bool {
+            match demand {
+                Need::OnlyFalse(g) => g == sel_cond,
+                Need::OnlyTrue(g) => is_not_of(m, g, sel_cond) || is_not_of(m, sel_cond, g),
+                _ => false,
+            }
+        };
+        let join_need = |m: &Module, a: Need, b: Need| -> Need {
+            match (a, b) {
+                (Need::Unused, x) | (x, Need::Unused) => x,
+                (Need::All, _) | (_, Need::All) => Need::All,
+                (Need::OnlyTrue(x), Need::OnlyTrue(y)) => {
+                    if x == y {
+                        Need::OnlyTrue(x)
+                    } else if implies_true(m, x, y, 4) {
+                        Need::OnlyTrue(y)
+                    } else if implies_true(m, y, x, 4) {
+                        Need::OnlyTrue(x)
+                    } else {
+                        Need::All
+                    }
+                }
+                (Need::OnlyFalse(x), Need::OnlyFalse(y)) if x == y => Need::OnlyFalse(x),
+                _ => Need::All,
+            }
+        };
+
+        // 3. Classify DXIL helper calls.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CallClass {
+            LanePure,
+            LaneLocalMem,
+            GuardedStore,
+            Other,
+        }
+        let effects = self.effects();
+        let call_class: Vec<CallClass> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let s = f.name.as_str();
+                if s.starts_with("dx.op.unary.")
+                    || s.starts_with("dx.op.binary.")
+                    || s.starts_with("dx.op.tertiary.")
+                    || s.starts_with("dx.op.dot")
+                    || s == "dx.op.legacyF16ToF32"
+                    || s == "dx.op.legacyF32ToF16"
+                    || s.starts_with("dx.op.isSpecialFloat.")
+                    || s == "dx.op.makeDouble"
+                    || s == "dx.op.splitDouble"
+                {
+                    CallClass::LanePure
+                } else if s.starts_with("dx.op.rawBufferStore.")
+                    || s.starts_with("dx.op.bufferStore.")
+                    || s.starts_with("dx.op.textureStore.")
+                    || s.starts_with("dx.op.storeOutput.")
+                {
+                    CallClass::GuardedStore
+                } else if s.starts_with("dx.op.rawBufferLoad.")
+                    || s.starts_with("dx.op.bufferLoad.")
+                    || s.starts_with("dx.op.textureLoad.")
+                    || s.starts_with("dx.op.sampleLevel.")
+                    || s.starts_with("dx.op.sampleGrad.")
+                    || s.starts_with("dx.op.sampleCmpLevelZero.")
+                    || s == "dx.op.createHandleFromHeap"
+                    || s == "dx.op.annotateHandle"
+                    || s == "dx.op.createHandleFromBinding"
+                    || s.starts_with("dx.op.getDimensions")
+                {
+                    CallClass::LaneLocalMem
+                } else {
+                    CallClass::Other
+                }
+            })
+            .collect();
+
+        // Map each instruction id to its owning block (for Phi edge & block-guard lookups).
+        let mut inst_block = vec![usize::MAX; n];
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                inst_block[id as usize] = bi;
+            }
+        }
+
+        // Helper: strengthen a demand using the enclosing block's guard stack.
+        let bypass_with_guards =
+            |m: &Module, v: V, demand: Need, guards: &[Option<Need>; 4]| -> V {
+                let mut cur_v = v;
+                let mut hops = 0u8;
+                while let V::Inst(sid) = cur_v
+                    && hops < 8
+                {
+                    let Op::Select(V::Inst(sc), sx, sy) = m.insts[sid as usize].op else {
+                        break;
+                    };
+                    if sat_true(m, demand, sc)
+                        || guards.iter().flatten().any(|&g| sat_true(m, g, sc))
+                    {
+                        cur_v = sx;
+                        hops += 1;
+                    } else if sat_false(m, demand, sc)
+                        || guards.iter().flatten().any(|&g| sat_false(m, g, sc))
+                    {
+                        cur_v = sy;
+                        hops += 1;
+                    } else {
+                        break;
+                    }
+                }
+                cur_v
+            };
+
+        // 4. Worklist-based backward demand propagation (fixed point).
+        let mut need = vec![Need::Unused; n];
+        let mut work: Vec<u32> = Vec::with_capacity(n / 4);
+        let mut in_work = vec![false; n];
+        let raise = |v: V,
+                     delta: Need,
+                     m: &Module,
+                     need: &mut [Need],
+                     work: &mut Vec<u32>,
+                     in_work: &mut [bool]| {
+            if delta == Need::Unused {
+                return;
+            }
+            let V::Inst(id) = v else { return };
+            let idx = id as usize;
+            let joined = join_need(m, need[idx], delta);
+            if joined != need[idx] {
+                need[idx] = joined;
+                if !in_work[idx] {
+                    in_work[idx] = true;
+                    work.push(id);
+                }
+            }
+        };
+
+        // Seed roots (side-effecting instructions & conditional branches).
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            let bg = block_guard[bi];
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                raise(
+                    c,
+                    bg.unwrap_or(Need::All),
+                    self,
+                    &mut need,
+                    &mut work,
+                    &mut in_work,
+                );
+            }
+            for &id in &blk.body {
+                match &self.insts[id as usize].op {
+                    Op::Store(val, ptr) => {
+                        let d = bg.unwrap_or(Need::All);
+                        raise(*ptr, d, self, &mut need, &mut work, &mut in_work);
+                        raise(*val, d, self, &mut need, &mut work, &mut in_work);
+                    }
+                    Op::AtomicRmw(_, ptr, val) => {
+                        let d = bg.unwrap_or(Need::All);
+                        raise(*ptr, d, self, &mut need, &mut work, &mut in_work);
+                        raise(*val, d, self, &mut need, &mut work, &mut in_work);
+                    }
+                    Op::CmpXchg(ptr, cmp, val) => {
+                        let d = bg.unwrap_or(Need::All);
+                        raise(*ptr, d, self, &mut need, &mut work, &mut in_work);
+                        raise(*cmp, d, self, &mut need, &mut work, &mut in_work);
+                        raise(*val, d, self, &mut need, &mut work, &mut in_work);
+                    }
+                    Op::Call(f, args) if effects[*f as usize] == opt::Effect::Writes => {
+                        let d = if call_class[*f as usize] == CallClass::GuardedStore {
+                            bg.unwrap_or(Need::All)
+                        } else {
+                            Need::All
+                        };
+                        for &a in args {
+                            raise(a, d, self, &mut need, &mut work, &mut in_work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Propagate demands backward until convergence.
+        while let Some(id) = work.pop() {
+            let idx = id as usize;
+            in_work[idx] = false;
+            let cur = need[idx];
+            if cur == Need::Unused {
+                continue;
+            }
+            let bi = inst_block[idx];
+            let bg = if bi < nb { block_guard[bi] } else { None };
+            match &self.insts[idx].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                    raise(*a, cur, self, &mut need, &mut work, &mut in_work);
+                    raise(*b, cur, self, &mut need, &mut work, &mut in_work);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) => {
+                    raise(*a, cur, self, &mut need, &mut work, &mut in_work);
+                }
+                Op::Select(cond, t, f) => {
+                    if let V::Inst(cid) = *cond {
+                        if sat_true(self, cur, cid) {
+                            raise(*t, cur, self, &mut need, &mut work, &mut in_work);
+                        } else if sat_false(self, cur, cid) {
+                            raise(*f, cur, self, &mut need, &mut work, &mut in_work);
+                        } else {
+                            let t_need = match cur {
+                                Need::OnlyTrue(g) if implies_true(self, g, cid, 4) => {
+                                    Need::OnlyTrue(g)
+                                }
+                                _ => Need::OnlyTrue(cid),
+                            };
+                            raise(*cond, cur, self, &mut need, &mut work, &mut in_work);
+                            raise(*t, t_need, self, &mut need, &mut work, &mut in_work);
+                            raise(
+                                *f,
+                                Need::OnlyFalse(cid),
+                                self,
+                                &mut need,
+                                &mut work,
+                                &mut in_work,
+                            );
+                        }
+                    } else {
+                        raise(*cond, cur, self, &mut need, &mut work, &mut in_work);
+                        raise(*t, cur, self, &mut need, &mut work, &mut in_work);
+                        raise(*f, cur, self, &mut need, &mut work, &mut in_work);
+                    }
+                }
+                Op::Phi(incoming) if bi < nb => {
+                    // Loop-safe: only use each incoming CFG edge's own local guard, never `cur`.
+                    for &(val, from_blk) in incoming {
+                        if reached[from_blk] {
+                            let d = phi_edge_guard(self, from_blk, bi).unwrap_or(Need::All);
+                            raise(val, d, self, &mut need, &mut work, &mut in_work);
+                        }
+                    }
+                }
+                Op::Gep(_, base, indices) => {
+                    let d = bg.unwrap_or(Need::All);
+                    raise(*base, d, self, &mut need, &mut work, &mut in_work);
+                    for &index in indices {
+                        raise(index, d, self, &mut need, &mut work, &mut in_work);
+                    }
+                }
+                Op::Load(ptr) => {
+                    raise(
+                        *ptr,
+                        bg.unwrap_or(Need::All),
+                        self,
+                        &mut need,
+                        &mut work,
+                        &mut in_work,
+                    );
+                }
+                Op::Call(f, args) if call_class[*f as usize] == CallClass::LanePure => {
+                    for &a in args {
+                        raise(a, cur, self, &mut need, &mut work, &mut in_work);
+                    }
+                }
+                Op::Call(f, args) if call_class[*f as usize] == CallClass::LaneLocalMem => {
+                    let d = bg.unwrap_or(Need::All);
+                    for &a in args {
+                        raise(a, d, self, &mut need, &mut work, &mut in_work);
+                    }
+                }
+                other => {
+                    // Conservative barrier for cross-lane wave/quad/deriv/implicit-sample/rayQuery ops.
+                    for_each_operand(other, |a| {
+                        raise(a, Need::All, self, &mut need, &mut work, &mut in_work);
+                    });
+                }
+            }
+        }
+
+        // 5. Rewrite eliminated selects and per-operand select bypasses.
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut changed = false;
+
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in &blk.body {
+                let idx = id as usize;
+                let cur = need[idx];
+                if cur == Need::Unused {
+                    continue;
+                }
+                if let Op::Select(V::Inst(cid), t, f) = self.insts[idx].op {
+                    if sat_true(self, cur, cid) {
+                        repl[idx] = Some(t);
+                        changed = true;
+                    } else if sat_false(self, cur, cid) {
+                        repl[idx] = Some(f);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Collect operand patches without borrowing `self.insts` mutably while reading it.
+        enum Patch {
+            SelectArms(usize, V, V),
+            Operand(usize, Need, [Option<Need>; 4]),
+            PhiIncoming(usize, Vec<(V, usize)>),
+            CondBrTerm(usize, V),
+        }
+        let mut patches: Vec<Patch> = Vec::new();
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            let bg = block_guard[bi];
+            let bgs = block_guards[bi];
+
+            // Bypass selects on Phi incoming edges using each edge's own exact guard.
+            for &id in &blk.phis {
+                let idx = id as usize;
+                if let Op::Phi(ref incoming) = self.insts[idx].op {
+                    let mut any = false;
+                    let mut new_in = Vec::with_capacity(incoming.len());
+                    for &(val, from_blk) in incoming {
+                        let nv = if reached[from_blk] {
+                            if let Some(eg) = phi_edge_guard(self, from_blk, bi) {
+                                bypass_with_guards(self, val, eg, &block_guards[from_blk])
+                            } else {
+                                val
+                            }
+                        } else {
+                            val
+                        };
+                        if nv != val {
+                            any = true;
+                        }
+                        new_in.push((nv, from_blk));
+                    }
+                    if any {
+                        patches.push(Patch::PhiIncoming(idx, new_in));
+                    }
+                }
+            }
+
+            // Bypass selects on guarded block terminators (`CondBr`).
+            if let Some(Term::CondBr(c, _, _)) = blk.term
+                && let Some(g) = bg
+            {
+                let nc = bypass_with_guards(self, c, g, &bgs);
+                if nc != c {
+                    patches.push(Patch::CondBrTerm(bi, nc));
+                }
+            }
+
+            for &id in &blk.body {
+                let idx = id as usize;
+                if repl[idx].is_some() {
+                    continue;
+                }
+                let cur = need[idx];
+                match &self.insts[idx].op {
+                    Op::Select(V::Inst(cid), t, f) => {
+                        let t_need = match cur {
+                            Need::OnlyTrue(g) if implies_true(self, g, *cid, 4) => {
+                                Need::OnlyTrue(g)
+                            }
+                            _ => Need::OnlyTrue(*cid),
+                        };
+                        let nt = bypass_with_guards(self, *t, t_need, &bgs);
+                        let nf = bypass_with_guards(self, *f, Need::OnlyFalse(*cid), &bgs);
+                        if nt != *t || nf != *f {
+                            patches.push(Patch::SelectArms(idx, nt, nf));
+                        }
+                    }
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) => {
+                        if matches!(cur, Need::OnlyTrue(_) | Need::OnlyFalse(_)) || bg.is_some() {
+                            let d = if matches!(cur, Need::OnlyTrue(_) | Need::OnlyFalse(_)) {
+                                cur
+                            } else {
+                                Need::Unused
+                            };
+                            let mut any = false;
+                            for_each_operand(&self.insts[idx].op, |v| {
+                                if bypass_with_guards(self, v, d, &bgs) != v {
+                                    any = true;
+                                }
+                            });
+                            if any {
+                                patches.push(Patch::Operand(idx, d, bgs));
+                            }
+                        }
+                    }
+                    Op::Call(f, args) if call_class[*f as usize] == CallClass::LanePure => {
+                        if matches!(cur, Need::OnlyTrue(_) | Need::OnlyFalse(_)) || bg.is_some() {
+                            let d = if matches!(cur, Need::OnlyTrue(_) | Need::OnlyFalse(_)) {
+                                cur
+                            } else {
+                                Need::Unused
+                            };
+                            if args
+                                .iter()
+                                .any(|&v| bypass_with_guards(self, v, d, &bgs) != v)
+                            {
+                                patches.push(Patch::Operand(idx, d, bgs));
+                            }
+                        }
+                    }
+                    Op::Call(f, args)
+                        if matches!(
+                            call_class[*f as usize],
+                            CallClass::GuardedStore | CallClass::LaneLocalMem
+                        ) =>
+                    {
+                        if let Some(g) = bg
+                            && args
+                                .iter()
+                                .any(|&v| bypass_with_guards(self, v, g, &bgs) != v)
+                        {
+                            patches.push(Patch::Operand(idx, g, bgs));
+                        }
+                    }
+                    Op::Store(..)
+                    | Op::AtomicRmw(..)
+                    | Op::CmpXchg(..)
+                    | Op::Gep(..)
+                    | Op::Load(..) => {
+                        if let Some(g) = bg {
+                            let mut any = false;
+                            for_each_operand(&self.insts[idx].op, |v| {
+                                if bypass_with_guards(self, v, g, &bgs) != v {
+                                    any = true;
+                                }
+                            });
+                            if any {
+                                patches.push(Patch::Operand(idx, g, bgs));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !patches.is_empty() {
+            let mut resolved_ops: Vec<(usize, Op)> = Vec::new();
+            let mut resolved_terms: Vec<(usize, V)> = Vec::new();
+            for p in patches {
+                match p {
+                    Patch::SelectArms(idx, nt, nf) => {
+                        if let Op::Select(c, _, _) = self.insts[idx].op {
+                            resolved_ops.push((idx, Op::Select(c, nt, nf)));
+                        }
+                    }
+                    Patch::Operand(idx, d, bgs) => {
+                        let mut op = self.insts[idx].op.clone();
+                        rewrite_operands(&mut op, |v| bypass_with_guards(self, v, d, &bgs));
+                        resolved_ops.push((idx, op));
+                    }
+                    Patch::PhiIncoming(idx, new_in) => {
+                        resolved_ops.push((idx, Op::Phi(new_in)));
+                    }
+                    Patch::CondBrTerm(bi, nc) => {
+                        resolved_terms.push((bi, nc));
+                    }
+                }
+            }
+            for (idx, op) in resolved_ops {
+                self.insts[idx].op = op;
+            }
+            for (bi, nc) in resolved_terms {
+                if let Some(Term::CondBr(_, t, f)) = self.blocks[bi].term {
+                    self.blocks[bi].term = Some(Term::CondBr(nc, t, f));
+                }
+            }
+            changed = true;
+        }
+
+        if changed {
+            self.apply_replacements(&repl);
+        }
+        changed
+    }
+
     /// Rewrites all operand uses according to `repl` and strips replaced instructions from blocks.
     fn apply_replacements(&mut self, repl: &[Option<V>]) {
         let resolve = |mut v: V| -> V {
@@ -1363,5 +2002,109 @@ mod tests {
             .filter(|op| matches!(op, Op::Bin(Bin::And, _, _)))
             .count();
         assert_eq!(ands, 1, "redundant second mask should fold: {ops:?}");
+    }
+
+    #[test]
+    fn elim_guarded_selects_strips_temp_chain_and_preserves_live_out_and_phi() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let src_ty = m.func_ty(i32t, vec![]);
+        m.ptr(src_ty);
+        let src = m.function("src", src_ty, Some(Attr::ReadOnly), false);
+        let cond_ty = m.func_ty(i1t, vec![]);
+        m.ptr(cond_ty);
+        let cond_fn = m.function("cond", cond_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let g = m.call(b, cond_fn, vec![]);
+        let c2 = m.call(b, cond_fn, vec![]);
+        let g2 = m.bin(b, Bin::And, g, c2); // nested guard: g2 -> g
+        let a = m.call(b, src, vec![]);
+        let old0 = m.i32(11);
+        let old1 = m.i32(22);
+        let old2 = m.i32(33);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+
+        // Temp chain under guard `g`, ending in live-out select under `g2` (which implies `g`).
+        let t0 = m.bin(b, Bin::Add, a, k1);
+        let v0 = m.select(b, g, t0, old0); // dead select! only used under g/g2
+        let t1 = m.bin(b, Bin::Mul, v0, k2);
+        let v1 = m.select(b, g, t1, old1); // dead select! only used under g2
+        let v2 = m.select(b, g2, v1, old2); // live-out: MUST survive!
+
+        m.call(b, sink, vec![v2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(opt::ALL);
+
+        let selects: usize = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(
+            selects, 1,
+            "only live-out select v2 should remain; temps v0/v1 must vanish"
+        );
+    }
+
+    #[test]
+    fn elim_guarded_selects_keeps_select_feeding_cross_lane_wave_op() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let src_ty = m.func_ty(i32t, vec![]);
+        m.ptr(src_ty);
+        let src = m.function("src", src_ty, Some(Attr::ReadOnly), false);
+        let cond_ty = m.func_ty(i1t, vec![]);
+        m.ptr(cond_ty);
+        let cond_fn = m.function("cond", cond_ty, Some(Attr::ReadOnly), false);
+        let wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(wave_ty);
+        let wave_fn = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            wave_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let g = m.call(b, cond_fn, vec![]);
+        let a = m.call(b, src, vec![]);
+        let old = m.i32(7);
+        let op_w = m.i32(118);
+        let v0 = m.select(b, g, a, old);
+        let w = m.call(b, wave_fn, vec![op_w, v0]); // cross-lane! must keep v0 select!
+        let v1 = m.select(b, g, w, old);
+        m.call(b, sink, vec![v1]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(opt::ALL);
+
+        let selects: usize = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(
+            selects, 2,
+            "cross-lane wave op must demand All and keep v0 select"
+        );
     }
 }

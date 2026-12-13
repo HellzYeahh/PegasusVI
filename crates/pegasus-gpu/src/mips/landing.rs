@@ -142,6 +142,7 @@ static OPEN_BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub fn not_read(skipped: u64) {
     tally(Tally::ReadsSaved, 1);
     tally(Tally::ReadBytesSaved, skipped);
+    super::stock::note_read_saved(skipped);
 }
 
 /// Memory for one read of `handle`'s waiting change: `len` bytes standing

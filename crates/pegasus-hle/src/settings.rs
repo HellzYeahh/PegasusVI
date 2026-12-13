@@ -19,14 +19,14 @@ mod file; // comment-preserving settings.ini parser/writer
 mod menu; // interactive F1 settings menu controller
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use pegasus_game::hooks::SettingsManager as TitleSettingsMgr;
 use pegasus_game::settings::{
     BLOCK_SIZE as SETTINGS_BLOCK_BYTES, Kind as FieldKind, SETTINGS as SETTING_DEFS,
-    Setting as SettingDef, Target as SettingTarget, When as SettingWhen, size as pack_dims,
-    size_of as unpack_dims,
+    Setting as SettingDef, Target as SettingTarget, When as SettingWhen, is_legacy_ignored_key,
+    size as pack_dims, size_of as unpack_dims,
 };
 
 // Menu action bits.
@@ -76,8 +76,16 @@ impl SettingSlot {
         self.active.map(|idx| self.spec.choices[idx].value)
     }
 
-    /// Effective activation timing considering whether live title hooks and upscalers are wired.
-    pub(super) fn effective_when(&self, live_hooks: bool) -> SettingWhen {
+    /// Effective activation timing considering whether live title hooks, verified global
+    /// mirrors, and upscalers are wired.
+    pub(super) fn effective_when(
+        &self,
+        live_hooks: bool,
+        sharpen_mirror_live: bool,
+    ) -> SettingWhen {
+        if self.spec.key == "sharpen_intensity" && (!live_hooks || !sharpen_mirror_live) {
+            return SettingWhen::Start("the title reads this setting once, at start");
+        }
         match self.spec.when {
             SettingWhen::Now | SettingWhen::Reset
                 if !live_hooks && self.spec.target.writes_title_block() =>
@@ -191,6 +199,7 @@ struct SettingsRuntime {
     menu: self::menu::MenuState,
     mgr_hooks: Option<&'static TitleSettingsMgr>,
     live_hooks: bool,
+    sharpen_mirror_addr: Option<usize>,
     first_apply_seen: bool,
 }
 
@@ -278,12 +287,112 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
         return Some(default_pick);
     }
     let choices = spec.choices;
-    if matches!(spec.key, "frame_rate" | "desired_fps")
+    if spec.key == "frame_rate"
         && (trimmed.eq_ignore_ascii_case("uncapped")
             || trimmed.eq_ignore_ascii_case("unlocked")
             || trimmed.eq_ignore_ascii_case("0 (Uncapped)"))
     {
         return choices.iter().position(|c| c.value == 0.0).map(Some);
+    }
+    if spec.key == "directional_shadow_quality" {
+        let alias = match trimmed.to_ascii_lowercase().as_str() {
+            "low" => Some("1280"),
+            "medium" => Some("1536"),
+            "high" => Some("2048"),
+            "ultra" => Some("4096"),
+            _ => None,
+        };
+        if let Some(target_text) = alias {
+            return choices.iter().position(|c| c.text == target_text).map(Some);
+        }
+    }
+    if spec.key == "shadow_alpha_shadow_quality" {
+        let alias = match trimmed.to_ascii_lowercase().as_str() {
+            "low" | "1/4" => Some("quarter"),
+            "medium" | "1/2" => Some("half"),
+            "high" | "ultra" | "3" => Some("full"),
+            _ => None,
+        };
+        if let Some(target_text) = alias {
+            return choices.iter().position(|c| c.text == target_text).map(Some);
+        }
+    }
+    if matches!(
+        spec.key,
+        "directional_screen_space_shadow_quality" | "world_height_shadow_quality"
+    ) {
+        let clamped_val = match trimmed.to_ascii_lowercase().as_str() {
+            "off" | "0" | "0%" | "0.0" => Some(0.0),
+            "25%" | "0.25" => Some(0.25),
+            "50%" | "0.5" => Some(0.5),
+            "75%" | "0.75" => Some(0.75),
+            "100%" | "1" | "1.0" | "2" | "3" => Some(1.0),
+            _ => None,
+        };
+        if let Some(v) = clamped_val {
+            return choices
+                .iter()
+                .position(|c| (c.value - v).abs() < 1e-4)
+                .map(Some);
+        }
+    }
+    if matches!(spec.key, "reflection_quality" | "lighting_quality")
+        && matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "medium" | "ultra" | "2" | "3"
+        )
+    {
+        return choices.iter().position(|c| c.text == "high").map(Some);
+    }
+    if matches!(
+        spec.key,
+        "subsurface_scatter_quality" | "decal_quality" | "fur_display_quality"
+    ) {
+        let alias = match trimmed.to_ascii_lowercase().as_str() {
+            "medium" | "1" => Some("low"),
+            "ultra" | "3" => Some("high"),
+            _ => None,
+        };
+        if let Some(target_text) = alias {
+            return choices.iter().position(|c| c.text == target_text).map(Some);
+        }
+    }
+    if matches!(
+        spec.key,
+        "alpha_transmission"
+            | "shadow_grass_shadows"
+            | "water_lighting_quality"
+            | "rt_directional_shadows"
+            | "rt_local_shadows"
+    ) {
+        let alias = match trimmed.to_ascii_lowercase().as_str() {
+            "low" => Some("off"),
+            "medium" | "high" | "ultra" | "2" | "3" => Some("on"),
+            _ => None,
+        };
+        if let Some(target_text) = alias {
+            return choices.iter().position(|c| c.text == target_text).map(Some);
+        }
+    }
+    if spec.key == "imposter_quality"
+        && matches!(trimmed.to_ascii_lowercase().as_str(), "medium" | "1")
+    {
+        return choices.iter().position(|c| c.text == "low").map(Some);
+    }
+    if spec.key == "sharpen_intensity"
+        && let Ok(val) = trimmed.parse::<f64>()
+        && (0.0..=2.0).contains(&val)
+    {
+        let clamped = val.clamp(0.0, 1.0);
+        return choices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.value - clamped)
+                    .abs()
+                    .total_cmp(&(b.value - clamped).abs())
+            })
+            .map(|(i, _)| Some(i));
     }
     if spec.key == "render_resolution" && trimmed.eq_ignore_ascii_case("auto (upscaler)") {
         return choices.iter().position(|c| c.value == 0.0).map(Some);
@@ -308,6 +417,16 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
         return choices
             .iter()
             .position(|c| (c.value - profile_val).abs() < 1e-4)
+            .map(Some);
+    }
+    if choices.len() == 2
+        && choices[0].text == "off"
+        && choices[1].text == "on"
+        && let Some(flag) = parse_bool_word(trimmed)
+    {
+        return choices
+            .iter()
+            .position(|c| (c.value - flag).abs() < 1e-4)
             .map(Some);
     }
     if let Some(exact_idx) = choices
@@ -434,7 +553,8 @@ fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
         SettingTarget::Reflex => find_choice_by_text(spec, trimmed),
         SettingTarget::FrameGenerationEnabled
         | SettingTarget::RayReconstruction
-        | SettingTarget::FullRt => parse_bool_word(trimmed),
+        | SettingTarget::FullRt
+        | SettingTarget::HighVramResident => parse_bool_word(trimmed),
         SettingTarget::FrameGeneration => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "off" => Some(0.0),
             "1" | "2" | "2x" => Some(1.0),
@@ -523,6 +643,9 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         SettingTarget::TextureDetail => {
             pegasus_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32);
         }
+        SettingTarget::HighVramResident => {
+            pegasus_gpu::resident::set_requested(value.is_some_and(|v| v >= 0.5));
+        }
         SettingTarget::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -602,6 +725,9 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
         "extended" => Some("menu.choice.extended"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "extreme" => Some("menu.choice.extreme"),
+        "quarter" => Some("menu.choice.quarter"),
+        "half" => Some("menu.choice.half"),
         "native" => Some("menu.choice.native_dlaa"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
@@ -654,6 +780,7 @@ fn layer_status(dest: SettingTarget) -> String {
         SettingTarget::Sharpening => pegasus_gpu::sharpen::status_text(),
         SettingTarget::Exposure => pegasus_gpu::planes::exposure_status(),
         SettingTarget::TextureDetail => pegasus_gpu::cardmem::mip_drop_status(),
+        SettingTarget::HighVramResident => pegasus_gpu::resident::status_text(),
         SettingTarget::ConsoleProfile
         | SettingTarget::Language
         | SettingTarget::PerfOverlay
@@ -708,6 +835,7 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_PERF_OVERLAY",
     "PEGASUS_OVERLAY_STYLE",
     "PEGASUS_TEXTURE_DETAIL",
+    "PEGASUS_HIGH_VRAM_RESIDENT",
     "PEGASUS_SHARPENING",
     "PEGASUS_EXPOSURE",
     "PEGASUS_REFLEX",
@@ -930,12 +1058,21 @@ pub fn load(ini_path: PathBuf) {
             explicit_fg_toggle = true;
         }
         let Some(slot) = slots.iter_mut().find(|item| item.spec.key == pair.name) else {
-            tracing::warn!(
-                path = %ini_path.display(),
-                line = pair.line_no,
-                key = pair.name,
-                "ignoring unknown settings.ini key"
-            );
+            if is_legacy_ignored_key(pair.name) {
+                tracing::debug!(
+                    path = %ini_path.display(),
+                    line = pair.line_no,
+                    key = pair.name,
+                    "ignoring retired zero-backing settings.ini key"
+                );
+            } else {
+                tracing::warn!(
+                    path = %ini_path.display(),
+                    line = pair.line_no,
+                    key = pair.name,
+                    "ignoring unknown settings.ini key"
+                );
+            }
             continue;
         };
         if slot.spec.key == "frame_generation"
@@ -1084,6 +1221,7 @@ pub fn load(ini_path: PathBuf) {
         menu: default_menu,
         mgr_hooks: None,
         live_hooks: false,
+        sharpen_mirror_addr: None,
         first_apply_seen: false,
     };
     menu::maybe_auto_open(&mut runtime);
@@ -1107,6 +1245,26 @@ pub fn hooked(mgr: &'static TitleSettingsMgr, live_update: bool) {
     if live_update {
         diag::install(mgr);
     }
+}
+
+/// Registers the verified retail `g_SharpenStrength` (`0x14AB46804`) address so
+/// `sharpen_intensity` (`CSettings + 0x2C8`) updates live without a restart.
+pub fn set_sharpen_mirror(addr: Option<usize>) {
+    if let Some(rt) = lock_runtime().as_mut() {
+        rt.sharpen_mirror_addr = addr;
+        menu::refresh_if_open(rt);
+    }
+}
+
+/// Atomically mirrors `sharpen_intensity` into the verified retail `g_SharpenStrength` global.
+///
+/// # Safety
+/// `addr` must point to a valid 4-byte-aligned `f32` global inside the mapped title image.
+unsafe fn write_sharpen_mirror(addr: usize, val: f64) {
+    let bits = (val as f32).to_bits();
+    // SAFETY: Caller supplies verified 4-byte-aligned BSS address `0x14AB46804`.
+    let slot = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
+    slot.store(bits, Ordering::Release);
 }
 
 /// Re-renders an already-open `F1` menu after late subsystem initialization
@@ -1309,6 +1467,7 @@ pub unsafe fn applying(block_ptr: *mut u8) {
 
     let mut applied_log = Vec::new();
     let mut custom_sync_interval = false;
+    let sharpen_mirror = rt.sharpen_mirror_addr;
 
     for slot in &mut rt.slots {
         if slot.spec.key == "sync_interval" && slot.effective_value().is_some() {
@@ -1329,6 +1488,12 @@ pub unsafe fn applying(block_ptr: *mut u8) {
                 }
                 // SAFETY: `block_ptr` is exclusively writable inside the apply hook.
                 unsafe { write_target_to_block(block_ptr, slot.spec.target, new_val) };
+                if slot.spec.key == "sharpen_intensity"
+                    && let Some(addr) = sharpen_mirror
+                {
+                    // SAFETY: Verified retail `g_SharpenStrength` address registered by `title_hooks`.
+                    unsafe { write_sharpen_mirror(addr, new_val) };
+                }
                 if is_boot_apply {
                     let suffix = if rt_dial.is_some() { " [Full RT]" } else { "" };
                     applied_log.push(format!(
@@ -1452,6 +1617,7 @@ pub unsafe fn asking(mgr_ptr: usize) {
         .and_then(|s| s.baseline)
         .unwrap_or(1.0);
 
+    let sharpen_mirror = rt.sharpen_mirror_addr;
     let mut pushed_items = Vec::new();
     for slot in &mut rt.slots {
         let Some(new_pick) = slot.pending_edit.take() else {
@@ -1468,6 +1634,12 @@ pub unsafe fn asking(mgr_ptr: usize) {
         {
             // SAFETY: Writing into our 16-byte-aligned staged block buffer.
             unsafe { write_target_to_block(staged_ptr, slot.spec.target, val) };
+            if slot.spec.key == "sharpen_intensity"
+                && let Some(addr) = sharpen_mirror
+            {
+                // SAFETY: Verified retail `g_SharpenStrength` address registered by `title_hooks`.
+                unsafe { write_sharpen_mirror(addr, val) };
+            }
             if slot.spec.key == "frame_rate" {
                 let uncapped = val == 0.0;
                 pegasus_gpu::frame::set_uncapped(uncapped);
@@ -1789,5 +1961,164 @@ mod tests {
         *super::lock_runtime() = None;
         let _ = std::fs::remove_file(&ini);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn high_vram_resident_defaults_off_and_parses_bool_aliases() {
+        let spec = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "high_vram_resident")
+            .expect("high_vram_resident setting");
+        assert_eq!(spec.target.layer_default(), Some("off"));
+        assert_eq!(spec.env, Some("PEGASUS_HIGH_VRAM_RESIDENT"));
+        assert!(super::RESTART_STRIPPED_ENV_VARS.contains(&"PEGASUS_HIGH_VRAM_RESIDENT"));
+
+        for off_tok in ["off", "OFF", "false", "FALSE", "0", "no"] {
+            assert_eq!(
+                parse_setting_value(spec, off_tok)
+                    .flatten()
+                    .map(|i| spec.choices[i].value),
+                Some(0.0),
+                "{off_tok:?}"
+            );
+        }
+        for on_tok in ["on", "ON", "true", "TRUE", "1", "yes"] {
+            assert_eq!(
+                parse_setting_value(spec, on_tok)
+                    .flatten()
+                    .map(|i| spec.choices[i].value),
+                Some(1.0),
+                "{on_tok:?}"
+            );
+        }
+        assert_eq!(parse_setting_value(spec, "default"), Some(None));
+        assert_eq!(parse_setting_value(spec, "invalid"), None);
+    }
+
+    #[test]
+    fn legacy_placebo_keys_and_remapped_enum_aliases_load_cleanly_and_round_trip() {
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pegasus_pass8_compat_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+
+        let mut legacy_ini = String::from("[display]\n");
+        for retired in pegasus_game::settings::LEGACY_IGNORED_KEYS {
+            legacy_ini.push_str(&format!("{retired} = high\n"));
+        }
+        legacy_ini.push_str(
+            "\n[display]\n\
+             internal_sharpen = on\n\
+             sharpen_intensity = 0.75\n\
+             [graphics]\n\
+             directional_shadow_quality = low\n\
+             ambient_lighting_quality = ultra\n\
+             volumetrics_raymarch_quality = high\n\
+             particle_lighting_quality = medium\n\
+             hair_display_quality = ultra\n\
+             terrain_virtual_texture_quality = high\n\
+             reflection_quality = ultra\n\
+             subsurface_scatter_quality = medium\n\
+             [advanced]\n\
+             shadow_alpha_shadow_quality = ultra\n\
+             world_height_shadow_quality = 3\n\
+             directional_screen_space_shadow_quality = 50%\n\
+             imposter_quality = medium\n\
+             bvh_quality = extreme\n",
+        );
+        std::fs::write(&ini, &legacy_ini).unwrap();
+        super::load(ini.clone());
+
+        {
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let val_of = |key: &str| {
+                rt.slots
+                    .iter()
+                    .find(|s| s.spec.key == key)
+                    .unwrap_or_else(|| panic!("missing slot {key}"))
+                    .saved
+                    .map(|idx| {
+                        let c = rt
+                            .slots
+                            .iter()
+                            .find(|s| s.spec.key == key)
+                            .unwrap()
+                            .spec
+                            .choices[idx];
+                        (c.text, c.value)
+                    })
+            };
+            assert_eq!(val_of("internal_sharpen"), Some(("on", 1.0)));
+            assert_eq!(val_of("sharpen_intensity"), Some(("0.7", 0.7)));
+            assert_eq!(val_of("directional_shadow_quality"), Some(("1280", 1.0)));
+            assert_eq!(val_of("ambient_lighting_quality"), Some(("ultra", 3.0)));
+            assert_eq!(val_of("volumetrics_raymarch_quality"), Some(("high", 2.0)));
+            assert_eq!(val_of("particle_lighting_quality"), Some(("medium", 1.0)));
+            assert_eq!(val_of("hair_display_quality"), Some(("ultra", 3.0)));
+            assert_eq!(
+                val_of("terrain_virtual_texture_quality"),
+                Some(("high", 2.0))
+            );
+            assert_eq!(val_of("reflection_quality"), Some(("high", 1.0)));
+            assert_eq!(val_of("subsurface_scatter_quality"), Some(("low", 0.0)));
+            assert_eq!(val_of("shadow_alpha_shadow_quality"), Some(("full", 2.0)));
+            assert_eq!(val_of("world_height_shadow_quality"), Some(("100%", 1.0)));
+            assert_eq!(
+                val_of("directional_screen_space_shadow_quality"),
+                Some(("50%", 0.5))
+            );
+            assert_eq!(val_of("imposter_quality"), Some(("low", 0.0)));
+            assert_eq!(val_of("bvh_quality"), Some(("extreme", 4.0)));
+        }
+
+        // Verify direct ascending sun shadow strings also parse to exact raw engine indices.
+        let sun = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "directional_shadow_quality")
+            .unwrap();
+        for (tok, expected_raw) in [
+            ("1280", 1.0),
+            ("1536", 0.0),
+            ("2048", 2.0),
+            ("4096", 3.0),
+            ("low", 1.0),
+            ("medium", 0.0),
+            ("high", 2.0),
+            ("ultra", 3.0),
+        ] {
+            let pick = parse_setting_value(sun, tok).flatten().unwrap();
+            assert_eq!(sun.choices[pick].value, expected_raw, "{tok}");
+        }
+
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn sharpen_intensity_live_mirror_requires_verified_global_and_updates_atomically() {
+        let spec = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "sharpen_intensity")
+            .expect("sharpen_intensity");
+        let slot = super::SettingSlot::new_empty(spec, None);
+        assert!(matches!(
+            slot.effective_when(true, false),
+            super::SettingWhen::Start(_)
+        ));
+        assert_eq!(slot.effective_when(true, true), super::SettingWhen::Now);
+        assert!(matches!(
+            slot.effective_when(false, true),
+            super::SettingWhen::Start(_)
+        ));
+
+        let mut target_bits: u32 = 0;
+        let addr = (&raw mut target_bits) as usize;
+        // SAFETY: `target_bits` is a local 4-byte-aligned `u32`.
+        unsafe { super::write_sharpen_mirror(addr, 0.7) };
+        assert!((f32::from_bits(target_bits) - 0.7f32).abs() < 1e-6);
     }
 }

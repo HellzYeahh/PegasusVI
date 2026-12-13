@@ -32,7 +32,7 @@ pub(crate) const WAIT_FETCH: u8 = 0x04;
 const READBACK_SAMPLE_STRIDE: u64 = 8;
 const LATE_SUBMIT_MS: u64 = 1;
 const DRAW_PREFIX: &str = "draws: ";
-/// The name the time between lists goes under; the benchmark log parser tells it
+/// The name the time between lists goes under; `bench_parse.py` tells it
 /// apart from the work by this start.
 const GAP_TAG: &str = "between lists";
 
@@ -227,6 +227,32 @@ pub(crate) fn mark(
 #[inline(always)]
 pub(crate) fn own(list: &gpu_host::HostList, label: &'static str) {
     mark(list, label.as_ptr() as u64, || Cow::Borrowed(label));
+}
+
+/// Marks a layer-internal GPU work zone on an arbitrary open command list and
+/// its dedicated `ListZones` (used by host-side async-compute RT lists).
+#[inline(always)]
+pub(crate) fn own_on(
+    cmd: &d3d12::ID3D12GraphicsCommandList,
+    zones: &ListZones,
+    label: &'static str,
+) {
+    if !profiling_active() {
+        return;
+    }
+    let key = (label.as_ptr() as u64) | 1;
+    if zones.last_key.load(Ordering::Relaxed) != key {
+        record_mark_on(cmd, zones, key, None, Cow::Borrowed(label));
+    }
+}
+
+/// Closes and resolves timestamps on an arbitrary open command list and its
+/// dedicated `ListZones`.
+pub(crate) fn close_on(cmd: &d3d12::ID3D12GraphicsCommandList, zones: &ListZones) {
+    if !profiling_active() {
+        return;
+    }
+    resolve_on(cmd, zones);
 }
 
 fn record_mark_on(
@@ -628,6 +654,38 @@ fn tracy_row_for(queue: usize) -> Option<&'static pegasus_tracy::CardRow> {
     Some(&entry.tracy_row)
 }
 
+/// Captures a timestamp metadata stamp directly from `queue` (for dedicated
+/// host-side async-compute queues outside `Host::queues`).
+pub(crate) fn stamp_for_queue(queue: &d3d12::ID3D12CommandQueue) -> SubmitStamp {
+    if !card_times_enabled() {
+        return SubmitStamp::BLANK;
+    }
+    let seq = NEXT_SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut gpu_ticks = 0u64;
+    let mut cpu_ticks = 0u64;
+    // SAFETY: valid D3D12 command queue; out pointers are stack locals.
+    let queue_clock =
+        if unsafe { queue.GetClockCalibration(&mut gpu_ticks, &mut cpu_ticks) }.is_ok() {
+            gpu_ticks
+        } else {
+            0
+        };
+    SubmitStamp {
+        seq,
+        queue_clock,
+        wait_mask: 0,
+    }
+}
+
+/// Processes resolved GPU timestamps from a completed host-side async-compute
+/// command list into the compute queue's `PEGASUS_CARD_TIMES` / Tracy telemetry.
+pub(crate) fn land_compute_zones(zones: &ListZones, stamp: SubmitStamp) {
+    if !profiling_active() {
+        return;
+    }
+    consume_landed_zones(crate::queues::COMPUTE, zones, stamp);
+}
+
 /// Processes resolved GPU timestamps for `list` after its flight completes on `queue`.
 pub(crate) fn landed(queue: usize, list: &gpu_host::HostList, stamp: SubmitStamp) {
     if !profiling_active() {
@@ -994,7 +1052,7 @@ pub(crate) fn emit_card_times_report() {
     let top_zones: Vec<String> = ranked_zones
         .iter()
         .take(40)
-        // "<name> <ms> (<stretches>, <longest ms>)": the benchmark log parser reads each part so.
+        // "<name> <ms> (<stretches>, <longest ms>)": bench_parse.py reads each part so.
         .map(|(ms, cnt, peak, lbl)| format!("{lbl} {ms:.3} ({cnt:.1}, {peak:.3})"))
         .collect();
 
@@ -1032,7 +1090,7 @@ pub(crate) fn emit_card_times_report() {
     }
 }
 
-/// The card's time line. Parsed by the benchmark log parser: the
+/// The card's time line. Parsed by `tools/bench_gate/bench_parse.py`: the
 /// fixed words around the queue sums, "the heaviest as ms a frame ...: " and
 /// "; the draws of all pipelines" must stay, and each heaviest part reads
 /// "<name> <ms> (<stretches>, <longest ms>)".

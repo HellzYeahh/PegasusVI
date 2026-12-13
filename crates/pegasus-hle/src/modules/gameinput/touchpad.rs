@@ -1,4 +1,4 @@
-//! Capacitive touchpad decoder and gesture state machine for Sony
+//! Clean-room capacitive touchpad decoder and gesture state machine for Sony
 //! DualSense, DualSense Edge, and DualShock 4 HID input reports.
 //!
 //! Supported report payloads (12-bit X/Y packed 4-byte contact descriptors):

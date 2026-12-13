@@ -171,6 +171,14 @@ impl Shadow {
         let _profiled = pegasus_tracy::zone_fine!("mirror: shader writes declared");
         let bytes = self.left(address).min(len);
         let (from, count) = (address as usize, bytes as usize);
+        if crate::pegasus_async::is_active() && count > 0 {
+            use windows::core::Interface;
+            list.note_gpu_write(
+                self.buffer.as_raw() as usize,
+                from,
+                from.saturating_add(count),
+            );
+        }
         if self.mirrored() {
             list.defer_gpu_write(self, from, count);
             return;

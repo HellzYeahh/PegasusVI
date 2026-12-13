@@ -2355,7 +2355,7 @@ mod tests {
 
     #[test]
     fn randomized_descriptions_match_independent_addressing() {
-        let mut rng = SplitMix64(0x0123_4567_ABCD_EF12);
+        let mut rng = SplitMix64(0x5090_7800_ABCD_EF12);
         let mut valid_tested = 0usize;
 
         for _ in 0..500 {

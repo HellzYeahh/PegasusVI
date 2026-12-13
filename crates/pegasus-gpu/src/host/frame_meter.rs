@@ -4,7 +4,7 @@
 //! The counters read here belong to the rest of the layer. Most are taken (swapped to 0) by the
 //! line that reports them, so the order of the reads below is the order of the lines.
 //!
-//! The benchmark log parser reads two of these lines: the frame line (under the
+//! `tools/bench_gate/bench_parse.py` reads two of these lines: the frame line (under the
 //! target `pegasus_gpu::host`, from "fps," to "indirect") and the start of the line of times
 //! between presents. Their wording stays as that script expects.
 
@@ -423,6 +423,7 @@ impl Meter {
             dropped,
         );
         hostmem::per_second();
+        crate::resident::per_second_report();
         crate::heapfeed::line(frame_count);
         copy_line(frame_count);
         say_presents_ahead();
@@ -461,6 +462,7 @@ impl Meter {
         if self.reported_at.elapsed() < Duration::from_secs(5) {
             return;
         }
+        let report_frames = (self.present_gaps.len() as f64).max(frame_count);
         self.reported_at = Instant::now();
         self.report_present_spread();
         reflex::line();
@@ -532,7 +534,7 @@ impl Meter {
             crate::resource::TWINS[1].load(Ordering::Relaxed),
             crate::resource::PLANES[1].load(Ordering::Relaxed),
         );
-        // The benchmark log parser reads this line, after the target, word for word up to "indirect".
+        // `bench_parse.py` reads this line, after the target, word for word up to "indirect".
         let (fps, frame_ms, draws) = (second.fps, second.ms_per_frame, second.draws_per_frame);
         tracing::info!(
             target: "pegasus_gpu::host",
@@ -542,8 +544,10 @@ impl Meter {
              without a host pipeline ({being_made} being made), {indirect:.0} indirect executions",
             being_made = crate::pipeline::making(),
         );
-        crate::queues::hw_compute_line(frame_count);
+        crate::queues::hw_compute_line(report_frames);
         crate::agility12::report_line(frame_count);
+        crate::pegasus_coalesce::report_line(report_frames);
+        crate::pegasus_async::report_line(report_frames);
         cardzones::report();
         shadow::log_memory_line();
         hooks::every_report_line();

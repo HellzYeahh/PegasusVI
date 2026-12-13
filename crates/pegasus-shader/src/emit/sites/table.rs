@@ -1,6 +1,6 @@
 // @pegasus-shader-data
 //
-// Static catalog of the title's wave32 inline BVH traversal sites lowered to host
+// Static catalog of GTA VI wave32 inline BVH traversal sites lowered to host
 // DXIL RayQuery instructions by `emit::sites`. Excluded from the global
 // `pegasus_shader::sources()` fingerprint; per-shader invalidation is hashed
 // structurally by `emit::sites::feed`.

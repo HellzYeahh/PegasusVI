@@ -128,7 +128,7 @@ pub(crate) extern "system" fn set_interval(
     } else {
         Duration::from_micros(u64::from(length_us))
     };
-    // The benchmark log parser finds this line by its message and
+    // `tools/bench_gate/bench_parse.py` finds this line by its message and
     // reads `interval=` (the Debug form of the duration, as `16.666ms`).
     tracing::info!(interval = ?cadence, "frame interval: asked by the title");
     let highest_tick = LAST_EVENT_TICK
@@ -257,7 +257,7 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
-    /// The benchmark log parser finds the interval line by its
+    /// `tools/bench_gate/bench_parse.py` finds the interval line by its
     /// message and reads `interval=`.
     #[test]
     fn interval_line_keeps_the_bench_wording() {

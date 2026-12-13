@@ -24,25 +24,88 @@ fn seize<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl HostList {
     /// Ends the recording: the pieces that must come last are recorded in
     /// this order (the query ends, the card budget's notes, the fills held
-    /// for the close, the own textures' return to rest, the profiler's
-    /// zones, the PIX events left open, the timing queries), then the list
-    /// is closed. A list that does not close holds an invalid command,
-    /// which ends the run.
+    /// for the close, the own textures' return to rest, the PIX events left
+    /// open), then either defers `ID3D12GraphicsCommandList::Close` for
+    /// submit-time barrier coalescing or finishes closing immediately.
     pub(crate) fn close(&self) {
+        self.close_impl(true);
+    }
+
+    /// Closes this host command list immediately without deferring
+    /// `ID3D12GraphicsCommandList::Close` (used for split parts at value
+    /// waits/writes).
+    pub(crate) fn close_immediate(&self) {
+        self.close_impl(false);
+    }
+
+    fn close_impl(&self, allow_defer: bool) {
+        self.async_rt.close_if_open();
         crate::query::close(self);
         self.budget_back_at_close();
         // `crate::fillclose`: run on the closing thread, with the list's
         // recorded work locked while they run.
         self.deferred().at_close.run(true);
         self.return_own_textures();
-        crate::cardzones::close(self);
         let unbalanced = self.open_events.swap(0, Ordering::Relaxed);
         for _ in 0..unbalanced {
             // SAFETY: the list is open; each call ends one event it began.
             unsafe { self.list.EndEvent() };
         }
+        let pure_barrier = allow_defer
+            && self.for_title
+            && crate::perf_flags::opt_coalesce_lists()
+            && !crate::pix::capturing()
+            && self.is_pure_barrier_only();
+        if pure_barrier {
+            // Keep shadow-captured pending barriers for submit-time fusion, while closing
+            // this command list immediately so its thread allocator is freed at once.
+            self.finish_close();
+            return;
+        }
+        // Not pure-barrier: drop any shadow-captured barrier copy.
+        self.coalesce.drop_pending();
+        let defer = allow_defer
+            && self.for_title
+            && crate::perf_flags::opt_coalesce_lists()
+            && !crate::pix::capturing()
+            && !self.closes_at_write()
+            && !self.is_gpu_empty();
+        if defer && !self.coalesce.is_host_closed() {
+            self.coalesce.set_deferred_close(true);
+            return;
+        }
+        self.finish_close();
+    }
+
+    /// Finalizes `cardzones::close`, optional diagnostic timestamps, and
+    /// `ID3D12GraphicsCommandList::Close`. Idempotent across deferred-close,
+    /// submit, reset, and release paths.
+    pub(crate) fn finish_close(&self) {
+        self.coalesce.set_deferred_close(false);
+        if !self.coalesce.claim_close() {
+            return;
+        }
+        crate::cardzones::close(self);
         #[cfg(feature = "diagnostics")]
         self.stamps_end();
+        // SAFETY: the list is ours and open.
+        let closed = unsafe { self.list.Close() };
+        if let Err(why) = closed {
+            end_on_gpu_failure(format_args!(
+                "host command list failed to close ({why}): it holds an invalid command"
+            ));
+        }
+        self.side_closed(LIST_SLOT);
+    }
+
+    /// Discards `cardzones` and closes the underlying host command list if still open,
+    /// without recording closing timestamps (used for skipped, folded, or unsubmitted lists).
+    pub(crate) fn finish_close_discard(&self) {
+        self.coalesce.set_deferred_close(false);
+        crate::cardzones::discard(self);
+        if !self.coalesce.claim_close() {
+            return;
+        }
         // SAFETY: the list is ours and open.
         let closed = unsafe { self.list.Close() };
         if let Err(why) = closed {
@@ -62,6 +125,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         self._alive.used();
+        if !self.coalesce.is_host_closed() && !self.given_back() {
+            self.finish_close_discard();
+        }
         let stale =
             !crate::perf_flags::opt_list_reuse() || self.recorded_into.load(Ordering::Relaxed);
         if stale {
@@ -90,6 +156,9 @@ impl HostList {
     /// of the list and both its sides. Until the next opening there is
     /// nothing in it to run, as [`HostList::given_back`] reports.
     pub(crate) fn give_back(&self) {
+        if !self.coalesce.is_host_closed() && !self.given_back() {
+            self.finish_close_discard();
+        }
         self.forget_recording();
         let mut slots = seize(&self.leases);
         *slots = Default::default();
@@ -147,6 +216,7 @@ impl HostList {
         slots[side] = Some(fresh);
         if side == LIST_SLOT {
             self.recorded_into.store(true, Ordering::Relaxed);
+            self.coalesce.mark_opened();
         }
         Ok(())
     }
@@ -185,6 +255,8 @@ impl HostList {
         for flag in [&self.any_moved, &self.has_barrier, &self.recorded_into] {
             flag.store(false, Ordering::Relaxed);
         }
+        self.coalesce.clear_recording();
+        self.async_rt.clear();
         seize(&self.twins).clear();
         self.plane_pass_left.store(false, Ordering::Relaxed);
         seize(&self.pipelines).clear();
@@ -205,6 +277,14 @@ impl HostList {
         // Nothing reads the scratch memory any more (every submission has
         // run): the chunks go back for the next list that asks.
         give_chunks(std::mem::take(&mut scratch.chunks));
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if !self.coalesce.is_host_closed() && !self.given_back() {
+            self.finish_close_discard();
+        }
     }
 }
 

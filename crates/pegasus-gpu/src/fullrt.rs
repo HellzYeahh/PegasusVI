@@ -182,11 +182,10 @@ pub fn asked() -> bool {
 /// Title settings forced while the `dials` feature is active: a key of
 /// `pegasus_game::settings::SETTINGS` and its forced value.
 pub const DIALS: &[(&str, f64)] = &[
-    ("rt_directional_shadows", 3.0),
-    ("rt_local_shadows", 3.0),
-    ("rt_lod_light_shadows", 1.0),
+    ("rt_directional_shadows", 1.0),
+    ("rt_local_shadows", 1.0),
     ("rt_dynamic_shadows", 1.0),
-    ("reflection_quality", 3.0),
+    ("reflection_quality", 1.0),
     ("mirror_quality", 3.0),
     ("bvh_quality", 3.0),
 ];
@@ -341,7 +340,8 @@ mod tests {
                 .iter()
                 .any(|&(k, _)| k == "global_illumination_quality")
         );
-        assert_eq!(DIALS.len(), 7);
+        assert!(!DIALS.iter().any(|&(k, _)| k == "rt_lod_light_shadows"));
+        assert_eq!(DIALS.len(), 6);
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub(crate) use copies::{copy_to_block, uses};
 pub(crate) use draws::{dispatch_x_line, note_dispatch_x};
 pub(crate) use draws::{take_counts, take_indirect};
 pub(crate) use handoff::{Detached, detach, detach_parts, recycle, tables_done};
+pub(crate) use split::split_before_async_rt;
 pub(crate) use values::ValueWait;
 
 use markers::Scopes;
@@ -263,6 +264,17 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&HostList, &mut DrawState)) 
     crate::copystat::recorded(since);
 }
 
+/// Whether `this` is a non-null title command list owned by our layer.
+pub(super) fn is_our_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: any command list begins with its function table.
+    let functions = unsafe { this.cast::<*const ()>().read() };
+    let ours = [LIST_FUNCTIONS.0.as_ptr(), NEWER_LIST_FUNCTIONS.0.as_ptr()];
+    ours.contains(&functions.cast())
+}
+
 /// As [`with_state`], for the layer's own work that one of the title's
 /// hooked calls records in the middle of a list (`crate::rt`). `this` may be
 /// a command list that is not ours; then, or without a host list, `f` is not
@@ -271,13 +283,7 @@ pub(crate) fn with_recording<T>(
     this: This,
     f: impl FnOnce(&HostList, &mut DrawState) -> T,
 ) -> Option<T> {
-    if this.is_null() {
-        return None;
-    }
-    // SAFETY: any command list begins with its function table.
-    let functions = unsafe { this.cast::<*const ()>().read() };
-    let ours = [LIST_FUNCTIONS.0.as_ptr(), NEWER_LIST_FUNCTIONS.0.as_ptr()];
-    if !ours.contains(&functions.cast()) {
+    if !is_our_list(this) {
         return None;
     }
     // SAFETY: the table says it is one of ours.

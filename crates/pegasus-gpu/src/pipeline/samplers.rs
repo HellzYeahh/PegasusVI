@@ -10,9 +10,6 @@
 //! samplers on native Windows NVIDIA adapters. [`places`] encodes the resolved slot indices
 //! into each pipeline's blob cache key; any previously unseen sampler appends a process-local
 //! nonce and marks [`claim_own_run`] so the warm manifest never records an ephemeral key.
-//!
-//! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later) and its Wine variant.
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};

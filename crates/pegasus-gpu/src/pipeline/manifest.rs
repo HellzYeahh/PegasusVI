@@ -33,7 +33,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 37] = [
+const RUNTIME_ONLY_KNOBS: [&str; 45] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -60,6 +60,7 @@ const RUNTIME_ONLY_KNOBS: [&str; 37] = [
     "PERF_OVERLAY",
     "OVERLAY_STYLE",
     "DISPLAY_MODE",
+    "HIDDEN_WINDOW",
     "START_MENU",
     "INPUT_SCRIPT",
     "CONTROLS",
@@ -71,6 +72,13 @@ const RUNTIME_ONLY_KNOBS: [&str; 37] = [
     "CL12_ASYNC",
     "WIDE_DISPATCH_1D",
     "FAST_HEAP_TABLES",
+    "HIGH_VRAM_RESIDENT",
+    "DXCACHE_TRIM",
+    "PATCH_CLZERO",
+    "RAW_MOUSE_THREAD",
+    "AUDIO_RT",
+    "PSO_SEH_GUARD",
+    "LOW_VRAM_SURVIVAL",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -927,8 +935,8 @@ mod tests {
             ]
         );
 
-        let runtime_only =
-            "CAPTURE AUTO_A EXIT_AFTER_S PERF_OVERLAY OVERLAY_STYLE DISPLAY_MODE DATA_DIR";
+        let runtime_only = "CAPTURE AUTO_A EXIT_AFTER_S PERF_OVERLAY OVERLAY_STYLE DISPLAY_MODE HIDDEN_WINDOW DATA_DIR";
+        assert!(RUNTIME_ONLY_KNOBS.contains(&"HIDDEN_WINDOW"));
         for runtime in runtime_only
             .split(' ')
             .map(|tail| format!("PEGASUS_{tail}"))

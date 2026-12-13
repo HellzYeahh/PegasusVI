@@ -22,15 +22,75 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
 struct Heaps {
-    D3D12MA::Allocator* allocator;
+    D3D12MA::Allocator* allocator = nullptr;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
-    UINT64 block;
+    D3D12MA::Pool* pools[3] = { nullptr, nullptr, nullptr };
+    UINT64 block = 0;
+    std::mutex heaps_mutex;
+    std::unordered_map<ID3D12Heap*, UINT32> heap_refs;
+    // 0 = leave newly created heaps at WDDM default NORMAL; otherwise apply via SetResidencyPriority.
+    std::atomic<UINT32> desired_priority{0};
+};
+
+// Ref-counted COM wrapper attached as texture private data so every live D3D12MA heap is
+// tracked in `Heaps::heap_refs` for dynamic WDDM SetResidencyPriority updates.
+class TrackedPiece final : public IUnknown {
+    std::atomic<ULONG> refs_{1};
+    Heaps* owner_;
+    D3D12MA::Allocation* piece_;
+    ID3D12Heap* heap_;
+
+public:
+    TrackedPiece(Heaps* owner, D3D12MA::Allocation* piece, ID3D12Heap* heap)
+        : owner_(owner), piece_(piece), heap_(heap) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            AddRef();
+            *ppv = static_cast<IUnknown*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG prev = refs_.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1) {
+            ID3D12Heap* heap_to_release = nullptr;
+            if (heap_ && owner_) {
+                std::lock_guard<std::mutex> lock(owner_->heaps_mutex);
+                auto it = owner_->heap_refs.find(heap_);
+                if (it != owner_->heap_refs.end()) {
+                    if (it->second <= 1) {
+                        heap_to_release = it->first;
+                        owner_->heap_refs.erase(it);
+                    } else {
+                        --it->second;
+                    }
+                }
+            }
+            if (heap_to_release) heap_to_release->Release();
+            if (piece_) piece_->Release();
+            delete this;
+            return 0;
+        }
+        return prev - 1;
+    }
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -38,30 +98,33 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT pegasus_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT pegasus_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
+                                          UINT32 initial_priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-    Heaps made = {};
-    made.block = block;
-    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
+    Heaps* made = new Heaps();
+    made->block = block;
+    made->desired_priority.store(initial_priority, std::memory_order_relaxed);
+    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
-        hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
+        for (D3D12MA::Pool* pool : made->pools)
             if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
+        if (made->allocator) made->allocator->Release();
+        delete made;
         return hr;
     }
-    *heaps = new Heaps(made);
+    *heaps = made;
     return S_OK;
 }
 
@@ -122,10 +185,38 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         }
     }
     if (FAILED(hr)) return hr;
-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
-    // The texture holds the piece now; where it does not, this gives the piece back.
-    piece->Release();
+    ID3D12Heap* heap = piece->GetHeap();
+    hr = device->CreatePlacedResource(heap, piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    if (SUCCEEDED(hr)) {
+        bool newly_tracked = false;
+        if (heap) {
+            std::lock_guard<std::mutex> lock(heaps->heaps_mutex);
+            UINT32& count = heaps->heap_refs[heap];
+            if (count == 0) {
+                heap->AddRef();
+                newly_tracked = true;
+            }
+            ++count;
+        }
+        TrackedPiece* tracked = new TrackedPiece(heaps, piece, heap);
+        hr = (*texture)->SetPrivateDataInterface(PIECE, tracked);
+        // The texture holds `tracked` now; where it does not, this unwinds `heap_refs` and `piece`.
+        tracked->Release();
+        if (SUCCEEDED(hr) && newly_tracked && heap) {
+            const UINT32 desired = heaps->desired_priority.load(std::memory_order_relaxed);
+            if (desired != 0) {
+                ID3D12Device1* dev1 = nullptr;
+                if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dev1))) && dev1) {
+                    ID3D12Pageable* one = heap;
+                    D3D12_RESIDENCY_PRIORITY prio = static_cast<D3D12_RESIDENCY_PRIORITY>(desired);
+                    dev1->SetResidencyPriority(1, &one, &prio);
+                    dev1->Release();
+                }
+            }
+        }
+    } else {
+        piece->Release();
+    }
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
         *texture = nullptr;
@@ -182,4 +273,40 @@ extern "C" void pegasus_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* byte
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// Updates WDDM residency priority across all currently live D3D12MA texture heaps and sets the
+// policy for future heaps (`elevate_priority`: e.g. D3D12_RESIDENCY_PRIORITY_HIGH, or 0 to
+// restore WDDM NORMAL). Returns the number of live heaps updated.
+extern "C" UINT32 pegasus_d3d12ma_set_priority(Heaps* heaps, ID3D12Device* device, UINT32 priority,
+                                               UINT32 new_heap_priority) {
+    if (!heaps || !device) return 0;
+    heaps->desired_priority.store(new_heap_priority, std::memory_order_relaxed);
+    std::vector<ID3D12Pageable*> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(heaps->heaps_mutex);
+        snapshot.reserve(heaps->heap_refs.size());
+        for (const auto& kv : heaps->heap_refs) {
+            if (kv.first && kv.second > 0) {
+                kv.first->AddRef();
+                snapshot.push_back(kv.first);
+            }
+        }
+    }
+    if (snapshot.empty()) return 0;
+    UINT32 updated = 0;
+    ID3D12Device1* dev1 = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dev1))) && dev1) {
+        std::vector<D3D12_RESIDENCY_PRIORITY> prios(
+            snapshot.size(), static_cast<D3D12_RESIDENCY_PRIORITY>(priority));
+        if (SUCCEEDED(dev1->SetResidencyPriority(
+                static_cast<UINT>(snapshot.size()), snapshot.data(), prios.data()))) {
+            updated = static_cast<UINT32>(snapshot.size());
+        }
+        dev1->Release();
+    }
+    for (ID3D12Pageable* p : snapshot) {
+        p->Release();
+    }
+    return updated;
 }

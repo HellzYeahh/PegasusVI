@@ -14,7 +14,8 @@ mod retail;
 pub use crate::mip_catalog::DirectCallSite as CallSite;
 pub use gameplay::{
     AudioMixUnlockSpec as AudioMixUnlock, RainHeightSpec as RainHeightRange,
-    SettingsMgrSpec as SettingsManager, SpeechDiagSpec as Speech,
+    SettingsMgrSpec as SettingsManager, SharpenMirrorSpec as SharpenMirror,
+    SpeechDiagSpec as Speech,
 };
 pub use memory::{
     BufferPiecesCalls as PiecesCalls, BufferPiecesGlobals as PiecesGlobals,
@@ -213,5 +214,23 @@ mod tests {
         verify_detour_target(cat.sphere_cull.expect("sphere_cull"));
         verify_detour_target(cat.post_frame_token.expect("post_frame_token"));
         verify_detour_target(cat.view_pool_free.expect("view_pool_free"));
+
+        let mirror = cat
+            .settings
+            .expect("settings")
+            .sharpen_mirror
+            .expect("sharpen_mirror");
+        assert_eq!(mirror.verify_bytes.len(), 16);
+        // Leading instruction: `vmovss xmm0, dword ptr [rax + 0x2c8]`
+        assert_eq!(
+            u32::from_le_bytes(mirror.verify_bytes[4..8].try_into().unwrap()),
+            0x02C8
+        );
+        // Trailing instruction: `vmovss dword ptr [rip + rel32], xmm0` -> `global_rva`
+        let disp = i32::from_le_bytes(mirror.verify_bytes[12..16].try_into().unwrap()) as i64;
+        assert_eq!(
+            mirror.verify_rva as i64 + 16 + disp,
+            mirror.global_rva as i64
+        );
     }
 }

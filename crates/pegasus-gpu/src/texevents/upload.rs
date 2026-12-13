@@ -184,6 +184,13 @@ impl Outbox {
         });
     }
 
+    /// Releases `bytes` previously counted in `waiting_bytes`, e.g. when a
+    /// reader thread's in-flight detile is discarded after `drop_uploads_in`
+    /// already transitioned the upload from `InHand` to `ReleasedFirst`.
+    fn release_waiting_bytes(&mut self, bytes: u64) {
+        self.waiting_bytes = self.waiting_bytes.saturating_sub(bytes);
+    }
+
     /// Drops queued uploads of memory in `[start, end)`, which is being
     /// released: a running read is thrown away when it ends, none starts,
     /// and bytes already read stop counting against the limit.
@@ -404,6 +411,26 @@ impl ReadBy {
     }
 }
 
+/// Settles a finished read on `job` and gives back its read-ahead bytes if a
+/// concurrent release already moved `job` out of `InHand` (in which case
+/// `drop_uploads_in` saw `InHand`, not `Done`, and could not subtract `held`).
+fn complete_read(
+    job: &Deferred,
+    landed: Option<(ID3D12Resource, u64)>,
+    side: ReadBy,
+    total: u64,
+    release_waiting: impl FnOnce(u64),
+) -> bool {
+    let held = side.held_back(total);
+    if job.finish(Progress::Done { landed, held }) {
+        return true;
+    }
+    if held != 0 {
+        release_waiting(held);
+    }
+    false
+}
+
 /// Reads and detiles `job`'s bytes unless done, being done by the other
 /// reader (a drain then waits for it), or no longer wanted.
 fn read_into_upload(job: &Deferred, side: ReadBy) {
@@ -437,12 +464,17 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
         }
         return;
     }
+    let read_ahead_limit = if crate::resident::is_active() {
+        crate::resident::tex_read_ahead_limit(crate::host::available_physical_ram())
+    } else {
+        READ_AHEAD_LIMIT
+    };
     let plan = job.levels.plan(job.target.host_description());
     let memory = plan.and_then(|p| {
         let room = |book: &Outbox| {
             side == ReadBy::Submission
                 || book.waiting_bytes == 0
-                || book.waiting_bytes + p.total <= READ_AHEAD_LIMIT
+                || book.waiting_bytes + p.total <= read_ahead_limit
         };
         upload_then(p.total, room, |book, piece| {
             book.waiting_bytes += side.held_back(p.total);
@@ -474,9 +506,8 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
         },
     );
     let landed = laid_out.then_some((buffer, offset));
-    if !job.finish(Progress::Done {
-        landed,
-        held: side.held_back(plan.total),
+    if !complete_read(job, landed, side, plan.total, |bytes| {
+        with_queue(|book| book.release_waiting_bytes(bytes));
     }) {
         // Released while being read: the bytes may be anything.
         add(READ_DISCARDED, 1);
@@ -736,4 +767,136 @@ pub(crate) fn resting_shader_read() -> D3D12_RESOURCE_STATES {
 #[cfg(feature = "diagnostics")]
 pub(super) fn queue_size() -> (usize, f64) {
     with_queue(|book| (book.uploads.len(), book.waiting_bytes as f64 / 1e6))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texevents::shape::shape;
+
+    fn dummy_job(address: u64) -> Arc<Deferred> {
+        let mut resource = [0u32; 14];
+        resource[0] = 3; // Texture2D
+        resource[2] = 0x1_0000;
+        resource[4] = 64;
+        resource[6] = 64;
+        resource[7] = 1 | (1 << 16);
+        resource[8] = 28; // R8G8B8A8_UNORM
+        resource[9] = 1;
+        let levels = shape(&resource, 0, false).expect("valid 2D texture shape");
+        let target = RegistryTexture::unhosted(&levels);
+        Deferred::new(target, levels, address)
+    }
+
+    #[test]
+    fn concurrent_release_during_in_hand_returns_waiting_bytes_to_zero() {
+        let mut outbox = Outbox::default();
+        let chunk = 4u64 << 20;
+
+        // Repeat past READ_AHEAD_LIMIT (256 MiB) to prove zero drift.
+        for i in 0..80u64 {
+            let addr = 0x1000_0000 + i * 0x1_0000;
+            let job = dummy_job(addr);
+            outbox.enqueue(Arc::clone(&job), i);
+
+            // ReaderWorker claims the job and reserves read-ahead bytes.
+            *job.progress() = Progress::InHand;
+            outbox.waiting_bytes += ReadBy::ReaderWorker.held_back(chunk);
+            assert_eq!(outbox.waiting_bytes, chunk);
+
+            // Title releases the memory while detiling is in flight:
+            // `drop_uploads_in` sees `InHand` (not `Done`), so `waiting_bytes`
+            // still holds `chunk` until `complete_read` reconciles it.
+            outbox.drop_uploads_in(addr, addr + 0x1000);
+            assert!(matches!(*job.progress(), Progress::ReleasedFirst));
+            assert_eq!(outbox.waiting_bytes, chunk);
+
+            let kept = complete_read(&job, None, ReadBy::ReaderWorker, chunk, |bytes| {
+                outbox.release_waiting_bytes(bytes);
+            });
+            assert!(!kept);
+            assert_eq!(outbox.waiting_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_release_preserves_other_done_jobs_and_handles_sweep_and_submission() {
+        let mut outbox = Outbox::default();
+        let addr_done = 0x2000_0000;
+        let addr_in_hand = 0x2010_0000;
+        let addr_submit = 0x2020_0000;
+
+        let job_done = dummy_job(addr_done);
+        let job_in_hand = dummy_job(addr_in_hand);
+        let job_submit = dummy_job(addr_submit);
+        outbox.enqueue(Arc::clone(&job_done), 1);
+        outbox.enqueue(Arc::clone(&job_in_hand), 1);
+        outbox.enqueue(Arc::clone(&job_submit), 1);
+
+        // First job finishes normally as ReaderWorker (10 MiB held).
+        *job_done.progress() = Progress::InHand;
+        outbox.waiting_bytes += ReadBy::ReaderWorker.held_back(10 << 20);
+        assert!(complete_read(
+            &job_done,
+            None,
+            ReadBy::ReaderWorker,
+            10 << 20,
+            |bytes| outbox.release_waiting_bytes(bytes),
+        ));
+        assert_eq!(outbox.waiting_bytes, 10 << 20);
+
+        // Second job is InHand (6 MiB reserved), third is InHand by Submission (0 held).
+        *job_in_hand.progress() = Progress::InHand;
+        outbox.waiting_bytes += ReadBy::ReaderWorker.held_back(6 << 20);
+        *job_submit.progress() = Progress::InHand;
+        outbox.waiting_bytes += ReadBy::Submission.held_back(8 << 20);
+        assert_eq!(outbox.waiting_bytes, 16 << 20);
+
+        // Drop only the two InHand jobs.
+        outbox.drop_uploads_in(addr_in_hand, addr_submit + 0x1000);
+        // Submission discarding must NOT touch ReaderWorker's `waiting_bytes`.
+        assert!(!complete_read(
+            &job_submit,
+            None,
+            ReadBy::Submission,
+            8 << 20,
+            |bytes| outbox.release_waiting_bytes(bytes),
+        ));
+        assert_eq!(outbox.waiting_bytes, 16 << 20);
+
+        // ReaderWorker discarding releases exactly its 6 MiB, preserving job_done's 10 MiB.
+        assert!(!complete_read(
+            &job_in_hand,
+            None,
+            ReadBy::ReaderWorker,
+            6 << 20,
+            |bytes| outbox.release_waiting_bytes(bytes),
+        ));
+        assert_eq!(outbox.waiting_bytes, 10 << 20);
+
+        // Dropping job_done frees its 10 MiB; a repeated drop is a no-op.
+        outbox.drop_uploads_in(addr_done, addr_done + 0x1000);
+        assert_eq!(outbox.waiting_bytes, 0);
+        outbox.drop_uploads_in(addr_done, addr_done + 0x1000);
+        assert_eq!(outbox.waiting_bytes, 0);
+
+        // If `sweep` already zeroed `waiting_bytes` before a discarded reader finishes,
+        // `release_waiting_bytes` saturates cleanly at 0.
+        let addr_swept = 0x2030_0000;
+        let job_swept = dummy_job(addr_swept);
+        outbox.enqueue(Arc::clone(&job_swept), 2);
+        *job_swept.progress() = Progress::InHand;
+        outbox.waiting_bytes += ReadBy::ReaderWorker.held_back(12 << 20);
+        outbox.drop_uploads_in(addr_swept, addr_swept + 0x1000);
+        assert!(matches!(sweep(&mut outbox), Sweep::Taken(..)));
+        assert_eq!(outbox.waiting_bytes, 0);
+        assert!(!complete_read(
+            &job_swept,
+            None,
+            ReadBy::ReaderWorker,
+            12 << 20,
+            |bytes| outbox.release_waiting_bytes(bytes),
+        ));
+        assert_eq!(outbox.waiting_bytes, 0);
+    }
 }

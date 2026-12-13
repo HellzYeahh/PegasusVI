@@ -1,4 +1,4 @@
-//! PegasusVI Command-List Recording & Descriptor Fast-Path Helpers.
+//! Clean-room PegasusVI Command-List Recording & Descriptor Fast-Path Helpers.
 //!
 //! Pure, zero-allocation, multi-hardware-portable primitives engineered to cut
 //! hot CPU overhead across all 8 parallel RAGE recording workers (`draw::State`
@@ -48,7 +48,7 @@ impl LastListViewCache {
 /// Branchless 32-byte console descriptor record equality (`[u32; 8]`).
 ///
 /// Reduces 8 separate 32-bit comparisons into 4 64-bit XOR-OR reductions
-/// (auto-vectorizing cleanly to 256-bit `vpcmpeqq`/`vptest` on AVX2 and
+/// (auto-vectorizing cleanly to 256-bit `vpcmpeqq`/`vptest` on AVX2/Zen 4 and
 /// 4× GPR `xor`/`or` on baseline x86-64).
 #[inline(always)]
 pub(crate) fn eq_record32(a: &[u32; 8], b: &[u32; 8]) -> bool {

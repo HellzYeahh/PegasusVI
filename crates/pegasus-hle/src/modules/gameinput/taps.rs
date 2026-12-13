@@ -1,5 +1,5 @@
 //! Keeps a sampled digital KB/M tap visible to one current-reading request
-//! for this pad. With an 8 ms poll, a short press and release can both
+//! for this pad. With a 4 ms poll, a short press and release can both
 //! precede the next title frame. Never replays taps on a later device or
 //! after a long stall; analog stick motion follows its own rules.
 

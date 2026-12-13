@@ -27,6 +27,8 @@ pub(crate) struct UploadPiece {
     pub(crate) offset: u64,
     pub(crate) cpu_ptr: *mut u8,
     pub(crate) arena_index: Option<usize>,
+    /// True when backed by ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` (strictly write-only + WC fence).
+    pub(crate) is_bar: bool,
 }
 
 /// Zero-COM-overhead arena slice: avoids per-cut `AddRef`/`Release` under a hot
@@ -36,6 +38,8 @@ pub(crate) struct RawPiece {
     pub(crate) offset: u64,
     pub(crate) cpu_ptr: *mut u8,
     pub(crate) arena_index: Option<usize>,
+    /// True when backed by ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` (strictly write-only + WC fence).
+    pub(crate) is_bar: bool,
 }
 
 /// Pure GPU-fence-gated lifecycle ledger for a single staging arena.
@@ -68,12 +72,12 @@ impl ArenaFenceState {
     }
 
     #[inline]
-    fn check_expired(&mut self, completed_fence: u64, now_ms: u64) -> bool {
+    fn check_expired(&mut self, completed_fence: u64, now_ms: u64, idle_ms: u64) -> bool {
         if !self.can_recycle(completed_fence) {
             return false;
         }
         let first_idle = *self.idle_since_ms.get_or_insert(now_ms);
-        now_ms.saturating_sub(first_idle) >= SPARE_IDLE_MS
+        now_ms.saturating_sub(first_idle) >= idle_ms
     }
 }
 
@@ -81,6 +85,7 @@ struct ArenaSlot {
     upload: ID3D12Resource,
     mapped_base: *mut u8,
     used: u64,
+    is_bar: bool,
     fence_state: ArenaFenceState,
 }
 
@@ -90,6 +95,7 @@ impl ArenaSlot {
             upload: made.upload,
             mapped_base: made.mapped_base,
             used: 0,
+            is_bar: made.is_bar,
             fence_state: ArenaFenceState::default(),
         }
     }
@@ -198,11 +204,13 @@ impl Staging {
     /// Takes `aligned` bytes from arena `slot_idx` (which must be live).
     fn take_from(&mut self, slot_idx: usize, aligned: u64) -> Landed {
         let arena = self.arenas[slot_idx].as_mut().expect("live active slot");
+        let is_bar = arena.is_bar;
         let (offset, data) = arena.bump(aligned);
         Landed::Arena {
             slot_idx,
             offset,
             data,
+            is_bar,
         }
     }
 
@@ -220,6 +228,7 @@ impl Staging {
             (true, true) => Ok(Landed::Alone {
                 buffer: made.upload,
                 data: made.mapped_base,
+                is_bar: made.is_bar,
             }),
             (true, false) => {
                 let aligned = byte_len.max(1).next_multiple_of(SLICE_ALIGN);
@@ -241,17 +250,24 @@ impl Staging {
                 slot_idx,
                 offset,
                 data,
+                is_bar,
             } => UploadPiece {
                 buffer: self.upload_of(slot_idx),
                 offset,
                 cpu_ptr: data,
                 arena_index: Some(slot_idx),
+                is_bar,
             },
-            Landed::Alone { buffer, data } => UploadPiece {
+            Landed::Alone {
+                buffer,
+                data,
+                is_bar,
+            } => UploadPiece {
                 buffer,
                 offset: 0,
                 cpu_ptr: data,
                 arena_index: None,
+                is_bar,
             },
         }
     }
@@ -262,17 +278,24 @@ impl Staging {
                 slot_idx,
                 offset,
                 data,
+                is_bar,
             } => RawPiece {
                 own_buffer: None,
                 offset,
                 cpu_ptr: data,
                 arena_index: Some(slot_idx),
+                is_bar,
             },
-            Landed::Alone { buffer, data } => RawPiece {
+            Landed::Alone {
+                buffer,
+                data,
+                is_bar,
+            } => RawPiece {
                 own_buffer: Some(buffer),
                 offset: 0,
                 cpu_ptr: data,
                 arena_index: None,
+                is_bar,
             },
         }
     }
@@ -362,9 +385,16 @@ impl Staging {
         slot.fence_state.note_submitted(piece_count, submit_fence);
     }
 
-    /// Releases idle non-active arenas whose GPU fence completed at least `SPARE_IDLE_MS` ago.
+    /// Releases idle non-active arenas whose GPU fence completed at least the active idle timeout ago.
     /// Caller drops the returned `ID3D12Resource` handles outside the staging lock.
     pub(crate) fn trim(&mut self, completed_fence: u64, now_ms: u64) -> Vec<ID3D12Resource> {
+        let idle_ms = if crate::resident::is_active() {
+            crate::resident::staging_spare_idle_ms()
+        } else if crate::low_vram::is_active() {
+            crate::low_vram::staging_spare_idle_ms()
+        } else {
+            SPARE_IDLE_MS
+        };
         let mut evicted = Vec::new();
         let active = self.active_slot;
         let idle = self
@@ -373,9 +403,11 @@ impl Staging {
             .enumerate()
             .filter(|&(idx, _)| Some(idx) != active);
         for (_, entry) in idle {
-            let gone = entry
-                .as_mut()
-                .is_some_and(|arena| arena.fence_state.check_expired(completed_fence, now_ms));
+            let gone = entry.as_mut().is_some_and(|arena| {
+                arena
+                    .fence_state
+                    .check_expired(completed_fence, now_ms, idle_ms)
+            });
             if let Some(arena) = entry.take_if(|_| gone) {
                 evicted.push(arena.upload);
             }
@@ -401,8 +433,20 @@ impl ArenaAsk {
         } else {
             ARENA_CAPACITY
         };
-        let (upload, mapped_base) =
-            h.upload_buffer(crate::hostmem::HostPool::Upload, alloc_bytes)?;
+        let (upload, mapped_base, is_bar) = if crate::resident::use_bar_upload(alloc_bytes) {
+            if let Some((buf, ptr)) =
+                h.card_mapped_buffer(crate::hostmem::HostPool::Upload, alloc_bytes)
+            {
+                crate::resident::note_bar_upload(alloc_bytes);
+                (buf, ptr, true)
+            } else {
+                let (buf, ptr) = h.upload_buffer(crate::hostmem::HostPool::Upload, alloc_bytes)?;
+                (buf, ptr, false)
+            }
+        } else {
+            let (buf, ptr) = h.upload_buffer(crate::hostmem::HostPool::Upload, alloc_bytes)?;
+            (buf, ptr, false)
+        };
         if !self.standalone {
             let label = self.debug_label;
             crate::host::name(&upload, || label.to_owned());
@@ -413,6 +457,7 @@ impl ArenaAsk {
             mapped_base,
             standalone: self.standalone,
             capacity: alloc_bytes,
+            is_bar,
         })
     }
 }
@@ -423,10 +468,12 @@ enum Landed {
         slot_idx: usize,
         offset: u64,
         data: *mut u8,
+        is_bar: bool,
     },
     Alone {
         buffer: ID3D12Resource,
         data: *mut u8,
+        is_bar: bool,
     },
 }
 
@@ -436,6 +483,7 @@ pub(crate) struct MadeUpload {
     mapped_base: *mut u8,
     standalone: bool,
     capacity: u64,
+    is_bar: bool,
 }
 
 #[cfg(test)]
@@ -448,7 +496,7 @@ mod tests {
         st.note_cut();
         st.note_cut();
         assert!(!st.can_recycle(100));
-        assert!(!st.check_expired(100, 0));
+        assert!(!st.check_expired(100, 0, SPARE_IDLE_MS));
 
         // Submitting only 1 of 2 cuts leaves the arena non-recyclable.
         st.note_submitted(1, 25);
@@ -460,10 +508,10 @@ mod tests {
         assert!(st.can_recycle(30));
 
         // Idle expiration starts only after fence 30 has completed.
-        assert!(!st.check_expired(29, 10_000));
-        assert!(!st.check_expired(30, 10_000));
-        assert!(!st.check_expired(30, 10_000 + SPARE_IDLE_MS - 1));
-        assert!(st.check_expired(30, 10_000 + SPARE_IDLE_MS));
+        assert!(!st.check_expired(29, 10_000, SPARE_IDLE_MS));
+        assert!(!st.check_expired(30, 10_000, SPARE_IDLE_MS));
+        assert!(!st.check_expired(30, 10_000 + SPARE_IDLE_MS - 1, SPARE_IDLE_MS));
+        assert!(st.check_expired(30, 10_000 + SPARE_IDLE_MS, SPARE_IDLE_MS));
 
         // A new cut clears the idle timer.
         st.note_cut();
@@ -480,15 +528,15 @@ mod tests {
             retired_fence: 12,
             idle_since_ms: None,
         };
-        assert!(!ledger.check_expired(12, 0));
-        assert!(!ledger.check_expired(12, SPARE_IDLE_MS));
+        assert!(!ledger.check_expired(12, 0, SPARE_IDLE_MS));
+        assert!(!ledger.check_expired(12, SPARE_IDLE_MS, SPARE_IDLE_MS));
         ledger.pending_cuts = 0;
         ledger.retired_fence = 14;
-        assert!(!ledger.check_expired(13, 2 * SPARE_IDLE_MS));
+        assert!(!ledger.check_expired(13, 2 * SPARE_IDLE_MS, SPARE_IDLE_MS));
         let quiet_from = 3 * SPARE_IDLE_MS;
-        assert!(!ledger.check_expired(14, quiet_from));
-        assert!(!ledger.check_expired(14, quiet_from + SPARE_IDLE_MS - 1));
-        assert!(ledger.check_expired(14, quiet_from + SPARE_IDLE_MS));
+        assert!(!ledger.check_expired(14, quiet_from, SPARE_IDLE_MS));
+        assert!(!ledger.check_expired(14, quiet_from + SPARE_IDLE_MS - 1, SPARE_IDLE_MS));
+        assert!(ledger.check_expired(14, quiet_from + SPARE_IDLE_MS, SPARE_IDLE_MS));
     }
 
     /// A trimmed arena leaves its index empty, so pieces still queued keep

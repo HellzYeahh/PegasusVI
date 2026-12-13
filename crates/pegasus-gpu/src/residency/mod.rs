@@ -112,6 +112,41 @@ pub(crate) const fn for_texture_flags(resource_flags: u32) -> Option<Rank> {
     }
 }
 
+/// Pure tier classifier for committed textures across normal, High-VRAM Resident, and
+/// 8 GB VRAM Survival modes.
+///
+/// - Normal: RT/DSV (`0x1 | 0x2`) -> `Critical`, UAV (`0x4`) -> `Elevated`, read-only -> `None` (`NORMAL`).
+/// - Low-VRAM Survival (`< 10 GiB`): promotes RT/DSV AND UAV G-buffer/shadow/RT targets
+///   (`0x1 | 0x2 | 0x4`) to `Critical` (`D3D12_RESIDENCY_PRIORITY_HIGH`), leaving read-only
+///   streamed textures at WDDM `NORMAL` so cold assets evict before frame targets.
+/// - High-VRAM Resident (`>= 20 GiB`): elevates read-only textures to `Critical` while VRAM
+///   pressure allows.
+#[inline]
+pub(crate) const fn for_committed_texture_with_modes(
+    resource_flags: u32,
+    resident_elevated: bool,
+    low_vram_active: bool,
+) -> Option<Rank> {
+    if low_vram_active && (resource_flags & (0x1 | 0x2 | 0x4)) != 0 {
+        return Some(Rank::Critical);
+    }
+    match for_texture_flags(resource_flags) {
+        Some(rank) => Some(rank),
+        None if resident_elevated => Some(Rank::Critical),
+        None => None,
+    }
+}
+
+/// Effective tier for a newly created committed texture.
+#[inline]
+pub(crate) fn for_committed_texture(resource_flags: u32) -> Option<Rank> {
+    for_committed_texture_with_modes(
+        resource_flags,
+        crate::resident::should_elevate_priority(),
+        crate::low_vram::is_active(),
+    )
+}
+
 /// Gives a **committed** resource the tier `tier`. A placed resource takes
 /// its heap's ([`set_heap`]).
 pub(crate) fn set_resource(

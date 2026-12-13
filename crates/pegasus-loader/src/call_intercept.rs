@@ -5,10 +5,6 @@
 //! with a mutable pointer to [`Regs`], restores machine state identically, and
 //! resumes execution at the hooked target (optionally replacing [`Regs::ret`]
 //! with an [`after_stub`] to observe the function's return value).
-//!
-//! Small hooks in the title's code: a `call rel32` redirected to a thunk
-//! (call-site redirect), or a function entry turned into a jump to one
-//! (entry hook), adapted from GPL-3.0 open-source community work (see NOTICE).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

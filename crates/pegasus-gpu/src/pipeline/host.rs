@@ -821,9 +821,12 @@ impl Made<'_> {
                 "compiling compute pipeline {hash}"
             ));
             let device = &self.host.device;
+            let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
             blobs::pipeline(&key, "compute", |blob| {
-                // SAFETY: the description and the blob are alive for the call.
-                unsafe { device.CreateComputePipelineState(&*desc.holding(blob)) }
+                super::seh_guard::create_pso_guarded(&key, "compute", seh_on, || {
+                    // SAFETY: the description and the blob are alive for the call.
+                    unsafe { device.CreateComputePipelineState(&*desc.holding(blob)) }
+                })
             })
         };
         match outcome {
@@ -859,7 +862,8 @@ impl Made<'_> {
                 sample_mask,
                 depth_bounds,
             );
-            subobjects.make(&self.host.device, &key, "mesh")
+            let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
+            subobjects.make(&self.host.device, &key, "mesh", seh_on)
         };
         match outcome {
             Ok(pso) => Some(HostPipeline {
@@ -928,15 +932,18 @@ impl Made<'_> {
             }
         };
         let device = &self.host.device;
+        let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
         let attempt = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 // Only a stream can turn the bounds test on.
                 return stream::depth_bounds(&self.root, desc, g.depth1())
-                    .make(device, name, "graphics");
+                    .make(device, name, "graphics", seh_on);
             }
             blobs::pipeline(name, "graphics", |blob| {
-                // SAFETY: the description and the blob are alive for the call.
-                unsafe { device.CreateGraphicsPipelineState(&*desc.holding(blob)) }
+                super::seh_guard::create_pso_guarded(name, "graphics", seh_on, || {
+                    // SAFETY: the description and the blob are alive for the call.
+                    unsafe { device.CreateGraphicsPipelineState(&*desc.holding(blob)) }
+                })
             })
         };
         self.creating();

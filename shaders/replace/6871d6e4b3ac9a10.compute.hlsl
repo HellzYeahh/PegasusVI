@@ -44,7 +44,7 @@
 //
 // The LDS words. On the console thread (0, 0), when it is a lane of the copy, writes LDS dword 0 = 0 and dword 1
 // = 0xffffffff (0x1c0-0x1cc; 0x58b8-0x58c4 in the second copy) before the copy's max and min (0x3c0, 0x414; read
-// at 0x4b4). When it is not, nothing writes them; the translator's by_hash (larp-shader emit/by_hash/code.rs)
+// at 0x4b4). When it is not, nothing writes them; the translator's by_hash (pegasus-shader emit/by_hash/code.rs)
 // has every lane of the copy write them. Here thread (0, 0) of the group writes both identities before every copy
 // that runs, whichever copy it belongs to, then a barrier, the copy's lanes' atomics, a barrier: a group whose
 // thread 0 is dry and other lanes water gets the least and greatest of the copy's own lanes, by_hash's values.

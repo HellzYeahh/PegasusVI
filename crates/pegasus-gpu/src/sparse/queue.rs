@@ -77,8 +77,13 @@ fn gather(now: u64) -> Work {
         });
         counts::of(buffer.kind).chunk_mapped();
     }
+    let idle_us = if crate::resident::is_active() {
+        crate::resident::sparse_idle_us()
+    } else {
+        IDLE_US
+    };
     while let Some(&(since, id, index)) = registry.went_idle.front() {
-        if since + IDLE_US > now {
+        if since + idle_us > now {
             break;
         }
         registry.went_idle.pop_front();

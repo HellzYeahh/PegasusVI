@@ -1,4 +1,4 @@
-//! 2048-point real-to-complex and complex-to-real FFT engine built
+//! Clean-room 2048-point real-to-complex and complex-to-real FFT engine built
 //! on a 1024-point radix-4 decimation-in-time (DIT) complex kernel over
 //! 64-byte-aligned split real/imaginary planes.
 //!

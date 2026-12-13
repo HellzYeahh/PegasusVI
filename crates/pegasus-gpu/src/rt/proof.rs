@@ -9,7 +9,7 @@
 //!
 //! - the digests recorded in [`SMALL_DIGESTS`] and [`LARGEST_DIGESTS`], always;
 //! - with `PEGASUS_RT_REFERENCE_DIR` naming a folder that holds the earlier sources (one
-//!   `<pass>.hlsl` each, the earlier version of these shader sources; they are not kept in the repository),
+//!   `<pass>.hlsl` each, as they were at commit 9ee1fd8; they are not kept in the repository),
 //!   each case also runs on the earlier source and the two outputs are compared byte for byte.
 //!
 //! The card tests are ignored by default like the crate's other hardware tests:
@@ -40,8 +40,8 @@ const EARLIER_SOURCES: [(&str, usize, u64); 5] = [
 ];
 
 /// Digest of every output byte of every case of [`passes_keep_their_results_on_the_card`], per
-/// pass. Recorded from the earlier version of these shader sources on a D3D12 card.
-/// Float results may differ between vendors' cards: on another vendor's
+/// pass. Recorded from the earlier sources (commit 9ee1fd8) on the card of the machine the
+/// rewrite was made on. Float results may differ between vendors' cards: on another vendor's
 /// card these need not hold, and the side-by-side mode (`PEGASUS_RT_REFERENCE_DIR`) is the check
 /// to use.
 const SMALL_DIGESTS: [(&str, u64); 5] = [
@@ -89,7 +89,7 @@ fn earlier_source(name: &str) -> Option<String> {
     assert_eq!(
         (text.len(), fingerprint(&text)),
         (len, hash),
-        "{name}: {shown} is not the earlier source"
+        "{name}: {shown} is not the source at 9ee1fd8"
     );
     Some(text)
 }

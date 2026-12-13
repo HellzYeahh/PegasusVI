@@ -137,7 +137,15 @@ fn unbook(total: &AtomicU64, bytes: u64) {
 /// compare, the PC's free memory is above its floor, the layer's card
 /// budget has room and [`CARD_MOST`] is not passed.
 pub(super) fn card_for(size: u64) -> Option<ID3D12Resource> {
-    if !(CARD_LEAST..CARD_TOO_BIG).contains(&size) {
+    let (card_least, card_most) = if crate::resident::is_active() {
+        (
+            crate::resident::shadow_card_least(),
+            crate::resident::shadow_card_most(),
+        )
+    } else {
+        (CARD_LEAST, CARD_MOST)
+    };
+    if !(card_least..CARD_TOO_BIG).contains(&size) {
         return None;
     }
     let maker = host()?;
@@ -145,7 +153,7 @@ pub(super) fn card_for(size: u64) -> Option<ID3D12Resource> {
     // the uploads that give memory back never wait on that floor.
     let allowed =
         maker.card_ready() && crate::host::host_memory_ok() && crate::cardmem::may_place(size);
-    if !allowed || !book_within(&CARD_BYTES[0], size, CARD_MOST) {
+    if !allowed || !book_within(&CARD_BYTES[0], size, card_most) {
         return None;
     }
     let side = maker.uav_buffer(HostPool::Copies, size);
@@ -159,8 +167,12 @@ pub(super) fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// bytes, when the window may be mapped ([`WINDOW_MAPPED_MOST`]).
 pub(super) fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let maker = host()?;
-    let booked =
-        crate::cardmem::may_place(size) && book_within(&MAPPED[0], size, WINDOW_MAPPED_MOST);
+    let window_most = if crate::resident::is_active() {
+        crate::resident::shadow_window_mapped_most()
+    } else {
+        WINDOW_MAPPED_MOST
+    };
+    let booked = crate::cardmem::may_place(size) && book_within(&MAPPED[0], size, window_most);
     if !booked {
         tally(&MAPPED[2], 1);
         return None;

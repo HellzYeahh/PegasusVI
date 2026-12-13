@@ -5,7 +5,7 @@
 //! diagnostics hit-record hook) and translates console writeback, frame-heap
 //! flip, transient-page kick/release, material CB/table updates, record-pool
 //! rebuilds, drawpacket builds, and view-finish instance lists into structured
-//! host upload ranges. Also preserves the `clwb` cache-writeback elision and
+//! host upload ranges. Also preserves Pass 4 `clwb` cache-writeback elision and
 //! the Swiss-table unheld-entry hang guard on `frameheap_view_finish_fill_items`.
 
 use std::cell::Cell;
@@ -432,7 +432,7 @@ extern "system" fn hook_cache_writeback(addr: usize, byte_len: usize) -> u64 {
         }
     }
 
-    // RAGE console-path bypass: elide console `clwb` flush loops on coherent PC D3D12.
+    // Pass 4 RAGE de-consolization: elide console `clwb` flush loops on coherent PC D3D12.
     if crate::title_hooks::rage_hooks_on() {
         return addr.wrapping_add(byte_len).wrapping_sub(1) as u64;
     }

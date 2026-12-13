@@ -15,6 +15,7 @@ use crate::host::host;
 
 impl HostHeap {
     /// The CPU handle of slot `slot`.
+    #[inline]
     pub(crate) fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let offset = self.place.step as usize * slot as usize;
         D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -23,6 +24,7 @@ impl HostHeap {
     }
 
     /// The shader-visible handle of slot `slot`.
+    #[inline]
     pub(crate) fn gpu_handle(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         let offset = u64::from(self.place.step) * u64::from(slot);
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -32,12 +34,14 @@ impl HostHeap {
 
     /// The null slot right after the title's slots in a view heap; a list
     /// points entries that have no view at it.
+    #[inline]
     pub(crate) fn null_slot(&self) -> u32 {
         self.ring.base - 1
     }
 
     /// The title slots this heap mirrors; fewer than the title's when the
     /// host caps heap sizes.
+    #[inline]
     pub(crate) fn count(&self) -> u32 {
         self.count
     }

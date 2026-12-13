@@ -80,7 +80,7 @@ pub use loaded::{
     placed_row_prefix,
 };
 pub(crate) use report::{line, remade};
-pub(crate) use stock::{store_check, store_idle_bytes};
+pub(crate) use stock::{stock_telemetry, store_check, store_idle_bytes};
 
 use crate::{descriptor::View, texevents::RegistryTexture};
 use changes::HandleState;

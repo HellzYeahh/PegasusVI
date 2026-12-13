@@ -741,12 +741,12 @@ fn the_clamp_matches_a_reference_side_by_side() {
 
 /// The module's shader over the same inputs as the side-by-side test, its
 /// two written buffers folded into digests. The expected values were
-/// printed by `the_clamp_matches_a_reference_side_by_side` with the earlier
-/// shader text as the reference (three runs, one answer), and
+/// printed by `the_clamp_matches_a_reference_side_by_side` with the shader
+/// text of commit `ba065b5` as the reference (three runs, one answer), and
 /// this test passed with that text as `SOURCE`. They keep that shader's
 /// behaviour checkable after its text left the repository. A change to the
 /// inputs in this file changes them too: record them again from that
-/// earlier text.
+/// commit's text.
 #[test]
 #[ignore = "needs a D3D12 device"]
 fn the_clamp_writes_the_recorded_outputs() {

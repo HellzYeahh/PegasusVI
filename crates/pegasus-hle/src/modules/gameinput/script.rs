@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn directives_due_at_one_poll_run_in_file_order() {
-        // Expected values from the scripted input before the rewrite.
+        // Expected values from the scripted input before the wave 1a rewrite.
         let poll_once = |text: &str, age: Duration, frame: u64| {
             let now = Instant::now();
             let mut timeline = ScriptTimeline::new(now - age, parse_script(text).unwrap());

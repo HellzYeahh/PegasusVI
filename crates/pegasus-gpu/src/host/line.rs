@@ -163,6 +163,7 @@ pub(super) static INFLIGHT_STATS: Counters<4> = [const { AtomicU64::new(0) }; 4]
 /// queued behind one. Landing stops at the first flight the card has not
 /// finished, whichever queue it ran on: a later flight never lands before
 /// an earlier one, and nothing queued behind a flight lands before it.
+#[cfg(test)]
 pub(super) fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     let finished = |item: &&Option<(usize, u64)>| match **item {
         Some((queue, value)) => value <= completed[queue],
@@ -320,6 +321,9 @@ pub(super) struct Sent {
     /// signalled behind its lists.
     pub(super) queue: usize,
     pub(super) fence: u64,
+    /// Highest host-side async-RT compute fence launched up to this submission
+    /// (0 when none); landing waits for both `fence` and `async_rt_fence`.
+    pub(super) async_rt_fence: u64,
     pub(super) card: Option<CardPlan>,
     pub(super) back: Vec<Declared>,
     /// What its card copies wrote from other copies.
@@ -350,6 +354,7 @@ pub(super) struct SentAhead {
     pub(super) number: u64,
     pub(super) queue: usize,
     pub(super) fence: u64,
+    pub(super) async_rt_fence: u64,
     pub(super) lists: Vec<crate::list::Detached>,
     /// The order its lists ran in, as indices into `lists`.
     pub(super) order: Vec<usize>,

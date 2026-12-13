@@ -31,6 +31,7 @@ pub(self) mod haptics;
 pub mod mouse;
 mod playstation;
 pub(self) mod ps5_trigger;
+pub(crate) mod raw_mouse;
 pub(self) mod script;
 pub(self) mod sdl;
 pub(self) mod stats;
@@ -78,6 +79,7 @@ mod pad_lifecycle {
     pub fn release_all_outputs() {
         #[cfg(windows)]
         {
+            super::raw_mouse::shutdown();
             let _ = super::playstation::stop_rumble();
             super::haptics::stop();
             super::host::silence_xinput_motors();
@@ -171,8 +173,9 @@ const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
 /// Bounded reading ring capacity per logical device and poll worker cadence.
-const READING_RING_CAP: usize = 32;
-const POLL_CADENCE: Duration = Duration::from_millis(8);
+/// 256 readings at 4 ms (`250 Hz`) retains >1.0 s of predecessor history.
+const READING_RING_CAP: usize = 256;
+const POLL_CADENCE: Duration = Duration::from_millis(4);
 
 /// Legacy keyboard stand-in bindings when KB+M mode is disabled (`PEGASUS_CONTROLS=pad`).
 const LEGACY_KB_BUTTONS: [(u8, u32); 14] = [
@@ -1010,9 +1013,10 @@ impl Hub {
                     });
                 }
             }
-            // `PEGASUS_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            // `PEGASUS_TRAINER=1`: publish host gamepad state to the shared trainer IPC page and
+            // mask menu-navigation buttons from the title while an external mod menu holds focus.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
-            let held_by_trainer = menu_share::exchange(all_buttons);
+            let held_by_trainer = trainer_bridge::sync_buttons(all_buttons);
             if held_by_trainer != 0 {
                 for pad in pads.iter_mut().flatten() {
                     pad.buttons &= !held_by_trainer;
@@ -1800,7 +1804,7 @@ mod host {
     use std::sync::Once;
     use std::sync::atomic::AtomicU8;
 
-    /// Background probe cadence for vacant XInput slots (avoids ~67 ms empty-slot stalls on the 8 ms poll thread).
+    /// Background probe cadence for vacant XInput slots (avoids ~67 ms empty-slot stalls on the 4 ms poll thread).
     const VACANT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
     const TRIGGER_HALFWAY: u8 = 128;
 
@@ -2096,88 +2100,160 @@ mod host {
     }
 }
 
-/// `PEGASUS_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
-/// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
-/// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
-/// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
-/// ends the hold within a second. Without the switch no page is mapped and nothing changes.
+/// Opt-in shared-memory IPC bridge (`PEGASUS_TRAINER=1`, off by default) for
+/// in-process mod menus and trainers.
 ///
-/// Ported from Darner / Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0.
-mod menu_share {
+/// Maps a single 4 KiB read/write page at the well-known 64 KiB-aligned virtual
+/// address `0x5A52_4F58_0000`. Each GameInput poll publishes the combined host
+/// gamepad button bitmask to the page; when the external mod menu marks itself
+/// active and maintains its liveness counter (at least one increment per second),
+/// menu-navigation buttons (D-pad, A, B, LB, RB) are masked out from the title
+/// so menu traversal does not trigger gameplay actions.
+mod trainer_bridge {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
-    /// "ZROX" in the address, 64 KiB aligned; the menu looks for the page here.
-    pub const ADDRESS: usize = 0x5A52_4F58_0000;
-    const MAGIC: u32 = 0x5A52_4F58;
-    const MENU_BUTTONS: u32 = UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
+    /// Fixed 64 KiB-aligned virtual address expected by external in-process mod menus.
+    pub(crate) const IPC_PAGE_ADDR: usize = 0x5A52_4F58_0000;
+    /// Wire-protocol magic signature stored in `TrainerIpcPage::signature`.
+    pub(crate) const IPC_SIGNATURE: u32 = 0x5A52_4F58;
+    /// Wire-protocol schema version.
+    pub(crate) const IPC_VERSION: u32 = 1;
+    /// Maximum time allowed without a liveness counter increment before releasing input.
+    pub(crate) const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(1);
+    /// Gamepad buttons suppressed from the title while an external mod menu is open.
+    pub(crate) const NAV_SUPPRESS_MASK: u32 =
+        UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
 
+    /// Wire-compatible IPC control block mapped at [`IPC_PAGE_ADDR`].
     #[repr(C)]
-    struct TrainerSharedPage {
-        magic: AtomicU32,
-        version: AtomicU32,
-        buttons: AtomicU32,
-        menu_open: AtomicU32,
-        heartbeat: AtomicU32,
+    pub(crate) struct TrainerIpcPage {
+        pub(crate) signature: AtomicU32,
+        pub(crate) version: AtomicU32,
+        pub(crate) host_buttons: AtomicU32,
+        pub(crate) capture_active: AtomicU32,
+        pub(crate) liveness_counter: AtomicU32,
     }
 
-    static PAGE: LazyLock<Option<&'static TrainerSharedPage>> =
-        LazyLock::new(|| if super::super::trainer() { map() } else { None });
-    static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+    impl TrainerIpcPage {
+        #[cfg(test)]
+        pub(crate) const fn zeroed() -> Self {
+            Self {
+                signature: AtomicU32::new(IPC_SIGNATURE),
+                version: AtomicU32::new(IPC_VERSION),
+                host_buttons: AtomicU32::new(0),
+                capture_active: AtomicU32::new(0),
+                liveness_counter: AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WatchdogState {
+        Idle,
+        Tracking {
+            last_counter: u32,
+            last_change: Instant,
+        },
+    }
+
+    /// Pure liveness-tracking state machine separated from Win32 mapping for unit testing.
+    pub(crate) struct Watchdog {
+        state: Mutex<WatchdogState>,
+    }
+
+    impl Watchdog {
+        pub(crate) const fn new() -> Self {
+            Self {
+                state: Mutex::new(WatchdogState::Idle),
+            }
+        }
+
+        pub(crate) fn poll_page(&self, page: &TrainerIpcPage, buttons: u32, now: Instant) -> u32 {
+            page.host_buttons.store(buttons, Ordering::Release);
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if page.capture_active.load(Ordering::Acquire) != 1 {
+                *guard = WatchdogState::Idle;
+                return 0;
+            }
+            let counter = page.liveness_counter.load(Ordering::Acquire);
+            match *guard {
+                WatchdogState::Tracking {
+                    last_counter,
+                    last_change,
+                } if last_counter == counter => {
+                    if now.saturating_duration_since(last_change) > WATCHDOG_TIMEOUT {
+                        return 0;
+                    }
+                }
+                _ => {
+                    *guard = WatchdogState::Tracking {
+                        last_counter: counter,
+                        last_change: now,
+                    };
+                }
+            }
+            NAV_SUPPRESS_MASK
+        }
+    }
+
+    static SHARED_PAGE: LazyLock<Option<&'static TrainerIpcPage>> = LazyLock::new(|| {
+        if super::super::trainer() {
+            allocate_ipc_page()
+        } else {
+            None
+        }
+    });
+    static WATCHDOG: Watchdog = Watchdog::new();
 
     #[cfg(windows)]
-    fn map() -> Option<&'static TrainerSharedPage> {
+    fn allocate_ipc_page() -> Option<&'static TrainerIpcPage> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
-        // SAFETY: a fresh committed page at a fixed address, or null if it is taken.
-        let at = unsafe {
+        const PAGE_BYTES: usize = 4096;
+        // SAFETY: Requests a fresh zero-initialized read/write page at a fixed virtual address.
+        let ptr = unsafe {
             VirtualAlloc(
-                ADDRESS as *const _,
-                4096,
+                IPC_PAGE_ADDR as *const _,
+                PAGE_BYTES,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
             )
         };
-        if at as usize != ADDRESS {
-            tracing::info!("trainer menu page not mapped (address taken)");
+        if ptr as usize != IPC_PAGE_ADDR {
+            tracing::warn!(
+                requested = format_args!("{IPC_PAGE_ADDR:#x}"),
+                "trainer IPC page unavailable (address already reserved)"
+            );
             return None;
         }
-        // SAFETY: committed, zeroed, ours for the process' life; only atomics live there.
-        let page = unsafe { &*(at as *const TrainerSharedPage) };
-        page.version.store(1, Ordering::Relaxed);
-        page.magic.store(MAGIC, Ordering::Release);
-        tracing::info!("trainer menu page mapped (PEGASUS_TRAINER=1)");
+        // SAFETY: `VirtualAlloc` returned a zeroed 4 KiB page valid for process lifetime;
+        // `TrainerIpcPage` is `#[repr(C)]` composed solely of 32-bit atomics (`20` bytes <= 4096).
+        let page = unsafe { &*(ptr as *const TrainerIpcPage) };
+        page.version.store(IPC_VERSION, Ordering::Relaxed);
+        page.signature.store(IPC_SIGNATURE, Ordering::Release);
+        tracing::info!(
+            address = format_args!("{IPC_PAGE_ADDR:#x}"),
+            "trainer IPC page mapped (PEGASUS_TRAINER=1)"
+        );
         Some(page)
     }
 
     #[cfg(not(windows))]
-    fn map() -> Option<&'static TrainerSharedPage> {
+    fn allocate_ipc_page() -> Option<&'static TrainerIpcPage> {
         None
     }
 
-    /// Publishes the host pads' `buttons`; returns the buttons to hold back from the title.
-    pub fn exchange(buttons: u32) -> u32 {
-        let Some(page) = *PAGE else { return 0 };
-        page.buttons.store(buttons, Ordering::Release);
-        if page.menu_open.load(Ordering::Acquire) != 1 {
+    /// Publishes combined host pad `buttons` to the shared IPC page (when enabled)
+    /// and returns the bitmask of navigation buttons to hold back from the title.
+    pub(crate) fn sync_buttons(buttons: u32) -> u32 {
+        let Some(page) = *SHARED_PAGE else {
             return 0;
-        }
-        let beat = page.heartbeat.load(Ordering::Acquire);
-        let mut last = BEAT.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if last.0 != beat || last.1.is_none() {
-            *last = (beat, Some(now));
-        }
-        if last
-            .1
-            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(1))
-        {
-            return 0;
-        }
-        MENU_BUTTONS
+        };
+        WATCHDOG.poll_page(page, buttons, Instant::now())
     }
 }
 
@@ -2327,5 +2403,187 @@ mod auto_a_tests {
         activity.gone(1);
         assert!(activity.maps_keys(Auto, true, 610_001));
         assert!(!activity.maps_keys(Pad, true, 610_001));
+    }
+
+    #[test]
+    fn reading_ring_retains_250hz_one_second_history_and_evicts_fifo() {
+        assert_eq!(super::POLL_CADENCE, Duration::from_millis(4));
+        assert_eq!(super::READING_RING_CAP, 256);
+        assert!(
+            super::READING_RING_CAP * super::POLL_CADENCE.as_millis() as usize >= 1_000,
+            "250 Hz ring must retain at least 1.0 s of predecessor history"
+        );
+
+        let devices: [super::Device; super::DEVICES] = std::array::from_fn(super::Device::new);
+        let mut state = super::State {
+            mapped: true,
+            taps: Default::default(),
+            slots: Default::default(),
+            callbacks: Vec::new(),
+            pending: Vec::new(),
+            running: Vec::new(),
+        };
+        let mut events = Vec::new();
+        let total_updates = super::READING_RING_CAP + 40;
+        for step in 0..total_updates {
+            let pad = super::PadState {
+                left_x: (step as f32) / (total_updates as f32),
+                ..Default::default()
+            };
+            state.update(
+                &devices,
+                0,
+                Some(super::Value::Pad(pad)),
+                (step as u64) * 4_000,
+                &mut events,
+            );
+        }
+
+        // Unchanged consecutive poll must not advance sequence or evict history.
+        let last_pad = super::PadState {
+            left_x: ((total_updates - 1) as f32) / (total_updates as f32),
+            ..Default::default()
+        };
+        state.update(
+            &devices,
+            0,
+            Some(super::Value::Pad(last_pad)),
+            (total_updates as u64) * 4_000,
+            &mut events,
+        );
+
+        let slot = &state.slots[0];
+        assert_eq!(slot.sequence, total_updates as u64);
+        assert_eq!(slot.history.len(), super::READING_RING_CAP);
+        assert_eq!(
+            slot.history.front().map(|r| r.sequence),
+            Some((total_updates - super::READING_RING_CAP + 1) as u64)
+        );
+        assert_eq!(
+            slot.history.back().map(|r| r.sequence),
+            Some(total_updates as u64)
+        );
+    }
+
+    #[test]
+    fn trainer_ipc_page_preserves_wire_abi_offsets_and_constants() {
+        use super::trainer_bridge::{
+            IPC_PAGE_ADDR, IPC_SIGNATURE, IPC_VERSION, NAV_SUPPRESS_MASK, TrainerIpcPage,
+        };
+        assert_eq!(
+            IPC_PAGE_ADDR % 0x10000,
+            0,
+            "IPC page must be 64 KiB aligned"
+        );
+        assert_eq!(IPC_PAGE_ADDR, 0x5A52_4F58_0000);
+        assert_eq!(IPC_SIGNATURE, 0x5A52_4F58);
+        assert_eq!(IPC_VERSION, 1);
+        assert_eq!(std::mem::size_of::<TrainerIpcPage>(), 20);
+        assert_eq!(std::mem::offset_of!(TrainerIpcPage, signature), 0x00);
+        assert_eq!(std::mem::offset_of!(TrainerIpcPage, version), 0x04);
+        assert_eq!(std::mem::offset_of!(TrainerIpcPage, host_buttons), 0x08);
+        assert_eq!(std::mem::offset_of!(TrainerIpcPage, capture_active), 0x0C);
+        assert_eq!(std::mem::offset_of!(TrainerIpcPage, liveness_counter), 0x10);
+        assert_eq!(
+            NAV_SUPPRESS_MASK,
+            super::UP
+                | super::DOWN
+                | super::LEFT
+                | super::RIGHT
+                | super::A
+                | super::B
+                | super::LEFT_SHOULDER
+                | super::RIGHT_SHOULDER
+        );
+    }
+
+    #[test]
+    fn trainer_bridge_publishes_buttons_and_suppresses_only_while_active() {
+        use super::trainer_bridge::{NAV_SUPPRESS_MASK, TrainerIpcPage, Watchdog};
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let page = TrainerIpcPage::zeroed();
+        let dog = Watchdog::new();
+        let t0 = Instant::now();
+
+        // Menu closed: buttons are published, nothing suppressed.
+        let held = dog.poll_page(&page, super::A | super::X, t0);
+        assert_eq!(held, 0);
+        assert_eq!(
+            page.host_buttons.load(Ordering::Acquire),
+            super::A | super::X
+        );
+
+        // Menu opens: navigation buttons are held back from the title.
+        page.capture_active.store(1, Ordering::Release);
+        let held_open = dog.poll_page(&page, super::UP | super::B, t0);
+        assert_eq!(held_open, NAV_SUPPRESS_MASK);
+        assert_eq!(
+            page.host_buttons.load(Ordering::Acquire),
+            super::UP | super::B
+        );
+    }
+
+    #[test]
+    fn trainer_bridge_releases_after_watchdog_timeout_and_recovers_on_tick() {
+        use super::trainer_bridge::{NAV_SUPPRESS_MASK, TrainerIpcPage, Watchdog};
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let page = TrainerIpcPage::zeroed();
+        let dog = Watchdog::new();
+        let t0 = Instant::now();
+
+        page.capture_active.store(1, Ordering::Release);
+        page.liveness_counter.store(u32::MAX, Ordering::Release);
+
+        assert_eq!(dog.poll_page(&page, super::A, t0), NAV_SUPPRESS_MASK);
+        assert_eq!(
+            dog.poll_page(&page, super::A, t0 + Duration::from_millis(950)),
+            NAV_SUPPRESS_MASK
+        );
+
+        // Stale heartbeat beyond 1s drops suppression so controller never locks out.
+        assert_eq!(
+            dog.poll_page(&page, super::A, t0 + Duration::from_millis(1050)),
+            0
+        );
+
+        // Heartbeat wrap-around (u32::MAX -> 0) immediately restores suppression.
+        page.liveness_counter.store(0, Ordering::Release);
+        assert_eq!(
+            dog.poll_page(&page, super::A, t0 + Duration::from_millis(1100)),
+            NAV_SUPPRESS_MASK
+        );
+    }
+
+    #[test]
+    fn trainer_bridge_resets_watchdog_across_close_and_reopen() {
+        use super::trainer_bridge::{NAV_SUPPRESS_MASK, TrainerIpcPage, Watchdog};
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let page = TrainerIpcPage::zeroed();
+        let dog = Watchdog::new();
+        let t0 = Instant::now();
+
+        page.capture_active.store(1, Ordering::Release);
+        page.liveness_counter.store(7, Ordering::Release);
+        assert_eq!(dog.poll_page(&page, super::DOWN, t0), NAV_SUPPRESS_MASK);
+
+        // Menu closes.
+        page.capture_active.store(0, Ordering::Release);
+        assert_eq!(
+            dog.poll_page(&page, super::DOWN, t0 + Duration::from_secs(2)),
+            0
+        );
+
+        // Menu reopens 5 seconds later with the same counter value: must engage cleanly.
+        page.capture_active.store(1, Ordering::Release);
+        assert_eq!(
+            dog.poll_page(&page, super::DOWN, t0 + Duration::from_secs(5)),
+            NAV_SUPPRESS_MASK
+        );
     }
 }

@@ -171,7 +171,7 @@ impl GlobalBarrier {
     }
 
     /// The barrier as a hardware compute list may state it.
-    fn for_compute(self) -> Self {
+    pub(crate) fn for_compute(self) -> Self {
         let before = tables::compute_sync(self.sync_before, self.access_before);
         let after = tables::compute_sync(self.sync_after, self.access_after);
         GlobalBarrier {
@@ -186,7 +186,7 @@ impl GlobalBarrier {
     /// one barrier can say both: `next` repeats it, or has its syncs and
     /// the joined accesses are a pair D3D12 takes (neither side names
     /// NO_ACCESS; any access joined with anything is any access).
-    fn absorb(&mut self, next: GlobalBarrier) -> bool {
+    pub(crate) fn absorb(&mut self, next: GlobalBarrier) -> bool {
         if *self == next {
             return true;
         }
@@ -248,6 +248,12 @@ const _ABI: () = {
 };
 
 impl TextureBarrier {
+    /// Raw borrowed `ID3D12Resource` pointer identity for overlap checks.
+    #[inline]
+    pub(crate) fn resource_ptr(&self) -> usize {
+        self.texture as usize
+    }
+
     /// A barrier of `texture`'s subresources `range` with syncs, accesses
     /// and layouts each `[before, after]`, and no flag.
     fn new(
@@ -326,6 +332,30 @@ pub(crate) fn bracket(
     bracket_for(texture, wanted, false)
 }
 
+/// Explicit copy-destination bracket for every subresource range of `texture`
+/// on a direct list, **including** ranges currently in `LAYOUT_COMMON` (or any
+/// other layout where `tables::holds(at, ACCESS_COPY_DEST)` is true).
+///
+/// Even when a layout permits copy writes without a layout transition, a
+/// pre-submission upload riding in the same `ExecuteCommandLists` batch as a
+/// subsequent shader read still requires an explicit `SYNC_COPY / ACCESS_COPY_DEST`
+/// -> `SYNC_ALL / ACCESS_COMMON` execution and cache-flush barrier.
+pub(crate) fn bracket_copy_dest(
+    texture: &HostTexture,
+) -> (Vec<TextureBarrier>, Vec<TextureBarrier>) {
+    let (to_use, to_rest): (Vec<TextureBarrier>, Vec<TextureBarrier>) = texture
+        .barrier_ranges()
+        .into_iter()
+        .map(|(range, at)| {
+            let [into, out] = around_for(&texture.texture, range, at, access::COPY_DEST, false);
+            (into, out)
+        })
+        .unzip();
+    #[cfg(feature = "diagnostics")]
+    tallies::add(tallies::BRACKETS, to_use.len() as u64);
+    (to_use, to_rest)
+}
+
 /// [`bracket`] for a direct list, or a hardware compute list (`compute`).
 pub(crate) fn bracket_for(
     texture: &HostTexture,
@@ -368,6 +398,16 @@ pub(crate) fn around_for(
     wanted: u32,
     compute: bool,
 ) -> [TextureBarrier; 2] {
+    around_raw(texture.as_raw(), subresources, now, wanted, compute)
+}
+
+fn around_raw(
+    texture: *mut std::ffi::c_void,
+    subresources: [u32; 6],
+    now: u32,
+    wanted: u32,
+    compute: bool,
+) -> [TextureBarrier; 2] {
     let shading = if compute {
         sync::COMPUTE_SHADING | sync::RAYTRACING
     } else {
@@ -385,19 +425,36 @@ pub(crate) fn around_for(
     } else {
         (sync::ALL, access::COMMON)
     };
-    let there = TextureBarrier::new(
+    let there = TextureBarrier {
+        sync_before: rest_stages,
+        sync_after: stages,
+        access_before: rest_access,
+        access_after: wanted,
+        layout_before: now,
+        layout_after: target,
         texture,
-        [rest_stages, stages],
-        [rest_access, wanted],
-        [now, target],
-        subresources,
-    );
+        range: subresources,
+        flags: 0,
+    };
     let pair = [there, there.reversed()];
     if compute {
         pair.map(TextureBarrier::for_compute)
     } else {
         pair
     }
+}
+
+#[cfg(test)]
+pub(super) fn bracket_copy_dest_ranges(
+    ranges: &[([u32; 6], u32)],
+) -> (Vec<TextureBarrier>, Vec<TextureBarrier>) {
+    ranges
+        .iter()
+        .map(|&(range, at)| {
+            let [into, out] = around_raw(std::ptr::null_mut(), range, at, access::COPY_DEST, false);
+            (into, out)
+        })
+        .unzip()
 }
 
 /// For the pass recorder's and the capture's copies inside a title list
@@ -465,6 +522,17 @@ fn group(
         Type: kind,
         NumBarriers: len as u32,
         Anonymous: first,
+    }
+}
+
+/// Public crate-internal entry for `pegasus_coalesce` to emit a coalesced barrier batch.
+pub(crate) fn record_raw(
+    into: &ID3D12GraphicsCommandList7,
+    globals: &[GlobalBarrier],
+    textures: &[TextureBarrier],
+) {
+    if !(globals.is_empty() && textures.is_empty()) {
+        record(into, globals, textures);
     }
 }
 
@@ -572,6 +640,7 @@ impl OwnWait {
 pub(crate) fn wait(list: &HostList, kind: OwnWait) {
     let barrier = kind.global_for(list.is_compute_type());
     list.barrier_recorded();
+    list.mark_non_pure_barrier();
     #[cfg(feature = "diagnostics")]
     {
         diag::waited(list, kind, &barrier);
@@ -584,6 +653,7 @@ pub(crate) fn wait(list: &HostList, kind: OwnWait) {
 /// a full global barrier.
 pub(crate) fn sync_wait(title_list: &HostList) {
     title_list.barrier_recorded();
+    title_list.mark_non_pure_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(tallies::SITE_PIPELINE_SYNC);
     let everything = if title_list.is_compute_type() {
@@ -607,6 +677,29 @@ pub(crate) fn sync_on(
     let barrier = if compute { FULL.for_compute() } else { FULL };
     record(&list.cast()?, &[barrier], &[]);
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_global_barrier(stages: [u32; 2], accesses: [u32; 2]) -> GlobalBarrier {
+    GlobalBarrier::between(stages, accesses)
+}
+
+#[cfg(test)]
+pub(crate) fn test_texture_barrier(
+    resource: *mut std::ffi::c_void,
+    range: [u32; 6],
+) -> TextureBarrier {
+    TextureBarrier {
+        sync_before: sync::ALL,
+        sync_after: sync::ALL,
+        access_before: access::COMMON,
+        access_after: access::COMMON,
+        layout_before: layout::COMMON,
+        layout_after: layout::COMMON,
+        texture: resource,
+        range,
+        flags: 0,
+    }
 }
 
 #[cfg(test)]

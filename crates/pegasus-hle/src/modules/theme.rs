@@ -4,8 +4,6 @@
 //! - unset / `auto`: follow Windows `AppsUseLightTheme` registry preference
 //! - `1`: force dark title bar
 //! - `0`: leave the default host title bar unchanged
-//!
-//! Ported from Darner (`theme.rs`, GPL-3.0-or-later).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TitleBarTheme {

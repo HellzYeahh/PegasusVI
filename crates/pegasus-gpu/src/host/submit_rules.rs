@@ -128,6 +128,7 @@ pub(super) fn mark_of(marks: &[u64], group: usize, last: u64) -> u64 {
 
 /// The calls of the groups that `ends` close, in order: each is made, and
 /// followed by its signal, even when it holds no list.
+#[cfg(test)]
 pub(super) fn group_calls(ends: &[usize]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     let mut begun = 0;
     ends.iter().map(move |&to| {
@@ -138,6 +139,7 @@ pub(super) fn group_calls(ends: &[usize]) -> impl Iterator<Item = std::ops::Rang
 }
 
 /// Where the lists after the last closed group begin.
+#[cfg(test)]
 pub(super) fn rest_from(ends: &[usize]) -> usize {
     ends.last().copied().unwrap_or(0)
 }
@@ -311,6 +313,7 @@ pub(super) fn crossing(own: bool, graphics: bool, other_flying: impl FnOnce() ->
 /// The fence values of a submission handed to the submit thread: one per
 /// group end, in order, and one more for the whole; `top` is the queue's
 /// last value and becomes the whole's.
+#[cfg(test)]
 pub(super) fn number_groups(top: &mut u64, groups: usize) -> (Vec<u64>, u64) {
     let mut marks = Vec::with_capacity(groups);
     marks.extend((1..=groups as u64).map(|n| *top + n));

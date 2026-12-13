@@ -1,11 +1,10 @@
-//! DirectX 12 Agility SDK `1.621.0` runtime capability probing and raw COM bindings for
+//! Agility SDK `1.620.2` runtime capability probing and raw COM bindings for
 //! `ID3D12GraphicsCommandList11` (Fence Barriers Tier 1/2) and
 //! `ID3D12GraphicsCommandList12` (native batched Async Commands:
 //! `CopyBufferRegions`, `CopyTextureRegions`, `CopyResources`, `FillBuffers`,
 //! `ClearTextureSubresources`, `ResolveSubresourceRegionAsync`), plus
 //! `D3D12_FEATURE_D3D12_OPTIONS22` (`Max1DDispatchSize`, `CreateByteOffsetViews`,
-//! `ShaderExecutionReorderingActuallyReorders`), `D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS`,
-//! and `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL`.
+//! `ShaderExecutionReorderingActuallyReorders`).
 //!
 //! Every capability is probed at device creation via `CheckFeatureSupport` and
 //! every command-list cast goes through `IUnknown::QueryInterface`, gracefully
@@ -306,7 +305,7 @@ static CAPS: OnceLock<Caps> = OnceLock::new();
 /// Telemetry counters: `[buf_batches, buf_regions, tex_batches, tex_descs, res_batches, res_pairs, wide_1d_dispatches, native_depth_uavs]`.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// Queries Agility SDK `1.621.0` capabilities once at device creation.
+/// Queries Agility `1.620.2` capabilities once at device creation.
 pub(crate) fn init(device: &ID3D12Device) -> Caps {
     *CAPS.get_or_init(|| {
         let mut caps = Caps::default();

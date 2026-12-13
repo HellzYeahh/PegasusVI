@@ -47,7 +47,7 @@ pub(crate) fn let_go_idle() {
         if loose.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = crate::resident::shadow_idle_ms(crate::host::available_physical_ram());
         // Every window is judged before any leaves the table: should a
         // judgement panic, the table is left whole and no window is dropped
         // outside `retire_for_reaper`.

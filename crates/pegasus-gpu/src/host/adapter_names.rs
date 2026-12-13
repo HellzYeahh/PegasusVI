@@ -23,7 +23,7 @@ mod tests {
 
     #[test]
     fn rtx_50_and_named_blackwell_cards_count_and_older_ones_do_not() {
-        let geforce = ["5060 Laptop GPU", "5070", "5070 Ti", "5080"]
+        let geforce = ["5060 Laptop GPU", "5070 Ti", "5080", "5090"]
             .map(|model| format!("NVIDIA GeForce RTX {model}"));
         let mut yes = geforce.to_vec();
         yes.push("NVIDIA RTX PRO 6000 Blackwell Workstation Edition".to_owned());

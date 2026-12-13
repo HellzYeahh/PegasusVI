@@ -155,6 +155,12 @@ impl Host {
             .is_some_and(|desc| desc.VendorId == AMD)
     }
 
+    /// Whether the host adapter is NVIDIA's.
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.adapter_desc1()
+            .is_some_and(|desc| desc.VendorId == NVIDIA)
+    }
+
     /// The adapter's name and its dedicated video memory in bytes.
     pub(crate) fn adapter_desc(&self) -> Option<(String, u64)> {
         let desc = self.adapter_desc1()?;
@@ -215,11 +221,11 @@ mod tests {
         let mut text = [0u16; 128];
         for (unit, c) in text
             .iter_mut()
-            .zip("NVIDIA GeForce RTX 5070".encode_utf16())
+            .zip("NVIDIA GeForce RTX 5090".encode_utf16())
         {
             *unit = c;
         }
-        assert_eq!(description_text(&text), "NVIDIA GeForce RTX 5070");
+        assert_eq!(description_text(&text), "NVIDIA GeForce RTX 5090");
         let full: Vec<u16> = "ab".encode_utf16().collect();
         assert_eq!(description_text(&full), "ab");
         assert_eq!(description_text(&[]), "");

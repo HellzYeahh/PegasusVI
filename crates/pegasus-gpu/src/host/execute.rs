@@ -37,6 +37,7 @@ fn into_flight(
         number: done.number,
         queue: done.queue,
         fence: done.fence,
+        async_rt_fence: done.async_rt_fence,
         lists,
         order,
         card: done.card,
@@ -200,6 +201,7 @@ impl Host {
             number,
             queue: MAIN,
             fence,
+            async_rt_fence: 0,
             lists: Default::default(),
             order: Default::default(),
             card: None,
@@ -250,10 +252,12 @@ impl Host {
     pub(super) fn settle(&self, _held: &mut [u64; 2], why: usize) {
         crate::pegasus_submit::drain();
         if !sending_ahead() {
+            crate::pegasus_async::wait_idle();
             return;
         }
         let _traced = pegasus_tracy::zone!("settle: every flight landed", "why {why}");
         let _waiting = crate::vmcalls::enter(crate::vmcalls::SubmitPhase::RelayWaiting);
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        crate::pegasus_async::wait_idle();
     }
 }

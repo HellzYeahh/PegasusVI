@@ -18,7 +18,7 @@
 // descriptor at byte b of the table whose list offset is user-data dword d. Its shift (t253, shift_<d>_<b>), its
 // heap index (hslot_<d>_<b>) and each handle made from it (raw_, buf_, rwbuf_, rwtex_, tex_) are made the same
 // way and used again where the reads were. 30 reads of the lists became 15, 22 reads of these slots'
-// shifts 7. The lists do not change within a dispatch (larp-gpu draw.rs, table_lists).
+// shifts 7. The lists do not change within a dispatch (pegasus-gpu draw.rs, table_lists).
 // Lanes: nothing changed. Stays: the translation's first-lane read of the thread index, which it adds to the lane
 // to make the console's v0 (a thread id). The console's other first-lane reads pick descriptors in waterfall loops,
 // which this file reads per lane.
@@ -40,7 +40,7 @@
 // cos give other values; the NaN tests before each trace, the trace's guard (the ray's components come from title
 // memory and are not shown ordered); the conversion to half before a store, written out as the console's
 // v_cvt_f16_f32 at 0x43dc computes it (round to nearest even, set at 0x43d4).
-// Bounds, by kind of access (the translation's, larp-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
+// Bounds, by kind of access (the translation's, pegasus-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
 // - the reads of the table lists (t252) at ((ud + K) >> 5) << 2: no bound, below 2^29 by their arithmetic (15);
 // - buffer offsets the listing bounds: their clamp (2^31 - 64) gone, and the translation's test that the offset
 //   plus the view's shift (a dword of t253, the layer's 0, 4, 8 or 12: emit/shader.rs SLOT_SHIFTS) wraps gone

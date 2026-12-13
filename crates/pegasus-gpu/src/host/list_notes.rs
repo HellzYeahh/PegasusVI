@@ -262,6 +262,164 @@ impl HostList {
         self.has_barrier.store(true, Relaxed);
     }
 
+    /// Marks this list as carrying non-coalesceable GPU commands (legacy barriers,
+    /// `barriers::wait`, `barriers::sync_wait`, depth-twin passes, etc.).
+    pub(crate) fn mark_non_pure_barrier(&self) {
+        self.coalesce.mark_non_pure_barrier();
+    }
+
+    /// Shadow-captures a `barriers::title_groups` batch for potential submit-time folding.
+    pub(crate) fn capture_coalesce_barriers(
+        &self,
+        globals: &[crate::barriers::GlobalBarrier],
+        textures: &[crate::barriers::TextureBarrier],
+    ) {
+        self.coalesce.capture_barriers(globals, textures);
+    }
+
+    /// Marks this list as consuming host RT structures, positions pool, or
+    /// post-build compacted sizes (requires `MAIN` to wait on pending async RT).
+    #[inline]
+    pub(crate) fn mark_reads_rt(&self) {
+        self.async_rt.mark_reads_rt();
+    }
+
+    /// Whether this list consumes host RT outputs.
+    #[inline]
+    pub(super) fn reads_rt(&self) -> bool {
+        self.async_rt.reads_rt()
+    }
+
+    /// Notes a GPU write to a `Shadow` resource byte range for async-RT read/write hazard sync.
+    #[inline]
+    pub(crate) fn note_gpu_write(&self, res_raw: usize, start: usize, end: usize) {
+        self.async_rt.note_gpu_write(res_raw, start, end);
+    }
+
+    /// True when zero direct GPU commands (draws, dispatches, barriers, copies,
+    /// clears, resolves, queries, twins, hudless) have been recorded onto
+    /// `self.list` — ignoring pure lifetime holds (`keep`/`hold`/`copies_held`)
+    /// and `Step::Refresh` / `Step::Host` / `deferred.writes` placed on `self`
+    /// by offloaded `self.async_rt` work.
+    pub(crate) fn is_direct_gpu_empty(&self) -> bool {
+        if self.has_barrier.load(Relaxed)
+            || self.coalesce.is_non_pure_barrier()
+            || self.coalesce.has_pending_barriers()
+            || self.occlusion.needs_close()
+            || self.any_moved.load(Relaxed)
+            || self.plane_pass_left.load(Relaxed)
+            || self.hudless_copy.load(Relaxed) != 0
+        {
+            return false;
+        }
+        {
+            let d = self.deferred();
+            if !d.uploads.is_empty()
+                || !d.textures.is_empty()
+                || !d.backs.is_empty()
+                || !d.at_close.is_empty()
+                || !d.readbacks.is_empty()
+                || !d.open_uses.is_empty()
+                || !d.wrote.is_empty()
+                || d.budget_zeroed
+                || d.indirect_used != 0
+                || d.copies.iter().any(|s| {
+                    matches!(
+                        s,
+                        super::Step::TitleCopy(..)
+                            | super::Step::UploadFill(..)
+                            | super::Step::GpuWrite(..)
+                            | super::Step::Exact(..)
+                    )
+                })
+            {
+                return false;
+            }
+        }
+        if !locked(&self.pipelines).is_empty()
+            || !locked(&self.twins).is_empty()
+            || !locked(&self.card_reads).is_empty()
+            || !locked(&self.card_fills).is_empty()
+        {
+            return false;
+        }
+        self.names_no_texture()
+    }
+
+    /// True when this list recorded zero GPU commands (ignoring CPU-landed `deferred.writes`).
+    pub(super) fn is_gpu_empty(&self) -> bool {
+        if self.has_barrier.load(Relaxed)
+            || self.coalesce.is_non_pure_barrier()
+            || self.coalesce.has_pending_barriers()
+            || self.async_rt.has_recording()
+            || self.occlusion.needs_close()
+            || self.any_moved.load(Relaxed)
+            || self.plane_pass_left.load(Relaxed)
+            || self.hudless_copy.load(Relaxed) != 0
+        {
+            return false;
+        }
+        {
+            let d = self.deferred();
+            if d.has_gpu_work()
+                || !d.readbacks.is_empty()
+                || !d.open_uses.is_empty()
+                || !d.wrote.is_empty()
+                || d.budget_zeroed
+                || d.indirect_used != 0
+            {
+                return false;
+            }
+        }
+        if !locked(&self.twins).is_empty()
+            || !locked(&self.pipelines).is_empty()
+            || !locked(&self.card_reads).is_empty()
+            || !locked(&self.card_fills).is_empty()
+            || !locked(&self.scratch).chunks.is_empty()
+        {
+            return false;
+        }
+        self.names_no_texture()
+    }
+
+    /// True iff this title command list recorded ONLY shadow-captured pure
+    /// `barriers::title_groups` enhanced barriers (and zero draws, dispatches, copies,
+    /// clears, twins, queries, or uploads), making it legal to fold onto the tail of an
+    /// open preceding command list at `Host::submit`.
+    pub(super) fn is_pure_barrier_only(&self) -> bool {
+        if !self.coalesce.has_pending_barriers()
+            || self.coalesce.is_non_pure_barrier()
+            || self.async_rt.has_recording()
+            || self.occlusion.needs_close()
+            || self.any_moved.load(Relaxed)
+            || self.plane_pass_left.load(Relaxed)
+            || self.hudless_copy.load(Relaxed) != 0
+        {
+            return false;
+        }
+        {
+            let d = self.deferred();
+            if d.has_gpu_work()
+                || !d.readbacks.is_empty()
+                || !d.open_uses.is_empty()
+                || !d.wrote.is_empty()
+                || d.budget_zeroed
+                || d.indirect_used != 0
+            {
+                return false;
+            }
+        }
+        if !locked(&self.twins).is_empty()
+            || !locked(&self.pipelines).is_empty()
+            || !locked(&self.card_reads).is_empty()
+            || !locked(&self.card_fills).is_empty()
+            || !locked(&self.scratch).chunks.is_empty()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Whether the list holds no work since it was opened: no draw or
     /// dispatch (those hold their pipeline), copy, clear, upload or resolve
     /// (those defer a step or name a texture), texture barrier or

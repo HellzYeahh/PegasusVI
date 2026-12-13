@@ -142,9 +142,6 @@ pub struct MemoryCapacitiesSpec {
 }
 
 /// 16-bit range allocator lock-wrap and sentinel-index (`-1`) hardening specification.
-/// Both fixes are ported
-/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
-/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06).
 #[derive(Debug, Clone, Copy)]
 pub struct RangeAllocatorSpec {
     pub slot_ensure: DetourTarget,

@@ -18,6 +18,7 @@ pub(super) struct Shared {
     buffer: ID3D12Resource,
     mapped: *mut u8,
     next_free: u64,
+    is_bar: bool,
 }
 
 /// What a request found missing.
@@ -30,13 +31,13 @@ enum Missing {
 
 /// Memory made, unlocked, for a [`Missing`].
 enum Fresh {
-    Alone(ID3D12Resource, *mut u8),
+    Alone(ID3D12Resource, *mut u8, bool),
     Shared(Shared),
 }
 
 /// Where the bytes of one request go: the upload buffer, the offset in it,
-/// and the CPU address of that offset.
-pub(super) type Slice = (ID3D12Resource, u64, *mut u8);
+/// the CPU address of that offset, and whether it lives in ReBAR `GPU_UPLOAD` VRAM.
+pub(super) type Slice = (ID3D12Resource, u64, *mut u8, bool);
 
 impl Ledger {
     /// Cuts `len` bytes, using `fresh` if the request was made before and
@@ -46,7 +47,9 @@ impl Ledger {
     fn slice(&mut self, len: u64, fresh: Option<Fresh>) -> Result<(Slice, Option<Fresh>), Missing> {
         if len > ALONE {
             return match fresh {
-                Some(Fresh::Alone(buffer, mapped)) => Ok(((buffer, 0, mapped), None)),
+                Some(Fresh::Alone(buffer, mapped, is_bar)) => {
+                    Ok(((buffer, 0, mapped, is_bar), None))
+                }
                 _ => Err(Missing::Alone(len)),
             };
         }
@@ -68,8 +71,23 @@ impl Ledger {
         shared.next_free += step;
         // SAFETY: `offset + step` is within the buffer's `SHARED` mapped bytes.
         let at = unsafe { shared.mapped.add(offset as usize) };
-        Ok(((shared.buffer.clone(), offset, at), unused))
+        Ok(((shared.buffer.clone(), offset, at, shared.is_bar), unused))
     }
+}
+
+fn alloc_upload_buffer(
+    host: &crate::host::Host,
+    bytes: u64,
+) -> Option<(ID3D12Resource, *mut u8, bool)> {
+    if crate::resident::use_bar_upload(bytes)
+        && let Some((buffer, mapped)) =
+            host.card_mapped_buffer(crate::hostmem::HostPool::Upload, bytes)
+    {
+        crate::resident::note_bar_upload(bytes);
+        return Some((buffer, mapped, true));
+    }
+    let (buffer, mapped) = host.upload_buffer(crate::hostmem::HostPool::Upload, bytes)?;
+    Some((buffer, mapped, false))
 }
 
 /// Makes the memory a request lacks. Called with no lock held.
@@ -77,16 +95,17 @@ fn make(missing: Missing) -> Option<Fresh> {
     let host = crate::host::host()?;
     match missing {
         Missing::Alone(bytes) => {
-            let (buffer, mapped) = host.upload_buffer(crate::hostmem::HostPool::Upload, bytes)?;
-            Some(Fresh::Alone(buffer, mapped))
+            let (buffer, mapped, is_bar) = alloc_upload_buffer(host, bytes)?;
+            Some(Fresh::Alone(buffer, mapped, is_bar))
         }
         Missing::Shared => {
-            let (buffer, mapped) = host.upload_buffer(crate::hostmem::HostPool::Upload, SHARED)?;
+            let (buffer, mapped, is_bar) = alloc_upload_buffer(host, SHARED)?;
             crate::host::name(&buffer, || "upload memory for streamed pieces".into());
             Some(Fresh::Shared(Shared {
                 buffer,
                 mapped,
                 next_free: 0,
+                is_bar,
             }))
         }
     }

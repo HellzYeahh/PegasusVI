@@ -196,9 +196,14 @@ pub(super) fn no_upload(copy: &Shadow) {
     }
 }
 
-/// Reads title memory at `from` into `into`; what cannot be read reads as
-/// zeros.
-fn read_or_zero(from: *const u8, dest: &mut [u8]) {
+/// Reads title memory at `from` into `dest`; what cannot be read reads as
+/// zeros. For ReBAR `GPU_UPLOAD` BAR destinations (`is_bar`), routes strictly
+/// through `bar_memory::copy_title_to_bar` (RAM-buffered fallback + WC fence).
+fn read_or_zero(from: *const u8, dest: &mut [u8], is_bar: bool) {
+    if is_bar {
+        crate::bar_memory::copy_title_to_bar(from, dest.as_mut_ptr(), dest.len());
+        return;
+    }
     let readable = crate::host::read_title(from, dest);
     if !readable {
         dest.fill(0);
@@ -208,10 +213,13 @@ fn read_or_zero(from: *const u8, dest: &mut [u8]) {
 /// [`read_or_zero`] into a buffer of our own, then copied into `dest`: for
 /// when the bytes must also be looked at, since `dest` is write-combined
 /// upload memory the CPU must not read.
-fn read_beside(from: *const u8, dest: &mut [u8]) -> Vec<u8> {
+fn read_beside(from: *const u8, dest: &mut [u8], is_bar: bool) -> Vec<u8> {
     let mut beside = vec![0u8; dest.len()];
-    read_or_zero(from, &mut beside);
+    read_or_zero(from, &mut beside, false);
     dest.copy_from_slice(&beside);
+    if is_bar {
+        crate::bar_memory::flush_wc();
+    }
     beside
 }
 
@@ -229,6 +237,7 @@ pub(super) fn enqueue(
         offset,
         cpu_ptr: data,
         arena_index: arena,
+        is_bar,
     } = piece;
     // SAFETY: `data` maps the piece, which was cut for at least `bytes`.
     let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes as usize) };
@@ -240,19 +249,19 @@ pub(super) fn enqueue(
         };
         // The diagnostics check hashes what goes up, so it reads beside.
         #[cfg(feature = "diagnostics")]
-        crate::bufobj::sent(object, sent, &read_beside(title, dest));
+        crate::bufobj::sent(object, sent, &read_beside(title, dest, is_bar));
         #[cfg(not(feature = "diagnostics"))]
         {
-            read_or_zero(title, dest);
+            read_or_zero(title, dest, is_bar);
             crate::bufobj::sent(object, sent, dest);
         }
     } else {
         match &target.copyback {
             // What goes up is what the layer left on the card; hashed beside.
             Some(readback) => {
-                crate::copyback::readbacks::sent_up(readback, &read_beside(title, dest))
+                crate::copyback::readbacks::sent_up(readback, &read_beside(title, dest, is_bar))
             }
-            None => read_or_zero(title, dest),
+            None => read_or_zero(title, dest, is_bar),
         }
         if let Some(at) = tally_index(reason) {
             OWNED_UPLOADS[at].fetch_add(1, Ordering::Relaxed);

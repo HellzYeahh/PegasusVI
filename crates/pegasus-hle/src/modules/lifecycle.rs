@@ -59,6 +59,29 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("pegasus.wndproc");
 
+fn hidden_window_requested() -> bool {
+    pegasus_core::switch::on("PEGASUS_HIDDEN_WINDOW")
+}
+
+/// Adjusts top-level window creation styles when `PEGASUS_HIDDEN_WINDOW=1`:
+/// strips `WS_VISIBLE` and adds `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` so the
+/// title's own window never steals focus or appears on screen/taskbar.
+fn adjust_window_styles(parent: HWND, ex_style: u32, style: u32, hidden: bool) -> (u32, u32) {
+    if hidden && parent.is_null() {
+        (
+            ex_style | wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW,
+            style & !wm::WS_VISIBLE,
+        )
+    } else {
+        (ex_style, style)
+    }
+}
+
+/// Translates a `ShowWindow` command when `PEGASUS_HIDDEN_WINDOW=1`.
+fn effective_show_cmd(cmd_show: i32, hidden: bool) -> i32 {
+    if hidden { wm::SW_HIDE } else { cmd_show }
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -74,6 +97,8 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, style) =
+        adjust_window_styles(parent, ex_style, style, hidden_window_requested());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -100,6 +125,8 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, style) =
+        adjust_window_styles(parent, ex_style, style, hidden_window_requested());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -108,6 +135,14 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// Intercepts the title's `ShowWindow` so `PEGASUS_HIDDEN_WINDOW=1` keeps the
+/// title window strictly hidden (`SW_HIDE`) instead of popping up over the desktop.
+pub extern "system" fn ShowWindow(hwnd: HWND, cmd_show: i32) -> i32 {
+    let cmd = effective_show_cmd(cmd_show, hidden_window_requested());
+    // SAFETY: forwarding the title's `ShowWindow` handle with validated show command.
+    unsafe { wm::ShowWindow(hwnd, cmd) }
 }
 
 /// A console title sizes its window to its render target (
@@ -171,7 +206,9 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    super::theme::apply(hwnd);
+    if !hidden_window_requested() {
+        super::theme::apply(hwnd);
+    }
 }
 
 extern "system" fn window_proc(
@@ -326,6 +363,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Drain any in-flight asynchronous save commits before process termination.
+    crate::modules::xgamesave::flush_pending_commits();
     // Ensure controller haptics, adaptive triggers, and input hooks wind down cleanly.
     crate::modules::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
@@ -346,6 +385,41 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppStateChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(ShowWindow),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_window_strips_visible_from_top_level_and_suppresses_show() {
+        let null_parent: HWND = std::ptr::null_mut();
+        let child_parent: HWND = 0x1234usize as HWND;
+        let orig_style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+
+        assert_eq!(
+            adjust_window_styles(null_parent, 0, orig_style, false),
+            (0, orig_style)
+        );
+        let (hid_ex, hid_style) = adjust_window_styles(null_parent, 0, orig_style, true);
+        assert_eq!(hid_style & wm::WS_VISIBLE, 0);
+        assert_ne!(hid_ex & wm::WS_EX_NOACTIVATE, 0);
+        assert_ne!(hid_ex & wm::WS_EX_TOOLWINDOW, 0);
+
+        // Child controls keep their styles untouched.
+        assert_eq!(
+            adjust_window_styles(child_parent, 0, orig_style, true),
+            (0, orig_style)
+        );
+
+        assert_eq!(
+            effective_show_cmd(wm::SW_SHOWNORMAL, false),
+            wm::SW_SHOWNORMAL
+        );
+        assert_eq!(effective_show_cmd(wm::SW_SHOWNORMAL, true), wm::SW_HIDE);
+        assert_eq!(effective_show_cmd(wm::SW_SHOW, true), wm::SW_HIDE);
     }
 }

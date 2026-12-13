@@ -363,7 +363,7 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
     }
     let bytes = len as u64;
     reserve_queue(bytes);
-    let Some((upload, upload_offset, cpu)) = upload_memory::slice(bytes) else {
+    let Some((upload, upload_offset, cpu, is_bar)) = upload_memory::slice(bytes) else {
         count!(no_staging, 1);
         warn_once(
             &tally::SAID_NO_STAGING,
@@ -372,10 +372,14 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
         unreserve_queue(bytes);
         return;
     };
-    // SAFETY: `cpu` is the start of `len` mapped bytes cut for this request.
-    let target = unsafe { std::slice::from_raw_parts_mut(cpu, len) };
-    let copied = crate::safecopy::copy_known(memory as *const u8, cpu, len)
-        || crate::host::read_title(memory as *const u8, target);
+    let copied = if is_bar {
+        crate::bar_memory::copy_title_to_bar(memory as *const u8, cpu, len)
+    } else {
+        // SAFETY: `cpu` is the start of `len` mapped bytes cut for this request.
+        let target = unsafe { std::slice::from_raw_parts_mut(cpu, len) };
+        crate::safecopy::copy_known(memory as *const u8, cpu, len)
+            || crate::host::read_title(memory as *const u8, target)
+    };
     if !copied {
         count!(unreadable, 1);
     }
@@ -407,9 +411,14 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
 /// counted) while the queue is non-empty and the addition would pass
 /// [`QUEUE_CAP`].
 fn reserve_queue(bytes: u64) {
+    let queue_cap = if crate::resident::is_active() {
+        crate::resident::pieces_queue_cap()
+    } else {
+        QUEUE_CAP
+    };
     let over_cap = |held: &Option<Ledger>| {
         held.as_ref()
-            .is_some_and(|l| l.queued_bytes > 0 && l.queued_bytes + bytes > QUEUE_CAP)
+            .is_some_and(|l| l.queued_bytes > 0 && l.queued_bytes + bytes > queue_cap)
     };
     let mut held = ledger();
     if over_cap(&held) {
