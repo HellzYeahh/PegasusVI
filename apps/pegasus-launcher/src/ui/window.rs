@@ -1,0 +1,1638 @@
+//! Pure Win32 + Direct2D interactive window host with DWM dark Obsidian frame, PerMonitorV2 DPI
+//! scaling, responsive layout, keyboard/mouse navigation, and non-blocking worker threads.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_ESCAPE, VK_RETURN, VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, LR_DEFAULTSIZE, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+use windows_core::{Interface, PCWSTR, w};
+
+use crate::crash_doctor::{self, DoctorAction};
+use crate::hardware::HardwareProfile;
+use crate::health::{self, HealthAction};
+use crate::runtime::{self, format_bytes, settings_ini_path};
+use crate::saves_mods::{self, MigrateReport};
+use crate::settings_io;
+use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
+use crate::theme;
+use crate::ui::render::draw_launcher;
+use crate::ui::widgets::{TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
+use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
+use crate::updater::{self, DownloadApplyResult, ReleaseInfo, RollbackSnapshot};
+
+pub const WINDOW_CLASS_NAME: PCWSTR = w!("PegasusVILauncherWndClass_v2");
+const WM_APP_WORKER: u32 = WM_APP + 1;
+const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899_000Cu32 as i32;
+
+/// Non-blocking messages sent from background worker threads back to the UI HWND.
+enum WorkerEvent {
+    PrewarmProgress(PrewarmProgress),
+    PrewarmDone(Result<PrewarmProgress, String>),
+    ShaderStatsReady(ShaderCacheStats),
+    HealthRescanDone {
+        hw: Box<HardwareProfile>,
+        health: Box<health::HealthReport>,
+    },
+    SaveBackupDone(Result<Option<(PathBuf, usize)>, String>),
+    SaveMigrateDone(Result<MigrateReport, String>),
+    UpdateCheckDone(Result<Vec<ReleaseInfo>, String>),
+    UpdateProgress {
+        status: String,
+        progress: f32,
+    },
+    UpdateApplyDone {
+        kind: &'static str,
+        result: Result<DownloadApplyResult, String>,
+    },
+    SnapshotCreated(Result<RollbackSnapshot, String>),
+    SnapshotRestored(Result<(String, usize), String>),
+}
+
+struct WindowApp {
+    hwnd: HWND,
+    dpi: f32,
+    d2d: ID2D1Factory,
+    styles: TextStyles,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    logo: Option<ID2D1Bitmap>,
+
+    state: LauncherState,
+    hits: Vec<HitBox>,
+
+    tx: mpsc::Sender<WorkerEvent>,
+    rx: mpsc::Receiver<WorkerEvent>,
+    prewarm_cancel: Arc<AtomicBool>,
+    update_cancel: Arc<AtomicBool>,
+}
+
+impl WindowApp {
+    fn new(hwnd: HWND, runtime_root: PathBuf) -> Result<Self> {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .context("D2D1CreateFactory")?;
+        let dwrite = create_dwrite_factory()?;
+        let styles = TextStyles::new(&dwrite)?;
+        let (tx, rx) = mpsc::channel();
+        let state = LauncherState::load_initial(runtime_root);
+
+        Ok(Self {
+            hwnd,
+            dpi,
+            d2d,
+            styles,
+            rt: None,
+            brush: None,
+            logo: None,
+            state,
+            hits: Vec::with_capacity(64),
+            tx,
+            rx,
+            prewarm_cancel: Arc::new(AtomicBool::new(false)),
+            update_cancel: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.rt.is_some() {
+            return Ok(());
+        }
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc)? };
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        // SAFETY: Valid `self.hwnd` and D2D factory.
+        unsafe {
+            let target = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let base: ID2D1RenderTarget = target.cast()?;
+            let brush = base.CreateSolidColorBrush(&theme::TEXT_PRIMARY, None)?;
+            let logo = load_embedded_logo_bitmap(&base);
+            self.rt = Some(target);
+            self.brush = Some(brush);
+            self.logo = logo;
+        }
+        Ok(())
+    }
+
+    fn discard_target(&mut self) {
+        self.logo = None;
+        self.brush = None;
+        self.rt = None;
+    }
+
+    fn invalidate(&self) {
+        // SAFETY: Standard Win32 client invalidation.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn post_worker(&self, ev: WorkerEvent) {
+        let _ = self.tx.send(ev);
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_WORKER, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn render(&mut self) {
+        if self.ensure_target().is_err() {
+            return;
+        }
+        let Some(rt_hwnd) = self.rt.clone() else {
+            return;
+        };
+        let Some(brush) = self.brush.clone() else {
+            return;
+        };
+        let Ok(rt_base) = rt_hwnd.cast::<ID2D1RenderTarget>() else {
+            return;
+        };
+
+        let size = unsafe { rt_base.GetSize() };
+        let w = size.width.max(640.0);
+        let h = size.height.max(480.0);
+
+        unsafe { rt_base.BeginDraw() };
+        let max_scroll = draw_launcher(
+            &self.d2d,
+            &rt_base,
+            &self.styles,
+            &brush,
+            self.logo.as_ref(),
+            &self.state,
+            w,
+            h,
+            &mut self.hits,
+        );
+        self.state.max_scroll_y[self.state.active_tab.index()] = max_scroll;
+        let idx = self.state.active_tab.index();
+        if self.state.scroll_y[idx] > max_scroll {
+            self.state.scroll_y[idx] = max_scroll;
+        }
+
+        let res = unsafe { rt_base.EndDraw(None, None) };
+        if let Err(err) = res {
+            if err.code().0 == D2DERR_RECREATE_TARGET_HR {
+                self.discard_target();
+                self.invalidate();
+            }
+        }
+    }
+
+    fn on_resize(&mut self, phys_w: u32, phys_h: u32) {
+        if phys_w == 0 || phys_h == 0 {
+            return;
+        }
+        if let Some(rt) = &self.rt {
+            let sz = D2D_SIZE_U {
+                width: phys_w,
+                height: phys_h,
+            };
+            if unsafe { rt.Resize(&sz) }.is_err() {
+                self.discard_target();
+            }
+        }
+        self.invalidate();
+    }
+
+    fn client_px_to_dip(&self, x_px: i32, y_px: i32) -> (f32, f32) {
+        let scale = (self.dpi / 96.0).max(1.0);
+        (x_px as f32 / scale, y_px as f32 / scale)
+    }
+
+    fn on_mouse_move(&mut self, x_px: i32, y_px: i32) {
+        let (x, y) = self.client_px_to_dip(x_px, y_px);
+        let next = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.contains(x, y))
+            .map(|h| h.action.clone());
+        if next != self.state.hovered_action {
+            self.state.hovered_action = next;
+            self.invalidate();
+        }
+    }
+
+    fn on_click(&mut self, x_px: i32, y_px: i32) {
+        let (x, y) = self.client_px_to_dip(x_px, y_px);
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.contains(x, y))
+            .map(|h| h.action.clone());
+        if let Some(action) = hit {
+            self.handle_action(action);
+        }
+    }
+
+    fn persist_quick_settings(&mut self, label: &str) {
+        let ini = settings_ini_path(&self.state.runtime_root);
+        match settings_io::save_quick_settings(&ini, &self.state.quick_settings) {
+            Ok(()) => self.state.set_toast(
+                ToastTone::Success,
+                format!("Saved {label} to settings.ini (lossless)"),
+            ),
+            Err(e) => self
+                .state
+                .set_toast(ToastTone::Error, format!("Failed saving settings.ini: {e}")),
+        }
+    }
+
+    fn handle_action(&mut self, action: ActionId) {
+        if !matches!(action, ActionId::ClearShaderCache) {
+            self.state.confirm_clear_cache = false;
+        }
+
+        match action {
+            ActionId::SelectTab(tab) => {
+                self.state.active_tab = tab;
+                self.invalidate();
+            }
+            ActionId::LaunchGame => {
+                let _ = self.state.config.save(&self.state.runtime_root);
+                match runtime::launch_game(
+                    &self.state.runtime_root,
+                    &self.state.config,
+                    &self.state.quick_settings,
+                ) {
+                    Ok(pid) => {
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Launched PegasusVI v{} (PID {pid}) · {}",
+                                pegasus_core::VERSION,
+                                self.state.quick_settings.console_profile.label()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        self.state
+                            .set_toast(ToastTone::Error, format!("Launch failed: {e}"));
+                    }
+                }
+                self.invalidate();
+            }
+            ActionId::LocateGame => {
+                if let Some(chosen) =
+                    runtime::pick_path_dialog(self.hwnd, false, "Select game_scarlett_master.exe")
+                {
+                    let dir = if chosen.is_file() {
+                        chosen.parent().map(PathBuf::from).unwrap_or(chosen)
+                    } else {
+                        chosen
+                    };
+                    if dir.join("game_scarlett_master.exe").is_file() {
+                        self.state.config.game_dir = Some(dir.clone());
+                        let _ = self.state.config.save(&self.state.runtime_root);
+                        self.state.health = health::run_health_checks(
+                            &self.state.runtime_root,
+                            &self.state.config,
+                            &self.state.hardware,
+                        );
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            format!("Title located: {}", dir.display()),
+                        );
+                    } else {
+                        self.state.set_toast(
+                            ToastTone::Warning,
+                            "game_scarlett_master.exe was not found in the selected path.",
+                        );
+                    }
+                    self.invalidate();
+                }
+            }
+            ActionId::OpenRuntimeFolder => {
+                let _ = runtime::open_in_explorer(&self.state.runtime_root);
+            }
+            ActionId::OpenSettingsIni => {
+                let p = settings_ini_path(&self.state.runtime_root);
+                if p.is_file() {
+                    let _ = runtime::open_in_explorer(&p);
+                } else {
+                    let _ =
+                        runtime::open_in_explorer(p.parent().unwrap_or(&self.state.runtime_root));
+                }
+            }
+            ActionId::SetConsoleProfile(profile) => {
+                self.state.quick_settings.console_profile = profile;
+                self.persist_quick_settings(profile.label());
+                self.invalidate();
+            }
+            ActionId::SetUpscaler(preset) => {
+                self.state.quick_settings.upscaler = preset;
+                self.persist_quick_settings(preset.short_label());
+                self.invalidate();
+            }
+            ActionId::SetFrameGen(fg) => {
+                self.state.quick_settings.frame_gen = fg;
+                self.persist_quick_settings(&format!("Frame Gen {}", fg.label()));
+                self.invalidate();
+            }
+            ActionId::ToggleHighVramResident => {
+                if self.state.hardware.vram_tier.allows_high_vram_resident() {
+                    self.state.quick_settings.high_vram_resident =
+                        !self.state.quick_settings.high_vram_resident;
+                    let on = self.state.quick_settings.high_vram_resident;
+                    self.persist_quick_settings(if on {
+                        "High-VRAM Resident ON"
+                    } else {
+                        "High-VRAM Resident OFF"
+                    });
+                } else {
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        "High-VRAM Resident Mode requires >= 20 GiB VRAM (auto-guarded on this GPU).",
+                    );
+                }
+                self.invalidate();
+            }
+            ActionId::ToggleFullRt => {
+                self.state.quick_settings.full_rt = !self.state.quick_settings.full_rt;
+                self.persist_quick_settings(if self.state.quick_settings.full_rt {
+                    "Full RT ON"
+                } else {
+                    "Full RT OFF"
+                });
+                self.invalidate();
+            }
+            ActionId::SetHudMode(mode) => {
+                self.state.quick_settings.hud_mode = mode;
+                self.persist_quick_settings(&format!("F2 HUD {}", mode.label()));
+                self.invalidate();
+            }
+            ActionId::ToggleSkipIntro => {
+                self.state.config.skip_intro = !self.state.config.skip_intro;
+                let _ = self.state.config.save(&self.state.runtime_root);
+                self.state.set_toast(
+                    ToastTone::Info,
+                    format!(
+                        "Skip Intro (-skipToIIS) {}",
+                        if self.state.config.skip_intro {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
+                );
+                self.invalidate();
+            }
+            ActionId::ToggleD3d12Debug => {
+                self.state.config.d3d12_debug = !self.state.config.d3d12_debug;
+                let _ = self.state.config.save(&self.state.runtime_root);
+                self.state.set_toast(
+                    ToastTone::Info,
+                    format!(
+                        "D3D12 Debug Layer {}",
+                        if self.state.config.d3d12_debug {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
+                );
+                self.invalidate();
+            }
+            ActionId::RescanHealth => {
+                self.spawn_health_rescan();
+            }
+            ActionId::RunHealthAction(act) => match act {
+                HealthAction::LocateGame => self.handle_action(ActionId::LocateGame),
+                HealthAction::OpenUpdates => {
+                    self.state.active_tab = Tab::Updates;
+                    self.invalidate();
+                }
+                HealthAction::InstallDlssSrFg => {
+                    self.state.active_tab = Tab::Updates;
+                    self.handle_action(ActionId::InstallDlssSrFg);
+                }
+                HealthAction::InstallDlssRr => {
+                    self.state.active_tab = Tab::Updates;
+                    self.handle_action(ActionId::InstallDlssRr);
+                }
+                HealthAction::ApplyNvShaderHeap => {
+                    match runtime::apply_nvidia_shader_heap_elevated(&self.state.runtime_root) {
+                        Ok(()) => {
+                            self.state.set_toast(
+                                ToastTone::Success,
+                                "Launched elevated `pegasus.exe nv-profile --mb 2048`. Click Re-Scan PC once done.",
+                            );
+                        }
+                        Err(e) => {
+                            self.state.set_toast(
+                                ToastTone::Error,
+                                format!("NVIDIA profile fix failed: {e}"),
+                            );
+                        }
+                    }
+                    self.invalidate();
+                }
+                HealthAction::OpenRuntimeFolder => {
+                    let _ = runtime::open_in_explorer(&self.state.runtime_root.join("bin"));
+                }
+            },
+            ActionId::StartPrewarm => {
+                self.spawn_prewarm();
+            }
+            ActionId::CancelPrewarm => {
+                self.prewarm_cancel.store(true, Ordering::Relaxed);
+                self.state
+                    .set_toast(ToastTone::Warning, "Cancelling shader pre-warmer...");
+                self.invalidate();
+            }
+            ActionId::RefreshShaderStats => {
+                self.spawn_shader_stats_refresh();
+            }
+            ActionId::ClearShaderCache => {
+                if !self.state.confirm_clear_cache {
+                    self.state.confirm_clear_cache = true;
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        "Click 'Confirm Clear Cache?' again to delete compiled pipeline & shader caches.",
+                    );
+                } else {
+                    self.state.confirm_clear_cache = false;
+                    match shaders::clear_shader_cache(&self.state.runtime_root) {
+                        Ok(freed) => {
+                            self.state.shaders =
+                                shaders::inspect_shader_cache(&self.state.runtime_root);
+                            self.state.set_toast(
+                                ToastTone::Success,
+                                format!("Cleared shader cache ({} freed).", format_bytes(freed)),
+                            );
+                        }
+                        Err(e) => {
+                            self.state
+                                .set_toast(ToastTone::Error, format!("Clear cache failed: {e}"));
+                        }
+                    }
+                }
+                self.invalidate();
+            }
+            ActionId::OpenCacheFolder => {
+                let _ = runtime::open_in_explorer(&self.state.runtime_root.join("cache"));
+            }
+            ActionId::BackupCurrentSaves => {
+                self.spawn_save_backup();
+            }
+            ActionId::PickAndMigrateSaves => {
+                if let Some(src) = runtime::pick_path_dialog(
+                    self.hwnd,
+                    true,
+                    "Select Source Save Folder to Import (Existing Saves Backed Up Automatically)",
+                ) {
+                    self.spawn_save_migrate(src);
+                }
+            }
+            ActionId::MigrateDetectedSource(idx) => {
+                if let Some(src) = self.state.saves.detected_sources.get(idx).cloned() {
+                    self.spawn_save_migrate(src);
+                }
+            }
+            ActionId::OpenSavesFolder => {
+                let _ = runtime::open_in_explorer(&saves_mods::saves_dir(&self.state.runtime_root));
+            }
+            ActionId::RefreshModsSaves => {
+                self.state.saves = saves_mods::inspect_saves(&self.state.runtime_root);
+                self.state.mods = saves_mods::scan_mods(&self.state.runtime_root);
+                self.state
+                    .set_toast(ToastTone::Info, "Refreshed saves and mods inventory.");
+                self.invalidate();
+            }
+            ActionId::OpenModsFolder => {
+                let _ = runtime::open_in_explorer(&saves_mods::mods_enabled_dir(
+                    &self.state.runtime_root,
+                ));
+            }
+            ActionId::ToggleMod(idx) => {
+                if let Some(m) = self.state.mods.get(idx).cloned() {
+                    match saves_mods::toggle_mod(&self.state.runtime_root, &m.name, m.enabled) {
+                        Ok(now_on) => {
+                            self.state.mods = saves_mods::scan_mods(&self.state.runtime_root);
+                            self.state.set_toast(
+                                ToastTone::Success,
+                                format!(
+                                    "{} '{}' (moved cleanly to {})",
+                                    if now_on { "Enabled" } else { "Disabled" },
+                                    m.name,
+                                    if now_on { "mods\\" } else { "mods_disabled\\" }
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.state
+                                .set_toast(ToastTone::Error, format!("Mod toggle failed: {e}"));
+                        }
+                    }
+                    self.invalidate();
+                }
+            }
+            ActionId::RescanCrashLogs => {
+                self.state.doctor = crash_doctor::analyze_runtime_logs(
+                    &self.state.runtime_root,
+                    self.state.config.game_dir.as_deref(),
+                );
+                self.state.set_toast(
+                    ToastTone::Info,
+                    format!(
+                        "Crash Doctor scanned {} log file(s).",
+                        self.state.doctor.inspected_logs.len()
+                    ),
+                );
+                self.invalidate();
+            }
+            ActionId::CopySafeReport => {
+                let report = crash_doctor::build_safe_diagnostic_report(
+                    &self.state.runtime_root,
+                    self.state.config.game_dir.as_deref(),
+                    &self.state.hardware,
+                    &self.state.quick_settings,
+                    &self.state.health,
+                    &self.state.doctor,
+                );
+                match runtime::copy_text_to_clipboard(&report) {
+                    Ok(()) => self.state.set_toast(
+                        ToastTone::Success,
+                        "Copied privacy-scrubbed diagnostic report to clipboard!",
+                    ),
+                    Err(e) => self
+                        .state
+                        .set_toast(ToastTone::Error, format!("Clipboard copy failed: {e}")),
+                }
+                self.invalidate();
+            }
+            ActionId::OpenLogsFolder => {
+                let _ = runtime::open_in_explorer(&self.state.runtime_root.join("logs"));
+            }
+            ActionId::RunDoctorAction(act) => match act {
+                DoctorAction::ApplyNvShaderHeap => {
+                    self.handle_action(ActionId::RunHealthAction(HealthAction::ApplyNvShaderHeap));
+                }
+                DoctorAction::ClearShaderCache => {
+                    self.state.active_tab = Tab::Shaders;
+                    self.state.set_toast(
+                        ToastTone::Info,
+                        "Use 'Clear Shader Cache' then 'Pre-Warm Shaders' below.",
+                    );
+                    self.invalidate();
+                }
+                DoctorAction::DisableHighVramResident => {
+                    self.state.quick_settings.high_vram_resident = false;
+                    self.persist_quick_settings("High-VRAM Resident OFF");
+                    self.invalidate();
+                }
+                DoctorAction::OpenHealthTab => {
+                    self.state.active_tab = Tab::Health;
+                    self.invalidate();
+                }
+                DoctorAction::OpenSavesFolder => {
+                    self.handle_action(ActionId::OpenSavesFolder);
+                }
+            },
+            ActionId::CheckUpdates => {
+                self.spawn_update_check(None);
+            }
+            ActionId::InstallLatestRelease => {
+                if let Some(asset) = self
+                    .state
+                    .latest_release()
+                    .and_then(|r| r.core_zip_asset().cloned())
+                {
+                    let dest = self.state.runtime_root.clone();
+                    self.spawn_asset_download("Core Update", asset, dest, true, true);
+                }
+            }
+            ActionId::InstallDlssSrFg => {
+                if let Some(asset) = self
+                    .state
+                    .latest_release()
+                    .and_then(|r| r.dlss_srfg_asset().cloned())
+                {
+                    let dest = self.state.runtime_root.join("bin").join("dlss");
+                    self.spawn_asset_download("DLSS SR+FG", asset, dest, false, true);
+                } else {
+                    self.spawn_update_check(Some("dlss_srfg"));
+                }
+            }
+            ActionId::InstallDlssRr => {
+                if let Some(asset) = self
+                    .state
+                    .latest_release()
+                    .and_then(|r| r.dlss_rr_asset().cloned())
+                {
+                    let dest = self.state.runtime_root.join("bin").join("dlss");
+                    self.spawn_asset_download("DLSS Ray Reconstruction", asset, dest, false, true);
+                } else {
+                    self.spawn_update_check(Some("dlss_rr"));
+                }
+            }
+            ActionId::CancelUpdateJob => {
+                self.update_cancel.store(true, Ordering::Relaxed);
+                self.state
+                    .set_toast(ToastTone::Warning, "Cancelling active download...");
+                self.invalidate();
+            }
+            ActionId::CreateRollbackSnapshot => {
+                let root = self.state.runtime_root.clone();
+                let tx = self.tx.clone();
+                let hwnd_raw = self.hwnd.0 as usize;
+                self.state.busy_label = Some("Creating snapshot...".to_owned());
+                self.state.set_toast(
+                    ToastTone::Info,
+                    "Snapshotting current runtime to rollback\\...",
+                );
+                let _ = std::thread::Builder::new()
+                    .name("launcher-snapshot".into())
+                    .spawn(move || {
+                        let res = updater::create_rollback_snapshot(&root, pegasus_core::VERSION)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvent::SnapshotCreated(res));
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_WORKER,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                self.invalidate();
+            }
+            ActionId::RestoreSnapshot(idx) => {
+                if let Some(snap) = self.state.updates.snapshots.get(idx).cloned() {
+                    let root = self.state.runtime_root.clone();
+                    let tx = self.tx.clone();
+                    let hwnd_raw = self.hwnd.0 as usize;
+                    let id = snap.id.clone();
+                    self.state.busy_label = Some("Rolling back...".to_owned());
+                    self.state.set_toast(
+                        ToastTone::Info,
+                        format!("Restoring rollback snapshot {id}..."),
+                    );
+                    let _ = std::thread::Builder::new()
+                        .name("launcher-rollback".into())
+                        .spawn(move || {
+                            let res = updater::restore_rollback_snapshot(&root, &id)
+                                .map(|n| (id, n))
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(WorkerEvent::SnapshotRestored(res));
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_APP_WORKER,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    self.invalidate();
+                }
+            }
+            ActionId::OpenRollbackFolder => {
+                let _ =
+                    runtime::open_in_explorer(&updater::rollback_root(&self.state.runtime_root));
+            }
+        }
+    }
+
+    fn spawn_health_rescan(&mut self) {
+        let root = self.state.runtime_root.clone();
+        let cfg = self.state.config.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        self.state.busy_label = Some("Scanning hardware...".to_owned());
+        self.state.set_toast(
+            ToastTone::Info,
+            "Probing GPU, ReBAR, CPUID & runtime DLLs...",
+        );
+        let _ = std::thread::Builder::new()
+            .name("launcher-health".into())
+            .spawn(move || {
+                let hw = HardwareProfile::probe(&root);
+                let report = health::run_health_checks(&root, &cfg, &hw);
+                let _ = tx.send(WorkerEvent::HealthRescanDone {
+                    hw: Box::new(hw),
+                    health: Box::new(report),
+                });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn spawn_shader_stats_refresh(&mut self) {
+        let root = self.state.runtime_root.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        self.state.busy_label = Some("Scanning cache...".to_owned());
+        let _ = std::thread::Builder::new()
+            .name("launcher-shader-stats".into())
+            .spawn(move || {
+                let stats = shaders::inspect_shader_cache(&root);
+                let _ = tx.send(WorkerEvent::ShaderStatsReady(stats));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn spawn_prewarm(&mut self) {
+        if self.state.prewarm.running {
+            return;
+        }
+        self.prewarm_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.prewarm_cancel);
+        let root = self.state.runtime_root.clone();
+        let cfg = self.state.config.clone();
+        let console = self.state.quick_settings.console_profile;
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+
+        self.state.prewarm = PrewarmProgress {
+            running: true,
+            phase: "Launching silent background pre-warmer...".to_owned(),
+            ..Default::default()
+        };
+        self.state.busy_label = Some("Pre-warming shaders...".to_owned());
+        self.state.set_toast(
+            ToastTone::Info,
+            "Silent offline shader pre-warm started (PEGASUS_PRELOAD=1, zero popups).",
+        );
+
+        let _ = std::thread::Builder::new()
+            .name("launcher-prewarm".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let res = shaders::run_offline_prewarm(&root, &cfg, console, cancel, |p| {
+                    let _ = tx_prog.send(WorkerEvent::PrewarmProgress(p.clone()));
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_WORKER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                })
+                .map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::PrewarmDone(res));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn spawn_save_backup(&mut self) {
+        let root = self.state.runtime_root.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        self.state.busy_label = Some("Backing up saves...".to_owned());
+        let _ = std::thread::Builder::new()
+            .name("launcher-save-bak".into())
+            .spawn(move || {
+                let res = saves_mods::backup_current_saves(&root).map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::SaveBackupDone(res));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn spawn_save_migrate(&mut self, src: PathBuf) {
+        let root = self.state.runtime_root.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        self.state.busy_label = Some("Migrating saves (SHA-256)...".to_owned());
+        self.state.set_toast(
+            ToastTone::Info,
+            "Backing up existing saves and migrating with SHA-256 verification...",
+        );
+        let _ = std::thread::Builder::new()
+            .name("launcher-save-mig".into())
+            .spawn(move || {
+                let res = saves_mods::migrate_saves_safely(&src, &root).map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::SaveMigrateDone(res));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn spawn_update_check(&mut self, auto_dlss: Option<&'static str>) {
+        if self.state.updates.checking || self.state.updates.downloading {
+            return;
+        }
+        self.update_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.update_cancel);
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        let root = self.state.runtime_root.clone();
+
+        self.state.updates.checking = true;
+        self.state.updates.last_error = None;
+        self.state.updates.progress = 0.25;
+        self.state.updates.status_line =
+            "Querying https://git.gtahub.st/api/v1/repos/HellzYeahh/PegasusVI/releases ..."
+                .to_owned();
+        self.state.busy_label = Some("Checking GTAHub...".to_owned());
+        self.state
+            .set_toast(ToastTone::Info, "Checking GTAHub releases (on-demand)...");
+
+        let _ = std::thread::Builder::new()
+            .name("launcher-update-check".into())
+            .spawn(move || {
+                let res = updater::fetch_gtahub_releases(&cancel);
+                match (&res, auto_dlss) {
+                    (Ok(releases), Some(dlss_kind)) => {
+                        let rel = releases
+                            .iter()
+                            .find(|r| !r.prerelease)
+                            .or_else(|| releases.first());
+                        let asset = rel.and_then(|r| {
+                            if dlss_kind == "dlss_srfg" {
+                                r.dlss_srfg_asset().cloned()
+                            } else {
+                                r.dlss_rr_asset().cloned()
+                            }
+                        });
+                        let _ = tx.send(WorkerEvent::UpdateCheckDone(Ok(releases.clone())));
+                        if let Some(a) = asset {
+                            let dest = root.join("bin").join("dlss");
+                            let tx_p = tx.clone();
+                            let apply_res = updater::download_and_apply_asset(
+                                &root,
+                                &a,
+                                &dest,
+                                false,
+                                true,
+                                &cancel,
+                                |st, pr| {
+                                    let _ = tx_p.send(WorkerEvent::UpdateProgress {
+                                        status: st.to_owned(),
+                                        progress: pr,
+                                    });
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(hwnd_raw as *mut _)),
+                                            WM_APP_WORKER,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                },
+                            )
+                            .map_err(|e| e.to_string());
+                            let _ = tx.send(WorkerEvent::UpdateApplyDone {
+                                kind: if dlss_kind == "dlss_srfg" {
+                                    "DLSS SR+FG"
+                                } else {
+                                    "DLSS Ray Reconstruction"
+                                },
+                                result: apply_res,
+                            });
+                        } else {
+                            let _ = tx.send(WorkerEvent::UpdateApplyDone {
+                                kind: "DLSS Pack",
+                                result: Err(
+                                    "No matching DLSS ZIP asset found in latest GTAHub release."
+                                        .to_owned(),
+                                ),
+                            });
+                        }
+                    }
+                    _ => {
+                        let _ =
+                            tx.send(WorkerEvent::UpdateCheckDone(res.map_err(|e| e.to_string())));
+                    }
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn spawn_asset_download(
+        &mut self,
+        kind: &'static str,
+        asset: updater::ReleaseAsset,
+        dest_root: PathBuf,
+        create_snapshot: bool,
+        strip_common_root: bool,
+    ) {
+        if self.state.updates.downloading {
+            return;
+        }
+        self.update_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.update_cancel);
+        let root = self.state.runtime_root.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+
+        self.state.updates.downloading = true;
+        self.state.updates.last_error = None;
+        self.state.updates.progress = 0.02;
+        self.state.updates.status_line = format!("Starting {kind} download ({})...", asset.name);
+        self.state.busy_label = Some(format!("Installing {kind}..."));
+
+        let _ = std::thread::Builder::new()
+            .name("launcher-download".into())
+            .spawn(move || {
+                let tx_p = tx.clone();
+                let res = updater::download_and_apply_asset(
+                    &root,
+                    &asset,
+                    &dest_root,
+                    create_snapshot,
+                    strip_common_root,
+                    &cancel,
+                    |status, progress| {
+                        let _ = tx_p.send(WorkerEvent::UpdateProgress {
+                            status: status.to_owned(),
+                            progress,
+                        });
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_WORKER,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    },
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::UpdateApplyDone { kind, result: res });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WORKER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.invalidate();
+    }
+
+    fn drain_worker_events(&mut self) {
+        let mut dirty = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            dirty = true;
+            match ev {
+                WorkerEvent::PrewarmProgress(p) => {
+                    self.state.prewarm = p;
+                }
+                WorkerEvent::PrewarmDone(res) => {
+                    self.state.busy_label = None;
+                    match res {
+                        Ok(p) => {
+                            let ok = p.completed_ok == Some(true);
+                            self.state.prewarm = p;
+                            self.state.shaders =
+                                shaders::inspect_shader_cache(&self.state.runtime_root);
+                            if ok {
+                                self.state.set_toast(
+                                    ToastTone::Success,
+                                    "Offline shader pre-warm finished cleanly!",
+                                );
+                            } else {
+                                self.state.set_toast(
+                                    ToastTone::Warning,
+                                    "Shader pre-warm stopped before completion.",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.state.prewarm.running = false;
+                            self.state
+                                .set_toast(ToastTone::Error, format!("Pre-warm error: {e}"));
+                        }
+                    }
+                }
+                WorkerEvent::ShaderStatsReady(stats) => {
+                    self.state.busy_label = None;
+                    self.state.shaders = stats;
+                    self.state
+                        .set_toast(ToastTone::Info, "Shader cache stats updated.");
+                }
+                WorkerEvent::HealthRescanDone { hw, health } => {
+                    self.state.busy_label = None;
+                    self.state.hardware = *hw;
+                    self.state.health = *health;
+                    self.state.refresh_dlss_flags();
+                    self.state.set_toast(
+                        ToastTone::Success,
+                        format!(
+                            "PC Health scan complete: {}/{} healthy.",
+                            self.state.health.ok_count,
+                            self.state.health.items.len()
+                        ),
+                    );
+                }
+                WorkerEvent::SaveBackupDone(res) => {
+                    self.state.busy_label = None;
+                    self.state.saves = saves_mods::inspect_saves(&self.state.runtime_root);
+                    match res {
+                        Ok(Some((dir, n))) => self.state.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Backed up {n} save files (SHA-256 verified) -> {}",
+                                dir.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("backups")
+                            ),
+                        ),
+                        Ok(None) => self
+                            .state
+                            .set_toast(ToastTone::Info, "No active save files to back up."),
+                        Err(e) => self
+                            .state
+                            .set_toast(ToastTone::Error, format!("Save backup failed: {e}")),
+                    }
+                }
+                WorkerEvent::SaveMigrateDone(res) => {
+                    self.state.busy_label = None;
+                    self.state.saves = saves_mods::inspect_saves(&self.state.runtime_root);
+                    match res {
+                        Ok(rep) => self.state.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Migrated {} save files ({}, {} SHA-256 verified){}",
+                                rep.files_copied,
+                                format_bytes(rep.bytes_copied),
+                                rep.sha256_verified,
+                                if rep.backup_dir.is_some() {
+                                    " — previous saves backed up!"
+                                } else {
+                                    "."
+                                }
+                            ),
+                        ),
+                        Err(e) => self
+                            .state
+                            .set_toast(ToastTone::Error, format!("Save migration failed: {e}")),
+                    }
+                }
+                WorkerEvent::UpdateCheckDone(res) => {
+                    self.state.updates.checking = false;
+                    if !self.state.updates.downloading {
+                        self.state.busy_label = None;
+                    }
+                    let now_disp = runtime::format_timestamp_display(std::time::SystemTime::now());
+                    self.state.config.last_update_check = now_disp.clone();
+                    let _ = self.state.config.save(&self.state.runtime_root);
+                    self.state.updates.latest_checked_display = Some(now_disp);
+                    match res {
+                        Ok(releases) => {
+                            self.state.updates.releases = releases;
+                            self.state.updates.progress = 1.0;
+                            self.state.updates.last_error = None;
+                            if self.state.has_newer_release() {
+                                let tag = self
+                                    .state
+                                    .latest_release()
+                                    .map(|r| r.tag_name.clone())
+                                    .unwrap_or_else(|| "newer".to_owned());
+                                self.state.updates.status_line = format!(
+                                    "New release {tag} available on GTAHub (SHA-256 ready)."
+                                );
+                                self.state.set_toast(
+                                    ToastTone::Success,
+                                    format!("Update {tag} found on GTAHub!"),
+                                );
+                            } else {
+                                self.state.updates.status_line = format!(
+                                    "You are running the latest PegasusVI v{}.",
+                                    pegasus_core::VERSION
+                                );
+                                self.state.set_toast(
+                                    ToastTone::Success,
+                                    "Checked GTAHub — PegasusVI is up to date.",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.state.updates.progress = 0.0;
+                            self.state.updates.last_error =
+                                Some(format!("GTAHub check failed: {e}"));
+                            self.state
+                                .set_toast(ToastTone::Error, format!("Update check failed: {e}"));
+                        }
+                    }
+                }
+                WorkerEvent::UpdateProgress { status, progress } => {
+                    self.state.updates.downloading = true;
+                    self.state.updates.status_line = status;
+                    self.state.updates.progress = progress;
+                }
+                WorkerEvent::UpdateApplyDone { kind, result } => {
+                    self.state.updates.downloading = false;
+                    self.state.busy_label = None;
+                    self.state.updates.snapshots =
+                        updater::list_rollback_snapshots(&self.state.runtime_root);
+                    self.state.refresh_dlss_flags();
+                    self.state.health = health::run_health_checks(
+                        &self.state.runtime_root,
+                        &self.state.config,
+                        &self.state.hardware,
+                    );
+                    match result {
+                        Ok(rep) => {
+                            self.state.updates.progress = 1.0;
+                            self.state.updates.last_error = None;
+                            let snap_note = rep
+                                .snapshot_id
+                                .as_deref()
+                                .map(|id| format!(", backup {id}"))
+                                .unwrap_or_default();
+                            let msg = format!(
+                                "{kind} ({}) installed ({} files, SHA-256 {}...{snap_note}){}",
+                                rep.asset_name,
+                                rep.files_extracted,
+                                &rep.sha256[..12.min(rep.sha256.len())],
+                                if rep.self_updated {
+                                    " — restart launcher to load updated UI"
+                                } else {
+                                    ""
+                                }
+                            );
+                            self.state.updates.status_line = msg.clone();
+                            self.state.set_toast(ToastTone::Success, msg);
+                        }
+                        Err(e) => {
+                            self.state.updates.progress = 0.0;
+                            self.state.updates.last_error = Some(e.clone());
+                            self.state
+                                .set_toast(ToastTone::Error, format!("{kind} failed: {e}"));
+                        }
+                    }
+                }
+                WorkerEvent::SnapshotCreated(res) => {
+                    self.state.busy_label = None;
+                    self.state.updates.snapshots =
+                        updater::list_rollback_snapshots(&self.state.runtime_root);
+                    match res {
+                        Ok(snap) => self.state.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Created rollback snapshot {} ({} files).",
+                                snap.id, snap.file_count
+                            ),
+                        ),
+                        Err(e) => self
+                            .state
+                            .set_toast(ToastTone::Error, format!("Snapshot failed: {e}")),
+                    }
+                }
+                WorkerEvent::SnapshotRestored(res) => {
+                    self.state.busy_label = None;
+                    match res {
+                        Ok((id, n)) => self.state.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Restored snapshot {id} ({n} files). Restart launcher if updated."
+                            ),
+                        ),
+                        Err(e) => self
+                            .state
+                            .set_toast(ToastTone::Error, format!("Rollback failed: {e}")),
+                    }
+                }
+            }
+        }
+        if dirty {
+            self.invalidate();
+        }
+    }
+}
+
+/// Focuses an existing PegasusVI Launcher window if already running.
+pub fn focus_existing_instance() {
+    // SAFETY: Standard Win32 window lookup and foreground activation.
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(WINDOW_CLASS_NAME, PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+/// Creates and runs the native Win32 + Direct2D Obsidian & Gold launcher window.
+pub fn run_gui_window(runtime_root: PathBuf) -> Result<()> {
+    // SAFETY: Full Win32 message loop running on STA COM apartment thread.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hmodule = GetModuleHandleW(None)?;
+        let hinst = HINSTANCE(hmodule.0);
+
+        let icon = LoadImageW(
+            Some(hinst),
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE,
+        )
+        .ok()
+        .map(|h| windows::Win32::UI::WindowsAndMessaging::HICON(h.0))
+        .unwrap_or_default();
+
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            hIcon: icon,
+            hIconSm: icon,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: WINDOW_CLASS_NAME,
+            ..Default::default()
+        };
+        let atom = RegisterClassExW(&wc);
+        if atom == 0 {
+            anyhow::bail!("RegisterClassExW failed");
+        }
+
+        let title =
+            runtime::str_to_wide_null(&format!("PegasusVI Launcher v{}", pegasus_core::VERSION));
+
+        let mut desired = RECT {
+            left: 0,
+            top: 0,
+            right: theme::DEFAULT_WIDTH as i32,
+            bottom: theme::DEFAULT_HEIGHT as i32,
+        };
+        let _ = AdjustWindowRectExForDpi(
+            &mut desired,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE(0),
+            96,
+        );
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            WINDOW_CLASS_NAME,
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            desired.right - desired.left,
+            desired.bottom - desired.top,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )?;
+
+        // Windows 11 native Obsidian title bar & border via DWM attributes.
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_mode).cast(),
+            size_of::<i32>() as u32,
+        );
+        let cap_col = theme::DWM_CAPTION_COLORREF;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const cap_col).cast(),
+            size_of::<u32>() as u32,
+        );
+        let bdr_col = theme::DWM_BORDER_COLORREF;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const bdr_col).cast(),
+            size_of::<u32>() as u32,
+        );
+        let txt_col = theme::DWM_TEXT_COLORREF;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&raw const txt_col).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        let app = Box::new(RefCell::new(WindowApp::new(hwnd, runtime_root)?));
+        let app_ptr = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+
+        // Adjust initial window size for actual monitor DPI if > 96.
+        let actual_dpi = GetDpiForWindow(hwnd).max(96);
+        if actual_dpi != 96 {
+            let scale = actual_dpi as f32 / 96.0;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: (theme::DEFAULT_WIDTH * scale).round() as i32,
+                bottom: (theme::DEFAULT_HEIGHT * scale).round() as i32,
+            };
+            let _ = AdjustWindowRectExForDpi(
+                &mut rc,
+                WS_OVERLAPPEDWINDOW,
+                false,
+                WINDOW_EX_STYLE(0),
+                actual_dpi,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Reclaim heap-allocated app state after `WM_DESTROY`.
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowApp>;
+        if !ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` stores our `Box<RefCell<WindowApp>>` pointer while window is alive.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowApp>;
+
+    if msg == WM_GETMINMAXINFO {
+        let mmi = lparam.0 as *mut MINMAXINFO;
+        if !mmi.is_null() {
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+            let scale = dpi / 96.0;
+            unsafe {
+                (*mmi).ptMinTrackSize.x = (theme::MIN_WIDTH as f32 * scale).round() as i32;
+                (*mmi).ptMinTrackSize.y = (theme::MIN_HEIGHT as f32 * scale).round() as i32;
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+
+    if !ptr.is_null() {
+        let cell = unsafe { &*ptr };
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe { BeginPaint(hwnd, &mut ps) };
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.render();
+                }
+                unsafe {
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            WM_SIZE => {
+                let w = (lparam.0 & 0xFFFF) as u32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.on_resize(w, h);
+                }
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.dpi = new_dpi.max(96) as f32;
+                    app.discard_target();
+                    app.invalidate();
+                }
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    unsafe {
+                        let r = *suggested;
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                            hwnd,
+                            None,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 as i32) << 16 >> 16;
+                let y = (lparam.0 as i32) >> 16;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.on_mouse_move(x, y);
+                }
+                return LRESULT(0);
+            }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) == 1 {
+                    let is_hand = cell
+                        .try_borrow()
+                        .map(|a| a.state.hovered_action.is_some())
+                        .unwrap_or(false);
+                    unsafe {
+                        if let Ok(cur) =
+                            LoadCursorW(None, if is_hand { IDC_HAND } else { IDC_ARROW })
+                        {
+                            SetCursor(Some(cur));
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
+            WM_LBUTTONUP => {
+                let x = (lparam.0 as i32) << 16 >> 16;
+                let y = (lparam.0 as i32) >> 16;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.on_click(x, y);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let wheel = ((wparam.0 >> 16) as u16) as i16;
+                let delta = -(wheel as f32 / 120.0) * 56.0;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.state.scroll_by(delta);
+                    app.invalidate();
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    match vk {
+                        x if x == VK_1.0 => app.handle_action(ActionId::SelectTab(Tab::Play)),
+                        x if x == VK_2.0 => app.handle_action(ActionId::SelectTab(Tab::Health)),
+                        x if x == VK_3.0 => app.handle_action(ActionId::SelectTab(Tab::Shaders)),
+                        x if x == VK_4.0 => app.handle_action(ActionId::SelectTab(Tab::ModsSaves)),
+                        x if x == VK_5.0 => {
+                            app.handle_action(ActionId::SelectTab(Tab::CrashDoctor))
+                        }
+                        x if x == VK_6.0 => app.handle_action(ActionId::SelectTab(Tab::Updates)),
+                        x if x == VK_TAB.0 => {
+                            let next =
+                                Tab::ALL[(app.state.active_tab.index() + 1) % Tab::ALL.len()];
+                            app.handle_action(ActionId::SelectTab(next));
+                        }
+                        x if x == VK_RETURN.0 && app.state.active_tab == Tab::Play => {
+                            if app.state.config.title_exe().is_some() {
+                                app.handle_action(ActionId::LaunchGame);
+                            }
+                        }
+                        x if x == VK_ESCAPE.0 => {
+                            if app.state.confirm_clear_cache {
+                                app.state.confirm_clear_cache = false;
+                                app.invalidate();
+                            } else {
+                                app.post_worker(WorkerEvent::ShaderStatsReady(
+                                    app.state.shaders.clone(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_APP_WORKER => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.drain_worker_events();
+                }
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.prewarm_cancel.store(true, Ordering::Relaxed);
+                    app.update_cancel.store(true, Ordering::Relaxed);
+                    let _ = app.state.config.save(&app.state.runtime_root);
+                    app.discard_target();
+                }
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}

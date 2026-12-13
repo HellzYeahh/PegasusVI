@@ -14,12 +14,27 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path (Split-Path -Parent $repoRoot) "pegasus-public\bin"
 }
 
+$portableRoot = if ((Split-Path -Leaf $OutDir).Equals("bin", [System.StringComparison]::OrdinalIgnoreCase)) {
+    Split-Path -Parent $OutDir
+} else {
+    $OutDir
+}
+$resolvedOutRoot = [System.IO.Path]::GetFullPath($portableRoot).TrimEnd('\') + '\'
+
 $busy = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ProcessName -in @("pegasus", "game_scarlett_master")
+    if ($_.ProcessName -notin @("pegasus", "pegasus-launcher", "game_scarlett_master")) {
+        return $false
+    }
+    $procPath = $null
+    try { $procPath = $_.Path } catch {}
+    if ([string]::IsNullOrWhiteSpace($procPath)) {
+        return $true
+    }
+    [System.IO.Path]::GetFullPath($procPath).StartsWith($resolvedOutRoot, [System.StringComparison]::OrdinalIgnoreCase)
 }
 if ($busy) {
     $names = ($busy | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ", "
-    throw "Stop running PegasusVI/title processes before staging binaries: $names"
+    throw "Stop running PegasusVI/title processes inside '$portableRoot' before staging binaries: $names"
 }
 
 if ($Offline) {
@@ -28,23 +43,22 @@ if ($Offline) {
 
 # Build compiler flags: portable baseline x86-64 by default (universal across all x64 CPUs),
 # or local CPU tuning when -Native is passed. Always strip local machine paths and PDB paths.
-$flags = New-Object System.Collections.Generic.List[string]
-$flags.Add("-C link-arg=/PDBALTPATH:pegasus.pdb")
+$baseFlags = New-Object System.Collections.Generic.List[string]
 
 if ($Native) {
-    $flags.Add("-C target-cpu=native")
+    $baseFlags.Add("-C target-cpu=native")
 }
 
 function Add-PathRemap([string]$from, [string]$to) {
     if ([string]::IsNullOrWhiteSpace($from)) { return }
     $clean = $from.TrimEnd('\', '/')
-    $flags.Add("--remap-path-prefix=$clean=$to")
+    $baseFlags.Add("--remap-path-prefix=$clean=$to")
     # Also map drive-letter case variant on Windows (rustc may normalize drive letter casing).
     if ($clean.Length -ge 2 -and $clean[1] -eq ':') {
         $altDrive = if ([char]::IsUpper($clean[0])) { [char]::ToLowerInvariant($clean[0]) } else { [char]::ToUpperInvariant($clean[0]) }
         $alt = $altDrive + $clean.Substring(1)
         if ($alt -cne $clean) {
-            $flags.Add("--remap-path-prefix=$alt=$to")
+            $baseFlags.Add("--remap-path-prefix=$alt=$to")
         }
     }
 }
@@ -98,29 +112,48 @@ if ($LASTEXITCODE -eq 0 -and $sysroot) {
     Add-PathRemap ($sysroot.Trim()) "/rust"
 }
 
-$env:RUSTFLAGS = ($flags -join " ")
+$pegasusFlags = @("-C link-arg=/PDBALTPATH:pegasus.pdb") + $baseFlags.ToArray()
+$launcherFlags = @("-C link-arg=/PDBALTPATH:pegasus-launcher.pdb") + $baseFlags.ToArray()
 
-$cargoArgs = New-Object System.Collections.Generic.List[string]
-$cargoArgs.Add("build")
+$pegasusArgs = New-Object System.Collections.Generic.List[string]
+$pegasusArgs.Add("build")
 if ($Offline) {
-    $cargoArgs.Add("--offline")
+    $pegasusArgs.Add("--offline")
 }
-$cargoArgs.Add("--release")
-$cargoArgs.Add("-p")
-$cargoArgs.Add("pegasus")
+$pegasusArgs.Add("--release")
+$pegasusArgs.Add("-p")
+$pegasusArgs.Add("pegasus")
+
+$launcherArgs = New-Object System.Collections.Generic.List[string]
+$launcherArgs.Add("build")
+if ($Offline) {
+    $launcherArgs.Add("--offline")
+}
+$launcherArgs.Add("--release")
+$launcherArgs.Add("-p")
+$launcherArgs.Add("pegasus-launcher")
 
 Write-Host "[pegasus-build] mode=$(if ($Native) { 'native' } else { 'portable-x86_64' })"
 Write-Host "[pegasus-build] out=$OutDir"
+Write-Host "[pegasus-build] launcher-out=$portableRoot"
 
 Push-Location $repoRoot
 try {
-    & cargo @cargoArgs
+    $env:RUSTFLAGS = ($pegasusFlags -join " ")
+    & cargo @pegasusArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed with exit code $LASTEXITCODE"
+        throw "cargo build -p pegasus failed with exit code $LASTEXITCODE"
+    }
+
+    $env:RUSTFLAGS = ($launcherFlags -join " ")
+    & cargo @launcherArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build -p pegasus-launcher failed with exit code $LASTEXITCODE"
     }
 
     if ($Test) {
         Write-Host "[pegasus-build] Running workspace tests..."
+        $env:RUSTFLAGS = ($pegasusFlags -join " ")
         $testArgs = @("test", "--workspace")
         if ($Offline) { $testArgs = @("test", "--offline", "--workspace") }
         & cargo @testArgs
@@ -134,9 +167,18 @@ try {
         throw "Missing compiled binary: $srcExe"
     }
 
+    $srcLauncher = Join-Path $repoRoot "target\release\pegasus-launcher.exe"
+    if (-not (Test-Path -LiteralPath $srcLauncher -PathType Leaf)) {
+        throw "Missing compiled binary: $srcLauncher"
+    }
+
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $dstExe = Join-Path $OutDir "pegasus.exe"
     Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
+
+    New-Item -ItemType Directory -Force -Path $portableRoot | Out-Null
+    $dstLauncher = Join-Path $portableRoot "pegasus-launcher.exe"
+    Copy-Item -LiteralPath $srcLauncher -Destination $dstLauncher -Force
 
     $srcShaders = Join-Path $repoRoot "target\shader-replace"
     if (-not (Test-Path -LiteralPath $srcShaders -PathType Container)) {
@@ -147,10 +189,13 @@ try {
     Get-ChildItem -LiteralPath $dstShaders -Force -ErrorAction SilentlyContinue | Remove-Item -Force -Recurse
     Copy-Item -Path (Join-Path $srcShaders "*") -Destination $dstShaders -Force -Recurse
 
-    $dxilCount = @(Get-ChildItem -LiteralPath $dstShaders -Filter "*.dxil").Count
+    $dxilCount = @(Get-ChildItem -LiteralPath $dstShaders -Filter "*.dxil" -Recurse).Count
     $vi = (Get-Item -LiteralPath $dstExe).VersionInfo
+    $viLauncher = (Get-Item -LiteralPath $dstLauncher).VersionInfo
     Write-Host "[pegasus-build] Staged: $dstExe ($((Get-Item -LiteralPath $dstExe).Length) bytes)"
     Write-Host "[pegasus-build] VersionInfo: $($vi.ProductName) $($vi.FileVersion) ($($vi.OriginalFilename))"
+    Write-Host "[pegasus-build] Staged: $dstLauncher ($((Get-Item -LiteralPath $dstLauncher).Length) bytes)"
+    Write-Host "[pegasus-build] Launcher VersionInfo: $($viLauncher.ProductName) $($viLauncher.FileVersion) ($($viLauncher.OriginalFilename))"
     Write-Host "[pegasus-build] Replacement shaders: $dxilCount .dxil"
 } finally {
     Pop-Location

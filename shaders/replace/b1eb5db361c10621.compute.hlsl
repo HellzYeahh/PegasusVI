@@ -17,9 +17,12 @@
 // +0x80 where that cell's c is above 255; it counts where the relative difference of its depth to the pixel's
 // (with the dwords at +8 of table 1 +0's constants) is below a bound made from the normal. The lane stores the
 // weighted means of value and class the same way (0x2464). The lanes whose cell value at +0xa0 is above 10 and
-// whose class is 0 (0x21ec, 0x221c, 0x2240) store instead the square root of the sum of their value and the values
-// of eight lanes of the wave at dx, dy = +-2 (below, "The eight reads"). The constants' names are not read; the
-// arithmetic and the addresses are the console's.
+// whose class is 0 (0x21ec, 0x221c, 0x2240) run a 3x3 stride-2 box average of their value and the values of eight
+// lanes of the wave at dx, dy = +-2 (below, "The eight reads"). The shipping console binary omitted the 1/9
+// normalization before sqrt + 6-bit packing, producing 0..189 in the low 6 bits (wrapping modulo 64 into two
+// concentric bright/dark shadow rings and corrupting the upper 2-bit sample count on wide moving penumbras). This
+// replacement normalizes the 9-tap sum by 1/9 and clamps the 6-bit shadow payload to 0..63 on both stores. The
+// constants' names are not read; the remaining arithmetic and the addresses are the console's.
 //
 // Made from the translation, decompiled, its bindings restored as shaders/replace/README.md states them: heap views
 // through ResourceDescriptorHeap typed as the translation's handles (Texture2D<float4>, RWTexture2D<float4>,
@@ -407,7 +410,7 @@ void comp_main()
     uint _1050 = ((((_1008 > 2139095040u) ? (((_1008 >> 13u) & 1023u) | 32256u) : ((_1008 < 947912704u) ? (_1027 + (((_1026 >> _1028) & 1u) & (uint((_1026 & ((1u << _1028) - 1u)) != 0u) | (_1027 & 1u)))) : ((_1008 == 2139095040u) ? 31744u : ((_1014 >= 31744u) ? 31744u : _1014)))) | ((_924 >> 16u) & 32768u)) & 65535u) << 16u;
     uint _1052 = _925 ? (((_925 ? ((_938 & 4294901760u) | ((((_951 > 2139095040u) ? (((_951 >> 13u) & 1023u) | 32256u) : ((_951 < 947912704u) ? (_978 + (((_977 >> _979) & 1u) & (uint((_977 & ((1u << _979) - 1u)) != 0u) | (_978 & 1u)))) : ((_951 == 2139095040u) ? 31744u : ((_959 >= 31744u) ? 31744u : _959)))) | ((_938 >> 16u) & 32768u)) & 65535u)) : _938) & 65535u) | _1050) : _938;
     uint _1055 = _925 ? uint(asfloat(_925 ? asuint(_943) : _177)) : _177;
-    uint _1068 = ((_925 ? ((3u < _1055) ? 3u : _1055) : _177) << 6u) | (_925 ? uint(asfloat(_925 ? asuint(mad(63.0f, asfloat(_925 ? asuint(sqrt(asfloat(_938))) : _928), 0.5f)) : _928)) : _928);
+    uint _1068 = ((_925 ? ((3u < _1055) ? 3u : _1055) : _177) << 6u) | (_925 ? min(63u, uint(asfloat(_925 ? asuint(mad(63.0f, asfloat(_925 ? asuint(sqrt(saturate(asfloat(_938)))) : _928), 0.5f)) : _928))) : _928);
     uint _1069 = _925 ? _1068 : _73;
     uint _1072 = _925 ? ((_78 + (_925 ? (_73 << 3u) : _482)) << 2u) : _928;
     uint _1074 = _925 ? (_327 + _78) : _482;
@@ -1471,7 +1474,7 @@ void comp_main()
     // (v_readlane at 8 clamp(v1 + dy, 0, 7) + clamp(v0 + dx, 0, 7)). v5 is not written in any lane
     // from before the first read to after the last, so each lane writes it once into its dword, one
     // barrier, and the lanes of the loops' EXEC read it.
-    xch[_335] = _4852;
+    xch[_335] = asuint(_1102 ? saturate(asfloat(_4852)) : saturate(asfloat(_938)));
     GroupMemoryBarrierWithGroupSync();
     uint _4941 = _545;
     if (_4913)
@@ -1479,7 +1482,7 @@ void comp_main()
         _4941 = xch[_4937];
     }
     uint _4979 = _4913 ? (2u + _1069) : _1074;
-    precise float _4981 = asfloat(_4941) + asfloat(_4852);
+    precise float _4981 = asfloat(_4941) + saturate(asfloat(_4852));
     uint _4985 = (int(_4979) < int(0u)) ? _4979 : 0u;
     uint _4987 = (int(_4979) > int(0u)) ? _4979 : 0u;
     uint _4989 = (int(_4987) < int(7u)) ? _4987 : 7u;
@@ -1548,11 +1551,13 @@ void comp_main()
     {
         _5309 = xch[_5305];
     }
-    precise float _5347 = asfloat(_5309) + asfloat(_5303);
+    // Normalize the 9-tap (center + 8 stride-2 neighbors) box sum by 1/9 and clamp to [0, 1]
+    // before 2:6 packing so wide moving penumbras never overflow the 6-bit payload into bits 6..7.
+    precise float _5347 = saturate((asfloat(_5309) + asfloat(_5303)) * (1.0f / 9.0f));
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     precise float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
-    uint _5377 = ((_1102 ? ((3u < _5369) ? 3u : _5369) : _5349) << 6u) | (_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? asuint(sqrt(asfloat(_5349))) : _5303), 0.5f)) : _5303)) : _5303);
+    uint _5377 = ((_1102 ? ((3u < _5369) ? 3u : _5369) : _5349) << 6u) | (_1102 ? min(63u, uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? asuint(sqrt(saturate(asfloat(_5349)))) : _5303), 0.5f)) : _5303))) : _5303);
     if (_1102)
     {
         heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = float4(asfloat(_1102 ? _5377 : _5303), asfloat(_1102 ? _5377 : _1079), asfloat(_1102 ? _5377 : _1078), asfloat(_1102 ? _5377 : _1077));

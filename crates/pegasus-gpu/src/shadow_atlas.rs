@@ -52,7 +52,7 @@ enum Role {
 impl Role {
     fn of(shader_hash: &str) -> Option<Role> {
         match shader_hash {
-            "b1eb5db361c10621" => Some(Role::Denoise),
+            "b1eb5db361c10621" | "c07823591d4c66c0" => Some(Role::Denoise),
             "96ccb14ef981fd85" // Eighth
             | "0e64f14fae060d04" // Quarter
             | "002e93a6cc2aa355" // Half
@@ -597,9 +597,21 @@ fn unpack_2_6_to_linear_u8(packed: u8) -> u8 {
     (s * s * 255.0f32 + 0.5f32) as u8
 }
 
+/// CPU mirror of the fixed denoiser's `2:6` atlas pack (`(min(k, 3) << 6) | min(63, round(63 * sqrt(sat(v))))`).
+#[cfg(test)]
+fn pack_2_6_shadow(sample_count: u8, value: f32) -> u8 {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let payload = ((63.0f32 * clamped.sqrt() + 0.5f32) as u32).min(63) as u8;
+    ((sample_count.min(3)) << 6) | payload
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Role, unpack_2_6_to_linear_u8};
+    use super::{Role, pack_2_6_shadow, unpack_2_6_to_linear_u8};
 
     #[test]
     fn unpack_2_6_handles_sample_count_bits_and_endpoints() {
@@ -626,8 +638,80 @@ mod tests {
     }
 
     #[test]
+    fn poisson_wide_penumbra_unnormalized_sum_wraps_twice_and_normalized_fix_is_monotonic() {
+        // Reproduce the exact shipping bug in CS_DenoiseShadowMaskPoissonDisc: summing 9 taps
+        // without dividing by 9 yields 0..189 in the low 6 bits, wrapping mod 64 at p = 1/9 and
+        // p = 4/9 (two bright/dark radiating rings) and poisoning bits 6..7 (sample_count = 1..2).
+        let mut buggy_wrap_drops = 0usize;
+        let mut prev_buggy = 0u8;
+        let mut poisoned_k_seen = false;
+        let mut prev_fixed = 0u8;
+
+        for step in 0..=200 {
+            let p = step as f32 / 200.0;
+            let sum9 = 9.0 * p;
+
+            let buggy_packed = (63.0f32 * sum9.sqrt() + 0.5f32) as u8;
+            if (buggy_packed >> 6) != 0 {
+                poisoned_k_seen = true;
+            }
+            let buggy_unpacked = unpack_2_6_to_linear_u8(buggy_packed);
+            if prev_buggy > 200 && buggy_unpacked < 50 {
+                buggy_wrap_drops += 1;
+            }
+            prev_buggy = buggy_unpacked;
+
+            let fixed_packed = pack_2_6_shadow(0, sum9 * (1.0f32 / 9.0f32));
+            assert_eq!(fixed_packed >> 6, 0, "sample_count bits must stay 0");
+            assert!((fixed_packed & 63) <= 63);
+            let fixed_unpacked = unpack_2_6_to_linear_u8(fixed_packed);
+            assert!(
+                fixed_unpacked >= prev_fixed,
+                "fixed unpack regressed at step {step}: {fixed_unpacked} < {prev_fixed}"
+            );
+            prev_fixed = fixed_unpacked;
+        }
+
+        assert_eq!(
+            buggy_wrap_drops, 2,
+            "un-normalized 9-tap sum must wrap twice"
+        );
+        assert!(
+            poisoned_k_seen,
+            "un-normalized 9-tap sum must overflow bits 6..7"
+        );
+        assert_eq!(prev_fixed, 255);
+        // Out-of-range and NaN inputs must never overflow bits 6..7.
+        assert_eq!(pack_2_6_shadow(0, 9.0), 63);
+        assert_eq!(pack_2_6_shadow(2, f32::NAN), 2 << 6);
+    }
+
+    #[test]
+    fn denoise_replacement_shaders_normalize_nine_tap_box_sum_and_clamp_payload() {
+        let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        for hash in ["b1eb5db361c10621", "c07823591d4c66c0"] {
+            let path = replace_dir.join(format!("{hash}.compute.hlsl"));
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            assert!(
+                src.contains("* (1.0f / 9.0f)"),
+                "{hash} must normalize its 9-tap wide-penumbra box sum by 1/9"
+            );
+            assert!(
+                src.matches("min(63u,").count() >= 2,
+                "{hash} must clamp the 6-bit shadow payload to 0..=63 on both stores"
+            );
+        }
+    }
+
+    #[test]
     fn roles_views_and_layouts() {
         assert_eq!(Role::of("b1eb5db361c10621"), Some(Role::Denoise));
+        assert_eq!(Role::of("c07823591d4c66c0"), Some(Role::Denoise));
         for tracer in [
             "96ccb14ef981fd85",
             "0e64f14fae060d04",

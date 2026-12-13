@@ -31,7 +31,7 @@ The `F1` menu's footer has two lines for a row's description, so the menu states
 
 ## Upscaler & Frame Generation Libraries
 
-The git source repository contains no third-party `.dll` binaries. Official signed NVIDIA DLSS / Ray Reconstruction / Frame Generation libraries are provided as separate optional release archives (`PegasusVI-v2.4.0-nvidia-dlss-sr-fg.zip` and `PegasusVI-v2.4.0-nvidia-dlss-rr.zip`, extracted into `bin\dlss\`), while AMD FSR 3.1 libraries can optionally be dropped into `bin\fsr\`:
+The git source repository contains no third-party `.dll` binaries. Official signed NVIDIA DLSS / Ray Reconstruction / Frame Generation libraries are provided as separate optional release archives (`PegasusVI-v2.5.0-nvidia-dlss-sr-fg.zip` and `PegasusVI-v2.5.0-nvidia-dlss-rr.zip`, extracted into `bin\dlss\`), while AMD FSR 3.1 libraries can optionally be dropped into `bin\fsr\`:
 
 - **NVIDIA DLSS (`bin\dlss\` or `PEGASUS_DLSS_PATH`):** *(optional NVIDIA RTX release packs)*
   - `nvngx_dlss.dll` (DLSS Super Resolution)

@@ -6,8 +6,9 @@ Extract or build the PegasusVI release directory (`pegasus-public\`) so it looks
 
 ```text
 pegasus-public\
-├── configure.cmd            Interactive first-time setup
-├── play.cmd                 Main launcher
+├── pegasus-launcher.exe     Native Direct2D GUI launcher, PC Health Doctor, Pre-Warmer, Save/Mod Manager & Updater
+├── configure.cmd            CLI first-time setup (alternative to the launcher)
+├── play.cmd                 CLI main launcher (alternative to the launcher)
 ├── settings.example.ini     Example graphics & overlay settings
 ├── controls.example.ini     Optional custom Mouse & Keyboard bindings
 ├── LICENSE
@@ -32,8 +33,8 @@ pegasus-public\
 
 ## 2. First-Time Setup
 
-1. Run **`configure.cmd`** and enter the path to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files). This saves the path to `game-dir.txt`.
-2. **NVIDIA GPUs:** Open **PowerShell as Administrator** inside `pegasus-public\` and increase the NVIDIA driver shader heap once (prevents `0x887A0005` Device Removed crashes):
+1. Launch **`pegasus-launcher.exe`** (or run **`configure.cmd`** if you prefer CLI setup) and select your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files). This saves the path to `game-dir.txt`.
+2. **NVIDIA GPUs:** Use the launcher's **PC Health → 1-Click Auto-Fix**, or open **PowerShell as Administrator** inside `pegasus-public\` and increase the NVIDIA driver shader heap once (prevents `0x887A0005` Device Removed crashes):
    ```powershell
    .\bin\pegasus.exe nv-profile --mb 2048
    ```

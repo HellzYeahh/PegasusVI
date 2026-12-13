@@ -6,5 +6,6 @@
 *.wpix
 *.rdc
 *.png
+!assets/pegasus-logo.png
 *.profraw
 *.profdata

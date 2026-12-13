@@ -1,0 +1,496 @@
+//! Runtime root discovery, `game_scarlett_master.exe` auto-detection, `pegasus-launcher.ini`
+//! persistence, Win32 shell/dialog/clipboard utilities, and game launching.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+    IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_core::{PCWSTR, w};
+
+use crate::settings_io::QuickSettings;
+
+const CF_UNICODETEXT_ID: u32 = 13;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Launcher-specific preferences stored in `<runtime_root>\pegasus-launcher.ini`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherConfig {
+    pub game_dir: Option<PathBuf>,
+    pub skip_intro: bool,
+    pub d3d12_debug: bool,
+    pub extra_args: String,
+    pub last_update_check: String,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            game_dir: None,
+            skip_intro: true,
+            d3d12_debug: false,
+            extra_args: String::new(),
+            last_update_check: String::new(),
+        }
+    }
+}
+
+impl LauncherConfig {
+    pub fn load(runtime_root: &Path) -> Self {
+        let mut cfg = Self::default();
+        let ini_path = runtime_root.join("pegasus-launcher.ini");
+        if let Ok(text) = fs::read_to_string(&ini_path) {
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+                    continue;
+                }
+                let Some((k, v)) = t.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "game_dir" if !val.is_empty() => cfg.game_dir = Some(PathBuf::from(val)),
+                    "skip_intro" => {
+                        cfg.skip_intro = matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "1" | "on" | "true" | "yes"
+                        );
+                    }
+                    "d3d12_debug" => {
+                        cfg.d3d12_debug = matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "1" | "on" | "true" | "yes"
+                        );
+                    }
+                    "extra_args" => cfg.extra_args = val.to_owned(),
+                    "last_update_check" => cfg.last_update_check = val.to_owned(),
+                    _ => {}
+                }
+            }
+        }
+        if cfg
+            .game_dir
+            .as_ref()
+            .is_none_or(|d| !d.join("game_scarlett_master.exe").is_file())
+        {
+            if let Some(found) = auto_detect_game_dir(runtime_root) {
+                cfg.game_dir = Some(found);
+            }
+        }
+        cfg
+    }
+
+    pub fn save(&self, runtime_root: &Path) -> Result<()> {
+        let ini_path = runtime_root.join("pegasus-launcher.ini");
+        let game_str = self
+            .game_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let body = format!(
+            "; PegasusVI Native Launcher configuration\r\n\
+             [launcher]\r\n\
+             game_dir = {game_str}\r\n\
+             skip_intro = {}\r\n\
+             d3d12_debug = {}\r\n\
+             extra_args = {}\r\n\
+             last_update_check = {}\r\n",
+            if self.skip_intro { "on" } else { "off" },
+            if self.d3d12_debug { "on" } else { "off" },
+            self.extra_args.trim(),
+            self.last_update_check.trim(),
+        );
+        fs::write(&ini_path, body).with_context(|| format!("writing {}", ini_path.display()))?;
+
+        // Also keep `game-dir.txt` synced if a valid game directory is configured and doesn't
+        // contradict an existing valid file.
+        if let Some(gd) = &self.game_dir {
+            if gd.join("game_scarlett_master.exe").is_file() {
+                let gdf = runtime_root.join("game-dir.txt");
+                if !gdf.is_file() {
+                    let _ = fs::write(&gdf, format!("{}\r\n", gd.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn title_exe(&self) -> Option<PathBuf> {
+        let p = self.game_dir.as_ref()?.join("game_scarlett_master.exe");
+        p.is_file().then_some(p)
+    }
+}
+
+/// Resolves the PegasusVI runtime root directory (where `bin\pegasus.exe`, `cache\`, and `data\` live).
+pub fn resolve_runtime_root(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("bin").join("pegasus.exe").is_file() {
+                return exe_dir.to_path_buf();
+            }
+            if exe_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            {
+                if let Some(parent) = exe_dir.parent() {
+                    return parent.to_path_buf();
+                }
+            }
+            // During dev runs from `target/...`, detect a sibling runtime directory if present.
+            for ancestor in exe_dir.ancestors().take(5) {
+                for sibling in ["pegasus-public", "pegasus"] {
+                    let candidate = ancestor.join(sibling);
+                    if candidate.join("bin").join("pegasus.exe").is_file() {
+                        return candidate;
+                    }
+                }
+            }
+            return exe_dir.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Cleans up any leftover `pegasus-launcher.exe.old` file created during a previous self-update.
+pub fn cleanup_self_update_remnant() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old_name = format!(
+            "{}.old",
+            exe.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("pegasus-launcher.exe")
+        );
+        let old_path = exe.with_file_name(old_name);
+        if old_path.is_file() {
+            let _ = fs::remove_file(&old_path);
+        }
+    }
+}
+
+/// Attempts to locate the directory containing `game_scarlett_master.exe`.
+pub fn auto_detect_game_dir(runtime_root: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(env_dir) = std::env::var("PEGASUS_GAME_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+
+    let gdf = runtime_root.join("game-dir.txt");
+    if let Ok(txt) = fs::read_to_string(&gdf) {
+        if let Some(first) = txt.lines().next().map(str::trim) {
+            if !first.is_empty() {
+                candidates.push(PathBuf::from(first));
+            }
+        }
+    }
+
+    candidates.push(runtime_root.to_path_buf());
+    if let Some(parent) = runtime_root.parent() {
+        candidates.push(parent.to_path_buf());
+        if let Ok(rd) = fs::read_dir(parent) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("game_scarlett_master.exe").is_file())
+}
+
+pub fn pegasus_exe_path(runtime_root: &Path) -> PathBuf {
+    let primary = runtime_root.join("bin").join("pegasus.exe");
+    if primary.is_file() {
+        return primary;
+    }
+    let flat = runtime_root.join("pegasus.exe");
+    if flat.is_file() {
+        return flat;
+    }
+    primary
+}
+
+pub fn settings_ini_path(runtime_root: &Path) -> PathBuf {
+    runtime_root
+        .join("data")
+        .join("7952987A")
+        .join("settings.ini")
+}
+
+/// Spawns `bin\pegasus.exe` cleanly detached to launch the game with the user's current settings.
+pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings) -> Result<u32> {
+    let exe = pegasus_exe_path(runtime_root);
+    if !exe.is_file() {
+        bail!("pegasus.exe not found at {}", exe.display());
+    }
+    let title_exe = cfg
+        .title_exe()
+        .context("Locate game_scarlett_master.exe first before launching")?;
+    let game_dir = title_exe.parent().unwrap_or(runtime_root).to_path_buf();
+
+    let cache_dir = runtime_root.join("cache");
+    let data_dir = runtime_root.join("data");
+    let logs_dir = runtime_root.join("logs");
+    let _ = fs::create_dir_all(&cache_dir);
+    let _ = fs::create_dir_all(&data_dir);
+    let _ = fs::create_dir_all(&logs_dir);
+
+    let bin_dir = exe.parent().unwrap_or(runtime_root);
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(runtime_root)
+        .env("PEGASUS_CACHE_DIR", &cache_dir)
+        .env("PEGASUS_DATA_DIR", &data_dir)
+        .env("PEGASUS_GAME_DIR", &game_dir)
+        .env("PEGASUS_SHADER_REPLACE", bin_dir.join("shader-replace"))
+        .env("PEGASUS_DLSS_PATH", bin_dir.join("dlss"))
+        .env("PEGASUS_FSR_PATH", bin_dir.join("fsr"))
+        .env("PEGASUS_DISPLAY_MODE", "borderless")
+        .env("PEGASUS_DS_TRIGGERS", "1");
+
+    if cfg.d3d12_debug {
+        cmd.env("PEGASUS_D3D_DEBUG", "1");
+    }
+
+    cmd.arg("run")
+        .arg(&title_exe)
+        .arg("--execute")
+        .arg("--console")
+        .arg(qs.console_profile.as_ini())
+        .arg("--");
+
+    if cfg.skip_intro {
+        cmd.arg("-skipToIIS");
+    }
+    for extra in cfg.extra_args.split_whitespace() {
+        cmd.arg(extra);
+    }
+
+    // Redirect stdout/stderr into `logs/play.log` so Crash Doctor always has fresh diagnostics.
+    let play_log = logs_dir.join("play.log");
+    if let Ok(log_out) = fs::File::create(&play_log) {
+        if let Ok(log_err) = log_out.try_clone() {
+            cmd.stdout(log_out).stderr(log_err);
+        }
+    }
+
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawning {}", exe.display()))?;
+    Ok(child.id())
+}
+
+pub fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn str_to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Opens a folder or file in Windows Explorer.
+pub fn open_in_explorer(path: &Path) -> Result<()> {
+    let _ = fs::create_dir_all(path);
+    let target = to_wide_null(path.as_os_str());
+    // SAFETY: `target` is valid NUL-terminated UTF-16 for the duration of `ShellExecuteW`.
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        bail!(
+            "ShellExecuteW failed opening {} (code {})",
+            path.display(),
+            rc.0 as isize
+        );
+    }
+    Ok(())
+}
+
+/// Runs `pegasus.exe nv-profile --mb 2048` elevated via UAC (`runas`) to apply NVIDIA's 2 GiB
+/// driver shader heap setting (`0x001ABC0F`).
+pub fn apply_nvidia_shader_heap_elevated(runtime_root: &Path) -> Result<()> {
+    let exe = pegasus_exe_path(runtime_root);
+    if !exe.is_file() {
+        bail!("pegasus.exe not found at {}", exe.display());
+    }
+    let exe_w = to_wide_null(exe.as_os_str());
+    let params_w = str_to_wide_null("nv-profile --mb 2048");
+    let dir_w = to_wide_null(runtime_root.as_os_str());
+    // SAFETY: All wide string pointers remain live during `ShellExecuteW`.
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR(dir_w.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        bail!(
+            "Elevated nv-profile was cancelled or failed (code {})",
+            rc.0 as isize
+        );
+    }
+    Ok(())
+}
+
+/// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
+pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    let wide = str_to_wide_null(text);
+    let byte_len = wide.len() * 2;
+    // SAFETY: Standard Win32 clipboard sequence; ownership of `hmem` passes to OS on success.
+    unsafe {
+        OpenClipboard(None).context("OpenClipboard failed")?;
+        let _ = EmptyClipboard();
+        let hmem: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = CloseClipboard();
+                return Err(e.into());
+            }
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            bail!("GlobalLock returned null");
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_err() {
+            let _ = CloseClipboard();
+            bail!("SetClipboardData failed");
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}
+
+/// Opens a native Win32 `IFileOpenDialog` to pick either a folder or `game_scarlett_master.exe`.
+pub fn pick_path_dialog(owner: HWND, pick_folders: bool, title: &str) -> Option<PathBuf> {
+    // SAFETY: COM apartment is initialized on the UI thread; COM interfaces are released on drop.
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let mut opts = dialog.GetOptions().ok()?;
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if pick_folders {
+            opts |= FOS_PICKFOLDERS;
+        } else {
+            opts |= FOS_FILEMUSTEXIST;
+            let specs = [COMDLG_FILTERSPEC {
+                pszName: w!("Xbox Series Title (game_scarlett_master.exe)"),
+                pszSpec: w!("game_scarlett_master.exe;*.exe"),
+            }];
+            let _ = dialog.SetFileTypes(&specs);
+        }
+        let _ = dialog.SetOptions(opts);
+        let title_w = str_to_wide_null(title);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let mut len = 0usize;
+        while *pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(pwstr.0, len);
+        let path = PathBuf::from(std::ffi::OsString::from_wide(slice));
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        Some(path)
+    }
+}
+
+/// Formats a byte count in human-readable binary units (`GiB`, `MiB`, `KiB`, `B`).
+pub fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a `SystemTime` as `YYYYMMDD_HHMMSS` UTC (zero external chrono crate needed).
+pub fn format_timestamp_compact(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, ss) = unix_secs_to_ymd_hms(secs);
+    format!("{y:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
+}
+
+/// Formats a `SystemTime` as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_timestamp_display(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, _) = unix_secs_to_ymd_hms(secs);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+/// Howard Hinnant's civil-from-days conversion (proleptic Gregorian calendar, UTC).
+pub fn unix_secs_to_ymd_hms(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = (rem / 3600) as u32;
+    let mm = ((rem % 3600) / 60) as u32;
+    let ss = (rem % 60) as u32;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m, d, hh, mm, ss)
+}

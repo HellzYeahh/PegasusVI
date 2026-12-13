@@ -1,0 +1,2143 @@
+//! Shared Direct2D rendering pipeline for all 6 PegasusVI Launcher tabs.
+//!
+//! Used identically by both the live Win32 `ID2D1HwndRenderTarget` and the zero-popup
+//! `--render-preview` `CreateWicBitmapRenderTarget` PNG exporter.
+
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
+};
+
+use crate::crash_doctor::DiagnosisSeverity;
+use crate::hardware::VramTier;
+use crate::health::HealthStatus;
+use crate::runtime::format_bytes;
+use crate::settings_io::{ConsoleProfile, FrameGenPreset, HudMode, UpscalerPreset};
+use crate::shaders::CacheFreshness;
+use crate::theme;
+use crate::ui::widgets::{DrawCtx, TextStyles, rect, rect_wh};
+use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
+use crate::updater;
+
+/// Draws the entire Obsidian & Gold launcher frame and returns the total content height of
+/// the active scrollable tab so the host can clamp mouse-wheel scrolling accurately.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_launcher(
+    factory: &ID2D1Factory,
+    rt: &ID2D1RenderTarget,
+    text: &TextStyles,
+    brush: &ID2D1SolidColorBrush,
+    logo: Option<&ID2D1Bitmap>,
+    state: &LauncherState,
+    width: f32,
+    height: f32,
+    hits: &mut Vec<HitBox>,
+) -> f32 {
+    hits.clear();
+    let mut ctx = DrawCtx {
+        factory,
+        rt,
+        text,
+        brush,
+        logo,
+        hovered: state.hovered_action.as_ref(),
+        hits,
+    };
+
+    // Background obsidian canvas
+    ctx.fill_rect(rect_wh(0.0, 0.0, width, height), theme::BG_OBSIDIAN);
+
+    // 1. Left navigation sidebar (fixed)
+    draw_sidebar(&mut ctx, state, height);
+
+    // 2. Top status header bar (fixed, right of sidebar)
+    draw_topbar(&mut ctx, state, width);
+
+    // 3. Scrollable main content viewport (clipped cleanly between topbar and bottom toast bar)
+    let vp_left = theme::SIDEBAR_W;
+    let vp_top = theme::TOPBAR_H;
+    let vp_right = width;
+    let vp_bottom = (height - theme::TOAST_H).max(vp_top + 60.0);
+    let vp_rect = rect(vp_left, vp_top, vp_right, vp_bottom);
+
+    let scroll = state.current_scroll();
+    let content_x = vp_left + theme::CONTENT_PAD;
+    let content_w = (vp_right - vp_left - theme::CONTENT_PAD * 2.0).max(520.0);
+    let content_top = vp_top + 18.0 - scroll;
+
+    // SAFETY: Balanced `PushAxisAlignedClip` / `PopAxisAlignedClip` on active render target.
+    unsafe {
+        ctx.rt
+            .PushAxisAlignedClip(&vp_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    let content_bottom = match state.active_tab {
+        Tab::Play => draw_play_tab(&mut ctx, state, content_x, content_top, content_w),
+        Tab::Health => draw_health_tab(&mut ctx, state, content_x, content_top, content_w),
+        Tab::Shaders => draw_shaders_tab(&mut ctx, state, content_x, content_top, content_w),
+        Tab::ModsSaves => draw_mods_saves_tab(&mut ctx, state, content_x, content_top, content_w),
+        Tab::CrashDoctor => {
+            draw_crash_doctor_tab(&mut ctx, state, content_x, content_top, content_w)
+        }
+        Tab::Updates => draw_updates_tab(&mut ctx, state, content_x, content_top, content_w),
+    };
+
+    let total_content_h = (content_bottom - content_top) + 36.0;
+    let visible_h = (vp_bottom - vp_top).max(1.0);
+    let max_scroll = (total_content_h - visible_h).max(0.0);
+
+    // Subtle right-edge scroll thumb when content overflows vertically.
+    if max_scroll > 4.0 {
+        let track_x = vp_right - 9.0;
+        let track_top = vp_top + 8.0;
+        let track_h = (visible_h - 16.0).max(40.0);
+        let thumb_h = ((visible_h / total_content_h) * track_h).clamp(28.0, track_h);
+        let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track_top + frac * (track_h - thumb_h);
+        ctx.fill_rounded(
+            rect_wh(track_x, thumb_y, 4.0, thumb_h),
+            2.0,
+            theme::BORDER_STRONG,
+        );
+    }
+
+    // SAFETY: Matches `PushAxisAlignedClip` above.
+    unsafe {
+        ctx.rt.PopAxisAlignedClip();
+    }
+
+    // Clamp hitboxes inside the scrollable content viewport so off-screen items cannot capture clicks.
+    // (Sidebar, topbar, and toast hits are registered outside the clipped region.)
+    for hit in ctx.hits.iter_mut() {
+        let in_content_x = hit.rect.left >= vp_left && hit.rect.top >= vp_top - 4000.0;
+        let is_topbar = hit.rect.bottom <= vp_top + 1.0 && hit.rect.left >= vp_left;
+        let is_toast = hit.rect.top >= vp_bottom - 1.0 && hit.rect.left >= vp_left;
+        if in_content_x && !is_topbar && !is_toast {
+            if hit.rect.bottom <= vp_top || hit.rect.top >= vp_bottom {
+                hit.enabled = false;
+            } else {
+                hit.rect.top = hit.rect.top.max(vp_top);
+                hit.rect.bottom = hit.rect.bottom.min(vp_bottom);
+            }
+        }
+    }
+
+    // 4. Bottom status toast bar (fixed)
+    draw_toast_bar(&mut ctx, state, width, height);
+
+    max_scroll
+}
+
+fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
+    let w = theme::SIDEBAR_W;
+    ctx.fill_rect(rect_wh(0.0, 0.0, w, height), theme::BG_SIDEBAR);
+    ctx.line(w - 0.5, 0.0, w - 0.5, height, theme::BORDER_SUBTLE, 1.0);
+
+    // Brand Crest Header
+    ctx.draw_logo(20.0, 22.0, 48.0);
+    ctx.draw_text(
+        "PEGASUS VI",
+        rect_wh(80.0, 22.0, 146.0, 24.0),
+        &ctx.text.brand,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_pill(
+        rect_wh(80.0, 48.0, 108.0, 20.0),
+        &format!("v{} · NATIVE", pegasus_core::VERSION),
+        theme::GOLD_WASH,
+        theme::GOLD_DIM,
+        theme::GOLD_BRIGHT,
+    );
+
+    ctx.line(18.0, 88.0, w - 18.0, 88.0, theme::BORDER_SUBTLE, 1.0);
+    ctx.draw_text(
+        "COMMAND DECK",
+        rect_wh(20.0, 98.0, w - 40.0, 18.0),
+        &ctx.text.section_hdr,
+        theme::TEXT_MUTED,
+    );
+
+    // 6 Sidebar Navigation Items
+    let mut y = 124.0;
+    for tab in Tab::ALL {
+        let r = rect_wh(14.0, y, w - 28.0, 44.0);
+        let active = state.active_tab == tab;
+        let action = ActionId::SelectTab(tab);
+        let hov = ctx.is_hovered(&action);
+
+        if active {
+            ctx.fill_rounded(r, 8.0, theme::GOLD_WASH);
+            ctx.stroke_rounded(r, 8.0, theme::GOLD_DIM, 1.0);
+            ctx.fill_rounded(
+                rect_wh(r.left + 2.0, r.top + 8.0, 3.5, 28.0),
+                2.0,
+                theme::GOLD_BRIGHT,
+            );
+        } else if hov {
+            ctx.fill_rounded(r, 8.0, theme::HOVER_BG);
+        }
+
+        let icon_col = if active {
+            theme::GOLD_BRIGHT
+        } else if hov {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let label_col = if active {
+            theme::GOLD_BRIGHT
+        } else if hov {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+
+        ctx.draw_tab_icon(tab, r.left + 24.0, r.top + 22.0, icon_col);
+        ctx.draw_text(
+            tab.nav_label(),
+            rect_wh(r.left + 44.0, r.top, r.right - r.left - 68.0, 44.0),
+            &ctx.text.body_semi,
+            label_col,
+        );
+
+        // Live semantic dot indicators per tab
+        let dot_color = match tab {
+            Tab::Health => {
+                if state.health.missing_count > 0 {
+                    Some(theme::CRIMSON)
+                } else if state.health.warn_count > 0 {
+                    Some(theme::AMBER)
+                } else {
+                    Some(theme::EMERALD)
+                }
+            }
+            Tab::Shaders => match state.shaders.freshness {
+                CacheFreshness::WarmAndFresh => Some(theme::EMERALD),
+                CacheFreshness::StaleExeNewer => Some(theme::AMBER),
+                CacheFreshness::ColdMissing => Some(theme::TEXT_MUTED),
+            },
+            Tab::CrashDoctor => match state.doctor.primary.severity {
+                DiagnosisSeverity::Critical => Some(theme::CRIMSON),
+                DiagnosisSeverity::Warning => Some(theme::AMBER),
+                DiagnosisSeverity::Healthy => Some(theme::EMERALD),
+            },
+            Tab::Updates if state.has_newer_release() => Some(theme::GOLD_BRIGHT),
+            _ => None,
+        };
+        if let Some(col) = dot_color {
+            ctx.fill_circle(r.right - 14.0, r.top + 22.0, 4.0, col);
+        }
+
+        ctx.register_hit(r, action, true);
+        y += 50.0;
+    }
+
+    // Bottom Hardware Identity Card inside Sidebar
+    let foot_h = 98.0;
+    let foot_r = rect_wh(
+        14.0,
+        (height - foot_h - 14.0).max(y + 16.0),
+        w - 28.0,
+        foot_h,
+    );
+    ctx.fill_rounded(foot_r, 8.0, theme::CARD_BG);
+    ctx.stroke_rounded(foot_r, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+    let (tier_bg, tier_bd, tier_fg) = match state.hardware.vram_tier {
+        VramTier::HighVramResident24G => (theme::GOLD_WASH, theme::GOLD_DIM, theme::GOLD_BRIGHT),
+        VramTier::Standard => (theme::EMERALD_BG, theme::EMERALD_BORDER, theme::EMERALD),
+        VramTier::LowVramSurvival8G => (theme::AMBER_BG, theme::AMBER_BORDER, theme::AMBER),
+    };
+    ctx.draw_pill(
+        rect_wh(
+            foot_r.left + 10.0,
+            foot_r.top + 10.0,
+            foot_r.right - foot_r.left - 20.0,
+            21.0,
+        ),
+        state.hardware.vram_tier.badge_label(),
+        tier_bg,
+        tier_bd,
+        tier_fg,
+    );
+    ctx.draw_text(
+        &state.hardware.short_gpu_badge(),
+        rect_wh(
+            foot_r.left + 12.0,
+            foot_r.top + 38.0,
+            foot_r.right - foot_r.left - 24.0,
+            18.0,
+        ),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        &format!(
+            "{}T · {:.0} GiB RAM · {}",
+            state.hardware.cpu_threads,
+            state.hardware.ram_gib(),
+            if state.hardware.has_clzero {
+                "CLZERO"
+            } else {
+                "Auto-Patch"
+            }
+        ),
+        rect_wh(
+            foot_r.left + 12.0,
+            foot_r.top + 57.0,
+            foot_r.right - foot_r.left - 24.0,
+            16.0,
+        ),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+    ctx.draw_text(
+        "Direct2D Native · Zero WebView2",
+        rect_wh(
+            foot_r.left + 12.0,
+            foot_r.top + 74.0,
+            foot_r.right - foot_r.left - 24.0,
+            16.0,
+        ),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+}
+
+fn draw_topbar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32) {
+    let x0 = theme::SIDEBAR_W;
+    let h = theme::TOPBAR_H;
+    ctx.fill_rect(rect_wh(x0, 0.0, width - x0, h), theme::BG_TOPBAR);
+    ctx.line(x0, h - 0.5, width, h - 0.5, theme::BORDER_SUBTLE, 1.0);
+
+    // Quick Launch CTA on top-right
+    let launch_w = 132.0;
+    let launch_r = rect_wh(width - 24.0 - launch_w, 15.0, launch_w, 38.0);
+    let can_launch = state.config.title_exe().is_some() && !state.prewarm.running;
+    ctx.draw_gold_button(launch_r, "LAUNCH", ActionId::LaunchGame, can_launch, true);
+
+    // Hardware badge pill left of Quick Launch
+    let hw_text = format!(
+        "{} · {}",
+        state.hardware.short_gpu_badge(),
+        match state.hardware.rebar_gpu_upload {
+            Some(true) => "ReBAR ON",
+            Some(false) => "ReBAR OFF",
+            None => "DX12",
+        }
+    );
+    let badge_w = 216.0;
+    let badge_r = rect_wh(launch_r.left - 12.0 - badge_w, 20.0, badge_w, 28.0);
+    ctx.draw_pill(
+        badge_r,
+        &hw_text,
+        theme::SLATE_PILL_BG,
+        theme::SLATE_PILL_BORDER,
+        theme::TEXT_PRIMARY,
+    );
+
+    // Left: Active Tab Title & Subtitle
+    let title_w = (badge_r.left - (x0 + 24.0) - 16.0).max(200.0);
+    ctx.draw_text(
+        state.active_tab.header_title(),
+        rect_wh(x0 + 24.0, 12.0, title_w, 26.0),
+        &ctx.text.page_title,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        state.active_tab.header_subtitle(),
+        rect_wh(x0 + 24.0, 40.0, title_w, 18.0),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+}
+
+fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, height: f32) {
+    let x0 = theme::SIDEBAR_W;
+    let y0 = height - theme::TOAST_H;
+    ctx.fill_rect(rect_wh(x0, y0, width - x0, theme::TOAST_H), theme::BG_TOAST);
+    ctx.line(x0, y0 + 0.5, width, y0 + 0.5, theme::BORDER_SUBTLE, 1.0);
+
+    let dot_col = match state.toast_tone {
+        ToastTone::Info => theme::GOLD,
+        ToastTone::Success => theme::EMERALD,
+        ToastTone::Warning => theme::AMBER,
+        ToastTone::Error => theme::CRIMSON,
+    };
+    ctx.fill_circle(x0 + 26.0, y0 + theme::TOAST_H * 0.5, 4.5, dot_col);
+    ctx.draw_text(
+        &state.toast_text,
+        rect_wh(x0 + 40.0, y0, width - x0 - 200.0, theme::TOAST_H),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+
+    let right_note = state
+        .busy_label
+        .as_deref()
+        .unwrap_or("Obsidian & Gold · Portable x86-64");
+    ctx.draw_text(
+        right_note,
+        rect_wh(width - 240.0, y0, 218.0, theme::TOAST_H),
+        &ctx.text.body_right,
+        theme::TEXT_MUTED,
+    );
+}
+
+// =================================================================================================
+// TAB 1: PLAY & QUICK CONFIGURATION
+// =================================================================================================
+fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f32, w: f32) -> f32 {
+    // Hero Launch Card
+    let hero_h = 122.0;
+    let hero_r = rect_wh(x, y, w, hero_h);
+    ctx.draw_card(hero_r, true);
+
+    let cta_w = 248.0;
+    let cta_x = hero_r.right - 22.0 - cta_w;
+    let left_w = (cta_x - (hero_r.left + 22.0) - 20.0).max(260.0);
+
+    ctx.draw_text(
+        "GRAND THEFT AUTO VI · XBOX SERIES PC RUNTIME",
+        rect_wh(hero_r.left + 22.0, hero_r.top + 16.0, left_w, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_text(
+        &format!("PegasusVI v{} Flagship Edition", pegasus_core::VERSION),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 35.0, left_w, 24.0),
+        &ctx.text.page_title,
+        theme::TEXT_PRIMARY,
+    );
+
+    let title_str = match state.config.title_exe() {
+        Some(p) => format!("Title: {}", p.display()),
+        None => "Title binary not located yet — click Locate Game to pick game_scarlett_master.exe"
+            .to_owned(),
+    };
+    let title_col = if state.config.title_exe().is_some() {
+        theme::TEXT_SECONDARY
+    } else {
+        theme::AMBER
+    };
+    ctx.draw_text(
+        &title_str,
+        rect_wh(hero_r.left + 22.0, hero_r.top + 63.0, left_w, 18.0),
+        &ctx.text.caption,
+        title_col,
+    );
+
+    // Hero inline action buttons
+    ctx.draw_button(
+        rect_wh(hero_r.left + 22.0, hero_r.top + 86.0, 128.0, 26.0),
+        "Locate Game...",
+        ActionId::LocateGame,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(hero_r.left + 160.0, hero_r.top + 86.0, 134.0, 26.0),
+        "Open Runtime Dir",
+        ActionId::OpenRuntimeFolder,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(hero_r.left + 304.0, hero_r.top + 86.0, 124.0, 26.0),
+        "Edit settings.ini",
+        ActionId::OpenSettingsIni,
+        true,
+        false,
+    );
+
+    // Primary Hero Launch CTA
+    let can_launch = state.config.title_exe().is_some() && !state.prewarm.running;
+    ctx.draw_gold_button(
+        rect_wh(cta_x, hero_r.top + 26.0, cta_w, 50.0),
+        "LAUNCH PEGASUS VI",
+        ActionId::LaunchGame,
+        can_launch,
+        true,
+    );
+    let summary_sub = format!(
+        "{} · {} · FG {}",
+        state.quick_settings.console_profile.label(),
+        state.quick_settings.upscaler.short_label(),
+        state.quick_settings.frame_gen.label()
+    );
+    ctx.draw_text(
+        &summary_sub,
+        rect_wh(cta_x, hero_r.top + 84.0, cta_w, 18.0),
+        &ctx.text.caption_center,
+        theme::TEXT_SECONDARY,
+    );
+
+    y += hero_h + 18.0;
+
+    // Two-column layout below hero
+    let col_gap = 18.0;
+    let left_col_w = ((w - col_gap) * 0.59).round();
+    let right_col_w = w - col_gap - left_col_w;
+    let right_x = x + left_col_w + col_gap;
+
+    // LEFT COLUMN: Pre-Launch Quick Settings (losslessly synced to settings.ini)
+    let qs_h = 468.0;
+    let qs_r = rect_wh(x, y, left_col_w, qs_h);
+    ctx.draw_card(qs_r, false);
+
+    ctx.draw_text(
+        "PRE-LAUNCH QUICK SETTINGS",
+        rect_wh(qs_r.left + 20.0, qs_r.top + 16.0, left_col_w - 170.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_pill(
+        rect_wh(qs_r.right - 148.0, qs_r.top + 13.0, 128.0, 22.0),
+        "LOSSLESS INI SYNC",
+        theme::EMERALD_BG,
+        theme::EMERALD_BORDER,
+        theme::EMERALD,
+    );
+
+    let mut ry = qs_r.top + 48.0;
+    let ctrl_w = (left_col_w - 40.0).max(200.0);
+
+    // 1. Console Profile
+    ctx.draw_text(
+        "Console Hardware Profile",
+        rect_wh(qs_r.left + 20.0, ry, 240.0, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "Title memory pools & base preset",
+        rect_wh(qs_r.left + 20.0, ry + 18.0, 240.0, 16.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_segmented(
+        rect_wh(qs_r.right - 220.0, ry + 2.0, 200.0, 32.0),
+        &[
+            (
+                "Series X",
+                ActionId::SetConsoleProfile(ConsoleProfile::SeriesX),
+                state.quick_settings.console_profile == ConsoleProfile::SeriesX,
+            ),
+            (
+                "Series S",
+                ActionId::SetConsoleProfile(ConsoleProfile::SeriesS),
+                state.quick_settings.console_profile == ConsoleProfile::SeriesS,
+            ),
+        ],
+    );
+    ry += 54.0;
+    ctx.line(
+        qs_r.left + 20.0,
+        ry,
+        qs_r.right - 20.0,
+        ry,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    ry += 14.0;
+
+    // 2. Upscaler Preset
+    ctx.draw_text(
+        "Upscaler Backend & Mode",
+        rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ry += 24.0;
+    let up_items: Vec<(&str, ActionId, bool)> = UpscalerPreset::ALL
+        .iter()
+        .map(|&p| {
+            (
+                p.short_label(),
+                ActionId::SetUpscaler(p),
+                state.quick_settings.upscaler == p,
+            )
+        })
+        .collect();
+    ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &up_items);
+    ry += 46.0;
+
+    // 3. Frame Generation Multiplier (Off / 2x..6x)
+    ctx.draw_text(
+        "DLSS Multi-Frame Generation",
+        rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ry += 24.0;
+    let fg_items: Vec<(&str, ActionId, bool)> = FrameGenPreset::ALL
+        .iter()
+        .map(|&p| {
+            (
+                p.label(),
+                ActionId::SetFrameGen(p),
+                state.quick_settings.frame_gen == p,
+            )
+        })
+        .collect();
+    ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &fg_items);
+    ry += 46.0;
+    ctx.line(
+        qs_r.left + 20.0,
+        ry,
+        qs_r.right - 20.0,
+        ry,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    ry += 14.0;
+
+    // 4. High-VRAM Resident Mode (24 GB+) — locked with padlock on < 20 GiB GPUs
+    let resident_allowed = state.hardware.vram_tier.allows_high_vram_resident();
+    ctx.draw_text(
+        "High-VRAM Resident Mode (24 GB+)",
+        rect_wh(qs_r.left + 20.0, ry, ctrl_w - 86.0, 20.0),
+        &ctx.text.body_semi,
+        if resident_allowed {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    let res_sub = if resident_allowed {
+        "Keeps mip caches, shadows & ReBAR staging hot in VRAM"
+    } else {
+        "Locked: requires >= 20 GiB VRAM (auto-guarded on this GPU)"
+    };
+    ctx.draw_text(
+        res_sub,
+        rect_wh(qs_r.left + 20.0, ry + 19.0, ctrl_w - 86.0, 16.0),
+        &ctx.text.caption,
+        if resident_allowed {
+            theme::TEXT_MUTED
+        } else {
+            theme::AMBER
+        },
+    );
+    ctx.draw_toggle(
+        qs_r.right - 68.0,
+        ry + 17.0,
+        resident_allowed && state.quick_settings.high_vram_resident,
+        ActionId::ToggleHighVramResident,
+        resident_allowed,
+    );
+    ry += 50.0;
+
+    // 5. Full Ray Tracing
+    ctx.draw_text(
+        "Full Ray Tracing (RT Overdrive)",
+        rect_wh(qs_r.left + 20.0, ry, ctrl_w - 86.0, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "Uncapped ray-traced shadows, reflections & GI (applies on next launch)",
+        rect_wh(qs_r.left + 20.0, ry + 19.0, ctrl_w - 86.0, 16.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_toggle(
+        qs_r.right - 68.0,
+        ry + 17.0,
+        state.quick_settings.full_rt,
+        ActionId::ToggleFullRt,
+        true,
+    );
+    ry += 50.0;
+    ctx.line(
+        qs_r.left + 20.0,
+        ry,
+        qs_r.right - 20.0,
+        ry,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    ry += 14.0;
+
+    // 6. F2 Performance HUD Mode
+    ctx.draw_text(
+        "F2 Performance Telemetry HUD",
+        rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ry += 24.0;
+    let hud_items: Vec<(&str, ActionId, bool)> = HudMode::ALL
+        .iter()
+        .map(|&m| {
+            (
+                m.label(),
+                ActionId::SetHudMode(m),
+                state.quick_settings.hud_mode == m,
+            )
+        })
+        .collect();
+    ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &hud_items);
+
+    // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch Flags
+    let hw_h = 258.0;
+    let hw_r = rect_wh(right_x, y, right_col_w, hw_h);
+    ctx.draw_card(hw_r, false);
+
+    ctx.draw_text(
+        "SYSTEM READINESS",
+        rect_wh(hw_r.left + 18.0, hw_r.top + 16.0, right_col_w - 36.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    let mut hy = hw_r.top + 42.0;
+    let row_w = right_col_w - 36.0;
+    let draw_kv = |ctx: &DrawCtx<'_>, yy: f32, k: &str, v: &str, vcol| {
+        ctx.draw_text(
+            k,
+            rect_wh(hw_r.left + 18.0, yy, 112.0, 20.0),
+            &ctx.text.caption,
+            theme::TEXT_MUTED,
+        );
+        ctx.draw_text(
+            v,
+            rect_wh(hw_r.left + 130.0, yy, row_w - 112.0, 20.0),
+            &ctx.text.body_right,
+            vcol,
+        );
+    };
+
+    draw_kv(
+        ctx,
+        hy,
+        "Graphics Card",
+        &state.hardware.gpu_name,
+        theme::TEXT_PRIMARY,
+    );
+    hy += 26.0;
+    draw_kv(
+        ctx,
+        hy,
+        "Dedicated VRAM",
+        &format!(
+            "{:.1} GiB ({})",
+            state.hardware.vram_gib(),
+            match state.hardware.rebar_gpu_upload {
+                Some(true) => "ReBAR ON",
+                Some(false) => "ReBAR OFF",
+                None => "DX12",
+            }
+        ),
+        theme::GOLD_BRIGHT,
+    );
+    hy += 26.0;
+    draw_kv(
+        ctx,
+        hy,
+        "Processor",
+        &format!(
+            "{}T · {}",
+            state.hardware.cpu_threads,
+            if state.hardware.has_clzero {
+                "CLZERO Native"
+            } else {
+                "CLZERO Patched"
+            }
+        ),
+        theme::TEXT_PRIMARY,
+    );
+    hy += 26.0;
+    draw_kv(
+        ctx,
+        hy,
+        "RAM / Free Disk",
+        &format!(
+            "{:.0} GiB RAM · {:.0} GiB Free",
+            state.hardware.ram_gib(),
+            state.hardware.disk_free_gib()
+        ),
+        theme::TEXT_SECONDARY,
+    );
+    hy += 26.0;
+    let (sh_txt, sh_col) = match state.shaders.freshness {
+        CacheFreshness::WarmAndFresh => (
+            format!(
+                "Warm ({} pipelines)",
+                format_thousands(state.shaders.manifest_entries)
+            ),
+            theme::EMERALD,
+        ),
+        CacheFreshness::StaleExeNewer => ("Stale — Re-Warm Recommended".to_owned(), theme::AMBER),
+        CacheFreshness::ColdMissing => ("Cold — Pre-Warm Recommended".to_owned(), theme::AMBER),
+    };
+    draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
+    hy += 26.0;
+    let health_col = if state.health.missing_count > 0 {
+        theme::CRIMSON
+    } else if state.health.warn_count > 0 {
+        theme::AMBER
+    } else {
+        theme::EMERALD
+    };
+    draw_kv(
+        ctx,
+        hy,
+        "PC Health",
+        &format!(
+            "{}/{} OK · {} Warn · {} Missing",
+            state.health.ok_count,
+            state.health.items.len(),
+            state.health.warn_count,
+            state.health.missing_count
+        ),
+        health_col,
+    );
+
+    let btn_y = hw_r.bottom - 44.0;
+    let half_w = (row_w - 10.0) * 0.5;
+    ctx.draw_button(
+        rect_wh(hw_r.left + 18.0, btn_y, half_w, 30.0),
+        "Open PC Health",
+        ActionId::SelectTab(Tab::Health),
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(hw_r.left + 18.0 + half_w + 10.0, btn_y, half_w, 30.0),
+        "Pre-Warm Shaders",
+        ActionId::SelectTab(Tab::Shaders),
+        true,
+        false,
+    );
+
+    // Launch Flags Card (bottom-right)
+    let opt_y = y + hw_h + 18.0;
+    let opt_h = qs_h - hw_h - 18.0;
+    let opt_r = rect_wh(right_x, opt_y, right_col_w, opt_h);
+    ctx.draw_card(opt_r, false);
+
+    ctx.draw_text(
+        "LAUNCH FLAGS & RUNTIME",
+        rect_wh(opt_r.left + 18.0, opt_r.top + 16.0, row_w, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    let f1_y = opt_r.top + 48.0;
+    ctx.draw_text(
+        "Skip Intro Movies (-skipToIIS)",
+        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "Jump straight to landing / world load",
+        rect_wh(opt_r.left + 18.0, f1_y + 19.0, row_w - 64.0, 16.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_toggle(
+        opt_r.right - 66.0,
+        f1_y + 16.0,
+        state.config.skip_intro,
+        ActionId::ToggleSkipIntro,
+        true,
+    );
+
+    let f2_y = f1_y + 54.0;
+    ctx.draw_text(
+        "D3D12 Debug Layer (Developers)",
+        rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "Enables PEGASUS_D3D_DEBUG=1 validation",
+        rect_wh(opt_r.left + 18.0, f2_y + 19.0, row_w - 64.0, 16.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_toggle(
+        opt_r.right - 66.0,
+        f2_y + 16.0,
+        state.config.d3d12_debug,
+        ActionId::ToggleD3d12Debug,
+        true,
+    );
+
+    ctx.draw_text(
+        "All graphics dials remain editable live in-game via F1.",
+        rect_wh(opt_r.left + 18.0, opt_r.bottom - 30.0, row_w, 18.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+
+    y + qs_h
+}
+
+// =================================================================================================
+// TAB 2: PC HEALTH & 1-CLICK AUTO-FIX
+// =================================================================================================
+fn draw_health_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    // Summary Banner
+    let sum_h = 76.0;
+    let sum_r = rect_wh(x, y, w, sum_h);
+    ctx.draw_card(sum_r, true);
+
+    ctx.draw_text(
+        &format!(
+            "System Health: {} / {} Checks Healthy",
+            state.health.ok_count,
+            state.health.items.len()
+        ),
+        rect_wh(sum_r.left + 22.0, sum_r.top + 13.0, w - 340.0, 26.0),
+        &ctx.text.page_title,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        &format!(
+            "GPU: {} ({:.1} GiB) · CPU: {}",
+            state.hardware.gpu_name,
+            state.hardware.vram_gib(),
+            state.hardware.cpu_brand
+        ),
+        rect_wh(sum_r.left + 22.0, sum_r.top + 44.0, w - 340.0, 18.0),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+
+    // Status pills & Re-Scan button on right
+    let rescan_r = rect_wh(sum_r.right - 156.0, sum_r.top + 20.0, 136.0, 36.0);
+    ctx.draw_button(rescan_r, "Re-Scan PC", ActionId::RescanHealth, true, false);
+
+    let mut px = rescan_r.left - 12.0;
+    if state.health.missing_count > 0 {
+        px -= 92.0;
+        ctx.draw_pill(
+            rect_wh(px, sum_r.top + 26.0, 86.0, 24.0),
+            &format!("{} MISSING", state.health.missing_count),
+            theme::CRIMSON_BG,
+            theme::CRIMSON_BORDER,
+            theme::CRIMSON,
+        );
+    }
+    if state.health.warn_count > 0 {
+        px -= 82.0;
+        ctx.draw_pill(
+            rect_wh(px, sum_r.top + 26.0, 76.0, 24.0),
+            &format!("{} WARN", state.health.warn_count),
+            theme::AMBER_BG,
+            theme::AMBER_BORDER,
+            theme::AMBER,
+        );
+    }
+    px -= 74.0;
+    ctx.draw_pill(
+        rect_wh(px, sum_r.top + 26.0, 68.0, 24.0),
+        &format!("{} OK", state.health.ok_count),
+        theme::EMERALD_BG,
+        theme::EMERALD_BORDER,
+        theme::EMERALD,
+    );
+
+    y += sum_h + 12.0;
+
+    // 7 Structured Check Cards (sized so all 7 fit cleanly without scrolling at 1280x800)
+    for item in &state.health.items {
+        let card_h = 66.0;
+        let cr = rect_wh(x, y, w, card_h);
+        ctx.draw_card(cr, false);
+
+        let (pbg, pbd, pfg) = match item.status {
+            HealthStatus::Ok => (theme::EMERALD_BG, theme::EMERALD_BORDER, theme::EMERALD),
+            HealthStatus::Warn => (theme::AMBER_BG, theme::AMBER_BORDER, theme::AMBER),
+            HealthStatus::Missing => (theme::CRIMSON_BG, theme::CRIMSON_BORDER, theme::CRIMSON),
+            HealthStatus::Optional => (
+                theme::SLATE_PILL_BG,
+                theme::SLATE_PILL_BORDER,
+                theme::TEXT_SECONDARY,
+            ),
+        };
+        ctx.draw_pill(
+            rect_wh(cr.left + 16.0, cr.top + 21.0, 82.0, 24.0),
+            item.status.pill_label(),
+            pbg,
+            pbd,
+            pfg,
+        );
+
+        let action_reserve = if item.action.is_some() { 164.0 } else { 20.0 };
+        let text_x = cr.left + 114.0;
+        let text_w = (cr.right - text_x - action_reserve).max(200.0);
+
+        ctx.draw_text(
+            &item.title,
+            rect_wh(text_x, cr.top + 8.0, text_w, 19.0),
+            &ctx.text.body_semi,
+            theme::TEXT_PRIMARY,
+        );
+        ctx.draw_text(
+            &item.summary,
+            rect_wh(text_x, cr.top + 27.0, text_w, 17.0),
+            &ctx.text.caption,
+            if item.status == HealthStatus::Missing {
+                theme::CRIMSON
+            } else if item.status == HealthStatus::Warn {
+                theme::AMBER
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        ctx.draw_text(
+            &item.detail,
+            rect_wh(text_x, cr.top + 44.0, text_w, 16.0),
+            &ctx.text.caption,
+            theme::TEXT_MUTED,
+        );
+
+        if let Some(act) = item.action {
+            let br = rect_wh(cr.right - 150.0, cr.top + 17.0, 134.0, 32.0);
+            if matches!(item.status, HealthStatus::Missing | HealthStatus::Warn) {
+                ctx.draw_gold_button(
+                    br,
+                    act.button_label(),
+                    ActionId::RunHealthAction(act),
+                    true,
+                    false,
+                );
+            } else {
+                ctx.draw_button(
+                    br,
+                    act.button_label(),
+                    ActionId::RunHealthAction(act),
+                    true,
+                    false,
+                );
+            }
+        }
+
+        y += card_h + 8.0;
+    }
+
+    y
+}
+
+// =================================================================================================
+// TAB 3: OFFLINE SHADER PRE-WARMER
+// =================================================================================================
+fn draw_shaders_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    // Cache Overview Card with 3 metric tiles
+    let ov_h = 152.0;
+    let ov_r = rect_wh(x, y, w, ov_h);
+    ctx.draw_card(ov_r, true);
+
+    ctx.draw_text(
+        "WARM MANIFEST & PIPELINE CACHE STATUS",
+        rect_wh(ov_r.left + 20.0, ov_r.top + 16.0, 340.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    let (fbg, fbd, ffg) = match state.shaders.freshness {
+        CacheFreshness::WarmAndFresh => (theme::EMERALD_BG, theme::EMERALD_BORDER, theme::EMERALD),
+        CacheFreshness::StaleExeNewer => (theme::AMBER_BG, theme::AMBER_BORDER, theme::AMBER),
+        CacheFreshness::ColdMissing => (
+            theme::SLATE_PILL_BG,
+            theme::SLATE_PILL_BORDER,
+            theme::TEXT_SECONDARY,
+        ),
+    };
+    ctx.draw_pill(
+        rect_wh(ov_r.right - 232.0, ov_r.top + 13.0, 212.0, 24.0),
+        state.shaders.freshness.label(),
+        fbg,
+        fbd,
+        ffg,
+    );
+
+    let tile_gap = 14.0;
+    let tile_w = (w - 40.0 - tile_gap * 2.0) / 3.0;
+    let tile_y = ov_r.top + 48.0;
+    let tile_h = 84.0;
+
+    let tiles = [
+        (
+            "WARM MANIFEST PIPELINES",
+            if state.shaders.manifest_entries > 0 {
+                format_thousands(state.shaders.manifest_entries)
+            } else {
+                "0 (Cold)".to_owned()
+            },
+            "warm-manifest-pegasus-v1.bin".to_owned(),
+            theme::GOLD_BRIGHT,
+        ),
+        (
+            "ON-DISK SHADER CACHE",
+            format_bytes(state.shaders.cache_total_bytes),
+            format!(
+                "{} cached files",
+                format_thousands(state.shaders.cache_file_count)
+            ),
+            theme::TEXT_PRIMARY,
+        ),
+        (
+            "LAST WARMED",
+            state
+                .shaders
+                .manifest_updated
+                .clone()
+                .unwrap_or_else(|| "Never".to_owned()),
+            match state.shaders.freshness {
+                CacheFreshness::WarmAndFresh => "Matches current pegasus.exe",
+                CacheFreshness::StaleExeNewer => "pegasus.exe is newer than manifest",
+                CacheFreshness::ColdMissing => "Run Pre-Warm before first launch",
+            }
+            .to_owned(),
+            theme::TEXT_PRIMARY,
+        ),
+    ];
+
+    for (i, (label, val, sub, val_col)) in tiles.iter().enumerate() {
+        let tr = rect_wh(
+            ov_r.left + 20.0 + i as f32 * (tile_w + tile_gap),
+            tile_y,
+            tile_w,
+            tile_h,
+        );
+        ctx.fill_rounded(tr, 8.0, theme::CARD_INSET);
+        ctx.stroke_rounded(tr, 8.0, theme::BORDER_SUBTLE, 1.0);
+        ctx.draw_text(
+            label,
+            rect_wh(tr.left + 14.0, tr.top + 10.0, tile_w - 28.0, 14.0),
+            &ctx.text.section_hdr,
+            theme::TEXT_MUTED,
+        );
+        ctx.draw_text(
+            val,
+            rect_wh(tr.left + 14.0, tr.top + 28.0, tile_w - 28.0, 28.0),
+            &ctx.text.metric_val,
+            *val_col,
+        );
+        ctx.draw_text(
+            sub,
+            rect_wh(tr.left + 14.0, tr.top + 59.0, tile_w - 28.0, 16.0),
+            &ctx.text.caption,
+            theme::TEXT_SECONDARY,
+        );
+    }
+
+    y += ov_h + 18.0;
+
+    // Offline Pre-Warmer Card
+    let pw_h = 264.0;
+    let pw_r = rect_wh(x, y, w, pw_h);
+    ctx.draw_card(pw_r, false);
+
+    ctx.draw_text(
+        "SILENT OFFLINE PIPELINE PRE-WARMER",
+        rect_wh(pw_r.left + 20.0, pw_r.top + 18.0, w - 40.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_text(
+        "Compiles all queued D3D12 pipelines silently in the background (PEGASUS_PRELOAD=1 + hidden window, zero desktop popups) so subsequent boots reach the title in ~11-13s with zero shader stutter.",
+        rect_wh(pw_r.left + 20.0, pw_r.top + 40.0, w - 40.0, 38.0),
+        &ctx.text.body_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    // Progress Box
+    let prog_box = rect_wh(pw_r.left + 20.0, pw_r.top + 88.0, w - 40.0, 96.0);
+    ctx.fill_rounded(prog_box, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(prog_box, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+    let phase_text = if state.prewarm.phase.is_empty() {
+        match state.shaders.freshness {
+            CacheFreshness::WarmAndFresh => {
+                "Cache is already warm and fresh. Re-warming will skip valid pipelines via warm-manifest."
+            }
+            CacheFreshness::StaleExeNewer => {
+                "pegasus.exe was updated since your last warm pass. Pre-warm to refresh any modified shaders."
+            }
+            CacheFreshness::ColdMissing => "Ready to pre-warm D3D12 shader pipelines silently.",
+        }
+    } else {
+        state.prewarm.phase.as_str()
+    };
+    ctx.draw_text(
+        phase_text,
+        rect_wh(
+            prog_box.left + 16.0,
+            prog_box.top + 12.0,
+            prog_box.right - prog_box.left - 110.0,
+            20.0,
+        ),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let pct_str = format!("{:.0}%", state.prewarm.fraction() * 100.0);
+    ctx.draw_text(
+        &pct_str,
+        rect_wh(prog_box.right - 92.0, prog_box.top + 12.0, 76.0, 20.0),
+        &ctx.text.body_right,
+        theme::GOLD_BRIGHT,
+    );
+
+    ctx.draw_progress_bar(
+        rect_wh(
+            prog_box.left + 16.0,
+            prog_box.top + 42.0,
+            prog_box.right - prog_box.left - 32.0,
+            14.0,
+        ),
+        state.prewarm.fraction(),
+    );
+
+    let detail_line = if state.prewarm.running || state.prewarm.completed_ok.is_some() {
+        let eta = state
+            .prewarm
+            .eta_secs
+            .map(|s| format!(" · ETA {:.0}s", s))
+            .unwrap_or_default();
+        format!(
+            "Pipelines: {} / {} · Manifest skips: {} · Elapsed: {:.1}s{eta}",
+            format_thousands(state.prewarm.compiled),
+            format_thousands(state.prewarm.total),
+            format_thousands(state.prewarm.manifest_skipped),
+            state.prewarm.elapsed_secs
+        )
+    } else {
+        format!("Cache directory: {}", state.shaders.cache_dir.display())
+    };
+    ctx.draw_text(
+        &detail_line,
+        rect_wh(
+            prog_box.left + 16.0,
+            prog_box.top + 66.0,
+            prog_box.right - prog_box.left - 32.0,
+            18.0,
+        ),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+
+    // Buttons row
+    let by = pw_r.bottom - 56.0;
+    if state.prewarm.running {
+        ctx.draw_button(
+            rect_wh(pw_r.left + 20.0, by, 188.0, 38.0),
+            "Cancel Pre-Warm",
+            ActionId::CancelPrewarm,
+            true,
+            true,
+        );
+    } else {
+        let can_warm = state.config.title_exe().is_some();
+        ctx.draw_gold_button(
+            rect_wh(pw_r.left + 20.0, by, 210.0, 38.0),
+            "PRE-WARM SHADERS",
+            ActionId::StartPrewarm,
+            can_warm,
+            false,
+        );
+    }
+    ctx.draw_button(
+        rect_wh(pw_r.left + 242.0, by, 152.0, 38.0),
+        "Refresh Stats",
+        ActionId::RefreshShaderStats,
+        !state.prewarm.running,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(pw_r.left + 406.0, by, 158.0, 38.0),
+        "Open Cache Folder",
+        ActionId::OpenCacheFolder,
+        true,
+        false,
+    );
+
+    let clear_label = if state.confirm_clear_cache {
+        "Confirm Clear Cache?"
+    } else {
+        "Clear Shader Cache"
+    };
+    ctx.draw_button(
+        rect_wh(pw_r.right - 196.0, by, 176.0, 38.0),
+        clear_label,
+        ActionId::ClearShaderCache,
+        !state.prewarm.running,
+        true,
+    );
+
+    y + pw_h
+}
+
+// =================================================================================================
+// TAB 4: MODS & SAVES
+// =================================================================================================
+fn draw_mods_saves_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    // Save Migrator Card
+    let detected_count = state.saves.detected_sources.len().min(2);
+    let save_h = 196.0 + (detected_count as f32 * 40.0);
+    let sr = rect_wh(x, y, w, save_h);
+    ctx.draw_card(sr, true);
+
+    ctx.draw_text(
+        "1-CLICK BACKUP-SAFE SAVE MIGRATOR (SHA-256 VERIFIED)",
+        rect_wh(sr.left + 20.0, sr.top + 16.0, w - 180.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_pill(
+        rect_wh(sr.right - 172.0, sr.top + 13.0, 152.0, 22.0),
+        "AUTO-BACKUP FIRST",
+        theme::EMERALD_BG,
+        theme::EMERALD_BORDER,
+        theme::EMERALD,
+    );
+
+    let stats_line = format!(
+        "Active Saves: {} files ({}) · Backups in backups\\: {} · Last modified: {}",
+        state.saves.file_count,
+        format_bytes(state.saves.total_bytes),
+        state.saves.backup_count,
+        state
+            .saves
+            .last_modified
+            .as_deref()
+            .unwrap_or("No saves yet")
+    );
+    ctx.draw_text(
+        &stats_line,
+        rect_wh(sr.left + 20.0, sr.top + 42.0, w - 40.0, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "Before importing any save folder, PegasusVI Launcher always snapshots your current data\\7952987A\\saves\\ into backups\\saves_<timestamp>\\ and verifies every copied file's SHA-256 hash.",
+        rect_wh(sr.left + 20.0, sr.top + 66.0, w - 40.0, 34.0),
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    let btn_y = sr.top + 112.0;
+    ctx.draw_gold_button(
+        rect_wh(sr.left + 20.0, btn_y, 226.0, 36.0),
+        "IMPORT SAVES FOLDER...",
+        ActionId::PickAndMigrateSaves,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(sr.left + 258.0, btn_y, 178.0, 36.0),
+        "Backup Current Saves",
+        ActionId::BackupCurrentSaves,
+        state.saves.file_count > 0,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(sr.left + 448.0, btn_y, 158.0, 36.0),
+        "Open Saves Folder",
+        ActionId::OpenSavesFolder,
+        true,
+        false,
+    );
+
+    // Optional detected candidate save directories
+    let mut dy = btn_y + 48.0;
+    if detected_count > 0 {
+        for (idx, path) in state.saves.detected_sources.iter().take(2).enumerate() {
+            let row = rect_wh(sr.left + 20.0, dy, w - 40.0, 32.0);
+            ctx.fill_rounded(row, 6.0, theme::CARD_INSET);
+            ctx.stroke_rounded(row, 6.0, theme::BORDER_SUBTLE, 1.0);
+            ctx.draw_text(
+                &format!("Detected source: {}", path.display()),
+                rect_wh(row.left + 12.0, row.top, row.right - row.left - 134.0, 32.0),
+                &ctx.text.caption,
+                theme::TEXT_SECONDARY,
+            );
+            ctx.draw_button(
+                rect_wh(row.right - 114.0, row.top + 4.0, 106.0, 24.0),
+                "Migrate Here",
+                ActionId::MigrateDetectedSource(idx),
+                true,
+                false,
+            );
+            dy += 40.0;
+        }
+    } else {
+        ctx.draw_text(
+            &format!("Active folder: {}", state.saves.saves_dir.display()),
+            rect_wh(sr.left + 20.0, dy, w - 40.0, 18.0),
+            &ctx.text.mono_line,
+            theme::TEXT_MUTED,
+        );
+    }
+
+    y += save_h + 18.0;
+
+    // Non-Destructive Mod Manager Card
+    let enabled_n = state.mods.iter().filter(|m| m.enabled).count();
+    let disabled_n = state.mods.len().saturating_sub(enabled_n);
+    let mod_rows = state.mods.len().max(1);
+    let mods_h = 84.0 + (mod_rows as f32 * 56.0) + 18.0;
+    let mr = rect_wh(x, y, w, mods_h);
+    ctx.draw_card(mr, false);
+
+    ctx.draw_text(
+        "NON-DESTRUCTIVE MOD MANAGER (mods\\ <-> mods_disabled\\)",
+        rect_wh(mr.left + 20.0, mr.top + 18.0, w - 320.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_text(
+        &format!("{enabled_n} enabled · {disabled_n} disabled · Disabling safely moves mods without deleting"),
+        rect_wh(mr.left + 20.0, mr.top + 38.0, w - 320.0, 18.0),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+    ctx.draw_button(
+        rect_wh(mr.right - 290.0, mr.top + 18.0, 114.0, 32.0),
+        "Refresh",
+        ActionId::RefreshModsSaves,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(mr.right - 166.0, mr.top + 18.0, 146.0, 32.0),
+        "Open Mods Folder",
+        ActionId::OpenModsFolder,
+        true,
+        false,
+    );
+
+    let mut my = mr.top + 72.0;
+    if state.mods.is_empty() {
+        let er = rect_wh(mr.left + 20.0, my, w - 40.0, 56.0);
+        ctx.fill_rounded(er, 8.0, theme::CARD_INSET);
+        ctx.stroke_rounded(er, 8.0, theme::BORDER_SUBTLE, 1.0);
+        ctx.draw_text(
+            "No mods installed in mods\\ or mods_disabled\\ yet.",
+            rect_wh(er.left + 16.0, er.top + 8.0, w - 72.0, 20.0),
+            &ctx.text.body_semi,
+            theme::TEXT_PRIMARY,
+        );
+        ctx.draw_text(
+            "Drop .asi, .dll, .rpf archives, or mod folders into mods\\ and click Refresh to toggle them cleanly.",
+            rect_wh(er.left + 16.0, er.top + 28.0, w - 72.0, 18.0),
+            &ctx.text.caption,
+            theme::TEXT_MUTED,
+        );
+    } else {
+        for (idx, item) in state.mods.iter().enumerate() {
+            let row = rect_wh(mr.left + 20.0, my, w - 40.0, 48.0);
+            ctx.fill_rounded(row, 8.0, theme::CARD_INSET);
+            ctx.stroke_rounded(row, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+            let (tbg, tbd, tfg) = if item.enabled {
+                (theme::GOLD_WASH, theme::GOLD_DIM, theme::GOLD_BRIGHT)
+            } else {
+                (
+                    theme::SLATE_PILL_BG,
+                    theme::SLATE_PILL_BORDER,
+                    theme::TEXT_MUTED,
+                )
+            };
+            ctx.draw_pill(
+                rect_wh(row.left + 12.0, row.top + 13.0, 68.0, 22.0),
+                &item.kind_tag,
+                tbg,
+                tbd,
+                tfg,
+            );
+
+            ctx.draw_text(
+                &item.name,
+                rect_wh(
+                    row.left + 92.0,
+                    row.top + 6.0,
+                    row.right - row.left - 240.0,
+                    20.0,
+                ),
+                &ctx.text.body_semi,
+                if item.enabled {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+            );
+            ctx.draw_text(
+                &format!(
+                    "{} · {} file(s) · {}",
+                    format_bytes(item.total_bytes),
+                    item.file_count,
+                    if item.enabled {
+                        "Active in mods\\"
+                    } else {
+                        "Parked in mods_disabled\\"
+                    }
+                ),
+                rect_wh(
+                    row.left + 92.0,
+                    row.top + 25.0,
+                    row.right - row.left - 240.0,
+                    16.0,
+                ),
+                &ctx.text.caption,
+                theme::TEXT_MUTED,
+            );
+
+            ctx.draw_toggle(
+                row.right - 64.0,
+                row.top + 24.0,
+                item.enabled,
+                ActionId::ToggleMod(idx),
+                true,
+            );
+            my += 56.0;
+        }
+    }
+
+    y + mods_h
+}
+
+// =================================================================================================
+// TAB 5: PLAIN-ENGLISH CRASH DOCTOR
+// =================================================================================================
+fn draw_crash_doctor_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    let diag = &state.doctor.primary;
+    let (accent, pbg, pbd, pfg) = match diag.severity {
+        DiagnosisSeverity::Healthy => (
+            theme::EMERALD,
+            theme::EMERALD_BG,
+            theme::EMERALD_BORDER,
+            theme::EMERALD,
+        ),
+        DiagnosisSeverity::Warning => (
+            theme::AMBER,
+            theme::AMBER_BG,
+            theme::AMBER_BORDER,
+            theme::AMBER,
+        ),
+        DiagnosisSeverity::Critical => (
+            theme::CRIMSON,
+            theme::CRIMSON_BG,
+            theme::CRIMSON_BORDER,
+            theme::CRIMSON,
+        ),
+    };
+
+    // Primary Diagnosis Hero Card
+    let hero_h = 228.0;
+    let hr = rect_wh(x, y, w, hero_h);
+    ctx.draw_card(hr, false);
+    ctx.fill_rounded(
+        rect_wh(hr.left + 1.0, hr.top + 10.0, 4.0, hero_h - 20.0),
+        2.0,
+        accent,
+    );
+
+    ctx.draw_pill(
+        rect_wh(hr.left + 22.0, hr.top + 16.0, 108.0, 22.0),
+        diag.severity.label(),
+        pbg,
+        pbd,
+        pfg,
+    );
+    ctx.draw_pill(
+        rect_wh(hr.left + 138.0, hr.top + 16.0, 232.0, 22.0),
+        &diag.code_tag,
+        theme::SLATE_PILL_BG,
+        theme::SLATE_PILL_BORDER,
+        theme::TEXT_PRIMARY,
+    );
+
+    if let Some(act) = diag.action {
+        ctx.draw_gold_button(
+            rect_wh(hr.right - 224.0, hr.top + 14.0, 204.0, 34.0),
+            act.button_label(),
+            ActionId::RunDoctorAction(act),
+            true,
+            false,
+        );
+    }
+
+    ctx.draw_text(
+        &diag.title,
+        rect_wh(hr.left + 22.0, hr.top + 48.0, w - 44.0, 26.0),
+        &ctx.text.page_title,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        &diag.plain_english,
+        rect_wh(hr.left + 22.0, hr.top + 80.0, w - 44.0, 38.0),
+        &ctx.text.body_wrap,
+        theme::TEXT_SECONDARY,
+    );
+    ctx.draw_text(
+        &format!("Recommended Action: {}", diag.recommendation),
+        rect_wh(hr.left + 22.0, hr.top + 124.0, w - 44.0, 36.0),
+        &ctx.text.body_wrap,
+        theme::GOLD_BRIGHT,
+    );
+
+    let ev_box = rect_wh(hr.left + 22.0, hr.top + 168.0, w - 44.0, 40.0);
+    ctx.fill_rounded(ev_box, 6.0, theme::CARD_INSET);
+    ctx.stroke_rounded(ev_box, 6.0, theme::BORDER_SUBTLE, 1.0);
+    let ev_text = if diag.evidence.is_empty() {
+        format!("Source: {}", diag.source_file)
+    } else {
+        format!("[{}] {}", diag.source_file, diag.evidence)
+    };
+    ctx.draw_text(
+        &ev_text,
+        rect_wh(
+            ev_box.left + 12.0,
+            ev_box.top,
+            ev_box.right - ev_box.left - 24.0,
+            40.0,
+        ),
+        &ctx.text.mono_line,
+        theme::TEXT_SECONDARY,
+    );
+
+    y += hero_h + 14.0;
+
+    // Toolbar Row: Re-Scan, Copy Safe Report (Privacy-Scrubbed), Open Logs, Minidump badge
+    let tb_h = 56.0;
+    let tb_r = rect_wh(x, y, w, tb_h);
+    ctx.draw_card(tb_r, false);
+
+    ctx.draw_gold_button(
+        rect_wh(tb_r.left + 16.0, tb_r.top + 10.0, 264.0, 36.0),
+        "COPY SAFE DIAGNOSTIC REPORT",
+        ActionId::CopySafeReport,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(tb_r.left + 292.0, tb_r.top + 10.0, 140.0, 36.0),
+        "Re-Scan Logs",
+        ActionId::RescanCrashLogs,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(tb_r.left + 444.0, tb_r.top + 10.0, 152.0, 36.0),
+        "Open Logs Folder",
+        ActionId::OpenLogsFolder,
+        true,
+        false,
+    );
+
+    ctx.draw_pill(
+        rect_wh(tb_r.right - 224.0, tb_r.top + 16.0, 208.0, 24.0),
+        &format!("PRIVACY SCRUBBED · {} .DMP", state.doctor.dmp_count),
+        theme::EMERALD_BG,
+        theme::EMERALD_BORDER,
+        theme::EMERALD,
+    );
+
+    y += tb_h + 14.0;
+
+    // Additional Advisories (if present)
+    for extra in state.doctor.additional.iter().take(2) {
+        let er = rect_wh(x, y, w, 66.0);
+        ctx.draw_card(er, false);
+        ctx.draw_pill(
+            rect_wh(er.left + 16.0, er.top + 22.0, 204.0, 22.0),
+            &extra.code_tag,
+            theme::AMBER_BG,
+            theme::AMBER_BORDER,
+            theme::AMBER,
+        );
+        let btn_res = if extra.action.is_some() { 196.0 } else { 20.0 };
+        ctx.draw_text(
+            &extra.title,
+            rect_wh(er.left + 232.0, er.top + 11.0, w - 232.0 - btn_res, 20.0),
+            &ctx.text.body_semi,
+            theme::TEXT_PRIMARY,
+        );
+        ctx.draw_text(
+            &extra.recommendation,
+            rect_wh(er.left + 232.0, er.top + 33.0, w - 232.0 - btn_res, 18.0),
+            &ctx.text.caption,
+            theme::TEXT_SECONDARY,
+        );
+        if let Some(act) = extra.action {
+            ctx.draw_button(
+                rect_wh(er.right - 186.0, er.top + 17.0, 170.0, 32.0),
+                act.button_label(),
+                ActionId::RunDoctorAction(act),
+                true,
+                false,
+            );
+        }
+        y += 76.0;
+    }
+
+    // Sanitized Log Tail Preview Card
+    let log_h = 204.0;
+    let lr = rect_wh(x, y, w, log_h);
+    ctx.draw_card(lr, false);
+    ctx.draw_text(
+        "RECENT LOG EXCERPT (AUTO-SCRUBBED OF USERNAMES & LOCAL PATHS)",
+        rect_wh(lr.left + 18.0, lr.top + 14.0, w - 36.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    let term_r = rect_wh(lr.left + 16.0, lr.top + 38.0, w - 32.0, log_h - 52.0);
+    ctx.fill_rounded(term_r, 6.0, theme::CARD_INSET);
+    ctx.stroke_rounded(term_r, 6.0, theme::BORDER_SUBTLE, 1.0);
+    let excerpt = if state.doctor.raw_tail_sanitized.trim().is_empty() {
+        "No runtime or crash log files found yet. Launch PegasusVI once to generate logs\\play.log."
+    } else {
+        state.doctor.raw_tail_sanitized.as_str()
+    };
+    ctx.draw_text(
+        excerpt,
+        rect(
+            term_r.left + 12.0,
+            term_r.top + 10.0,
+            term_r.right - 12.0,
+            term_r.bottom - 10.0,
+        ),
+        &ctx.text.mono_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    y + log_h
+}
+
+// =================================================================================================
+// TAB 6: GTAHUB AUTO-UPDATER, DLSS PACKS & ATOMIC ROLLBACK
+// =================================================================================================
+fn draw_updates_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    // Release Control Hero Card
+    let top_h = 198.0;
+    let tr = rect_wh(x, y, w, top_h);
+    ctx.draw_card(tr, true);
+
+    ctx.draw_text(
+        "GTAHUB OFFICIAL RELEASE CHANNEL (ON-DEMAND ONLY)",
+        rect_wh(tr.left + 20.0, tr.top + 16.0, w - 250.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_pill(
+        rect_wh(tr.right - 224.0, tr.top + 13.0, 204.0, 22.0),
+        "ZERO BACKGROUND TELEMETRY",
+        theme::EMERALD_BG,
+        theme::EMERALD_BORDER,
+        theme::EMERALD,
+    );
+
+    let latest_txt = match state.latest_release() {
+        Some(r) if updater::is_newer_version(&r.tag_name, pegasus_core::VERSION) => {
+            let date = r.published_at.get(..10).unwrap_or("");
+            format!(
+                "Installed: v{}  ->  Update Available: {} ({}{})",
+                pegasus_core::VERSION,
+                r.tag_name,
+                r.title,
+                if date.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {date}")
+                }
+            )
+        }
+        Some(r) => format!(
+            "Installed: v{}  ·  Up to date (Latest on GTAHub: {})",
+            pegasus_core::VERSION,
+            r.tag_name
+        ),
+        None => format!(
+            "Installed: v{}  ·  Endpoint: git.gtahub.st/HellzYeahh/PegasusVI",
+            pegasus_core::VERSION
+        ),
+    };
+    ctx.draw_text(
+        &latest_txt,
+        rect_wh(tr.left + 20.0, tr.top + 42.0, w - 40.0, 24.0),
+        &ctx.text.card_title,
+        theme::TEXT_PRIMARY,
+    );
+
+    let status_text = state
+        .updates
+        .last_error
+        .as_deref()
+        .unwrap_or(state.updates.status_line.as_str());
+    let status_col = if state.updates.last_error.is_some() {
+        theme::CRIMSON
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    ctx.draw_text(
+        status_text,
+        rect_wh(tr.left + 20.0, tr.top + 70.0, w - 40.0, 20.0),
+        &ctx.text.caption,
+        status_col,
+    );
+
+    // Progress Bar
+    ctx.draw_progress_bar(
+        rect_wh(tr.left + 20.0, tr.top + 102.0, w - 40.0, 12.0),
+        state.updates.progress,
+    );
+
+    // Action Buttons
+    let by = tr.top + 134.0;
+    let busy = state.updates.checking || state.updates.downloading;
+    ctx.draw_gold_button(
+        rect_wh(tr.left + 20.0, by, 204.0, 38.0),
+        if state.updates.checking {
+            "CHECKING GTAHUB..."
+        } else {
+            "CHECK FOR UPDATES"
+        },
+        ActionId::CheckUpdates,
+        !busy,
+        false,
+    );
+
+    let has_update_asset = state
+        .latest_release()
+        .is_some_and(|r| r.core_zip_asset().is_some())
+        && state.has_newer_release();
+    ctx.draw_button(
+        rect_wh(tr.left + 236.0, by, 212.0, 38.0),
+        "Install Verified Update",
+        ActionId::InstallLatestRelease,
+        !busy && has_update_asset,
+        false,
+    );
+
+    if busy {
+        ctx.draw_button(
+            rect_wh(tr.left + 460.0, by, 130.0, 38.0),
+            "Cancel",
+            ActionId::CancelUpdateJob,
+            true,
+            true,
+        );
+    } else if let Some(last) = &state.updates.latest_checked_display {
+        ctx.draw_text(
+            &format!("Last checked: {last}"),
+            rect_wh(tr.left + 464.0, by, w - 484.0, 38.0),
+            &ctx.text.caption,
+            theme::TEXT_MUTED,
+        );
+    }
+
+    y += top_h + 18.0;
+
+    // Two-column lower section: Left = Optional DLSS Packs + Release Notes, Right = Atomic Rollback
+    let gap = 18.0;
+    let col_w = ((w - gap) * 0.5).round();
+    let right_x = x + col_w + gap;
+    let lower_h = 396.0;
+
+    // LEFT: NVIDIA DLSS Packs & Changelog
+    let lr = rect_wh(x, y, col_w, lower_h);
+    ctx.draw_card(lr, false);
+    ctx.draw_text(
+        "OPTIONAL NVIDIA DLSS PACKS (SHA-256 VERIFIED)",
+        rect_wh(lr.left + 18.0, lr.top + 16.0, col_w - 36.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    // DLSS SR + FG Row (generous vertical padding so pill never touches text or border)
+    let r1 = rect_wh(lr.left + 18.0, lr.top + 42.0, col_w - 36.0, 78.0);
+    ctx.fill_rounded(r1, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(r1, 8.0, theme::BORDER_SUBTLE, 1.0);
+    ctx.draw_text(
+        "DLSS Super Resolution + Multi-FG",
+        rect_wh(
+            r1.left + 14.0,
+            r1.top + 9.0,
+            r1.right - r1.left - 166.0,
+            20.0,
+        ),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "nvngx_dlss.dll + nvngx_dlssg.dll -> bin\\dlss\\",
+        rect_wh(
+            r1.left + 14.0,
+            r1.top + 30.0,
+            r1.right - r1.left - 166.0,
+            16.0,
+        ),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_pill(
+        rect_wh(r1.left + 14.0, r1.top + 51.0, 96.0, 18.0),
+        if state.updates.has_dlss_srfg {
+            "INSTALLED"
+        } else {
+            "NOT INSTALLED"
+        },
+        if state.updates.has_dlss_srfg {
+            theme::EMERALD_BG
+        } else {
+            theme::AMBER_BG
+        },
+        if state.updates.has_dlss_srfg {
+            theme::EMERALD_BORDER
+        } else {
+            theme::AMBER_BORDER
+        },
+        if state.updates.has_dlss_srfg {
+            theme::EMERALD
+        } else {
+            theme::AMBER
+        },
+    );
+    ctx.draw_button(
+        rect_wh(r1.right - 144.0, r1.top + 23.0, 130.0, 32.0),
+        if state.updates.has_dlss_srfg {
+            "Update SR+FG"
+        } else {
+            "Install SR+FG"
+        },
+        ActionId::InstallDlssSrFg,
+        !busy,
+        false,
+    );
+
+    // DLSS RR Row
+    let r2 = rect_wh(lr.left + 18.0, lr.top + 130.0, col_w - 36.0, 78.0);
+    ctx.fill_rounded(r2, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(r2, 8.0, theme::BORDER_SUBTLE, 1.0);
+    ctx.draw_text(
+        "DLSS Ray Reconstruction (RR)",
+        rect_wh(
+            r2.left + 14.0,
+            r2.top + 9.0,
+            r2.right - r2.left - 166.0,
+            20.0,
+        ),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "nvngx_dlssd.dll -> bin\\dlss\\ (Full RT denoiser)",
+        rect_wh(
+            r2.left + 14.0,
+            r2.top + 30.0,
+            r2.right - r2.left - 166.0,
+            16.0,
+        ),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_pill(
+        rect_wh(r2.left + 14.0, r2.top + 51.0, 96.0, 18.0),
+        if state.updates.has_dlss_rr {
+            "INSTALLED"
+        } else {
+            "OPTIONAL"
+        },
+        if state.updates.has_dlss_rr {
+            theme::EMERALD_BG
+        } else {
+            theme::SLATE_PILL_BG
+        },
+        if state.updates.has_dlss_rr {
+            theme::EMERALD_BORDER
+        } else {
+            theme::SLATE_PILL_BORDER
+        },
+        if state.updates.has_dlss_rr {
+            theme::EMERALD
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    ctx.draw_button(
+        rect_wh(r2.right - 144.0, r2.top + 23.0, 130.0, 32.0),
+        if state.updates.has_dlss_rr {
+            "Update RR"
+        } else {
+            "Install RR"
+        },
+        ActionId::InstallDlssRr,
+        !busy,
+        false,
+    );
+
+    // Changelog Preview Box
+    ctx.draw_text(
+        "RELEASE NOTES PREVIEW",
+        rect_wh(lr.left + 18.0, lr.top + 222.0, col_w - 36.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::TEXT_MUTED,
+    );
+    let cl_box = rect_wh(
+        lr.left + 18.0,
+        lr.top + 244.0,
+        col_w - 36.0,
+        lower_h - 262.0,
+    );
+    ctx.fill_rounded(cl_box, 6.0, theme::CARD_INSET);
+    ctx.stroke_rounded(cl_box, 6.0, theme::BORDER_SUBTLE, 1.0);
+    let notes = state
+        .latest_release()
+        .map(|r| r.body.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(
+            "Click 'Check for Updates' above to fetch the latest GTAHub release notes, download links, and SHA-256 checksums.",
+        );
+    ctx.draw_text(
+        notes,
+        rect(
+            cl_box.left + 12.0,
+            cl_box.top + 10.0,
+            cl_box.right - 12.0,
+            cl_box.bottom - 10.0,
+        ),
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    // RIGHT: Atomic Rollback Snapshots
+    let rr = rect_wh(right_x, y, col_w, lower_h);
+    ctx.draw_card(rr, false);
+    ctx.draw_text(
+        "ATOMIC ROLLBACK SNAPSHOTS (rollback\\)",
+        rect_wh(rr.left + 18.0, rr.top + 16.0, col_w - 36.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_text(
+        "Every core update automatically snapshots bin\\, shaders\\, locales\\ & launcher before applying. Restore any snapshot in one click.",
+        rect_wh(rr.left + 18.0, rr.top + 38.0, col_w - 36.0, 36.0),
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    ctx.draw_button(
+        rect_wh(rr.left + 18.0, rr.top + 82.0, 178.0, 32.0),
+        "Create Snapshot Now",
+        ActionId::CreateRollbackSnapshot,
+        !busy,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(rr.left + 206.0, rr.top + 82.0, 150.0, 32.0),
+        "Open Rollback Dir",
+        ActionId::OpenRollbackFolder,
+        true,
+        false,
+    );
+
+    let mut sy = rr.top + 128.0;
+    if state.updates.snapshots.is_empty() {
+        let emp = rect_wh(rr.left + 18.0, sy, col_w - 36.0, 74.0);
+        ctx.fill_rounded(emp, 8.0, theme::CARD_INSET);
+        ctx.stroke_rounded(emp, 8.0, theme::BORDER_SUBTLE, 1.0);
+        ctx.draw_text(
+            "No rollback snapshots saved yet.",
+            rect_wh(emp.left + 14.0, emp.top + 14.0, col_w - 64.0, 20.0),
+            &ctx.text.body_semi,
+            theme::TEXT_PRIMARY,
+        );
+        ctx.draw_text(
+            "Click 'Create Snapshot Now' to preserve your current v2.5.0 runtime, or apply an update to create one automatically.",
+            rect_wh(emp.left + 14.0, emp.top + 36.0, col_w - 64.0, 32.0),
+            &ctx.text.caption_wrap,
+            theme::TEXT_MUTED,
+        );
+    } else {
+        for (idx, snap) in state.updates.snapshots.iter().take(4).enumerate() {
+            let row = rect_wh(rr.left + 18.0, sy, col_w - 36.0, 52.0);
+            ctx.fill_rounded(row, 8.0, theme::CARD_INSET);
+            ctx.stroke_rounded(row, 8.0, theme::BORDER_SUBTLE, 1.0);
+            ctx.draw_text(
+                &snap.id,
+                rect_wh(
+                    row.left + 12.0,
+                    row.top + 7.0,
+                    row.right - row.left - 122.0,
+                    20.0,
+                ),
+                &ctx.text.body_semi,
+                theme::TEXT_PRIMARY,
+            );
+            ctx.draw_text(
+                &format!(
+                    "{} files · {} · {}",
+                    snap.file_count,
+                    format_bytes(snap.total_bytes),
+                    snap.created_display
+                ),
+                rect_wh(
+                    row.left + 12.0,
+                    row.top + 27.0,
+                    row.right - row.left - 122.0,
+                    16.0,
+                ),
+                &ctx.text.caption,
+                theme::TEXT_MUTED,
+            );
+            ctx.draw_button(
+                rect_wh(row.right - 102.0, row.top + 11.0, 90.0, 30.0),
+                "Rollback",
+                ActionId::RestoreSnapshot(idx),
+                !busy,
+                false,
+            );
+            sy += 60.0;
+        }
+    }
+
+    y + lower_h
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}

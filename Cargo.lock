@@ -373,6 +373,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pegasus-launcher"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pegasus-core",
+ "thiserror",
+ "walkdir",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+ "zlib-rs",
+]
+
+[[package]]
 name = "pegasus-loader"
 version = "0.1.0"
 dependencies = [
