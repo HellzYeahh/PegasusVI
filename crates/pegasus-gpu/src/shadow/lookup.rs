@@ -511,41 +511,37 @@ fn fed_for(asked_start: u64, asked_len: u64, heap_from: u64, heap_to: u64) -> Op
     found_now
 }
 
-/// A mirrored copy of the title buffer of `bytes` at `title_start`: a
-/// buffer in the PC's memory, rounded up to 64 KiB (a view ending in the last
-/// 256 bytes still fits; shaders write some buffers, so not upload memory).
-/// A big one, with `cards`, also gets a buffer in the card's memory that the
-/// shaders see, the PC's one becoming the CPU's side ([`card_for`]).
+/// A mirrored copy of the title buffer of `bytes` at `title_start`:
+/// - Buffers eligible for [`card_for`] (`>= 256 KiB` in Resident Mode, `>= 1 MiB` otherwise)
+///   allocate VRAM `on_card` directly with a demand-only `Card::cpu_side` (zero upfront L0
+///   `SHARED` mirror unless CPU refresh/merge runs).
+/// - Smaller title buffers stay on L0 `SHARED` (`shared_buffer`) so shader-written `declared`
+///   ranges never trigger CPU reads across PCIe BAR (`0.049 GB/s` cliff).
 fn mirrored(title_start: u64, bytes: u64) -> Option<Shadow> {
     let rounded = bytes.next_multiple_of(1 << 16);
-    let (in_pc, data) = host()?.shared_buffer(crate::hostmem::HostPool::Copies, rounded)?;
-    crate::host::name(&in_pc, || {
-        format!("title buffer {title_start:#x}+{bytes:#x}")
-    });
     let mut card = None;
-    let seen_by_shaders = match card_for(rounded) {
-        None => in_pc,
-        Some(on_card) => {
-            let label = || format!("title buffer {title_start:#x}+{bytes:#x} on the card");
-            crate::host::name(&on_card, label);
-            let note = "host copy: a buffer's is in the card's memory";
-            tracing::debug!(
-                start = format_args!("{title_start:#x}"),
-                len = bytes,
-                "{note}"
-            );
-            // The PC's buffer becomes the CPU's side of the copy.
-            let (before, dirty, noted_now) = Default::default();
-            card = Some(Card {
-                size: rounded,
-                cpu_side: in_pc,
-                before,
-                dirty,
-                noted: noted_now,
-            });
-            on_card
-        }
+
+    let (seen_by_shaders, data) = if let Some(on_card) = card_for(rounded) {
+        // Large VRAM-promoted buffer: allocate VRAM buffer only; `Card::cpu_side` is allocated
+        // lazily on first CPU refresh/merge so GPU-only or untouched buffers pin zero `SHARED`.
+        let label = || format!("title buffer {title_start:#x}+{bytes:#x} on the card");
+        crate::host::name(&on_card, label);
+        tracing::debug!(
+            start = format_args!("{title_start:#x}"),
+            len = bytes,
+            "host copy: a buffer's is in the card's memory (lazy cpu_side)"
+        );
+        card = Some(Card::new_lazy(rounded));
+        (on_card, std::ptr::null_mut())
+    } else {
+        // Small title buffer: L0 `SHARED` buffer in PC memory (safe for shader-write CPU merge).
+        let (in_pc, ptr) = host()?.shared_buffer(crate::hostmem::HostPool::Copies, rounded)?;
+        crate::host::name(&in_pc, || {
+            format!("title buffer {title_start:#x}+{bytes:#x}")
+        });
+        (in_pc, ptr)
     };
+
     // SAFETY: `seen_by_shaders` is a live buffer.
     let gpu = unsafe { seen_by_shaders.GetGPUVirtualAddress() };
     let large_buffer = bytes >= 16 << 20;

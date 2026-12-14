@@ -57,7 +57,7 @@ mod clock;
 pub(crate) use clock::{long_ago, moment, next_unique_id, note_used, now_ms, tick};
 
 mod ram;
-pub(crate) use ram::{available_physical_ram, host_memory_ok, ram_idle_ms};
+pub(crate) use ram::{available_physical_ram, host_memory_ok, ram_idle_ms, total_physical_ram};
 
 mod card_clock;
 use card_clock::{

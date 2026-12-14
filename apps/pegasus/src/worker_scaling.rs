@@ -11,7 +11,7 @@
 //!    slot bitmasks, and overflow tracking/shadow-view trampolines.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock, RwLock};
 
 use pegasus_game::subrender::{Act, By, Fill, Site, Subrender, Table};
@@ -21,7 +21,11 @@ use crate::title_mem::{
 };
 
 const STOCK_WORKERS: usize = 5;
-const MAX_SLOT_MASK_WORKERS: usize = 8;
+const LEGACY_MAX_SLOT_MASK_WORKERS: usize = 8;
+const WIDE_MAX_WORKERS: usize = 12;
+const OVERFLOW_CELL_SLOTS: usize = (WIDE_MAX_WORKERS - STOCK_WORKERS) * 2;
+/// Native hardware tracker slot mask (`0x1475e7eb8`, 12 slots `0..11` shared across 473 sites).
+const NATIVE_TRACKER_MASK: u32 = 0x0FFF;
 
 struct WorkerTopology {
     spec: &'static Subrender,
@@ -71,16 +75,17 @@ impl WorkerTopology {
     }
 }
 
-/// Overflow storage for texture state-record queue slots `5..8` (two pointers per slot).
-static OVERFLOW_TRACK_CELLS: RwLock<Option<HashMap<usize, &'static [AtomicU64; 6]>>> =
-    RwLock::new(None);
+/// Overflow storage for texture state-record queue slots `5..12` (two pointers per slot).
+static OVERFLOW_TRACK_CELLS: RwLock<
+    Option<HashMap<usize, &'static [AtomicU64; OVERFLOW_CELL_SLOTS]>>,
+> = RwLock::new(None);
 
 extern "C" fn resolve_overflow_track_cell(
     record_addr: usize,
     slot: usize,
     field_kind: usize,
 ) -> *const AtomicU64 {
-    let cell_idx = ((slot - STOCK_WORKERS) * 2 + field_kind).min(5);
+    let cell_idx = ((slot - STOCK_WORKERS) * 2 + field_kind).min(OVERFLOW_CELL_SLOTS - 1);
     if let Some(cells) = unpoison_read(&OVERFLOW_TRACK_CELLS)
         .as_ref()
         .and_then(|map| map.get(&record_addr).copied())
@@ -91,8 +96,79 @@ extern "C" fn resolve_overflow_track_cell(
     let cells = *guard
         .get_or_insert_with(HashMap::new)
         .entry(record_addr)
-        .or_insert_with(|| Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+        .or_insert_with(|| Box::leak(Box::new([const { AtomicU64::new(0) }; OVERFLOW_CELL_SLOTS])));
     &cells[cell_idx]
+}
+
+/// Wide 32-bit replacement for the 8-bit graphics context slot bitmask (`0x1475ddb7c`)
+/// used when `worker_count > 8` (`9..=12` workers under `PEGASUS_OPT_WIDE_WORKERS=1`).
+static WIDE_CONTEXT_SLOT_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// Contention-safe atomic wrapper over the 12 native context-tracker slots (`0x1475e7eb8`,
+/// `0x0FFF`). Guarantees `[ctx + 0x12190]` always receives a valid `0..11` slot (never `-1`)
+/// even when 12 recording workers + main thread transiently overlap.
+static WIDE_TRACKER_MASK: AtomicU32 = AtomicU32::new(NATIVE_TRACKER_MASK);
+static WIDE_TRACKER_WAITS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn wide_context_slot_acquire() -> i32 {
+    let mut cur = WIDE_CONTEXT_SLOT_MASK.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return -1;
+        }
+        let bit = cur & cur.wrapping_neg();
+        let next = cur - bit;
+        match WIDE_CONTEXT_SLOT_MASK.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return bit.trailing_zeros() as i32,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+extern "C" fn wide_context_slot_release(slot: i32) {
+    if (0..32).contains(&slot) {
+        WIDE_CONTEXT_SLOT_MASK.fetch_or(1u32 << (slot as u32), Ordering::Release);
+    }
+}
+
+extern "C" fn wide_tracker_acquire_slot() -> u32 {
+    let mut spins = 0u32;
+    loop {
+        let mut cur = WIDE_TRACKER_MASK.load(Ordering::Acquire);
+        while cur != 0 {
+            let bit = cur & cur.wrapping_neg();
+            let next = cur - bit;
+            match WIDE_TRACKER_MASK.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return bit.trailing_zeros(),
+                Err(observed) => cur = observed,
+            }
+        }
+        if spins == 0 {
+            WIDE_TRACKER_WAITS.fetch_add(1, Ordering::Relaxed);
+        }
+        spins = spins.saturating_add(1);
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+extern "C" fn wide_tracker_release_slot(slot: u32) {
+    if slot < 12 {
+        WIDE_TRACKER_MASK.fetch_or(1u32 << slot, Ordering::Release);
+    }
 }
 
 fn reset_overflow_track_cells(record_addr: usize, _tag: usize) {
@@ -146,6 +222,10 @@ unsafe extern "C" {
     fn pegasus_ws_track_load_second();
     fn pegasus_ws_track_store_second();
     fn pegasus_ws_track_clear_first();
+    fn pegasus_ws_wide_slot_acquire_shim();
+    fn pegasus_ws_wide_slot_release_shim();
+    fn pegasus_ws_wide_tracker_acquire_shim();
+    fn pegasus_ws_wide_tracker_release_shim();
 }
 
 // Unified Win64 register-preserving trampoline + eight fast-path/slow-path stubs
@@ -241,9 +321,79 @@ pegasus_ws_track_clear_first:
 2:  push rax; push r14; push r12; push 0
     call pegasus_ws_call_track
     add rsp, 24; mov qword ptr [rax], 0; pop rax; popfq; ret
+
+    // LTCG-safe register-preserving shims for wide `0x1475ddb7c` context slots (9..12 workers)
+    // and `0x1475e7eb8` 12-slot tracker trampoline.
+    .globl pegasus_ws_wide_slot_acquire_shim
+pegasus_ws_wide_slot_acquire_shim:
+    push rbp; mov rbp, rsp
+    push r9; push r10; push r11
+    sub rsp, 0x80; and rsp, -16
+    movups [rsp + 0x20], xmm0; movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2; movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4; movups [rsp + 0x70], xmm5
+    call {wide_slot_acq}
+    movups xmm5, [rsp + 0x70]; movups xmm4, [rsp + 0x60]
+    movups xmm3, [rsp + 0x50]; movups xmm2, [rsp + 0x40]
+    movups xmm1, [rsp + 0x30]; movups xmm0, [rsp + 0x20]
+    lea rsp, [rbp - 24]; pop r11; pop r10; pop r9; pop rbp; ret
+
+    .globl pegasus_ws_wide_slot_release_shim
+pegasus_ws_wide_slot_release_shim:
+    cmp ecx, -1; je 3f
+    pushfq; push rbp; mov rbp, rsp
+    push rcx; push rdx; push r8; push r9; push r10; push r11
+    sub rsp, 0x80; and rsp, -16
+    movups [rsp + 0x20], xmm0; movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2; movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4; movups [rsp + 0x70], xmm5
+    call {wide_slot_rel}
+    movups xmm5, [rsp + 0x70]; movups xmm4, [rsp + 0x60]
+    movups xmm3, [rsp + 0x50]; movups xmm2, [rsp + 0x40]
+    movups xmm1, [rsp + 0x30]; movups xmm0, [rsp + 0x20]
+    lea rsp, [rbp - 48]; pop r11; pop r10; pop r9; pop r8; pop rdx; pop rcx
+    pop rbp; popfq
+3:  ret
+
+    .globl pegasus_ws_wide_tracker_acquire_shim
+pegasus_ws_wide_tracker_acquire_shim:
+    push rbp; mov rbp, rsp
+    push rcx; push r10; push r11
+    sub rsp, 0x80; and rsp, -16
+    movups [rsp + 0x20], xmm0; movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2; movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4; movups [rsp + 0x70], xmm5
+    call {wide_trk_acq}
+    movups xmm5, [rsp + 0x70]; movups xmm4, [rsp + 0x60]
+    movups xmm3, [rsp + 0x50]; movups xmm2, [rsp + 0x40]
+    movups xmm1, [rsp + 0x30]; movups xmm0, [rsp + 0x20]
+    lea rsp, [rbp - 24]; pop r11; pop r10; pop rcx; pop rbp
+    mov dword ptr [rcx + 0x12190], eax
+    ret
+
+    .globl pegasus_ws_wide_tracker_release_shim
+pegasus_ws_wide_tracker_release_shim:
+    push rbp; mov rbp, rsp
+    push rcx; push r8; push r9; push r10; push r11
+    sub rsp, 0x80; and rsp, -16
+    movups [rsp + 0x20], xmm0; movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2; movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4; movups [rsp + 0x70], xmm5
+    movzx ecx, byte ptr [rcx + 0x12190]
+    call {wide_trk_rel}
+    movups xmm5, [rsp + 0x70]; movups xmm4, [rsp + 0x60]
+    movups xmm3, [rsp + 0x50]; movups xmm2, [rsp + 0x40]
+    movups xmm1, [rsp + 0x30]; movups xmm0, [rsp + 0x20]
+    lea rsp, [rbp - 40]; pop r11; pop r10; pop r9; pop r8; pop rcx; pop rbp
+    mov dword ptr [rcx + 0x12190], 0x80808080
+    ret
     ",
     track_fn = sym resolve_overflow_track_cell,
     shadow_fn = sym resolve_extra_shadow_view,
+    wide_slot_acq = sym wide_context_slot_acquire,
+    wide_slot_rel = sym wide_context_slot_release,
+    wide_trk_acq = sym wide_tracker_acquire_slot,
+    wide_trk_rel = sym wide_tracker_release_slot,
 );
 
 static RUN_PHASES_ORIG: TrampolineSlot = TrampolineSlot::empty();
@@ -485,7 +635,60 @@ fn patch_tail_bytes(site: &Site, trailing: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn resolve_requested_workers(max_supported: usize) -> Option<usize> {
+fn wide_workers_opt_enabled() -> bool {
+    match pegasus_core::env::var_os("PEGASUS_OPT_WIDE_WORKERS") {
+        None => true,
+        Some(raw) => {
+            let text = raw.to_string_lossy();
+            let s = text.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
+/// Computes the default recording worker count from the active domain's physical core count:
+/// - `<= 8` physical cores (e.g. Ryzen 7 7800X3D or 8C X3D CCD): stays at `8` (A/B-proven
+///   optimal without oversubscribing physical cores).
+/// - `9..=11` physical cores: scales to `10` when `wide_enabled` is true.
+/// - `>= 12` physical cores (12C–24C CPUs): scales up to `12` when `wide_enabled` is true.
+fn default_workers_for_host(
+    active_physical_cores: usize,
+    wide_enabled: bool,
+    max_supported: usize,
+) -> usize {
+    let target = if !wide_enabled {
+        LEGACY_MAX_SLOT_MASK_WORKERS
+    } else if active_physical_cores >= 12 {
+        WIDE_MAX_WORKERS
+    } else if active_physical_cores >= 10 {
+        10
+    } else {
+        LEGACY_MAX_SLOT_MASK_WORKERS
+    };
+    target.min(max_supported)
+}
+
+fn verify_wide_sites(spec: &Subrender, img: TitleImage) -> bool {
+    let sites = [
+        spec.context_slots,
+        spec.context_slot_release,
+        spec.context_slot_acquire,
+        spec.tracker_acquire,
+        spec.tracker_release,
+    ];
+    sites.iter().all(|s| {
+        // SAFETY: `img.rva(s.rva)` points inside the mapped read-only `.text` section.
+        let actual =
+            unsafe { std::slice::from_raw_parts(img.rva(s.rva) as *const u8, s.old.len()) };
+        actual == s.old
+    })
+}
+
+fn resolve_requested_workers(
+    max_supported: usize,
+    active_physical_cores: usize,
+    wide_enabled: bool,
+) -> Option<usize> {
     if let Ok(raw) = pegasus_core::env::var("PEGASUS_SUBRENDER_WORKERS") {
         return match raw.trim().parse::<usize>() {
             Ok(n) if n == STOCK_WORKERS => None,
@@ -505,12 +708,15 @@ fn resolve_requested_workers(max_supported: usize) -> Option<usize> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => return None,
             "0" | "false" | "no" | "off" => {
-                return (max_supported > STOCK_WORKERS).then_some(max_supported);
+                let target =
+                    default_workers_for_host(active_physical_cores, wide_enabled, max_supported);
+                return (target > STOCK_WORKERS).then_some(target);
             }
             _ => {}
         }
     }
-    (max_supported > STOCK_WORKERS).then_some(max_supported)
+    let target = default_workers_for_host(active_physical_cores, wide_enabled, max_supported);
+    (target > STOCK_WORKERS).then_some(target)
 }
 
 /// Expands the title's command-recording workers before any other hooks or detours
@@ -520,11 +726,26 @@ pub fn expand_recording_workers(build_hash: &str, img: TitleImage) {
         tracing::warn!("worker_scaling: no build table available; keeping {STOCK_WORKERS} workers");
         return;
     };
-    let cap = (STOCK_WORKERS + table_spec.added.len().min(pegasus_loader::MAX_ADDED))
-        .min(MAX_SLOT_MASK_WORKERS);
-    let Some(worker_count) = resolve_requested_workers(cap) else {
+    let wide_enabled = wide_workers_opt_enabled();
+    let max_limit = if wide_enabled {
+        WIDE_MAX_WORKERS
+    } else {
+        LEGACY_MAX_SLOT_MASK_WORKERS
+    };
+    let cap =
+        (STOCK_WORKERS + table_spec.added.len().min(pegasus_loader::MAX_ADDED)).min(max_limit);
+    let active_phys = pegasus_hle::modules::placement::active_domain_physical_cores();
+    let Some(mut worker_count) = resolve_requested_workers(cap, active_phys, wide_enabled) else {
         return;
     };
+    if worker_count > LEGACY_MAX_SLOT_MASK_WORKERS && !verify_wide_sites(table_spec, img) {
+        tracing::warn!(
+            requested = worker_count,
+            fallback = LEGACY_MAX_SLOT_MASK_WORKERS,
+            "worker_scaling: wide-worker byte verification failed; falling back to 8 workers"
+        );
+        worker_count = LEGACY_MAX_SLOT_MASK_WORKERS.min(cap);
+    }
     let extra_indices = &table_spec.added[..worker_count - STOCK_WORKERS];
     let Some(tls_slot) = pegasus_loader::title_tls_index() else {
         tracing::warn!(
@@ -582,6 +803,8 @@ pub fn expand_recording_workers(build_hash: &str, img: TitleImage) {
     match apply_worker_patches(table_spec, img, tls_slot, worker_count) {
         Ok(setter_cnt) => tracing::info!(
             workers = worker_count,
+            wide_mode = worker_count > LEGACY_MAX_SLOT_MASK_WORKERS,
+            active_physical_cores = active_phys,
             extra_indices = ?extra_indices,
             replayed_setters = setter_cnt,
             "worker_scaling: expanded subrender workers (async compute disabled)"
@@ -830,14 +1053,74 @@ fn apply_worker_patches(
         )
     })?;
 
-    // Commit slot bitmask, render-phase entry detour, async-compute disable, and final worker count.
-    let slot_mask = ((1u32 << worker_count) - 1) as u8;
-    apply_patch(
-        "context slot bitmask",
-        spec.context_slots.rva,
-        spec.context_slots.old,
-        &patch_tail_bytes(&spec.context_slots, &[slot_mask]),
-    )?;
+    // Commit slot bitmask (8-bit legacy path for <= 8 workers; wide atomic u32 slot
+    // allocator + 12-slot-safe `0x1475e7eb8` tracker trampoline for 9..=12 workers),
+    // render-phase entry detour, async-compute disable, and final worker count.
+    if worker_count <= LEGACY_MAX_SLOT_MASK_WORKERS {
+        let slot_mask = ((1u32 << worker_count) - 1) as u8;
+        apply_patch(
+            "context slot bitmask",
+            spec.context_slots.rva,
+            spec.context_slots.old,
+            &patch_tail_bytes(&spec.context_slots, &[slot_mask]),
+        )?;
+    } else {
+        WIDE_CONTEXT_SLOT_MASK.store((1u32 << worker_count) - 1, Ordering::Release);
+        WIDE_TRACKER_MASK.store(NATIVE_TRACKER_MASK, Ordering::Release);
+        apply_patch(
+            "context slot bitmask (wide sentinel)",
+            spec.context_slots.rva,
+            spec.context_slots.old,
+            &patch_tail_bytes(&spec.context_slots, &[0xFF]),
+        )?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let acq_jmp =
+                encode_indirect_jmp(pegasus_ws_wide_slot_acquire_shim as *const () as usize);
+            // SAFETY: Byte-verified inline 49-byte `0x1475ddb7c` acquire loop before startup.
+            unsafe {
+                pegasus_loader::call_stub(
+                    img.rva(spec.context_slot_acquire.rva),
+                    spec.context_slot_acquire.old,
+                    &acq_jmp,
+                )
+            }
+            .map_err(|err| format!("wide context slot acquire stub failed: {err}"))?;
+
+            let mut rel_patch = vec![0x90u8; spec.context_slot_release.old.len()];
+            rel_patch[..14].copy_from_slice(&encode_indirect_jmp(
+                pegasus_ws_wide_slot_release_shim as *const () as usize,
+            ));
+            apply_patch(
+                "wide context slot release",
+                spec.context_slot_release.rva,
+                spec.context_slot_release.old,
+                &rel_patch,
+            )?;
+
+            let mut trk_acq_patch = vec![0x90u8; spec.tracker_acquire.old.len()];
+            trk_acq_patch[..14].copy_from_slice(&encode_indirect_jmp(
+                pegasus_ws_wide_tracker_acquire_shim as *const () as usize,
+            ));
+            apply_patch(
+                "wide 12-slot tracker acquire",
+                spec.tracker_acquire.rva,
+                spec.tracker_acquire.old,
+                &trk_acq_patch,
+            )?;
+
+            let mut trk_rel_patch = vec![0x90u8; spec.tracker_release.old.len()];
+            trk_rel_patch[..14].copy_from_slice(&encode_indirect_jmp(
+                pegasus_ws_wide_tracker_release_shim as *const () as usize,
+            ));
+            apply_patch(
+                "wide 12-slot tracker release",
+                spec.tracker_release.rva,
+                spec.tracker_release.old,
+                &trk_rel_patch,
+            )?;
+        }
+    }
     apply_detour(
         "frame_run_render_phases",
         spec.run_phases,
@@ -892,5 +1175,61 @@ mod tests {
             assert_eq!((*cell_a5_1).load(Ordering::Relaxed), 0);
             assert_eq!((*cell_b5_0).load(Ordering::Relaxed), 0xCCCC);
         }
+        // Verify widened slots 8..11 (for 10..12 workers) map to distinct cells without aliasing.
+        let rec_c = 0x3000_0000usize;
+        let ptrs: Vec<usize> = (5..WIDE_MAX_WORKERS)
+            .flat_map(|slot| [0usize, 1].map(move |field| (slot, field)))
+            .map(|(slot, field)| resolve_overflow_track_cell(rec_c, slot, field) as usize)
+            .collect();
+        let unique: std::collections::HashSet<usize> = ptrs.iter().copied().collect();
+        assert_eq!(unique.len(), OVERFLOW_CELL_SLOTS);
+    }
+
+    #[test]
+    fn default_worker_scaling_keeps_8c_optimal_and_unlocks_10_to_12_on_wide_cpus() {
+        assert_eq!(default_workers_for_host(6, true, 12), 8);
+        assert_eq!(default_workers_for_host(8, true, 12), 8);
+        assert_eq!(default_workers_for_host(10, true, 12), 10);
+        assert_eq!(default_workers_for_host(12, true, 12), 12);
+        assert_eq!(default_workers_for_host(16, true, 12), 12);
+        assert_eq!(default_workers_for_host(24, true, 12), 12);
+        // Kill-switch PEGASUS_OPT_WIDE_WORKERS=0 caps defaults at 8 even on 16C+.
+        assert_eq!(default_workers_for_host(16, false, 12), 8);
+    }
+
+    #[test]
+    fn wide_context_slot_and_tracker_allocators_cover_12_workers_cleanly() {
+        WIDE_CONTEXT_SLOT_MASK.store((1u32 << 12) - 1, Ordering::Release);
+        let mut acquired = Vec::new();
+        for _ in 0..12 {
+            let s = wide_context_slot_acquire();
+            assert!((0..12).contains(&s));
+            acquired.push(s);
+        }
+        assert_eq!(wide_context_slot_acquire(), -1);
+        let uniq: std::collections::HashSet<i32> = acquired.iter().copied().collect();
+        assert_eq!(uniq.len(), 12);
+        for s in acquired {
+            wide_context_slot_release(s);
+        }
+        assert_eq!(
+            WIDE_CONTEXT_SLOT_MASK.load(Ordering::Acquire),
+            (1u32 << 12) - 1
+        );
+
+        WIDE_TRACKER_MASK.store(NATIVE_TRACKER_MASK, Ordering::Release);
+        let mut trk = Vec::new();
+        for _ in 0..12 {
+            let s = wide_tracker_acquire_slot();
+            assert!(s < 12);
+            trk.push(s);
+        }
+        for s in trk {
+            wide_tracker_release_slot(s);
+        }
+        assert_eq!(
+            WIDE_TRACKER_MASK.load(Ordering::Acquire),
+            NATIVE_TRACKER_MASK
+        );
     }
 }

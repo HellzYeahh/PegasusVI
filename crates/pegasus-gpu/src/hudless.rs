@@ -174,10 +174,11 @@ pub(crate) fn capture_before_hud_draw(
 
     let [enter_copy, exit_copy] =
         bar::around(host_res, bar::WHOLE, cur_layout, bar::ACCESS_COPY_SOURCE);
-    bar::record_textures(&cmd_list.list, std::slice::from_ref(&enter_copy));
+    let cmd = cmd_list.d3d_list();
+    bar::record_textures(cmd, std::slice::from_ref(&enter_copy));
     // SAFETY: open command list, source transitioned to COPY_SOURCE, destination created in COPY_DEST.
-    unsafe { cmd_list.list.CopyResource(&dst_tex, host_res) };
-    bar::record_textures(&cmd_list.list, std::slice::from_ref(&exit_copy));
+    unsafe { cmd.CopyResource(&dst_tex, host_res) };
+    bar::record_textures(cmd, std::slice::from_ref(&exit_copy));
 
     cmd_list.keep(&dst_tex);
     cmd_list.hold(Box::new(host_tex));

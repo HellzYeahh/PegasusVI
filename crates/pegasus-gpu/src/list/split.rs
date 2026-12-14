@@ -283,6 +283,9 @@ fn go_on_in(
     let Some(ending) = list.host.as_ref() else {
         return;
     };
+    if ending.has_pending_indirect() {
+        list.draw_state().flush_pending_indirect(ending);
+    }
     // Queries the title has open carry on into the next part.
     let open_queries = crate::query::hand_over(ending);
     if at_write {

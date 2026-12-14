@@ -67,6 +67,7 @@ pub(crate) use counts::{input_report, take_frame, window_report};
 #[cfg(feature = "diagnostics")]
 pub(crate) use quad::{quad_variant_made, quad_variant_translated};
 
+pub(crate) use indirect_exec::report_coalesce_line as indirect_coalesce_report;
 #[cfg(feature = "diagnostics")]
 use indirect_exec::split_report;
 #[cfg(test)]
@@ -201,6 +202,18 @@ pub(crate) struct State {
     inputs_held: Vec<HeldInput>,
     /// Draws and dispatches not yet added to the totals ([`counts`]).
     counts: counts::ListCounts,
+    /// Monotonic state-change fingerprint bumped whenever title pipeline/root/heap/
+    /// target/fixed/input state actually mutates, enabling zero-rebind coalescing of
+    /// consecutive same-state `ExecuteIndirect` calls (`PEGASUS_OPT_INDIRECT_COALESCE`).
+    state_epoch: u64,
+    /// Pending coalesced `ExecuteIndirect` batch awaiting either another matching call
+    /// or a flush before state change / draw / barrier / close.
+    pending_indirect: Option<indirect_exec::PendingIndirect>,
+    /// Zero-overhead POD metadata of the most recent emitted `ExecuteIndirect(max=1)`
+    /// call so single-record calls (with per-draw state mutations) incur zero COM clones
+    /// or deferred flushes while consecutive same-state runs activate bind elision and
+    /// Fast-path A/B coalescing immediately on call #2+.
+    last_indirect: Option<indirect_exec::LastIndirectMeta>,
 }
 
 /// The conditions an input buffer recording holds under, besides no new set
@@ -322,9 +335,15 @@ impl State {
             counts: unsent_counts,
             kept_list_id,
             kept_pipelines,
+            state_epoch,
+            pending_indirect,
+            last_indirect,
         } = self;
         *kept_list_id = 0;
         kept_pipelines.clear();
+        *state_epoch = state_epoch.wrapping_add(1);
+        *pending_indirect = None;
+        *last_indirect = None;
         unsent_counts.flush();
         for &(title_heap, from, slots) in borrowed_slots.iter() {
             crate::descriptor::release_dynamic(title_heap, from, slots);
@@ -360,19 +379,32 @@ impl State {
         inputs_held.clear_keeping_room();
     }
 
+    #[inline]
+    pub(super) fn bump_state_epoch(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let next = pipeline as usize;
+        if self.pipeline != next || self.quad.mask.is_some() {
+            self.pipeline = next;
+            self.bump_state_epoch();
+        }
         self.quad.pipeline_set();
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        self.asked_tables = [(0, [0; 2], 0); 2];
+        let mut next = [0usize; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                next[usize::from(samplers)] = h as usize;
             }
+        }
+        if next != self.heaps {
+            self.heaps = next;
+            self.asked_tables = [(0, [0; 2], 0); 2];
+            self.bump_state_epoch();
         }
     }
 
@@ -382,6 +414,17 @@ impl State {
     pub(crate) fn compute_state_taken(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.bump_state_epoch();
+    }
+
+    /// The layer recorded compute work that also called `SetDescriptorHeaps`
+    /// (`crate::rt::omm` baking): unset cached heaps, both root signatures,
+    /// and pipeline so the next title draw or dispatch rebinds cleanly.
+    pub(crate) fn compute_heaps_taken(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.bump_state_epoch();
     }
 
     /// `next` is a new host list that continues the title's list (it was
@@ -413,6 +456,9 @@ impl State {
     /// The host list holds none of what the title set: what each command
     /// sets is set again at the next one, and the fixed-function state now.
     fn forget_host_state(&mut self, fresh: &HostList) {
+        self.flush_pending_indirect(fresh);
+        self.last_indirect = None;
+        self.bump_state_epoch();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];

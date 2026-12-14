@@ -169,15 +169,199 @@ perf_toggle!(
     on
 );
 perf_toggle!(
+    opt_coalesce_v2,
+    "PEGASUS_OPT_COALESCE_V2",
+    "deferred micro-stream multi-list replay coalescing with redundant state elision",
+    on
+);
+perf_toggle!(
+    opt_indirect_coalesce,
+    "PEGASUS_OPT_INDIRECT_COALESCE",
+    "consecutive same-state ExecuteIndirect multi-draw coalescing and bind elision",
+    on
+);
+perf_toggle!(
+    opt_ring3_wait,
+    "PEGASUS_OPT_RING3_WAIT",
+    "cross-vendor Ring-3 MWAITX/UMWAIT hybrid submit waiter with Condvar handoff",
+    on
+);
+perf_toggle!(
     opt_async_rt,
     "PEGASUS_OPT_ASYNC_RT",
     "opt-in host-side hardware async compute RT structure builds without worker loss",
     off
 );
+perf_toggle!(
+    opt_uma_reclaim,
+    "PEGASUS_UMA_RECLAIM",
+    "post-upload asymmetric UMA DDR5 reclamation on immutable GPU-resident assets",
+    on
+);
+perf_toggle!(
+    opt_resident_uplift,
+    "PEGASUS_RESIDENT_UPLIFT",
+    "bidirectional RAGE streaming pool uplift on high-VRAM GPUs in Resident Mode",
+    on
+);
+perf_toggle!(
+    opt_tight_alignment,
+    "PEGASUS_TIGHT_ALIGNMENT",
+    "Agility 1.621 tight buffer alignment (Tier 1) for placed non-UAV/non-RTAS buffers",
+    on
+);
+perf_toggle!(
+    opt_rt_blas_vault,
+    "PEGASUS_RT_BLAS_VAULT",
+    "content-addressed persistent compacted GDDR7 BLAS vault for static world geometry",
+    on
+);
+perf_toggle!(
+    opt_rt_hash_instances,
+    "PEGASUS_RT_HASH_INSTANCES",
+    "SM 6.6 open-addressed L2 hash-table TLAS instance patcher",
+    on
+);
+perf_toggle!(
+    opt_csm_stagger,
+    "PEGASUS_OPT_CSM_STAGGER",
+    "selective far-cascade CSM temporal staggering when RT directional shadows are enabled",
+    on
+);
+perf_toggle!(
+    opt_rr_bypass_denoise,
+    "PEGASUS_OPT_RR_BYPASS_DENOISE",
+    "bypass redundant RAGE spatial shadow denoisers when DLSS Ray Reconstruction is active",
+    on
+);
+perf_toggle!(
+    opt_var_lds_gi,
+    "PEGASUS_OPT_VAR_LDS_GI",
+    "Agility 1.621 VariableGroupSharedLimits (>32 KB LDS) + FP16 GI compute shader variants",
+    on
+);
+perf_toggle!(
+    opt_rt_omm,
+    "PEGASUS_RT_OMM",
+    "DXR 1.2 conservative 4-state Opacity Micromaps for wind foliage and static BLASes",
+    on
+);
+perf_toggle!(
+    opt_rt_force_opaque,
+    "PEGASUS_RT_FORCE_OPAQUE",
+    "Tier-0 zero-VRAM FORCE_OPAQUE promotion for 100%-opaque alpha-tested geometries",
+    on
+);
+
+/// Returns `Some(true)` if `PEGASUS_RT_OMM` was explicitly enabled, `Some(false)` if explicitly
+/// disabled, or `None` when unset (auto hardware policy).
+pub(crate) fn rt_omm_explicit() -> Option<bool> {
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_RT_OMM")?;
+        let trimmed = raw.to_str().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(evaluate_env(
+            Some(raw.as_os_str()),
+            FlagDefault::OnByDefault,
+        ))
+    })
+}
+
+/// Optional `PEGASUS_RT_OMM_SUBDIV` override (`2..=4`; `None` = auto by VRAM tier).
+pub(crate) fn rt_omm_subdiv_override() -> Option<u32> {
+    static SUBDIV: OnceLock<Option<u32>> = OnceLock::new();
+    *SUBDIV.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_RT_OMM_SUBDIV")?;
+        let parsed = raw
+            .to_str()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(2, 4));
+        if let Some(level) = parsed {
+            tracing::info!(
+                flag = "PEGASUS_RT_OMM_SUBDIV",
+                level,
+                "pegasus-gpu perf toggle"
+            );
+        }
+        parsed
+    })
+}
+
+/// Optional `PEGASUS_RT_OMM_BUDGET_MB` override in MiB (`None` = auto by VRAM tier).
+pub(crate) fn rt_omm_budget_mb_override() -> Option<u64> {
+    static BUDGET: OnceLock<Option<u64>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_RT_OMM_BUDGET_MB")?;
+        let parsed = raw
+            .to_str()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mb| mb.min(2048));
+        if let Some(mb) = parsed {
+            tracing::info!(
+                flag = "PEGASUS_RT_OMM_BUDGET_MB",
+                mb,
+                "pegasus-gpu perf toggle"
+            );
+        }
+        parsed
+    })
+}
+
+/// Optional `PEGASUS_OPT_COALESCE_V2_MAX_CMDS` cap on per-list deferred micro-stream
+/// commands before auto-materializing directly onto the parallel worker's command list.
+/// Default `384`: keeps tiny/medium lists coalesced on `pegasus-submit` while large
+/// GBuffer/shadow worker lists continue recording in full parallel across CPU cores.
+#[inline]
+pub(crate) fn coalesce_v2_max_cmds() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let parsed = pegasus_core::env::var_os("PEGASUS_OPT_COALESCE_V2_MAX_CMDS")
+            .and_then(|v| v.to_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            .map(|n| n.clamp(32, 8192))
+            .unwrap_or(384);
+        tracing::info!(
+            flag = "PEGASUS_OPT_COALESCE_V2_MAX_CMDS",
+            max_cmds = parsed,
+            "pegasus-gpu perf toggle"
+        );
+        parsed
+    })
+}
+
+/// Parses `PEGASUS_RT_REFIT_STRIDE` (`1..=4`, default `2`; `1` = opt-out).
+fn parse_rt_refit_stride(raw: Option<&ffi::OsStr>) -> u32 {
+    let trimmed = raw.and_then(ffi::OsStr::to_str).map(str::trim);
+    match trimmed {
+        None | Some("") => 2,
+        Some(s) if s.eq_ignore_ascii_case("off") => 1,
+        Some(s) => s.parse::<u32>().ok().map_or(2, |v| v.clamp(1, 4)),
+    }
+}
+
+/// Distant non-opaque foliage BLAS refit stagger stride (`PEGASUS_RT_REFIT_STRIDE`).
+/// `1` disables staggering; default `2` updates distant foliage round-robin every 2nd frame
+/// while hero, vehicle, opaque, and near BLASes remain `1/1`.
+#[inline]
+pub(crate) fn rt_refit_stride() -> u32 {
+    static STRIDE: OnceLock<u32> = OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_RT_REFIT_STRIDE");
+        let stride = parse_rt_refit_stride(raw.as_deref());
+        tracing::info!(
+            flag = "PEGASUS_RT_REFIT_STRIDE",
+            stride,
+            "pegasus-gpu perf toggle"
+        );
+        stride
+    })
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{FlagDefault, evaluate_env};
+    use super::{FlagDefault, evaluate_env, parse_rt_refit_stride};
     use std::ffi;
 
     #[test]
@@ -220,5 +404,17 @@ mod tests {
                 FlagDefault::OffByDefault
             ));
         }
+    }
+
+    #[test]
+    fn rt_refit_stride_parses_and_clamps() {
+        assert_eq!(parse_rt_refit_stride(None), 2);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new(""))), 2);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("off"))), 1);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("1"))), 1);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("0"))), 1);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("3"))), 3);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("99"))), 4);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("bad"))), 2);
     }
 }

@@ -148,11 +148,14 @@ impl Host {
         let desc = buffer_desc(size);
         let mut made: Option<ID3D12Resource> = None;
         let mut mapping = std::ptr::null_mut();
+        // Upload and readback buffers are fully overwritten before any read, so
+        // `CREATE_NOT_ZEROED` safely avoids kernel zero-fill page faults.
+        let heap_flags = crate::agility12::heap_flags_not_zeroed(D3D12_HEAP_FLAG_NONE, false);
         // SAFETY: a plain committed buffer, and for an upload its mapping.
         let outcome = unsafe {
             let create_result = self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags,
                 &desc,
                 side.state(),
                 None,

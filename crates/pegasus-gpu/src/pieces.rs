@@ -102,15 +102,65 @@ mod slots;
 mod tally;
 mod upload_memory;
 
+use std::cell::RefCell;
 use std::sync::atomic::Ordering::{self, Relaxed};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
 use crate::host::{SendKind, UploadCopy, submission_marks};
 use crate::shadow::Shadow;
+use crate::uma_reclaim::{AssetClass, OS_PAGE};
 use ledger::{Ledger, Record, Retired};
 use tally::{count, warn_once};
+
+/// Minimum static `Kind::Placed` piece size eligible for post-upload DDR5 reclamation.
+/// Small pieces (< 8 KiB) are left untouched to preserve any tiny rect/header/fill readers.
+const RECLAIM_MIN_BYTES: usize = 2 * OS_PAGE;
+/// Maximum per-thread queued piece spans before oldest entries drop (bounds non-placing threads).
+const PLACED_PIECES_LIMIT: usize = 4096;
+
+thread_local! {
+    /// Static read-only `Kind::Placed` pieces created on this placing thread since its last
+    /// `streamed::placed` call: `(piece_address, system_memory, bytes)`.
+    static PLACED_PIECES_HERE: RefCell<Vec<(u64, usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+static SAID_RECLAIMED_CPU_READ: Once = Once::new();
+
+/// Fast sampled BLAKE3 content digest over `[memory, memory + bytes)` while hot in L1/L2 cache.
+/// Samples up to 256 bytes each from head, middle, and tail plus `(bytes, bind)` so `rt::vault`
+/// obtains collision-safe geometry identity without ever re-reading reclaimed DDR5 pages.
+fn sample_piece_hash(memory: usize, bytes: usize, bind: u16) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(bytes as u64).to_le_bytes());
+    hasher.update(&bind.to_le_bytes());
+    if bytes > 0 && memory >= 0x10000 {
+        let mut buf = [0u8; 256];
+        let mut sample_at = |offset: usize, len: usize| {
+            let take = len.min(buf.len());
+            if take == 0 {
+                return;
+            }
+            if crate::safecopy::copy_known((memory + offset) as *const u8, buf.as_mut_ptr(), take) {
+                hasher.update(&(offset as u64).to_le_bytes());
+                hasher.update(&buf[..take]);
+            }
+        };
+        if bytes <= 256 {
+            sample_at(0, bytes);
+        } else {
+            sample_at(0, 256);
+            if bytes > 512 {
+                sample_at((bytes / 2).saturating_sub(128), 256);
+            }
+            sample_at(bytes - 256, 256);
+        }
+    }
+    let out = hasher.finalize();
+    let b = out.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
 
 /// Bytes of a large buffer, and of one slot of the range.
 pub(crate) const LARGE: u64 = 1 << 28;
@@ -257,6 +307,7 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
     let started = Instant::now();
     let kind = kind_of(class);
     let size = (bytes as u64).max(1).next_multiple_of(UNIT);
+    let content_hash = sample_piece_hash(memory, bytes, bind);
     let retired: Vec<Retired>;
     let (address, making) = {
         let mut held = ledger();
@@ -308,6 +359,8 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
                 bind,
                 kind,
                 gpu_owned: false,
+                ddr5_reclaimed: false,
+                content_hash,
                 chunks,
                 #[cfg(feature = "diagnostics")]
                 looked_up: false,
@@ -322,6 +375,18 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
     #[cfg(feature = "diagnostics")]
     tally::made_with(bind, kind, class);
     send_up(address, making, memory, bytes, 0);
+    // Eligible static read-only placed geometry (non-UAV, non-CBV, >= 8 KiB) has already been
+    // copied synchronously into GPU upload memory by `send_up` above. Record it for post-place
+    // whole-page DDR5 reclamation in `streamed::placed`.
+    if kind == Kind::Placed && (bind & 0x20) == 0 && (bind & 4) == 0 && bytes >= RECLAIM_MIN_BYTES {
+        PLACED_PIECES_HERE.with(|cell| {
+            let mut list = cell.borrow_mut();
+            if list.len() >= PLACED_PIECES_LIMIT {
+                list.clear();
+            }
+            list.push((address, memory, bytes));
+        });
+    }
     count!(made_bytes, bytes);
     #[cfg(feature = "diagnostics")]
     count!(made_micros, started.elapsed().as_micros());
@@ -562,19 +627,114 @@ pub(crate) fn arena_asked(at_address: u64, asker: &'static std::panic::Location<
 /// `None` when no live piece holds it.
 pub fn system(at: u64) -> Option<u64> {
     if holds(at, 1) {
-        in_system_copy(at).map(|(copy, _)| copy)
+        in_system_copy(at).map(|(copy, ..)| copy)
     } else {
         None
     }
 }
 
-/// Under the table's lock: the system-copy byte matching piece address `at`
-/// and whether a shader was declared to write that piece; `None` when no
+/// Under the table's lock: the system-copy byte matching piece address `at`, whether a shader
+/// was declared to write that piece, and whether its DDR5 pages were reclaimed; `None` when no
 /// live piece holds `at`.
-fn in_system_copy(at: u64) -> Option<(u64, bool)> {
+fn in_system_copy(at: u64) -> Option<(u64, bool, bool)> {
     let held = ledger();
     let (start, p) = held.as_ref()?.holding(at)?;
-    Some((p.source as u64 + (at - start), p.gpu_owned))
+    Some((
+        p.source as u64 + (at - start),
+        p.gpu_owned,
+        p.ddr5_reclaimed,
+    ))
+}
+
+/// Content digest `(content_hash, offset_in_piece, piece_source_len)` for a live piece address
+/// `at`, computed during `pieces::make` before any DDR5 reclamation.
+pub(crate) fn content_digest(at: u64) -> Option<(u64, u64, u64)> {
+    if !holds(at, 1) {
+        return None;
+    }
+    let held = ledger();
+    let (start, p) = held.as_ref()?.holding(at)?;
+    Some((p.content_hash, at - start, p.source_len as u64))
+}
+
+/// When `at` is inside a live piece whose DDR5 pages have been reclaimed, returns the remaining
+/// byte count from `at` to the end of that piece so `bvh::packed_indices` never re-reads
+/// discarded zeroed DDR5 pages. Returns `None` for non-pieces or unreclaimed pieces.
+pub(crate) fn reclaimed_remaining(at: u64) -> Option<u64> {
+    if !holds(at, 1) {
+        return None;
+    }
+    let held = ledger();
+    let (start, p) = held.as_ref()?.holding(at)?;
+    if !p.ddr5_reclaimed {
+        return None;
+    }
+    let offset = (at - start) as usize;
+    let rem = p.source_len.saturating_sub(offset) as u64;
+    (rem >= 12).then_some(rem)
+}
+
+/// Called from `streamed::placed` on the placing thread once all place constructors finish:
+/// drains eligible read-only `Kind::Placed` pieces created during this placement, validates
+/// each lies wholly inside one of `placed_chunks` and the streaming arena, marks pieces whose
+/// interior 4 KiB pages will be discarded, and returns those whole-page runs for reclamation.
+pub(crate) fn placed_pages(placed_chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let from_here = PLACED_PIECES_HERE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if from_here.is_empty() || !crate::perf_flags::opt_uma_reclaim() {
+        return Vec::new();
+    }
+    let mut held = ledger();
+    let Some(l) = held.as_mut() else {
+        return Vec::new();
+    };
+    let mut verified: Vec<(u64, usize, usize)> = Vec::with_capacity(from_here.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(from_here.len());
+    for (piece_addr, at, len) in from_here {
+        if !crate::pager::in_arena(at, len.max(1)) {
+            continue;
+        }
+        let Some(end) = at.checked_add(len) else {
+            continue;
+        };
+        let in_chunk = placed_chunks.iter().any(|&(start, size)| {
+            start
+                .checked_add(size)
+                .is_some_and(|chunk_end| at >= start && end <= chunk_end)
+        });
+        if !in_chunk {
+            continue;
+        }
+        let eligible = l.live.get(&piece_addr).is_some_and(|p| {
+            p.source == at
+                && p.source_len == len
+                && p.kind == Kind::Placed
+                && !p.gpu_owned
+                && (p.bind & 0x20) == 0
+                && (p.bind & 4) == 0
+        });
+        if !eligible {
+            continue;
+        }
+        verified.push((piece_addr, at, end));
+        spans.push((at, end));
+    }
+    let pages = crate::uma_reclaim::whole_page_runs(spans);
+    if pages.is_empty() {
+        return pages;
+    }
+    for (piece_addr, at, end) in verified {
+        let touches_reclaimed = pages.iter().any(|&(pf, pl)| at < pl && end > pf);
+        if touches_reclaimed && let Some(p) = l.live.get_mut(&piece_addr) {
+            p.ddr5_reclaimed = true;
+        }
+    }
+    pages
+}
+
+/// Reclaims static placed geometry pages discovered during `streamed::placed`.
+pub(crate) fn reclaim_placed(placed_chunks: &[(usize, usize)]) {
+    let pages = placed_pages(placed_chunks);
+    crate::uma_reclaim::reclaim_runs(AssetClass::PlacedGeometry, &pages);
 }
 
 /// Which of our reads asks [`readable`].
@@ -611,10 +771,21 @@ const READER_NAMES: [&str; 6] = [
 pub(crate) fn readable(address: u64, bytes: u64, who: PieceReader) -> u64 {
     if !holds(address, bytes) {
         address
-    } else if let Some((translated, gpu_owned)) = in_system_copy(address) {
+    } else if let Some((translated, gpu_owned, reclaimed)) = in_system_copy(address) {
         count!(reads[who as usize], 1);
         if gpu_owned {
             count!(reads_of_gpu_owned[who as usize], 1);
+        }
+        if reclaimed
+            && matches!(
+                who,
+                PieceReader::RectExpand | PieceReader::Fill | PieceReader::ObjectMap
+            )
+        {
+            warn_once(
+                &SAID_RECLAIMED_CPU_READ,
+                "pieces: CPU reader touched a DDR5-reclaimed static piece (check PEGASUS_UMA_RECLAIM)",
+            );
         }
         translated
     } else {
@@ -624,7 +795,7 @@ pub(crate) fn readable(address: u64, bytes: u64, who: PieceReader) -> u64 {
 }
 
 /// As [`readable`], but `None` for a piece a shader was declared to write
-/// (its system copy is no longer its bytes).
+/// or whose DDR5 system copy was reclaimed (forcing callers to read the GPU copy).
 pub(crate) fn readable_unwritten(address: u64, bytes: u64, who: PieceReader) -> Option<u64> {
     if !holds(address, bytes) {
         return Some(address);
@@ -634,8 +805,8 @@ pub(crate) fn readable_unwritten(address: u64, bytes: u64, who: PieceReader) -> 
             count!(reads_unmatched, 1);
             Some(address)
         }
-        Some((_, true)) => None,
-        Some((translated, false)) => {
+        Some((_, true, _)) | Some((_, _, true)) => None,
+        Some((translated, false, false)) => {
             count!(reads[who as usize], 1);
             Some(translated)
         }

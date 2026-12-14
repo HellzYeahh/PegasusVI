@@ -65,19 +65,21 @@ fn send_changes(
         let Some((cpu_side, hashes, _)) = copy.card_sides() else {
             continue;
         };
-        for &(lo, hi) in ranges {
-            let bytes = (hi - lo) as u64;
-            put(&copy.buffer, lo as u64, cpu_side, lo as u64, bytes);
-            CARD_STATS[0].fetch_add(bytes, Relaxed);
-        }
-        CARD_STATS[1].fetch_add(ranges.len() as u64, Relaxed);
-        if hashes.is_some() && !ranges.is_empty() {
-            let to_hashing = transition(
-                &copy.buffer,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            );
-            barriers.push(to_hashing);
+        if let Some(cpu_side) = cpu_side {
+            for &(lo, hi) in ranges {
+                let bytes = (hi - lo) as u64;
+                put(&copy.buffer, lo as u64, cpu_side, lo as u64, bytes);
+                CARD_STATS[0].fetch_add(bytes, Relaxed);
+            }
+            CARD_STATS[1].fetch_add(ranges.len() as u64, Relaxed);
+            if hashes.is_some() && !ranges.is_empty() {
+                let to_hashing = transition(
+                    &copy.buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                );
+                barriers.push(to_hashing);
+            }
         }
     }
 }

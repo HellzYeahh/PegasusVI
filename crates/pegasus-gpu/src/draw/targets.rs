@@ -89,6 +89,8 @@ impl super::State {
         if crate::host::host().is_none() {
             return;
         }
+        self.flush_pending_indirect(list);
+        self.bump_state_epoch();
         let t = &mut self.targets;
         t.chosen = true;
         t.handles.clear();
@@ -143,6 +145,15 @@ impl super::State {
         t.colour.clear();
         let out_views = &mut t.host_views;
         out_views.clear();
+        let capturing = list.coalesce.is_stream_capturing();
+        let mut rtv_specs: Vec<(
+            Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+            Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC>,
+        )> = if capturing {
+            Vec::with_capacity(t.views.len())
+        } else {
+            Vec::new()
+        };
         for view in &t.views {
             let slot = out_views.len() as u32;
             match crate::resource::host_resource(view.resource) {
@@ -150,25 +161,30 @@ impl super::State {
                     t.colour.push(view.resource as usize);
                     #[cfg(feature = "diagnostics")]
                     crate::capture::note_target(view.resource);
-                    out_views.push(host.rtv(slot, Some(host_texture), view.desc().as_ref()));
+                    let desc = view.desc();
+                    if capturing {
+                        rtv_specs.push((Some(host_texture), desc));
+                    } else {
+                        out_views.push(host.rtv(slot, Some(host_texture), desc.as_ref()));
+                    }
                 }
-                // No host texture (a typed null view, or a target never
-                // copied): a null view of the same type holds its slot, or
-                // the pixel shader's later outputs would land one target
-                // early. A view with no type to give a null view is left
-                // out, as before.
                 None => {
                     if let Some(desc) = view
                         .desc()
                         .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0)
                     {
-                        out_views.push(host.rtv(slot, None, Some(&desc)));
+                        if capturing {
+                            rtv_specs.push((None, Some(desc)));
+                        } else {
+                            out_views.push(host.rtv(slot, None, Some(&desc)));
+                        }
                     }
                 }
             }
         }
         t.depth = 0;
         t.depth_use = DEPTH_WRITTEN;
+        let mut dsv_spec = None;
         let dsv = match t.depth_view {
             Some(view) => crate::resource::host_resource(view.resource).map(|texture| {
                 let desc = view.depth_desc();
@@ -176,7 +192,12 @@ impl super::State {
                 t.depth_use = depth_use(texture, desc.as_ref());
                 #[cfg(feature = "diagnostics")]
                 crate::capture::note_target(view.resource);
-                host.dsv(texture, desc.as_ref())
+                if capturing {
+                    dsv_spec = Some((texture, desc));
+                    D3D12_CPU_DESCRIPTOR_HANDLE::default()
+                } else {
+                    host.dsv(texture, desc.as_ref())
+                }
             }),
             None => None,
         };
@@ -184,6 +205,22 @@ impl super::State {
             acc.rotate_left(17) ^ texture as u64
         });
         t.zone = mixed << 2 | 2;
+        if capturing {
+            if list
+                .coalesce
+                .push_render_targets(list, &rtv_specs, dsv_spec)
+            {
+                return;
+            }
+            // Stream exceeded max commands and auto-materialized: materialize views now.
+            out_views.clear();
+            for (slot, (res, desc)) in rtv_specs.iter().enumerate() {
+                out_views.push(host.rtv(slot as u32, *res, desc.as_ref()));
+            }
+            let dsv_mat = dsv_spec.map(|(tex, desc)| host.dsv(tex, desc.as_ref()));
+            put_targets(list, &t.host_views, dsv_mat.as_ref());
+            return;
+        }
         put_targets(list, &t.host_views, dsv.as_ref());
     }
 
@@ -282,10 +319,13 @@ fn put_targets(
     out_views: &[D3D12_CPU_DESCRIPTOR_HANDLE],
     dsv: Option<&D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) {
+    if out_views.is_empty() && dsv.is_none() && list.coalesce.push_render_targets(list, &[], None) {
+        return;
+    }
     let first = (!out_views.is_empty()).then_some(out_views.as_ptr());
     // SAFETY: as above; `out_views` and `dsv` are read during the call.
     unsafe {
-        list.list.OMSetRenderTargets(
+        list.d3d_list().OMSetRenderTargets(
             out_views.len() as u32,
             first,
             false,

@@ -21,8 +21,8 @@ use pegasus_formats::gfx;
 use pegasus_loader::{LoadedImage, SlotError};
 
 use super::{
-    HookOffsets, PromptPreference, Refusal, Style, bound_keys_revision, is_icon_movie,
-    sys_font::Fonts,
+    HookOffsets, PromptContext, PromptPreference, Refusal, Style, bound_keys_revision,
+    is_icon_movie, live, sys_font::Fonts,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -86,6 +86,8 @@ static TITLE_FNS: OnceLock<Title> = OnceLock::new();
 
 /// Active prompt preference (`Auto` / `Pc` / `Xbox` / `PlayStation`).
 static PREFERENCE: atom::AtomicU8 = atom::AtomicU8::new(PromptPreference::Auto as u8);
+/// Active gameplay/UI context for PC key-cap glyphs (`OnFoot`, `Menu`, `Wheel`, `LockOn`, `Vehicle`, `Aircraft`).
+static PROMPT_CONTEXT: atom::AtomicU8 = atom::AtomicU8::new(PromptContext::OnFoot as u8);
 /// Last active input device for `Auto` mode: `0 = KB+M`, `1 = Xbox pad`, `2 = PlayStation pad`.
 static ACTIVE_DEVICE: atom::AtomicU8 = atom::AtomicU8::new(0);
 const DEVICE_KBM: u8 = 0;
@@ -118,12 +120,47 @@ fn warn_once(warning: Warning) {
 
 /// Updates the active prompt preference (`Auto`, `PC`, `Xbox`, or `PlayStation`).
 pub fn set_preference(pref: PromptPreference) {
-    PREFERENCE.store(pref as u8, Ordering::Release);
+    let prev = PREFERENCE.swap(pref as u8, Ordering::Release);
+    if prev != pref as u8 {
+        live::mark_dirty();
+    }
 }
 
 /// Returns the active prompt preference.
 pub fn preference() -> PromptPreference {
     PromptPreference::from_u8(PREFERENCE.load(Ordering::Acquire))
+}
+
+/// Updates the live gameplay/UI context used for context-aware PC key-cap prompts.
+pub fn set_prompt_context(ctx: PromptContext) {
+    let prev = PROMPT_CONTEXT.swap(ctx as u8, Ordering::Release);
+    if prev != ctx as u8 {
+        live::mark_dirty();
+        tracing::debug!(
+            context = ctx.as_str(),
+            "prompts: active prompt context switched"
+        );
+    }
+}
+
+/// Returns the current live gameplay/UI prompt context.
+pub fn prompt_context() -> PromptContext {
+    PromptContext::from_u8(PROMPT_CONTEXT.load(Ordering::Acquire))
+}
+
+/// Signals the live prompt swap engine that underlying keybind tables changed.
+pub(crate) fn notify_live_state_changed() {
+    live::mark_dirty();
+}
+
+/// Returns `true` if live zero-restart Scaleform prompt hot-swapping is installed and active.
+pub fn live_refresh_active() -> bool {
+    live::is_active()
+}
+
+/// Returns the total number of live prompt hot-swaps executed so far.
+pub fn live_swap_count() -> u64 {
+    live::swap_count()
 }
 
 /// Updates the live active input device used when `preference() == PromptPreference::Auto`.
@@ -136,15 +173,18 @@ pub fn set_active_input(is_pad: bool, is_playstation: bool) {
         DEVICE_XBOX
     };
     let prev = ACTIVE_DEVICE.swap(dev, Ordering::Release);
-    if prev != dev && preference() == PromptPreference::Auto {
-        tracing::debug!(
-            device = match dev {
-                DEVICE_KBM => "pc_keycaps",
-                DEVICE_PLAYSTATION => "playstation",
-                _ => "xbox",
-            },
-            "prompts: auto input device switched"
-        );
+    if prev != dev {
+        if preference() == PromptPreference::Auto {
+            live::mark_dirty();
+            tracing::debug!(
+                device = match dev {
+                    DEVICE_KBM => "pc_keycaps",
+                    DEVICE_PLAYSTATION => "playstation",
+                    _ => "xbox",
+                },
+                "prompts: auto input device switched"
+            );
+        }
     }
 }
 
@@ -269,6 +309,16 @@ pub unsafe fn install_dynamic(
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
+    if let Some(live_offsets) = offsets.live {
+        // SAFETY: no title thread runs yet; `live::install` atomically byte-verifies all
+        // sites before patching and falls back cleanly to boot-time mode if any site differs.
+        if let Err(err) = unsafe { live::install(image, live_offsets) } {
+            tracing::warn!(
+                reason = %err,
+                "prompts: live zero-restart Scaleform hooks refused; falling back to boot-time prompts"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -451,18 +501,30 @@ fn redrawn_for(original: &[u8], style: Style) -> Option<&'static [u8]> {
     None
 }
 
-/// Records the icon movie handed over by the streaming store, eagerly draws the active style,
-/// and redirects the `HandedOver` load itself so direct reads of the root icon movie also see it.
+/// Records the icon movie handed over by the streaming store.
+///
+/// When live Scaleform hot-swap is active, we register the untouched stock Xbox icon movie
+/// with [`live`] and let Scaleform load the stock shapes natively (so Xbox icons cost zero
+/// extra allocations and all variants swap live on the render thread). Otherwise we fall
+/// back to eagerly redrawing and redirecting the boot-time `HandedOver` load.
 ///
 /// # Safety
 /// `memory` names bytes the title holds readable for this call.
-unsafe fn keep(title: &Title, out: *mut UiString, memory: &InMemory) {
+unsafe fn keep(title: &Title, out: *mut UiString, full_url: &str, memory: &InMemory) {
     // SAFETY: forwarded from caller.
     let copy = unsafe { copy_of(memory) };
     let icon_original = copy.filter(|bytes| is_icon_movie(bytes));
-    let redrawn = icon_original
-        .as_ref()
-        .and_then(|original| active_style().and_then(|style| redrawn_for(original, style)));
+    let live_mode = live::is_active();
+    if live_mode && let Some(original) = icon_original.as_ref() {
+        live::register_stock_movie(original.clone(), full_url, memory.tag);
+    }
+    let redrawn = if live_mode {
+        None
+    } else {
+        icon_original
+            .as_ref()
+            .and_then(|original| active_style().and_then(|style| redrawn_for(original, style)))
+    };
     {
         let mut kept = kept();
         kept.stored.retain(|stored| stored.tag != memory.tag);
@@ -497,8 +559,20 @@ fn stored_original(memory: &InMemory) -> Option<Box<[u8]>> {
         .map(|stored| stored.original.clone())
 }
 
-/// Answers a movie that loads the icon movie by name with the active style's copy.
-fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
+/// Answers a movie that loads the icon movie by name with the active style's copy
+/// (or registers URL hints when live Scaleform hot-swap owns icon rendering).
+fn serve(title: &Title, out: *mut UiString, name: UiString, full_url: &str, memory: &InMemory) {
+    if live::is_active() {
+        if stored_original(memory).is_some() {
+            live::register_icon_url_hint(full_url);
+            live::register_icon_url_hint(memory.tag);
+            // SAFETY: `name` belongs to the caller's `Location`.
+            if let Some(name_txt) = unsafe { UiText::read(name) } {
+                live::register_icon_url_hint(name_txt.as_text());
+            }
+        }
+        return;
+    }
     let Some(style) = active_style() else {
         return;
     };
@@ -546,13 +620,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
-    let Some(memory) = InMemory::parse(answer.as_text()) else {
+    let full_url = answer.as_text();
+    let Some(memory) = InMemory::parse(full_url) else {
         return;
     };
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
-        Request::HandedOver => unsafe { keep(title, out, &memory) },
-        Request::LoadedByAMovie => serve(title, out, name, &memory),
+        Request::HandedOver => unsafe { keep(title, out, full_url, &memory) },
+        Request::LoadedByAMovie => serve(title, out, name, full_url, &memory),
     }
 }
 
@@ -787,5 +862,17 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+    }
+
+    #[test]
+    fn prompt_context_switches_atomically_across_all_six_states() {
+        let _serial = HOOK_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for ctx in super::PromptContext::ALL {
+            super::set_prompt_context(ctx);
+            assert_eq!(super::prompt_context(), ctx);
+        }
+        super::set_prompt_context(super::PromptContext::OnFoot);
+        assert_eq!(super::prompt_context(), super::PromptContext::OnFoot);
+        assert!(!super::live_refresh_active());
     }
 }

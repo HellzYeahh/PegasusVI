@@ -10,6 +10,8 @@
 //! - `down <button>` / `up <button>`: latch or release a button bit.
 //! - `stick <l|r> <x> <y>`: override stick axes in `[-1.0, 1.0]` (`0 0` restores host).
 //! - `trigger <l|r> <v>`: override trigger in `[0.0, 1.0]` (`0` restores host).
+//! - `prompts <auto|pc|xbox|playstation>`: switch live button prompt preference.
+//! - `device <kbm|xbox|playstation>`: simulate active input device for `Auto` prompt mode.
 //!
 //! Directives that come due at the same poll run in file order.
 
@@ -55,6 +57,34 @@ enum TriggerPoint {
     AtFrame(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceKind {
+    Kbm,
+    Xbox,
+    PlayStation,
+}
+
+impl DeviceKind {
+    fn from_token(token: &str) -> Result<Self, String> {
+        match token.to_ascii_lowercase().as_str() {
+            "kbm" | "mnk" | "pc" | "keyboard" => Ok(Self::Kbm),
+            "xbox" => Ok(Self::Xbox),
+            "playstation" | "ps" | "dualsense" => Ok(Self::PlayStation),
+            _ => Err(format!(
+                "invalid device `{token}` (expected `kbm`, `xbox`, or `playstation`)"
+            )),
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Kbm => "kbm",
+            Self::Xbox => "xbox",
+            Self::PlayStation => "playstation",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ScriptAction {
     Pulse { mask: u32, hold: Duration },
@@ -62,6 +92,8 @@ enum ScriptAction {
     Release(u32),
     Stick { side: HandSide, x: f32, y: f32 },
     Trigger { side: HandSide, value: f32 },
+    SetPrompts(pegasus_game::prompts::PromptPreference),
+    SetDevice(DeviceKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,6 +169,8 @@ impl fmt::Display for ScriptAction {
             Self::Release(mask) => write!(f, "up {}", format_button_mask(mask)),
             Self::Stick { side, x, y } => write!(f, "stick {} {x} {y}", side.tag()),
             Self::Trigger { side, value } => write!(f, "trigger {} {value}", side.tag()),
+            Self::SetPrompts(pref) => write!(f, "prompts {}", pref.as_str()),
+            Self::SetDevice(dev) => write!(f, "device {}", dev.tag()),
         }
     }
 }
@@ -195,7 +229,16 @@ fn parse_action_tokens(tokens: &[&str]) -> Result<ScriptAction, String> {
             side: HandSide::from_token(side)?,
             value: parse_bounded_axis(val, 0.0)?,
         }),
-        _ => Err("unknown directive (supported: press, down, up, stick, trigger)".to_owned()),
+        ["prompts", mode] => pegasus_game::prompts::PromptPreference::parse(mode)
+            .map(ScriptAction::SetPrompts)
+            .ok_or_else(|| {
+                format!("invalid prompts mode `{mode}` (expected auto, pc, xbox, or playstation)")
+            }),
+        ["device", dev] => Ok(ScriptAction::SetDevice(DeviceKind::from_token(dev)?)),
+        _ => Err(
+            "unknown directive (supported: press, down, up, stick, trigger, prompts, device)"
+                .to_owned(),
+        ),
     }
 }
 
@@ -358,6 +401,24 @@ impl ScriptTimeline {
                     HandSide::Left => self.overlay.left_trigger = target,
                     HandSide::Right => self.overlay.right_trigger = target,
                 }
+            }
+            ScriptAction::SetPrompts(pref) => {
+                #[cfg(windows)]
+                pegasus_game::prompts::hook::set_preference(pref);
+                #[cfg(not(windows))]
+                let _ = pref;
+            }
+            ScriptAction::SetDevice(dev) => {
+                #[cfg(windows)]
+                match dev {
+                    DeviceKind::Kbm => pegasus_game::prompts::hook::set_active_input(false, false),
+                    DeviceKind::Xbox => pegasus_game::prompts::hook::set_active_input(true, false),
+                    DeviceKind::PlayStation => {
+                        pegasus_game::prompts::hook::set_active_input(true, true)
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = dev;
             }
         }
     }
@@ -639,5 +700,16 @@ mod tests {
         let restored = tl.compose(host);
         assert_eq!((restored.left_x, restored.left_y), (-0.25, 0.5));
         assert_eq!(restored.right_trigger, 0.2);
+    }
+
+    #[test]
+    fn parses_prompts_and_device_directives_and_rejects_invalid_values() {
+        let parsed = parse_script(
+            "1s prompts pc\n2s prompts playstation\n3s prompts xbox\n4s prompts auto\n5s device kbm\n6s device xbox\n7s device ps\n",
+        )
+        .expect("valid prompt and device directives");
+        assert_eq!(parsed.len(), 7);
+        assert!(parse_script("1s prompts gamecube\n").is_err());
+        assert!(parse_script("1s device n64\n").is_err());
     }
 }

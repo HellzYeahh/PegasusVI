@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
@@ -998,6 +997,32 @@ fn resolve_worker_count(ram_gib: Option<u64>, logical_cpus: usize) -> usize {
     logical_cpus.max(1).min(ram_tiered_worker_limit(ram_gib))
 }
 
+/// Topology-aware DirectStorage worker concurrency:
+/// - Asymmetric CPUs with a dedicated background domain (dual-CCD X3D CCD1 or
+///   Intel hybrid E-cores) saturate that complement domain without touching
+///   RAGE's V-Cache / P-cores.
+/// - Uniform CPUs with `<= 8` physical cores (e.g. 8C/16T `7800X3D`) cap
+///   background streaming workers to `phys_cores - 2` (clamped `2..=6`) so
+///   burst decompression never preempts RAGE's 8 render workers or thrashes L3.
+/// - Uniform CPUs with `> 8` physical cores retain the full RAM-tiered ceiling.
+fn resolve_effective_worker_count(
+    ram_gib: Option<u64>,
+    logical_cpus: usize,
+    fast_domain_phys_cores: usize,
+    bg_domain_mask: Option<usize>,
+) -> usize {
+    let base = resolve_worker_count(ram_gib, logical_cpus);
+    if let Some(bg_mask) = bg_domain_mask {
+        let bg_threads = (bg_mask.count_ones() as usize).max(2);
+        return base.min(bg_threads).max(1);
+    }
+    if fast_domain_phys_cores > 0 && fast_domain_phys_cores <= 8 {
+        let uniform_cap = fast_domain_phys_cores.saturating_sub(2).clamp(2, 6);
+        return base.min(uniform_cap).max(1);
+    }
+    base
+}
+
 fn worker_pool() -> Option<&'static WorkerPool> {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
     static LAUNCHED: Once = Once::new();
@@ -1013,7 +1038,10 @@ fn worker_pool() -> Option<&'static WorkerPool> {
 
     LAUNCHED.call_once(|| {
         let hw_threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let auto_count = resolve_worker_count(installed_ram_gib(), hw_threads);
+        let fast_phys = super::placement::active_domain_physical_cores();
+        let bg_mask = super::placement::background_domain_mask();
+        let auto_count =
+            resolve_effective_worker_count(installed_ram_gib(), hw_threads, fast_phys, bg_mask);
         let count = pegasus_core::env::var("PEGASUS_DSTORAGE_WORKERS")
             .ok()
             .and_then(|val| val.trim().parse::<usize>().ok())
@@ -1029,7 +1057,13 @@ fn worker_pool() -> Option<&'static WorkerPool> {
                 spawned += 1;
             }
         }
-        tracing::debug!(workers = spawned, auto_count, "dstorage: worker pool ready");
+        tracing::info!(
+            workers = spawned,
+            auto_count,
+            fast_phys,
+            bg_pinned = bg_mask.is_some(),
+            "dstorage: worker pool ready"
+        );
 
         #[cfg(feature = "diagnostics")]
         pegasus_gpu::on_report(telemetry::emit_report);
@@ -1149,6 +1183,10 @@ fn shutdown_queue(queue_id: u64) {
 }
 
 fn worker_main(pool: &'static WorkerPool) {
+    // Pin background decompression onto CCD1 / E-cores on asymmetric CPUs
+    // (`7950X3D`, `14900K`) so streaming never evicts RAGE's V-Cache / P-cores.
+    super::placement::pin_background_thread();
+
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading as win_threading;
@@ -1280,9 +1318,10 @@ fn execute_request(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcom
         let cached_bytes = payload.as_slice();
         if disk_cache::verify_mode() {
             let mut verify_buf = vec![0u8; dst_len];
-            let fresh_len = load_decode_input(req, bc_fmt)
-                .and_then(|src| run_final_codec(req, bc_fmt, tables, &src, &mut verify_buf))
-                .ok();
+            let fresh_len = with_decode_input(req, bc_fmt, |src| {
+                run_final_codec(req, bc_fmt, tables, src, &mut verify_buf)
+            })
+            .ok();
             lookup.verify_against_decode(req, cached_bytes, fresh_len.map(|n| &verify_buf[..n]));
         }
 
@@ -1296,17 +1335,18 @@ fn execute_request(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcom
         return Ok(Outcome::CacheHit);
     }
 
-    let decode_input = load_decode_input(req, bc_fmt)?;
     let mut write_ticket = None;
-    telemetry::measure_stage(Stage::DestWrite, || {
-        write_destination(req, dest, dst_len, |out| {
-            let produced = run_final_codec(req, bc_fmt, tables, &decode_input, out)?;
-            if let Some(lookup) = &cache_lookup {
-                write_ticket = telemetry::measure_stage(Stage::CacheIo, || {
-                    lookup.reserve_write(&out[..produced])
-                });
-            }
-            Ok(produced)
+    with_decode_input(req, bc_fmt, |decode_input| {
+        telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, dst_len, |out| {
+                let produced = run_final_codec(req, bc_fmt, tables, decode_input, out)?;
+                if let Some(lookup) = &cache_lookup {
+                    write_ticket = telemetry::measure_stage(Stage::CacheIo, || {
+                        lookup.reserve_write(&out[..produced])
+                    });
+                }
+                Ok(produced)
+            })
         })
     })?;
 
@@ -1321,6 +1361,62 @@ fn execute_request(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcom
         "dstorage: compressed request complete"
     );
     Ok(Outcome::Decompressed)
+}
+
+/// Per-worker reusable staging buffers (source read + two-stage zlib inflate),
+/// eliminating per-chunk heap allocation and zeroing churn across `data\ttdb`
+/// streaming bursts while bounding steady-state retention to 8 MiB per buffer.
+const WORKER_SCRATCH_RETAIN_CAP: usize = 8 << 20;
+
+#[derive(Default)]
+struct WorkerScratch {
+    source_buf: Vec<u8>,
+    inter_buf: Vec<u8>,
+}
+
+impl WorkerScratch {
+    fn ensure_source(&mut self, len: usize) -> &mut [u8] {
+        if self.source_buf.len() < len {
+            self.source_buf.resize(len, 0);
+        }
+        &mut self.source_buf[..len]
+    }
+
+    fn ensure_inter(&mut self, len: usize) -> &mut [u8] {
+        if self.inter_buf.len() < len {
+            self.inter_buf.resize(len, 0);
+        }
+        &mut self.inter_buf[..len]
+    }
+
+    fn trim_oversized(&mut self) {
+        if self.source_buf.capacity() > WORKER_SCRATCH_RETAIN_CAP {
+            self.source_buf.truncate(0);
+            self.source_buf.shrink_to(WORKER_SCRATCH_RETAIN_CAP);
+        }
+        if self.inter_buf.capacity() > WORKER_SCRATCH_RETAIN_CAP {
+            self.inter_buf.truncate(0);
+            self.inter_buf.shrink_to(WORKER_SCRATCH_RETAIN_CAP);
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: RefCell<WorkerScratch> = const {
+        RefCell::new(WorkerScratch {
+            source_buf: Vec::new(),
+            inter_buf: Vec::new(),
+        })
+    };
+}
+
+fn with_worker_scratch<R>(work: impl FnOnce(&mut WorkerScratch) -> R) -> R {
+    WORKER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let out = work(&mut scratch);
+        scratch.trim_oversized();
+        out
+    })
 }
 
 fn execute_direct_copy(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcome, HRESULT> {
@@ -1340,30 +1436,34 @@ fn execute_direct_copy(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Ou
     }
 
     let copy_len = req.source_size as usize;
-    // Stage file reads into a bounce buffer before touching title memory:
-    // kernel `ReadFile` fails with ERROR_INVALID_USER_BUFFER on guarded GPU
-    // pages, whereas a user-mode copy faults cleanly through the guard handler.
-    let staged_file = if req.is_memory_source() {
-        None
-    } else {
-        let mut buf = vec![0u8; copy_len];
-        read_source_into(req, &mut buf)
-            .map_err(|hr| report_request_error(req, hr, "direct file read failed"))?;
-        Some(buf)
-    };
-
-    telemetry::measure_stage(Stage::DestWrite, || {
-        write_destination(req, dest, copy_len, |out| {
-            if let Some(ref bytes) = staged_file {
-                out.copy_from_slice(bytes);
-            } else {
+    if req.is_memory_source() {
+        return telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, copy_len, |out| {
                 read_source_into(req, out)?;
-            }
-            Ok(copy_len)
+                Ok(copy_len)
+            })
         })
+        .map(|()| Outcome::DirectCopy)
+        .map_err(|hr| report_request_error(req, hr, "direct destination write failed"));
+    }
+
+    // Stage file reads into the worker's reusable bounce buffer before touching
+    // title memory: kernel `ReadFile` fails with ERROR_INVALID_USER_BUFFER on
+    // guarded GPU pages, whereas a user-mode copy faults cleanly through the handler.
+    with_worker_scratch(|scratch| {
+        let staged = scratch.ensure_source(copy_len);
+        read_source_into(req, staged)
+            .map_err(|hr| report_request_error(req, hr, "direct file read failed"))?;
+
+        telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, copy_len, |out| {
+                out.copy_from_slice(staged);
+                Ok(copy_len)
+            })
+        })
+        .map(|()| Outcome::DirectCopy)
+        .map_err(|hr| report_request_error(req, hr, "direct destination write failed"))
     })
-    .map(|()| Outcome::DirectCopy)
-    .map_err(|hr| report_request_error(req, hr, "direct destination write failed"))
 }
 
 fn open_file_tag(req: &RawRequest) -> Option<&disk_cache::SourceFileTag> {
@@ -1378,19 +1478,55 @@ fn open_file_tag(req: &RawRequest) -> Option<&disk_cache::SourceFileTag> {
         .as_ref()
 }
 
-/// Reads the compressed source and, when both zlib and BCPack are enabled,
-/// executes the first-stage zlib inflate into an intermediate buffer.
-fn load_decode_input(req: &RawRequest, bc_fmt: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let raw_src = fetch_source_bytes(req)
-        .map_err(|hr| report_request_error(req, hr, "reading compressed source"))?;
-    if bc_fmt != 0 && req.uses_zlib() {
-        let mut inflated = vec![0u8; req.intermediate_size as usize];
-        let written = inflate_zlib(&raw_src, &mut inflated)
-            .map_err(|hr| report_request_error(req, hr, "stage-1 zlib inflate"))?;
-        inflated.truncate(written);
-        return Ok(Cow::Owned(inflated));
+/// Loads the compressed source into thread-local worker scratch (zero-copy for
+/// memory sources), optionally executes the first-stage zlib inflate into the
+/// worker's reusable intermediate buffer, and invokes `consume` with the bytes
+/// ready for the terminal codec.
+fn with_decode_input<R>(
+    req: &RawRequest,
+    bc_fmt: u8,
+    consume: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let src_len = req.source_size as usize;
+    let two_stage = bc_fmt != 0 && req.uses_zlib();
+
+    if req.is_memory_source() {
+        // SAFETY: title guarantees source memory stays valid through completion.
+        let mem_src = unsafe { std::slice::from_raw_parts(req.source.cast::<u8>(), src_len) };
+        if !two_stage {
+            return consume(mem_src);
+        }
+        return with_worker_scratch(|scratch| {
+            let inter_cap = req.intermediate_size as usize;
+            let inter = scratch.ensure_inter(inter_cap);
+            let written = inflate_zlib(mem_src, inter)
+                .map_err(|hr| report_request_error(req, hr, "stage-1 zlib inflate"))?;
+            consume(&inter[..written])
+        });
     }
-    Ok(raw_src)
+
+    with_worker_scratch(|scratch| {
+        {
+            let _zone = pegasus_tracy::zone!("dstorage: fetch source");
+            let raw_dst = scratch.ensure_source(src_len);
+            read_source_into(req, raw_dst)
+                .map_err(|hr| report_request_error(req, hr, "reading compressed source"))?;
+        }
+        if two_stage {
+            let inter_cap = req.intermediate_size as usize;
+            if scratch.inter_buf.len() < inter_cap {
+                scratch.inter_buf.resize(inter_cap, 0);
+            }
+            let written = inflate_zlib(
+                &scratch.source_buf[..src_len],
+                &mut scratch.inter_buf[..inter_cap],
+            )
+            .map_err(|hr| report_request_error(req, hr, "stage-1 zlib inflate"))?;
+            consume(&scratch.inter_buf[..written])
+        } else {
+            consume(&scratch.source_buf[..src_len])
+        }
+    })
 }
 
 /// Executes the terminal decompression stage directly into `dst`.
@@ -1410,19 +1546,6 @@ fn run_final_codec(
     } else {
         inflate_zlib(src, dst).map_err(|hr| report_request_error(req, hr, "zlib inflate"))
     }
-}
-
-fn fetch_source_bytes(req: &RawRequest) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = pegasus_tracy::zone!("dstorage: fetch source");
-    let src_len = req.source_size as usize;
-    if req.is_memory_source() {
-        // SAFETY: title guarantees source memory stays valid through completion.
-        let slice = unsafe { std::slice::from_raw_parts(req.source.cast::<u8>(), src_len) };
-        return Ok(Cow::Borrowed(slice));
-    }
-    let mut owned = vec![0u8; src_len];
-    read_source_into(req, &mut owned)?;
-    Ok(Cow::Owned(owned))
 }
 
 fn read_source_into(req: &RawRequest, dst: &mut [u8]) -> Result<(), HRESULT> {
@@ -1734,6 +1857,54 @@ mod tests {
         assert_eq!(parse_staging_mb("64"), Some(64 << 20));
         assert_eq!(parse_staging_mb("2048"), Some(512 << 20));
         assert_eq!(parse_staging_mb("bad"), None);
+    }
+
+    #[test]
+    fn effective_worker_count_avoids_8c_oversubscription_and_uses_bg_domain() {
+        // Uniform 8C/16T (7800X3D, 32 GiB): capped at 6 so RAGE's 8 render workers keep L3.
+        assert_eq!(resolve_effective_worker_count(Some(32), 16, 8, None), 6);
+        // Uniform 6C/12T (16 GiB): min(4, 4) = 4.
+        assert_eq!(resolve_effective_worker_count(Some(16), 12, 6, None), 4);
+        // Uniform 12C/24T (32 GiB): retains full 12.
+        assert_eq!(resolve_effective_worker_count(Some(32), 24, 12, None), 12);
+        // Dual-CCD 7950X3D (32 GiB, CCD1 bg_mask = 16 logical threads): full 12 on CCD1.
+        assert_eq!(
+            resolve_effective_worker_count(Some(32), 32, 8, Some(0xFFFF_0000)),
+            12
+        );
+        // Intel 14900K (64 GiB, 8 E-cores in bg_mask): capped to 8 dedicated E-cores.
+        assert_eq!(
+            resolve_effective_worker_count(Some(64), 24, 8, Some(0x00FF_0000)),
+            8
+        );
+    }
+
+    #[test]
+    fn worker_scratch_reuses_buffers_and_trims_oversized_bursts() {
+        let initial_cap = with_worker_scratch(|scratch| {
+            let s = scratch.ensure_source(64 * 1024);
+            s.fill(0x5A);
+            let i = scratch.ensure_inter(32 * 1024);
+            i.fill(0xA5);
+            (scratch.source_buf.capacity(), scratch.inter_buf.capacity())
+        });
+        assert!(initial_cap.0 >= 64 * 1024);
+        assert!(initial_cap.1 >= 32 * 1024);
+
+        // Smaller subsequent chunk reuses exact same allocations without reallocating.
+        let reused_cap = with_worker_scratch(|scratch| {
+            let _ = scratch.ensure_source(16 * 1024);
+            let _ = scratch.ensure_inter(8 * 1024);
+            (scratch.source_buf.capacity(), scratch.inter_buf.capacity())
+        });
+        assert_eq!(reused_cap, initial_cap);
+
+        // Oversized burst (> 8 MiB) trims cleanly back to retention cap after request.
+        with_worker_scratch(|scratch| {
+            let _ = scratch.ensure_source(WORKER_SCRATCH_RETAIN_CAP + (2 << 20));
+        });
+        let trimmed_cap = WORKER_SCRATCH.with(|c| c.borrow().source_buf.capacity());
+        assert!(trimmed_cap <= WORKER_SCRATCH_RETAIN_CAP);
     }
 
     #[test]

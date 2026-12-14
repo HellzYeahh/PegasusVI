@@ -112,6 +112,12 @@ const PACKED_TAIL: u64 = 256 + 4;
 /// Returns 0 when the header cannot be read. A piece address is first mapped to its system copy
 /// (`crate::pieces`).
 pub(crate) fn packed_indices(stream: u64) -> u64 {
+    // If `stream` lives in a static GPU-resident piece whose DDR5 pages were reclaimed after
+    // upload, the GPU already holds the exact packed index bytes; return its remaining piece span
+    // directly instead of reading discarded zeroed system pages.
+    if let Some(remaining) = crate::pieces::reclaimed_remaining(stream) {
+        return remaining;
+    }
     let base = crate::pieces::readable(stream, 12, crate::pieces::PieceReader::PackedIndices);
     let (Some(first), Some(triangles)) = (title_u32(base), title_u32(base + 4)) else {
         return 0;

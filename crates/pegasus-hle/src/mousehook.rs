@@ -52,9 +52,19 @@ static HOOK_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Live toggle between `Direct 1:1` (`true`) and `Stick` (`false`).
 static DIRECT_ENABLED: AtomicBool = AtomicBool::new(true);
-/// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
+/// Live UI context polled from the title's HUD/frontend state on build 1.0.2.1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiState {
+    /// Weapon / item / radio radial wheel (`hud_quick_select`) is visible and no pause/shop menu is open.
+    pub radial_wheel: bool,
+    /// Frontend, landing screen, pause menu, or shop menu is active (enables PC menu navigation).
+    pub menu_active: bool,
+}
+
+/// Cached UI flags refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+static MENU_ACTIVE_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Raw mouse counts not yet delivered to the camera (lock-free 64-bit for 8000 Hz flicks).
 static CAM_DX: AtomicI64 = AtomicI64::new(0);
@@ -132,12 +142,28 @@ pub fn set_direct_enabled(enabled: bool) {
     }
 }
 
+/// Refreshes the cached radial-wheel and menu flags from the 8 ms input poll thread.
+pub fn refresh_ui_state() -> UiState {
+    let state = query_ui_state();
+    RADIAL_WHEEL_CACHED.store(state.radial_wheel, Ordering::Relaxed);
+    MENU_ACTIVE_CACHED.store(state.menu_active, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    state
+}
+
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
-    let radial_open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(radial_open, Ordering::Relaxed);
-    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    radial_open
+    refresh_ui_state().radial_wheel
+}
+
+/// Cached frontend / pause / shop menu state refreshed every 8 ms.
+pub fn cached_menu_active() -> bool {
+    let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
+        MENU_ACTIVE_CACHED.load(Ordering::Relaxed)
+    } else {
+        query_ui_state().menu_active
+    }
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -363,12 +389,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
-pub fn is_radial_wheel_active() -> bool {
+/// Queries live frontend/pause/shop menu and radial-wheel state in a single HUD table pass.
+pub fn query_ui_state() -> UiState {
     let img_base = HOOK_IMAGE_BASE.load(Ordering::Acquire);
     if img_base == 0 {
-        return false;
+        return UiState::default();
     }
     // SAFETY: `HOOK_IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
@@ -378,18 +403,33 @@ pub fn is_radial_wheel_active() -> bool {
             || *((img_base + SYS_PAUSE) as *const u8) != 0
             || ((img_base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
         {
-            return false;
+            return UiState {
+                radial_wheel: false,
+                menu_active: true,
+            };
         }
         if let Some((entries, count)) = hud_table(img_base) {
             if hud_comp_visible(img_base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(img_base, entries, count, HUD_SHOP_MENU)
             {
-                return false;
+                return UiState {
+                    radial_wheel: false,
+                    menu_active: true,
+                };
             }
-            return hud_comp_visible(img_base, entries, count, HUD_QUICK_SELECT);
+            return UiState {
+                radial_wheel: hud_comp_visible(img_base, entries, count, HUD_QUICK_SELECT),
+                menu_active: false,
+            };
         }
     }
-    false
+    UiState::default()
+}
+
+/// Whether the title shows its weapon / equipment / radio wheel
+/// (`hud_quick_select`), and no pause or shop menu.
+pub fn is_radial_wheel_active() -> bool {
+    query_ui_state().radial_wheel
 }
 
 /// Places the look hook on build 1.0.2.1 (prologue verified) unless startup

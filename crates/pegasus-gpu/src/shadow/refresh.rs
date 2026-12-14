@@ -122,7 +122,9 @@ impl Shadow {
             let take_final = |lo: usize, hi: usize| {
                 #[cfg(feature = "diagnostics")]
                 crate::regions::why(lo, hi, ReadReason::FinalRange);
-                self.copy(lo, hi)
+                let copied = self.copy(lo, hi);
+                self.maybe_reclaim_wc_final(lo, hi, copied);
+                copied
             };
             match crate::finals::refresh_finals(
                 &self.finals,
@@ -145,6 +147,49 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         Self::said_final(gaps, &plain);
         Some(taken + self.refresh_plain(&plain))
+    }
+
+    /// Reclaims redundant DDR5 pages of an immutable `FinalKind::WriteCombined` buffer once its
+    /// entire span has been uploaded into a permanent, non-evictable VRAM copy.
+    ///
+    /// Never touches `Shadow::fed`, loose evictable windows, writable/pending-write buffers, or
+    /// non-VRAM copies.
+    fn maybe_reclaim_wc_final(&self, lo: usize, hi: usize, copied: usize) {
+        const MIN_WC_RECLAIM_BYTES: usize = 64 << 10;
+        if copied < MIN_WC_RECLAIM_BYTES
+            || hi.saturating_sub(lo) < MIN_WC_RECLAIM_BYTES
+            || !crate::perf_flags::opt_uma_reclaim()
+        {
+            return;
+        }
+        if self.heap_fed
+            || self.window
+            || self.writes_pending()
+            || !(self.carded() || self.bar_mapped)
+        {
+            return;
+        }
+        // Only reclaim when this permanent buffer Shadow covers the full range being copied
+        // and the range belongs to an immutable Write-Combined final allocation.
+        if lo as u64 != self.start || (hi - lo) as u64 != self.len {
+            return;
+        }
+        if !crate::finals::in_class(crate::finals::FinalKind::WriteCombined, lo) {
+            return;
+        }
+        if self.bar_mapped {
+            crate::bar_memory::flush_wc();
+        }
+        let candidate = crate::uma_reclaim::ReclaimCandidate {
+            base: lo,
+            len: hi - lo,
+            class: crate::uma_reclaim::AssetClass::WriteCombinedStatic,
+            writable: false,
+            shadow_fed: self.heap_fed,
+            cpu_read_needed: false,
+            window_evictable: self.window,
+        };
+        crate::uma_reclaim::reclaim_candidate(candidate, 0);
     }
 
     /// Diagnostics (`crate::askwhy`): the bytes of `gaps` that were final.
@@ -344,13 +389,17 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (copy_lo, copy_hi) = self.ends();
         let (lo, hi) = (from.max(copy_lo), to.min(copy_hi));
-        #[cfg(feature = "diagnostics")]
-        if lo < hi {
-            crate::regions::read(lo, hi);
+        if lo >= hi {
+            return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(lo, hi);
+        let Some(base) = self.cpu_data_ptr() else {
+            return 0;
+        };
         let (at, end) = (lo - copy_lo, hi - copy_lo);
         // SAFETY: `at` lies within the copy's mapping.
-        let into = unsafe { self.data.add(at) };
+        let into = unsafe { base.add(at) };
         crate::host::copy_mapped(into, lo as *const u8, hi - lo, false);
         self.card_changed(at, end);
         hi - lo
@@ -543,10 +592,12 @@ impl Shadow {
             tally(&MERGED[2], bytes as u64);
         };
         if self.card.is_some() {
+            let Some(base) = self.cpu_data_ptr() else {
+                return PageMerge::Settle;
+            };
             // SAFETY: inside the mapping of the CPU side, in the PC's memory,
             // which only the submitting thread writes.
-            let side =
-                unsafe { std::slice::from_raw_parts_mut(self.data.add(offset), title.len()) };
+            let side = unsafe { std::slice::from_raw_parts_mut(base.add(offset), title.len()) };
             let changes = changed_runs(title, side);
             if changes.len() > *runs_left {
                 tally(&MERGE_SETTLES[3], 1);

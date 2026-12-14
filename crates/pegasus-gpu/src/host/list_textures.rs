@@ -267,7 +267,7 @@ impl HostList {
         let states = |raw: u32| D3D12_RESOURCE_STATES(raw as i32);
         let moved = transition(&host_copy.texture, states(current), states(target));
         // SAFETY: the list is open and the texture alive (its host copy is held).
-        unsafe { self.list.ResourceBarrier(&[moved]) };
+        unsafe { self.d3d_list().ResourceBarrier(&[moved]) };
     }
 
     /// Before the close: every texture of the layer's own that the list
@@ -294,7 +294,7 @@ impl HostList {
             return;
         }
         // SAFETY: the list is open and the textures alive (`moved`).
-        unsafe { self.list.ResourceBarrier(&back) };
+        unsafe { self.d3d_list().ResourceBarrier(&back) };
     }
 
     /// A command of the list names a depth texture's twin (through a view,

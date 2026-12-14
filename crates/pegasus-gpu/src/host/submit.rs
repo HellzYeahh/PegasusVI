@@ -572,9 +572,13 @@ impl Host {
             && sent_ahead
             && !ours
             && !crate::pix::capturing();
+        let coalesce_v2 = coalesce_on && crate::perf_flags::opt_coalesce_v2();
         struct OpenPending<'a> {
             list: Option<&'a HostList>,
+            native_prefix: bool,
+            segments: Vec<crate::pegasus_coalesce::ReplaySegment>,
             barriers: crate::pegasus_coalesce::BarrierBatch,
+            merged_cmds: usize,
         }
         impl<'a> OpenPending<'a> {
             fn flush(
@@ -584,13 +588,22 @@ impl Host {
             ) {
                 if let Some(open) = self.list.take() {
                     open.coalesce.set_deferred_close(false);
+                    let segments = std::mem::take(&mut self.segments);
                     let barriers = std::mem::take(&mut self.barriers);
-                    closes.push(crate::pegasus_coalesce::DeferredClose::new(open, barriers));
+                    closes.push(crate::pegasus_coalesce::DeferredClose::new(
+                        open,
+                        self.native_prefix,
+                        segments,
+                        barriers,
+                    ));
                     out.push(open.list.cast().ok());
                     crate::pegasus_coalesce::note_submitted_title_list();
                 } else {
+                    self.segments.clear();
                     self.barriers.clear();
                 }
+                self.native_prefix = false;
+                self.merged_cmds = 0;
             }
         }
         impl Drop for OpenPending<'_> {
@@ -598,6 +611,8 @@ impl Host {
                 if let Some(open) = self.list.take() {
                     crate::pegasus_coalesce::DeferredClose::new(
                         open,
+                        self.native_prefix,
+                        std::mem::take(&mut self.segments),
                         std::mem::take(&mut self.barriers),
                     )
                     .finish();
@@ -606,7 +621,10 @@ impl Host {
         }
         let mut pending_open = OpenPending {
             list: None,
+            native_prefix: false,
+            segments: Vec::new(),
             barriers: crate::pegasus_coalesce::BarrierBatch::default(),
+            merged_cmds: 0,
         };
         let mut in_submit_rt_reads: Vec<crate::pegasus_async::ResourceRange> = Vec::new();
         for (index, run) in runs.iter().enumerate() {
@@ -740,14 +758,44 @@ impl Host {
                         // the preceding lazy-open command list, eliminating a D3D12 list
                         // submission while keeping exact texture layout order and lifetimes.
                         run.layouts_submitted();
-                        run.coalesce.fold_into(
-                            &open.list_v7,
-                            open.is_compute_type(),
+                        run.coalesce.fold_into_segments(
                             &mut pending_open.barriers,
+                            &mut pending_open.segments,
                         );
                         run.finish_close_discard();
                         crate::pegasus_coalesce::note_folded_barrier_list();
                         crate::hudless::submitted(run.hudless_taken());
+                    } else if coalesce_v2
+                        && run.records_for_title()
+                        && !rerun.resubmitted
+                        && !closes_at_write
+                        && run.coalesce.is_stream_capturing()
+                        && run.coalesce.is_deferred_open()
+                        && let Some(open) = pending_open.list
+                        && open.is_compute() == run.is_compute()
+                        && pending_open.merged_cmds + run.coalesce.stream_cmd_count()
+                            <= crate::pegasus_coalesce::MAX_MERGED_CMDS
+                    {
+                        // Coalesce 2.0: merge this micro-stream title list onto the preceding
+                        // open host list, flushing any accumulated tail barriers as an ordered
+                        // `ReplaySegment::Barriers` first so barrier order stays 100% exact.
+                        if !pending_open.barriers.is_empty() {
+                            let flushed = std::mem::take(&mut pending_open.barriers);
+                            pending_open
+                                .segments
+                                .push(crate::pegasus_coalesce::ReplaySegment::Barriers(flushed));
+                        }
+                        run.layouts_submitted();
+                        crate::hudless::submitted(run.hudless_taken());
+                        pending_open.segments.push(
+                            crate::pegasus_coalesce::ReplaySegment::Stream {
+                                source: std::ptr::from_ref(run),
+                                merged: true,
+                            },
+                        );
+                        pending_open.merged_cmds += run.coalesce.stream_cmd_count();
+                        run.finish_close_discard();
+                        crate::pegasus_coalesce::note_merged_stream_list();
                     } else {
                         pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
                         if bundle.deferred_closes.iter().any(|c| c.matches(run)) {
@@ -762,8 +810,24 @@ impl Host {
                         // interface this list copied (`crate::hudless`).
                         crate::hudless::submitted(run.hudless_taken());
                         if coalesce_on && run.coalesce.is_deferred_open() && !closes_at_write {
+                            let is_stream = run.coalesce.is_stream_capturing();
                             pending_open.list = Some(run);
+                            pending_open.native_prefix = !is_stream;
+                            if is_stream {
+                                pending_open.segments.push(
+                                    crate::pegasus_coalesce::ReplaySegment::Stream {
+                                        source: std::ptr::from_ref(run),
+                                        merged: false,
+                                    },
+                                );
+                                pending_open.merged_cmds = run.coalesce.stream_cmd_count();
+                            } else {
+                                pending_open.merged_cmds = 0;
+                            }
                         } else {
+                            if run.coalesce.is_stream_capturing() {
+                                run.materialize_stream();
+                            }
                             run.finish_close();
                             bundle.lists.push(run.list.cast().ok());
                             if run.records_for_title() {

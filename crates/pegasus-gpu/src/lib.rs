@@ -34,6 +34,7 @@ mod constcheck;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+pub mod csm_stagger;
 pub mod descriptor;
 pub mod device;
 pub mod dlss;
@@ -102,6 +103,9 @@ pub mod root;
 pub mod rootsize;
 pub mod rr;
 mod rt;
+pub mod rt_omm {
+    pub use crate::rt::{pair_bvh_geometry, record_hit_record_tls, register_hit_record_table};
+}
 mod safecopy;
 mod sampler;
 pub mod shader_cache;
@@ -131,6 +135,7 @@ mod texheap;
 mod texlevels;
 mod texture;
 mod titleviews;
+mod uma_reclaim;
 mod vmcalls;
 mod watch;
 pub mod wcdemand;

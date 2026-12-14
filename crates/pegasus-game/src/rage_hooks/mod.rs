@@ -22,7 +22,7 @@ pub use memory::{
     BufferPiecesSpec as Pieces, MemoryCapacitiesSpec as Capacities,
     PagerReadbackCalls as ReadbackCalls, RangeAllocatorSpec as RangeAllocator,
     StreamPagerSpec as StreamPager, StreamedChunksSpec as StreamedChunks,
-    WatchedRingSpec as WatchedRings, WcHeapSpec as WcHeapWrites,
+    TtdbBudgetSpec as TtdbBudget, WatchedRingSpec as WatchedRings, WcHeapSpec as WcHeapWrites,
 };
 pub use render::{
     CopyBackSpec as CopyBack, CopyBackTitleCalls as CopyBackCalls,
@@ -106,6 +106,7 @@ pub struct BuildHookCatalog {
     pub upscaler_mode: Option<render::UpscalerModeSpec>,
     pub capacities: Option<memory::MemoryCapacitiesSpec>,
     pub range_allocator: Option<memory::RangeAllocatorSpec>,
+    pub ttdb_budget: Option<memory::TtdbBudgetSpec>,
     pub subrender: Option<&'static crate::worker_scaling::WorkerScaleConfig>,
     pub viewports: Option<render::ViewportTableSpec>,
     pub bvh_alloc: Option<DetourTarget>,
@@ -211,6 +212,9 @@ mod tests {
             ra.is_free_node_head.old.len(),
             ra.is_free_node_head.new.len()
         );
+        let ttdb = cat.ttdb_budget.expect("ttdb_budget");
+        verify_detour_target(ttdb.set_mode);
+        assert_eq!(ttdb.limits, cat.mip_counts.expect("mip_counts").limits);
         verify_detour_target(cat.sphere_cull.expect("sphere_cull"));
         verify_detour_target(cat.post_frame_token.expect("post_frame_token"));
         verify_detour_target(cat.view_pool_free.expect("view_pool_free"));

@@ -1817,7 +1817,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             STAT_NO_EXP.fetch_add(1, Ordering::Relaxed);
         }
 
-        let raw_list = cmd_list.list.as_raw();
+        let raw_list = cmd_list.d3d_list().as_raw();
         let alloc_render = [
             ctx.max_in_dims[0].max(render_dims[0]),
             ctx.max_in_dims[1].max(render_dims[1]),
@@ -1969,6 +1969,10 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", g.specular);
                 map.set_resource(c"GBuffer.Normals", g.normals);
                 map.set_resource(c"GBuffer.Roughness", g.roughness);
+                map.set_resource(
+                    c"DLSSD.SpecularHitDistance",
+                    g.specular_hit_distance.unwrap_or(std::ptr::null_mut()),
+                );
                 map.set_pointer(c"WorldToViewMatrix", g.world_to_view.as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", g.view_to_clip.as_ptr().cast());
             }

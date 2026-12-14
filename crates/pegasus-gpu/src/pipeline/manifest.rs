@@ -33,7 +33,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 45] = [
+const RUNTIME_ONLY_KNOBS: [&str; 51] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -79,6 +79,12 @@ const RUNTIME_ONLY_KNOBS: [&str; 45] = [
     "AUDIO_RT",
     "PSO_SEH_GUARD",
     "LOW_VRAM_SURVIVAL",
+    "UMA_RECLAIM",
+    "RESIDENT_UPLIFT",
+    "TIGHT_ALIGNMENT",
+    "RT_BLAS_VAULT",
+    "RT_REFIT_STRIDE",
+    "RT_HASH_INSTANCES",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.

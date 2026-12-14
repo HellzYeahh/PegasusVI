@@ -218,6 +218,7 @@ pub(crate) extern "system" fn wait(
         let () = crate::host::tick();
         let () = crate::stall::start();
         let () = crate::reflex::submit_begin();
+        crate::csm_stagger::begin_frame(frame_idx);
         if !token_out.is_null() {
             // SAFETY: non-null caller output pointer for frame token.
             unsafe { token_out.write(frame_idx) };

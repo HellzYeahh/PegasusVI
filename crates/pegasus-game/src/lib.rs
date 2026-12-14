@@ -35,6 +35,27 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
+        live: Some(prompts::LiveHookOffsets {
+            define_shape_register_call: prompts::CodeOffset(0x459_6321),
+            define_shape_register_callee: prompts::CodeOffset(0x7d_4e40),
+            tree_shape_update_cache: prompts::CodeOffset(0x18_29c0),
+            tree_cache_shape_update_subtree: prompts::CodeOffset(0x18_4850),
+            tree_cache_shape_dtor: prompts::CodeOffset(0x18_21b0),
+            build_shape_sort_key: prompts::CodeOffset(0x18_2d90),
+            create_mesh_key: prompts::CodeOffset(0x518_3eb0),
+            renderer2d_display: prompts::CodeOffset(0x538_96f0),
+            global_heap_ptr: prompts::PointerOffset(0xabc_c310),
+            shape_data_defs_vtable: prompts::PointerOffset(0x663_6ef0),
+            shape_mesh_provider_ctor: prompts::CodeOffset(0x77_3210),
+            refcount_add_ref: prompts::CodeOffset(0x503_e5b0),
+            refcount_release: prompts::CodeOffset(0x503_e5c0),
+            tree_cache_shape_ctor: prompts::CodeOffset(0x18_3970),
+            tree_node_get_data: prompts::CodeOffset(0x503_e0d0),
+            state_bag_get_state: prompts::CodeOffset(0x503_e140),
+            tree_cache_root_add_to_update: prompts::CodeOffset(0x503_d720),
+            tree_cache_root_flush_updates: prompts::CodeOffset(0x503_d750),
+            tree_cache_root_update_tree_data: prompts::CodeOffset(0x503_d800),
+        }),
     },
 }];
 

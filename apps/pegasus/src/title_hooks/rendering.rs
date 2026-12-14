@@ -12,7 +12,9 @@ use pegasus_hle::{
     tablefill as hle_tables, texevents as hle_texevents,
 };
 
-use crate::title_hooks::memory::{current_pager_windows, pager_windows_ready};
+use crate::title_hooks::memory::{
+    current_pager_windows, pager_windows_ready, refresh_ttdb_budget_on_frame,
+};
 use crate::title_hooks::platform::rage_hooks_on;
 use crate::title_mem::{TitleImage, TrampolineSlot, verify_call_site};
 
@@ -138,6 +140,7 @@ extern "system" fn hook_post_frame_token(token: u64) -> u64 {
     let orig: extern "system" fn(u64) -> u64 = unsafe { POST_TOKEN_ORIG.load_fn() };
     hle_reflex::frame_posted(token);
     hle_dlss::on_render_frame();
+    refresh_ttdb_budget_on_frame();
     orig(token)
 }
 

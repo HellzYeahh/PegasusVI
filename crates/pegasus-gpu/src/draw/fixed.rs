@@ -85,12 +85,10 @@ impl Fixed {
         self.topology.unwrap_or(0)
     }
 
-    #[cfg(feature = "diagnostics")]
     pub(super) fn first_viewport(&self) -> Option<&D3D12_VIEWPORT> {
         self.viewports.first()
     }
 
-    #[cfg(feature = "diagnostics")]
     pub(super) fn first_scissor(&self) -> Option<&RECT> {
         self.scissors.first()
     }
@@ -170,36 +168,48 @@ impl Fixed {
 impl super::State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.fixed.note_topology(topology) {
+            self.flush_pending_indirect(list);
+            self.bump_state_epoch();
             send_topology(list, topology);
         }
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, wanted: &[D3D12_VIEWPORT]) {
         if self.fixed.note_viewports(wanted) {
+            self.flush_pending_indirect(list);
+            self.bump_state_epoch();
             viewports(list, wanted);
         }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, wanted: &[RECT]) {
         if self.fixed.note_scissors(wanted) {
+            self.flush_pending_indirect(list);
+            self.bump_state_epoch();
             scissors(list, wanted);
         }
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.fixed.note_blend(factor) {
+            self.flush_pending_indirect(list);
+            self.bump_state_epoch();
             blend_factor(list, factor);
         }
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         if self.fixed.note_stencil(reference) {
+            self.flush_pending_indirect(list);
+            self.bump_state_epoch();
             stencil_ref(list, reference);
         }
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if self.fixed.note_depth_bounds(min, max) {
+            self.flush_pending_indirect(list);
+            self.bump_state_epoch();
             depth_bounds(list, min, max);
         }
     }
@@ -215,20 +225,35 @@ fn drawing(list: &HostList) -> Option<&HostList> {
 
 pub(crate) fn viewports(list: &HostList, wanted: &[D3D12_VIEWPORT]) {
     let Some(target) = drawing(list) else { return };
+    if target.coalesce.push_viewports(target, wanted) {
+        return;
+    }
     // SAFETY: an open graphics list.
-    unsafe { target.list.RSSetViewports(wanted) };
+    unsafe { target.d3d_list().RSSetViewports(wanted) };
 }
 
 pub(crate) fn scissors(list: &HostList, wanted: &[RECT]) {
     let Some(target) = drawing(list) else { return };
+    if target.coalesce.push_scissors(target, wanted) {
+        return;
+    }
     // SAFETY: an open graphics list.
-    unsafe { target.list.RSSetScissorRects(wanted) };
+    unsafe { target.d3d_list().RSSetScissorRects(wanted) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
     let Some(target) = drawing(list) else { return };
-    // SAFETY: an open graphics list.
-    unsafe { target.list.OMSetBlendFactor(factor) };
+    if target.coalesce.push_blend_factor(target, factor.copied()) {
+        return;
+    }
+    // SAFETY: an open graphics list; pass explicit `[1.0; 4]` when `None` to avoid
+    // NULL-pointer dereference in NVIDIA `nvwgf2umx.dll`.
+    unsafe {
+        target
+            .d3d_list()
+            .OMSetBlendFactor(Some(factor.unwrap_or(&DEFAULT_BLEND)))
+    };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
@@ -237,8 +262,11 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     crate::capture::op(std::ptr::from_ref(target) as usize, || {
         format!("STENCIL REF {reference:#x}")
     });
+    if target.coalesce.push_stencil_ref(target, reference) {
+        return;
+    }
     // SAFETY: an open graphics list.
-    unsafe { target.list.OMSetStencilRef(reference) };
+    unsafe { target.d3d_list().OMSetStencilRef(reference) };
 }
 
 /// Devices without the depth-bounds test get no call: the bounds only let
@@ -251,9 +279,12 @@ pub(crate) fn depth_bounds(list: &HostList, low: f32, high: f32) {
     });
     let device_tests_bounds = crate::host::host().is_some_and(crate::host::Host::depth_bounds);
     if device_tests_bounds {
+        if target.coalesce.push_depth_bounds(target, low, high) {
+            return;
+        }
         // SAFETY: an open list, through its version 7 interface, on a device
         // with the test.
-        unsafe { target.list_v7.OMSetDepthBounds(low, high) };
+        unsafe { target.d3d_list_v7().OMSetDepthBounds(low, high) };
     }
 }
 
@@ -273,8 +304,11 @@ fn send_topology(list: &HostList, topology: u32) {
         }
         same => D3D_PRIMITIVE_TOPOLOGY(same as i32),
     };
+    if target.coalesce.push_topology(target, host.0) {
+        return;
+    }
     // SAFETY: an open graphics list.
-    unsafe { target.list.IASetPrimitiveTopology(host) };
+    unsafe { target.d3d_list().IASetPrimitiveTopology(host) };
 }
 
 #[cfg(test)]

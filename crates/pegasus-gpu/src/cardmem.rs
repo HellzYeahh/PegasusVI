@@ -232,6 +232,23 @@ pub(crate) fn figures() -> Option<CardFigures> {
     sample_budget().0
 }
 
+/// Returns the effective adapter dedicated VRAM in bytes (capped by `--card-budget` if set),
+/// or `0` before the host D3D12 device is created.
+pub fn effective_vram_bytes() -> u64 {
+    let dedicated = crate::host::host_if_made()
+        .map(|h| h.card_memory_bytes())
+        .unwrap_or(0);
+    if dedicated == 0 {
+        return 0;
+    }
+    let cli_cap = STATE.cli_budget_cap.load(Ordering::Relaxed);
+    if cli_cap == 0 {
+        dedicated
+    } else {
+        dedicated.min(cli_cap)
+    }
+}
+
 /// Sets the requested streamed-texture mip reduction (clamped to `0..=2`).
 pub fn ask_texture_drop(wanted: u32) {
     let clamped = wanted.min(MAX_MIP_DROP_LEVELS);

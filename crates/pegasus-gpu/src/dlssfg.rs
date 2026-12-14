@@ -232,6 +232,11 @@ pub fn set_camera_source(reader: fn() -> Option<Camera>) {
     let _ = CAMERA_READER.set(reader);
 }
 
+/// Reads the live title viewport camera pose, if the title camera hook is registered.
+pub(crate) fn read_camera() -> Option<Camera> {
+    CAMERA_READER.get().and_then(|cb| cb())
+}
+
 /// Probes both DLSS-G (NGX) and FSR-FG (FidelityFX) capabilities at startup.
 pub fn probe_providers() -> Vec<String> {
     // startup FG capability probe
@@ -499,9 +504,10 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
     crate::list::uses(cmd_list, pkt.depth, STATE_COPY_SRC);
     crate::list::uses(cmd_list, pkt.vectors, STATE_COPY_SRC);
 
+    let raw_cmd = cmd_list.d3d_list();
     // SAFETY: open command list; guest inputs are readable for copy and our snapshots rest in `STATE_INPUT_IDLE`.
     unsafe {
-        cmd_list.list.ResourceBarrier(&[
+        raw_cmd.ResourceBarrier(&[
             host::transition(
                 &surfaces.depth,
                 STATE_INPUT_IDLE,
@@ -513,16 +519,16 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
             ),
         ]);
-        if let Some(cl12) = crate::agility12::CommandList12::from_list(&cmd_list.list) {
+        if let Some(cl12) = crate::agility12::CommandList12::from_list(raw_cmd) {
             cl12.copy_resources(
                 &[surfaces.depth.as_raw(), surfaces.vectors.as_raw()],
                 &[dep_res.as_raw(), mv_res.as_raw()],
             );
         } else {
-            cmd_list.list.CopyResource(&surfaces.depth, dep_res);
-            cmd_list.list.CopyResource(&surfaces.vectors, mv_res);
+            raw_cmd.CopyResource(&surfaces.depth, dep_res);
+            raw_cmd.CopyResource(&surfaces.vectors, mv_res);
         }
-        cmd_list.list.ResourceBarrier(&[
+        raw_cmd.ResourceBarrier(&[
             host::transition(
                 &surfaces.depth,
                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1010,6 +1016,7 @@ impl PacerSession {
                         );
                     }
                 }
+                crate::overlay::note_output_size(win_dims[0], win_dims[1]);
                 if crate::overlay::menu_visible() {
                     // composite Espresso & Gold HUD/menu
                     switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_COPY_DEST);

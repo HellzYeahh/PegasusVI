@@ -318,7 +318,14 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         crate::texheap::sync_residency_priority(want_elevated);
     }
 
-    // Immediately release excess empty 128 MiB CardMemory spare heaps on deactivation or pressure.
+    // Immediately release excess empty 128 MiB CardMemory spare heaps and trim BLAS vault
+    // on deactivation or VRAM pressure.
+    if (!now_active && prev_active)
+        || (now_active && now_pressure >= Pressure::SoftCapped && prev_pressure < now_pressure)
+    {
+        crate::rt::trim_vault();
+        crate::rt::trim_omm();
+    }
     if (!now_active && prev_active)
         || (now_active
             && now_pressure >= Pressure::PriorityDowngrade
@@ -365,7 +372,10 @@ pub(crate) fn sparse_idle_us() -> u64 {
     }
 }
 
-/// Smallest title buffer promoted to a VRAM card copy (`crate::shadow::card`).
+/// Smallest title buffer promoted to VRAM (`crate::shadow::card`).
+/// Keeps `CARDED` compact (`>= 256 KiB` in Resident Mode vs `1 MiB` stock) while avoiding
+/// thousands of tiny buffers in `card_dirty()` and eliminating upfront L0 `SHARED` via lazy
+/// `Card::cpu_side`.
 #[inline]
 pub(crate) fn shadow_card_least() -> u64 {
     if is_active() && pressure() == Pressure::Normal {
@@ -565,6 +575,11 @@ pub(crate) fn per_second_report() {
     let avail_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20);
     let game_ram_mb = crate::host::resident_private_bytes() >> 20;
     let stock = crate::mips::stock_telemetry();
+    let tex_reclaimed = crate::mips::returned_bytes();
+    let uma = crate::uma_reclaim::stats();
+    let total_reclaimed_mb = (tex_reclaimed + uma.extra_total_bytes()) >> 20;
+    let vault = crate::rt::vault_telemetry();
+    let omm = crate::rt::omm_telemetry();
     let bar_allocs = BAR_UPLOAD_ALLOCS.load(Ordering::Relaxed);
     let bar_mb = BAR_UPLOAD_BYTES.load(Ordering::Relaxed) >> 20;
     let [_, _, _, active_heaps, released_heaps] = crate::heaps::heap_counts();
@@ -583,6 +598,11 @@ pub(crate) fn per_second_report() {
         shared_mb = shared[1] >> 20,
         free_ram_mb = avail_ram_mb,
         game_ram_mb,
+        reclaimed_ddr5_mb = total_reclaimed_mb,
+        reclaimed_tex_mb = tex_reclaimed >> 20,
+        reclaimed_pieces_mb = uma.pieces_bytes >> 20,
+        reclaimed_blas_mb = uma.blas_bytes >> 20,
+        reclaimed_wc_mb = uma.wc_bytes >> 20,
         kept_mips_mb = stock.idle_bytes >> 20,
         kept_mips_count = stock.idle_count,
         kept_mips_cap_mb = stock.ceiling >> 20,
@@ -593,6 +613,37 @@ pub(crate) fn per_second_report() {
         kept_saved_mb = stock.reads_saved_bytes >> 20,
         bar_upload_allocs = bar_allocs,
         bar_upload_mb = bar_mb,
+        tight_placed = crate::heaps::tight_placed_count(),
+        blas_vault_hits = vault.hits,
+        blas_vault_misses = vault.misses,
+        blas_vault_parks = vault.parks,
+        blas_vault_evictions = vault.evictions,
+        blas_vault_parked_mb = vault.parked_bytes >> 20,
+        blas_vault_parked_count = vault.parked_count,
+        blas_vault_cap_mb = vault.cap_bytes >> 20,
+        blas_compacted = vault.compactions,
+        blas_compact_saved_mb = vault.compacted_saved_bytes >> 20,
+        rt_refit_decimated = vault.refit_decimated,
+        rt_refit_full = vault.refit_full,
+        omm_arrays_built = omm.omm_arrays_built,
+        omm_tris_baked = omm.omm_tris_baked,
+        omm_reused_refits = omm.omm_reused_refits,
+        omm_special_opaque = omm.omm_special_opaque,
+        omm_special_transparent = omm.omm_special_transparent,
+        omm_unknown_fallback = omm.omm_unknown_fallback,
+        omm_skipped_nonalpha = omm.omm_skipped_nonalpha,
+        omm_skipped_shadowcard = omm.omm_skipped_shadowcard,
+        omm_skipped_multimat = omm.omm_skipped_multimat,
+        omm_skipped_lowmip = omm.omm_skipped_lowmip,
+        force_opaque_promoted = omm.force_opaque_promoted,
+        omm_static_upgrades = omm.static_upgrades,
+        omm_dynamic_upgrades = omm.dynamic_upgrades,
+        omm_plain_reverts = omm.plain_reverts,
+        omm_evictions = omm.evictions,
+        omm_invalid_tris = omm.invalid_tris,
+        omm_baked_class3 = omm.baked_class3,
+        omm_baked_forbid_opaque = omm.baked_forbid_opaque,
+        omm_vram_mb = omm.omm_vram_bytes >> 20,
         heaps_active = active_heaps,
         heaps_released = released_heaps,
         "resident: memory telemetry"

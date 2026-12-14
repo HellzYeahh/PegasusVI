@@ -15,8 +15,9 @@ use windows::core::Interface;
 use pegasus_shader::emit::sites;
 
 use super::compute::{
-    COPY, COPY_LAYOUT, ComputePass, DECODE, DECODE_LAYOUT, INSTANCES, INSTANCES_LAYOUT, POSITIONS,
-    TRIANGLES, TRIANGLES_LAYOUT, make_pass,
+    COPY, COPY_LAYOUT, ComputePass, DECODE, DECODE_LAYOUT, INSTANCES, INSTANCES_HASH_DXIL,
+    INSTANCES_HASH_LAYOUT, INSTANCES_LAYOUT, POSITIONS, TRIANGLES, TRIANGLES_LAYOUT, make_pass,
+    make_pass_bytecode,
 };
 use super::inputs::host_inputs;
 use super::pool::{Pool, pool_book};
@@ -24,12 +25,15 @@ use super::tallies::{Counted, TIER};
 use crate::host::Host;
 use crate::sparse::{self, Purpose, Reserved};
 
-/// The pool's size when `PEGASUS_RT_POSITIONS_MB` does not set one. A copy is 36 bytes per
-/// triangle; the triangles alive were never measured (host structures came to 144.1 MB in one
-/// run and 229.4 MB in another).
+/// The pool's size when `PEGASUS_RT_POSITIONS_MB` does not set one.
 const DEFAULT_POOL_MB: u64 = 512;
+/// Expanded sparse-reserved virtual positions pool under High-VRAM Resident Mode (mapped in
+/// 1 MiB tiles on demand so unused virtual space costs zero physical VRAM) to accommodate
+/// parked static BLASes in `BlasVault`.
+const RESIDENT_POOL_MB: u64 = 1536;
 
-/// The pool's size: `PEGASUS_RT_POSITIONS_MB` (1 to 4095, since a pool offset is a dword), or
+/// The pool's size: `PEGASUS_RT_POSITIONS_MB` (1 to 4095, since a pool offset is a dword),
+/// `RESIDENT_POOL_MB` when High-VRAM Resident Mode is requested on `>= 20 GiB` GPUs, or
 /// [`DEFAULT_POOL_MB`].
 fn pool_size() -> u64 {
     let asked = pegasus_core::env::var("PEGASUS_RT_POSITIONS_MB")
@@ -37,7 +41,16 @@ fn pool_size() -> u64 {
         .and_then(|text| text.trim().parse::<u64>().ok());
     let megabytes = match asked {
         Some(mb @ 1..=4095) => mb,
-        _ => DEFAULT_POOL_MB,
+        _ => {
+            let high_vram = crate::resident::is_requested()
+                && crate::host::host_if_made()
+                    .is_some_and(|h| h.card_memory_bytes() >= crate::resident::MIN_DEDICATED_BYTES);
+            if high_vram {
+                RESIDENT_POOL_MB
+            } else {
+                DEFAULT_POOL_MB
+            }
+        }
     };
     megabytes << 20
 }
@@ -109,8 +122,10 @@ pub(super) struct Copies {
     pub(super) pool: Placed,
     pub(super) triangles: ComputePass,
     pub(super) copy: ComputePass,
-    /// The instance pass, which writes the instance arrays too.
+    /// The instance pass (FXC `cs_5_1` binary-search fallback), which writes the instance arrays too.
     pub(super) instances: ComputePass,
+    /// SM 6.6 `[WaveSize(32)]` open-addressed L2 hash-table instance pass (`None` if driver < SM 6.6).
+    pub(super) instances_hash: Option<ComputePass>,
 }
 
 /// Everything made once for host ray tracing.
@@ -127,6 +142,12 @@ pub(super) struct Setup {
     #[cfg(feature = "diagnostics")]
     pub(super) counts_map: usize,
     pub(super) copies: Copies,
+    /// Dual-heap SM 6.6 DXR 1.2 Opacity Micromap & Tier-0 `FORCE_OPAQUE` compute baker
+    /// (`None` on drivers below SM 6.6).
+    pub(super) omm_baker: Option<super::omm::OmmBaker>,
+    /// Persistent 16 MiB lock-free UAV scratch ring for OMM BLAS builds/refits (`0` per-frame
+    /// `CreatePlacedResource` allocations on the recording thread).
+    pub(super) omm_scratch_ring: Option<super::omm::ScratchRing>,
 }
 
 // SAFETY: D3D12 interfaces are free-threaded; the mapping is only read.
@@ -230,6 +251,22 @@ fn set_up() -> Option<Setup> {
     #[cfg(not(feature = "diagnostics"))]
     let _ = mapping;
     let empty = Placed::of(empty_top_level(host, &device)?);
+    let omm_baker = super::omm::OmmBaker::create(&host.device);
+    let omm_pol = super::omm::active_policy();
+    let omm_scratch_ring = if omm_baker.is_some() && omm_pol.omm_enabled {
+        super::omm::ScratchRing::new()
+    } else {
+        None
+    };
+    tracing::info!(
+        omm_baker = omm_baker.is_some(),
+        omm_enabled = omm_pol.omm_enabled && omm_baker.is_some(),
+        force_opaque = omm_pol.force_opaque_enabled && omm_baker.is_some(),
+        subdiv = omm_pol.subdiv_level,
+        budget_mb = omm_pol.budget_bytes >> 20,
+        scratch_ring_mb = omm_scratch_ring.as_ref().map_or(0, |r| r.size >> 20),
+        "host ray tracing: DXR 1.2 OMM & Tier-0 FORCE_OPAQUE capabilities"
+    );
     Some(Setup {
         device,
         decode: decode_pass,
@@ -239,6 +276,8 @@ fn set_up() -> Option<Setup> {
         #[cfg(feature = "diagnostics")]
         counts_map: mapping as usize,
         copies,
+        omm_baker,
+        omm_scratch_ring,
     })
 }
 
@@ -255,6 +294,24 @@ fn make_copies(device: &ID3D12Device, bytes: u64) -> Option<Copies> {
         INSTANCES,
         INSTANCES_LAYOUT,
     )?;
+    let instances_hash = if crate::agility12::max_shader_model() >= 0x66 {
+        make_pass_bytecode(
+            device,
+            "instances hash sm66",
+            INSTANCES_HASH_DXIL,
+            INSTANCES_HASH_LAYOUT,
+        )
+    } else {
+        None
+    };
+    tracing::info!(
+        sm66_hash_instances =
+            instances_hash.is_some() && crate::perf_flags::opt_rt_hash_instances(),
+        sm610_tri_pos = crate::agility12::supports_sm_6_10_triangle_positions(),
+        blas_vault = crate::perf_flags::opt_rt_blas_vault(),
+        refit_stride = crate::perf_flags::rt_refit_stride(),
+        "host ray tracing: Pipeline 3.0 capabilities"
+    );
     let reserved = Reserved::make(
         bytes,
         POOL_CHUNK,
@@ -275,6 +332,7 @@ fn make_copies(device: &ID3D12Device, bytes: u64) -> Option<Copies> {
         triangles: triangles_pass,
         copy,
         instances,
+        instances_hash,
     })
 }
 
@@ -300,7 +358,7 @@ fn empty_top_level(host: &'static Host, device: &ID3D12Device5) -> Option<ID3D12
         "host ray tracing: the empty top level".into()
     });
     let recording = host.new_list().ok()?;
-    let builder: ID3D12GraphicsCommandList4 = recording.list.cast().ok()?;
+    let builder: ID3D12GraphicsCommandList4 = recording.d3d_list().cast().ok()?;
     // SAFETY: an open list of ours; both buffers outlive its execution (the scratch is kept by
     // the list, the structure by the caller).
     unsafe {

@@ -119,6 +119,7 @@ struct Slab {
     buffer: ID3D12Resource,
     base: *mut u8,
     bytes_cut: u64,
+    is_bar: bool,
 }
 
 /// What a drain takes, plus the upload memory being cut.
@@ -132,7 +133,10 @@ pub(super) struct Outbox {
     pub(super) unbind: Vec<(u64, Arc<RegistryTexture>)>,
     /// Bytes of uploads read ahead and waiting.
     waiting_bytes: u64,
+    /// L0 `UPLOAD` slab used by callers that may CPU-read mapped upload bytes (`mips/detile.rs`).
     slab: Option<Slab>,
+    /// Strictly write-only ReBAR `GPU_UPLOAD` slab used only by deferred `texevents` detile writes.
+    bar_slab: Option<Slab>,
     /// Uploads into title texture objects' host copies, in event order, read
     /// at the event (`object_uploads_waiting`).
     pub(super) objects: Vec<TitleObjectUpload>,
@@ -148,28 +152,46 @@ enum Supply<Own, Fresh> {
     NewSlab(Fresh),
 }
 type Lacking = Supply<u64, ()>;
-type Created = Supply<(ID3D12Resource, *mut u8), Slab>;
+type Created = Supply<(ID3D12Resource, *mut u8, bool), Slab>;
 
 /// A piece of upload memory: buffer, offset, CPU pointer to write at.
 type UploadPiece = (ID3D12Resource, u64, *mut u8);
 
 /// Creates what `lacking` asks for. Never called under a lock: creation is
-/// a driver call.
-fn create(lacking: Lacking) -> Option<Created> {
+/// a driver call. When `write_only_bar` is true and Resident Mode has normal
+/// VRAM headroom, allocates in ReBAR `GPU_UPLOAD` VRAM to eliminate L0 `SHARED`
+/// traffic; callers that CPU-read mapped upload bytes pass `write_only_bar = false`.
+fn create(lacking: Lacking, write_only_bar: bool) -> Option<Created> {
     let host = crate::host::host()?;
     let size = match lacking {
         Supply::OwnBuffer(size) => size,
         Supply::NewSlab(()) => SLAB_BYTES,
     };
-    let (buffer, base) = host.upload_buffer(crate::hostmem::HostPool::Upload, size)?;
+    let (buffer, base, is_bar) = if write_only_bar
+        && crate::resident::use_bar_upload(size)
+        && let Some((buf, ptr)) = host.card_mapped_buffer(crate::hostmem::HostPool::Upload, size)
+    {
+        crate::resident::note_bar_upload(size);
+        (buf, ptr, true)
+    } else {
+        let (buf, ptr) = host.upload_buffer(crate::hostmem::HostPool::Upload, size)?;
+        (buf, ptr, false)
+    };
     Some(match lacking {
-        Supply::OwnBuffer(_) => Supply::OwnBuffer((buffer, base)),
+        Supply::OwnBuffer(_) => Supply::OwnBuffer((buffer, base, is_bar)),
         Supply::NewSlab(()) => {
-            crate::host::name(&buffer, || String::from("texture events' upload memory"));
+            crate::host::name(&buffer, || {
+                if is_bar {
+                    String::from("texture events' BAR upload memory")
+                } else {
+                    String::from("texture events' upload memory")
+                }
+            });
             Supply::NewSlab(Slab {
                 buffer,
                 base,
                 bytes_cut: 0,
+                is_bar,
             })
         }
     })
@@ -222,29 +244,40 @@ impl Outbox {
     fn cut(
         &mut self,
         len: u64,
+        write_only_bar: bool,
         created: Option<Created>,
-    ) -> Result<(UploadPiece, Option<Created>), Lacking> {
+    ) -> Result<((UploadPiece, bool), Option<Created>), Lacking> {
         if len > OWN_BUFFER_ABOVE {
             return match created {
-                Some(Supply::OwnBuffer((buffer, base))) => Ok(((buffer, 0, base), None)),
+                Some(Supply::OwnBuffer((buffer, base, is_bar))) => {
+                    Ok((((buffer, 0, base), is_bar), None))
+                }
                 _ => Err(Supply::OwnBuffer(len)),
             };
         }
         let rounded = len.next_multiple_of(PLACEMENT);
-        let has_room = matches!(&self.slab, Some(slab) if slab.bytes_cut + rounded <= SLAB_BYTES);
+        let slot = if write_only_bar {
+            &mut self.bar_slab
+        } else {
+            &mut self.slab
+        };
+        let has_room = matches!(slot, Some(slab) if slab.bytes_cut + rounded <= SLAB_BYTES);
         let unused = match (has_room, created) {
             (true, spare) => spare,
-            (false, Some(Supply::NewSlab(slab))) => self.slab.replace(slab).map(Supply::NewSlab),
+            (false, Some(Supply::NewSlab(slab))) => slot.replace(slab).map(Supply::NewSlab),
             (false, _) => return Err(Supply::NewSlab(())),
         };
-        let Some(slab) = self.slab.as_mut() else {
+        let Some(slab) = slot.as_mut() else {
             return Err(Supply::NewSlab(()));
         };
         let offset = slab.bytes_cut;
         slab.bytes_cut += rounded;
         // SAFETY: within the slab's mapping of `SLAB_BYTES` bytes.
         let write_at = unsafe { slab.base.add(offset as usize) };
-        Ok(((slab.buffer.clone(), offset, write_at), unused))
+        Ok((
+            ((slab.buffer.clone(), offset, write_at), slab.is_bar),
+            unused,
+        ))
     }
 }
 
@@ -272,18 +305,34 @@ where
     Allow: Fn(&Outbox) -> bool,
     Then: FnOnce(&mut Outbox, UploadPiece) -> R,
 {
+    upload_then_kind(len, false, allow, |book, piece, _| then(book, piece))
+}
+
+/// Internal upload-cut helper selecting either L0 `UPLOAD` (`write_only_bar = false`, safe for
+/// CPU readers such as `mips/detile.rs`) or ReBAR `GPU_UPLOAD` (`write_only_bar = true`, strictly
+/// CPU-write-only with boundary `flush_wc()`).
+pub(super) fn upload_then_kind<R, Allow, Then>(
+    len: u64,
+    write_only_bar: bool,
+    allow: Allow,
+    then: Then,
+) -> Option<R>
+where
+    Allow: Fn(&Outbox) -> bool,
+    Then: FnOnce(&mut Outbox, UploadPiece, bool) -> R,
+{
     let lacking = {
         let mut first = outbox();
         let book = first.get_or_insert_default();
         if !allow(book) {
             return None;
         }
-        match book.cut(len, None) {
-            Ok((piece, _)) => return Some(then(book, piece)),
+        match book.cut(len, write_only_bar, None) {
+            Ok(((piece, is_bar), _)) => return Some(then(book, piece, is_bar)),
             Err(lacking) => lacking,
         }
     };
-    let created = create(lacking)?;
+    let created = create(lacking, write_only_bar)?;
     let mut relocked = outbox();
     let book = relocked.get_or_insert_default();
     if !allow(book) {
@@ -291,15 +340,16 @@ where
         drop(created);
         return None;
     }
-    let (piece, unused) = book.cut(len, Some(created)).ok()?;
-    let result = then(book, piece);
+    let ((piece, is_bar), unused) = book.cut(len, write_only_bar, Some(created)).ok()?;
+    let result = then(book, piece, is_bar);
     drop(relocked);
     drop(unused);
     Some(result)
 }
 
-/// `len` bytes of the upload memory registry copies are cut from: buffer,
-/// offset, CPU pointer (`crate::mips`).
+/// `len` bytes of L0 `UPLOAD` memory registry copies are cut from: buffer,
+/// offset, CPU pointer (`crate::mips`). Kept strictly on L0 `UPLOAD` because
+/// `mips/detile.rs` and `mips/loaded.rs` CPU-read mapped upload bytes.
 pub(crate) fn upload_memory(len: u64) -> Option<UploadPiece> {
     upload_then(len, |_| true, |_, piece| piece)
 }
@@ -476,12 +526,14 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
                 || book.waiting_bytes == 0
                 || book.waiting_bytes + p.total <= read_ahead_limit
         };
-        upload_then(p.total, room, |book, piece| {
+        // `read_into_upload` reads title memory into system-RAM `STAGING`, hashes `STAGING`,
+        // and strictly writes detiled texels into `write_at`, making ReBAR `GPU_UPLOAD` safe.
+        upload_then_kind(p.total, true, room, |book, piece, is_bar| {
             book.waiting_bytes += side.held_back(p.total);
-            piece
+            (piece, is_bar)
         })
     });
-    let (Some(plan), Some((buffer, offset, write_at))) = (plan, memory) else {
+    let (Some(plan), Some(((buffer, offset, write_at), is_bar))) = (plan, memory) else {
         // No upload memory: left to the drain, which goes without the copy.
         job.finish(match side {
             ReadBy::Submission => Progress::Done {
@@ -502,7 +554,11 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
             if hash_checks_on() {
                 digest = Some(hash_pieces(tiled, job.levels.pieces()));
             }
-            crate::texture::detile_into(job.levels.layout(), tiled, write_at, &plan.parts)
+            let ok = crate::texture::detile_into(job.levels.layout(), tiled, write_at, &plan.parts);
+            if ok && is_bar {
+                crate::bar_memory::flush_wc();
+            }
+            ok
         },
     );
     let landed = laid_out.then_some((buffer, offset));

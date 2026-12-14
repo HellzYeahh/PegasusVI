@@ -55,8 +55,10 @@ fn plain(start: u64, len: u64) -> Shadow {
 }
 
 fn card_side(size: u64, dirty: Vec<(usize, usize)>, sent: Vec<(usize, usize, u64)>) -> Card {
+    let cpu_side = OnceLock::new();
+    let _ = cpu_side.set((stub(), 0));
     Card {
-        cpu_side: stub(),
+        cpu_side,
         before: Mutex::new(None),
         dirty: Mutex::new(dirty),
         noted: Mutex::new(sent),

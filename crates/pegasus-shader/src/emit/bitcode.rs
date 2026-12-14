@@ -281,6 +281,7 @@ enum MdDef {
 #[derive(Default, Debug, Clone)]
 pub(crate) struct OpportunityStats {
     pub select_legacy_mul: usize,
+    pub select_legacy_mul_one_sided: usize,
     pub select_other_f32: usize,
     pub select_i32_bounds_or_ucmp: usize,
     pub select_i32_fcmp: usize,
@@ -294,6 +295,7 @@ pub(crate) struct OpportunityStats {
     pub dup_rawload_same_const_off: usize,
     pub heap_handles: usize,
     pub dup_heap_handles: usize,
+    pub nonuniform_heap_handles: usize,
     pub annotate_handles: usize,
     pub dup_annotate_handles: usize,
     pub umin_buf_limit: usize,
@@ -1036,11 +1038,21 @@ impl Module {
                     Op::Select(cond, t, f) => {
                         let ty = &self.types[inst.ty.0 as usize];
                         if *ty == TypeDef::Float {
-                            // Check legacy_mul pattern: select(or(fcmp(OEQ, a, 0), fcmp(OEQ, b, 0)), 0.0, mul(a, b))
-                            let is_leg_mul = matches!(cond, V::Inst(ci) if matches!(self.insts[*ci as usize].op, Op::Bin(Bin::Or, _, _)))
-                                && matches!(f, V::Inst(fi) if matches!(self.insts[*fi as usize].op, Op::Bin(Bin::Mul, _, _)));
-                            if is_leg_mul {
+                            // Check legacy_mul patterns:
+                            // 2-sided: select(or(fcmp(OEQ, a, 0), fcmp(OEQ, b, 0)), 0.0, mul(a, b))
+                            // 1-sided: select(fcmp(OEQ, x, 0), 0.0, mul(a, b))
+                            let is_mul_f = matches!(f, V::Inst(fi) if matches!(self.insts[*fi as usize].op, Op::Bin(Bin::Mul, _, _)));
+                            let is_zero_t = self.float_k(*t) == Some(0.0);
+                            let is_leg_mul_2 = is_mul_f
+                                && is_zero_t
+                                && matches!(cond, V::Inst(ci) if matches!(self.insts[*ci as usize].op, Op::Bin(Bin::Or, _, _)));
+                            let is_leg_mul_1 = is_mul_f
+                                && is_zero_t
+                                && matches!(cond, V::Inst(ci) if matches!(self.insts[*ci as usize].op, Op::Cmp(pred::OEQ, _, _)));
+                            if is_leg_mul_2 {
                                 s.select_legacy_mul += 1;
+                            } else if is_leg_mul_1 {
+                                s.select_legacy_mul_one_sided += 1;
                             } else {
                                 s.select_other_f32 += 1;
                             }
@@ -1113,6 +1125,13 @@ impl Module {
                             }
                         } else if code == Some(218) && fname == "dx.op.createHandleFromHeap" {
                             s.heap_handles += 1;
+                            if args
+                                .get(3)
+                                .and_then(|&v| self.int_k(v))
+                                .is_some_and(|(_, k)| k != 0)
+                            {
+                                s.nonuniform_heap_handles += 1;
+                            }
                             if let (Some(idx), Some(is_samp)) = (args.get(1), args.get(2)) {
                                 let k1 = match idx {
                                     V::Inst(i) => *i,

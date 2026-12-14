@@ -2079,7 +2079,10 @@ fn draw_updates_tab(
             theme::TEXT_PRIMARY,
         );
         ctx.draw_text(
-            "Click 'Create Snapshot Now' to preserve your current v2.5.0 runtime, or apply an update to create one automatically.",
+            &format!(
+                "Click 'Create Snapshot Now' to preserve your current v{} runtime, or apply an update to create one automatically.",
+                pegasus_core::VERSION
+            ),
             rect_wh(emp.left + 14.0, emp.top + 36.0, col_w - 64.0, 32.0),
             &ctx.text.caption_wrap,
             theme::TEXT_MUTED,

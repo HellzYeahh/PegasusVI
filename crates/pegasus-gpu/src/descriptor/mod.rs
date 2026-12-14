@@ -36,7 +36,9 @@ mod seqlock_tests;
 
 #[cfg(test)]
 pub(crate) use heap_registry::small_view_heap_for_tests;
-pub(crate) use heap_registry::{Heap, create_heap, heap};
+pub(crate) use heap_registry::{
+    Heap, OmmViewAccess, OmmViewProbe, create_heap, heap, inspect_omm_views,
+};
 use heap_registry::{VIEWS_KIND, shader_slot};
 pub(crate) use methods::{
     copy, copy_simple, create_cbv, create_placed_srv, create_placed_uav, create_sampler,

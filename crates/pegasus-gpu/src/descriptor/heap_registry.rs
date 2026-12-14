@@ -189,6 +189,129 @@ fn change_visible(change: impl FnOnce(&mut Vec<HeapSpan>)) {
     PUBLISHED.store(snapshot, Ordering::Release);
 }
 
+/// Verified host view-heap access for GPU OMM baking (`crate::rt::omm`).
+pub(crate) struct OmmViewAccess {
+    pub(crate) view_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    pub(crate) heap_size: u32,
+    pub(crate) shift_buf: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) shift_gpu: u64,
+    pub(crate) uv_res: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) alpha_res: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) alpha_mips: u32,
+}
+
+/// Result of probing `uv_slot` and `alpha_slot` in the active shader-visible view heap.
+pub(crate) enum OmmViewProbe {
+    Ready(OmmViewAccess),
+    LowMip,
+    Unavailable,
+}
+
+/// Inspects `uv_slot` (self-describing UV VB raw SRV) and `alpha_slot` (Texture2D alpha SRV)
+/// inside the title's active shader-visible view heap, mirroring both slots if needed and
+/// enforcing `min(width, height) >= 64` + immutable Texture2D SRV invariants.
+pub(crate) fn inspect_omm_views(uv_slot: u32, alpha_slot: u32) -> OmmViewProbe {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let spans = VISIBLE.read().unwrap_or_else(|p| p.into_inner());
+    for span in spans.iter() {
+        // SAFETY: `VISIBLE` holds only live shader-visible heaps until their Drop removes them.
+        let heap = unsafe { &*(span.heap as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND || (heap.desc.flags & SHADER_VISIBLE) == 0 {
+            continue;
+        }
+        let Some(Some(host_heap)) = heap.host.get() else {
+            continue;
+        };
+        if uv_slot >= host_heap.count() || alpha_slot >= host_heap.count() {
+            continue;
+        }
+        let (Some(uv_handle), Some(alpha_handle)) = (heap.handle(uv_slot), heap.handle(alpha_slot))
+        else {
+            continue;
+        };
+        let Some(alpha_view) = super::view(alpha_handle) else {
+            continue;
+        };
+        // Only immutable 2D Texture SRVs (never UAVs, buffers, arrays, or cubes).
+        let alpha_is_tex2d_srv = match &alpha_view {
+            super::View::Placed(false, res_desc, view_words) => {
+                res_desc[0] == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+                    && (view_words[1] == 0
+                        || view_words[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32)
+            }
+            super::View::Shader(_, opt_words) => {
+                !alpha_view.views_buffer()
+                    && opt_words
+                        .is_none_or(|w| w[1] == 0 || w[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32)
+            }
+            _ => false,
+        };
+        if !alpha_is_tex2d_srv {
+            return OmmViewProbe::Unavailable;
+        }
+        if !host_heap.keeps(alpha_slot) {
+            host_heap.mirror_by(alpha_slot, alpha_handle, host::MirrorCause::Draw);
+        }
+        let Some(alpha_res) = host_heap.kept_clone(alpha_slot) else {
+            return OmmViewProbe::Unavailable;
+        };
+        // SAFETY: `alpha_res` is a live COM resource.
+        let alpha_desc = unsafe { alpha_res.GetDesc() };
+        const MUTABLE_OR_DENY: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+            | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0;
+        if alpha_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || alpha_desc.DepthOrArraySize != 1
+            || alpha_desc.SampleDesc.Count != 1
+            || (alpha_desc.Flags.0 & MUTABLE_OR_DENY) != 0
+        {
+            return OmmViewProbe::Unavailable;
+        }
+        let width = alpha_desc.Width as u32;
+        let height = alpha_desc.Height;
+        if width < 64 || height < 64 {
+            return OmmViewProbe::LowMip;
+        }
+
+        let Some(uv_view) = super::view(uv_handle) else {
+            return OmmViewProbe::Unavailable;
+        };
+        let uv_is_buf_srv = match &uv_view {
+            super::View::Placed(false, res_desc, _) => {
+                res_desc[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32
+            }
+            super::View::Shader(..) => uv_view.views_buffer(),
+            _ => false,
+        };
+        if !uv_is_buf_srv {
+            return OmmViewProbe::Unavailable;
+        }
+        host_heap.mirror_by(uv_slot, uv_handle, host::MirrorCause::Draw);
+        let Some(uv_res) = host_heap.kept_clone(uv_slot) else {
+            return OmmViewProbe::Unavailable;
+        };
+        let (Some(shift_buf), Some(shift_gpu)) = (
+            host_heap.shift_table_buffer().cloned(),
+            host_heap.shift_table_address(),
+        ) else {
+            return OmmViewProbe::Unavailable;
+        };
+
+        return OmmViewProbe::Ready(OmmViewAccess {
+            view_heap: host_heap.heap.clone(),
+            heap_size: host_heap.heap_capacity(),
+            shift_buf,
+            shift_gpu,
+            uv_res,
+            alpha_res,
+            alpha_mips: u32::from(alpha_desc.MipLevels).max(1),
+        });
+    }
+    OmmViewProbe::Unavailable
+}
+
 /// Finds the shader-visible heap containing `handle` and the descriptor's
 /// index within it.
 pub(super) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {

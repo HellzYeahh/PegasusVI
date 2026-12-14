@@ -171,7 +171,7 @@ pub fn open(first: usize, reserved: usize) {
     WINDOW_BASE.store(first, Relaxed);
     ARENA_BYTES.store(arena_bytes, Relaxed);
     arena::start(first, whole_pages);
-    budget::lower();
+    budget::apply_budget(arena_bytes);
     tracing::debug!(
         first = format_args!("{first:#x}"),
         bytes = format_args!("{arena_bytes:#x}"),

@@ -42,6 +42,10 @@ pub(super) type Layout = (u32, u32, u32);
 pub(super) const DECODE_LAYOUT: Layout = (4, 1, 1);
 /// The instance pass also reads the copies' offsets (t2) and writes the instance array (u2).
 pub(super) const INSTANCES_LAYOUT: Layout = (4, 3, 3);
+/// SM 6.6 open-addressed L2 hash-table instance pass (`t0` descs, `t1` hash_slots -> `u0..u2`).
+pub(super) const INSTANCES_HASH_LAYOUT: Layout = (4, 2, 3);
+/// Precompiled SM 6.6 `[WaveSize(32)]` DXIL for `instances_hash.hlsl`.
+pub(super) const INSTANCES_HASH_DXIL: &[u8] = include_bytes!("instances_hash_cs66.dxil");
 pub(super) const TRIANGLES_LAYOUT: Layout = (16, 3, 1);
 pub(super) const COPY_LAYOUT: Layout = (4, 0, 1);
 
@@ -81,25 +85,14 @@ pub(super) fn compile(hlsl: &str) -> Result<ID3DBlob, String> {
     }
 }
 
-/// The pass `name` from `hlsl` with the root parameters `layout`; `None` (logged) when it
-/// does not compile or the device refuses it.
-pub(super) fn make_pass(
+/// The pass `name` from precompiled DXIL `bytecode` with the root parameters `layout`;
+/// `None` (logged) when the device refuses the pipeline (e.g. older SM < 6.6 drivers).
+pub(super) fn make_pass_bytecode(
     device: &ID3D12Device,
     name: &str,
-    hlsl: &str,
+    bytecode: &[u8],
     layout: Layout,
 ) -> Option<ComputePass> {
-    let code = match compile(hlsl) {
-        Ok(code) => code,
-        Err(messages) => {
-            tracing::warn!(
-                pass = name,
-                messages,
-                "host ray tracing: a pass of the layer failed to compile"
-            );
-            return None;
-        }
-    };
     let (constants, srvs, uavs) = layout;
     let srv_params =
         (0..srvs).map(|register| crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, register));
@@ -111,7 +104,6 @@ pub(super) fn make_pass(
             .chain(uav_params)
             .collect();
     let signature = crate::host::root_signature_of(device, &params).ok()?;
-    let bytecode = blob_bytes(&code);
     let shader = D3D12_SHADER_BYTECODE {
         BytecodeLength: bytecode.len(),
         pShaderBytecode: bytecode.as_ptr().cast(),
@@ -132,10 +124,32 @@ pub(super) fn make_pass(
             pipeline: made_pipeline,
         }),
         Err(error) => {
-            tracing::warn!(pass = name, %error, "host ray tracing: the device made no pipeline for a pass of the layer");
+            tracing::warn!(pass = name, %error, "host ray tracing: the device made no SM 6.6 pipeline; falling back to cs_5_1");
             None
         }
     }
+}
+
+/// The pass `name` from `hlsl` with the root parameters `layout`; `None` (logged) when it
+/// does not compile or the device refuses it.
+pub(super) fn make_pass(
+    device: &ID3D12Device,
+    name: &str,
+    hlsl: &str,
+    layout: Layout,
+) -> Option<ComputePass> {
+    let code = match compile(hlsl) {
+        Ok(code) => code,
+        Err(messages) => {
+            tracing::warn!(
+                pass = name,
+                messages,
+                "host ray tracing: a pass of the layer failed to compile"
+            );
+            return None;
+        }
+    };
+    make_pass_bytecode(device, name, blob_bytes(&code), layout)
 }
 
 /// The bytes [`DECODE`] writes for `triangles` triangles: 12 per pair, rounded to 256.

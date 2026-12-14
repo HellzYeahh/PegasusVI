@@ -292,7 +292,7 @@ mod tests {
             r"\Device\HarddiskVolume3\Users\Player\AppData\Local\AMD\VkCache\vk_01.bin",
             r"\Device\HarddiskVolume3\Users\Player\AppData\LocalLow\Intel\ShaderCache\cache.bin",
             r"\Device\HarddiskVolume3\Users\Player\AppData\Local\D3DSCache\123456\blob.val",
-            r"\Device\HarddiskVolume4\pegasus\cache\pipelines\blobs\0123456789abcdef.pso",
+            r"\Device\HarddiskVolume4\pegasus-v2\cache\pipelines\blobs\0123456789abcdef.pso",
             "/device/harddiskvolume3/users/player/appdata/local/nvidia/dxcache/mixed_slash.bin",
         ];
         for path in should_match {
@@ -304,14 +304,14 @@ mod tests {
 
         let should_reject = [
             "",
-            r"\Device\HarddiskVolume4\Title\game_scarlett_master.exe",
-            r"\Device\HarddiskVolume4\Title\update\x64\data.rpf",
+            r"\Device\HarddiskVolume4\Games\GTA6\game_scarlett_master.exe",
+            r"\Device\HarddiskVolume4\Games\GTA6\update\x64\data.rpf",
             r"\Device\HarddiskVolume3\Windows\System32\DriverStore\FileRepository\nv\nvwgf2umx.dll",
             r"\Device\HarddiskVolume3\Users\Player\AppData\Local\NVIDIA\DXCache\helper.dll",
-            r"\Device\HarddiskVolume4\pegasus\data\7952987A\settings.ini",
-            r"\Device\HarddiskVolume4\pegasus\cache\pipelines\blobs\warm-manifest-pegasus-v1.bin.exe",
+            r"\Device\HarddiskVolume4\pegasus-v2\data\7952987A\settings.ini",
+            r"\Device\HarddiskVolume4\pegasus-v2\cache\pipelines\blobs\warm-manifest-pegasus-v1.bin.exe",
             r"\Device\HarddiskVolume3\Windows\System32\ntdll.dll",
-            r"\Device\HarddiskVolume4\pegasus\bin\pegasus.pdb",
+            r"\Device\HarddiskVolume4\pegasus-v2\bin\pegasus.pdb",
         ];
         for path in should_reject {
             assert!(

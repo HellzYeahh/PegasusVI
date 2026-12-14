@@ -1,23 +1,231 @@
 //! The title's indirect draws and dispatches, executed on the host from the
-//! host copies of its argument buffers.
+//! host copies of its argument buffers, with clean-room consecutive same-state
+//! `ExecuteIndirect` multi-draw coalescing (`PEGASUS_OPT_INDIRECT_COALESCE=1`).
 //!
-//! The GPU reads the records where the title's own work wrote them, so an
-//! execution goes out as the title made it, with one exception: a dispatch
-//! by a program that takes its first group's number may ask more groups in
-//! x than the host runs. Unless `crate::indirect::bounded` knows its count
-//! stays inside the limit, such a record is clamped into a scratch buffer
-//! and executed in [`crate::indirect::SPLIT`] parts.
+//! # Same-State Multi-Draw Coalescing
+//! When consecutive `ExecuteIndirect(max_count = 1, count_buffer = None)` calls share
+//! identical bound pipeline/root/heap/target/fixed/input state (`state_epoch`), host list,
+//! argument kind, and byte stride:
+//! - **Bind Elision (runs >= 2):** skips redundant `prepare_with` / `bind` calls completely
+//!   while still refreshing/holding each argument buffer slice via `FindAnswers`.
+//! - **Fast-Path A (Contiguous Stride):** advances `max_count += 1` zero-copy with zero
+//!   barriers, emitting a single `ExecuteIndirect(sig, N, buf, start_off, None, 0)`.
+//! - **Fast-Path B (Scattered Gather, runs >= 6, stride <= 64 B):** compacts scattered
+//!   argument records into a per-list device-local `HostList::indirect_slot` slice via
+//!   `CopyBufferRegion` bracketed by enhanced `GlobalBarrier`s, emitting a single
+//!   `ExecuteIndirect` (e.g. collapsing RAGE's 256 tiled-lighting indirect rectangles/frame).
+//! - Runs < 6 with scattered offsets emit contiguous sub-runs directly (zero copies,
+//!   zero barriers, still saving `N - 1` binds).
+//! - Any intervening state change, non-indirect draw/dispatch, barrier, copy, clear,
+//!   query, RT/OMM hook, split, or close flushes pending batches in exact program order.
 
-#[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::fixed::TOPOLOGY_RECTS;
 use super::{Feed, Seeker, State};
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+
+/// Minimum scattered run length before compacting records into `HostList::indirect_slot`.
+const SCATTER_GATHER_MIN_RUN: usize = 6;
+/// Upper bound on records coalesced into a single batched `ExecuteIndirect`.
+const MAX_COALESCED_RUN: usize = 512;
+/// Maximum indirect argument stride (bytes) eligible for Fast-path B GPU gather.
+const MAX_GATHER_STRIDE: u32 = 64;
+
+const STAT_FAST_A_BATCHES: usize = 0;
+const STAT_FAST_B_BATCHES: usize = 1;
+const STAT_CALLS_SAVED: usize = 2;
+const STAT_BINDS_ELIDED: usize = 3;
+const STAT_TOTAL_INDIRECT: usize = 4;
+const STAT_QUEUED_BATCHES: usize = 5;
+const STAT_EPOCH_BREAKS: usize = 6;
+static COALESCE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Emits one periodic diagnostic line summarizing per-frame `ExecuteIndirect` coalescing.
+pub(crate) fn report_coalesce_line(frame_count: f64) {
+    if !crate::perf_flags::opt_indirect_coalesce() || frame_count <= 0.0 {
+        return;
+    }
+    let fast_a = COALESCE_STATS[STAT_FAST_A_BATCHES].swap(0, Ordering::Relaxed);
+    let fast_b = COALESCE_STATS[STAT_FAST_B_BATCHES].swap(0, Ordering::Relaxed);
+    let saved = COALESCE_STATS[STAT_CALLS_SAVED].swap(0, Ordering::Relaxed);
+    let binds = COALESCE_STATS[STAT_BINDS_ELIDED].swap(0, Ordering::Relaxed);
+    let total = COALESCE_STATS[STAT_TOTAL_INDIRECT].swap(0, Ordering::Relaxed);
+    let queued = COALESCE_STATS[STAT_QUEUED_BATCHES].swap(0, Ordering::Relaxed);
+    let breaks = COALESCE_STATS[STAT_EPOCH_BREAKS].swap(0, Ordering::Relaxed);
+    if total == 0 && fast_a == 0 && fast_b == 0 && saved == 0 && binds == 0 {
+        return;
+    }
+    tracing::info!(
+        "indirect coalesce: {:.1} calls saved/f, {:.1} binds elided/f ({:.1} fast-A contiguous/f, {:.1} fast-B gathered/f; total={:.1}/f queued={:.1}/f epoch-breaks={:.1}/f)",
+        saved as f64 / frame_count,
+        binds as f64 / frame_count,
+        fast_a as f64 / frame_count,
+        fast_b as f64 / frame_count,
+        total as f64 / frame_count,
+        queued as f64 / frame_count,
+        breaks as f64 / frame_count,
+    );
+}
+
+/// Pure POD metadata of the last emitted single-record `ExecuteIndirect`, allowing
+/// zero-COM-clone fast rejection when every call mutates root state (`N == 1`) while
+/// activating zero-rebind Fast-path A/B coalescing immediately on consecutive same-state
+/// runs (`N >= 2`).
+#[derive(Clone, Copy)]
+pub(super) struct LastIndirectMeta {
+    list_id: u64,
+    state_epoch: u64,
+    fence_epoch: u64,
+    kind: u32,
+    stride: u32,
+    dispatch: bool,
+}
+
+/// Pending consecutive same-state `ExecuteIndirect` run accumulated on one `DrawState`.
+pub(super) struct PendingIndirect {
+    list_id: u64,
+    state_epoch: u64,
+    kind: u32,
+    dispatch: bool,
+    stride: u32,
+    signature: ID3D12CommandSignature,
+    first_buf: ID3D12Resource,
+    first_off: u64,
+    contiguous_count: u32,
+    /// Non-empty once an appended record breaks contiguous `(first_buf, first_off + k * stride)`.
+    entries: Vec<(ID3D12Resource, u64)>,
+}
+
+impl PendingIndirect {
+    #[inline]
+    fn total_count(&self) -> usize {
+        if self.entries.is_empty() {
+            self.contiguous_count as usize
+        } else {
+            self.entries.len()
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, buf: ID3D12Resource, off: u64) {
+        let stride = u64::from(self.stride);
+        if self.entries.is_empty() {
+            let expected_off = self.first_off + u64::from(self.contiguous_count) * stride;
+            if buf.as_raw() == self.first_buf.as_raw() && off == expected_off {
+                self.contiguous_count += 1;
+                return;
+            }
+            // Transition cleanly from contiguous prefix into scattered entry list.
+            self.entries.reserve((self.contiguous_count as usize) + 8);
+            for i in 0..self.contiguous_count {
+                self.entries.push((
+                    self.first_buf.clone(),
+                    self.first_off + u64::from(i) * stride,
+                ));
+            }
+        }
+        self.entries.push((buf, off));
+    }
+}
+
+/// Emits one `ExecuteIndirect` call either into the active `CmdStream` or directly onto D3D12.
+#[allow(clippy::too_many_arguments)]
+fn emit_execute_indirect(
+    list: &HostList,
+    dispatch: bool,
+    sig: &ID3D12CommandSignature,
+    max_count: u32,
+    arg_buf: &ID3D12Resource,
+    arg_off: u64,
+    count_buf: Option<&ID3D12Resource>,
+    count_off: u64,
+) {
+    if list.coalesce.push_execute_indirect(
+        list, !dispatch, sig, max_count, arg_buf, arg_off, count_buf, count_off,
+    ) {
+        return;
+    }
+    // SAFETY: `list` is open with bound state; all COM objects are live for the flight.
+    unsafe {
+        list.d3d_list()
+            .ExecuteIndirect(sig, max_count, arg_buf, arg_off, count_buf, count_off);
+    }
+}
+
+/// Emits a `CopyBufferRegion` call either into `CmdStream` or directly onto D3D12.
+fn emit_copy_buffer_region(
+    list: &HostList,
+    dst: &ID3D12Resource,
+    dst_off: u64,
+    src: &ID3D12Resource,
+    src_off: u64,
+    bytes: u64,
+) {
+    if list
+        .coalesce
+        .push_copy_buffer_region(list, dst, dst_off, src, src_off, bytes)
+    {
+        return;
+    }
+    // SAFETY: `list` is open and both buffers are live for the flight.
+    unsafe {
+        list.d3d_list()
+            .CopyBufferRegion(dst, dst_off, src, src_off, bytes);
+    }
+}
+
+/// Groups adjacent contiguous `(resource_raw, offset)` entries advancing by `stride` into
+/// `(first_index, count)` sub-runs.
+fn contiguous_subruns<T>(
+    entries: &[(T, u64)],
+    stride: u64,
+    mut same_buf: impl FnMut(&T, &T) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < entries.len() {
+        let mut len = 1usize;
+        while i + len < entries.len()
+            && same_buf(&entries[i].0, &entries[i + len].0)
+            && entries[i + len].1 == entries[i].1 + (len as u64) * stride
+        {
+            len += 1;
+        }
+        runs.push((i, len));
+        i += len;
+    }
+    runs
+}
+
+/// Classification of how a pending indirect batch will be emitted at flush time.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushStrategy {
+    Single,
+    FastPathAContiguous(u32),
+    FastPathBGather(usize),
+    ScatteredDirect(usize),
+}
+
+/// Pure decision helper mirroring `flush_pending_indirect` for unit verification.
+#[cfg(test)]
+fn classify_flush(contiguous_only: bool, count: usize, stride: u32) -> FlushStrategy {
+    if count <= 1 {
+        FlushStrategy::Single
+    } else if contiguous_only {
+        FlushStrategy::FastPathAContiguous(count as u32)
+    } else if count >= SCATTER_GATHER_MIN_RUN && stride <= MAX_GATHER_STRIDE {
+        FlushStrategy::FastPathBGather(count)
+    } else {
+        FlushStrategy::ScatteredDirect(count)
+    }
+}
 
 /// An indirect argument kind (PC numbering) the host can execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +290,99 @@ pub(super) fn runs_kind(kind: Option<Indirect>, rect_topology: bool, shape: Shap
 }
 
 impl State {
+    /// Flushes any pending coalesced `ExecuteIndirect` batch onto `list` in exact
+    /// program order. Fast 1-branch no-op when no batch is pending.
+    #[inline]
+    pub(crate) fn flush_pending_indirect(&mut self, list: &HostList) {
+        self.last_indirect = None;
+        let Some(p) = self.pending_indirect.take() else {
+            return;
+        };
+        list.set_pending_indirect(false);
+        self.emit_pending_indirect(list, p);
+    }
+
+    #[cold]
+    fn emit_pending_indirect(&mut self, list: &HostList, p: PendingIndirect) {
+        if p.entries.is_empty() {
+            emit_execute_indirect(
+                list,
+                p.dispatch,
+                &p.signature,
+                p.contiguous_count,
+                &p.first_buf,
+                p.first_off,
+                None,
+                0,
+            );
+            if p.contiguous_count > 1 {
+                COALESCE_STATS[STAT_FAST_A_BATCHES].fetch_add(1, Ordering::Relaxed);
+                COALESCE_STATS[STAT_CALLS_SAVED]
+                    .fetch_add(u64::from(p.contiguous_count - 1), Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let total = p.entries.len();
+        let stride = u64::from(p.stride);
+        let subruns = contiguous_subruns(&p.entries, stride, |a, b| a.as_raw() == b.as_raw());
+
+        // Fast-path B: compact scattered runs >= 6 into a single device-local indirect
+        // argument slice so the GPU fetches one multi-draw ExecuteIndirect call.
+        if total >= SCATTER_GATHER_MIN_RUN
+            && p.stride <= MAX_GATHER_STRIDE
+            && subruns.len() > 1
+            && let Some((staging, staging_off)) = list.indirect_slot((total as u64) * stride)
+        {
+            crate::barriers::record_indirect_gather_pre(list);
+            let mut dst_cursor = staging_off;
+            for &(start_idx, run_len) in &subruns {
+                let bytes = (run_len as u64) * stride;
+                let (ref src_buf, src_off) = p.entries[start_idx];
+                emit_copy_buffer_region(list, &staging, dst_cursor, src_buf, src_off, bytes);
+                dst_cursor += bytes;
+            }
+            crate::barriers::record_indirect_gather_post(list);
+            emit_execute_indirect(
+                list,
+                p.dispatch,
+                &p.signature,
+                total as u32,
+                &staging,
+                staging_off,
+                None,
+                0,
+            );
+            COALESCE_STATS[STAT_FAST_B_BATCHES].fetch_add(1, Ordering::Relaxed);
+            COALESCE_STATS[STAT_CALLS_SAVED].fetch_add((total - 1) as u64, Ordering::Relaxed);
+            return;
+        }
+
+        // Fallback for small scattered runs (< 6) or wide strides: emit each maximal
+        // contiguous sub-run directly with zero copies and zero barriers (all N - 1 binds
+        // were already elided).
+        let mut emitted_calls = 0usize;
+        for &(start_idx, run_len) in &subruns {
+            let (ref src_buf, src_off) = p.entries[start_idx];
+            emit_execute_indirect(
+                list,
+                p.dispatch,
+                &p.signature,
+                run_len as u32,
+                src_buf,
+                src_off,
+                None,
+                0,
+            );
+            emitted_calls += 1;
+        }
+        if total > emitted_calls {
+            COALESCE_STATS[STAT_FAST_A_BATCHES].fetch_add(1, Ordering::Relaxed);
+            COALESCE_STATS[STAT_CALLS_SAVED]
+                .fetch_add((total - emitted_calls) as u64, Ordering::Relaxed);
+        }
+    }
+
     /// Executes title records of `kind` (PC numbering: 0 draw, 1 indexed
     /// draw, 2 dispatch, 10 mesh dispatch), `stride` bytes apart from title
     /// address `first_record`, at most `max` of them, with the count at title
@@ -109,10 +410,121 @@ impl State {
         if list.is_compute_type() && !dispatch {
             return false;
         }
-        // A masked-out draw has nothing to execute: it is done.
-        if !dispatch && self.quad_masked_out() {
+        // A masked-out or CSM-staggered draw has nothing to execute: it is done.
+        if !dispatch && (self.quad_masked_out() || self.csm_cascade_skipped(list)) {
             return true;
         }
+        COALESCE_STATS[STAT_TOTAL_INDIRECT].fetch_add(1, Ordering::Relaxed);
+
+        // Fast same-state continuation: append onto active `PendingIndirect` batch, OR
+        // promote from `last_indirect` on call #2 without re-running `prepare_with` / `bind`
+        // when pipeline, roots, heaps, targets, fixed-function state, inputs, and barriers
+        // are unchanged.
+        if max == 1 && count.is_none() && crate::perf_flags::opt_indirect_coalesce() {
+            if self.pending_indirect.as_ref().is_some_and(|p| {
+                p.list_id == list.id()
+                    && p.state_epoch == self.state_epoch
+                    && p.kind == kind
+                    && p.stride == stride
+                    && p.total_count() < MAX_COALESCED_RUN
+                    && !list.plane_pass_state_left()
+            }) {
+                let span = u64::from(stride);
+                let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
+                    self.flush_pending_indirect(list);
+                    #[cfg(feature = "diagnostics")]
+                    crate::pipeline::note_why(format!(
+                        "indirect kind {kind}: arguments outside title buffers"
+                    ));
+                    return false;
+                };
+                records.refresh(
+                    list,
+                    first_record,
+                    span,
+                    crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, span),
+                );
+                let offset = records.offset(first_record);
+                if let Some(p) = self.pending_indirect.as_mut() {
+                    p.push(records.buffer.clone(), offset);
+                }
+                COALESCE_STATS[STAT_BINDS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                if !dispatch {
+                    self.counts.draws += 1;
+                    return true;
+                }
+                self.counts.dispatches += 1;
+                if list.is_compute() {
+                    crate::queues::record_hw_dispatch();
+                }
+                return true;
+            }
+            if let Some(prev) = self.last_indirect
+                && prev.list_id == list.id()
+                && prev.state_epoch == self.state_epoch
+                && prev.kind == kind
+                && prev.stride == stride
+                && prev.dispatch == dispatch
+                && prev.fence_epoch == list.indirect_fence_epoch()
+                && !list.plane_pass_state_left()
+            {
+                let span = u64::from(stride);
+                let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
+                    self.last_indirect = None;
+                    #[cfg(feature = "diagnostics")]
+                    crate::pipeline::note_why(format!(
+                        "indirect kind {kind}: arguments outside title buffers"
+                    ));
+                    return false;
+                };
+                let Some(records_signature) = command_signature(kind, stride) else {
+                    self.last_indirect = None;
+                    return false;
+                };
+                records.refresh(
+                    list,
+                    first_record,
+                    span,
+                    crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, span),
+                );
+                let offset = records.offset(first_record);
+                self.pending_indirect = Some(PendingIndirect {
+                    list_id: list.id(),
+                    state_epoch: self.state_epoch,
+                    kind,
+                    dispatch,
+                    stride,
+                    signature: records_signature,
+                    first_buf: records.buffer.clone(),
+                    first_off: offset,
+                    contiguous_count: 1,
+                    entries: Vec::new(),
+                });
+                list.set_pending_indirect(true);
+                COALESCE_STATS[STAT_QUEUED_BATCHES].fetch_add(1, Ordering::Relaxed);
+                COALESCE_STATS[STAT_BINDS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                if !dispatch {
+                    self.counts.draws += 1;
+                    return true;
+                }
+                self.counts.dispatches += 1;
+                if list.is_compute() {
+                    crate::queues::record_hw_dispatch();
+                }
+                return true;
+            }
+        }
+
+        // Starting a new state / incompatible indirect call: flush any prior batch first
+        // while the previous D3D12 state is still bound on `list`.
+        if self
+            .last_indirect
+            .is_some_and(|prev| prev.state_epoch != self.state_epoch)
+        {
+            COALESCE_STATS[STAT_EPOCH_BREAKS].fetch_add(1, Ordering::Relaxed);
+        }
+        self.flush_pending_indirect(list);
+
         let refuse = |_why: std::fmt::Arguments| {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why(format!("indirect kind {kind}: {_why}"));
@@ -125,10 +537,7 @@ impl State {
         };
         // Indirect rectangles (the title's tiled lighting issues 256 such
         // draws a frame and builds their corners from the vertex number)
-        // cannot be expanded on the CPU, which never sees their count. The
-        // rectangle geometry stage completes them from the title's own
-        // records; without it, rectangles with no per-vertex inputs are
-        // drawn as their first triangle (half of each) and others refused.
+        // cannot be expanded on the CPU, which never sees their count.
         let rect_topology = self.fixed.topology() == TOPOLOGY_RECTS;
         let may_halve = class == Some(Indirect::Plain) && rect_topology && !host.rects;
         let shape = Shape {
@@ -177,8 +586,6 @@ impl State {
             .and(host.stages.first())
             .and_then(|first| crate::indirect::bounded(first.shader.hash.as_str()));
         let to_split = based.filter(|_| as_made_by.is_none());
-        // The parts' signature is looked up whenever splitting is possible,
-        // so its first making happens at the same moment as it always has.
         let parts = match wide_1d {
             true => {
                 if to_split.is_some() {
@@ -205,13 +612,6 @@ impl State {
                 crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, 4),
             );
         }
-        // Records executed as made are read in place, in the host copy: the
-        // title orders them after their writer itself (a barrier to
-        // execute-indirect, passed through, or a wait for the writer's value,
-        // a barrier at the start of the next host list, `crate::list` `cut`),
-        // and no clamp was ever found to change one, so none is run and the
-        // list's budget does not apply. Records in parts are clamped by a
-        // compute pass of their own into a scratch buffer.
         let source = match parts {
             Some(_) => crate::indirect::bound_split(list, (&records.buffer, offset)),
             None => Some((records.buffer.clone(), offset)),
@@ -223,8 +623,6 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         note_based(as_made_by, parts.is_some().then_some(host));
-        // Diagnostics: a record executed as made by its count's bound is
-        // checked for asking more than the host runs.
         #[cfg(feature = "diagnostics")]
         let probed = as_made_by.is_some() && {
             let tag = host
@@ -236,8 +634,6 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let probed = false;
         if parts.is_some() || probed {
-            // The clamp or the check bound a compute pipeline and root of
-            // its own: both must be bound again.
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
@@ -256,12 +652,60 @@ impl State {
             false => None,
         };
         if let Some(hash) = program {
+            crate::rr::note_raytrace_vbuffer(self, hash);
+            if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
+                return true;
+            }
             crate::shadow_atlas::restore_before_trace(list, self, hash);
         }
+
+        // Eligible for zero-overhead speculative same-state continuation on call #2+?
+        // Call #1 emits immediately with zero COM clones or deferred flushes; only if
+        // call #2 arrives at identical `(list_id, state_epoch, fence_epoch, kind, stride)`
+        // does `PendingIndirect` activate for zero-rebind Fast-path A/B coalescing.
+        let special_compute = program.is_some_and(crate::shadow_atlas::touches_shader);
+        #[cfg(feature = "diagnostics")]
+        let diag_active = crate::passrec::is_recording()
+            || crate::capture::bytes_wanted().is_some()
+            || crate::capture::listed(crate::queue::presented().saturating_add(1));
+        #[cfg(not(feature = "diagnostics"))]
+        let diag_active = false;
+        let can_continue = crate::perf_flags::opt_indirect_coalesce()
+            && !diag_active
+            && max == 1
+            && count.is_none()
+            && parts.is_none()
+            && !probed
+            && !special_compute
+            && !list.queries().any_open()
+            && !crate::host::dred_on();
+
+        if can_continue {
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("indirect"));
+            emit_execute_indirect(list, dispatch, &records_signature, 1, &buffer, at, None, 0);
+            self.last_indirect = Some(LastIndirectMeta {
+                list_id: list.id(),
+                state_epoch: self.state_epoch,
+                fence_epoch: list.indirect_fence_epoch(),
+                kind,
+                stride,
+                dispatch,
+            });
+            if !dispatch {
+                self.counts.draws += 1;
+                return true;
+            }
+            self.counts.dispatches += 1;
+            if list.is_compute() {
+                crate::queues::record_hw_dispatch();
+            }
+            return true;
+        }
+
         #[cfg(feature = "diagnostics")]
         let mut watched = {
             let in_parts = parts.is_some();
-            // Built only once the op is noted, as the listing has it.
             let bytes = || {
                 let host_read = match in_parts {
                     true => Err(String::from(
@@ -307,21 +751,28 @@ impl State {
         list.note_program(|| self.program_text("indirect"));
         match &parts {
             Some(((root, word), part_signature)) => {
-                // SAFETY: the list is open with the command's state set; the
-                // scratch buffer lives as long as the list, the signature for
-                // the run.
-                unsafe {
-                    for part in 0..crate::indirect::SPLIT {
-                        let first_group = part * crate::indirect::PART;
-                        list.list
-                            .SetComputeRoot32BitConstant(*root, first_group, *word);
-                        let record = at + u64::from(part) * crate::indirect::PART_BYTES;
-                        list.list
-                            .ExecuteIndirect(part_signature, 1, &buffer, record, None, 0);
+                for part in 0..crate::indirect::SPLIT {
+                    let first_group = part * crate::indirect::PART;
+                    if !list
+                        .coalesce
+                        .push_root_constant(list, true, *root, first_group, *word)
+                    {
+                        // SAFETY: open list with bound state.
+                        unsafe {
+                            list.d3d_list()
+                                .SetComputeRoot32BitConstant(*root, first_group, *word);
+                        }
                     }
-                    list.list.SetComputeRoot32BitConstant(*root, 0, *word);
+                    let record = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    emit_execute_indirect(list, true, part_signature, 1, &buffer, record, None, 0);
                 }
-                // The word was changed behind the sent-argument cache.
+                if !list
+                    .coalesce
+                    .push_root_constant(list, true, *root, 0, *word)
+                {
+                    // SAFETY: open list with bound state.
+                    unsafe { list.d3d_list().SetComputeRoot32BitConstant(*root, 0, *word) };
+                }
                 self.on_list.forget(true, *root);
             }
             None => {
@@ -329,19 +780,16 @@ impl State {
                 let count_offset = counter
                     .as_ref()
                     .map_or(0, |(holder, at)| holder.offset(*at));
-                // SAFETY: the list is open with the command's state set; the
-                // host copies live as long as the list, the signature for the
-                // run.
-                unsafe {
-                    list.list.ExecuteIndirect(
-                        &records_signature,
-                        max,
-                        &buffer,
-                        at,
-                        count_buffer,
-                        count_offset,
-                    )
-                };
+                emit_execute_indirect(
+                    list,
+                    dispatch,
+                    &records_signature,
+                    max,
+                    &buffer,
+                    at,
+                    count_buffer,
+                    count_offset,
+                );
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -501,7 +949,6 @@ pub(super) fn split_report(frames: f64) {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     let mut programs: Vec<(String, u64)> = taken.unwrap_or_default().into_iter().collect();
-    // Most first, then by hash.
     programs.sort_by(|(left, many), (right, more)| more.cmp(many).then_with(|| left.cmp(right)));
     let split = per_frame(programs.iter().map(|(_, n)| n).sum());
     let kinds = programs.len();
@@ -536,4 +983,75 @@ pub(super) fn split_report(frames: f64) {
          program belongs in indirect.rs OVER): {over:.1} per frame; widest x asked: {widest}; one program that \
          asked it: {example}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contiguous_subruns_groups_adjacent_stride_runs_and_splits_gaps() {
+        let entries = [
+            (1u32, 0u64),
+            (1, 16),
+            (1, 32),
+            (1, 128),
+            (1, 144),
+            (2, 160),
+            (2, 176),
+        ];
+        let runs = contiguous_subruns(&entries, 16, |a, b| a == b);
+        assert_eq!(runs, vec![(0, 3), (3, 2), (5, 2)]);
+    }
+
+    #[test]
+    fn classify_flush_picks_fast_a_fast_b_and_direct_boundaries() {
+        assert_eq!(classify_flush(true, 1, 16), FlushStrategy::Single);
+        assert_eq!(
+            classify_flush(true, 12, 16),
+            FlushStrategy::FastPathAContiguous(12)
+        );
+        assert_eq!(
+            classify_flush(false, 5, 16),
+            FlushStrategy::ScatteredDirect(5)
+        );
+        assert_eq!(
+            classify_flush(false, 6, 16),
+            FlushStrategy::FastPathBGather(6)
+        );
+        assert_eq!(
+            classify_flush(false, 256, 32),
+            FlushStrategy::FastPathBGather(256)
+        );
+        // Stride > MAX_GATHER_STRIDE stays direct without gather copy.
+        assert_eq!(
+            classify_flush(false, 20, 128),
+            FlushStrategy::ScatteredDirect(20)
+        );
+    }
+
+    #[test]
+    fn draw_state_epoch_tracks_real_mutations_and_ignores_noops() {
+        let mut st = Box::<State>::default();
+        let e0 = st.state_epoch;
+        st.set_constants(false, 0, &[1, 2, 3], 0);
+        let e1 = st.state_epoch;
+        assert_ne!(e1, e0);
+        // Identical root constant write is a no-op -> keeps same epoch for coalescing.
+        st.set_constants(false, 0, &[1, 2, 3], 0);
+        assert_eq!(st.state_epoch, e1);
+        // Changing one dword bumps epoch.
+        st.set_constants(false, 0, &[9], 1);
+        let e2 = st.state_epoch;
+        assert_ne!(e2, e1);
+
+        // Identical root view write is a no-op; different address bumps epoch.
+        st.set_view(false, 1, 0x1000, 64);
+        let e3 = st.state_epoch;
+        assert_ne!(e3, e2);
+        st.set_view(false, 1, 0x1000, 64);
+        assert_eq!(st.state_epoch, e3);
+        st.set_view(false, 1, 0x2000, 64);
+        assert_ne!(st.state_epoch, e3);
+    }
 }

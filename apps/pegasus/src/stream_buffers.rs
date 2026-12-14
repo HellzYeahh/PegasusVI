@@ -369,6 +369,9 @@ extern "system" fn hook_bvh_drawable_geometry(
             TitleImage::write::<u8>(out_desc + 0x19, 0x35);
         }
         TitleImage::write::<u64>(out_desc + 0x28, 0);
+        let vb_gpu = TitleImage::read::<u64>(out_desc + 0x08);
+        let ib_gpu = TitleImage::read::<u64>(out_desc + 0x10);
+        pegasus_hle::rt_omm::pair_bvh_geometry(drawable_geom, ib_gpu, vb_gpu);
     }
     0
 }

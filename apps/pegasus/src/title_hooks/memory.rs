@@ -2,7 +2,7 @@
 //! and descriptor-slot hooks for the mapped title image.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use pegasus_game::hooks::{Function as TitleFn, ReadbackCalls};
 use pegasus_hle::{
@@ -1267,8 +1267,160 @@ pub fn view_pool_free(build_hash: &str, img: TitleImage) {
     }
 }
 
+// === Operation RAGE 9 Upgrade B: TTDB Per-Frame Streaming Budget Uncap ===
+
+const TTDB_STOCK_GAMEPLAY: [u32; 3] = [128, 512, 1024];
+const TTDB_MID_VRAM_GAMEPLAY: [u32; 3] = [384, 1536, 3072];
+const TTDB_HIGH_VRAM_GAMEPLAY: [u32; 3] = [1024, 4096, 8192];
+const TTDB_GIB: u64 = 1 << 30;
+const TTDB_MODE_UNSET: u32 = u32::MAX;
+
+static TTDB_SET_MODE_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static TTDB_LIMITS_ADDR: AtomicUsize = AtomicUsize::new(0);
+static TTDB_MODE: AtomicU32 = AtomicU32::new(TTDB_MODE_UNSET);
+static TTDB_APPLIED_FIRST: AtomicU32 = AtomicU32::new(0);
+
+fn parse_ttdb_budget_env(raw: Option<&str>) -> bool {
+    let Some(word) = raw.map(str::trim) else {
+        return true;
+    };
+    !(word == "0"
+        || word.eq_ignore_ascii_case("off")
+        || word.eq_ignore_ascii_case("false")
+        || word.eq_ignore_ascii_case("no"))
+}
+
+fn ttdb_budget_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_OPT_TTDB_BUDGET").ok();
+        let on = parse_ttdb_budget_env(raw.as_deref());
+        tracing::info!(
+            flag = "PEGASUS_OPT_TTDB_BUDGET",
+            enabled = on,
+            "title_hooks: TTDB per-frame streaming budget uncap toggle"
+        );
+        on
+    })
+}
+
+/// Computes the VRAM-tiered TTDB per-frame streaming budgets (`[high, mid, low]`):
+/// - `<= 10 GiB` (or emergency VRAM pressure): stock `[128, 512, 1024]` (`1x`)
+/// - `12–16 GiB` (`> 10 GiB` and `< 20 GiB`): `[384, 1536, 3072]` (`3x`)
+/// - `>= 20 GiB` or High-VRAM Resident Mode active: `[1024, 4096, 8192]` (`8x`)
+const fn ttdb_gameplay_tier(
+    effective_vram_bytes: u64,
+    resident_active: bool,
+    emergency_evict: bool,
+) -> [u32; 3] {
+    if emergency_evict {
+        TTDB_STOCK_GAMEPLAY
+    } else if resident_active || effective_vram_bytes >= 20 * TTDB_GIB {
+        TTDB_HIGH_VRAM_GAMEPLAY
+    } else if effective_vram_bytes > 10 * TTDB_GIB {
+        TTDB_MID_VRAM_GAMEPLAY
+    } else {
+        TTDB_STOCK_GAMEPLAY
+    }
+}
+
+fn apply_ttdb_gameplay_tier(force_write: bool) {
+    let base = TTDB_LIMITS_ADDR.load(Ordering::Acquire);
+    if base == 0 || !ttdb_budget_enabled() {
+        return;
+    }
+    let vram_bytes = pegasus_hle::cardmem::effective_vram_bytes();
+    let resident_active = pegasus_hle::resident::is_active();
+    let emergency = resident_active
+        && pegasus_hle::resident::pressure() == pegasus_hle::resident::Pressure::EmergencyEvict;
+    let tier = ttdb_gameplay_tier(vram_bytes, resident_active, emergency);
+    let prev = TTDB_APPLIED_FIRST.load(Ordering::Relaxed);
+    if !force_write && prev == tier[0] {
+        return;
+    }
+    // SAFETY: Verified contiguous 3x `u32` globals inside mapped `.data` (`0x149C3E1C0/C4/C8`).
+    unsafe {
+        TitleImage::write_volatile::<u32>(base, tier[0]);
+        TitleImage::write_volatile::<u32>(base + 4, tier[1]);
+        TitleImage::write_volatile::<u32>(base + 8, tier[2]);
+    }
+    if prev != tier[0] {
+        TTDB_APPLIED_FIRST.store(tier[0], Ordering::Relaxed);
+        tracing::info!(
+            vram_mb = vram_bytes >> 20,
+            resident = resident_active,
+            high = tier[0],
+            mid = tier[1],
+            low = tier[2],
+            "title_hooks: TTDB per-frame streaming budgets applied"
+        );
+    }
+}
+
+extern "system" fn hook_ttdb_set_mode(mode: u32) {
+    // SAFETY: Matches 1-arg `void ttdb_set_streaming_budget_mode(uint32_t load_mode)` at `0x143BDD9B0`.
+    let orig: extern "system" fn(u32) = unsafe { TTDB_SET_MODE_ORIG.load_fn() };
+    orig(mode);
+    TTDB_MODE.store(mode, Ordering::Release);
+    if mode == 0 {
+        apply_ttdb_gameplay_tier(true);
+    }
+}
+
+/// Re-evaluates the TTDB gameplay budget tier on render frames once the host D3D12
+/// adapter's VRAM size or High-VRAM Resident Mode state becomes known (no-op during loads).
+pub(super) fn refresh_ttdb_budget_on_frame() {
+    if TTDB_LIMITS_ADDR.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if TTDB_MODE.load(Ordering::Acquire) == 0 {
+        apply_ttdb_gameplay_tier(false);
+    }
+}
+
+/// Detours `0x143BDD9B0` to scale gameplay per-frame TTDB texture streaming budgets
+/// by adapter VRAM tier while preserving load-screen `1,048,576` bursts untouched.
+pub fn ttdb_budget(build_hash: &str, img: TitleImage) {
+    if !ttdb_budget_enabled() {
+        return;
+    }
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.ttdb_budget) else {
+        tracing::warn!("title_hooks: no ttdb_budget entry for this build");
+        return;
+    };
+    let limits_addr = img.rva(cfg.limits);
+    TTDB_LIMITS_ADDR.store(limits_addr, Ordering::Release);
+    // SAFETY: Exact 14-byte prologue verified at `0x03BD_D9B0`; gracefully skipped on mismatch.
+    let hook_res = unsafe {
+        img.install_detour(
+            &cfg.set_mode,
+            hook_ttdb_set_mode as *const () as usize,
+            &TTDB_SET_MODE_ORIG,
+        )
+    };
+    match hook_res {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{:#x}", cfg.set_mode.rva),
+            limits = format_args!("{:#x}", cfg.limits),
+            "title_hooks: detoured TTDB streaming budget controller (VRAM-tiered uplift armed)"
+        ),
+        Err(err) => {
+            TTDB_LIMITS_ADDR.store(0, Ordering::Release);
+            tracing::warn!(
+                "title_hooks: ttdb_budget detour skipped due to byte mismatch at title+{:#x}: {err}",
+                cfg.set_mode.rva
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{
+        TTDB_GIB, TTDB_HIGH_VRAM_GAMEPLAY, TTDB_MID_VRAM_GAMEPLAY, TTDB_STOCK_GAMEPLAY,
+        parse_ttdb_budget_env, ttdb_gameplay_tier,
+    };
+
     const RETAIL_BUILD_HASH: &str =
         "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -1311,5 +1463,60 @@ mod tests {
         assert_eq!(cfg.head_a, cfg.capacity + 0x14);
         assert_eq!(cfg.head_b, cfg.capacity + 0x16);
         assert_eq!(cfg.head_b - cfg.head_a, 2);
+    }
+
+    #[test]
+    fn ttdb_budget_tiers_scale_by_vram_and_respect_kill_switch() {
+        // <= 10 GiB (and pre-probe 0) stay stock 128/512/1024 to protect 8-10 GB GPUs.
+        assert_eq!(ttdb_gameplay_tier(0, false, false), TTDB_STOCK_GAMEPLAY);
+        assert_eq!(
+            ttdb_gameplay_tier(8 * TTDB_GIB, false, false),
+            TTDB_STOCK_GAMEPLAY
+        );
+        assert_eq!(
+            ttdb_gameplay_tier(10 * TTDB_GIB, false, false),
+            TTDB_STOCK_GAMEPLAY
+        );
+        // 12-16 GiB scale 3x to 384/1536/3072.
+        assert_eq!(
+            ttdb_gameplay_tier(12 * TTDB_GIB, false, false),
+            TTDB_MID_VRAM_GAMEPLAY
+        );
+        assert_eq!(
+            ttdb_gameplay_tier(16 * TTDB_GIB, false, false),
+            TTDB_MID_VRAM_GAMEPLAY
+        );
+        // >= 20 GiB (24/32 GB) or Resident Mode scale 8x to 1024/4096/8192.
+        assert_eq!(
+            ttdb_gameplay_tier(20 * TTDB_GIB, false, false),
+            TTDB_HIGH_VRAM_GAMEPLAY
+        );
+        assert_eq!(
+            ttdb_gameplay_tier(32 * TTDB_GIB, false, false),
+            TTDB_HIGH_VRAM_GAMEPLAY
+        );
+        assert_eq!(
+            ttdb_gameplay_tier(16 * TTDB_GIB, true, false),
+            TTDB_HIGH_VRAM_GAMEPLAY
+        );
+        // Emergency VRAM pressure yields cleanly back to stock limits.
+        assert_eq!(
+            ttdb_gameplay_tier(32 * TTDB_GIB, true, true),
+            TTDB_STOCK_GAMEPLAY
+        );
+
+        assert!(parse_ttdb_budget_env(None));
+        assert!(parse_ttdb_budget_env(Some("1")));
+        assert!(parse_ttdb_budget_env(Some("on")));
+        assert!(!parse_ttdb_budget_env(Some("0")));
+        assert!(!parse_ttdb_budget_env(Some("off")));
+        assert!(!parse_ttdb_budget_env(Some("FALSE")));
+
+        let spec = pegasus_game::hooks::hooks(RETAIL_BUILD_HASH)
+            .and_then(|h| h.ttdb_budget)
+            .expect("retail build must expose ttdb_budget");
+        assert_eq!(spec.set_mode.rva, 0x03BD_D9B0);
+        assert_eq!(spec.limits, 0x09C3_E1C0);
+        assert_eq!(spec.set_mode.entry.len(), 14);
     }
 }

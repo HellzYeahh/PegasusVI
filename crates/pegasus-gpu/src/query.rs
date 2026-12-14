@@ -346,7 +346,7 @@ impl ListQueries {
         let heap = &self.chunk_of(slot).heap;
         // SAFETY: an open list; our heap and the slot begun on this list.
         unsafe {
-            list.list
+            list.d3d_list()
                 .EndQuery(heap, D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK_SLOTS)
         };
         for query in &mut self.active {
@@ -381,7 +381,7 @@ impl ListQueries {
         // SAFETY: an open list and our heap; this is the only host occlusion
         // query running on the list.
         unsafe {
-            list.list
+            list.d3d_list()
                 .BeginQuery(heap, D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK_SLOTS)
         };
         self.running = Some(slot);
@@ -709,7 +709,7 @@ pub(crate) fn close(host_list: &HostList) {
         // SAFETY: an open host_list; our heap and read-back buffer, and slots
         // begun and ended on this host_list.
         unsafe {
-            host_list.list.ResolveQueryData(
+            host_list.d3d_list().ResolveQueryData(
                 &chunk.heap,
                 D3D12_QUERY_TYPE_OCCLUSION,
                 0,

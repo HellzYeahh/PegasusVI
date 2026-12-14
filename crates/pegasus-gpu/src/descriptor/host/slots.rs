@@ -396,6 +396,21 @@ impl HostHeap {
             .is_some()
     }
 
+    /// Clones the host resource currently kept alive in title slot `slot`, if any.
+    pub(crate) fn kept_clone(&self, slot: u32) -> Option<ID3D12Resource> {
+        let cell = self.kept.get(slot as usize)?;
+        cell.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Total descriptor count of this host descriptor heap (`1_000_000` or `2_097_152`).
+    #[inline]
+    pub(crate) fn heap_capacity(&self) -> u32 {
+        // SAFETY: a live descriptor heap owned by `HostHeap`.
+        unsafe { self.heap.GetDesc().NumDescriptors }
+    }
+
     /// Makes slot `slot` (a dynamic one) a raw shader view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it give zeros instead of whatever the host

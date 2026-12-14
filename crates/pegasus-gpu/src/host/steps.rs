@@ -393,6 +393,8 @@ impl HostList {
                 bump(&PREPARING[1], bytes as u64);
             }
         }
+        // Single boundary WC flush covering any ReBAR `GPU_UPLOAD` writes performed in this batch.
+        crate::bar_memory::flush_wc();
         (true, has_gpu_work)
     }
 

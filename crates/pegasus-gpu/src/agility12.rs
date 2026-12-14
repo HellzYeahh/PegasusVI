@@ -19,16 +19,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BOX, D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE,
+    D3D_SHADER_MODEL, D3D12_BARRIER_GROUP, D3D12_BOX, D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE,
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_FEATURE, D3D12_FENCE_FLAGS, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_TYPE,
-    D3D12_RESOLVE_MODE, D3D12_TILE_COPY_FLAGS, D3D12_TILE_REGION_SIZE,
-    D3D12_TILED_RESOURCE_COORDINATE, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList10_Vtbl, ID3D12Resource,
+    D3D12_FEATURE, D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS4,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAGS,
+    D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_FLAGS, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_QUERY_TYPE, D3D12_RESOLVE_MODE, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_STATES,
+    D3D12_TILE_COPY_FLAGS, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, ID3D12Device,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList10_Vtbl, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, IUnknown_Vtbl, Interface};
 
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT = 54` (Agility 1.616+ / 1.621.0).
+const D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
 /// `D3D12_FEATURE_FENCE_BARRIERS = 59` (Agility 1.620.2).
 const D3D12_FEATURE_FENCE_BARRIERS: D3D12_FEATURE = D3D12_FEATURE(59);
 /// `D3D12_FEATURE_ASYNC_COMMANDS = 63` (Agility 1.620.2).
@@ -39,6 +46,14 @@ const D3D12_FEATURE_D3D12_OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 const D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS: D3D12_FEATURE = D3D12_FEATURE(72);
 /// `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL = 81` (Agility 1.621.0).
 const D3D12_FEATURE_UAV_OF_DEPTH_STENCIL: D3D12_FEATURE = D3D12_FEATURE(81);
+
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT = 0x400`.
+pub(crate) const D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS =
+    D3D12_RESOURCE_FLAGS(0x400);
+/// `D3D12_TIGHT_ALIGNMENT_TIER_1 = 1` (tight placed alignment for buffers).
+pub(crate) const D3D12_TIGHT_ALIGNMENT_TIER_1: u32 = 1;
+/// `D3D_SHADER_MODEL_6_10 = 0x6A` (scaffolds SM 6.10 `TriangleObjectPositions()`).
+pub(crate) const D3D_SHADER_MODEL_6_10: u32 = 0x6A;
 
 /// `D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS = 0x8` (Tier 1 within-queue command-list fence barriers).
 pub(crate) const D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS: D3D12_FENCE_FLAGS =
@@ -88,6 +103,12 @@ struct D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS {
     max_groupshared_cs: u32,
     max_groupshared_as: u32,
     max_groupshared_ms: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct D3D12_FEATURE_DATA_TIGHT_ALIGNMENT {
+    support_tier: u32,
 }
 
 #[repr(C)]
@@ -296,8 +317,11 @@ pub(crate) struct Caps {
     pub(crate) max_groupshared_cs: u32,
     pub(crate) max_groupshared_as: u32,
     pub(crate) max_groupshared_ms: u32,
+    pub(crate) native_16bit_ops: bool,
     pub(crate) uav_of_depth_stencil: bool,
     pub(crate) d32s8_interleaved: bool,
+    pub(crate) tight_alignment_tier: u32,
+    pub(crate) max_shader_model: u32,
 }
 
 static CAPS: OnceLock<Caps> = OnceLock::new();
@@ -402,6 +426,55 @@ pub(crate) fn init(device: &ID3D12Device) -> Caps {
             caps.d32s8_interleaved = uod.d32s8_interleaved != 0;
         }
 
+        let mut ta = D3D12_FEATURE_DATA_TIGHT_ALIGNMENT::default();
+        // SAFETY: valid D3D12 device and output struct matching D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT (54).
+        if unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT,
+                    (&raw mut ta).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_TIGHT_ALIGNMENT>() as u32,
+                )
+                .is_ok()
+        } {
+            caps.tight_alignment_tier = ta.support_tier;
+        }
+
+        let mut opt4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: valid D3D12 device and output struct matching D3D12_FEATURE_D3D12_OPTIONS4.
+        if unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut opt4).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS4>() as u32,
+                )
+                .is_ok()
+        } {
+            caps.native_16bit_ops = opt4.Native16BitShaderOpsSupported.as_bool();
+        }
+
+        // Probe highest supported Shader Model down from SM 6.10 (0x6A) to scaffold
+        // future DXR `TriangleObjectPositions()` acceleration on Driver 622+ / RDNA 4.
+        for candidate in [0x6Ai32, 0x69, 0x68, 0x67, 0x66, 0x65, 0x60] {
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                HighestShaderModel: D3D_SHADER_MODEL(candidate),
+            };
+            // SAFETY: valid D3D12 device and `D3D12_FEATURE_DATA_SHADER_MODEL` struct.
+            if unsafe {
+                device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut sm).cast(),
+                        std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32,
+                    )
+                    .is_ok()
+            } {
+                caps.max_shader_model = sm.HighestShaderModel.0.max(0) as u32;
+                break;
+            }
+        }
+
         tracing::info!(
             fb_direct = caps.fence_barriers_direct,
             fb_compute = caps.fence_barriers_compute,
@@ -413,8 +486,19 @@ pub(crate) fn init(device: &ID3D12Device) -> Caps {
             max_1d_dispatch = caps.max_1d_dispatch_size,
             max_1d_mesh = caps.max_1d_dispatch_mesh_size,
             max_gs_cs = caps.max_groupshared_cs,
+            native_16bit = caps.native_16bit_ops,
+            var_lds_cs_ready = supports_var_lds_cs(
+                caps.max_groupshared_cs,
+                caps.native_16bit_ops,
+                caps.max_shader_model,
+            ),
             uav_depth = caps.uav_of_depth_stencil,
             d32s8_interleaved = caps.d32s8_interleaved,
+            tight_alignment_tier = caps.tight_alignment_tier,
+            tight_alignment_enabled = caps.tight_alignment_tier >= D3D12_TIGHT_ALIGNMENT_TIER_1
+                && crate::perf_flags::opt_tight_alignment(),
+            max_sm = format_args!("{:#x}", caps.max_shader_model),
+            sm_6_10_tri_pos = caps.max_shader_model >= D3D_SHADER_MODEL_6_10,
             cl12_enabled = crate::perf_flags::opt_cl12_async(),
             wide_1d_enabled = crate::perf_flags::opt_wide_dispatch_1d(),
             uav_depth_enabled = caps.uav_of_depth_stencil && crate::perf_flags::opt_uav_depth(),
@@ -439,6 +523,81 @@ pub(crate) fn cl12_async_enabled() -> bool {
 #[inline]
 pub(crate) fn uav_of_depth_stencil_enabled() -> bool {
     caps().uav_of_depth_stencil && crate::perf_flags::opt_uav_depth()
+}
+
+/// True when Agility `1.621` `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT >= TIER_1` and
+/// `PEGASUS_TIGHT_ALIGNMENT` is active (auto-falls back to 64 KiB on unsupported GPUs/drivers).
+#[inline]
+pub(crate) fn tight_alignment_enabled() -> bool {
+    caps().tight_alignment_tier >= D3D12_TIGHT_ALIGNMENT_TIER_1
+        && crate::perf_flags::opt_tight_alignment()
+}
+
+/// Highest D3D12 Shader Model reported by the driver (e.g. `0x69` for SM 6.9, `0x6A` for SM 6.10).
+#[inline]
+pub(crate) fn max_shader_model() -> u32 {
+    caps().max_shader_model
+}
+
+/// True when the active driver advertises Shader Model 6.10 (`0x6A`), unlocking hardware
+/// `TriangleObjectPositions()` intrinsics without maintaining a separate positions pool.
+#[inline]
+pub(crate) fn supports_sm_6_10_triangle_positions() -> bool {
+    max_shader_model() >= D3D_SHADER_MODEL_6_10
+}
+
+/// Pure predicate for `VariableGroupSharedLimits` (`>= 64 KiB` CS LDS) + native SM 6.6 FP16.
+#[inline]
+pub(crate) fn supports_var_lds_cs(
+    max_groupshared_cs: u32,
+    native_16bit_ops: bool,
+    max_shader_model: u32,
+) -> bool {
+    max_groupshared_cs >= 65_536 && native_16bit_ops && max_shader_model >= 0x66
+}
+
+/// True when the host GPU supports `>= 64 KiB` compute groupshared memory (`VariableGroupSharedLimits`),
+/// native 16-bit shader ops (`float16_t`), SM 6.6+, and `PEGASUS_OPT_VAR_LDS_GI` is enabled.
+#[inline]
+pub(crate) fn var_lds_cs_on() -> bool {
+    let c = caps();
+    supports_var_lds_cs(c.max_groupshared_cs, c.native_16bit_ops, c.max_shader_model)
+        && crate::perf_flags::opt_var_lds_gi()
+}
+
+/// True when the host GPU supports native SM 6.6 16-bit shader operations (`float16_t`).
+#[inline]
+pub(crate) fn native_f16_cs_on() -> bool {
+    let c = caps();
+    c.native_16bit_ops && c.max_shader_model >= 0x66
+}
+
+/// Returns true iff a buffer with `flags` and `initial_state` is eligible for
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+///
+/// Restricted strictly to non-UAV, non-RTAS, non-cross-adapter SRV/CBV/VB/IB/Upload/ReadBack
+/// buffers so D3D12 debug validation stays clean across NVIDIA, AMD, and Intel drivers.
+#[inline]
+pub(crate) fn buffer_eligible_for_tight_alignment(
+    flags: D3D12_RESOURCE_FLAGS,
+    initial_state: D3D12_RESOURCE_STATES,
+) -> bool {
+    (flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+        && (flags.0 & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0) == 0
+        && (flags.0 & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0) == 0
+        && (initial_state.0 & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0) == 0
+}
+
+/// Adds `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` strictly to non-RT/DS buffer/staging heaps.
+///
+/// Never applies `CREATE_NOT_ZEROED` when `allow_rt_ds` is true (`D3D12_DEBUG` `#1422`).
+#[inline]
+pub(crate) fn heap_flags_not_zeroed(base: D3D12_HEAP_FLAGS, allow_rt_ds: bool) -> D3D12_HEAP_FLAGS {
+    if allow_rt_ds {
+        D3D12_HEAP_FLAGS(base.0 & !D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0)
+    } else {
+        base | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    }
 }
 
 #[inline]
@@ -860,5 +1019,77 @@ mod tests {
                 - size_of::<ID3D12GraphicsCommandList11_Vtbl>(),
             10 * ptr
         );
+        assert_eq!(size_of::<D3D12_FEATURE_DATA_TIGHT_ALIGNMENT>(), 4);
+    }
+
+    #[test]
+    fn tight_alignment_filter_excludes_uav_rtas_and_cross_adapter() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        };
+        assert!(buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        ));
+        assert!(buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST
+        ));
+        assert!(buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON
+        ));
+        // UAV buffers must stay on 64 KiB placement.
+        assert!(!buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON
+        ));
+        // RTAS buffers (either via flag or initial state) must stay on 64 KiB placement.
+        assert!(!buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_RESOURCE_STATE_COMMON
+        ));
+        assert!(!buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+        ));
+        // Cross-adapter buffers cannot combine with tight alignment.
+        assert!(!buffer_eligible_for_tight_alignment(
+            D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+            D3D12_RESOURCE_STATE_COMMON
+        ));
+    }
+
+    #[test]
+    fn create_not_zeroed_never_applies_to_rt_ds_targets() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE,
+        };
+        let buf_flags = heap_flags_not_zeroed(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, false);
+        assert_ne!(buf_flags.0 & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0, 0);
+
+        let rt_flags = heap_flags_not_zeroed(D3D12_HEAP_FLAG_NONE, true);
+        assert_eq!(rt_flags.0 & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0, 0);
+
+        // Even if the caller passed CREATE_NOT_ZEROED, RT/DS must strip it.
+        let stripped = heap_flags_not_zeroed(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, true);
+        assert_eq!(stripped.0 & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0, 0);
+    }
+
+    #[test]
+    fn variable_lds_gate_requires_64kib_native_f16_and_sm66() {
+        // RTX 5090 / Agility 1.621 (`93,184 B` CS LDS, native FP16, SM 6.9) -> enabled.
+        assert!(supports_var_lds_cs(93_184, true, 0x69));
+        // Exact 64 KiB boundary + SM 6.6 -> enabled.
+        assert!(supports_var_lds_cs(65_536, true, 0x66));
+        // Legacy 32 KiB CS LDS -> automatic fallback.
+        assert!(!supports_var_lds_cs(32_768, true, 0x69));
+        assert!(!supports_var_lds_cs(0, true, 0x69));
+        // Missing native 16-bit shader ops -> automatic fallback.
+        assert!(!supports_var_lds_cs(93_184, false, 0x69));
+        // Pre-SM 6.6 driver -> automatic fallback.
+        assert!(!supports_var_lds_cs(93_184, true, 0x65));
     }
 }

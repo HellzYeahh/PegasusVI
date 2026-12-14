@@ -269,10 +269,10 @@ struct Grid {
 
 /// The parts of a card copy ([`cards`]) beyond the buffer shaders bind.
 struct Card {
-    /// The twin in the PC's memory that `data` points into. Title memory
-    /// is copied here as for any copy, and what changes here is sent to the
-    /// card before the next submission.
-    cpu_side: ID3D12Resource,
+    /// Demand-allocated twin in PC L0 `SHARED` memory: left unallocated until CPU refresh or
+    /// merge actually touches the copy, eliminating upfront `SHARED` pinning for VRAM-resident
+    /// buffers that never require CPU staging.
+    cpu_side: OnceLock<(ID3D12Resource, usize)>,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -287,6 +287,61 @@ struct Card {
     noted: Mutex<Vec<(usize, usize, u64)>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+impl Card {
+    /// Constructs a VRAM card side with no upfront L0 `SHARED` mirror; `cpu_side` is allocated
+    /// on demand only if CPU refresh/merge requires it.
+    pub(super) fn new_lazy(size: u64) -> Self {
+        Self {
+            cpu_side: OnceLock::new(),
+            before: Mutex::new(None),
+            dirty: Mutex::new(Vec::new()),
+            noted: Mutex::new(Vec::new()),
+            size,
+        }
+    }
+
+    /// Returns the demand-allocated L0 `SHARED` resource and CPU pointer, allocating it lazily
+    /// on first call.
+    pub(super) fn ensure_cpu_side(
+        &self,
+        start: u64,
+        len: u64,
+    ) -> Option<(&ID3D12Resource, *mut u8)> {
+        if let Some((res, ptr)) = self.cpu_side.get() {
+            return Some((res, *ptr as *mut u8));
+        }
+        let (in_pc, ptr) =
+            crate::host::host()?.shared_buffer(crate::hostmem::HostPool::Copies, self.size)?;
+        crate::host::name(&in_pc, || {
+            format!("title buffer {start:#x}+{len:#x} cpu_side (on-demand)")
+        });
+        let _ = self.cpu_side.set((in_pc, ptr as usize));
+        self.cpu_side.get().map(|(res, p)| (res, *p as *mut u8))
+    }
+
+    /// Returns the CPU-side resource if it has already been allocated on demand.
+    #[inline]
+    pub(super) fn existing_cpu_side(&self) -> Option<&ID3D12Resource> {
+        self.cpu_side.get().map(|(res, _)| res)
+    }
+}
+
+impl Shadow {
+    /// Returns the mapped CPU pointer for writes/merges. Non-card copies (and unit tests that
+    /// supply a direct `data` slice) return `self.data`; lazy `Card` copies allocate `cpu_side`
+    /// on first demand.
+    #[inline]
+    pub(super) fn cpu_data_ptr(&self) -> Option<*mut u8> {
+        if !self.data.is_null() {
+            return Some(self.data);
+        }
+        self.card
+            .as_ref()
+            .and_then(|c| c.ensure_cpu_side(self.start, self.len))
+            .map(|(_, ptr)| ptr)
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping

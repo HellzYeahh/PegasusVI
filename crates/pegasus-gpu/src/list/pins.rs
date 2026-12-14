@@ -211,7 +211,7 @@ mod adapter {
     }
 
     pub(super) fn host_id(host: &HostList) -> usize {
-        host.list.as_raw() as usize
+        host.raw_d3d_list().as_raw() as usize
     }
 
     pub(super) fn wait(

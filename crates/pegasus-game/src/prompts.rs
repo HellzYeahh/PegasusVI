@@ -24,10 +24,78 @@ use pegasus_formats::gfx::{
 
 #[cfg(windows)]
 pub mod hook;
+#[cfg(windows)]
+pub(crate) mod live;
 mod playstation;
 #[cfg(windows)]
 #[path = "prompts/font.rs"]
 mod sys_font;
+
+/// Active gameplay or UI input context used for live context-aware PC key-cap prompts.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PromptContext {
+    /// On-foot exploration and combat.
+    #[default]
+    OnFoot = 0,
+    /// Pause, frontend, shop, dialogue, and world map screens.
+    Menu = 1,
+    /// `Tab` radial weapon and item wheel (`HUD_QUICK_SELECT`).
+    Wheel = 2,
+    /// Unarmed `RMB` (`LT`) lock-on interaction prompts.
+    LockOn = 3,
+    /// Ground or water vehicle driver seat.
+    Vehicle = 4,
+    /// Aircraft pilot seat.
+    Aircraft = 5,
+}
+
+impl PromptContext {
+    /// Total number of distinct prompt contexts.
+    pub const COUNT: usize = 6;
+
+    /// All prompt contexts in discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::OnFoot,
+        Self::Menu,
+        Self::Wheel,
+        Self::LockOn,
+        Self::Vehicle,
+        Self::Aircraft,
+    ];
+
+    /// Converts a raw atomic discriminant back to a [`PromptContext`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Menu,
+            2 => Self::Wheel,
+            3 => Self::LockOn,
+            4 => Self::Vehicle,
+            5 => Self::Aircraft,
+            _ => Self::OnFoot,
+        }
+    }
+
+    /// Short diagnostic name for logs and tests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnFoot => "on_foot",
+            Self::Menu => "menu",
+            Self::Wheel => "wheel",
+            Self::LockOn => "lock_on",
+            Self::Vehicle => "vehicle",
+            Self::Aircraft => "aircraft",
+        }
+    }
+
+    /// Array index (`0..COUNT`).
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +179,54 @@ pub struct PointerOffset(pub u32);
 #[derive(Debug, Clone, Copy)]
 pub struct CodeOffset(pub u32);
 
+/// Verified Scaleform GFx 4 offsets required for live, zero-restart icon hot-swapping.
+///
+/// Every hook site is byte-verified against its expected prologue or call target before
+/// patching; if any site disagrees on an unknown title build, live hot-swapping refuses
+/// cleanly and the boot-time [`HookOffsets`] movie redirect remains active.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveHookOffsets {
+    /// `call` instruction inside `GFx_DefineShapeLoader` that registers a `ConstShapeCharacterDef`
+    /// into `MovieDataDef::LoadTaskData`.
+    pub define_shape_register_call: CodeOffset,
+    /// Callee of [`Self::define_shape_register_call`].
+    pub define_shape_register_callee: CodeOffset,
+    /// `Render::TreeShape::NodeData::updateCache` entry.
+    pub tree_shape_update_cache: CodeOffset,
+    /// `Render::TreeCacheShape::UpdateChildSubtree` entry.
+    pub tree_cache_shape_update_subtree: CodeOffset,
+    /// `Render::TreeCacheShape::~TreeCacheShape` (scalar deleting dtor) entry.
+    pub tree_cache_shape_dtor: CodeOffset,
+    /// `Render::TreeCacheShapeLayer` sort-key builder (`BuildShapeSortKey`) entry.
+    pub build_shape_sort_key: CodeOffset,
+    /// `Render::TreeCacheShapeLayer` mesh-key creator (`CreateMeshKey`) entry.
+    pub create_mesh_key: CodeOffset,
+    /// `Render::Renderer2DImpl::Display` entry.
+    pub renderer2d_display: CodeOffset,
+    /// Global `Memory::pGlobalHeap` pointer slot.
+    pub global_heap_ptr: PointerOffset,
+    /// `GFx::ShapeDataDefs` vtable address in `.rdata`.
+    pub shape_data_defs_vtable: PointerOffset,
+    /// `Render::ShapeMeshProvider::ShapeMeshProvider` constructor.
+    pub shape_mesh_provider_ctor: CodeOffset,
+    /// `RefCountImpl::AddRef` helper.
+    pub refcount_add_ref: CodeOffset,
+    /// `RefCountImpl::Release` helper.
+    pub refcount_release: CodeOffset,
+    /// `Render::TreeCacheShape::TreeCacheShape` constructor.
+    pub tree_cache_shape_ctor: CodeOffset,
+    /// `Render::Context::Entry::GetReadOnlyData` helper.
+    pub tree_node_get_data: CodeOffset,
+    /// `Render::StateBag::GetState` helper.
+    pub state_bag_get_state: CodeOffset,
+    /// `Render::TreeCacheRoot::AddToUpdate` helper.
+    pub tree_cache_root_add_to_update: CodeOffset,
+    /// `Render::TreeCacheRoot` pending update-list drain phase 1.
+    pub tree_cache_root_flush_updates: CodeOffset,
+    /// `Render::TreeCacheRoot::UpdateTreeData` phase 2.
+    pub tree_cache_root_update_tree_data: CodeOffset,
+}
+
 /// Where a build keeps what the hook needs.
 #[derive(Debug, Clone, Copy)]
 pub struct HookOffsets {
@@ -119,6 +235,8 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    /// Optional Scaleform GFx 4 render-tree offsets for live zero-restart prompt swapping.
+    pub live: Option<LiveHookOffsets>,
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
@@ -269,6 +387,11 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x67 => "N7",
         0x68 => "N8",
         0x69 => "N9",
+        0x6A => "N*",
+        0x6B => "N+",
+        0x6D => "N-",
+        0x6E => "N.",
+        0x6F => "N/",
         0xBA => ";",
         0xBB => "=",
         0xBC => ",",
@@ -311,20 +434,31 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys mouse & keyboard binds to each control (`controls.ini`), updated live
-/// whenever bindings or profiles change in `F1 -> Controls`.
-static BOUND_KEYS: Mutex<Option<Vec<(PadControl, Vec<u8>)>>> = Mutex::new(None);
+/// Context-specific bound keys (`OnFoot`, `Menu`, `Wheel`, `LockOn`, `Vehicle`, `Aircraft`),
+/// updated live whenever bindings, profiles, or driving options change in `F1 -> Controls`.
+type BoundKeyTable = Vec<(PadControl, Vec<u8>)>;
+static BOUND_KEYS: Mutex<Option<[BoundKeyTable; PromptContext::COUNT]>> = Mutex::new(None);
 static BOUND_KEYS_REV: AtomicU64 = AtomicU64::new(0);
 
-/// Sets or updates the bound keys shown on key-cap prompts. May be called
-/// before the hook is placed and again whenever `controls.ini` is edited live.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+/// Sets or updates the bound keys shown on key-cap prompts across all contexts.
+/// May be called before the hook is placed and again whenever `controls.ini` is edited live.
+pub fn use_bound_keys(keys: BoundKeyTable) -> bool {
+    let tables = std::array::from_fn(|_| keys.clone());
+    use_context_bound_keys(tables)
+}
+
+/// Sets or updates all six context-specific PC key-cap binding tables atomically.
+/// Returns `true` if any context table changed and notifies the live prompt hook.
+pub fn use_context_bound_keys(tables: [BoundKeyTable; PromptContext::COUNT]) -> bool {
     let mut guard = BOUND_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref() == Some(&keys) {
+    if guard.as_ref() == Some(&tables) {
         return false;
     }
-    *guard = Some(keys);
+    *guard = Some(tables);
     BOUND_KEYS_REV.fetch_add(1, Ordering::Release);
+    drop(guard);
+    #[cfg(windows)]
+    hook::notify_live_state_changed();
     true
 }
 
@@ -346,9 +480,36 @@ pub(crate) fn is_icon_movie(movie: &[u8]) -> bool {
     read_icons(movie).is_ok()
 }
 
+/// Returns the set of shape character IDs belonging to recognised icons in `movie`.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows live hook tracks icon shape ids")
+)]
+pub(crate) fn icon_shape_ids(movie: &[u8]) -> Option<HashSet<u16>> {
+    let Icons { icons, .. } = read_icons(movie).ok()?;
+    Some(
+        icons
+            .into_iter()
+            .flat_map(|(_, shapes)| shapes.into_iter())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
+    input_labels_for_context(PromptContext::OnFoot, controls)
+}
+
+#[cfg(test)]
+pub(crate) fn input_labels_for_context(
+    ctx: PromptContext,
+    controls: &[PadControl],
+) -> Option<Vec<&'static str>> {
     let guard = BOUND_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    labels_for(guard.as_deref(), controls)
+    labels_for(
+        guard.as_ref().map(|all| all[ctx.index()].as_slice()),
+        controls,
+    )
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -636,23 +797,43 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// Builds the redrawn `DefineShape3` bodies for every recognised icon in `movie`
+/// using the bindings of `ctx`.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
-pub(crate) fn key_caps(
+pub(crate) fn key_cap_shapes_for_context(
     movie: &[u8],
+    ctx: PromptContext,
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
+) -> Result<Vec<ShapeBody>, Refusal> {
+    let bound = BOUND_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|all| all[ctx.index()].clone());
+    key_cap_shapes_with_bound(movie, bound.as_deref(), glyph)
+}
+
+/// Builds the redrawn `DefineShape3` bodies for every recognised icon in `movie`
+/// using an explicit optional binding table (`None` = stand-in pad defaults).
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+fn key_cap_shapes_with_bound(
+    movie: &[u8],
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<ShapeBody>, Refusal> {
+    let Icons { icons, .. } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| labels_for(bound, controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -669,7 +850,7 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(|c| labels_for(bound, c)) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -687,9 +868,37 @@ pub(crate) fn key_caps(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
+    Ok(bodies)
+}
+
+/// `movie` with each known icon drawn as a key cap for `ctx`, labelled with `glyph`'s outlines.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn key_caps_for_context(
+    movie: &[u8],
+    ctx: PromptContext,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let bodies = key_cap_shapes_for_context(movie, ctx, glyph)?;
+    let Icons { movie, .. } = read_icons(movie)?;
     movie
         .replace_shapes(&bodies)
         .ok_or(Refusal::UnreadableStructure)
+}
+
+/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
+/// outlines.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    key_caps_for_context(movie, PromptContext::OnFoot, glyph)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1290,14 +1499,100 @@ mod tests {
                 "icon {icon_id} produced empty label"
             );
         }
-        // Every numpad and punctuation VK has a label so rebinds never leak Xbox icons.
+        // Every numpad (including operators) and punctuation VK has a label so rebinds never leak Xbox icons.
         for vk in [
-            0x60, 0x69, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
+            0x60, 0x69, 0x6A, 0x6B, 0x6D, 0x6E, 0x6F, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0,
+            0xDB, 0xDC, 0xDD, 0xDE,
         ] {
             assert!(key_label(vk).is_some(), "missing label for VK {vk:#x}");
         }
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+    }
+
+    #[test]
+    fn pc_native_prompt_table_shows_m_for_map_enter_for_confirm_and_backspace_for_back() {
+        use super::labels_for;
+        use pegasus_core::pad::{VK_MOUSE_DOWN, VK_MOUSE_LEFT, VK_MOUSE_RIGHT, VK_MOUSE_UP};
+        let pc_native = vec![
+            (PadControl::Menu, vec![0x1B, b'P']),
+            (PadControl::View, vec![b'M']),
+            (PadControl::A, vec![VK_RETURN, 0x10]),
+            (PadControl::B, vec![VK_BACK, b'R']),
+            (PadControl::X, vec![0x20]),
+            (PadControl::Y, vec![b'F']),
+            (PadControl::Up, vec![0x26]),
+            (PadControl::Down, vec![0x28]),
+            (PadControl::Left, vec![0x25]),
+            (PadControl::Right, vec![b'E', 0x27]),
+            (PadControl::LeftShoulder, vec![0x09, 0x05]),
+            (PadControl::RightShoulder, vec![b'Q', 0x06]),
+            (PadControl::LeftStick, vec![0x11]),
+            (PadControl::RightStick, vec![b'C']),
+            (PadControl::LeftTrigger, vec![0x02, b'Z']),
+            (PadControl::RightTrigger, vec![0x01, b'X']),
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickRight, vec![b'D']),
+            (PadControl::RightStickUp, vec![VK_MOUSE_UP]),
+            (PadControl::RightStickDown, vec![VK_MOUSE_DOWN]),
+            (PadControl::RightStickLeft, vec![VK_MOUSE_LEFT]),
+            (PadControl::RightStickRight, vec![VK_MOUSE_RIGHT]),
+        ];
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::View]),
+            Some(vec!["M"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::Menu]),
+            Some(vec!["Esc"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::A]),
+            Some(vec!["\u{21B5}"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::B]),
+            Some(vec!["\u{232B}"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::X]),
+            Some(vec!["Space"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::Y]),
+            Some(vec!["F"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::LeftShoulder]),
+            Some(vec!["Tab"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::RightShoulder]),
+            Some(vec!["Q"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::LeftStick]),
+            Some(vec!["Ctrl"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::RightStick]),
+            Some(vec!["C"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::LeftTrigger]),
+            Some(vec!["RMB"])
+        );
+        assert_eq!(
+            labels_for(Some(&pc_native), &[PadControl::RightTrigger]),
+            Some(vec!["LMB"])
+        );
+        for &(icon_id, icon_controls) in ICONS {
+            let labels = labels_for(Some(&pc_native), icon_controls)
+                .unwrap_or_else(|| panic!("icon {icon_id} missing PC Native label"));
+            assert!(!labels.is_empty() && labels.iter().all(|l| !l.is_empty()));
+        }
     }
 
     fn line(x: i32, y: i32) -> Edge {
@@ -1375,5 +1670,81 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn context_bound_keys_produce_distinct_glyphs_for_on_foot_menu_and_wheel() {
+        use super::{PromptContext, VK_TAB, key_cap_shapes_with_bound};
+        use PadControl as C;
+
+        let movie = icon_movie(&known_icons());
+        let mut tables: [Vec<(PadControl, Vec<u8>)>; PromptContext::COUNT] =
+            std::array::from_fn(|_| {
+                vec![
+                    (C::LeftShoulder, vec![VK_TAB]),
+                    (C::RightShoulder, vec![b'Q']),
+                    (C::A, vec![0x10]),
+                    (C::B, vec![b'R']),
+                ]
+            });
+        tables[PromptContext::Menu.index()] = vec![
+            (C::LeftShoulder, vec![b'Q']),
+            (C::RightShoulder, vec![b'E']),
+            (C::A, vec![VK_RETURN]),
+            (C::B, vec![0x1B]),
+        ];
+        tables[PromptContext::Wheel.index()] = vec![
+            (C::LeftShoulder, vec![VK_TAB]),
+            (C::RightShoulder, vec![b'R']),
+            (C::Left, vec![b'Q']),
+            (C::Right, vec![b'E']),
+            (C::A, vec![0x01]),
+        ];
+
+        // Give every character a distinct outline width so shapes differ visibly across labels.
+        let distinct_glyph = |ch: char| {
+            let w = 0.25 + (f64::from(u32::from(ch) % 17) * 0.03);
+            Some(Glyph {
+                contours: vec![Contour {
+                    start: [0.0, 0.0],
+                    edges: [[0.0, 0.5], [w, 0.5], [w, 0.0], [0.0, 0.0]]
+                        .map(Edge::Line)
+                        .to_vec(),
+                }],
+                advance_ems: w + 0.05,
+            })
+        };
+
+        let on_foot = key_cap_shapes_with_bound(
+            &movie,
+            Some(&tables[PromptContext::OnFoot.index()]),
+            &distinct_glyph,
+        )
+        .unwrap();
+        let menu = key_cap_shapes_with_bound(
+            &movie,
+            Some(&tables[PromptContext::Menu.index()]),
+            &distinct_glyph,
+        )
+        .unwrap();
+        let wheel = key_cap_shapes_with_bound(
+            &movie,
+            Some(&tables[PromptContext::Wheel.index()]),
+            &distinct_glyph,
+        )
+        .unwrap();
+
+        // Icon 36 is RightShoulder (front label shape = 3601): OnFoot=Q, Menu=E, Wheel=R.
+        let find = |bodies: &[pegasus_formats::gfx::ShapeBody], id: u16| {
+            bodies.iter().find(|b| b.id() == id).unwrap().clone()
+        };
+        let rb_foot = find(&on_foot, 3601);
+        let rb_menu = find(&menu, 3601);
+        let rb_wheel = find(&wheel, 3601);
+        assert_ne!(rb_foot, rb_menu);
+        assert_ne!(rb_foot, rb_wheel);
+        assert_ne!(rb_menu, rb_wheel);
+        // Every redrawn shape decodes cleanly into SolidShapeParts for native Scaleform upload.
+        assert!(rb_wheel.solid_parts().is_some());
     }
 }

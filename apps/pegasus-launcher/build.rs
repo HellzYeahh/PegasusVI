@@ -1,5 +1,5 @@
 //! Build script for `pegasus-launcher`:
-//! Embeds `assets/pegasus.ico` (when present), Windows `VERSIONINFO` (`2.5.0.0`),
+//! Embeds `assets/pegasus.ico` (when present), Windows `VERSIONINFO` (`2.6.1.0`),
 //! and a PerMonitorV2 DPI + Windows 10/11 compatibility manifest on MSVC targets.
 
 use std::path::{Path, PathBuf};
@@ -9,7 +9,6 @@ use std::{env, fs};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PEGASUS_ICON_PATH");
-    emit_git_sha();
 
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
@@ -19,37 +18,6 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo provides OUT_DIR"));
     compile_windows_resources(&out_dir);
-}
-
-fn emit_git_sha() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let head = repo.join(".git").join("HEAD");
-    if head.exists() {
-        println!("cargo:rerun-if-changed={}", head.display());
-        if let Ok(head_text) = fs::read_to_string(&head)
-            && let Some(rel) = head_text.trim().strip_prefix("ref: ")
-        {
-            let ref_path = repo.join(".git").join(rel.trim());
-            if ref_path.exists() {
-                println!("cargo:rerun-if-changed={}", ref_path.display());
-            }
-        }
-    }
-    let sha = Command::new("git")
-        .args([
-            "-C",
-            &repo.to_string_lossy(),
-            "rev-parse",
-            "--short",
-            "HEAD",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "dev".to_owned());
-    println!("cargo:rustc-env=PEGASUS_GIT_SHA={sha}");
 }
 
 fn locate_icon_asset() -> Option<PathBuf> {
@@ -130,7 +98,7 @@ fn locate_resource_compiler() -> Option<PathBuf> {
 fn manifest_xml() -> &'static str {
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.5.0.0" processorArchitecture="*" name="PegasusVI.Launcher" type="win32"/>
+  <assemblyIdentity version="2.6.1.0" processorArchitecture="*" name="PegasusVI.Launcher" type="win32"/>
   <description>PegasusVI Native Launcher</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -163,8 +131,8 @@ fn render_rc_script(icon_path: Option<&Path>, manifest_path: &Path) -> String {
     script.push_str(&format!("1 24 \"{manifest_escaped}\"\n\n"));
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,5,0,0
-PRODUCTVERSION 2,5,0,0
+FILEVERSION 2,6,1,0
+PRODUCTVERSION 2,6,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -176,12 +144,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI Launcher v2.5.0"
-            VALUE "FileVersion", "2.5.0.0"
+            VALUE "FileDescription", "PegasusVI Launcher v2.6.1"
+            VALUE "FileVersion", "2.6.1.0"
             VALUE "InternalName", "PegasusVI Launcher"
             VALUE "OriginalFilename", "pegasus-launcher.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.5.0.0"
+            VALUE "ProductVersion", "2.6.1.0"
         END
     END
     BLOCK "VarFileInfo"

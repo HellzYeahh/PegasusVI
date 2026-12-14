@@ -30,7 +30,14 @@ const RT_COUNT_STEMS: [&str; 6] = [
     "8e5d070d8d4793ea.compute",
 ];
 
-const VARIANT_SUBDIRS: [&str; 8] = [
+/// GI compute shaders that also emit an Agility `1.621` `VariableGroupSharedLimits`
+/// (`var-lds/`, `PEGASUS_VAR_LDS_91K=1`, `-enable-16bit-types`) dual-heap variant.
+const VAR_LDS_STEMS: &[&str] = &["34fb51b8a0312e82.compute"];
+
+/// Shaders that require `-enable-16bit-types` (SM 6.6 `float16_t` / `uint16_t`).
+const FP16_STEMS: &[&str] = &[];
+
+const VARIANT_SUBDIRS: [&str; 10] = [
     "",
     HEAP_2M_SUBDIR,
     "nvidia-od",
@@ -39,6 +46,8 @@ const VARIANT_SUBDIRS: [&str; 8] = [
     "full-rt/heap-2097152",
     "counts",
     "counts/heap-2097152",
+    "var-lds",
+    "var-lds/heap-2097152",
 ];
 
 fn main() {
@@ -145,8 +154,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,5,0,0
-PRODUCTVERSION 2,5,0,0
+FILEVERSION 2,6,1,0
+PRODUCTVERSION 2,6,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -158,12 +167,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v2.5.0"
-            VALUE "FileVersion", "2.5.0.0"
+            VALUE "FileDescription", "PegasusVI v2.6.1"
+            VALUE "FileVersion", "2.6.1.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.5.0.0"
+            VALUE "ProductVersion", "2.6.1.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -289,6 +298,7 @@ struct ShaderCompileTask {
     dst_path: PathBuf,
     target_profile: &'static str,
     opt_level: &'static str,
+    enable_16bit: bool,
     macros: Vec<&'static str>,
 }
 
@@ -307,6 +317,9 @@ impl ShaderCompileTask {
             self.opt_level,
             "-Qstrip_reflect",
         ]);
+        if self.enable_16bit {
+            cmd.arg("-enable-16bit-types");
+        }
         for define in &self.macros {
             cmd.arg("-D").arg(define);
         }
@@ -354,20 +367,42 @@ fn enqueue_hlsl_variants(
     output_root: &Path,
     tasks: &mut Vec<ShaderCompileTask>,
 ) {
-    let mut base_builds: Vec<(PathBuf, &'static str, Option<&'static str>)> =
-        vec![(output_root.to_path_buf(), "-O3", None)];
+    let mut base_builds: Vec<(PathBuf, &'static str, bool, Option<&'static str>)> = vec![(
+        output_root.to_path_buf(),
+        "-O3",
+        FP16_STEMS.contains(&stem),
+        None,
+    )];
 
     if stem == NVIDIA_OD_STEM {
-        base_builds.push((output_root.join("nvidia-od"), "-Od", None));
+        base_builds.push((output_root.join("nvidia-od"), "-Od", false, None));
     }
     if FULL_RT_STEMS.contains(&stem) {
-        base_builds.push((output_root.join("full-rt"), "-O3", Some("FULL_RT=1")));
+        base_builds.push((
+            output_root.join("full-rt"),
+            "-O3",
+            FP16_STEMS.contains(&stem),
+            Some("FULL_RT=1"),
+        ));
     }
     if RT_COUNT_STEMS.contains(&stem) {
-        base_builds.push((output_root.join("counts"), "-O3", Some("RT_COUNTS=1")));
+        base_builds.push((
+            output_root.join("counts"),
+            "-O3",
+            false,
+            Some("RT_COUNTS=1"),
+        ));
+    }
+    if VAR_LDS_STEMS.contains(&stem) {
+        base_builds.push((
+            output_root.join("var-lds"),
+            "-O3",
+            true,
+            Some("PEGASUS_VAR_LDS_91K=1"),
+        ));
     }
 
-    for (base_dir, opt_level, feature_macro) in base_builds {
+    for (base_dir, opt_level, enable_16bit, feature_macro) in base_builds {
         let heap_targets: [(PathBuf, Option<&'static str>); 2] = [
             (base_dir.clone(), None),
             (base_dir.join(HEAP_2M_SUBDIR), Some(HEAP_2M_MACRO)),
@@ -393,6 +428,7 @@ fn enqueue_hlsl_variants(
                 dst_path,
                 target_profile,
                 opt_level,
+                enable_16bit,
                 macros,
             });
         }

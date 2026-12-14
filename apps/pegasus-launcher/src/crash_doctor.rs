@@ -262,8 +262,10 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             title: "D3D12 Root Signature / Stale Cache Exception".to_owned(),
             plain_english: "A D3D12 root signature or DXR state object failed validation (commonly seen in older logs before a shader-cache rebuild or Agility SDK update)."
                 .to_owned(),
-            recommendation: "Clear the shader cache and run Pre-Warm Shaders once so all pipelines match v2.5.0."
-                .to_owned(),
+            recommendation: format!(
+                "Clear the shader cache and run Pre-Warm Shaders once so all pipelines match v{}.",
+                pegasus_core::VERSION
+            ),
             evidence: snippet_matching("rootsignature"),
             source_file: source_name.to_owned(),
             action: Some(DoctorAction::ClearShaderCache),
@@ -600,9 +602,9 @@ mod tests {
 
     #[test]
     fn privacy_scrubber_strips_usernames_and_install_dirs() {
-        let rt = Path::new(r"E:\SecretGames\PegasusVI");
+        let rt = Path::new(r"E:\SecretGames\pegasus-v2");
         let gd = Path::new(r"E:\SecretGames\TitleRoot");
-        let dirty = r"Loaded E:\SecretGames\PegasusVI\bin\pegasus.exe for C:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe";
+        let dirty = r"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for C:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe";
         let clean = scrub_privacy_paths(dirty, rt, Some(gd));
         assert!(!clean.contains("AliceSmith"));
         assert!(!clean.contains("SecretGames"));

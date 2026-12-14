@@ -161,11 +161,11 @@ fn write_on_card(
     // SAFETY: the list is open and both buffers are live with OBJECT bytes.
     unsafe {
         first
-            .list
+            .d3d_list()
             .CopyBufferRegion(&card.buffer, 0, &filler, 0, OBJECT as u64)
     };
     first.close();
-    rig.run(&[Some(first.list.cast().unwrap())]);
+    rig.run(&[Some(first.raw_d3d_list().cast().unwrap())]);
 
     let mut payload = [0x42u8; OBJECT];
     payload[..4].copy_from_slice(&FIRST_MARK);
@@ -181,7 +181,7 @@ fn write_on_card(
             let (at, bytes) = (offset as u64, len as u64);
             // SAFETY: as above.
             unsafe {
-                list.list
+                list.d3d_list()
                     .CopyBufferRegion(&card.buffer, at, &source, at, bytes)
             };
             card.gpu_writes(&list, guest + at, bytes);
@@ -193,8 +193,10 @@ fn write_on_card(
     let runs: Vec<&HostList> = lists.iter().collect();
     let behind =
         copyback::copy_list_behind(layer, &runs, nth, &mut Vec::new()).expect("readback commands");
-    let mut work: Vec<Option<ID3D12CommandList>> =
-        lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
+    let mut work: Vec<Option<ID3D12CommandList>> = lists
+        .iter()
+        .map(|l| Some(l.raw_d3d_list().cast().unwrap()))
+        .collect();
     work.push(Some(behind));
     rig.run(&work);
     between();

@@ -63,7 +63,7 @@
 // computed once, by every thread at the start of the program, from copies of the translation's statements
 // (p_<n>, with its bounds), into the 247 group-shared dwords march_k, with one barrier before any branch; in
 // the march each is read from its dword where the translation computed it. The table's list does not change
-// within a dispatch (pegasus-gpu draw.rs, table_lists) and the program writes no buffer (its stores are image
+// within a dispatch (larp-gpu draw.rs, table_lists) and the program writes no buffer (its stores are image
 // stores), so each value is the one the translation reads there. Outside the march the reads are the
 // translation's, once each.
 //
@@ -72,7 +72,7 @@
 // min 2147483584; the typed element index min 134217727; the code table's index at most 73). Those of the
 // march's reads now run once, at the start.
 //
-// Arithmetic as the translation does it (pegasus-shader emit/lower.rs): v_mul_legacy_f32 a multiply under a
+// Arithmetic as the translation does it (larp-shader emit/lower.rs): v_mul_legacy_f32 a multiply under a
 // select that gives +0 where an operand is 0; v_max_f32 / v_min_f32 with the select that orders -0 below +0;
 // v_med3_f32 with its NaN test; v_fma_f32 / v_fmac_f32 mad; the clamp modifier saturate; every float value
 // precise. The host's plain form where the form itself shows the two give the same value for every operand:

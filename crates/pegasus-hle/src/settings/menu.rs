@@ -559,6 +559,22 @@ fn control_status(row: ControlRow) -> Option<String> {
     }
 }
 
+/// Whether `ControlRow::ButtonPrompts` swaps live without requiring a restart.
+///
+/// Live whenever the Scaleform GFx 4 prompt hot-swap hooks are active; falls back
+/// gracefully to `[RESTART]` if an unknown title build refused the live hooks.
+fn button_prompts_are_live(s: &SettingsRuntime) -> bool {
+    #[cfg(windows)]
+    {
+        pegasus_game::prompts::hook::live_refresh_active()
+            || (s.live_hooks && !pegasus_game::prompts::hook::is_installed())
+    }
+    #[cfg(not(windows))]
+    {
+        s.live_hooks
+    }
+}
+
 fn apply_control_choice(s: &mut SettingsRuntime, row: ControlRow, idx: usize) {
     let res = match row {
         ControlRow::InputMode => {
@@ -596,7 +612,7 @@ fn apply_control_choice(s: &mut SettingsRuntime, row: ControlRow, idx: usize) {
                 .copied()
                 .unwrap_or(PromptPreference::Auto);
             let res = mouse::set_prompt_preference(pref);
-            if res.is_ok() && pref != prev {
+            if res.is_ok() && pref != prev && !button_prompts_are_live(s) {
                 s.menu.restart_needed = true;
                 s.menu.status_note =
                     Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
@@ -1330,7 +1346,7 @@ fn reset_active_tab(s: &mut SettingsRuntime) {
         let prev_prompts = mouse::prompt_preference();
         match mouse::reset_defaults() {
             Ok(_) => {
-                if prev_prompts != PromptPreference::Auto {
+                if prev_prompts != PromptPreference::Auto && !button_prompts_are_live(s) {
                     s.menu.restart_needed = true;
                     s.menu.status_note =
                         Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
@@ -1605,6 +1621,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     let unbound_label = pegasus_core::i18n::text("controls.choice.unbound").to_owned();
     let waiting_label = pegasus_core::i18n::text("controls.rebind.waiting").to_owned();
 
+    let prompts_live = button_prompts_are_live(s);
     let mut rows = Vec::with_capacity(VISIBLE_ROWS);
     for slot in 0..VISIBLE_ROWS {
         let Some(row) = control_row_at(top + slot) else {
@@ -1654,7 +1671,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
                     .menu
                     .dropdown
                     .is_some_and(|dd| dd.target == DropdownTarget::Control(row));
-                let (badge_kind, badge_lbl) = if row == ControlRow::ButtonPrompts {
+                let (badge_kind, badge_lbl) = if row == ControlRow::ButtonPrompts && !prompts_live {
                     (BadgeKind::Restart, restart_badge.clone())
                 } else {
                     (BadgeKind::Live, live_badge.clone())
@@ -1696,7 +1713,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         .and_then(|slot| control_row_at(top + slot))
         .or_else(|| control_row_at(cursor));
     let footer_description = inspected.map_or_else(String::new, control_about);
-    let is_restart_row = inspected == Some(ControlRow::ButtonPrompts);
+    let is_restart_row = inspected == Some(ControlRow::ButtonPrompts) && !prompts_live;
     let footer_effect = if is_restart_row {
         pegasus_core::i18n::format(
             "menu.effect.start",
@@ -2234,11 +2251,22 @@ mod tests {
             CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len()
         );
         assert_eq!(view.rows.len(), VISIBLE_ROWS);
-        // Button prompts (slot 5) shows RESTART badge and flags restart_needed on change.
-        assert_eq!(view.rows[5].badge, BadgeKind::Restart);
+        // Button prompts (slot 5) applies LIVE when live Scaleform hooks are active (no restart needed).
+        assert_eq!(view.rows[5].badge, BadgeKind::Live);
         assert!(!s.menu.restart_needed);
         apply_control_choice(&mut s, ControlRow::ButtonPrompts, 1); // PC
         assert_eq!(mouse::prompt_preference(), PromptPreference::Pc);
+        assert!(!s.menu.restart_needed);
+        let live_view = build_view(&s);
+        assert!(!live_view.restart_needed);
+        assert!(live_view.footer_effect_is_live);
+        let _ = mouse::set_prompt_preference(PromptPreference::Auto);
+
+        // Graceful fallback: when live hooks are unavailable, Button Prompts preserves [RESTART].
+        s.live_hooks = false;
+        let fallback_view = build_view(&s);
+        assert_eq!(fallback_view.rows[5].badge, BadgeKind::Restart);
+        apply_control_choice(&mut s, ControlRow::ButtonPrompts, 1); // PC
         assert!(s.menu.restart_needed);
         let restart_view = build_view(&s);
         assert!(restart_view.restart_needed);
@@ -2247,6 +2275,7 @@ mod tests {
             restart_view.footer_status.as_deref(),
             Some("Saved — click Save & Restart to apply")
         );
+        s.live_hooks = true;
         s.menu.restart_needed = false;
         s.menu.status_note = None;
         let _ = mouse::set_prompt_preference(PromptPreference::Auto);
@@ -2350,14 +2379,15 @@ mod tests {
             "Esc during rebind cancels rebind without closing menu"
         );
 
-        // Reset Tab restores Modern PC defaults.
+        // Reset Tab restores PC Native defaults.
         {
             let mut rt_guard = lock_runtime();
             let rt = rt_guard.as_mut().unwrap();
             reset_active_tab(rt);
         }
         assert_eq!(mouse::profile(), Profile::Modern);
-        assert!(!mouse::keyboard_driving_wanted());
+        assert!(mouse::keyboard_driving_wanted());
+        assert!(mouse::lmb_melee());
         assert_eq!(mouse::format_binding("walk"), "(unbound)");
 
         let path = lock_runtime().take().unwrap().path;

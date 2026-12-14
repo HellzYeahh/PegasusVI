@@ -8,8 +8,8 @@ use super::gameplay::{
 };
 use super::memory::{
     BufferPiecesCalls, BufferPiecesGlobals, BufferPiecesSpec, MemoryCapacitiesSpec,
-    PagerReadbackCalls, RangeAllocatorSpec, StreamPagerSpec, StreamedChunksSpec, WatchedRingSpec,
-    WcHeapSpec,
+    PagerReadbackCalls, RangeAllocatorSpec, StreamPagerSpec, StreamedChunksSpec, TtdbBudgetSpec,
+    WatchedRingSpec, WcHeapSpec,
 };
 use super::render::{
     CopyBackSpec, CopyBackTitleCalls, CopyBackTitleGlobals, DescriptorTablesSpec, FrameHeapSpec,
@@ -396,6 +396,8 @@ const RETAIL_HEAP_EVENTS: HeapEventsSpec = HeapEventsSpec {
     material_bind: fn_detour(0x04DA_8BD0, PRO_R15_R14_R13),
     hit_record: fn_detour(0x04EE_0570, PRO_R15_R14_R13),
     hit_table_at: 0x0040,
+    hit_record_table_ptr: 0x0840_63D8,
+    hit_record_table_count: 0x0840_D918,
     record_rebuild: fn_detour(0x04F3_F640, PRO_R14_RSI_RDI_RBX),
     drawpacket_build: fn_detour(0x035A_3B80, PRO_R15_R14_R13),
     view_finish: fn_detour(0x0003_1890, PRO_R15_R14_R13),
@@ -602,6 +604,17 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         watermark: 0x0908_F02E,
         head_a: 0x0908_F030,
         head_b: 0x0908_F032,
+    }),
+    ttdb_budget: Some(TtdbBudgetSpec {
+        set_mode: fn_detour(
+            0x03BD_D9B0,
+            &[
+                0x83, 0xF9, 0x01, // cmp ecx, 1
+                0xB8, 0x00, 0x00, 0x10, 0x00, // mov eax, 0x00100000
+                0x41, 0xB9, 0x00, 0x04, 0x00, 0x00, // mov r9d, 0x00000400
+            ],
+        ),
+        limits: 0x09C3_E1C0,
     }),
     upscaler_mode: Some(UpscalerModeSpec {
         pick: fn_detour_rip(

@@ -337,11 +337,11 @@ impl ExprTable {
 }
 
 /// Pre-scanned metadata for [`FIXED`] immutable buffer load identification.
-struct ReadonlyBufferCatalog {
-    load_fns: Vec<bool>,
-    annotate_fn: Option<u32>,
-    bind_fn: Option<u32>,
-    no_buffer_writes: bool,
+pub(super) struct ReadonlyBufferCatalog {
+    pub(super) load_fns: Vec<bool>,
+    pub(super) annotate_fn: Option<u32>,
+    pub(super) bind_fn: Option<u32>,
+    pub(super) no_buffer_writes: bool,
 }
 
 /// Pre-classified `dx.op` feature bucket used by [`Module::usage`].
@@ -356,11 +356,13 @@ enum OpFeatureTag {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
+    /// Immediate dominator of each block (`usize::MAX` if unreachable; `0` for entry).
+    pub(super) idom: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -589,7 +591,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -665,6 +667,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -1057,7 +1060,7 @@ impl Module {
 
     /// Pre-scans functions and block bodies to build the [`FIXED`] immutable
     /// buffer read catalog in a single pass.
-    fn build_readonly_catalog(&self) -> ReadonlyBufferCatalog {
+    pub(super) fn build_readonly_catalog(&self) -> ReadonlyBufferCatalog {
         let mut load_fns = Vec::with_capacity(self.funcs.len());
         let mut write_fns = Vec::with_capacity(self.funcs.len());
         let mut annotate_fn = None;
@@ -1115,7 +1118,7 @@ impl Module {
 
     /// Checks whether `handle_val` originates from a `createHandleFromBinding` SRV
     /// descriptor pointing to one of the host's immutable lookup tables.
-    fn is_host_table_handle(&self, handle_val: V, cat: &ReadonlyBufferCatalog) -> bool {
+    pub(super) fn is_host_table_handle(&self, handle_val: V, cat: &ReadonlyBufferCatalog) -> bool {
         let (Some(ann_fn), Some(bind_fn)) = (cat.annotate_fn, cat.bind_fn) else {
             return false;
         };

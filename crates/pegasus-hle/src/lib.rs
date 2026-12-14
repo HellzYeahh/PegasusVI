@@ -48,7 +48,8 @@ pub use pegasus_gpu::{
     bvh, cardmem, cardzones, console, copyback,
     descriptor::{translate_as_host, view_slot_freed, view_slot_freeing},
     dlss, dlssfg, ffx, frame, fsr, heapfeed, mips, note_title_wc_allocator, pager, pieces, reflex,
-    resident, rootsize, sharpen, slotfree, streamed, tablefill, texevents, wcdemand, wcheap,
+    resident, rootsize, rt_omm, sharpen, slotfree, streamed, tablefill, texevents, wcdemand,
+    wcheap,
 };
 
 use pegasus_loader::{ImportResolver, Provenance, Resolution};

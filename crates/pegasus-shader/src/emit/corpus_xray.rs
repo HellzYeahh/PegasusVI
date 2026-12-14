@@ -1,6 +1,5 @@
 //! Offline corpus X-ray profiler for real title shaders stored in `created-shaders.bin`.
-//! Run with `PEGASUS_CORPUS_SHADERS_BIN` set to that file's path:
-//! `cargo test --offline -p pegasus-shader --release corpus_xray -- --ignored --nocapture`
+//! Run with: `cargo test --offline -p pegasus-shader --release corpus_xray -- --ignored --nocapture`
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -89,16 +88,14 @@ fn load_hot_containers(path: &Path) -> HashMap<String, Vec<u8>> {
 }
 
 #[test]
-#[ignore = "offline title hot-shader corpus profiler"]
+#[ignore = "offline hot-shader corpus profiler"]
 fn corpus_xray_hot_shaders() {
-    let Some(bin) = std::env::var_os("PEGASUS_CORPUS_SHADERS_BIN") else {
-        println!("PEGASUS_CORPUS_SHADERS_BIN is not set (path of created-shaders.bin): skipped");
-        return;
-    };
     set_host_nvidia(true);
     set_host_max_wave(32);
 
-    let bin = Path::new(&bin);
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
+    let bin = Path::new(&bin_path);
     let containers = load_hot_containers(bin);
     println!(
         "Loaded {}/{} hot title shaders from created-shaders.bin",
@@ -171,6 +168,7 @@ fn corpus_xray_hot_shaders() {
 
         let (res, (dxil_count, dxil_map), opp) = shader::capturing_op_stats(|| translate(bytes));
         agg_opp.select_legacy_mul += opp.select_legacy_mul;
+        agg_opp.select_legacy_mul_one_sided += opp.select_legacy_mul_one_sided;
         agg_opp.select_other_f32 += opp.select_other_f32;
         agg_opp.select_i32_bounds_or_ucmp += opp.select_i32_bounds_or_ucmp;
         agg_opp.select_i32_fcmp += opp.select_i32_fcmp;
@@ -184,6 +182,7 @@ fn corpus_xray_hot_shaders() {
         agg_opp.dup_rawload_same_const_off += opp.dup_rawload_same_const_off;
         agg_opp.heap_handles += opp.heap_handles;
         agg_opp.dup_heap_handles += opp.dup_heap_handles;
+        agg_opp.nonuniform_heap_handles += opp.nonuniform_heap_handles;
         agg_opp.annotate_handles += opp.annotate_handles;
         agg_opp.dup_annotate_handles += opp.dup_annotate_handles;
         agg_opp.umin_buf_limit += opp.umin_buf_limit;

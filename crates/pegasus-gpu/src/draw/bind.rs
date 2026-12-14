@@ -152,7 +152,6 @@ impl State {
     /// when the host list has another. The heaps come first: a root signature
     /// that indexes heaps directly must be set after them.
     fn bind_host_objects(&mut self, list: &HostList, pipeline: &HostPipeline, compute: bool) {
-        let cmd = &list.list;
         if self.host_heaps != self.heaps {
             let mut given: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut given_n = 0;
@@ -164,18 +163,26 @@ impl State {
                     given_n += 1;
                 }
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { cmd.SetDescriptorHeaps(&given[..given_n]) };
+            if !list.coalesce.push_descriptor_heaps(list, &given[..given_n]) {
+                // SAFETY: an open list and shader-visible heaps.
+                unsafe { list.d3d_list().SetDescriptorHeaps(&given[..given_n]) };
+            }
             self.host_heaps = self.heaps;
             // New heaps unset the root signatures.
             self.host_roots = [0; 2];
         }
         self.bind_root_if_changed(compute, pipeline.root.as_raw() as usize, || {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                match compute {
-                    true => cmd.SetComputeRootSignature(&pipeline.root),
-                    false => cmd.SetGraphicsRootSignature(&pipeline.root),
+            if !list
+                .coalesce
+                .push_root_signature(list, compute, &pipeline.root)
+            {
+                let cmd = list.d3d_list();
+                // SAFETY: an open list and a live root signature.
+                unsafe {
+                    match compute {
+                        true => cmd.SetComputeRootSignature(&pipeline.root),
+                        false => cmd.SetGraphicsRootSignature(&pipeline.root),
+                    }
                 }
             }
         });
@@ -185,8 +192,10 @@ impl State {
         if self.host_pipeline == pso {
             return;
         }
-        // SAFETY: an open list and a live pipeline.
-        unsafe { cmd.SetPipelineState(&pipeline.pso) };
+        if !list.coalesce.push_pipeline_state(list, &pipeline.pso) {
+            // SAFETY: an open list and a live pipeline.
+            unsafe { list.d3d_list().SetPipelineState(&pipeline.pso) };
+        }
         self.host_pipeline = pso;
         if self.first_in_list(list.id(), pso) {
             list.used_pipeline_arc(&pipeline.name);

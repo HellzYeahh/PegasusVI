@@ -311,6 +311,7 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     title_hooks::audio_mix_unlock(&build_hash, title_img);
     title_hooks::capacities(&build_hash, title_img);
     title_hooks::range_allocator(&build_hash, title_img);
+    title_hooks::ttdb_budget(&build_hash, title_img);
     stream_buffers::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
     title_hooks::stream_pager(
         &build_hash,
@@ -389,7 +390,9 @@ fn install_button_prompts(mapped: &LoadedImage, build: Option<&pegasus_game::Kno
         Some(Style::PlayStation) => (true, true),
         None => (true, false),
     };
-    pegasus_game::prompts::use_bound_keys(pegasus_hle::modules::gameinput::mouse::bound_keys());
+    pegasus_game::prompts::use_context_bound_keys(
+        pegasus_hle::modules::gameinput::mouse::all_context_bound_keys(),
+    );
     if let Some(info) = build {
         let mode_label = match pref {
             PromptPreference::Auto => match initial {
@@ -412,7 +415,14 @@ fn install_button_prompts(mapped: &LoadedImage, build: Option<&pegasus_game::Kno
             )
         };
         match hook_res {
-            Ok(()) => println!("prompts        {mode_label}: dynamic hook placed"),
+            Ok(()) => {
+                let mode = if pegasus_game::prompts::hook::live_refresh_active() {
+                    "live zero-restart + 6-context"
+                } else {
+                    "boot-time fallback"
+                };
+                println!("prompts        {mode_label}: dynamic hook placed ({mode})");
+            }
             Err(why) => println!("prompts        {mode_label}: {why}"),
         }
     }

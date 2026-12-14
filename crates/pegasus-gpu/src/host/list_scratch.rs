@@ -91,10 +91,19 @@ unsafe fn take_budget_notes(words: *mut u32) {
 }
 
 impl HostList {
-    /// A mapped upload buffer of `bytes` bytes that the list holds until
-    /// its reset (one buffer per call).
+    /// A mapped write-only upload buffer of `bytes` bytes that the list holds
+    /// until its reset (one buffer per call). Routes to ReBAR `GPU_UPLOAD` VRAM
+    /// when Resident Mode has headroom (strictly CPU-write-only via `Step::UploadFill`),
+    /// falling back to L0 `UPLOAD`.
     pub(crate) fn upload(&self, on: &Host, bytes: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, mapped) = on.upload_buffer(HostPool::Upload, bytes)?;
+        let (buffer, mapped) = if crate::resident::use_bar_upload(bytes)
+            && let Some(bar) = on.card_mapped_buffer(HostPool::Upload, bytes)
+        {
+            crate::resident::note_bar_upload(bytes);
+            bar
+        } else {
+            on.upload_buffer(HostPool::Upload, bytes)?
+        };
         name(&buffer, || format!("list upload {bytes:#x}"));
         self.deferred().hold_upload(buffer.clone(), bytes);
         Some((buffer, mapped))
@@ -254,6 +263,7 @@ impl HostList {
     /// unordered access until the close copies it out
     /// ([`HostList::budget_back_at_close`]).
     fn record_budget_zeroing(&self, card: &ID3D12Resource) {
+        self.materialize_stream();
         let Ok(writer) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
@@ -288,16 +298,19 @@ impl HostList {
     /// mapped ones, read at the next submission, and it goes back to
     /// common.
     pub(super) fn budget_back_at_close(&self) {
-        let zeroed = self.deferred().budget_zeroed;
-        if !zeroed {
-            return;
-        }
+        // Lock-free fast-path: `budget` and `card_budget` are lazily allocated via
+        // `OnceLock` only when a clamped indirect dispatch uses them, avoiding a
+        // per-list `deferred()` mutex lock on every `HostList::close()`.
         let Some(Some(card)) = self.card_budget.get() else {
             return;
         };
         let Some(Some((mapped, _))) = self.budget.get() else {
             return;
         };
+        if !self.deferred().budget_zeroed {
+            return;
+        }
+        self.materialize_stream();
         let list = &self.list;
         // SAFETY: the list is open; both buffers are the list's. The mapped
         // one is promoted from common to a copy destination.

@@ -165,9 +165,9 @@ impl State {
                 len,
             });
         }
-        if used > 0 {
+        if used > 0 && !list.coalesce.push_vertex_buffers(list, 0, &views[..used]) {
             // SAFETY: the list is open and the views cover live host buffers.
-            unsafe { list.list.IASetVertexBuffers(0, Some(&views[..used])) };
+            unsafe { list.d3d_list().IASetVertexBuffers(0, Some(&views[..used])) };
         }
         if all_found {
             self.vertex_key = Some(key);
@@ -194,8 +194,10 @@ impl State {
             SizeInBytes: buffer.size,
             BufferLocation: copy.gpu(buffer.address),
         };
-        // SAFETY: the list is open and the view covers a live host buffer.
-        unsafe { list.list.IASetIndexBuffer(Some(&view)) };
+        if !list.coalesce.push_index_buffer(list, Some(view)) {
+            // SAFETY: the list is open and the view covers a live host buffer.
+            unsafe { list.d3d_list().IASetIndexBuffer(Some(&view)) };
+        }
         self.inputs_held.push(HeldInput {
             index: true,
             copy,

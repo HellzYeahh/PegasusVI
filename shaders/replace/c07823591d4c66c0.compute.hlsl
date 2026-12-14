@@ -75,7 +75,7 @@
 // Slots, bounds and dead writes:
 // - each entry of a table's list (t252, at ((ud + K) >> 5) << 2) is read once, at the start (tl_<table>_<K>), with
 //   no bound: the offset is below 2^29. The console loads each descriptor once into scalar registers (s_load at
-//   the program's start, and table 0 +0x1240 once); the list does not change within a dispatch (pegasus-gpu
+//   the program's start, and table 0 +0x1240 once); the list does not change within a dispatch (larp-gpu
 //   draw.rs, table_lists);
 // - each shift of a slot (t253) keeps min(e, 2097151) (a root view of the layer's); the min(.., 2147483584) after
 //   it goes: min(e, 2097151) << 2 is at most 8388604;
@@ -132,7 +132,7 @@ void comp_main()
     uint _73 = _76 % 8u;
     uint _78 = (_76 / 8u) % 8u;
     uint _79 = _55.y;
-    // Each entry of table 1's list read once (the list does not change within a dispatch: pegasus-gpu
+    // Each entry of table 1's list read once (the list does not change within a dispatch: larp-gpu
     // draw.rs, table_lists): tl_<table>_<byte offset of the descriptor>.
     uint tl_1_0 = table_lists.Load((_79 >> 5u) << 2u);
     uint tl_1_32 = table_lists.Load(((_79 + 32u) >> 5u) << 2u);
@@ -158,7 +158,7 @@ void comp_main()
     uint _134 = asuint(_132.x);
     uint _136 = asuint(_132.y);
     uint _138 = _55.x;
-    // Each entry of table 0's list read once (the list does not change within a dispatch: pegasus-gpu
+    // Each entry of table 0's list read once (the list does not change within a dispatch: larp-gpu
     // draw.rs, table_lists): tl_<table>_<byte offset of the descriptor>.
     uint tl_0_768 = table_lists.Load(((_138 + 768u) >> 5u) << 2u);
     uint tl_0_3520 = table_lists.Load(((_138 + 3520u) >> 5u) << 2u);

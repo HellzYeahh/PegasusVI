@@ -732,14 +732,16 @@ fn redrawn(
 
 /// `movie` with PlayStation symbols in the known icons, the lettering of
 /// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
+/// Computes the PlayStation replacement `DefineShape3` bodies for every recognised icon
+/// in `movie`, without re-encoding the surrounding `.gfx` container.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
 )]
-pub(crate) fn playstation(
+pub(crate) fn playstation_shapes(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<ShapeBody>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     let glyphs: HashMap<char, Glyph> = "LR123"
         .chars()
@@ -767,7 +769,7 @@ pub(crate) fn playstation(
                     .and_then(|&shape| look(&movie, shape))
                     .map(|(_, rgba)| rgba)
             };
-            tracing::info!(
+            tracing::debug!(
                 icon = number,
                 ?redraw,
                 shapes = shapes.len(),
@@ -782,6 +784,19 @@ pub(crate) fn playstation(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
+    Ok(bodies)
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the symbols")
+)]
+pub(crate) fn playstation(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let bodies = playstation_shapes(movie, glyph)?;
+    let Icons { movie, .. } = read_icons(movie)?;
     movie
         .replace_shapes(&bodies)
         .ok_or(Refusal::UnreadableStructure)

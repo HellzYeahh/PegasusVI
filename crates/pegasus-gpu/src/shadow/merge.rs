@@ -16,9 +16,10 @@ use super::facts::tally;
 use super::spans::{CardSpan, card_hash_bytes, card_piece_of, card_span_of, outside};
 use super::{BACK_CLASS, CARD_BYTES, Shadow, mapped_read, race};
 
-/// A copy in the card's memory as the card's compare pass sees it: its CPU
-/// side, the card side's "before" twin if made, and their bytes.
-pub(super) type Sides<'a> = (&'a ID3D12Resource, Option<ID3D12Resource>, u64);
+/// A copy in the card's memory as the card's compare pass sees it: its
+/// demand-allocated CPU side (if allocated), the card side's "before" twin
+/// if made, and their bytes.
+pub(super) type Sides<'a> = (Option<&'a ID3D12Resource>, Option<ID3D12Resource>, u64);
 
 /// Where `now` and `was` first and last differ, as the offset of the first
 /// differing byte and the bytes up to and including the last.
@@ -219,7 +220,7 @@ impl Shadow {
         }
     }
 
-    /// For a copy in the card's memory: its CPU side (in the PC's memory),
+    /// For a copy in the card's memory: its CPU side (if demand-allocated),
     /// the card side's "before" twin if one was made, and their bytes.
     pub(crate) fn card_sides(&self) -> Option<Sides<'_>> {
         let card = self.card.as_ref()?;
@@ -228,7 +229,7 @@ impl Shadow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        Some((&card.cpu_side, twin, card.size))
+        Some((card.existing_cpu_side(), twin, card.size))
     }
 
     /// Shader writes were declared for a copy in the card's memory: gives it
@@ -290,9 +291,12 @@ impl Shadow {
         if !fits {
             return 0;
         }
+        let Some(base) = self.cpu_data_ptr() else {
+            return 0;
+        };
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes the CPU side.
-        let side = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let side = unsafe { std::slice::from_raw_parts_mut(base.add(at), gpu.len()) };
         let Some((skip, width)) = stretch(gpu, side) else {
             return 0;
         };
@@ -346,10 +350,13 @@ impl Shadow {
             return 0;
         };
         let _reference = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(base) = self.cpu_data_ptr() else {
+            return 0;
+        };
         // SAFETY: inside the mapping (checked above), in a declared range no
         // refresh writes; the only other writer (title bytes put in under
         // shader writes) holds the lock taken above.
-        let side = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let side = unsafe { std::slice::from_raw_parts_mut(base.add(at), gpu.len()) };
         let Some((skip, width)) = stretch(gpu, side) else {
             return 0;
         };

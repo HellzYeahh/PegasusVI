@@ -120,7 +120,7 @@
 // the program's resource list.
 //
 // Views and loads. Each table's slot is read once from its list, after the tile's word (the lists do not
-// change within a dispatch: pegasus-gpu draw.rs, table_lists); the console loads the descriptors again at
+// change within a dispatch: larp-gpu draw.rs, table_lists); the console loads the descriptors again at
 // each use. A dword the console reads twice through one view at one offset is read once: the header's
 // first dword of a packed index buffer (0x4d0, 0x578); the decal's dwords 0xb4, 0xbc, 0xc4, 0xc8 and 0xcc
 // + P (read in the pass's head and again at 0x2460, 0x24bc, 0x2654 and 0x2684, 0x2b2c and 0x26f8); the

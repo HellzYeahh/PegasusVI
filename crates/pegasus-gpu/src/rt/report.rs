@@ -303,6 +303,30 @@ pub(crate) fn report(frame_count: f64) {
 
     positions_line(frame_count, &delta);
 
+    let omm = super::omm::telemetry();
+    tracing::debug!(
+        "  host ray tracing, DXR 1.2 OMM & Tier-0 FORCE_OPAQUE (totals): omm_arrays_built {}, \
+         omm_tris_baked {}, omm_reused_refits {}, omm_special_opaque {}, omm_special_transparent {}, \
+         omm_unknown_fallback {}, omm_skipped_nonalpha {}, omm_skipped_shadowcard {}, \
+         omm_skipped_multimat {}, omm_skipped_lowmip {}, force_opaque_promoted {}, \
+         static_upgrades {}, plain_reverts {}, evictions {}, omm_vram_mb {:.1}",
+        omm.omm_arrays_built,
+        omm.omm_tris_baked,
+        omm.omm_reused_refits,
+        omm.omm_special_opaque,
+        omm.omm_special_transparent,
+        omm.omm_unknown_fallback,
+        omm.omm_skipped_nonalpha,
+        omm.omm_skipped_shadowcard,
+        omm.omm_skipped_multimat,
+        omm.omm_skipped_lowmip,
+        omm.force_opaque_promoted,
+        omm.static_upgrades,
+        omm.plain_reverts,
+        omm.evictions,
+        omm.omm_vram_bytes as f64 / MB,
+    );
+
     {
         let mut mismatched = MISMATCHED.lock().unwrap_or_else(|e| e.into_inner());
         let (lines, said) = &mut *mismatched;

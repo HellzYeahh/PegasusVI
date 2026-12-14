@@ -22,6 +22,83 @@ fn seize<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HostList {
+    /// Whether this title list should capture commands into the Coalesce 2.0 micro-stream.
+    #[inline]
+    pub(crate) fn should_capture_stream(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let diag_timing = super::timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let diag_timing = false;
+        self.for_title
+            && crate::perf_flags::opt_coalesce_lists()
+            && crate::perf_flags::opt_coalesce_v2()
+            && !crate::pix::capturing()
+            && !diag_timing
+            && !super::dred_on()
+    }
+
+    /// Ensures any buffered `Coalesce 2.0` micro-stream commands have been replayed
+    /// directly onto the underlying D3D12 command list in exact program order.
+    #[inline]
+    pub(crate) fn materialize_stream(&self) {
+        if self.coalesce.is_stream_capturing() {
+            self.coalesce.materialize_into(self);
+        }
+    }
+
+    /// Returns the underlying `ID3D12GraphicsCommandList`, auto-materializing any
+    /// captured micro-stream first so direct D3D12 commands never reorder ahead of it.
+    #[inline]
+    pub(crate) fn d3d_list(&self) -> &ID3D12GraphicsCommandList {
+        self.materialize_stream();
+        &self.list
+    }
+
+    /// Returns the underlying `ID3D12GraphicsCommandList7`, auto-materializing any
+    /// captured micro-stream first.
+    #[inline]
+    pub(crate) fn d3d_list_v7(
+        &self,
+    ) -> &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7 {
+        self.materialize_stream();
+        &self.list_v7
+    }
+
+    /// Raw underlying `ID3D12GraphicsCommandList` without triggering materialization
+    /// (for `pegasus_coalesce` replay, `cardzones::close`, and handle identity inspection).
+    #[inline]
+    pub(crate) fn raw_d3d_list(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
+    /// Raw underlying `ID3D12GraphicsCommandList7` without triggering materialization.
+    #[inline]
+    pub(crate) fn raw_d3d_list_v7(
+        &self,
+    ) -> &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7 {
+        &self.list_v7
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_indirect(&self) -> bool {
+        self.has_pending_indirect.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_indirect(&self, pending: bool) {
+        self.has_pending_indirect.store(pending, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn indirect_fence_epoch(&self) -> u64 {
+        self.indirect_fence_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn bump_indirect_fence_epoch(&self) {
+        self.indirect_fence_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Ends the recording: the pieces that must come last are recorded in
     /// this order (the query ends, the card budget's notes, the fills held
     /// for the close, the own textures' return to rest, the PIX events left
@@ -47,9 +124,12 @@ impl HostList {
         self.deferred().at_close.run(true);
         self.return_own_textures();
         let unbalanced = self.open_events.swap(0, Ordering::Relaxed);
-        for _ in 0..unbalanced {
-            // SAFETY: the list is open; each call ends one event it began.
-            unsafe { self.list.EndEvent() };
+        if unbalanced > 0 {
+            self.materialize_stream();
+            for _ in 0..unbalanced {
+                // SAFETY: the list is open; each call ends one event it began.
+                unsafe { self.list.EndEvent() };
+            }
         }
         let pure_barrier = allow_defer
             && self.for_title
@@ -57,8 +137,15 @@ impl HostList {
             && !crate::pix::capturing()
             && self.is_pure_barrier_only();
         if pure_barrier {
-            // Keep shadow-captured pending barriers for submit-time fusion, while closing
-            // this command list immediately so its thread allocator is freed at once.
+            // If Coalesce 2.0 captured this pure-barrier list in CmdStream without
+            // writing directly to `self.list`, keep it deferred-open so it can either
+            // fold onto a preceding open list OR start a new merged stream cleanly.
+            if self.coalesce.is_stream_capturing() && !self.coalesce.is_host_closed() {
+                self.coalesce.set_deferred_close(true);
+                return;
+            }
+            // Coalesce 1.0 path: barriers were already written to `self.list`; close
+            // immediately so the thread allocator is freed at once.
             self.finish_close();
             return;
         }
@@ -73,6 +160,15 @@ impl HostList {
         if defer && !self.coalesce.is_host_closed() {
             self.coalesce.set_deferred_close(true);
             return;
+        }
+        // Closing immediately (non-deferred or empty/split/sync): materialize any
+        // captured stream commands onto `self.list` before `Close()`.
+        if self.coalesce.is_stream_capturing() {
+            if self.is_gpu_empty() {
+                self.finish_close_discard();
+                return;
+            }
+            self.materialize_stream();
         }
         self.finish_close();
     }
@@ -216,7 +312,7 @@ impl HostList {
         slots[side] = Some(fresh);
         if side == LIST_SLOT {
             self.recorded_into.store(true, Ordering::Relaxed);
-            self.coalesce.mark_opened();
+            self.coalesce.mark_opened(self.should_capture_stream());
         }
         Ok(())
     }
@@ -256,6 +352,8 @@ impl HostList {
             flag.store(false, Ordering::Relaxed);
         }
         self.coalesce.clear_recording();
+        self.has_pending_indirect.store(false, Ordering::Relaxed);
+        self.indirect_fence_epoch.fetch_add(1, Ordering::Relaxed);
         self.async_rt.clear();
         seize(&self.twins).clear();
         self.plane_pass_left.store(false, Ordering::Relaxed);

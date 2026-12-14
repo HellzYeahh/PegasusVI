@@ -41,7 +41,7 @@ const STAGE_SPECS: [(ShaderKind, &str); 4] = [
 ];
 
 /// Every directory scanned when computing replacement folder identity and loading variants.
-const ALL_VARIANT_SUBDIRS: [&str; 8] = [
+const ALL_VARIANT_SUBDIRS: [&str; 10] = [
     "",
     "heap-2097152",
     "nvidia-od",
@@ -50,6 +50,8 @@ const ALL_VARIANT_SUBDIRS: [&str; 8] = [
     "full-rt/heap-2097152",
     "counts",
     "counts/heap-2097152",
+    "var-lds",
+    "var-lds/heap-2097152",
 ];
 
 /// Probed null-slot index (`views - 1`) for portable `1,000,000`-view heaps (NVIDIA default).
@@ -154,6 +156,7 @@ struct ReplacementBundle {
     nvidia_od_pair: Option<HeapVariantPair>,
     full_rt_pair: Option<HeapVariantPair>,
     counting_pair: Option<HeapVariantPair>,
+    var_lds_pair: Option<HeapVariantPair>,
     rtas_views: Vec<RtasViewDecl>,
     uses_heap_rtas: bool,
     standalone_iface: Option<StandaloneInterface>,
@@ -192,7 +195,10 @@ pub(crate) fn rt_counts_on() -> bool {
 #[inline]
 pub(crate) fn replacements_digest() -> [u8; 32] {
     let mut digest = blake3::Hasher::default();
-    digest.update(&[u8::from(replacements_disabled())]);
+    digest.update(&[
+        u8::from(replacements_disabled()),
+        u8::from(crate::agility12::var_lds_cs_on()),
+    ]);
     match CATALOG.get() {
         None => {
             digest.update(b"state:uninitialized");
@@ -379,6 +385,7 @@ fn scan_replace_directory(root: &Path) -> Result<BundleCatalog, String> {
                     load_optional_pair(root, "nvidia-od", &fname, &mut refused_total);
                 let full_rt_pair = load_optional_pair(root, "full-rt", &fname, &mut refused_total);
                 let counting_pair = load_optional_pair(root, "counts", &fname, &mut refused_total);
+                let var_lds_pair = load_optional_pair(root, "var-lds", &fname, &mut refused_total);
 
                 bundles.insert(
                     (digest, stage),
@@ -387,6 +394,7 @@ fn scan_replace_directory(root: &Path) -> Result<BundleCatalog, String> {
                         nvidia_od_pair,
                         full_rt_pair,
                         counting_pair,
+                        var_lds_pair,
                         rtas_views: Vec::new(),
                         uses_heap_rtas: false,
                         standalone_iface: None,
@@ -1043,6 +1051,10 @@ pub fn apply(hash_hex: &str, stage_tag: &str, shader: &mut HostShader) -> Option
         && let Some(cnt_pair) = bundle.counting_pair.as_ref()
     {
         cnt_pair
+    } else if crate::agility12::var_lds_cs_on()
+        && let Some(lds_pair) = bundle.var_lds_pair.as_ref()
+    {
+        lds_pair
     } else {
         &bundle.default_pair
     };

@@ -120,7 +120,19 @@ impl HeldArgs {
             },
             1,
         );
-        let gl = &list.list;
+        let raw_kind = match kind {
+            Arg::Srv => crate::pegasus_coalesce::ROOT_ARG_SRV,
+            Arg::Cbv => crate::pegasus_coalesce::ROOT_ARG_CBV,
+            Arg::Uav => crate::pegasus_coalesce::ROOT_ARG_UAV,
+            Arg::Table => crate::pegasus_coalesce::ROOT_ARG_TABLE,
+        };
+        if list
+            .coalesce
+            .push_root_address(list, compute, raw_kind, index, value)
+        {
+            return;
+        }
+        let gl = list.d3d_list();
         // SAFETY: as the caller promises.
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         unsafe {
@@ -182,7 +194,13 @@ impl HeldArgs {
         tally::add(Tally::ConstantsSent, 1);
         let first = needed.start as u32;
         let run = &block[needed];
-        let gl = &list.list;
+        if list
+            .coalesce
+            .push_root_constants(list, compute, index, first, run)
+        {
+            return;
+        }
+        let gl = list.d3d_list();
         // SAFETY: as the caller promises. The words outside `run` are
         // already on the list under this signature and bind point, and D3D12
         // keeps root constants that are not written.

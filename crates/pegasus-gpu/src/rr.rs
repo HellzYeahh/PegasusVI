@@ -21,6 +21,7 @@ use crate::resource;
 
 static TRACKING_ENABLED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static GUIDE_PASS_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static HIT_DIST_BOUND_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static MISSING_GBUFFER_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static MISSING_CAMERA_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static DISABLED_REASON: OnceLock<String> = OnceLock::new();
@@ -48,6 +49,107 @@ static GBUFFER_CACHE: Mutex<Vec<CapturedGBuffer>> = Mutex::new(Vec::new());
 const MAX_CACHED_GBUFFERS: usize = 4;
 const MAX_STALE_FRAMES: u64 = 4;
 
+#[derive(Clone)]
+struct CapturedHitDistance {
+    guest_ptr: usize,
+    surface: Arc<resource::HostTexture>,
+    dims: [u32; 2],
+    srv_format: dxgi::DXGI_FORMAT,
+    seen_frame: u64,
+}
+
+static HIT_DIST_CACHE: Mutex<Option<CapturedHitDistance>> = Mutex::new(None);
+
+/// Byte offset inside compute descriptor table 1 where each `RaytraceVBuffer_*`
+/// variant stores world-space `CommittedRayT()` (`-1.0f` on miss) into channel `.x`.
+pub(crate) fn raytrace_vbuffer_hit_dist_offset(shader_hash: &str) -> Option<u64> {
+    match shader_hash {
+        "6d7fe7745ab9c6d8" // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+        | "41d9434155880e8a" // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+        | "08e50a381bf0a55d" // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+        | "8e5d070d8d4793ea" // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+        => Some(576),
+        "0fa0a1fcb90a8d21" // RaytraceVBuffer_ShaderBinning
+        | "381ef16494cc782d" // RaytraceVBuffer_ShaderBinning_WithFar
+        => Some(544),
+        _ => None,
+    }
+}
+
+/// Maps a 2D float (or typeless float-compatible) hit-distance UAV format to a legal SRV format.
+fn hit_dist_srv_format(fmt: dxgi::DXGI_FORMAT) -> Option<dxgi::DXGI_FORMAT> {
+    Some(match fmt {
+        dxgi::DXGI_FORMAT_R16_FLOAT | dxgi::DXGI_FORMAT_R16_TYPELESS => dxgi::DXGI_FORMAT_R16_FLOAT,
+        dxgi::DXGI_FORMAT_R32_FLOAT | dxgi::DXGI_FORMAT_R32_TYPELESS => dxgi::DXGI_FORMAT_R32_FLOAT,
+        dxgi::DXGI_FORMAT_R16G16_FLOAT | dxgi::DXGI_FORMAT_R16G16_TYPELESS => {
+            dxgi::DXGI_FORMAT_R16G16_FLOAT
+        }
+        dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT | dxgi::DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+            dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT
+        }
+        dxgi::DXGI_FORMAT_R32G32_FLOAT | dxgi::DXGI_FORMAT_R32G32_TYPELESS => {
+            dxgi::DXGI_FORMAT_R32G32_FLOAT
+        }
+        dxgi::DXGI_FORMAT_R32G32B32A32_FLOAT | dxgi::DXGI_FORMAT_R32G32B32A32_TYPELESS => {
+            dxgi::DXGI_FORMAT_R32G32B32A32_FLOAT
+        }
+        _ => return None,
+    })
+}
+
+/// Captures RAGE's reflection `CommittedRayT()` hit-distance UAV texture when any
+/// `RaytraceVBuffer_*` pass dispatches while Ray Reconstruction tracking is active.
+pub(crate) fn note_raytrace_vbuffer(state: &crate::draw::State, shader_hash: &str) {
+    if !following() {
+        return;
+    }
+    let Some(byte_offset) = raytrace_vbuffer_hit_dist_offset(shader_hash) else {
+        return;
+    };
+    let Some(table) = state.compute_table(1) else {
+        return;
+    };
+    let Some(crate::descriptor::View::Unordered(title_res, _, _)) =
+        crate::descriptor::view(table + byte_offset)
+    else {
+        return;
+    };
+    let Some(copy) = crate::resource::host_copy_made(title_res as crate::object::This) else {
+        return;
+    };
+    // SAFETY: live D3D12 host texture held by `Arc`.
+    let desc = unsafe { copy.texture.GetDesc() };
+    if desc.Dimension != d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Width == 0
+        || desc.Height == 0
+    {
+        return;
+    }
+    let Some(srv_format) = hit_dist_srv_format(desc.Format) else {
+        return;
+    };
+    let cur_frame = crate::frame::frame_index();
+    let mut cache = HIT_DIST_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    *cache = Some(CapturedHitDistance {
+        guest_ptr: title_res,
+        surface: copy,
+        dims: [desc.Width as u32, desc.Height],
+        srv_format,
+        seen_frame: cur_frame,
+    });
+}
+
+fn find_fresh_hit_distance() -> Option<CapturedHitDistance> {
+    let cur_frame = crate::frame::frame_index();
+    let cache = HIT_DIST_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache
+        .as_ref()
+        .filter(|entry| entry.seen_frame.saturating_add(MAX_STALE_FRAMES) >= cur_frame)
+        .cloned()
+}
+
 /// Returns whether G-buffer target capture is active for Ray Reconstruction.
 #[inline]
 pub(crate) fn following() -> bool {
@@ -67,10 +169,12 @@ pub(crate) fn follow(active: bool) {
     }
 }
 
-/// Clears cached G-buffer target bindings (e.g. after a title frame/target reset).
+/// Clears cached G-buffer and hit-distance target bindings (e.g. after a title frame/target reset).
 pub(crate) fn forget() {
     let mut cache = GBUFFER_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     cache.clear();
+    let mut hit = HIT_DIST_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    *hit = None;
 }
 
 fn is_rgba8_family(fmt: dxgi::DXGI_FORMAT) -> bool {
@@ -188,15 +292,17 @@ struct UnpackUniforms {
     unpack_flags: u32,
     inv_render_dims: [f32; 2],
     viz_uv_scale: [f32; 2],
+    hit_dist_scale: [f32; 2],
+    hit_dist_max: [u32; 2],
     viz_channel: u32,
     pad: [u32; 3],
 }
 
 const UNIFORM_DWORDS: u32 = (std::mem::size_of::<UnpackUniforms>() / 4) as u32;
-const _: () = assert!(UNIFORM_DWORDS == 20);
+const _: () = assert!(UNIFORM_DWORDS == 24);
 
-const SRV_SLOTS: u32 = 3;
-const UAV_SLOTS: u32 = 4;
+const SRV_SLOTS: u32 = 4;
+const UAV_SLOTS: u32 = 5;
 const SLOTS_PER_DISPATCH: u32 = SRV_SLOTS + UAV_SLOTS;
 const RING_FRAMES: u32 = 16;
 const GROUP_EDGE: u32 = 8;
@@ -208,25 +314,30 @@ cbuffer UnpackUniforms : register(b0) {
     float3 cam_up;      float half_fov_tan_y;
     float3 cam_back;    uint  unpack_flags;
     float2 inv_render;  float2 viz_scale;
+    float2 hit_scale;   uint2 hit_max;
     uint   viz_mode;    uint3 _pad;
 };
-Texture2D<float4> src_rt0 : register(t0);
-Texture2D<float4> src_rt1 : register(t1);
-Texture2D<float4> src_rt2 : register(t2);
-RWTexture2D<float4> dst_diffuse  : register(u0);
-RWTexture2D<float4> dst_specular : register(u1);
-RWTexture2D<float4> dst_norm_rgh : register(u2);
-RWTexture2D<float>  dst_rough    : register(u3);
+Texture2D<float4> src_rt0      : register(t0);
+Texture2D<float4> src_rt1      : register(t1);
+Texture2D<float4> src_rt2      : register(t2);
+Texture2D<float4> src_hit_dist : register(t3);
+RWTexture2D<float4> dst_diffuse       : register(u0);
+RWTexture2D<float4> dst_specular      : register(u1);
+RWTexture2D<float4> dst_norm_rgh      : register(u2);
+RWTexture2D<float>  dst_rough         : register(u3);
+RWTexture2D<float>  dst_spec_hit_dist : register(u4);
 
 #ifdef VIZ_OVERLAY
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     int3 coord = int3(int2((float2(tid.xy) + 0.5) * viz_scale), 0);
     float4 nr = src_rt2.Load(coord);
+    float hd = saturate(src_hit_dist.Load(coord).x * 0.02);
     float3 rgb = (viz_mode == 1u) ? src_rt0.Load(coord).rgb
                : (viz_mode == 2u) ? src_rt1.Load(coord).rgb
                : (viz_mode == 3u) ? (nr.xyz * 0.5 + 0.5)
-               : nr.www;
+               : (viz_mode == 4u) ? nr.www
+               : hd.xxx;
     dst_diffuse[tid.xy] = float4(rgb, 1.0);
 }
 #else
@@ -269,17 +380,28 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float ndotv = saturate(dot(world_n, -view_ray));
     float3 spec = env_brdf_specular_albedo(f0, rough, ndotv);
 
+    float hit_d = 0.0;
+    if ((unpack_flags & 2u) != 0u) {
+        uint2 hc = min(uint2((float2(tid.xy) + 0.5) * hit_scale), hit_max);
+        float raw_t = src_hit_dist.Load(int3(int2(hc), 0)).x;
+        if (isfinite(raw_t) && raw_t > 0.0) {
+            hit_d = min(raw_t, 65504.0);
+        }
+    }
+
     // Cleared sky pixels carry zero across all three targets; emit neutral RR sky guides.
     if (!any(diffuse) && !any(rt1) && !any(rt2)) {
         diffuse = 0.5;
         spec = 0.0;
         world_n = 0.0;
         rough = 0.0;
+        hit_d = 0.0;
     }
-    dst_diffuse[tid.xy]  = float4(diffuse, 1.0);
-    dst_specular[tid.xy] = float4(spec, 1.0);
-    dst_norm_rgh[tid.xy] = float4(world_n, rough);
-    dst_rough[tid.xy]    = rough;
+    dst_diffuse[tid.xy]       = float4(diffuse, 1.0);
+    dst_specular[tid.xy]      = float4(spec, 1.0);
+    dst_norm_rgh[tid.xy]      = float4(world_n, rough);
+    dst_rough[tid.xy]         = rough;
+    dst_spec_hit_dist[tid.xy] = hit_d;
 }
 #endif
 "#;
@@ -288,6 +410,7 @@ const TARGET_FORMATS: [dxgi::DXGI_FORMAT; UAV_SLOTS as usize] = [
     dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
     dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
     dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT,
+    dxgi::DXGI_FORMAT_R16_FLOAT,
     dxgi::DXGI_FORMAT_R16_FLOAT,
 ];
 
@@ -541,7 +664,7 @@ impl ExtractorContext {
         tracing::info!(
             width = dims[0],
             height = dims[1],
-            "pegasus RR guide surfaces allocated (diffuse, specular, normal+roughness, roughness)"
+            "pegasus RR guide surfaces allocated (diffuse, specular, normal+roughness, roughness, specular_hit_distance)"
         );
         let fresh = Arc::new(GuideSurfaces { dims, resources });
         *guard = Some(Arc::clone(&fresh));
@@ -571,6 +694,7 @@ pub(crate) struct Guides {
     pub(crate) specular: *mut c_void,
     pub(crate) normals: *mut c_void,
     pub(crate) roughness: *mut c_void,
+    pub(crate) specular_hit_distance: Option<*mut c_void>,
     pub(crate) world_to_view: [f32; 16],
     pub(crate) view_to_clip: [f32; 16],
 }
@@ -666,20 +790,39 @@ pub(crate) fn record_guide_pass(
         linear_fmt(gb.formats[2]),
     ];
 
+    let hit_dist = find_fresh_hit_distance();
+    let has_hit_dist = hit_dist.is_some();
+    let (hit_dist_scale, hit_dist_max) = match hit_dist.as_ref() {
+        Some(hd) => (
+            [
+                hd.dims[0] as f32 / render_dims[0].max(1) as f32,
+                hd.dims[1] as f32 / render_dims[1].max(1) as f32,
+            ],
+            [hd.dims[0].saturating_sub(1), hd.dims[1].saturating_sub(1)],
+        ),
+        None => ([1.0, 1.0], [0, 0]),
+    };
+
+    let mut unpack_flags =
+        u32::from(gb.albedo_is_srgb && rt0_view_fmt != dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    if has_hit_dist {
+        unpack_flags |= 2u32;
+    }
+
     let uniforms = UnpackUniforms {
         cam_right: cam.axes[0],
         half_fov_tan_x: cam.tangents[0],
         cam_up: cam.axes[1],
         half_fov_tan_y: cam.tangents[1],
         cam_back: cam.axes[2],
-        unpack_flags: u32::from(
-            gb.albedo_is_srgb && rt0_view_fmt != dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        ),
+        unpack_flags,
         inv_render_dims: [
             1.0 / render_dims[0].max(1) as f32,
             1.0 / render_dims[1].max(1) as f32,
         ],
         viz_uv_scale: [1.0, 1.0],
+        hit_dist_scale,
+        hit_dist_max,
         viz_channel: 0,
         pad: [0; 3],
     };
@@ -687,6 +830,13 @@ pub(crate) fn record_guide_pass(
     const STATE_NON_PS_SRV: u32 = 0x40;
     for (guest_ptr, copy) in &gb.surfaces {
         cmd_list.uses(*guest_ptr as crate::object::This, copy, STATE_NON_PS_SRV);
+    }
+    if let Some(hd) = hit_dist.as_ref() {
+        cmd_list.uses(
+            hd.guest_ptr as crate::object::This,
+            &hd.surface,
+            STATE_NON_PS_SRV,
+        );
     }
 
     let pairs: Vec<[crate::barriers::TextureBarrier; 2]> = guides
@@ -715,7 +865,7 @@ pub(crate) fn record_guide_pass(
         .note_op(|| String::from("pegasus RR guide unpack (diffuse/specular/normal/roughness)"));
 
     let base_slot = ctx.alloc_ring_base();
-    let raw_list = &cmd_list.list;
+    let raw_list = cmd_list.d3d_list();
     // SAFETY: open command list, live descriptors, and tracked textures kept alive below.
     unsafe {
         for (idx, ((_, copy), fmt)) in gb.surfaces.iter().zip(srv_formats).enumerate() {
@@ -724,6 +874,14 @@ pub(crate) fn record_guide_pass(
                 .CreateShaderResourceView(&copy.texture, Some(&tex2d_srv(fmt)), dst);
             crate::shows::wrote(dst, Some(&copy.texture), "pegasus RR gbuffer SRV");
         }
+        let (hd_tex, hd_fmt) = match hit_dist.as_ref() {
+            Some(hd) => (&hd.surface.texture, hd.srv_format),
+            None => (&gb.surfaces[0].1.texture, srv_formats[0]),
+        };
+        let hd_dst = ctx.cpu_handle(base_slot + 3);
+        host.device
+            .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
+        crate::shows::wrote(hd_dst, Some(hd_tex), "pegasus RR specular hit-distance SRV");
         for (idx, (tex, fmt)) in guides.resources.iter().zip(TARGET_FORMATS).enumerate() {
             let dst = ctx.cpu_handle(base_slot + SRV_SLOTS + idx as u32);
             host.device.CreateUnorderedAccessView(
@@ -754,6 +912,19 @@ pub(crate) fn record_guide_pass(
     for (_, copy) in &gb.surfaces {
         cmd_list.hold(Box::new(Arc::clone(copy)));
     }
+    if let Some(hd) = hit_dist.as_ref() {
+        cmd_list.hold(Box::new(Arc::clone(&hd.surface)));
+        if HIT_DIST_BOUND_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                hit_w = hd.dims[0],
+                hit_h = hd.dims[1],
+                hit_fmt = hd.srv_format.0,
+                render_w = render_dims[0],
+                render_h = render_dims[1],
+                "pegasus RR bound world-space SpecularHitDistance guide (DLSSD.SpecularHitDistance)"
+            );
+        }
+    }
     draw_state.after_foreign(cmd_list);
 
     if GUIDE_PASS_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -767,6 +938,7 @@ pub(crate) fn record_guide_pass(
                 gb.formats[0].0, gb.formats[1].0, gb.formats[2].0
             ),
             albedo_srgb = gb.albedo_is_srgb,
+            has_specular_hit_distance = has_hit_dist,
             "pegasus RR first guide unpack pass recorded"
         );
     }
@@ -776,6 +948,7 @@ pub(crate) fn record_guide_pass(
         specular: guides.resources[1].as_raw(),
         normals: guides.resources[2].as_raw(),
         roughness: guides.resources[3].as_raw(),
+        specular_hit_distance: has_hit_dist.then(|| guides.resources[4].as_raw()),
         world_to_view: cam.world_to_view,
         view_to_clip: cam.view_to_clip,
     })
@@ -794,6 +967,7 @@ fn active_viz_channel() -> u32 {
             "specular" | "2" => VizPolicy::Fixed(2),
             "normal" | "3" => VizPolicy::Fixed(3),
             "roughness" | "4" => VizPolicy::Fixed(4),
+            "hitdist" | "5" => VizPolicy::Fixed(5),
             s if s == "cycle" || s.starts_with("cycle:") => {
                 let period = s
                     .strip_prefix("cycle:")
@@ -877,6 +1051,8 @@ pub(crate) fn show(
             render_dims[0] as f32 / output_dims[0].max(1) as f32,
             render_dims[1] as f32 / output_dims[1].max(1) as f32,
         ],
+        hit_dist_scale: [1.0, 1.0],
+        hit_dist_max: [0, 0],
         viz_channel: channel,
         pad: [0; 3],
     };
@@ -886,16 +1062,16 @@ pub(crate) fn show(
         cmd_list,
         "layer: a Ray Reconstruction guide drawn over the picture",
     );
-    let raw_list = &cmd_list.list;
+    let raw_list = cmd_list.d3d_list();
     // SAFETY: open list, live output in UAV layout, and extracted guide SRVs.
     unsafe {
-        for (idx, (tex, fmt)) in guides
-            .resources
-            .iter()
-            .zip(TARGET_FORMATS)
-            .take(SRV_SLOTS as usize)
-            .enumerate()
-        {
+        let viz_srvs = [
+            (&guides.resources[0], TARGET_FORMATS[0]),
+            (&guides.resources[1], TARGET_FORMATS[1]),
+            (&guides.resources[2], TARGET_FORMATS[2]),
+            (&guides.resources[4], TARGET_FORMATS[4]),
+        ];
+        for (idx, (tex, fmt)) in viz_srvs.into_iter().enumerate() {
             let dst = ctx.cpu_handle(base_slot + idx as u32);
             host.device
                 .CreateShaderResourceView(tex, Some(&tex2d_srv(fmt)), dst);
@@ -932,4 +1108,46 @@ pub(crate) fn show(
 /// Returns total Ray Reconstruction guide unpack passes recorded so far.
 pub fn passes() -> u64 {
     GUIDE_PASS_COUNT.load(Ordering::Relaxed)
+}
+
+/// Returns total Ray Reconstruction frames where `DLSSD.SpecularHitDistance` was bound.
+pub fn hit_distance_passes() -> u64 {
+    HIT_DIST_BOUND_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raytrace_vbuffer_hit_distance_offsets_and_formats_match_verified_shaders() {
+        for hash in [
+            "6d7fe7745ab9c6d8",
+            "41d9434155880e8a",
+            "08e50a381bf0a55d",
+            "8e5d070d8d4793ea",
+        ] {
+            assert_eq!(raytrace_vbuffer_hit_dist_offset(hash), Some(576));
+        }
+        for hash in ["0fa0a1fcb90a8d21", "381ef16494cc782d"] {
+            assert_eq!(raytrace_vbuffer_hit_dist_offset(hash), Some(544));
+        }
+        assert_eq!(raytrace_vbuffer_hit_dist_offset("b1eb5db361c10621"), None);
+
+        assert_eq!(
+            hit_dist_srv_format(dxgi::DXGI_FORMAT_R16_FLOAT),
+            Some(dxgi::DXGI_FORMAT_R16_FLOAT)
+        );
+        assert_eq!(
+            hit_dist_srv_format(dxgi::DXGI_FORMAT_R16_TYPELESS),
+            Some(dxgi::DXGI_FORMAT_R16_FLOAT)
+        );
+        assert_eq!(
+            hit_dist_srv_format(dxgi::DXGI_FORMAT_R32_TYPELESS),
+            Some(dxgi::DXGI_FORMAT_R32_FLOAT)
+        );
+        assert_eq!(hit_dist_srv_format(dxgi::DXGI_FORMAT_R8_UINT), None);
+        assert_eq!(TARGET_FORMATS[4], dxgi::DXGI_FORMAT_R16_FLOAT);
+        assert_eq!(UNIFORM_DWORDS, 24);
+    }
 }

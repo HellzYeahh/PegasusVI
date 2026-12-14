@@ -180,25 +180,23 @@ fn one_batch_maps_each_range_to_its_heap_place_on_hardware() {
     let list = host.new_list().unwrap();
     // SAFETY: an open list; both buffers live through the run.
     unsafe {
-        list.list
+        list.d3d_list()
             .CopyBufferRegion(&reserved, 0, &source, 0, N * TILE)
     };
     list.close();
-    run(host, &queue, &[Some(list.list.cast().unwrap())]);
+    run(host, &queue, &[Some(list.raw_d3d_list().cast().unwrap())]);
 
     let backs: Vec<ID3D12Resource> = (0..3).map(|_| readback(host, N * TILE)).collect();
     let list = host.new_list().unwrap();
     // SAFETY: as above.
     unsafe {
-        list.list
-            .CopyBufferRegion(&backs[0], 0, &reserved, 0, N * TILE);
-        list.list
-            .CopyBufferRegion(&backs[1], 0, &views[0], 0, N * TILE);
-        list.list
-            .CopyBufferRegion(&backs[2], 0, &views[1], 0, N * TILE);
+        let cmd = list.d3d_list();
+        cmd.CopyBufferRegion(&backs[0], 0, &reserved, 0, N * TILE);
+        cmd.CopyBufferRegion(&backs[1], 0, &views[0], 0, N * TILE);
+        cmd.CopyBufferRegion(&backs[2], 0, &views[1], 0, N * TILE);
     }
     list.close();
-    run(host, &queue, &[Some(list.list.cast().unwrap())]);
+    run(host, &queue, &[Some(list.raw_d3d_list().cast().unwrap())]);
     assert_eq!(tiles_of(&backs[0], N), "1,2,0,4,5,0,7,0");
     assert_eq!(tiles_of(&backs[1], N), "0,5,0,0,0,1,2,0");
     assert_eq!(tiles_of(&backs[2], N), "4,0,0,0,0,0,0,7");
@@ -209,9 +207,12 @@ fn one_batch_maps_each_range_to_its_heap_place_on_hardware() {
     let back = readback(host, N * TILE);
     let list = host.new_list().unwrap();
     // SAFETY: as above.
-    unsafe { list.list.CopyBufferRegion(&back, 0, &reserved, 0, N * TILE) };
+    unsafe {
+        list.d3d_list()
+            .CopyBufferRegion(&back, 0, &reserved, 0, N * TILE)
+    };
     list.close();
-    run(host, &queue, &[Some(list.list.cast().unwrap())]);
+    run(host, &queue, &[Some(list.raw_d3d_list().cast().unwrap())]);
     assert_eq!(tiles_of(&back, N), "0,2,0,0,5,0,7,0");
 }
 

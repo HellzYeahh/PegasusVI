@@ -31,9 +31,10 @@ use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device,
+    ID3D12Heap, ID3D12Resource,
 };
 use windows::{
     Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC,
@@ -42,9 +43,14 @@ use windows::{
 
 use crate::hostmem::{self, HostPool, MemoryPlace};
 
-const BACKING_HEAP_BYTES: u64 = 128 << 20;
-const MAX_SUBALLOC_BYTES: u64 = 32 << 20;
+const CARD_BACKING_HEAP_BYTES: u64 = 128 << 20;
+const BAR_UPLOAD_BACKING_HEAP_BYTES: u64 = 64 << 20;
+const UPLOAD_BACKING_HEAP_BYTES: u64 = 32 << 20;
+const SHARED_BACKING_HEAP_BYTES: u64 = 16 << 20;
 const PLACEMENT_GRANULARITY: u64 = 64 << 10;
+/// Minimum sub-allocation alignment floor under Agility `1.621` `TIGHT_ALIGNMENT` Tier 1
+/// (ensures constant/structured buffer view alignment across NVIDIA, AMD, and Intel).
+const TIGHT_ALIGN_FLOOR: u64 = 256;
 
 /// Which memory a backing heap is made of. The value indexes `ARENAS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,12 +64,56 @@ pub(crate) enum HeapKind {
     ReadBackMemory,
     /// Write-back system memory (`CUSTOM`, pool `L0`) that shaders can also use.
     Shared,
+    /// ReBAR CPU-write-only VRAM upload memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+    /// Sub-allocates `HostList::upload`, `texevents::bar_slab`, and RT tables without
+    /// per-allocation kernel `CreateCommittedResource` WDDM VidMm paging stalls.
+    BarUpload,
 }
 
 impl HeapKind {
+    /// Backing heap size tuned per pool so `Shared` and `ReadBackMemory` never pin
+    /// oversized `128 MiB` L0 slabs for a few MiB of transient buffers, while `BarUpload`
+    /// holds `32 MiB` texture slabs and tight-aligned command-list uploads with zero churn.
+    #[inline]
+    pub(crate) const fn backing_bytes(self) -> u64 {
+        match self {
+            HeapKind::CardMemory => CARD_BACKING_HEAP_BYTES,
+            HeapKind::BarUpload => BAR_UPLOAD_BACKING_HEAP_BYTES,
+            HeapKind::UploadMemory => UPLOAD_BACKING_HEAP_BYTES,
+            HeapKind::ReadBackMemory | HeapKind::Shared => SHARED_BACKING_HEAP_BYTES,
+        }
+    }
+
+    /// Maximum single placed sub-allocation accepted by this heap kind (`<= backing / 2`,
+    /// capped at `32 MiB` for `CardMemory` and `BarUpload`).
+    #[inline]
+    const fn max_suballoc_bytes(self) -> u64 {
+        match self {
+            HeapKind::CardMemory | HeapKind::BarUpload => 32 << 20,
+            HeapKind::UploadMemory => 16 << 20,
+            HeapKind::ReadBackMemory | HeapKind::Shared => 8 << 20,
+        }
+    }
+
+    /// Heap creation flags: applies `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` strictly to
+    /// overwritten staging/upload/BAR/shared buffer heaps (never RT/DS targets;
+    /// `CardMemory` stays zeroed for sparse tile runs and indirect scratch).
+    #[inline]
+    fn heap_flags(self) -> windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS {
+        match self {
+            HeapKind::CardMemory => D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            HeapKind::UploadMemory
+            | HeapKind::ReadBackMemory
+            | HeapKind::Shared
+            | HeapKind::BarUpload => {
+                crate::agility12::heap_flags_not_zeroed(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, false)
+            }
+        }
+    }
+
     #[inline]
     fn memory_place(self) -> MemoryPlace {
-        if self == HeapKind::CardMemory {
+        if matches!(self, HeapKind::CardMemory | HeapKind::BarUpload) {
             MemoryPlace::Vram
         } else {
             MemoryPlace::Pc
@@ -77,6 +127,7 @@ impl HeapKind {
             HeapKind::UploadMemory => D3D12_HEAP_TYPE_UPLOAD,
             HeapKind::ReadBackMemory => D3D12_HEAP_TYPE_READBACK,
             HeapKind::Shared => D3D12_HEAP_TYPE_CUSTOM,
+            HeapKind::BarUpload => D3D12_HEAP_TYPE_GPU_UPLOAD,
         };
         if self == HeapKind::Shared {
             props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
@@ -118,6 +169,7 @@ impl FreeExtentMap {
         self.total_free == self.capacity
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn find_first_fit(&self, req_len: u64) -> Option<(u64, u64)> {
         self.spans
             .iter()
@@ -125,11 +177,41 @@ impl FreeExtentMap {
             .map(|(&off, &span_len)| (off, span_len))
     }
 
+    /// Finds the lowest free span that can hold `req_len` bytes starting at a multiple of `align`.
+    /// Returns `(span_start, span_len, aligned_offset)`.
+    fn find_first_fit_aligned(&self, req_len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let step = align.max(1);
+        for (&span_start, &span_len) in &self.spans {
+            if span_len < req_len {
+                continue;
+            }
+            let Some(aligned) = span_start.checked_next_multiple_of(step) else {
+                continue;
+            };
+            let lead = aligned - span_start;
+            if span_len >= lead && span_len - lead >= req_len {
+                return Some((span_start, span_len, aligned));
+            }
+        }
+        None
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn carve(&mut self, offset: u64, span_len: u64, req_len: u64) {
-        self.spans.remove(&offset);
-        let leftover = span_len - req_len;
-        if leftover > 0 {
-            self.spans.insert(offset + req_len, leftover);
+        self.carve_aligned(offset, span_len, offset, req_len);
+    }
+
+    /// Carves `[aligned_offset, aligned_offset + req_len)` out of `[span_start, span_start + span_len)`,
+    /// returning any leading alignment padding and trailing remainder back into `spans`.
+    fn carve_aligned(&mut self, span_start: u64, span_len: u64, aligned_offset: u64, req_len: u64) {
+        self.spans.remove(&span_start);
+        let lead = aligned_offset - span_start;
+        if lead > 0 {
+            self.spans.insert(span_start, lead);
+        }
+        let tail = span_len - lead - req_len;
+        if tail > 0 {
+            self.spans.insert(aligned_offset + req_len, tail);
         }
         self.total_free -= req_len;
     }
@@ -169,8 +251,12 @@ impl KindArena {
         }
     }
 
-    fn try_allocate_existing(&mut self, aligned_len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-        let mut best: Option<(u64, usize, u64, u64)> = None;
+    fn try_allocate_existing(
+        &mut self,
+        aligned_len: u64,
+        align: u64,
+    ) -> Option<(ID3D12Heap, usize, u64)> {
+        let mut best: Option<(u64, usize, u64, u64, u64)> = None;
         for (slot_idx, entry) in self.heaps_by_slot.iter().enumerate() {
             let Some(backing) = entry.as_ref() else {
                 continue;
@@ -178,20 +264,30 @@ impl KindArena {
             if backing.extents.total_free < aligned_len {
                 continue;
             }
-            if let Some((offset, span_len)) = backing.extents.find_first_fit(aligned_len) {
+            if let Some((span_start, span_len, aligned_off)) =
+                backing.extents.find_first_fit_aligned(aligned_len, align)
+            {
                 let better = match best {
                     None => true,
                     Some((best_free, ..)) => backing.extents.total_free < best_free,
                 };
                 if better {
-                    best = Some((backing.extents.total_free, slot_idx, offset, span_len));
+                    best = Some((
+                        backing.extents.total_free,
+                        slot_idx,
+                        span_start,
+                        span_len,
+                        aligned_off,
+                    ));
                 }
             }
         }
-        let (_, slot_idx, offset, span_len) = best?;
+        let (_, slot_idx, span_start, span_len, aligned_off) = best?;
         let backing = self.heaps_by_slot[slot_idx].as_mut()?;
-        backing.extents.carve(offset, span_len, aligned_len);
-        Some((backing.com_heap.clone(), slot_idx, offset))
+        backing
+            .extents
+            .carve_aligned(span_start, span_len, aligned_off, aligned_len);
+        Some((backing.com_heap.clone(), slot_idx, aligned_off))
     }
 
     fn install_heap(&mut self, backing: BackingHeap) -> usize {
@@ -238,7 +334,8 @@ impl KindArena {
 // SAFETY: `ID3D12Heap` COM pointers are thread-safe; free-list mutations occur under `ARENAS`.
 unsafe impl Send for KindArena {}
 
-static ARENAS: Mutex<[KindArena; 4]> = Mutex::new([
+static ARENAS: Mutex<[KindArena; 5]> = Mutex::new([
+    KindArena::empty(),
     KindArena::empty(),
     KindArena::empty(),
     KindArena::empty(),
@@ -250,6 +347,7 @@ struct HeapStats {
     buffers_returned: AtomicU64,
     leaked_slices: AtomicU64,
     heaps_released: AtomicU64,
+    tight_buffers_placed: AtomicU64,
 }
 
 impl HeapStats {
@@ -259,13 +357,14 @@ impl HeapStats {
             buffers_returned: AtomicU64::new(0),
             leaked_slices: AtomicU64::new(0),
             heaps_released: AtomicU64::new(0),
+            tight_buffers_placed: AtomicU64::new(0),
         }
     }
 }
 
 static STATS: HeapStats = HeapStats::zero();
 
-fn lock_arenas() -> std::sync::MutexGuard<'static, [KindArena; 4]> {
+fn lock_arenas() -> std::sync::MutexGuard<'static, [KindArena; 5]> {
     ARENAS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -274,11 +373,12 @@ fn checkout_slice(
     device: &ID3D12Device,
     heap_kind: HeapKind,
     aligned_len: u64,
+    align: u64,
 ) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut arenas = lock_arenas();
         let arena = &mut arenas[heap_kind as usize];
-        if let Some(found) = arena.try_allocate_existing(aligned_len) {
+        if let Some(found) = arena.try_allocate_existing(aligned_len, align) {
             return Some(found);
         }
         if arena.creation_failed {
@@ -286,14 +386,15 @@ fn checkout_slice(
         }
     }
 
+    let backing_bytes = heap_kind.backing_bytes();
     let heap_desc = D3D12_HEAP_DESC {
-        SizeInBytes: BACKING_HEAP_BYTES,
+        SizeInBytes: backing_bytes,
         Properties: heap_kind.heap_properties(),
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: heap_kind.heap_flags(),
     };
     let mut created: Option<ID3D12Heap> = None;
-    // SAFETY: valid device and 128 MiB buffer-only heap descriptor; runs unlocked.
+    // SAFETY: valid device and buffer-only heap descriptor; runs unlocked.
     let hr = unsafe { device.CreateHeap(&heap_desc, &mut created) };
     let Some(com_heap) = hr.ok().and(created) else {
         let mut arenas = lock_arenas();
@@ -302,39 +403,50 @@ fn checkout_slice(
             arena.creation_failed = true;
             tracing::warn!(
                 kind = heap_kind as usize,
-                "heaps: CreateHeap(128MiB) failed; falling back to committed buffers for this kind"
+                size_mb = backing_bytes >> 20,
+                "heaps: CreateHeap failed; falling back to committed buffers for this kind"
             );
         }
         return None;
     };
 
-    crate::made::at("placed buffer heap", BACKING_HEAP_BYTES);
-    hostmem::heap_of_pieces(heap_kind.memory_place(), BACKING_HEAP_BYTES);
-    let prio = if heap_kind == HeapKind::CardMemory {
-        crate::residency::Rank::Critical
-    } else {
-        crate::residency::Rank::Low
+    crate::made::at("placed buffer heap", backing_bytes);
+    hostmem::heap_of_pieces(heap_kind.memory_place(), backing_bytes);
+    let prio = match heap_kind {
+        HeapKind::CardMemory => crate::residency::Rank::Critical,
+        HeapKind::BarUpload => crate::residency::Rank::Elevated,
+        _ => crate::residency::Rank::Low,
     };
     crate::residency::set_heap(device, &com_heap, prio);
     crate::host::name(&com_heap, || String::from("pegasus placed-buffer heap"));
 
     let backing = BackingHeap {
         com_heap: com_heap.clone(),
-        extents: FreeExtentMap::with_initial_alloc(BACKING_HEAP_BYTES, aligned_len),
+        extents: FreeExtentMap::with_initial_alloc(backing_bytes, aligned_len),
     };
     let slot_idx = lock_arenas()[heap_kind as usize].install_heap(backing);
     Some((com_heap, slot_idx, 0))
 }
 
 fn return_slice(heap_kind: HeapKind, slot_idx: usize, offset: u64, len: u64, count_buffer: bool) {
-    let max_empty_spares = if heap_kind == HeapKind::CardMemory {
-        if crate::low_vram::is_active() {
-            crate::low_vram::card_spare_heaps()
-        } else {
-            crate::resident::card_spare_heaps()
+    let max_empty_spares = match heap_kind {
+        HeapKind::CardMemory => {
+            if crate::low_vram::is_active() {
+                crate::low_vram::card_spare_heaps()
+            } else {
+                crate::resident::card_spare_heaps()
+            }
         }
-    } else {
-        1
+        HeapKind::BarUpload => {
+            if crate::resident::is_active()
+                && crate::resident::pressure() == crate::resident::Pressure::Normal
+            {
+                2
+            } else {
+                1
+            }
+        }
+        _ => 1,
     };
     let evicted =
         lock_arenas()[heap_kind as usize].release_slice(slot_idx, offset, len, max_empty_spares);
@@ -342,7 +454,7 @@ fn return_slice(heap_kind: HeapKind, slot_idx: usize, offset: u64, len: u64, cou
         STATS.buffers_returned.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(heap_to_drop) = evicted {
-        hostmem::heap_of_pieces_gone(heap_kind.memory_place(), BACKING_HEAP_BYTES);
+        hostmem::heap_of_pieces_gone(heap_kind.memory_place(), heap_kind.backing_bytes());
         STATS.heaps_released.fetch_add(1, Ordering::Relaxed);
         drop(heap_to_drop);
     }
@@ -370,7 +482,10 @@ pub(crate) fn trim_card_spares(keep_empty: usize) {
         drop_list
     };
     for heap_to_drop in evicted {
-        hostmem::heap_of_pieces_gone(HeapKind::CardMemory.memory_place(), BACKING_HEAP_BYTES);
+        hostmem::heap_of_pieces_gone(
+            HeapKind::CardMemory.memory_place(),
+            HeapKind::CardMemory.backing_bytes(),
+        );
         STATS.heaps_released.fetch_add(1, Ordering::Relaxed);
         drop(heap_to_drop);
     }
@@ -478,10 +593,32 @@ impl ExtentReclaimer {
     }
 }
 
+/// Computes placed buffer `(slice_size, slice_align)` from a driver `GetResourceAllocationInfo`
+/// query under Agility `1.621` `TIGHT_ALIGNMENT` Tier 1, or falls back to `64 KiB`.
+#[inline]
+fn resolve_tight_layout(
+    byte_size: u64,
+    queried_size: u64,
+    queried_align: u64,
+) -> Option<(u64, u64)> {
+    if queried_size == 0 || queried_size == u64::MAX || !queried_align.is_power_of_two() {
+        return None;
+    }
+    let align = queried_align.max(TIGHT_ALIGN_FLOOR);
+    let size = queried_size
+        .max(byte_size.max(1))
+        .checked_next_multiple_of(align)?;
+    Some((size, align))
+}
+
 /// Sub-allocates a placed D3D12 buffer of `byte_size` from a backing heap of `kind`.
 ///
-/// Returns `None` if `byte_size` exceeds `32 MiB` or placement fails, signaling
-/// the caller to fall back to `CreateCommittedResource`.
+/// Uses Agility `1.621` `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` Tier 1 for eligible
+/// non-UAV, non-RTAS buffers (packing small SRV/CBV/VB/IB/Upload/ReadBack buffers down to
+/// `256 B` instead of `64 KiB`), with automatic `64 KiB` fallback on older drivers/GPUs.
+///
+/// Returns `None` if `byte_size` exceeds the heap kind's sub-allocation ceiling or placement
+/// fails, signaling the caller to fall back to `CreateCommittedResource`.
 #[track_caller]
 pub(crate) fn placed_buffer(
     device: &ID3D12Device,
@@ -491,14 +628,10 @@ pub(crate) fn placed_buffer(
     initial_state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let aligned = byte_size.max(1).next_multiple_of(PLACEMENT_GRANULARITY);
-    if aligned > MAX_SUBALLOC_BYTES {
-        return None;
-    }
-    let (com_heap, slot_idx, offset) = checkout_slice(device, heap_kind, aligned)?;
-    let res_desc = D3D12_RESOURCE_DESC {
+    let width = byte_size.max(1);
+    let mut res_desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: byte_size.max(1),
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -511,8 +644,39 @@ pub(crate) fn placed_buffer(
         ..Default::default()
     };
 
+    let mut is_tight = false;
+    let (aligned, align) = if crate::agility12::tight_alignment_enabled()
+        && crate::agility12::buffer_eligible_for_tight_alignment(flags, initial_state)
+    {
+        let mut tight_desc = res_desc;
+        tight_desc.Alignment = 0;
+        tight_desc.Flags = flags | crate::agility12::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+        // SAFETY: valid device and 1-element buffer descriptor with `Alignment == 0`.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[tight_desc]) };
+        if let Some((size, step)) = resolve_tight_layout(width, info.SizeInBytes, info.Alignment) {
+            res_desc = tight_desc;
+            is_tight = true;
+            (size, step)
+        } else {
+            (
+                width.next_multiple_of(PLACEMENT_GRANULARITY),
+                PLACEMENT_GRANULARITY,
+            )
+        }
+    } else {
+        (
+            width.next_multiple_of(PLACEMENT_GRANULARITY),
+            PLACEMENT_GRANULARITY,
+        )
+    };
+
+    if aligned > heap_kind.max_suballoc_bytes() {
+        return None;
+    }
+    let (com_heap, slot_idx, offset) = checkout_slice(device, heap_kind, aligned, align)?;
+
     let mut placed_res: Option<ID3D12Resource> = None;
-    // SAFETY: `com_heap` owns an exclusive `[offset, offset + aligned)` slice.
+    // SAFETY: `com_heap` owns an exclusive `[offset, offset + aligned)` slice aligned to `align`.
     let hr = unsafe {
         device.CreatePlacedResource(
             &com_heap,
@@ -530,6 +694,8 @@ pub(crate) fn placed_buffer(
             tracing::warn!(
                 error = ?hr.err(),
                 byte_size,
+                is_tight,
+                align,
                 kind = heap_kind as usize,
                 "heaps: CreatePlacedResource failed; falling back to committed buffer (logged once)"
             );
@@ -546,6 +712,9 @@ pub(crate) fn placed_buffer(
     }
     hostmem::piece(bucket, heap_kind.memory_place(), aligned);
     STATS.buffers_placed.fetch_add(1, Ordering::Relaxed);
+    if is_tight {
+        STATS.tight_buffers_placed.fetch_add(1, Ordering::Relaxed);
+    }
     Some(placed_buffer)
 }
 
@@ -600,11 +769,12 @@ pub(crate) fn tiles(
 ) -> Option<TileRun> {
     if byte_len == 0
         || !byte_len.is_multiple_of(PLACEMENT_GRANULARITY)
-        || byte_len > MAX_SUBALLOC_BYTES
+        || byte_len > heap_kind.max_suballoc_bytes()
     {
         return None;
     }
-    let (com_heap, slot_idx, offset) = checkout_slice(device, heap_kind, byte_len)?;
+    let (com_heap, slot_idx, offset) =
+        checkout_slice(device, heap_kind, byte_len, PLACEMENT_GRANULARITY)?;
     hostmem::piece(bucket, heap_kind.memory_place(), byte_len);
     Some(TileRun {
         com_heap,
@@ -614,6 +784,12 @@ pub(crate) fn tiles(
         heap_kind,
         bucket,
     })
+}
+
+/// Number of buffers placed using Agility `1.621` `TIGHT_ALIGNMENT` Tier 1.
+#[inline]
+pub(crate) fn tight_placed_count() -> u64 {
+    STATS.tight_buffers_placed.load(Ordering::Relaxed)
 }
 
 /// Returns `[placed, returned, leaked, active_heaps, released_heaps]` for `crate::made`.
@@ -661,6 +837,70 @@ mod tests {
         assert_eq!(map.spans.len(), 1);
         assert_eq!(map.spans.get(&0), Some(&cap));
         assert!(map.is_completely_empty());
+    }
+
+    #[test]
+    fn aligned_free_extent_map_packs_tight_and_64k_slices_cleanly() {
+        let cap = 2 * PLACEMENT_GRANULARITY;
+        // Start with a single 256-byte tight-aligned buffer at offset 0.
+        let mut map = FreeExtentMap::with_initial_alloc(cap, 256);
+        assert_eq!(map.total_free, cap - 256);
+
+        // Next 512-byte tight buffer aligns to 256 -> lands right at offset 256.
+        let (s1, l1, off1) = map.find_first_fit_aligned(512, 256).unwrap();
+        assert_eq!(off1, 256);
+        map.carve_aligned(s1, l1, off1, 512);
+
+        // A 64 KiB tile run skips over [768, 65536) and lands at 65536, preserving leading gap!
+        let (s2, l2, off2) = map
+            .find_first_fit_aligned(PLACEMENT_GRANULARITY, PLACEMENT_GRANULARITY)
+            .unwrap();
+        assert_eq!(off2, PLACEMENT_GRANULARITY);
+        map.carve_aligned(s2, l2, off2, PLACEMENT_GRANULARITY);
+        assert_eq!(map.spans.get(&768), Some(&(PLACEMENT_GRANULARITY - 768)));
+
+        // Releasing all three slices coalesces completely back to [0, cap).
+        map.release_coalesced(off2, PLACEMENT_GRANULARITY);
+        map.release_coalesced(off1, 512);
+        map.release_coalesced(0, 256);
+        assert!(map.is_completely_empty());
+        assert_eq!(map.spans.len(), 1);
+        assert_eq!(map.spans.get(&0), Some(&cap));
+    }
+
+    #[test]
+    fn tight_layout_math_and_per_kind_heap_sizes() {
+        // Tier 1 driver reporting 8 B alignment gets floored safely to 256 B.
+        assert_eq!(resolve_tight_layout(64, 64, 8), Some((256, 256)));
+        assert_eq!(resolve_tight_layout(1024, 1024, 256), Some((1024, 256)));
+        assert_eq!(resolve_tight_layout(4096, 4096, 4096), Some((4096, 4096)));
+        // Invalid/error GetResourceAllocationInfo falls back cleanly (None -> 64 KiB).
+        assert_eq!(resolve_tight_layout(256, u64::MAX, 256), None);
+        assert_eq!(resolve_tight_layout(256, 256, 0), None);
+        assert_eq!(resolve_tight_layout(256, 256, 300), None);
+
+        // Smaller backing heaps for Shared & ReadBack avoid pinning 128 MiB L0 slabs;
+        // BarUpload pools 64 MiB GPU_UPLOAD heaps with CREATE_NOT_ZEROED.
+        assert_eq!(HeapKind::CardMemory.backing_bytes(), 128 << 20);
+        assert_eq!(HeapKind::BarUpload.backing_bytes(), 64 << 20);
+        assert_eq!(HeapKind::UploadMemory.backing_bytes(), 32 << 20);
+        assert_eq!(HeapKind::ReadBackMemory.backing_bytes(), 16 << 20);
+        assert_eq!(HeapKind::Shared.backing_bytes(), 16 << 20);
+        assert_ne!(
+            HeapKind::BarUpload.heap_flags().0
+                & windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0,
+            0
+        );
+        assert_ne!(
+            HeapKind::UploadMemory.heap_flags().0
+                & windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0,
+            0
+        );
+        assert_eq!(
+            HeapKind::CardMemory.heap_flags().0
+                & windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0,
+            0
+        );
     }
 }
 

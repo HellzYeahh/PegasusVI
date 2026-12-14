@@ -166,21 +166,33 @@ pub(super) fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A card buffer the CPU maps, with its mapping, for a window of `size`
 /// bytes, when the window may be mapped ([`WINDOW_MAPPED_MOST`]).
 pub(super) fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    buffer_mapped_for(size, size)
+}
+
+/// A ReBAR `GPU_UPLOAD` VRAM buffer of `alloc_size` bytes mapped for CPU writes,
+/// booking `book_len` (`Shadow::len`) against `MAPPED[0]` so `Shadow::drop` unbooks
+/// the exact byte count. Eliminates L0 `SHARED` mirrors for small-to-medium mirrored
+/// title buffers on ReBAR GPUs in Resident Mode.
+pub(super) fn buffer_mapped_for(
+    alloc_size: u64,
+    book_len: u64,
+) -> Option<(ID3D12Resource, *mut u8)> {
     let maker = host()?;
     let window_most = if crate::resident::is_active() {
         crate::resident::shadow_window_mapped_most()
     } else {
         WINDOW_MAPPED_MOST
     };
-    let booked = crate::cardmem::may_place(size) && book_within(&MAPPED[0], size, window_most);
+    let booked =
+        crate::cardmem::may_place(alloc_size) && book_within(&MAPPED[0], book_len, window_most);
     if !booked {
         tally(&MAPPED[2], 1);
         return None;
     }
-    let mapped = maker.mapped_card_buffer(HostPool::Copies, size, true);
+    let mapped = maker.mapped_card_buffer(HostPool::Copies, alloc_size, true);
     match mapped {
         Some(_) => tally(&MAPPED[1], 1),
-        None => unbook(&MAPPED[0], size),
+        None => unbook(&MAPPED[0], book_len),
     }
     mapped
 }

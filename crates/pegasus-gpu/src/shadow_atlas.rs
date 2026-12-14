@@ -80,6 +80,12 @@ impl Role {
     }
 }
 
+/// Returns `true` when `shader_hash` triggers shadow-atlas restore/unpack hooks.
+#[inline]
+pub(crate) fn touches_shader(shader_hash: &str) -> bool {
+    Role::of(shader_hash).is_some()
+}
+
 /// The host texture behind the atlas view `role`'s shader is bound to, with its description.
 /// None unless it is a single-sample, single-slice 2D `R8_UINT` texture.
 fn bound_atlas(
@@ -154,6 +160,51 @@ const SUBRESOURCE_0: [u32; 6] = [0; 6];
 static DISABLED: OnceLock<String> = OnceLock::new();
 static UNPACKS: AtomicU64 = AtomicU64::new(0);
 static RESTORES: AtomicU64 = AtomicU64::new(0);
+static RR_BYPASS_POISSON: AtomicU64 = AtomicU64::new(0);
+static RR_BYPASS_LDS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RrBypassKind {
+    /// `CS_DenoiseShadowMaskPoissonDisc[Packed]`: reads `+0x80` (`dword 32`), writes `+0x120` (`dword 72`).
+    PoissonAtlas,
+    /// `CS_DenoiseShadowMask[LDS][Packed]`: reads `+0x20` (`dword 8`), writes `+0x40` (`dword 16`).
+    LdsMask,
+}
+
+fn rr_bypass_kind(rr_active: bool, flag_enabled: bool, shader_hash: &str) -> Option<RrBypassKind> {
+    if !rr_active || !flag_enabled {
+        return None;
+    }
+    match shader_hash {
+        "b1eb5db361c10621" | "c07823591d4c66c0" => Some(RrBypassKind::PoissonAtlas),
+        "0ea6fac38d096770" | "a7ea75e2653e54d1" | "04e36794ef6fdf63" | "1963cfb471a3cf19" => {
+            Some(RrBypassKind::LdsMask)
+        }
+        _ => None,
+    }
+}
+
+fn bound_texture_2d(
+    state: &crate::draw::State,
+    table_byte_offset: u64,
+    expect_uav: bool,
+) -> Option<(Arc<HostTexture>, D3D12_RESOURCE_DESC)> {
+    let table = state.compute_table(1)?;
+    let title_resource = match (
+        expect_uav,
+        crate::descriptor::view(table + table_byte_offset)?,
+    ) {
+        (true, View::Unordered(r, _, _)) | (false, View::Shader(r, _)) => r,
+        _ => return None,
+    };
+    let texture = resource::host_copy_made(title_resource as This)?;
+    // SAFETY: live host texture held by `Arc`.
+    let desc = unsafe { texture.texture.GetDesc() };
+    let ok = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1;
+    ok.then_some((texture, desc))
+}
 
 fn disable(reason: String) {
     if DISABLED.set(reason).is_ok()
@@ -446,12 +497,12 @@ fn copy_texture(
         crate::barriers::around_for(dst, SUBRESOURCE_0, dst_rests, ACCESS_COPY_DEST, compute);
     let [src_in, src_out] =
         crate::barriers::around_for(src, SUBRESOURCE_0, src_rests, ACCESS_COPY_SOURCE, compute);
+    let cmd = list.d3d_list();
     // SAFETY: an open list and live textures, both kept on the list below.
     unsafe {
-        crate::barriers::record_textures(&list.list, &[dst_in, src_in]);
-        list.list
-            .CopyTextureRegion(&subresource_0(dst), 0, 0, 0, &subresource_0(src), None);
-        crate::barriers::record_textures(&list.list, &[dst_out, src_out]);
+        crate::barriers::record_textures(cmd, &[dst_in, src_in]);
+        cmd.CopyTextureRegion(&subresource_0(dst), 0, 0, 0, &subresource_0(src), None);
+        crate::barriers::record_textures(cmd, &[dst_out, src_out]);
     }
     list.keep(dst);
     list.keep(src);
@@ -492,6 +543,171 @@ pub(crate) fn restore_before_trace(list: &HostList, state: &crate::draw::State, 
     }
 }
 
+/// Dispatches `UNPACK_HLSL` to rewrite `dst` from the saved `2:6`-packed `backup` into linear `0..255`.
+fn dispatch_linear_unpack(
+    cmd: &HostList,
+    state: &mut crate::draw::State,
+    host: &crate::host::Host,
+    unpacker: &Unpacker,
+    backup: &ID3D12Resource,
+    dst: &Arc<HostTexture>,
+    desc: &D3D12_RESOURCE_DESC,
+) {
+    let first = unpacker.ring.fetch_add(1, Relaxed) % RING_PAIRS * 2;
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8_UINT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    let linear_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R8_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV::default(),
+        },
+    };
+    let extent = [desc.Width as u32, desc.Height];
+    let l = cmd.d3d_list();
+    // SAFETY: an open list; the ring, root signature and pipeline live for the process; the
+    // atlas and backup were kept on the list by `copy_texture`.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(backup, Some(&srv), unpacker.cpu(first));
+        crate::shows::wrote(
+            unpacker.cpu(first),
+            Some(backup),
+            "as the shadow atlas's packed backup (SRV)",
+        );
+        host.device.CreateUnorderedAccessView(
+            &dst.texture,
+            None::<&ID3D12Resource>,
+            Some(&linear_view),
+            unpacker.cpu(first + 1),
+        );
+        crate::shows::wrote(
+            unpacker.cpu(first + 1),
+            Some(&dst.texture),
+            "as the shadow atlas's linear unpack (UAV)",
+        );
+        l.SetDescriptorHeaps(&[Some(unpacker.heap.clone())]);
+        l.SetComputeRootSignature(&unpacker.root);
+        l.SetPipelineState(&unpacker.pipeline);
+        l.SetComputeRoot32BitConstants(0, SIZE_DWORDS, extent.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, unpacker.gpu(first));
+        l.Dispatch(
+            extent[0].div_ceil(GROUP_EDGE),
+            extent[1].div_ceil(GROUP_EDGE),
+            1,
+        );
+    }
+    // Our heap, root signature and pipeline replaced the title's bindings.
+    state.after_foreign(cmd);
+}
+
+/// When DLSS Ray Reconstruction is actively denoising (`dlss::ray_reconstruction_active()`)
+/// and `PEGASUS_OPT_RR_BYPASS_DENOISE` is on, bypasses redundant RAGE spatial shadow
+/// denoisers so `nvngx_dlssd.dll` denoises crisp raw traced shadows directly.
+///
+/// Always returns `false` when RR is off (preserving Detour 7's 9-tap `/ 9.0` Poisson
+/// denoiser completely untouched).
+pub(crate) fn bypass_denoise_for_rr(
+    cmd: &HostList,
+    state: &mut crate::draw::State,
+    shader_hash: &str,
+) -> bool {
+    let Some(kind) = rr_bypass_kind(
+        crate::dlss::ray_reconstruction_active(),
+        crate::perf_flags::opt_rr_bypass_denoise(),
+        shader_hash,
+    ) else {
+        return false;
+    };
+    match kind {
+        RrBypassKind::PoissonAtlas => {
+            if DISABLED.get().is_some() {
+                return false;
+            }
+            let Some((src, src_desc)) = bound_texture_2d(state, 128, false) else {
+                return false;
+            };
+            let Some((dst, dst_desc)) = bound_texture_2d(state, 288, true) else {
+                return false;
+            };
+            if src_desc.Format != DXGI_FORMAT_R8_UINT
+                || dst_desc.Format != DXGI_FORMAT_R8_UINT
+                || src_desc.Width != dst_desc.Width
+                || src_desc.Height != dst_desc.Height
+            {
+                return false;
+            }
+            let Some(host) = crate::host::host() else {
+                return false;
+            };
+            let Some(unpacker) = unpacker(&host.device) else {
+                return false;
+            };
+            let Some(backup) = unpacker.backup_for_unpack(&host.device, &dst, &dst_desc) else {
+                return false;
+            };
+            let src_layout = if Arc::ptr_eq(&src, &dst) {
+                LAYOUT_UNORDERED_ACCESS
+            } else {
+                LAYOUT_GENERIC_READ
+            };
+            copy_texture(cmd, &backup, LAYOUT_COMMON, &src.texture, src_layout);
+            dispatch_linear_unpack(cmd, state, host, unpacker, &backup, &dst, &dst_desc);
+            if RR_BYPASS_POISSON.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    shader = shader_hash,
+                    width = dst_desc.Width,
+                    height = dst_desc.Height,
+                    "rr bypass: skipped Poisson shadow denoiser (direct raw-atlas unpack to linear 0..255)"
+                );
+            }
+            true
+        }
+        RrBypassKind::LdsMask => {
+            let Some((src, src_desc)) = bound_texture_2d(state, 32, false) else {
+                return false;
+            };
+            let Some((dst, dst_desc)) = bound_texture_2d(state, 64, true) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&src, &dst) {
+                if src_desc.Format != dst_desc.Format
+                    || src_desc.Width != dst_desc.Width
+                    || src_desc.Height != dst_desc.Height
+                {
+                    return false;
+                }
+                copy_texture(
+                    cmd,
+                    &dst.texture,
+                    LAYOUT_UNORDERED_ACCESS,
+                    &src.texture,
+                    LAYOUT_GENERIC_READ,
+                );
+            }
+            if RR_BYPASS_LDS.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    shader = shader_hash,
+                    in_place = Arc::ptr_eq(&src, &dst),
+                    width = dst_desc.Width,
+                    height = dst_desc.Height,
+                    "rr bypass: bypassed redundant RAGE LDS shadow-mask denoiser"
+                );
+            }
+            true
+        }
+    }
+}
+
 /// Called just after an indirect dispatch is recorded. For the denoiser, saves the packed atlas
 /// it just wrote and rewrites the atlas as linear `0..255` for the lighting shaders.
 pub(crate) fn unpack_after_denoise(
@@ -523,68 +739,28 @@ pub(crate) fn unpack_after_denoise(
         &atlas.texture,
         Role::Denoise.atlas_layout(),
     );
-
-    let first = unpacker.ring.fetch_add(1, Relaxed) % RING_PAIRS * 2;
-    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8_UINT,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV {
-                MipLevels: 1,
-                ..Default::default()
-            },
-        },
-    };
-    let linear_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R8_UINT,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_UAV::default(),
-        },
-    };
-    let extent = [desc.Width as u32, desc.Height];
-    let l = &cmd.list;
-    // SAFETY: an open list; the ring, root signature and pipeline live for the process; the
-    // atlas and backup were kept on the list by `copy_texture`.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&backup, Some(&srv), unpacker.cpu(first));
-        crate::shows::wrote(
-            unpacker.cpu(first),
-            Some(&backup),
-            "as the shadow atlas's packed backup (SRV)",
-        );
-        host.device.CreateUnorderedAccessView(
-            &atlas.texture,
-            None::<&ID3D12Resource>,
-            Some(&linear_view),
-            unpacker.cpu(first + 1),
-        );
-        crate::shows::wrote(
-            unpacker.cpu(first + 1),
-            Some(&atlas.texture),
-            "as the shadow atlas's linear unpack (UAV)",
-        );
-        l.SetDescriptorHeaps(&[Some(unpacker.heap.clone())]);
-        l.SetComputeRootSignature(&unpacker.root);
-        l.SetPipelineState(&unpacker.pipeline);
-        l.SetComputeRoot32BitConstants(0, SIZE_DWORDS, extent.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, unpacker.gpu(first));
-        l.Dispatch(
-            extent[0].div_ceil(GROUP_EDGE),
-            extent[1].div_ceil(GROUP_EDGE),
-            1,
-        );
-    }
-    // Our heap, root signature and pipeline replaced the title's bindings.
-    state.after_foreign(cmd);
+    dispatch_linear_unpack(cmd, state, host, unpacker, &backup, &atlas, &desc);
     if UNPACKS.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
-            size = format_args!("{}x{}", extent[0], extent[1]),
+            size = format_args!("{}x{}", desc.Width, desc.Height),
             "shadow atlas: unpacked to linear 0..255 after the Poisson denoise"
         );
     }
+}
+
+/// Periodic telemetry line for DLSS-RR redundant shadow-denoiser bypasses.
+pub(crate) fn report_rr_bypass_line() {
+    let poisson = RR_BYPASS_POISSON.load(Relaxed);
+    let lds = RR_BYPASS_LDS.load(Relaxed);
+    if poisson == 0 && lds == 0 {
+        return;
+    }
+    tracing::info!(
+        rr_bypass_poisson = poisson,
+        rr_bypass_lds = lds,
+        rr_hit_dist_passes = crate::rr::hit_distance_passes(),
+        "rr bypass: shadow denoiser bypass telemetry"
+    );
 }
 
 /// The unpack shader's arithmetic on the CPU, for tests.
@@ -611,7 +787,7 @@ fn pack_2_6_shadow(sample_count: u8, value: f32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, pack_2_6_shadow, unpack_2_6_to_linear_u8};
+    use super::{Role, RrBypassKind, pack_2_6_shadow, rr_bypass_kind, unpack_2_6_to_linear_u8};
 
     #[test]
     fn unpack_2_6_handles_sample_count_bits_and_endpoints() {
@@ -726,5 +902,36 @@ mod tests {
         assert_eq!(Role::Tracer.atlas_dword(), 56);
         assert_eq!(Role::Denoise.atlas_layout(), super::LAYOUT_UNORDERED_ACCESS);
         assert_eq!(Role::Tracer.atlas_layout(), super::LAYOUT_GENERIC_READ);
+    }
+
+    #[test]
+    fn rr_bypass_gate_strictly_requires_rr_active_and_flag_on() {
+        // When RR is OFF, Detour 7 Poisson denoisers MUST never be bypassed.
+        assert_eq!(rr_bypass_kind(false, true, "b1eb5db361c10621"), None);
+        assert_eq!(rr_bypass_kind(false, true, "c07823591d4c66c0"), None);
+        assert_eq!(rr_bypass_kind(false, true, "0ea6fac38d096770"), None);
+        // When kill-switch is OFF, never bypass even with RR active.
+        assert_eq!(rr_bypass_kind(true, false, "b1eb5db361c10621"), None);
+        assert_eq!(rr_bypass_kind(true, false, "0ea6fac38d096770"), None);
+        // When both RR active and flag ON, classify exact denoiser families only.
+        assert_eq!(
+            rr_bypass_kind(true, true, "b1eb5db361c10621"),
+            Some(RrBypassKind::PoissonAtlas)
+        );
+        assert_eq!(
+            rr_bypass_kind(true, true, "c07823591d4c66c0"),
+            Some(RrBypassKind::PoissonAtlas)
+        );
+        assert_eq!(
+            rr_bypass_kind(true, true, "0ea6fac38d096770"),
+            Some(RrBypassKind::LdsMask)
+        );
+        assert_eq!(
+            rr_bypass_kind(true, true, "a7ea75e2653e54d1"),
+            Some(RrBypassKind::LdsMask)
+        );
+        // Never bypass tracers or GI screen-probe resolve shaders.
+        assert_eq!(rr_bypass_kind(true, true, "34fb51b8a0312e82"), None);
+        assert_eq!(rr_bypass_kind(true, true, "96ccb14ef981fd85"), None);
     }
 }

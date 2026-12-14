@@ -254,6 +254,19 @@ impl TextureBarrier {
         self.texture as usize
     }
 
+    /// Promotes `D3D12_BARRIER_SYNC_NONE` on `sync_before` / `sync_after` to
+    /// `D3D12_BARRIER_SYNC_ALL` when a barrier is folded into a merged command list
+    /// alongside prior or subsequent work, preventing intra-list `#1417` errors.
+    #[inline]
+    pub(crate) fn sanitize_for_merge(&mut self, has_prior_work: bool, has_following_work: bool) {
+        if has_prior_work && self.sync_before == sync::NONE {
+            self.sync_before = sync::ALL;
+        }
+        if has_following_work && self.sync_after == sync::NONE {
+            self.sync_after = sync::ALL;
+        }
+    }
+
     /// A barrier of `texture`'s subresources `range` with syncs, accesses
     /// and layouts each `[before, after]`, and no flag.
     fn new(
@@ -646,7 +659,54 @@ pub(crate) fn wait(list: &HostList, kind: OwnWait) {
         diag::waited(list, kind, &barrier);
         crate::passes::by(kind.site());
     }
-    record(&list.list_v7, &[barrier], &[]);
+    if list.coalesce.push_enhanced_barrier(list, &[barrier], &[]) {
+        return;
+    }
+    record(list.d3d_list_v7(), &[barrier], &[]);
+}
+
+/// Global enhanced barrier inserted before Fast-path B scattered `ExecuteIndirect`
+/// `CopyBufferRegion` gather so any prior shader/copy writes to the source indirect
+/// argument buffers are visible to `SYNC_COPY / ACCESS_COPY_SOURCE`.
+pub(crate) fn record_indirect_gather_pre(list: &HostList) {
+    let raw = GlobalBarrier::between(
+        [sync::ALL, sync::COPY],
+        [
+            access::UNORDERED_ACCESS | access::COPY_DEST,
+            access::COPY_SOURCE,
+        ],
+    );
+    let barrier = if list.is_compute_type() {
+        raw.for_compute()
+    } else {
+        raw
+    };
+    list.barrier_recorded();
+    list.mark_non_pure_barrier();
+    if list.coalesce.push_enhanced_barrier(list, &[barrier], &[]) {
+        return;
+    }
+    record(list.d3d_list_v7(), &[barrier], &[]);
+}
+
+/// Global enhanced barrier inserted after Fast-path B `CopyBufferRegion` gather so the
+/// compacted indirect argument slice is visible to `ExecuteIndirect`.
+pub(crate) fn record_indirect_gather_post(list: &HostList) {
+    let raw = GlobalBarrier::between(
+        [sync::COPY, sync::EXECUTE_INDIRECT],
+        [access::COPY_DEST, access::INDIRECT_ARGUMENT],
+    );
+    let barrier = if list.is_compute_type() {
+        raw.for_compute()
+    } else {
+        raw
+    };
+    list.barrier_recorded();
+    list.mark_non_pure_barrier();
+    if list.coalesce.push_enhanced_barrier(list, &[barrier], &[]) {
+        return;
+    }
+    record(list.d3d_list_v7(), &[barrier], &[]);
 }
 
 /// The title's wait for all earlier work (pipeline sync 0x420) on `list`:
@@ -661,7 +721,13 @@ pub(crate) fn sync_wait(title_list: &HostList) {
     } else {
         FULL
     };
-    record(&title_list.list_v7, &[everything], &[]);
+    if title_list
+        .coalesce
+        .push_enhanced_barrier(title_list, &[everything], &[])
+    {
+        return;
+    }
+    record(title_list.d3d_list_v7(), &[everything], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(title_list, tallies::SITE_PIPELINE_SYNC);
 }

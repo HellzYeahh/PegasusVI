@@ -178,6 +178,7 @@ pub fn placed(windows: PagerWindows, spans: &[(usize, usize)]) {
         }
     }
     give_up(&loaded_pages);
+    crate::pieces::reclaim_placed(&kept);
 }
 
 /// How one run of pages went back to the system.

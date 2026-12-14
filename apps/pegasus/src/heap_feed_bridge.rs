@@ -46,7 +46,6 @@ enum HookId {
     DiscardBatch = 14,
     ViewFinish = 15,
     MaterialCopyParam = 16,
-    #[cfg(feature = "diagnostics")]
     HitRecord = 17,
 }
 
@@ -1093,7 +1092,6 @@ extern "system" fn hook_material_bind(material: usize, ctx: usize, desc: usize) 
     ret
 }
 
-#[cfg(feature = "diagnostics")]
 extern "system" fn hook_hit_record_build(
     geom: usize,
     rec: usize,
@@ -1102,14 +1100,21 @@ extern "system" fn hook_hit_record_build(
     a5: usize,
     a6: usize,
 ) -> u64 {
-    // SAFETY: Matches 6-arg hit record builder.
+    // SAFETY: Matches 6-arg hit record builder (`0x04EE_0570`).
     let orig: extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64 =
         unsafe { orig_fn(HookId::HitRecord) };
     let ret = orig(geom, rec, a3, a4, a5, a6);
-    if let Some(env) = BRIDGE_ENV.get() {
-        if geom != 0 && rec != 0 {
-            // SAFETY: Geometry and hit record are live during the builder hook.
-            unsafe {
+    if geom != 0 && rec != 0 {
+        // SAFETY: `geom` holds `drawable_geom` at `+0x80` (`0x144edfc36: movq %rsi, 0x258(%rsp)`)
+        // and `rec` points to the freshly populated 116-byte `grcRtHitRecord` (`0x160(%rsp)`).
+        unsafe {
+            let drawable_geom = TitleImage::read::<usize>(geom + 0x80);
+            if drawable_geom != 0 {
+                let raw = *(rec as *const [u8; 116]);
+                pegasus_hle::rt_omm::record_hit_record_tls(drawable_geom, &raw);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(env) = BRIDGE_ENV.get() {
                 if TitleImage::read::<u32>(rec + env.spec.hit_table_at) != 0 {
                     let mat = TitleImage::read::<usize>(geom);
                     if let Some(layout) =
@@ -1583,10 +1588,9 @@ pub fn install_bridge(build_hash: &str, img: TitleImage) {
         );
     }
 
-    #[cfg(feature = "diagnostics")]
     {
         let hit_fn = &spec.hit_record;
-        // SAFETY: Optional diagnostics detour for ray-tracing hit-record material tables.
+        // SAFETY: Byte-verified detour for ray-tracing hit-record material metadata (`0x04EE_0570`).
         let outcome = unsafe {
             img.install_detour(
                 hit_fn,
@@ -1597,10 +1601,16 @@ pub fn install_bridge(build_hash: &str, img: TitleImage) {
         let at = hit_fn.rva;
         match outcome {
             Err(err) => {
-                tracing::debug!("heap_feed_bridge diag: skipped hit_record at title+{at:#x}: {err}")
+                tracing::warn!("heap_feed_bridge: skipped hit_record at title+{at:#x}: {err}")
             }
             Ok(()) => {
-                tracing::debug!("heap_feed_bridge diag: detoured hit_record at title+{at:#x}")
+                tracing::debug!("heap_feed_bridge: detoured hit_record at title+{at:#x}");
+                if spec.hit_record_table_ptr != 0 && spec.hit_record_table_count != 0 {
+                    pegasus_hle::rt_omm::register_hit_record_table(
+                        img.rva(spec.hit_record_table_ptr),
+                        img.rva(spec.hit_record_table_count),
+                    );
+                }
             }
         }
     }

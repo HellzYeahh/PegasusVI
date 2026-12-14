@@ -138,6 +138,12 @@ impl ListZones {
         st.resolved_count = 0;
         st.measured_resolve = false;
     }
+
+    /// Clears only the dedup key before replaying a captured micro-stream onto its own list.
+    #[inline]
+    pub(crate) fn reset_last_key(&self) {
+        self.last_key.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Resets marks on an unsubmitted command list so landing never reads stale timestamps.
@@ -213,8 +219,29 @@ pub(crate) fn mark(
     let scope_mix = scope.map_or(0u64, |s| (s.as_ptr() as u64).rotate_left(32));
     let combined_key = (tag_key ^ scope_mix) | 1;
     if list.card_zones.last_key.load(Ordering::Relaxed) != combined_key {
+        if list.coalesce.is_stream_capturing() {
+            let label = label_fn();
+            let is_list_open = matches!(&label, Cow::Borrowed(s) if *s == LIST_OPEN_ZONE);
+            if list
+                .coalesce
+                .push_card_zone(list, combined_key, scope, label.clone(), is_list_open)
+            {
+                list.card_zones
+                    .last_key
+                    .store(combined_key, Ordering::Relaxed);
+                return;
+            }
+            record_mark_on(
+                list.raw_d3d_list(),
+                &list.card_zones,
+                combined_key,
+                scope,
+                label,
+            );
+            return;
+        }
         record_mark_on(
-            &list.list,
+            list.raw_d3d_list(),
             &list.card_zones,
             combined_key,
             scope,
@@ -255,6 +282,23 @@ pub(crate) fn close_on(cmd: &d3d12::ID3D12GraphicsCommandList, zones: &ListZones
     resolve_on(cmd, zones);
 }
 
+/// Replays a captured `CmdStream` timestamp mark onto `cmd` and `zones`, preserving
+/// exact GPU timestamp order across merged Coalesce 2.0 command lists.
+pub(crate) fn record_mark_raw(
+    cmd: &d3d12::ID3D12GraphicsCommandList,
+    zones: &ListZones,
+    combined_key: u64,
+    outer_scope: Option<&'static str>,
+    label: Cow<'static, str>,
+) {
+    if !profiling_active() {
+        return;
+    }
+    if zones.last_key.load(Ordering::Relaxed) != combined_key {
+        record_mark_on(cmd, zones, combined_key, outer_scope, label);
+    }
+}
+
 fn record_mark_on(
     cmd: &d3d12::ID3D12GraphicsCommandList,
     zones: &ListZones,
@@ -291,7 +335,7 @@ pub(crate) fn close(cmd_list: &gpu_host::HostList) {
     if !profiling_active() {
         return;
     }
-    resolve_on(&cmd_list.list, &cmd_list.card_zones);
+    resolve_on(cmd_list.raw_d3d_list(), &cmd_list.card_zones);
 }
 
 fn resolve_on(cmd: &d3d12::ID3D12GraphicsCommandList, zones: &ListZones) {

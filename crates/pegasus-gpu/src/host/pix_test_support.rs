@@ -245,7 +245,7 @@ pub(crate) fn mock_host_list() -> (HostList, FakeListJournal) {
     };
     let host_list = HostList::assemble(list, list7, false, None);
     // Fake lists start open for recording even without an allocator lease.
-    host_list.coalesce.mark_opened();
+    host_list.coalesce.mark_opened(false);
     (
         host_list,
         FakeListJournal {
@@ -338,7 +338,7 @@ mod tests {
         // After recycling via `forget_recording`, monotonic `use_changes` stays > 0,
         // yet a fresh pure-barrier recording must still classify as `is_pure_barrier_only`.
         fake.forget_recording();
-        fake.coalesce.mark_opened();
+        fake.coalesce.mark_opened(false);
         assert!(fake.is_gpu_empty());
 
         let g = crate::barriers::test_global_barrier([0x200, 0x200], [0x0, 0x0]);
@@ -356,7 +356,7 @@ mod tests {
         // A list carrying a pipeline (e.g. host RT builds) without barriers must
         // never classify as `is_gpu_empty`.
         fake.forget_recording();
-        fake.coalesce.mark_opened();
+        fake.coalesce.mark_opened(false);
         fake.used_pipeline("[layer: host ray-tracing builds]");
         assert!(!fake.is_gpu_empty());
     }

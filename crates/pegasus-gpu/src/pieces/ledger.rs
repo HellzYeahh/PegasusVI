@@ -43,6 +43,12 @@ pub(super) struct Record {
     /// A shader was declared to write it: its bytes on the card are no longer
     /// the system copy's.
     pub(super) gpu_owned: bool,
+    /// True once whole 4 KiB pages of `source` have been reclaimed via `uma_reclaim`.
+    pub(super) ddr5_reclaimed: bool,
+    /// Fast sampled BLAKE3 content digest computed from `[source, source + source_len)` during
+    /// `pieces::make` while bytes are hot in L1/L2 cache (used by `rt::vault` without re-reading
+    /// DDR5 after reclamation).
+    pub(super) content_hash: u64,
     /// In a reserved buffer, the chunks it keeps mapped.
     pub(super) chunks: Option<ChunkHold>,
     /// A bind was answered from it since its last fill (diagnostics).

@@ -285,6 +285,10 @@ pub struct HeapEventsSpec {
     pub material_bind: DetourTarget,
     pub hit_record: DetourTarget,
     pub hit_table_at: StructOff,
+    /// RVA of the global `grcRtHitRecord*` table pointer (`0x0840_63D8` on retail).
+    pub hit_record_table_ptr: ImgRva,
+    /// RVA of the global `u16` hit-record entry count (`0x0840_D918` on retail).
+    pub hit_record_table_count: ImgRva,
     pub record_rebuild: DetourTarget,
     pub drawpacket_build: DetourTarget,
     pub view_finish: DetourTarget,

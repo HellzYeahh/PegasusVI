@@ -347,11 +347,53 @@ fn format_cpu_ranges(mut mask: u64) -> String {
     parts.join(", ")
 }
 
-/// Computes the host processor affinity mask for `PlacementPolicy::FastDomain`.
-///
-/// Returns `None` if the policy does not pin, topology cannot be read in group 0,
-/// or every processor allowed to the process already sits inside the preferred domain.
-fn compute_fast_pin_mask() -> Option<usize> {
+/// Fast-domain and background-complement affinity masks computed under `PEGASUS_CORES=fast`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DomainMasks {
+    /// Preferred compute domain (X3D V-Cache CCD or Intel P-cores) when a strict subset
+    /// of the process's allowed CPUs; `None` on uniform CPUs (e.g. single-CCD 7800X3D).
+    fast: Option<u64>,
+    /// Strict complement (`allowed & !fast`) reserved for background streaming/decompression
+    /// workers so they never evict RAGE's 3D V-Cache or P-core caches. `None` on uniform CPUs.
+    background: Option<u64>,
+    /// Physical core count inside the active title domain (fast domain if pinned, else allowed).
+    active_physical_cores: usize,
+}
+
+/// Pure topology-to-domain solver (unit-tested across 7950X3D, 14900K, and 7800X3D).
+fn compute_domain_masks(topology: &HostTopology, allowed: u64) -> DomainMasks {
+    let count_phys = |mask: u64| -> usize {
+        topology
+            .cores
+            .iter()
+            .filter(|c| (c.logical_mask & mask) != 0)
+            .count()
+    };
+    let Some(preferred) = topology.preferred_mask() else {
+        return DomainMasks {
+            fast: None,
+            background: None,
+            active_physical_cores: count_phys(allowed),
+        };
+    };
+    let pinned = preferred & allowed;
+    if pinned == 0 || pinned == allowed {
+        return DomainMasks {
+            fast: None,
+            background: None,
+            active_physical_cores: count_phys(allowed),
+        };
+    }
+    let complement = allowed & !pinned;
+    DomainMasks {
+        fast: Some(pinned),
+        background: (complement != 0).then_some(complement),
+        active_physical_cores: count_phys(pinned),
+    }
+}
+
+/// Computes the host processor affinity domains for `PlacementPolicy::FastDomain`.
+fn compute_fast_domains() -> DomainMasks {
     let get_proc = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void);
     let get_mask = host!(
         "kernel32.dll",
@@ -361,7 +403,7 @@ fn compute_fast_pin_mask() -> Option<usize> {
     let mut system_mask = 0usize;
     if get_mask(get_proc(), &mut process_mask, &mut system_mask) == 0 {
         tracing::warn!("placement: GetProcessAffinityMask failed; skipping core pinning");
-        return None;
+        return DomainMasks::default();
     }
     let topology = match HostTopology::query() {
         Ok(topo) => topo,
@@ -370,39 +412,71 @@ fn compute_fast_pin_mask() -> Option<usize> {
                 ?issue,
                 "placement: host CPU topology unavailable in group 0; skipping core pinning"
             );
-            return None;
+            return DomainMasks::default();
         }
     };
-    let Some(preferred) = topology.preferred_mask() else {
-        tracing::info!("placement: no preferred core domain identified; skipping core pinning");
-        return None;
-    };
     let allowed = process_mask as u64;
-    let pinned = preferred & allowed;
-    if pinned == 0 || pinned == allowed {
-        tracing::info!(
+    let domains = compute_domain_masks(&topology, allowed);
+    match (domains.fast, domains.background) {
+        (Some(pinned), Some(bg)) => tracing::info!(
+            pinned = format_cpu_ranges(pinned),
+            background = format_cpu_ranges(bg),
             allowed = format_cpu_ranges(allowed),
+            active_physical_cores = domains.active_physical_cores,
+            "placement: pinning title/GPU frame threads to optimal domain and background workers to complement domain"
+        ),
+        (Some(pinned), None) => tracing::info!(
+            pinned = format_cpu_ranges(pinned),
+            allowed = format_cpu_ranges(allowed),
+            active_physical_cores = domains.active_physical_cores,
+            "placement: pinning title and GPU frame threads to optimal core domain"
+        ),
+        (None, _) => tracing::info!(
+            allowed = format_cpu_ranges(allowed),
+            active_physical_cores = domains.active_physical_cores,
             "placement: all process CPUs belong to the same optimal domain; no pinning required"
-        );
-        return None;
+        ),
     }
-    tracing::info!(
-        pinned = format_cpu_ranges(pinned),
-        allowed = format_cpu_ranges(allowed),
-        "placement: pinning title and GPU frame threads to optimal core domain; background workers stay unrestricted"
-    );
-    Some(pinned as usize)
+    domains
+}
+
+fn fast_domains() -> DomainMasks {
+    static DOMAINS: OnceLock<DomainMasks> = OnceLock::new();
+    *DOMAINS.get_or_init(|| {
+        if active_policy() == PlacementPolicy::FastDomain {
+            compute_fast_domains()
+        } else {
+            let phys = HostTopology::query().map(|t| t.cores.len()).unwrap_or(0);
+            DomainMasks {
+                fast: None,
+                background: None,
+                active_physical_cores: phys,
+            }
+        }
+    })
 }
 
 fn fast_pin_mask() -> Option<usize> {
-    static PIN_MASK: OnceLock<Option<usize>> = OnceLock::new();
-    *PIN_MASK.get_or_init(|| {
-        if active_policy() == PlacementPolicy::FastDomain {
-            compute_fast_pin_mask()
-        } else {
-            None
-        }
-    })
+    fast_domains().fast.map(|m| m as usize)
+}
+
+/// Returns the fast-domain affinity mask when `PEGASUS_CORES=fast` isolates an asymmetric
+/// compute domain (X3D V-Cache CCD or Intel P-cores), or `None` on uniform CPUs.
+pub fn fast_domain_mask() -> Option<usize> {
+    fast_pin_mask()
+}
+
+/// Returns the strict complement affinity mask (`allowed & !fast_domain_mask`) for
+/// background workers (DirectStorage I/O, zlib/BCPack decompression) on dual-CCD X3D
+/// (`7950X3D`/`9950X3D`) and hybrid Intel (`14900K`/`285K`) CPUs, or `None` on uniform
+/// CPUs (`7800X3D`) where background threads remain unrestricted across the process mask.
+pub fn background_domain_mask() -> Option<usize> {
+    fast_domains().background.map(|m| m as usize)
+}
+
+/// Physical core count available inside the active title compute domain (`0` if unknown).
+pub fn active_domain_physical_cores() -> usize {
+    fast_domains().active_physical_cores
 }
 
 fn console_core_table() -> &'static Result<[u64; XBOX_TITLE_THREADS], TopologyIssue> {
@@ -457,24 +531,24 @@ pub fn start() {
 enum ThreadOrigin {
     Title,
     FrameWorker,
+    BackgroundWorker,
 }
 
 struct BindTelemetry {
     title_bound: AtomicU64,
     frame_bound: AtomicU64,
+    background_bound: AtomicU64,
     bind_failures: AtomicU64,
 }
 
 static TELEMETRY: BindTelemetry = BindTelemetry {
     title_bound: AtomicU64::new(0),
     frame_bound: AtomicU64::new(0),
+    background_bound: AtomicU64::new(0),
     bind_failures: AtomicU64::new(0),
 };
 
-fn pin_thread_handle(handle: *mut c_void, origin: ThreadOrigin) {
-    let Some(mask) = fast_pin_mask() else {
-        return;
-    };
+fn pin_thread_handle_to(handle: *mut c_void, mask: usize, origin: ThreadOrigin) {
     let set_affinity = host!(
         "kernel32.dll",
         "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize
@@ -483,7 +557,7 @@ fn pin_thread_handle(handle: *mut c_void, origin: ThreadOrigin) {
         if TELEMETRY.bind_failures.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
-                "placement: SetThreadAffinityMask rejected preferred mask; thread stays on process mask"
+                "placement: SetThreadAffinityMask rejected domain mask; thread stays on process mask"
             );
         }
         return;
@@ -495,7 +569,17 @@ fn pin_thread_handle(handle: *mut c_void, origin: ThreadOrigin) {
         ThreadOrigin::FrameWorker => {
             TELEMETRY.frame_bound.fetch_add(1, Ordering::Relaxed);
         }
+        ThreadOrigin::BackgroundWorker => {
+            TELEMETRY.background_bound.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+fn pin_thread_handle(handle: *mut c_void, origin: ThreadOrigin) {
+    let Some(mask) = fast_pin_mask() else {
+        return;
+    };
+    pin_thread_handle_to(handle, mask, origin);
 }
 
 fn current_thread_handle() -> *mut c_void {
@@ -509,16 +593,31 @@ pub fn pin_title_thread() {
     pin_thread_handle(current_thread_handle(), ThreadOrigin::Title);
 }
 
+/// Pins a background worker thread (e.g. DirectStorage decompression) to the complement
+/// core domain on asymmetric dual-CCD / hybrid CPUs (`7950X3D`, `9950X3D`, `14900K`, `285K`)
+/// so background I/O never evicts RAGE's 3D V-Cache or P-core caches. No-op on uniform CPUs.
+#[inline]
+pub fn pin_background_thread() {
+    if let Some(mask) = background_domain_mask() {
+        pin_thread_handle_to(
+            current_thread_handle(),
+            mask,
+            ThreadOrigin::BackgroundWorker,
+        );
+    }
+}
+
 fn bind_frame_thread() {
     pin_thread_handle(current_thread_handle(), ThreadOrigin::FrameWorker);
 }
 
 #[cfg(feature = "diagnostics")]
 fn log_binding_summary() {
-    static LAST_SNAPSHOT: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    static LAST_SNAPSHOT: Mutex<[u64; 4]> = Mutex::new([0; 4]);
     let snapshot = [
         TELEMETRY.title_bound.load(Ordering::Relaxed),
         TELEMETRY.frame_bound.load(Ordering::Relaxed),
+        TELEMETRY.background_bound.load(Ordering::Relaxed),
         TELEMETRY.bind_failures.load(Ordering::Relaxed),
     ];
     let mut prev = LAST_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,7 +628,8 @@ fn log_binding_summary() {
     tracing::debug!(
         title_threads = snapshot[0],
         frame_threads = snapshot[1],
-        refused = snapshot[2],
+        background_threads = snapshot[2],
+        refused = snapshot[3],
         "placement: pinned thread totals"
     );
 }
@@ -1023,5 +1123,87 @@ mod tests {
             decide_group_action(PlacementPolicy::Unmanaged, 0b0101, &table),
             GroupAction::Suppress
         );
+    }
+
+    #[test]
+    fn domain_complement_mask_splits_7950x3d_14900k_and_leaves_7800x3d_uniform() {
+        // 1. AMD Ryzen 9 7950X3D / 9950X3D (16C/32T: CCD0 96 MiB V-Cache 0..15, CCD1 32 MiB 16..31).
+        let cores_7950x3d: Vec<CoreEntry> = (0..16)
+            .map(|i| CoreEntry {
+                efficiency_class: 0,
+                logical_mask: 0b11u64 << (i * 2),
+            })
+            .collect();
+        let topo_7950x3d = HostTopology {
+            cores: cores_7950x3d,
+            l3_domains: vec![
+                L3Domain {
+                    size_bytes: 96 << 20,
+                    logical_mask: 0x0000_FFFF,
+                },
+                L3Domain {
+                    size_bytes: 32 << 20,
+                    logical_mask: 0xFFFF_0000,
+                },
+            ],
+        };
+        let d_7950 = compute_domain_masks(&topo_7950x3d, 0xFFFF_FFFF);
+        assert_eq!(d_7950.fast, Some(0x0000_FFFF));
+        assert_eq!(d_7950.background, Some(0xFFFF_0000));
+        assert_eq!(d_7950.active_physical_cores, 8);
+        assert_eq!(d_7950.fast.unwrap() & d_7950.background.unwrap(), 0);
+        assert_eq!(
+            d_7950.fast.unwrap() | d_7950.background.unwrap(),
+            0xFFFF_FFFF
+        );
+
+        // Process already externally pinned to CCD0 -> uniform inside allowed set (no pinning).
+        let d_7950_ccd0 = compute_domain_masks(&topo_7950x3d, 0x0000_FFFF);
+        assert_eq!(d_7950_ccd0.fast, None);
+        assert_eq!(d_7950_ccd0.background, None);
+        assert_eq!(d_7950_ccd0.active_physical_cores, 8);
+
+        // 2. Intel Core i9-14900K (8P/16T class 1 bits 0..15 + 16E class 0 bits 16..31).
+        let mut cores_14900k: Vec<CoreEntry> = (0..8)
+            .map(|i| CoreEntry {
+                efficiency_class: 1,
+                logical_mask: 0b11u64 << (i * 2),
+            })
+            .collect();
+        cores_14900k.extend((16..32).map(|bit| CoreEntry {
+            efficiency_class: 0,
+            logical_mask: 1u64 << bit,
+        }));
+        let topo_14900k = HostTopology {
+            cores: cores_14900k,
+            l3_domains: vec![L3Domain {
+                size_bytes: 36 << 20,
+                logical_mask: 0xFFFF_FFFF,
+            }],
+        };
+        let d_14900k = compute_domain_masks(&topo_14900k, 0xFFFF_FFFF);
+        assert_eq!(d_14900k.fast, Some(0x0000_FFFF));
+        assert_eq!(d_14900k.background, Some(0xFFFF_0000));
+        assert_eq!(d_14900k.active_physical_cores, 8);
+        assert_eq!(d_14900k.fast.unwrap() & d_14900k.background.unwrap(), 0);
+
+        // 3. AMD Ryzen 7 7800X3D (8C/16T uniform single-CCD 96 MiB L3 bits 0..15).
+        let cores_7800x3d: Vec<CoreEntry> = (0..8)
+            .map(|i| CoreEntry {
+                efficiency_class: 0,
+                logical_mask: 0b11u64 << (i * 2),
+            })
+            .collect();
+        let topo_7800x3d = HostTopology {
+            cores: cores_7800x3d,
+            l3_domains: vec![L3Domain {
+                size_bytes: 96 << 20,
+                logical_mask: 0x0000_FFFF,
+            }],
+        };
+        let d_7800 = compute_domain_masks(&topo_7800x3d, 0x0000_FFFF);
+        assert_eq!(d_7800.fast, None);
+        assert_eq!(d_7800.background, None);
+        assert_eq!(d_7800.active_physical_cores, 8);
     }
 }

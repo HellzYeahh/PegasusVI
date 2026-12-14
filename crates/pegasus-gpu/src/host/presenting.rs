@@ -349,6 +349,7 @@ impl Host {
                     );
                 }
             }
+            crate::overlay::note_output_size(width, height);
             let panel_shown = crate::overlay::menu_visible();
             let closing = closing_steps(back_state, panel_shown);
             if let Some((from, to)) = closing.for_panel {

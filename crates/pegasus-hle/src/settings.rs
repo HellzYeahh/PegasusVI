@@ -1535,6 +1535,39 @@ pub unsafe fn applying(block_ptr: *mut u8) {
         }
     }
 
+    // Keep CSM far-cascade stagger synchronized with effective `rt_directional_shadows`
+    // and invalidate cached far cascades immediately on any shadow-setting change.
+    {
+        use std::sync::atomic::AtomicU64;
+        static LAST_SHADOW_SIG: AtomicU64 = AtomicU64::new(0);
+        let mut rt_dir_on = false;
+        let mut sig = 0x517cc1b727220a95u64;
+        for slot in &rt.slots {
+            if matches!(
+                slot.spec.key,
+                "rt_directional_shadows"
+                    | "directional_shadow_quality"
+                    | "shadow_alpha_shadow_quality"
+                    | "shadow_grass_shadows"
+                    | "directional_screen_space_shadow_quality"
+                    | "world_height_shadow_quality"
+            ) {
+                // SAFETY: `block_ptr` is valid for the duration of `applying`.
+                if let Some(val) = unsafe { read_target_from_block(block_ptr, slot.spec.target) } {
+                    if slot.spec.key == "rt_directional_shadows" {
+                        rt_dir_on = val >= 0.5;
+                    }
+                    sig = sig.rotate_left(13) ^ val.to_bits();
+                }
+            }
+        }
+        pegasus_gpu::csm_stagger::set_rt_directional_shadows(rt_dir_on);
+        let prev_sig = LAST_SHADOW_SIG.swap(sig, Ordering::AcqRel);
+        if !is_boot_apply && prev_sig != 0 && prev_sig != sig {
+            pegasus_gpu::csm_stagger::invalidate();
+        }
+    }
+
     if is_boot_apply {
         menu::refresh_if_open(rt);
         let summary = if applied_log.is_empty() {

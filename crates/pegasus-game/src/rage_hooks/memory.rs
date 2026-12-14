@@ -154,3 +154,12 @@ pub struct RangeAllocatorSpec {
     pub head_a: ImgRva,
     pub head_b: ImgRva,
 }
+
+/// TTDB per-frame texture streaming budget setter (`0x143BDD9B0` -> `0x149C3E1C0/C4/C8`).
+#[derive(Debug, Clone, Copy)]
+pub struct TtdbBudgetSpec {
+    /// Mode setter writing gameplay (`ecx == 0`: `128/512/1024`) or load (`ecx == 1`: `1048576`) budgets.
+    pub set_mode: DetourTarget,
+    /// Base RVA of the three contiguous `u32` per-frame budget globals (`+0`, `+4`, `+8`).
+    pub limits: ImgRva,
+}

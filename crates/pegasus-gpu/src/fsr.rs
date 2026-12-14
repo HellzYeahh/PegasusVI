@@ -405,7 +405,7 @@ pub(crate) fn dispatch(
         let dispatch_rc = if missing.is_empty() {
             let mut patched = src;
             patched.header.next = std::ptr::null_mut();
-            patched.cmd_list = cmd_list.list.as_raw();
+            patched.cmd_list = cmd_list.d3d_list().as_raw();
             for (idx, dst_slot) in patched.surfaces.iter_mut().enumerate() {
                 let effective_state = if bracketed.iter().any(|b| b.0 == idx) {
                     required_state(idx)

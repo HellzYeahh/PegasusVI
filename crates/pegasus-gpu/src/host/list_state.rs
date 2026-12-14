@@ -46,10 +46,10 @@ type CardFill = (ID3D12Resource, u64, Arc<Shadow>, u64, u64);
 /// A host command list. Whichever thread opens it records it from one of
 /// that thread's allocators (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(super) list: ID3D12GraphicsCommandList,
     /// `list` cast once, when it is made, to the interface that records
     /// enhanced barriers (`Barrier`, `crate::barriers`).
-    pub(crate) list_v7: ID3D12GraphicsCommandList7,
+    pub(super) list_v7: ID3D12GraphicsCommandList7,
     /// Recorded from `allocators::COMPUTE` for host queue `queues::COMPUTE`
     /// (else the direct ones).
     pub(super) compute: bool,
@@ -182,8 +182,14 @@ pub(crate) struct HostList {
     /// How many of the title's PIX events are open on the list; the close
     /// ends them.
     pub(super) open_events: AtomicU32,
-    /// Clean-room Strike 7A lazy-close and enhanced-barrier coalescing state.
-    pub(super) coalesce: crate::pegasus_coalesce::ListCoalesce,
+    /// Clean-room Strike 7A lazy-close, micro-stream replay, and enhanced-barrier coalescing state.
+    pub(crate) coalesce: crate::pegasus_coalesce::ListCoalesce,
+    /// Lock-free indicator that `TitleList::draw` currently holds an un-flushed
+    /// coalesced `ExecuteIndirect` batch on this host list (`PEGASUS_OPT_INDIRECT_COALESCE`).
+    pub(crate) has_pending_indirect: AtomicBool,
+    /// Monotonic counter bumped whenever a non-draw command (`host_list` / barrier / copy /
+    /// clear / query / RT hook) executes on this list, invalidating speculative `LastIndirectMeta`.
+    pub(crate) indirect_fence_epoch: AtomicU64,
     /// Clean-room Strike 7B hardware async-compute RT recording and hazard tracking.
     pub(crate) async_rt: crate::pegasus_async::ListAsyncRt,
     /// With `PEGASUS_GPU_TIMING`: a timestamp before each noted command

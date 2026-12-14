@@ -138,6 +138,7 @@ impl HostList {
     /// runtime's history of a list holds the marker commands without their
     /// texts, so marker k of the history is note k here.
     pub(super) fn marker(&self, text: String, span: Option<(u64, u64)>) {
+        self.materialize_stream();
         // UTF-16 with its terminating zero; metadata 0 says so.
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.push(0);
@@ -152,6 +153,7 @@ impl HostList {
     /// device-removed data (`PEGASUS_D3D12_DRED`) it becomes a note too,
     /// so the notes keep counting the history's marker commands.
     pub(crate) fn pix_set_marker(&self, label: &str) {
+        self.materialize_stream();
         // With device-removed data, the notes stay locked from before the
         // marker to its note, so that no other note comes between.
         let mut notes = if dred_on() {
@@ -185,6 +187,7 @@ impl HostList {
     /// The title's PIX event `label` opened on the list, counted so that
     /// the close can end what is left open.
     pub(crate) fn pix_begin_event(&self, label: &str) {
+        self.materialize_stream();
         crate::pix::with_utf16_nul(label, |units| {
             let size = (units.len() * 2) as u32;
             let unicode = crate::pix::META_UTF16;
@@ -250,6 +253,9 @@ impl HostList {
     /// submission may leave it out when it holds no work.
     pub(crate) fn mark_for_title(&mut self) {
         self.for_title = true;
+        if !self.coalesce.is_host_closed() {
+            self.coalesce.mark_opened(self.should_capture_stream());
+        }
     }
 
     /// Whether [`HostList::mark_for_title`] was said.
@@ -305,6 +311,7 @@ impl HostList {
         if self.has_barrier.load(Relaxed)
             || self.coalesce.is_non_pure_barrier()
             || self.coalesce.has_pending_barriers()
+            || self.coalesce.has_stream_gpu_cmds()
             || self.occlusion.needs_close()
             || self.any_moved.load(Relaxed)
             || self.plane_pass_left.load(Relaxed)
@@ -351,6 +358,7 @@ impl HostList {
         if self.has_barrier.load(Relaxed)
             || self.coalesce.is_non_pure_barrier()
             || self.coalesce.has_pending_barriers()
+            || self.coalesce.has_stream_gpu_cmds()
             || self.async_rt.has_recording()
             || self.occlusion.needs_close()
             || self.any_moved.load(Relaxed)

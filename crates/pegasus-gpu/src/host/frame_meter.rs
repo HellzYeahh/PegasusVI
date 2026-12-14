@@ -547,7 +547,11 @@ impl Meter {
         crate::queues::hw_compute_line(report_frames);
         crate::agility12::report_line(frame_count);
         crate::pegasus_coalesce::report_line(report_frames);
+        crate::draw::indirect_coalesce_report(report_frames);
+        crate::pegasus_submit::report_line(report_frames);
         crate::pegasus_async::report_line(report_frames);
+        crate::csm_stagger::report_line();
+        crate::shadow_atlas::report_rr_bypass_line();
         cardzones::report();
         shadow::log_memory_line();
         hooks::every_report_line();

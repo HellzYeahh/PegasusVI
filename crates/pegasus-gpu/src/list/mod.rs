@@ -242,8 +242,10 @@ fn compute_queue(list_type: u32) -> bool {
     crate::queues::for_kind(list_type) == crate::queues::COMPUTE
 }
 
-/// The host list behind a title list, if there is a host GPU.
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a HostList> {
+/// The host list behind a title list, if there is a host GPU, without flushing
+/// pending coalesced indirect draws (used internally by `with_state` where `DrawState`
+/// is already about to be locked).
+pub(super) fn host_list_raw<'a>(this: This) -> Option<&'a HostList> {
     if this.is_null() {
         return None;
     }
@@ -251,10 +253,30 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a HostList> {
     unsafe { TitleList::at(this) }.host.as_ref()
 }
 
+/// The host list behind a title list, if there is a host GPU.
+/// Auto-flushes any pending coalesced `ExecuteIndirect` batch via a 1-ns lock-free
+/// atomic check so barriers, copies, clears, queries, and foreign recorders never
+/// reorder ahead of buffered indirect draws.
+pub(crate) fn host_list<'a>(this: This) -> Option<&'a HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { TitleList::at(this) };
+    let hl = list.host.as_ref()?;
+    if hl.has_pending_indirect() {
+        list.draw_state().flush_pending_indirect(hl);
+    }
+    hl.bump_indirect_fence_epoch();
+    Some(hl)
+}
+
 /// Calls `f` with the host list and the draw state of title list `this`
 /// (nothing without a host GPU).
 pub(crate) fn with_state(this: This, f: impl FnOnce(&HostList, &mut DrawState)) {
-    let Some(host) = host_list(this) else { return };
+    let Some(host) = host_list_raw(this) else {
+        return;
+    };
     #[cfg(feature = "diagnostics")]
     let since = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -290,6 +312,8 @@ pub(crate) fn with_recording<T>(
     let list = unsafe { TitleList::at(this) };
     let recording = list.host.as_ref()?;
     let mut draw = list.draw_state();
+    draw.flush_pending_indirect(recording);
+    recording.bump_indirect_fence_epoch();
     Some(f(recording, &mut draw))
 }
 
@@ -313,7 +337,7 @@ pub(crate) fn host_parts(title_list: This) -> Vec<usize> {
     // SAFETY: one of our lists, closed: nothing records into it.
     let list = unsafe { TitleList::at(title_list) };
     list.recorded()
-        .map(|host| host.list.as_raw() as usize)
+        .map(|host| host.raw_d3d_list().as_raw() as usize)
         .collect()
 }
 
@@ -466,6 +490,7 @@ extern "system" fn close(this: This) -> HRESULT {
         crate::bar_memory::flush_wc();
     }
     with_state(this, |host, draw| {
+        draw.flush_pending_indirect(host);
         draw.flush_counts();
         host.close();
     });

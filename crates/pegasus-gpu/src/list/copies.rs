@@ -182,7 +182,7 @@ pub(super) extern "system" fn barrier(this: This, count: u32, given: *const Barr
         )
     };
     // SAFETY: an open list and live resources.
-    unsafe { host.list.ResourceBarrier(recorded) };
+    unsafe { host.d3d_list().ResourceBarrier(recorded) };
     0
 }
 
@@ -324,24 +324,37 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
         // SAFETY: an open list; both ranges are inside live buffers, as
         // checked, and the list keeps `between`.
         unsafe {
-            host.list
-                .CopyBufferRegion(&between, 0, &source.buffer, read_at, len);
-            host.list.ResourceBarrier(&[crate::host::transition(
+            let cmd = host.d3d_list();
+            cmd.CopyBufferRegion(&between, 0, &source.buffer, read_at, len);
+            cmd.ResourceBarrier(&[crate::host::transition(
                 &between,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(host, OwnWait::BetweenCopies);
-            host.list
-                .CopyBufferRegion(&target.buffer, write_at, &between, 0, len);
+            cmd.CopyBufferRegion(&target.buffer, write_at, &between, 0, len);
         }
         host.keep(&between);
     } else {
-        // SAFETY: an open list; the ranges lie in the live buffers.
-        unsafe {
-            host.list
-                .CopyBufferRegion(&target.buffer, write_at, &source.buffer, read_at, len)
-        };
+        if !host.coalesce.push_copy_buffer_region(
+            host,
+            &target.buffer,
+            write_at,
+            &source.buffer,
+            read_at,
+            len,
+        ) {
+            // SAFETY: an open list; the ranges lie in the live buffers.
+            unsafe {
+                host.d3d_list().CopyBufferRegion(
+                    &target.buffer,
+                    write_at,
+                    &source.buffer,
+                    read_at,
+                    len,
+                )
+            };
+        }
     }
     crate::barriers::wait(host, OwnWait::BehindCopy);
     true
@@ -423,8 +436,10 @@ pub(super) extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         host.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-        // SAFETY: an open list and live textures.
-        unsafe { host.list.CopyResource(to, from) };
+        if !host.coalesce.push_copy_resource(host, to, from) {
+            // SAFETY: an open list and live textures.
+            unsafe { host.d3d_list().CopyResource(to, from) };
+        }
         return;
     }
     let buffers = (
@@ -579,7 +594,7 @@ pub(super) extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout naming live
     // resources; the box is the title's, in the same layout.
     unsafe {
-        host.list
+        host.d3d_list()
             .CopyTextureRegion(into.for_host(), x, y, z, from.for_host(), region)
     };
     drop(source_buffer);
@@ -658,9 +673,9 @@ fn owned_source(
     // SAFETY: an open list; the range is inside the live copy, as checked;
     // `aligned` is new and so in the common state until this copy.
     unsafe {
-        host.list
-            .CopyBufferRegion(&aligned, 0, &copy.buffer, offset, len);
-        host.list.ResourceBarrier(&[crate::host::transition(
+        let cmd = host.d3d_list();
+        cmd.CopyBufferRegion(&aligned, 0, &copy.buffer, offset, len);
+        cmd.ResourceBarrier(&[crate::host::transition(
             &aligned,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -739,7 +754,7 @@ fn read_back(
         // keeps; the footprint is inside the copy, as checked; the box is
         // the title's own.
         unsafe {
-            host.list
+            host.d3d_list()
                 .CopyTextureRegion(into.for_host(), 0, 0, 0, from.for_host(), region)
         };
         crate::barriers::wait(host, OwnWait::BehindCopy);
@@ -765,7 +780,7 @@ fn read_back(
     // live texture and our buffer, which the list keeps until its reset;
     // the box is the title's.
     unsafe {
-        host.list
+        host.d3d_list()
             .CopyTextureRegion(into.for_host(), 0, 0, 0, from.for_host(), region)
     };
     host.defer_read_back(
@@ -811,7 +826,8 @@ pub(crate) fn copy_to_block(
         from.pResource = std::mem::transmute_copy(texture);
         from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         from.Anonymous.SubresourceIndex = subresource;
-        host.list.CopyTextureRegion(&into, 0, 0, 0, &from, None);
+        host.d3d_list()
+            .CopyTextureRegion(&into, 0, 0, 0, &from, None);
     }
     host.keep(buffer);
     true
@@ -872,13 +888,13 @@ pub(super) extern "system" fn resolve(
             true => into.Format,
             false => DXGI_FORMAT(format as i32),
         };
+        let cmd = host.d3d_list();
         if (into.Width, into.Height) == (out_of.Width, out_of.Height) {
-            host.list
-                .ResolveSubresource(to, dst_sub, from, src_sub, texel_format);
+            cmd.ResolveSubresource(to, dst_sub, from, src_sub, texel_format);
             return;
         }
         // The console clips a larger source to the destination.
-        let Ok(list1) = host.list.cast::<ID3D12GraphicsCommandList1>() else {
+        let Ok(list1) = cmd.cast::<ID3D12GraphicsCommandList1>() else {
             return;
         };
         let cropped = RECT {
@@ -950,10 +966,17 @@ pub(super) extern "system" fn clear_rtv(
             format!("colour to {colour:?}, {count} rectangles")
         });
     }
-    let target = gpu.rtv(0, Some(texture), view.desc().as_ref());
     uses(host, view.resource, RENDER_TARGET);
+    let desc = view.desc();
+    if host
+        .coalesce
+        .push_clear_rtv(host, texture, desc, *colour, rects)
+    {
+        return;
+    }
+    let target = gpu.rtv(0, Some(texture), desc.as_ref());
     // SAFETY: an open list and a new view of a live texture.
-    unsafe { host.list.ClearRenderTargetView(target, colour, rects) };
+    unsafe { host.d3d_list().ClearRenderTargetView(target, colour, rects) };
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count,
@@ -1000,12 +1023,33 @@ pub(super) extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(view.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, Relaxed);
     }
-    let target = gpu.dsv(texture, view.depth_desc().as_ref());
     let which = D3D12_CLEAR_FLAGS(flags as i32 & 3);
+    let partial_csm = if (flags & 1) != 0 && rects.is_none() && crate::csm_stagger::enabled() {
+        crate::csm_stagger::plan_clear(view.resource as usize, texture)
+    } else {
+        crate::csm_stagger::ClearPlan::Full
+    };
+    let effective_rects = match &partial_csm {
+        crate::csm_stagger::ClearPlan::Full => rects,
+        crate::csm_stagger::ClearPlan::Partial { rects: r, count } => Some(&r[..*count]),
+    };
+    let depth_desc = view.depth_desc();
+    if host.coalesce.push_clear_dsv(
+        host,
+        texture,
+        depth_desc,
+        which.0,
+        depth,
+        stencil,
+        effective_rects,
+    ) {
+        return;
+    }
+    let target = gpu.dsv(texture, depth_desc.as_ref());
     // SAFETY: an open list and a new view of a live texture.
     unsafe {
-        host.list
-            .ClearDepthStencilView(target, which, depth, stencil, rects)
+        host.d3d_list()
+            .ClearDepthStencilView(target, which, depth, stencil, effective_rects)
     };
 }
 

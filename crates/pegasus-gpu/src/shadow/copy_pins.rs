@@ -27,8 +27,10 @@ fn fake_card(size: u64) -> Card {
     // SAFETY: as in `fake`.
     let staging: ID3D12Resource =
         unsafe { std::mem::transmute(std::ptr::NonNull::<std::ffi::c_void>::dangling()) };
+    let cpu_side = OnceLock::new();
+    let _ = cpu_side.set((staging, 0));
     Card {
-        cpu_side: staging,
+        cpu_side,
         before: Mutex::new(None),
         dirty: Mutex::new(Vec::new()),
         noted: Mutex::new(Vec::new()),

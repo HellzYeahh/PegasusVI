@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, I
 use super::hash_checks_on;
 use super::shape::{CopyPlan, Piece, copy_plan_for, hash_pieces, join_pieces, level_pieces};
 use super::tally::*;
-use super::upload::{Reader, upload_then, with_queue, with_runs};
+use super::upload::{Reader, upload_then_kind, with_queue, with_runs};
 use crate::object::This;
 use crate::resource::{HostTexture, TextureAt};
 
@@ -836,9 +836,13 @@ fn upload_jobs(at: u64, jobs: Vec<Job>, event: Fill, counts: &EventCounts, first
 /// the upload; the object and copy it fed, or `None` (counted).
 fn upload_one(job: Job, tiled: &[u8], counts: &EventCounts) -> Option<(This, Arc<HostTexture>)> {
     // A fed copy that misses an event keeps the last one's contents:
-    // counted apart.
-    let Some((buffer, offset, write_at)) = upload_then(job.plan.total, |_| true, |_, piece| piece)
-    else {
+    // counted apart. `detile_into` strictly writes `write_at`, so ReBAR `GPU_UPLOAD` is safe.
+    let Some(((buffer, offset, write_at), is_bar)) = upload_then_kind(
+        job.plan.total,
+        true,
+        |_| true,
+        |_, piece, is_bar| (piece, is_bar),
+    ) else {
         let missed = if job.host.event_fed() {
             FED_MISSED
         } else {
@@ -854,6 +858,9 @@ fn upload_one(job: Job, tiled: &[u8], counts: &EventCounts) -> Option<(This, Arc
             add(FED_MISSED, 1);
         }
         return None;
+    }
+    if is_bar {
+        crate::bar_memory::flush_wc();
     }
     add(counts.fed + job.side, 1);
     add(counts.fed_bytes + job.side, job.plan.total);

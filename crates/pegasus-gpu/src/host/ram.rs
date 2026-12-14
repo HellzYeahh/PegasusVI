@@ -4,17 +4,22 @@
 
 /// Free physical memory in bytes, or `None` if the system does not say.
 pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|s| s.ullAvailPhys)
+}
+
+/// Total installed physical memory in bytes, or `None` if the system does not say.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    memory_status().map(|s| s.ullTotalPhys)
+}
+
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a plain structure the call fills in; all zero is a valid value.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `status` is sized for the call and lives through it.
     let filled = unsafe { GlobalMemoryStatusEx(&mut status) };
-    if filled == 0 {
-        None
-    } else {
-        Some(status.ullAvailPhys)
-    }
+    (filled != 0).then_some(status)
 }
 
 /// How long, in milliseconds, a cache in system memory (the loose shadows)

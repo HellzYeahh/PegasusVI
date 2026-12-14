@@ -441,9 +441,9 @@ pub(super) extern "system" fn sync_cache(
     _address: u64,
     _size: u64,
 ) {
-    // Seen only by the diagnostics.
+    // Seen only by the diagnostics; records nothing on the GPU so never flush pending indirects.
     #[cfg(feature = "diagnostics")]
-    if let Some(host) = host_list(_this) {
+    if let Some(host) = super::host_list_raw(_this) {
         crate::barriers::sync_seen(host, true, _flags, _control, "nothing recorded");
     }
 }

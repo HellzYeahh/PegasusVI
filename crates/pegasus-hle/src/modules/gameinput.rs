@@ -1027,12 +1027,18 @@ impl Hub {
             stats::record_host_poll(lock_wait, kb_start.elapsed());
             (pads, sampled_keys)
         };
+        if mod_bridge::is_registered() {
+            let raw_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
+            mod_bridge::publish_poll_input(raw_buttons, &raw_keys);
+        }
         #[cfg(feature = "diagnostics")]
         let raw_keys = filter_diagnostic_hotkeys(raw_keys);
         let mut keys = filter_perf_hotkey(raw_keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = poll_settings_menu(&pads, &keys) || pegasus_gpu::pipeline::input_held();
+        // the settings overlay, an active mod menu, or pipeline prewarm owns input.
+        let settings_blocked = poll_settings_menu(&pads, &keys);
+        let mod_blocked = mod_bridge::is_input_captured();
+        let blocked = settings_blocked || mod_blocked || pegasus_gpu::pipeline::input_held();
         keys.retain(|k| k.virtual_key != SETTINGS_HOTKEY_VK);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::mark_poll_complete();
@@ -2111,8 +2117,8 @@ mod host {
 /// so menu traversal does not trigger gameplay actions.
 mod trainer_bridge {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
     /// Fixed 64 KiB-aligned virtual address expected by external in-process mod menus.
@@ -2199,13 +2205,9 @@ mod trainer_bridge {
         }
     }
 
-    static SHARED_PAGE: LazyLock<Option<&'static TrainerIpcPage>> = LazyLock::new(|| {
-        if super::super::trainer() {
-            allocate_ipc_page()
-        } else {
-            None
-        }
-    });
+    static PAGE_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PAGE_INIT: Mutex<bool> = Mutex::new(false);
+    static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static WATCHDOG: Watchdog = Watchdog::new();
 
     #[cfg(windows)]
@@ -2237,7 +2239,7 @@ mod trainer_bridge {
         page.signature.store(IPC_SIGNATURE, Ordering::Release);
         tracing::info!(
             address = format_args!("{IPC_PAGE_ADDR:#x}"),
-            "trainer IPC page mapped (PEGASUS_TRAINER=1)"
+            "trainer IPC page mapped"
         );
         Some(page)
     }
@@ -2247,13 +2249,247 @@ mod trainer_bridge {
         None
     }
 
+    /// Ensures the shared trainer IPC page at `0x5A52_4F58_0000` is mapped, returning its address (`0` on failure).
+    pub(crate) fn ensure_page() -> usize {
+        let existing = PAGE_PTR.load(Ordering::Acquire);
+        if existing != 0 {
+            return existing;
+        }
+        let mut init = PAGE_INIT.lock().unwrap_or_else(|p| p.into_inner());
+        let again = PAGE_PTR.load(Ordering::Acquire);
+        if again != 0 {
+            return again;
+        }
+        if *init {
+            return 0;
+        }
+        *init = true;
+        if let Some(page) = allocate_ipc_page() {
+            let addr = page as *const TrainerIpcPage as usize;
+            PAGE_PTR.store(addr, Ordering::Release);
+            addr
+        } else {
+            0
+        }
+    }
+
+    fn current_page() -> Option<&'static TrainerIpcPage> {
+        let ptr = PAGE_PTR.load(Ordering::Acquire);
+        if ptr != 0 {
+            // SAFETY: Allocated once for process lifetime via `allocate_ipc_page`.
+            return Some(unsafe { &*(ptr as *const TrainerIpcPage) });
+        }
+        if super::super::trainer() {
+            let mapped = ensure_page();
+            if mapped != 0 {
+                // SAFETY: Allocated once for process lifetime via `allocate_ipc_page`.
+                return Some(unsafe { &*(mapped as *const TrainerIpcPage) });
+            }
+        }
+        None
+    }
+
+    /// Returns `true` while an external mod menu actively holds capture via the IPC watchdog.
+    pub(crate) fn is_capturing() -> bool {
+        CAPTURING.load(Ordering::Acquire)
+    }
+
     /// Publishes combined host pad `buttons` to the shared IPC page (when enabled)
     /// and returns the bitmask of navigation buttons to hold back from the title.
     pub(crate) fn sync_buttons(buttons: u32) -> u32 {
-        let Some(page) = *SHARED_PAGE else {
+        let Some(page) = current_page() else {
             return 0;
         };
-        WATCHDOG.poll_page(page, buttons, Instant::now())
+        let mask = WATCHDOG.poll_page(page, buttons, Instant::now());
+        let active = mask != 0;
+        let prev = CAPTURING.swap(active, Ordering::AcqRel);
+        if prev != active && !super::mod_bridge::explicit_capture() {
+            super::mouse::notify_menu_state_changed(active);
+        }
+        mask
+    }
+}
+
+/// Generic, zero-cost input & cursor capture bridge for loaded native mod DLLs.
+pub mod mod_bridge {
+    use super::{KeyState, mouse, trainer_bridge};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+
+    /// C-ABI input snapshot delivered to loaded native mods on demand.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct ModInputSnapshot {
+        pub key_count: u32,
+        pub keys: [u8; 32],
+        pub pad_buttons: u32,
+        pub mouse_x: i32,
+        pub mouse_y: i32,
+        pub client_w: u32,
+        pub client_h: u32,
+        pub mouse_buttons: u32,
+        pub mouse_lclick_seq: u32,
+        pub mouse_rclick_seq: u32,
+        pub mouse_wheel_accum: i32,
+        pub flags: u32,
+    }
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    static EXPLICIT_CAPTURE: AtomicBool = AtomicBool::new(false);
+    static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
+
+    static PAD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+    static KEY_STATE: Mutex<(u32, [u8; 32])> = Mutex::new((0, [0u8; 32]));
+    static MOUSE_X: AtomicI32 = AtomicI32::new(-1);
+    static MOUSE_Y: AtomicI32 = AtomicI32::new(-1);
+    static CLIENT_W: AtomicU32 = AtomicU32::new(0);
+    static CLIENT_H: AtomicU32 = AtomicU32::new(0);
+    static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+    static MOUSE_LCLICK_SEQ: AtomicU32 = AtomicU32::new(0);
+    static MOUSE_RCLICK_SEQ: AtomicU32 = AtomicU32::new(0);
+    static MOUSE_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+
+    /// Marks that a host-aware native mod initialized and may poll input snapshots.
+    pub fn register_mod() {
+        REGISTERED.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_registered() -> bool {
+        REGISTERED.load(Ordering::Relaxed)
+    }
+
+    /// Ensures the fixed `0x5A52_4F58_0000` trainer IPC page is mapped and returns its address.
+    pub fn ensure_ipc_page() -> usize {
+        register_mod();
+        trainer_bridge::ensure_page()
+    }
+
+    #[inline]
+    pub(crate) fn explicit_capture() -> bool {
+        EXPLICIT_CAPTURE.load(Ordering::Acquire)
+    }
+
+    /// Engages or releases input & mouse cursor capture for an open mod menu.
+    pub fn set_input_capture(active: bool) {
+        register_mod();
+        let prev = EXPLICIT_CAPTURE.swap(active, Ordering::AcqRel);
+        if !active {
+            CURSOR_HAND.store(false, Ordering::Relaxed);
+        }
+        if prev != active {
+            mouse::notify_menu_state_changed(active);
+        }
+    }
+
+    /// Returns `true` while a loaded mod menu owns gameplay input & cursor focus.
+    #[inline]
+    pub fn is_input_captured() -> bool {
+        EXPLICIT_CAPTURE.load(Ordering::Acquire) || trainer_bridge::is_capturing()
+    }
+
+    /// Updates hover cursor shape hint (`IDC_HAND` vs `IDC_ARROW`) while mod menu is open.
+    pub fn set_cursor_hand(hand: bool) {
+        CURSOR_HAND.store(hand, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn cursor_is_hand() -> bool {
+        CURSOR_HAND.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn publish_poll_input(pad_buttons: u32, keys: &[KeyState]) {
+        PAD_BUTTONS.store(pad_buttons, Ordering::Release);
+        let mut buf = [0u8; 32];
+        let mut n = 0usize;
+        for k in keys {
+            if n < buf.len() && !buf[..n].contains(&k.virtual_key) {
+                buf[n] = k.virtual_key;
+                n += 1;
+            }
+        }
+        if let Ok(mut guard) = KEY_STATE.try_lock() {
+            *guard = (n as u32, buf);
+        }
+    }
+
+    pub(crate) fn on_mouse_move(x: i32, y: i32, cw: u32, ch: u32) {
+        MOUSE_X.store(x, Ordering::Relaxed);
+        MOUSE_Y.store(y, Ordering::Relaxed);
+        CLIENT_W.store(cw, Ordering::Relaxed);
+        CLIENT_H.store(ch, Ordering::Relaxed);
+    }
+
+    pub(crate) fn on_mouse_button(button_bit: u32, down: bool) {
+        if down {
+            let prev = MOUSE_BUTTONS.fetch_or(button_bit, Ordering::AcqRel);
+            if prev & button_bit == 0 {
+                if button_bit == 1 {
+                    MOUSE_LCLICK_SEQ.fetch_add(1, Ordering::Relaxed);
+                } else if button_bit == 2 {
+                    MOUSE_RCLICK_SEQ.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            MOUSE_BUTTONS.fetch_and(!button_bit, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn on_mouse_wheel(delta: i16) {
+        MOUSE_WHEEL_ACCUM.fetch_add(i32::from(delta), Ordering::Relaxed);
+    }
+
+    /// Forwards swapchain output size query to `pegasus_gpu::overlay`.
+    pub fn output_size() -> Option<(u32, u32)> {
+        pegasus_gpu::overlay::output_size()
+    }
+
+    /// Forwards live mod overlay placement query to `pegasus_gpu::overlay`.
+    pub fn mod_overlay_rect() -> Option<(i32, i32, u32, u32, u32, u32)> {
+        pegasus_gpu::overlay::mod_overlay_rect()
+    }
+
+    /// Forwards mod RGB overlay upload to `pegasus_gpu::overlay`.
+    pub fn show_mod_bitmap(
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+        pos_mode: u32,
+        offset_x: i32,
+        offset_y: i32,
+    ) {
+        pegasus_gpu::overlay::show_mod_bitmap(width, height, rgb, pos_mode, offset_x, offset_y);
+    }
+
+    /// Forwards mod overlay hide to `pegasus_gpu::overlay`.
+    pub fn hide_mod_bitmap() {
+        pegasus_gpu::overlay::hide_mod_bitmap();
+    }
+
+    /// Captures a consistent input snapshot for a loaded mod DLL.
+    pub fn poll_snapshot() -> ModInputSnapshot {
+        let (key_count, keys) = *KEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut flags = 0u32;
+        if crate::settings::is_open() {
+            flags |= 1 << 0;
+        }
+        if pegasus_core::env::var_os("PEGASUS_HIDDEN_WINDOW").is_some_and(|v| v == "1") {
+            flags |= 1 << 2;
+        }
+        ModInputSnapshot {
+            key_count,
+            keys,
+            pad_buttons: PAD_BUTTONS.load(Ordering::Acquire),
+            mouse_x: MOUSE_X.load(Ordering::Relaxed),
+            mouse_y: MOUSE_Y.load(Ordering::Relaxed),
+            client_w: CLIENT_W.load(Ordering::Relaxed),
+            client_h: CLIENT_H.load(Ordering::Relaxed),
+            mouse_buttons: MOUSE_BUTTONS.load(Ordering::Acquire),
+            mouse_lclick_seq: MOUSE_LCLICK_SEQ.load(Ordering::Relaxed),
+            mouse_rclick_seq: MOUSE_RCLICK_SEQ.load(Ordering::Relaxed),
+            mouse_wheel_accum: MOUSE_WHEEL_ACCUM.load(Ordering::Relaxed),
+            flags,
+        }
     }
 }
 

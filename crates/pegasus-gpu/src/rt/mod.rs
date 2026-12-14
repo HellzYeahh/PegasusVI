@@ -33,6 +33,8 @@ mod flags;
 mod hits;
 mod inputs;
 mod memory;
+pub(crate) mod omm;
+pub(crate) mod omm_abi;
 mod pool;
 #[cfg(test)]
 mod proof;
@@ -41,6 +43,7 @@ mod records;
 mod report;
 mod slots;
 mod tallies;
+mod vault;
 
 // The diagnostics report reads `POSITION_COUNTS_AT`; the replacement shaders' sources state it.
 pub(crate) use self::build::{built, copied, prebuild, rehydrated};
@@ -50,11 +53,14 @@ pub(crate) use self::device::{
     SLOT_INSTANCES, SLOT_POOL, counters, instances_view, is_positions_slot, pool, status_info,
 };
 pub(crate) use self::memory::{block, freed, window_opened};
+pub use self::omm::{pair_bvh_geometry, record_hit_record_tls, register_hit_record_table};
+pub(crate) use self::omm::{telemetry as omm_telemetry, trim_to_pressure as trim_omm};
 pub(crate) use self::records::{released, size_copied, structure};
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::report::report;
 pub(crate) use self::slots::{heap_structures, show};
 pub(crate) use self::tallies::{walks_bound, walks_unbuilt};
+pub(crate) use self::vault::{telemetry as vault_telemetry, trim_to_pressure as trim_vault};
 
 #[cfg(test)]
 mod flag_and_source_tests {

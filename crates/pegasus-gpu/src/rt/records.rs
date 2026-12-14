@@ -124,6 +124,12 @@ pub(super) struct HostStructure {
     /// A top level: the copies of the bottom levels alive at its build.
     pub(super) bottom_copies: Option<Arc<Vec<Arc<Slice>>>>,
     pub(super) compaction: Compaction,
+    /// Content-addressed key for immutable static BLASes eligible for `BlasVault` parking.
+    pub(super) vault_key: Option<super::vault::VaultKey>,
+    /// True once this static BLAS has already been shrunk via `COMPACT`.
+    pub(super) vault_compacted: bool,
+    /// Attached DXR 1.2 OMM arrays & Tier-0 `FORCE_OPAQUE` decisions for this bottom level.
+    pub(super) omm: Option<Arc<super::omm::OmmBundle>>,
 }
 
 // SAFETY: D3D12 interfaces are free-threaded.
@@ -174,6 +180,11 @@ pub(super) fn put(records: &mut Records, name: u64, s: HostStructure) {
     }
 }
 
+/// Bumps `BOTTOM_GENERATION` after an in-place record update (e.g. deferred BLAS compaction).
+pub(super) fn bump_bottom_generation() {
+    BOTTOM_GENERATION.fetch_add(1, Relaxed);
+}
+
 /// Takes the record at `name` out.
 pub(super) fn gone(records: &mut Records, name: u64) -> Option<HostStructure> {
     let taken = records.remove(&name);
@@ -198,6 +209,7 @@ pub(super) struct BottomKeep {
     _buffers: Vec<ID3D12Resource>,
     _slab_ranges: Vec<Arc<SlabLease>>,
     _mappings: Vec<Arc<ChunkHold>>,
+    _omms: Vec<Arc<super::omm::OmmBundle>>,
 }
 
 // SAFETY: D3D12 interfaces are free-threaded.
@@ -237,10 +249,14 @@ pub(super) fn keep_span(list: &HostList, mapping: &Option<Arc<ChunkHold>>) {
 pub(super) struct LiveBottoms {
     pub(super) pairs: Vec<u64>,
     pub(super) copy_offsets: Vec<u32>,
-    /// `pairs` and `copy_offsets` uploaded once per generation to card memory the CPU writes
-    /// directly (ReBAR `GPU_UPLOAD`): the buffer and both card addresses. `None` without
-    /// ReBAR (or with too little of it); callers then upload through the list's own memory.
-    pub(super) uploaded: Option<(ID3D12Resource, u64, u64)>,
+    /// Open-addressed 32B/slot hash table `(slots_u32, mask)` for SM 6.6 `INSTANCES_HASH`.
+    pub(super) hash_slots: Vec<u32>,
+    pub(super) hash_mask: u32,
+    /// `pairs` and `copy_offsets` (plus `hash_slots` when present) uploaded once per generation
+    /// to card memory the CPU writes directly (ReBAR `GPU_UPLOAD`):
+    /// `(buffer, pairs_gpu, offsets_gpu, hash_slots_gpu)`. `None` without ReBAR; callers then
+    /// upload through the list's own memory.
+    pub(super) uploaded: Option<(ID3D12Resource, u64, u64, u64)>,
     pub(super) keep: Arc<BottomKeep>,
     pub(super) copies: Arc<Vec<Arc<Slice>>>,
 }
@@ -263,6 +279,7 @@ pub(super) fn live() -> Arc<LiveBottoms> {
         positions: Option<Arc<Slice>>,
         slab_range: Option<Arc<SlabLease>>,
         mapping: Option<Arc<ChunkHold>>,
+        omm: Option<Arc<super::omm::OmmBundle>>,
     }
     let mut cache = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let (generation, entries) = {
@@ -284,6 +301,7 @@ pub(super) fn live() -> Arc<LiveBottoms> {
                 positions: s.positions.clone(),
                 slab_range: s.slab_range.clone(),
                 mapping: s.mapping.clone(),
+                omm: s.omm.clone(),
             })
             .collect();
         (generation, entries)
@@ -296,9 +314,13 @@ pub(super) fn live() -> Arc<LiveBottoms> {
         .iter()
         .map(|e| e.positions.as_ref().map_or(NONE, |p| p.at as u32))
         .collect();
-    let uploaded = crate::host::host().and_then(|host| upload_table(host, &pairs, &copy_offsets));
+    let (hash_slots, hash_mask) = super::vault::build_instance_hash_table(&pairs, &copy_offsets);
+    let uploaded =
+        crate::host::host().and_then(|host| upload_table(host, &pairs, &copy_offsets, &hash_slots));
     let table = Arc::new(LiveBottoms {
         uploaded,
+        hash_slots,
+        hash_mask,
         keep: Arc::new(BottomKeep {
             _buffers: buffers,
             _slab_ranges: entries
@@ -306,6 +328,7 @@ pub(super) fn live() -> Arc<LiveBottoms> {
                 .filter_map(|e| e.slab_range.clone())
                 .collect(),
             _mappings: entries.iter().filter_map(|e| e.mapping.clone()).collect(),
+            _omms: entries.iter().filter_map(|e| e.omm.clone()).collect(),
         }),
         copies: Arc::new(entries.iter().filter_map(|e| e.positions.clone()).collect()),
         pairs,
@@ -324,14 +347,17 @@ fn upload_table(
     host: &crate::host::Host,
     pairs: &[u64],
     offsets: &[u32],
-) -> Option<(ID3D12Resource, u64, u64)> {
+    hash_slots: &[u32],
+) -> Option<(ID3D12Resource, u64, u64, u64)> {
     let pair_bytes = (pairs.len() * 8).max(16) as u64;
     let offsets_at = pair_bytes.next_multiple_of(256);
     let offset_bytes = (offsets.len() * 4).max(16) as u64;
-    let bytes = (offsets_at + offset_bytes).next_multiple_of(256);
+    let hash_at = (offsets_at + offset_bytes).next_multiple_of(256);
+    let hash_bytes = (hash_slots.len() * 4).max(32) as u64;
+    let bytes = (hash_at + hash_bytes).next_multiple_of(256);
     let (buffer, cpu) =
         host.mapped_card_buffer(crate::hostmem::HostPool::RayTracing, bytes, false)?;
-    // SAFETY: `cpu` maps all `bytes` of `buffer`; both tables fit below that.
+    // SAFETY: `cpu` maps all `bytes` of `buffer`; all three tables fit below that.
     unsafe {
         std::ptr::copy_nonoverlapping(pairs.as_ptr().cast::<u8>(), cpu, pairs.len() * 8);
         std::ptr::copy_nonoverlapping(
@@ -339,13 +365,18 @@ fn upload_table(
             cpu.add(offsets_at as usize),
             offsets.len() * 4,
         );
+        std::ptr::copy_nonoverlapping(
+            hash_slots.as_ptr().cast::<u8>(),
+            cpu.add(hash_at as usize),
+            hash_slots.len() * 4,
+        );
     }
     // Drain this core's WC fill buffers so the GPU instance-rewrite pass
-    // never observes stale or partially flushed BLAS address/offset entries.
+    // never observes stale or partially flushed BLAS address/offset/hash entries.
     crate::bar_memory::flush_wc();
     // SAFETY: a live buffer.
     let base = unsafe { buffer.GetGPUVirtualAddress() };
-    Some((buffer, base, base + offsets_at))
+    Some((buffer, base, base + offsets_at, base + hash_at))
 }
 
 /// The record at `name` ends as the title gives that memory back (counted: whether a
@@ -362,13 +393,35 @@ pub(super) fn end_at(name: u64) {
 }
 
 /// The structure at `name`, already out of the records, ends: view-heap slots stop treating it
-/// as built, the diagnostics forget it, and it is dropped here with no lock of this module held
-/// (its buffer and slab range live on while a top level or a list holds them).
+/// as built, the diagnostics forget it, and immutable static slab-backed BLASes with a vault
+/// key are parked in `BlasVault` (with no `RECORDS` lock held) instead of being destroyed.
 pub(super) fn ended(name: u64, taken: Option<HostStructure>) {
     super::slots::top_ended(name);
+    super::omm::forget_blas(name);
+    super::build::forget_static_seed(name);
     #[cfg(feature = "diagnostics")]
     super::hits::forget(name);
-    std::mem::drop(taken);
+    if let Some(mut record) = taken {
+        if !record.is_top
+            && !record.takes_updates
+            && let (Some(key), Some(slab_range)) = (record.vault_key, record.slab_range.take())
+        {
+            super::vault::park(
+                key,
+                super::vault::ParkedBlas {
+                    buffer: record.buffer,
+                    address: record.address,
+                    bytes: record.bytes,
+                    slab_range,
+                    positions: record.positions,
+                    omm: record.omm,
+                    compacted: record.vault_compacted,
+                },
+            );
+            return;
+        }
+        std::mem::drop(record);
+    }
 }
 
 /// The streaming allocator takes `[at, at + len)` back (`crate::pager`, beside

@@ -28,7 +28,7 @@ use crate::zip_extract;
 
 pub const GTAHUB_API_RELEASES_URL: &str =
     "https://git.gtahub.st/api/v1/repos/HellzYeahh/PegasusVI/releases";
-const USER_AGENT: &str = "PegasusVI-Launcher/2.5.0 (Windows; Native WinHTTP)";
+const USER_AGENT: &str = "PegasusVI-Launcher/2.6.1 (Windows; Native WinHTTP)";
 
 #[derive(Debug, Clone)]
 pub struct ReleaseAsset {

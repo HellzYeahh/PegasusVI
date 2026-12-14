@@ -33,7 +33,7 @@
 // 0xe14-0x10b0 and 0x10c8-0x1368.
 //
 // Each table slot is read from its list (t252) once, and each constant of table 0 +0xca0 once: the table's
-// list does not change within a dispatch (pegasus-gpu draw.rs, table_lists), and the console reloads the
+// list does not change within a dispatch (larp-gpu draw.rs, table_lists), and the console reloads the
 // constants (0x6e8, 0x7c0, 0x850, 0x908, ...) for want of registers. The constants it computes in vector
 // registers and reads back by v_readfirstlane (0x104-0x5d4: differences and reciprocals of constants) and its
 // spills through v37 (0x3f0-0x450, read at 0x928-0xa40) are plain values here.

@@ -120,6 +120,58 @@ pub struct ShapeBody {
     encoded: Vec<u8>,
 }
 
+/// Decoded components of a single solid-fill `DefineShape3` tag body built by [`shape`].
+///
+/// `bounds_twips` is ordered `[x_min, y_min, x_max, y_max]` in twips (matching Scaleform `RectF`),
+/// `rgba` is `[r, g, b, a]`, and `path_bytes` begins at the `NumFillBits | NumLineBits` byte (`0x10`)
+/// and continues through the `EndShapeRecord`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolidShapeParts {
+    pub id: u16,
+    pub bounds_twips: [i32; 4],
+    pub rgba: [u8; 4],
+    pub path_bytes: Vec<u8>,
+}
+
+impl ShapeBody {
+    /// Returns the character id defined by this `DefineShape3` body.
+    #[must_use = "returns the shape character id"]
+    pub const fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// Splits a single-fill `DefineShape3` body built by [`shape`] into its bounds,
+    /// solid RGBA fill, and raw SWF shape record bitstream.
+    #[must_use = "returns the decoded solid-fill shape parts"]
+    pub fn solid_parts(&self) -> Option<SolidShapeParts> {
+        let after_id = self.encoded.get(2..)?;
+        let look_info = look(after_id)?;
+        let rgba = look_info.rgba?;
+        let width = usize::from(*after_id.first()? >> 3);
+        let rect_bytes = (5 + 4 * width).div_ceil(8);
+        // After RECT: [1 (fill count), 0 (solid fill type), r, g, b, a, 0 (line count)].
+        let style_hdr = after_id.get(rect_bytes..rect_bytes + 7)?;
+        if style_hdr[0] != 1 || style_hdr[1] != 0 || style_hdr[6] != 0 {
+            return None;
+        }
+        let path_bytes = after_id.get(rect_bytes + 7..)?.to_vec();
+        if path_bytes.len() < 2 {
+            return None;
+        }
+        Some(SolidShapeParts {
+            id: self.id,
+            bounds_twips: [
+                look_info.low.x,
+                look_info.low.y,
+                look_info.high.x,
+                look_info.high.y,
+            ],
+            rgba,
+            path_bytes,
+        })
+    }
+}
+
 /// What one placement tag does at its depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -1003,6 +1055,31 @@ mod tests {
                 0x02, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x10, 0x00
             ]
         );
+        let parts = body.solid_parts().unwrap();
+        assert_eq!(parts.id, 0x0102);
+        assert_eq!(parts.bounds_twips, [0, 0, 0, 0]);
+        assert_eq!(parts.rgba, [0, 0, 0, 0xFF]);
+        assert_eq!(parts.path_bytes, [0x10, 0x00]);
+    }
+
+    #[test]
+    fn solid_parts_splits_bounds_rgba_and_path_stream() {
+        let rect = lines(
+            point(50, 100),
+            &[
+                point(1230, 100),
+                point(1230, 1180),
+                point(50, 1180),
+                point(50, 100),
+            ],
+        );
+        let body = shape(42, [0x12, 0x34, 0x56, 0xFE], &[rect]).unwrap();
+        let parts = body.solid_parts().unwrap();
+        assert_eq!(parts.id, 42);
+        assert_eq!(parts.bounds_twips, [50, 100, 1230, 1180]);
+        assert_eq!(parts.rgba, [0x12, 0x34, 0x56, 0xFE]);
+        assert_eq!(parts.path_bytes.first(), Some(&0x10));
+        assert!(parts.path_bytes.len() > 4);
     }
 
     #[test]

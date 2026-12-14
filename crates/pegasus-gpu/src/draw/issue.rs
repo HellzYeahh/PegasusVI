@@ -166,6 +166,28 @@ impl State {
         }
     }
 
+    /// Whether this depth-only draw targets a staggered far CSM cascade that is
+    /// skipped this frame (`crate::csm_stagger`). Never skips while an occlusion
+    /// query is open on `list`.
+    #[inline]
+    pub(super) fn csm_cascade_skipped(&self, list: &HostList) -> bool {
+        if !crate::csm_stagger::may_skip_draws() {
+            return false;
+        }
+        if !self.targets.colour.is_empty() || self.targets.depth == 0 || list.queries().any_open() {
+            return false;
+        }
+        let Some(vp) = self.fixed.first_viewport() else {
+            return false;
+        };
+        crate::csm_stagger::should_skip_draw(
+            self.targets.depth,
+            vp,
+            self.fixed.first_scissor(),
+            self.graphics_table(1),
+        )
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -174,9 +196,10 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.quad_masked_out() {
+        if self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
+        self.flush_pending_indirect(list);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         self.hudless_first(list, vertices == 3 && instances == 1);
@@ -197,10 +220,20 @@ impl State {
                 "draw",
                 || format!("draw {count}x{instances}"),
                 || format!("draw {count}x{instances} from {start} instance {first_instance}"),
-                // SAFETY: the list is open and the draw's state is set.
-                || unsafe {
-                    list.list
-                        .DrawInstanced(count, instances, start, first_instance)
+                || {
+                    if !list.coalesce.push_draw_instanced(
+                        list,
+                        count,
+                        instances,
+                        start,
+                        first_instance,
+                    ) {
+                        // SAFETY: the list is open and the draw's state is set.
+                        unsafe {
+                            list.d3d_list()
+                                .DrawInstanced(count, instances, start, first_instance)
+                        };
+                    }
                 },
             );
         }
@@ -216,9 +249,10 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.quad_masked_out() {
+        if self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
+        self.flush_pending_indirect(list);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Nothing expands indexed rectangles on the CPU: only a pipeline
@@ -235,8 +269,27 @@ impl State {
                 "indexed",
                 || format!("indexed {indices}x{instances}"),
                 || format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}"),
-                // SAFETY: the list is open and the draw's state is set.
-                || unsafe { list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance) },
+                || {
+                    if !list.coalesce.push_draw_indexed_instanced(
+                        list,
+                        indices,
+                        instances,
+                        first,
+                        base,
+                        first_instance,
+                    ) {
+                        // SAFETY: the list is open and the draw's state is set.
+                        unsafe {
+                            list.d3d_list().DrawIndexedInstanced(
+                                indices,
+                                instances,
+                                first,
+                                base,
+                                first_instance,
+                            )
+                        };
+                    }
+                },
             );
         }
         self.tally(list, ran);
@@ -245,9 +298,10 @@ impl State {
     /// A mesh dispatch of `x` groups (the title's mesh programs run in one
     /// dimension).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if list.is_compute_type() || self.quad_masked_out() {
+        if list.is_compute_type() || self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
+        self.flush_pending_indirect(list);
         // D3D12 leaves more than 65,535 groups in a dimension undefined:
         // the count is cut to that, with one warning for the run.
         const MOST: u32 = 65_535;
@@ -265,14 +319,19 @@ impl State {
         self.trace("mesh", groups, 0);
         let mut ran = self.prepare(list, Feed::Mesh);
         if ran {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
+            match list.raw_d3d_list().cast::<ID3D12GraphicsCommandList6>() {
                 Ok(mesh_list) => self.issue_draw(
                     list,
                     "mesh",
                     || format!("mesh {groups}"),
                     || format!("mesh {groups}"),
-                    // SAFETY: the list is open and the draw's state is set.
-                    || unsafe { mesh_list.DispatchMesh(groups, 1, 1) },
+                    || {
+                        if !list.coalesce.push_dispatch_mesh(list, groups, 1, 1) {
+                            list.materialize_stream();
+                            // SAFETY: the list is open and the draw's state is set.
+                            unsafe { mesh_list.DispatchMesh(groups, 1, 1) };
+                        }
+                    },
                 ),
                 Err(_) => ran = false,
             }
@@ -416,8 +475,10 @@ impl State {
             SizeInBytes: out_len as u32,
             BufferLocation: gpu,
         };
-        // SAFETY: the list is open and the view covers live scratch memory.
-        unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+        if !list.coalesce.push_vertex_buffers(list, slot, &[view]) {
+            // SAFETY: the list is open and the view covers live scratch memory.
+            unsafe { list.d3d_list().IASetVertexBuffers(slot, Some(&[view])) };
+        }
         true
     }
 
@@ -473,9 +534,16 @@ impl State {
             once!("dispatch: dropped, the bound pipeline is a graphics one");
             return;
         }
+        self.flush_pending_indirect(list);
         if !self.bind(list, host, true) {
             counts::not_run();
             return;
+        }
+        if let Some(hash) = host.stages.first().map(|stage| stage.shader.hash.as_str()) {
+            crate::rr::note_raytrace_vbuffer(self, hash);
+            if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
+                return;
+            }
         }
         let asked = [wide, high, deep];
         let groups = match in_threads {
@@ -502,13 +570,22 @@ impl State {
                 // SAFETY: the list is open with the dispatch's state set; the
                 // parameter and dword are where the bound program reads its
                 // first group's number.
-                unsafe {
-                    for (first_group, slice) in slices(width) {
-                        list.list
-                            .SetComputeRoot32BitConstant(root, first_group, word);
-                        list.list.Dispatch(slice, rows, layers);
+                for (first_group, slice) in slices(width) {
+                    if !list
+                        .coalesce
+                        .push_root_constant(list, true, root, first_group, word)
+                    {
+                        unsafe {
+                            list.d3d_list()
+                                .SetComputeRoot32BitConstant(root, first_group, word);
+                        }
                     }
-                    list.list.SetComputeRoot32BitConstant(root, 0, word);
+                    if !list.coalesce.push_dispatch(list, slice, rows, layers) {
+                        unsafe { list.d3d_list().Dispatch(slice, rows, layers) };
+                    }
+                }
+                if !list.coalesce.push_root_constant(list, true, root, 0, word) {
+                    unsafe { list.d3d_list().SetComputeRoot32BitConstant(root, 0, word) };
                 }
                 // The word was changed behind the sent-argument cache.
                 self.on_list.forget(true, root);
@@ -517,8 +594,10 @@ impl State {
                 if width > crate::indirect::PART && rows == 1 && layers == 1 {
                     crate::agility12::record_wide_1d_dispatch();
                 }
-                // SAFETY: the list is open with the dispatch's state set.
-                unsafe { list.list.Dispatch(width, rows, layers) };
+                if !list.coalesce.push_dispatch(list, width, rows, layers) {
+                    // SAFETY: the list is open with the dispatch's state set.
+                    unsafe { list.d3d_list().Dispatch(width, rows, layers) };
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

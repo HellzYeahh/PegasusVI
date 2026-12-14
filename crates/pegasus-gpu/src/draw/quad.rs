@@ -127,6 +127,9 @@ impl QuadMask {
 
 impl super::State {
     pub(crate) fn set_quad_mask(&mut self, enables: u64) {
+        if self.quad.mask != Some(enables) {
+            self.bump_state_epoch();
+        }
         self.quad.mask_set(enables);
     }
 

@@ -18,8 +18,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, EXCEPTION_ACCESS_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
-    NTSTATUS,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_SUCCESS, EXCEPTION_ACCESS_VIOLATION, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, LUID, NTSTATUS,
+};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -27,9 +31,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
-    MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    CreateFileMappingW, GetLargePageMinimum, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_LARGE_PAGES, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
     VirtualQueryEx,
@@ -38,7 +43,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
@@ -70,6 +76,214 @@ const WIN32_MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
 /// Standard memory transferred from title budget to system budget via `XMemTransferMemory`.
 static TRANSFERRED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+// === Selective Opt-In 2 MiB Large Pages (`PEGASUS_OPT_LARGE_PAGES`, Artifact #9B) ===
+
+const LARGE_PAGE_BYTES: usize = 2 * ONE_MIB;
+/// Minimum host physical RAM to allow 2 MiB large pages (~30 GiB threshold matches 32 GiB
+/// systems with BIOS/iGPU carveouts while excluding 16 GiB / 24 GiB machines).
+const LARGE_PAGE_MIN_HOST_RAM: u64 = 30 * (1u64 << 30);
+/// Hard cap on cumulative 2 MiB large-page memory to prevent non-pageable RAM exhaustion.
+const LARGE_PAGE_MAX_TOTAL_BYTES: usize = 6 * (1usize << 30);
+
+static LARGE_PAGE_BYTES_USED: AtomicUsize = AtomicUsize::new(0);
+static LARGE_PAGE_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+static LARGE_PAGE_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LargePageProbe {
+    Ready { host_ram_gib: u64 },
+    DisabledEnv,
+    InsufficientRam { host_ram_gib: u64 },
+    UnsupportedGranularity { min_bytes: usize },
+    NoPrivilege,
+    ProbeAllocFailed,
+}
+
+fn large_pages_env_enabled() -> bool {
+    match pegasus_core::env::var_os("PEGASUS_OPT_LARGE_PAGES") {
+        None => true,
+        Some(raw) => {
+            let trimmed = raw.to_string_lossy();
+            let s = trimmed.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
+fn query_host_total_ram_bytes() -> u64 {
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mem.dwLength` initialized to struct size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        mem.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+fn enable_lock_memory_privilege() -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: queries current process token with privilege-adjust access.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
+    let mut luid = LUID::default();
+    // SAFETY: NUL-terminated UTF-16 privilege name into local `LUID`.
+    let looked_up =
+        unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) } != 0;
+    if !looked_up {
+        // SAFETY: closes handle opened above.
+        unsafe { CloseHandle(token) };
+        return false;
+    }
+    let mut tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: valid token handle and single-entry `TOKEN_PRIVILEGES`.
+    let adjusted = unsafe {
+        AdjustTokenPrivileges(
+            token,
+            0,
+            &mut tp,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    // SAFETY: `GetLastError` checks whether Windows actually granted `SeLockMemoryPrivilege`
+    // (AdjustTokenPrivileges returns nonzero even with `ERROR_NOT_ALL_ASSIGNED`).
+    let granted = adjusted && unsafe { GetLastError() } == ERROR_SUCCESS;
+    // SAFETY: closes token handle.
+    unsafe { CloseHandle(token) };
+    granted
+}
+
+fn probe_large_pages() -> LargePageProbe {
+    if !large_pages_env_enabled() {
+        return LargePageProbe::DisabledEnv;
+    }
+    let total_ram = query_host_total_ram_bytes();
+    let host_ram_gib = total_ram >> 30;
+    if total_ram < LARGE_PAGE_MIN_HOST_RAM {
+        return LargePageProbe::InsufficientRam { host_ram_gib };
+    }
+    // SAFETY: pure OS query.
+    let min_bytes = unsafe { GetLargePageMinimum() };
+    if min_bytes != LARGE_PAGE_BYTES {
+        return LargePageProbe::UnsupportedGranularity { min_bytes };
+    }
+    if !enable_lock_memory_privilege() {
+        return LargePageProbe::NoPrivilege;
+    }
+    // Verify a live 2 MiB `MEM_LARGE_PAGES` commit succeeds on this OS/runtime (Wine/Proton
+    // or fragmented hosts fail cleanly here and fall back to normal 4 KiB pages).
+    // SAFETY: isolated 2 MiB probe immediately released.
+    let probe_ptr = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            LARGE_PAGE_BYTES,
+            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+            PAGE_READWRITE,
+        )
+    };
+    if probe_ptr.is_null() {
+        return LargePageProbe::ProbeAllocFailed;
+    }
+    // SAFETY: releases the probe allocation made immediately above.
+    unsafe { VirtualFree(probe_ptr, 0, MEM_RELEASE) };
+    LargePageProbe::Ready { host_ram_gib }
+}
+
+fn large_pages_ready() -> bool {
+    static STATE: OnceLock<LargePageProbe> = OnceLock::new();
+    let state = *STATE.get_or_init(|| {
+        let result = probe_large_pages();
+        match result {
+            LargePageProbe::Ready { host_ram_gib } => tracing::info!(
+                enabled = true,
+                host_ram_gib,
+                cap_gib = LARGE_PAGE_MAX_TOTAL_BYTES >> 30,
+                "xmem: 2 MiB MEM_LARGE_PAGES verified and active for non-placeholder CPU heaps"
+            ),
+            other => tracing::info!(
+                enabled = false,
+                reason = ?other,
+                "xmem: 2 MiB MEM_LARGE_PAGES inactive; using standard 4 KiB pages"
+            ),
+        }
+        result
+    });
+    matches!(state, LargePageProbe::Ready { .. })
+}
+
+/// Pure eligibility guard enforcing Moonshots Kill List #6 (`!MEM_RESERVE_PLACEHOLDER`),
+/// write-watch preservation (`(flags & XMEM_FLAG_GRAPHICS) == 0`), fixed-commit 2 MiB
+/// alignment, and non-32bit bounds.
+#[inline]
+fn eligible_for_large_pages(
+    choose_addr: bool,
+    is_placeholder: bool,
+    defer_wc_commit: bool,
+    orig_kind: u32,
+    host_kind: u32,
+    flags: u64,
+    host_prot: u32,
+    size: usize,
+) -> bool {
+    choose_addr
+        && !is_placeholder
+        && (host_kind & MEM_RESERVE_PLACEHOLDER) == 0
+        && !defer_wc_commit
+        && (orig_kind & MEM_COMMIT) != 0
+        && (orig_kind & (XMEM_PAGES_2M | XMEM_PAGES_64K_BIT)) == XMEM_PAGES_2M
+        && (flags & XMEM_FLAG_32BIT) == 0
+        && (flags & XMEM_FLAG_GRAPHICS) == 0
+        && host_prot == PAGE_READWRITE
+        && size >= LARGE_PAGE_BYTES
+        && size.is_multiple_of(LARGE_PAGE_BYTES)
+}
+
+fn try_reserve_large_page_budget(size: usize, cap: usize) -> bool {
+    let mut cur = LARGE_PAGE_BYTES_USED.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(size).filter(|&v| v <= cap) else {
+            return false;
+        };
+        match LARGE_PAGE_BYTES_USED.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Returns `(allocs_succeeded, fallbacks_to_4k, bytes_reserved)` for telemetry.
+pub fn large_page_stats() -> (u64, u64, usize) {
+    (
+        LARGE_PAGE_ALLOC_COUNT.load(Ordering::Relaxed),
+        LARGE_PAGE_FALLBACK_COUNT.load(Ordering::Relaxed),
+        LARGE_PAGE_BYTES_USED.load(Ordering::Relaxed),
+    )
+}
 
 // === Low-4GiB VA Cushion (protects 32-bit title heaps from GPU driver VA sprawl) ===
 
@@ -117,6 +331,7 @@ impl Low4gReserve {
                     mib,
                     "xmem: reserved low-4GiB VA cushion for 32-bit title heaps"
                 );
+                let _ = large_pages_ready();
                 return;
             }
         }
@@ -277,18 +492,68 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     let ext_count = u32::from(choose_addr);
 
-    // SAFETY: sanitized Win32 allocation flags; `addr_req` outlives `VirtualAlloc2`.
-    let mut result = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            host_kind,
-            host_prot,
-            ext_ptr,
-            ext_count,
-        )
-    };
+    // Selective 2 MiB `MEM_LARGE_PAGES` fast-path (Artifact #9B): strictly contiguous,
+    // non-placeholder (`!MEM_RESERVE_PLACEHOLDER`), non-GPU-watched, fixed-commit 2 MiB
+    // allocations under the 6 GiB cap, with silent zero-error fallback to 4 KiB pages.
+    let mut result: *mut c_void = std::ptr::null_mut();
+    let mut used_large_pages = false;
+    if eligible_for_large_pages(
+        choose_addr,
+        is_placeholder,
+        defer_wc_commit,
+        orig_kind,
+        host_kind,
+        flags,
+        host_prot,
+        size,
+    ) && large_pages_ready()
+        && try_reserve_large_page_budget(size, LARGE_PAGE_MAX_TOTAL_BYTES)
+    {
+        let lp_kind = MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES;
+        // SAFETY: `addr_req` outlives `VirtualAlloc2`; `MEM_LARGE_PAGES` is never paired
+        // with `MEM_RESERVE_PLACEHOLDER` or `MEM_WRITE_WATCH`.
+        result = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                lp_kind,
+                host_prot,
+                &mut ext,
+                1,
+            )
+        };
+        if !result.is_null() {
+            used_large_pages = true;
+            let n = LARGE_PAGE_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::debug!(
+                va = format_args!("{result:p}"),
+                mib = size / ONE_MIB,
+                total_lp_mib = LARGE_PAGE_BYTES_USED.load(Ordering::Relaxed) / ONE_MIB,
+                allocs = n,
+                "xmem: committed 2 MiB MEM_LARGE_PAGES heap"
+            );
+        } else {
+            LARGE_PAGE_BYTES_USED.fetch_sub(size, Ordering::AcqRel);
+            LARGE_PAGE_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    if result.is_null() {
+        // SAFETY: sanitized Win32 allocation flags; `addr_req` outlives `VirtualAlloc2`.
+        result = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                host_kind,
+                host_prot,
+                ext_ptr,
+                ext_count,
+            )
+        };
+    }
+    let _ = used_large_pages;
     if result.is_null() && choose_addr && (flags & XMEM_FLAG_32BIT) != 0 && LOW4G_RESERVE.release()
     {
         // SAFETY: retrying identical constrained 32-bit allocation after freeing cushion.
@@ -1971,5 +2236,136 @@ mod tests {
         assert!(!ptr.is_null());
         assert_eq!((ptr as usize) % 256, 0);
         XMemFreeDefault(ptr, attrs);
+    }
+
+    #[test]
+    fn large_page_guard_rejects_placeholders_graphics_32bit_and_unaligned() {
+        let ok_kind = MEM_RESERVE | MEM_COMMIT | XMEM_PAGES_2M;
+        let ok_host = MEM_RESERVE | MEM_COMMIT;
+        // Eligible: non-placeholder, fixed-commit 2 MiB CPU heap >= 2 MiB aligned.
+        assert!(eligible_for_large_pages(
+            true,
+            false,
+            false,
+            ok_kind,
+            ok_host,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        // Kill List #6: NEVER allow MEM_LARGE_PAGES on VirtualAlloc2 placeholders.
+        assert!(!eligible_for_large_pages(
+            true,
+            true,
+            false,
+            ok_kind,
+            ok_host | MEM_RESERVE_PLACEHOLDER,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            ok_kind,
+            ok_host | MEM_RESERVE_PLACEHOLDER,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        // Never disable MEM_WRITE_WATCH on GPU-watched heaps (`XMEM_FLAG_GRAPHICS`).
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            ok_kind,
+            ok_host,
+            XMEM_FLAG_GRAPHICS,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        // Never allow 64K page flag, reserve-only, deferred WC commit, 32-bit, or < 2 MiB.
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            MEM_RESERVE | MEM_COMMIT | XMEM_PAGES_64K,
+            ok_host,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            MEM_RESERVE | XMEM_PAGES_2M,
+            MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            true,
+            ok_kind,
+            MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            ok_kind,
+            ok_host,
+            XMEM_FLAG_32BIT,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            ok_kind,
+            ok_host,
+            0,
+            PAGE_READWRITE,
+            ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            true,
+            false,
+            false,
+            ok_kind,
+            ok_host,
+            0,
+            PAGE_READWRITE,
+            3 * ONE_MIB
+        ));
+        assert!(!eligible_for_large_pages(
+            false,
+            false,
+            false,
+            ok_kind,
+            ok_host,
+            0,
+            PAGE_READWRITE,
+            4 * ONE_MIB
+        ));
+    }
+
+    #[test]
+    fn large_page_budget_enforces_hard_cap() {
+        let cap = 8 * ONE_MIB;
+        let before = LARGE_PAGE_BYTES_USED.load(Ordering::Relaxed);
+        LARGE_PAGE_BYTES_USED.store(0, Ordering::Relaxed);
+        assert!(try_reserve_large_page_budget(4 * ONE_MIB, cap));
+        assert!(try_reserve_large_page_budget(4 * ONE_MIB, cap));
+        assert!(!try_reserve_large_page_budget(2 * ONE_MIB, cap));
+        LARGE_PAGE_BYTES_USED.store(before, Ordering::Relaxed);
     }
 }

@@ -268,12 +268,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
     let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
+    let cmd = list.d3d_list();
     // SAFETY: Open command list, valid resources, and scratch buffer sized to footprints.
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&plan.scratch_buf, common, copy_dst)]);
+        cmd.ResourceBarrier(&[crate::host::transition(&plan.scratch_buf, common, copy_dst)]);
         for (idx, (src_fp, _)) in plan.subresource_pairs.iter().enumerate() {
-            list.list.CopyTextureRegion(
+            cmd.CopyTextureRegion(
                 &footprint_loc(&plan.scratch_buf, src_fp),
                 0,
                 0,
@@ -282,13 +282,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 None,
             );
         }
-        list.list.ResourceBarrier(&[crate::host::transition(
+        cmd.ResourceBarrier(&[crate::host::transition(
             &plan.scratch_buf,
             copy_dst,
             copy_src,
         )]);
         for (idx, (_, dst_fp)) in plan.subresource_pairs.iter().enumerate() {
-            list.list.CopyTextureRegion(
+            cmd.CopyTextureRegion(
                 &subresource_loc(dst_res, idx as u32),
                 0,
                 0,
@@ -297,8 +297,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 None,
             );
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&plan.scratch_buf, copy_src, common)]);
+        cmd.ResourceBarrier(&[crate::host::transition(&plan.scratch_buf, copy_src, common)]);
     }
 
     list.keep(&plan.scratch_buf);

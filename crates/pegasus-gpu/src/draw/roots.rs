@@ -68,6 +68,7 @@ impl State {
             records.resize_with(at + 1, tables::RootTable::default);
         }
         let record = &mut records[at];
+        let mut changed = false;
         match crate::tablefill::noted(handle) {
             Some(fill_layout) => {
                 // A build from the previous fill's list may still use it.
@@ -75,6 +76,7 @@ impl State {
                 record.table = handle;
                 record.described = crate::tablefill::TableSource::Filled(fill_layout);
                 record.list.made = false;
+                changed = true;
             }
             None if record.table != handle
                 || record.described == crate::tablefill::TableSource::Unknown =>
@@ -82,18 +84,31 @@ impl State {
                 record.table = handle;
                 record.described = crate::tablefill::unfilled(handle);
                 record.list.made = false;
+                changed = true;
             }
             None => {}
         }
-        put(self.side_mut(compute), slot, Root::Table(handle));
+        let side = self.side_mut(compute);
+        if !matches!(side.get(at), Some(Root::Table(cur)) if *cur == handle) {
+            changed = true;
+        }
+        put(side, slot, Root::Table(handle));
+        if changed {
+            self.bump_state_epoch();
+        }
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, gpu_address: u64, bytes: u64) {
-        put(
-            self.side_mut(compute),
-            slot,
-            Root::Address(gpu_address, bytes),
+        let side = self.side_mut(compute);
+        let unchanged = matches!(
+            side.get(slot as usize),
+            Some(Root::Address(a, b)) if *a == gpu_address && *b == bytes
         );
+        if unchanged {
+            return;
+        }
+        put(side, slot, Root::Address(gpu_address, bytes));
+        self.bump_state_epoch();
     }
 
     /// The title writes `values` into parameter `slot`'s constants from
@@ -102,8 +117,10 @@ impl State {
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let side = self.side_mut(compute);
         let at = slot as usize;
+        let mut changed = false;
         if !matches!(side.get(at), Some(Root::Constants(_))) {
             put(side, slot, Root::Constants(Vec::new()));
+            changed = true;
         }
         let Some(Root::Constants(words)) = side.get_mut(at) else {
             return;
@@ -111,40 +128,81 @@ impl State {
         let span = offset as usize..offset as usize + values.len();
         if words.len() < span.end {
             words.resize(span.end, 0);
+            changed = true;
+        }
+        if !changed && words[span.clone()] == *values {
+            return;
         }
         words[span].copy_from_slice(values);
+        self.bump_state_epoch();
     }
 
     /// The title sets vertex buffers from slot `start` on; those past the
     /// last slot are ignored.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.vertex_key = None;
+        let mut changed = false;
         for (place, view) in self.vertex.iter_mut().skip(start as usize).zip(views) {
-            *place = *view;
+            if place.address != view.address
+                || place.size != view.size
+                || place.stride != view.stride
+            {
+                *place = *view;
+                changed = true;
+            }
+        }
+        self.vertex_key = None;
+        if changed {
+            self.bump_state_epoch();
         }
     }
 
     /// The title unbinds `count` vertex buffers from slot `start` on.
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.vertex_key = None;
         let slots = self.vertex.len();
         let first = (start as usize).min(slots);
         let end = first.saturating_add(count as usize).min(slots);
-        self.vertex[first..end].fill(VertexView::default());
+        let mut changed = false;
+        for slot in &mut self.vertex[first..end] {
+            if slot.address != 0 || slot.size != 0 || slot.stride != 0 {
+                *slot = VertexView::default();
+                changed = true;
+            }
+        }
+        self.vertex_key = None;
+        if changed {
+            self.bump_state_epoch();
+        }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         self.index_key = None;
-        self.index = match view {
+        let next = match view {
             Some(set) => *set,
             None => IndexView::default(),
         };
+        if self.index.address == next.address
+            && self.index.size == next.size
+            && self.index.format == next.format
+        {
+            return;
+        }
+        self.index = next;
+        self.bump_state_epoch();
     }
 
     /// The heap address of the descriptor table the title bound to compute
     /// parameter `slot`, if a table is what it bound there.
     pub(crate) fn compute_table(&self, slot: usize) -> Option<u64> {
         if let Some(Root::Table(handle)) = self.compute.get(slot) {
+            return Some(*handle);
+        }
+        None
+    }
+
+    /// The heap address of the descriptor table the title bound to graphics
+    /// parameter `slot`, if a table is what it bound there.
+    pub(super) fn graphics_table(&self, slot: usize) -> Option<u64> {
+        if let Some(Root::Table(handle)) = self.graphics.get(slot) {
             return Some(*handle);
         }
         None

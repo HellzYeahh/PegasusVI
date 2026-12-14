@@ -105,6 +105,14 @@ pub struct Card {
 enum OverlayPayload {
     Card(Card),
     Menu(MenuView),
+    RawBitmap {
+        width: u32,
+        height: u32,
+        texels: Vec<[u8; 3]>,
+        pos_mode: u32,
+        offset_x: i32,
+        offset_y: i32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,12 +120,14 @@ enum AnchorSlot {
     Center = 0,
     TopLeft = 1,
     TopCenter = 2,
+    CustomMod = 3,
 }
 
-const ALL_ANCHORS: [AnchorSlot; 3] = [
+const ALL_ANCHORS: [AnchorSlot; 4] = [
     AnchorSlot::Center,
     AnchorSlot::TopLeft,
     AnchorSlot::TopCenter,
+    AnchorSlot::CustomMod,
 ];
 
 struct LayerSlot {
@@ -126,7 +136,12 @@ struct LayerSlot {
     payload: Mutex<Option<(u64, OverlayPayload)>>,
 }
 
-static LAYERS: [LayerSlot; 3] = [
+static LAYERS: [LayerSlot; 4] = [
+    LayerSlot {
+        visible: atomic::AtomicBool::new(false),
+        revision: atomic::AtomicU64::new(0),
+        payload: Mutex::new(None),
+    },
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
@@ -146,6 +161,8 @@ static LAYERS: [LayerSlot; 3] = [
 static ANY_VISIBLE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static VISIBILITY_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_REVISION: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static LAST_OUTPUT_SIZE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static LIVE_MOD_RECT: Mutex<Option<(i32, i32, u32, u32, u32, u32)>> = Mutex::new(None);
 
 fn publish_layer(anchor: AnchorSlot, payload: OverlayPayload) {
     let layer = &LAYERS[anchor as usize];
@@ -164,6 +181,8 @@ fn clear_layer(anchor: AnchorSlot) {
         .store(false, Ordering::Release);
     if anchor == AnchorSlot::Center {
         menu_ui::set_live_menu_rect(None);
+    } else if anchor == AnchorSlot::CustomMod {
+        *LIVE_MOD_RECT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
     let still_any = LAYERS.iter().any(|l| l.visible.load(Ordering::Acquire));
     ANY_VISIBLE.store(still_any, Ordering::Release);
@@ -202,6 +221,74 @@ pub(crate) fn clear_top_card() {
 /// Returns `true` if any overlay is currently visible.
 pub(crate) fn menu_visible() -> bool {
     ANY_VISIBLE.load(Ordering::Acquire)
+}
+
+/// Records the active swapchain output dimensions for external overlay consumers.
+#[inline]
+pub(crate) fn note_output_size(width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        LAST_OUTPUT_SIZE.store(packed, Ordering::Relaxed);
+    }
+}
+
+/// Returns the latest observed swapchain output dimensions `(width, height)`.
+pub fn output_size() -> Option<(u32, u32)> {
+    let packed = LAST_OUTPUT_SIZE.load(Ordering::Relaxed);
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Submits a generic pre-rasterized RGB8 surface from a loaded native mod DLL
+/// onto the swapchain overlay compositor (`pos_mode`: `0` = center, `1` = top-left,
+/// `2` = top-right, `3` = exact `(offset_x, offset_y)`).
+pub fn show_mod_bitmap(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    pos_mode: u32,
+    offset_x: i32,
+    offset_y: i32,
+) {
+    if width == 0 || height == 0 || width > 4096 || height > 2160 {
+        return;
+    }
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    let Some(byte_len) = pixel_count.checked_mul(3) else {
+        return;
+    };
+    if rgb.len() < byte_len {
+        return;
+    }
+    let mut texels = Vec::with_capacity(pixel_count);
+    for chunk in rgb[..byte_len].chunks_exact(3) {
+        texels.push([chunk[0], chunk[1], chunk[2]]);
+    }
+    publish_layer(
+        AnchorSlot::CustomMod,
+        OverlayPayload::RawBitmap {
+            width,
+            height,
+            texels,
+            pos_mode,
+            offset_x,
+            offset_y,
+        },
+    );
+}
+
+/// Hides the external mod overlay layer.
+pub fn hide_mod_bitmap() {
+    clear_layer(AnchorSlot::CustomMod);
+}
+
+/// Returns the live backbuffer placement `(dst_x, dst_y, surf_w, surf_h, back_w, back_h)`
+/// of the external mod overlay layer when visible.
+pub fn mod_overlay_rect() -> Option<(i32, i32, u32, u32, u32, u32)> {
+    *LIVE_MOD_RECT.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 // Obsidian & Gold Glass HUD palette (matches menu_ui.rs)
@@ -900,6 +987,7 @@ mod uploader {
         requested_rev: u64,
         margin_px: u32,
         ui_scale: f32,
+        custom_pos: (u32, i32, i32),
     }
 
     const CORNER_MARGIN: f32 = 16.0;
@@ -916,7 +1004,7 @@ mod uploader {
         ((raw * 8.0).round() / 8.0).clamp(0.75, 2.25)
     }
 
-    static SURFACES: [Mutex<Option<AnchorSurface>>; 3] = [const { Mutex::new(None) }; 3];
+    static SURFACES: [Mutex<Option<AnchorSurface>>; 4] = [const { Mutex::new(None) }; 4];
 
     struct HudRasterJob {
         rev: u64,
@@ -974,7 +1062,7 @@ mod uploader {
                     guard = state.signal.wait(guard).unwrap_or_else(|p| p.into_inner());
                 }
             };
-            let (pic, ui_scale) = rasterize_payload(&job.payload, job.width, job.height);
+            let (pic, ui_scale, _) = rasterize_payload(&job.payload, job.width, job.height);
             let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
             let pitch =
                 (u64::from(pic.width) * job.surf_fmt.stride_bytes() as u64).next_multiple_of(align);
@@ -1012,11 +1100,15 @@ mod uploader {
         }
     }
 
-    fn rasterize_payload(payload: &OverlayPayload, width: u32, height: u32) -> (Bitmap, f32) {
+    fn rasterize_payload(
+        payload: &OverlayPayload,
+        width: u32,
+        height: u32,
+    ) -> (Bitmap, f32, (u32, i32, i32)) {
         match payload {
             OverlayPayload::Menu(view) => {
                 let s = menu_ui::menu_scale(width, height);
-                (menu_ui::raster_menu(view, s), s)
+                (menu_ui::raster_menu(view, s), s, (0, 0, 0))
             }
             OverlayPayload::Card(panel) => {
                 let (lw, lh) = panel_logical_size(panel);
@@ -1024,8 +1116,24 @@ mod uploader {
                 let max_w = width.saturating_sub(32) as f32 / lw.max(1) as f32;
                 let max_h = height.saturating_sub(32) as f32 / lh.max(1) as f32;
                 s = s.min(max_w).min(max_h).clamp(0.65, 2.25);
-                (raster_panel(panel, s), s)
+                (raster_panel(panel, s), s, (0, 0, 0))
             }
+            OverlayPayload::RawBitmap {
+                width: bw,
+                height: bh,
+                texels,
+                pos_mode,
+                offset_x,
+                offset_y,
+            } => (
+                Bitmap {
+                    width: *bw,
+                    height: *bh,
+                    texels: texels.clone(),
+                },
+                1.0,
+                (*pos_mode, *offset_x, *offset_y),
+            ),
         }
     }
 
@@ -1110,7 +1218,7 @@ mod uploader {
         drawn_rev: u64,
         width: u32,
         height: u32,
-    ) -> Option<(u64, Bitmap, f32)> {
+    ) -> Option<(u64, Bitmap, f32, (u32, i32, i32))> {
         if LAYERS[anchor as usize].revision.load(Ordering::Acquire) == drawn_rev {
             return None;
         }
@@ -1125,8 +1233,8 @@ mod uploader {
             }
             (*r, p.clone())
         };
-        let (pic, scale) = rasterize_payload(&payload, width, height);
-        Some((rev, pic, scale))
+        let (pic, scale, custom_pos) = rasterize_payload(&payload, width, height);
+        Some((rev, pic, scale, custom_pos))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1155,6 +1263,7 @@ mod uploader {
             requested_rev: 0,
             margin_px: 0,
             ui_scale: 1.0,
+            custom_pos: (0, 0, 0),
         });
 
         if anchor == AnchorSlot::TopLeft {
@@ -1217,7 +1326,7 @@ mod uploader {
                     worker.signal.notify_one();
                 }
             }
-        } else if let Some((rev, pic, scale)) =
+        } else if let Some((rev, pic, scale, custom_pos)) =
             raster_if_dirty(anchor, surf.drawn_rev, width, height)
         {
             let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
@@ -1247,10 +1356,10 @@ mod uploader {
                 surf.active = Some((slot_idx, footprint));
                 surf.drawn_rev = rev;
                 surf.ui_scale = scale;
-                surf.margin_px = if anchor == AnchorSlot::Center {
-                    0
-                } else {
-                    (CORNER_MARGIN * scale).round() as u32
+                surf.custom_pos = custom_pos;
+                surf.margin_px = match anchor {
+                    AnchorSlot::Center | AnchorSlot::CustomMod => 0,
+                    _ => (CORNER_MARGIN * scale).round() as u32,
                 };
             }
         }
@@ -1270,13 +1379,30 @@ mod uploader {
         let slot = &surf.ring[slot_idx];
         let sub = footprint.Footprint;
         let pad = surf.margin_px;
-        if sub.Width.saturating_add(pad) > width || sub.Height.saturating_add(pad) > height {
+        if sub.Width > width || sub.Height > height {
+            return None;
+        }
+        if anchor != AnchorSlot::CustomMod
+            && (sub.Width.saturating_add(pad) > width || sub.Height.saturating_add(pad) > height)
+        {
             return None;
         }
         let (dst_x, dst_y) = match anchor {
             AnchorSlot::Center => ((width - sub.Width) / 2, (height - sub.Height) / 2),
             AnchorSlot::TopLeft => (pad, pad),
             AnchorSlot::TopCenter => ((width - sub.Width) / 2, pad),
+            AnchorSlot::CustomMod => {
+                let (mode, ox, oy) = surf.custom_pos;
+                let max_x = (width - sub.Width) as i32;
+                let max_y = (height - sub.Height) as i32;
+                let (raw_x, raw_y) = match mode {
+                    1 => (ox.max(0), oy.max(0)),
+                    2 => (max_x - ox.max(0), oy.max(0)),
+                    3 => (ox, oy),
+                    _ => (max_x / 2 + ox, max_y / 2 + oy),
+                };
+                (raw_x.clamp(0, max_x) as u32, raw_y.clamp(0, max_y) as u32)
+            }
         };
         if anchor == AnchorSlot::Center {
             menu_ui::set_live_menu_rect(Some(MenuScreenRect {
@@ -1288,6 +1414,17 @@ mod uploader {
                 modal_h: sub.Height,
                 scale: surf.ui_scale,
             }));
+        } else if anchor == AnchorSlot::CustomMod {
+            *super::LIVE_MOD_RECT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some((
+                dst_x as i32,
+                dst_y as i32,
+                sub.Width,
+                sub.Height,
+                width,
+                height,
+            ));
         }
         let src_loc = d3d12::D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: borrowed non-owning COM pointer for the CopyTextureRegion call.

@@ -82,10 +82,12 @@ fn map_whole(buffer: &ID3D12Resource) -> windows::core::Result<*mut u8> {
 }
 
 impl Host {
-    /// A committed buffer of `layout` in a heap of `kind`, in the common state.
-    fn commit(
+    /// A committed buffer of `layout` in a heap of `kind`, in the common state,
+    /// with explicit `heap_flags`.
+    fn commit_with_flags(
         &self,
         kind: &D3D12_HEAP_PROPERTIES,
+        heap_flags: D3D12_HEAP_FLAGS,
         layout: &D3D12_RESOURCE_DESC,
     ) -> windows::core::Result<ID3D12Resource> {
         let mut made: Option<ID3D12Resource> = None;
@@ -93,7 +95,7 @@ impl Host {
         unsafe {
             self.device.CreateCommittedResource(
                 kind,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags,
                 layout,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -103,13 +105,32 @@ impl Host {
         made.ok_or_else(Error::empty)
     }
 
+    /// A committed buffer of `layout` in a heap of `kind`, in the common state.
+    fn commit(
+        &self,
+        kind: &D3D12_HEAP_PROPERTIES,
+        layout: &D3D12_RESOURCE_DESC,
+    ) -> windows::core::Result<ID3D12Resource> {
+        self.commit_with_flags(kind, D3D12_HEAP_FLAG_NONE, layout)
+    }
+
     /// A committed buffer as [`Self::commit`] makes, mapped whole.
     fn commit_mapped(
         &self,
         kind: &D3D12_HEAP_PROPERTIES,
         layout: &D3D12_RESOURCE_DESC,
     ) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
-        let buffer = self.commit(kind, layout)?;
+        self.commit_mapped_with_flags(kind, D3D12_HEAP_FLAG_NONE, layout)
+    }
+
+    /// A committed buffer with explicit `heap_flags`, mapped whole.
+    fn commit_mapped_with_flags(
+        &self,
+        kind: &D3D12_HEAP_PROPERTIES,
+        heap_flags: D3D12_HEAP_FLAGS,
+        layout: &D3D12_RESOURCE_DESC,
+    ) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+        let buffer = self.commit_with_flags(kind, heap_flags, layout)?;
         let at = map_whole(&buffer)?;
         Ok((buffer, at))
     }
@@ -175,6 +196,28 @@ impl Host {
         if !upload_heaps {
             return None;
         }
+        // Strictly write-only BAR uploads (`!writable`) sub-allocate from pooled `HeapKind::BarUpload`
+        // (`64 MiB` `GPU_UPLOAD` heaps with `CREATE_NOT_ZEROED` + Agility 1.621 tight alignment) so
+        // per-frame `HostList::upload` and `texevents` slabs never trigger kernel `CreateCommittedResource`
+        // WDDM VidMm paging stalls.
+        if !writable
+            && let Some(buffer) = crate::heaps::placed_buffer(
+                &self.device,
+                crate::heaps::HeapKind::BarUpload,
+                ledger,
+                bytes,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+        {
+            match map_whole(&buffer) {
+                Ok(at) => {
+                    note_buffer("placed BAR upload", &buffer, bytes);
+                    return Some((buffer, at));
+                }
+                Err(_) => drop(buffer),
+            }
+        }
         let card_upload = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
@@ -183,7 +226,14 @@ impl Host {
             true => D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             false => D3D12_RESOURCE_FLAG_NONE,
         };
-        match self.commit_mapped(&card_upload, &linear(bytes, access)) {
+        // Write-only staging/upload BAR buffers are fully overwritten before GPU read, so skip
+        // WDDM kernel zero-fill; writable shadow/window BAR buffers stay zeroed.
+        let heap_flags = if writable {
+            D3D12_HEAP_FLAG_NONE
+        } else {
+            crate::agility12::heap_flags_not_zeroed(D3D12_HEAP_FLAG_NONE, false)
+        };
+        match self.commit_mapped_with_flags(&card_upload, heap_flags, &linear(bytes, access)) {
             Ok((buffer, at)) => {
                 let note = (Rank::Elevated, "mapped in the card's memory", bytes);
                 self.book(ledger, &card_upload, &buffer, note);

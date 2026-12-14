@@ -94,11 +94,7 @@ fn main() -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--version" | "-V" => {
-                println!(
-                    "pegasus-launcher {} ({})",
-                    pegasus_core::VERSION,
-                    env!("PEGASUS_GIT_SHA")
-                );
+                println!("pegasus-launcher {}", pegasus_core::VERSION);
                 return Ok(());
             }
             "--help" | "-h" => {

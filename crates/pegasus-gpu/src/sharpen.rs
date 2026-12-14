@@ -486,7 +486,7 @@ pub(crate) fn record_nis_sharpen(
     #[cfg(feature = "diagnostics")]
     cmd_list.note_op(|| String::from("pegasus NIS sharpen pass on DLSS output"));
 
-    let raw_list = &cmd_list.list;
+    let raw_list = cmd_list.d3d_list();
     // SAFETY: open command list, live output/scratch textures, static NIS heap/PSO/root signature.
     unsafe {
         host.device

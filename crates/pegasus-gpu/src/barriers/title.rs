@@ -479,7 +479,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(super::diag::tallies::SITE_TITLE);
-            super::record(&list.list_v7, &call.globals, &call.textures);
+            if !list
+                .coalesce
+                .push_enhanced_barrier(list, &call.globals, &call.textures)
+            {
+                super::record(list.d3d_list_v7(), &call.globals, &call.textures);
+            }
             #[cfg(feature = "diagnostics")]
             super::diag::recorded(list, super::diag::tallies::SITE_TITLE);
         }

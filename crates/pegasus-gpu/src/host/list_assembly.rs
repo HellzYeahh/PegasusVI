@@ -45,6 +45,8 @@ impl HostList {
             repeat_bits: AtomicU8::default(),
             open_events: AtomicU32::default(),
             coalesce: crate::pegasus_coalesce::ListCoalesce::new(!open),
+            has_pending_indirect: AtomicBool::new(false),
+            indirect_fence_epoch: AtomicU64::new(0),
             async_rt: Default::default(),
             deferred: Default::default(),
             scratch: Default::default(),

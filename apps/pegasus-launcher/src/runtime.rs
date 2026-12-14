@@ -156,13 +156,11 @@ pub fn resolve_runtime_root(override_dir: Option<&Path>) -> PathBuf {
                     return parent.to_path_buf();
                 }
             }
-            // During dev runs from `target/...`, detect a sibling runtime directory if present.
+            // During dev runs from `PegasusVI-v2/target/...`, detect sibling `pegasus-v2` if present.
             for ancestor in exe_dir.ancestors().take(5) {
-                for sibling in ["pegasus-public", "pegasus"] {
-                    let candidate = ancestor.join(sibling);
-                    if candidate.join("bin").join("pegasus.exe").is_file() {
-                        return candidate;
-                    }
+                let candidate = ancestor.join("pegasus-v2");
+                if candidate.join("bin").join("pegasus.exe").is_file() {
+                    return candidate;
                 }
             }
             return exe_dir.to_path_buf();

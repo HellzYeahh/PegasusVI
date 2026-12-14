@@ -685,7 +685,7 @@ pub(crate) fn record_check(
         String::from("check (ours): group counts of a record run as made, by its count's bound")
     });
     let constants: [u32; 6] = [DISPATCH, PART_BYTES as u32, 1, offset, CHECK_ONLY, tag];
-    let l = &list.list;
+    let l = list.d3d_list();
     // SAFETY: an open list, our own root signature and pipeline, and live
     // buffers. In check mode the shader writes only budget words 7 to 9, by
     // atomics.
@@ -731,7 +731,16 @@ fn clamp_then_order(
     layout: (u32, u32, u32),
     flags: u32,
 ) -> bool {
-    if !record_clamp(clamp, &list.list, target, budget, src, count, layout, flags) {
+    if !record_clamp(
+        clamp,
+        list.d3d_list(),
+        target,
+        budget,
+        src,
+        count,
+        layout,
+        flags,
+    ) {
         return false;
     }
     barriers::wait(list, OwnWait::AfterClamp);

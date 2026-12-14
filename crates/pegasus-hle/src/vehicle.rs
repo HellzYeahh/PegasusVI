@@ -4,14 +4,15 @@
 //! call-site bytes are verified before hooking).
 //!
 //! - Keyboard driving (`controls.ini` `keyboard_driving = 1` or `PEGASUS_KEYBOARD_DRIVING=1`,
-//!   live-toggleable in `F1 -> Controls`): in the driver's seat of a car, boat, or bike
-//!   (not an aircraft), `W`/`S` drive gas/brake triggers, `Shift`/`Ctrl` lean, `Space` pulls
-//!   Xbox `A` handbrake (yielding to `X` in Cinematic Camera for Auto Drive), `LMB` fires `RB`
-//!   without `RMB` strobing the `LB` wheel, and optional `horn` / `radio_wheel` / `headlights`
-//!   binds activate in vehicles.
+//!   default on in PC Native and live-toggleable in `F1 -> Controls`): in the driver's seat of a
+//!   car, boat, or bike (not an aircraft), `W`/`S` drive gas/brake triggers, `Shift`/`Ctrl` lean,
+//!   `Space` pulls Xbox `A` handbrake (yielding to `X` in Cinematic Camera for Auto Drive), `LMB`
+//!   fires `RB` without `RMB` strobing the `LB` wheel, `Tab` switches drive-by weapons (`X`),
+//!   `E`/`Q`/`H`/`X` handle horn/radio/headlights/duck, and `R`/`V` toggle Cinematic Camera (`B`).
 //! - Aircraft pilot flight keys (`flight_*` and `flight_gear` in `controls.ini`,
-//!   populated by the Classic PC preset): active whenever [`seat`] resolves to
-//!   `Seat::AircraftPilot`, mapping WASD/numpad pitch & roll, Q/E yaw, and landing gear.
+//!   populated by default in both PC Native and Classic PC): active whenever [`seat`] resolves to
+//!   `Seat::AircraftPilot`, mapping `W`/`S` throttle, `A`/`D` yaw, `Num8/5` & `Up/Down` pitch,
+//!   `Num4/6` & `Left/Right` roll, `Space`/`LMB` fire, and `G` landing gear.
 //! - Vehicle camera auto-center (`controls.ini` `vehicle_auto_center = on|auto|off` or
 //!   `PEGASUS_VEHICLE_AUTO_CENTER`, live-toggleable in `F1 -> Controls` and via `F8`):
 //!   `on` uses stock auto-center, `auto` holds the camera free for 1.5 s after mouse motion
@@ -83,7 +84,7 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 static VEHICLE_IMAGE_BASE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 static AC_AFTER: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 static AC_HOOKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
-static KEYBOARD_DRIVING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static KEYBOARD_DRIVING: atomic::AtomicBool = atomic::AtomicBool::new(true);
 static AUTO_CENTER_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(AutoCenterMode::On as u8);
 static LAST_MOUSE_MOVE_US: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
