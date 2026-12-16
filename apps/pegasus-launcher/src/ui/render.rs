@@ -853,7 +853,7 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
-        "Enables PEGASUS_D3D_DEBUG=1 validation",
+        "Enables PEGASUS_D3D12_DEBUG=1 validation",
         rect_wh(opt_r.left + 18.0, f2_y + 19.0, row_w - 64.0, 16.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,

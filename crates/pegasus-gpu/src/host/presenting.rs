@@ -2,7 +2,11 @@
 //! window or the picture changes, and each present's list (copy or draw the planes into the back
 //! buffer, the layer's panel, a capture) followed by `Present`.
 
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObjectEx};
 
 use super::*;
 use crate::{cardzones, dlssfg};
@@ -10,9 +14,97 @@ use crate::{cardzones, dlssfg};
 /// A title texture's host copy.
 type HostTexture = crate::resource::HostTexture;
 
+/// Upper bound (ms) on waiting for a previous frame's `MAIN` GPU fence inside `Host::present`,
+/// avoiding an indefinite stall if a TDR / device-removed fault occurs mid-frame.
+const PRESENT_FENCE_WAIT_MS: u32 = 2_000;
+
+/// Upper bound (ms) on waiting for the DXGI frame-latency waitable handle when the window is
+/// visible and not minimized.
+const WAITABLE_OBJECT_TIMEOUT_MS: u32 = 100;
+
+/// Bounded FIFO of GPU completion fence values for frames already handed to the presentation
+/// queue. Keeps CPU submission locked within `max_in_flight` GPU frames without starving the
+/// card between consecutive frames.
+#[derive(Default)]
+struct PresentFencePacer {
+    in_flight: VecDeque<u64>,
+}
+
+impl PresentFencePacer {
+    fn prune(&mut self, completed: u64) {
+        while self.in_flight.front().is_some_and(|&f| f <= completed) {
+            self.in_flight.pop_front();
+        }
+    }
+
+    /// Returns the `MAIN` GPU fence value the caller must wait for before presenting the next
+    /// frame, or `None` when fewer than `max_in_flight` frames remain in flight (or when
+    /// `max_in_flight == 0` disables fence pacing).
+    fn fence_to_wait(&mut self, max_in_flight: usize, completed: u64) -> Option<u64> {
+        self.prune(completed);
+        if max_in_flight == 0 || self.in_flight.len() < max_in_flight {
+            return None;
+        }
+        let target_idx = self.in_flight.len() - max_in_flight;
+        self.in_flight.get(target_idx).copied()
+    }
+
+    /// Records the `MAIN` GPU fence value for a frame just handed to presentation.
+    fn record_submitted(&mut self, fence: u64, completed: u64) {
+        self.prune(completed);
+        if fence == 0 {
+            return;
+        }
+        if self.in_flight.back().is_some_and(|&last| last >= fence) {
+            return;
+        }
+        while self.in_flight.len() >= 8 {
+            self.in_flight.pop_front();
+        }
+        self.in_flight.push_back(fence);
+    }
+
+    fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+}
+
+/// Parses `PEGASUS_MAX_FRAMES_IN_FLIGHT` (default `1`, clamped to `0..=3`; `0` disables
+/// per-frame GPU completion fence pacing).
+fn parse_max_frames_in_flight(raw: Option<&str>) -> usize {
+    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(v) => v.min(3),
+        None => 1,
+    }
+}
+
+/// Maximum GPU frames allowed in flight behind `Present` before the render thread waits for
+/// the oldest in-flight frame's `MAIN` completion fence.
+fn max_frames_in_flight() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_MAX_FRAMES_IN_FLIGHT").ok();
+        let val = parse_max_frames_in_flight(raw.as_deref());
+        tracing::info!(
+            max_frames_in_flight = val,
+            "present: GPU fence frame pacing configured"
+        );
+        val
+    })
+}
+
 /// The swap chain and what presenting into it needs.
 pub(super) struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// Waitable frame-latency handle returned by `GetFrameLatencyWaitableObject`, when the swap
+    /// chain was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
+    latency_waitable: Option<HANDLE>,
+    /// Dedicated auto-reset Win32 event used for pacing against `Host::fences[MAIN]`.
+    present_fence_event: Option<HANDLE>,
+    /// In-flight `MAIN` GPU fences for non-FG presents.
+    present_fences: PresentFencePacer,
+    /// In-flight native `MAIN` GPU fences for FG presents (prevents CPU bursts into `dlssfg`).
+    fg_render_fences: PresentFencePacer,
     /// The buffers' size and format.
     width: u32,
     height: u32,
@@ -24,6 +116,19 @@ pub(super) struct Presenter {
     ahead: Vec<(HostList, u64)>,
     window: HWND,
     meter: Meter,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.latency_waitable.take() {
+            // SAFETY: valid DXGI waitable latency handle owned by this Presenter.
+            let _ = unsafe { CloseHandle(handle) };
+        }
+        if let Some(event) = self.present_fence_event.take() {
+            // SAFETY: valid Win32 event handle owned by this Presenter.
+            let _ = unsafe { CloseHandle(event) };
+        }
+    }
 }
 
 /// What [`SHOWN_IN`] holds while no swap chain shows in a window.
@@ -126,6 +231,7 @@ fn presentable_planes(over: &[std::sync::Arc<HostTexture>]) -> Vec<LaidPlane<'_>
 /// Where a present's time went, for the hitch line (`PEGASUS_HITCH_LOG`), in microseconds.
 #[derive(Default)]
 struct PresentTimes {
+    pace: u64,
     panel: u64,
     submit: u64,
     dxgi: u64,
@@ -150,6 +256,7 @@ fn hitch_line(entered: Instant, times: &PresentTimes, frame: u64, in_air: u64, r
         frame,
         interval_ms = format_args!("{:.2}", ms(since_previous)),
         present_ms = format_args!("{:.2}", ms(in_present)),
+        pace_ms = format_args!("{:.2}", ms(times.pace)),
         overlay_ms = format_args!("{:.2}", ms(times.panel)),
         exec_ms = format_args!("{:.2}", ms(times.submit)),
         dxgi_ms = format_args!("{:.2}", ms(times.dxgi)),
@@ -161,6 +268,34 @@ fn hitch_line(entered: Instant, times: &PresentTimes, frame: u64, in_air: u64, r
 }
 
 impl Host {
+    /// Waits until `self.fences[MAIN]` reaches `target` so the CPU cannot race multiple frames
+    /// ahead of the GPU into the flip queue. Fast-paths locklessly when the fence already passed.
+    fn wait_for_main_fence(&self, target: u64, event: Option<HANDLE>) {
+        if target == 0 {
+            return;
+        }
+        let fence = &self.fences[crate::queues::MAIN];
+        // SAFETY: `fences[MAIN]` lives for the entire `Host` lifetime.
+        if unsafe { fence.GetCompletedValue() } >= target {
+            return;
+        }
+        let _zone = pegasus_tracy::zone!("present: pace GPU completion fence");
+        if let Some(ev) = event {
+            // SAFETY: live D3D12 fence and Presenter's dedicated auto-reset event handle.
+            if unsafe { fence.SetEventOnCompletion(target, ev) }.is_ok() {
+                // SAFETY: `ev` is a valid Win32 event handle.
+                unsafe {
+                    WaitForSingleObject(ev, PRESENT_FENCE_WAIT_MS);
+                }
+                return;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(u64::from(PRESENT_FENCE_WAIT_MS));
+        // SAFETY: live fence queried within bounded timeout.
+        while unsafe { fence.GetCompletedValue() } < target && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved if captures are on),
     /// with the planes `over` laid over it in their order (`crate::planes`). The window's picture
     /// takes the size of the largest. The title has handed them all to the display, which on the
@@ -244,6 +379,20 @@ impl Host {
             .map(|&(texture, read_as, _, _)| (texture, read_as))
             .collect();
         crate::pegasus_submit::drain();
+        let max_in_flight = max_frames_in_flight();
+        let native_render_fence = self.signalled[crate::queues::MAIN].load(Ordering::Acquire);
+        if dlssfg::extra_frames() > 0 && sending_ahead() && !read_now {
+            // Pace native frame arrival into FG against the previous native frame's GPU completion
+            // so CPU bursts never flush/drop generated frames or skew FG's interval smoothing.
+            // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
+            let completed = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
+            if let Some(wait_fence) = presenter
+                .fg_render_fences
+                .fence_to_wait(max_in_flight, completed)
+            {
+                self.wait_for_main_fence(wait_fence, presenter.present_fence_event);
+            }
+        }
         let generated = crate::dlssfg::present(
             self,
             &presenter.swap_chain,
@@ -255,9 +404,16 @@ impl Host {
             read_now,
         );
         if generated {
+            presenter.present_fences.clear();
+            // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
+            let completed = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
+            presenter
+                .fg_render_fences
+                .record_submitted(native_render_fence, completed);
             presenter.meter.frame(presenter.window);
             return Some(false);
         }
+        presenter.fg_render_fences.clear();
 
         let hitch_lines = hitch_lines_on();
         let entered = hitch_lines.then(Instant::now);
@@ -266,6 +422,31 @@ impl Host {
         let micros_since = |start: Option<Instant>| start.map(|at| at.elapsed().as_micros() as u64);
         // SAFETY: our swap chain and lists, and live textures.
         unsafe {
+            if sending_ahead() && !read_now {
+                let pace_started = timed(hitch_lines);
+                let completed = self.fences[crate::queues::MAIN].GetCompletedValue();
+                if let Some(wait_fence) = presenter
+                    .present_fences
+                    .fence_to_wait(max_in_flight, completed)
+                {
+                    self.wait_for_main_fence(wait_fence, presenter.present_fence_event);
+                }
+                // Wait on DXGI's frame-latency waitable object before acquiring the next back
+                // buffer (only when the window is visible/unminimized and NVAPI Reflex tick sleep
+                // is not independently throttling presents). Works uniformly across NVIDIA, AMD,
+                // and Intel GPUs.
+                if let Some(waitable) = presenter.latency_waitable
+                    && !crate::reflex::tick_sleep_active()
+                    && !hidden_window_on()
+                    && !IsIconic(presenter.window).as_bool()
+                {
+                    let _zone = pegasus_tracy::zone!("present: DXGI waitable latency");
+                    WaitForSingleObjectEx(waitable, WAITABLE_OBJECT_TIMEOUT_MS, false);
+                }
+                if let Some(micros) = micros_since(pace_started) {
+                    times.pace = micros;
+                }
+            }
             let back_index = presenter.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back_buffer) = presenter.swap_chain.GetBuffer::<ID3D12Resource>(back_index)
             else {
@@ -398,19 +579,20 @@ impl Host {
             copy.close();
 
             let submit_started = timed(hitch_lines);
-            let sent_as = match ahead_index {
+            let (sent_as, present_fence) = match ahead_index {
                 Some(index) => {
                     let read_textures = std::iter::once(std::ptr::from_ref(shown) as usize).chain(
                         laid.iter()
                             .map(|&(texture, ..)| std::ptr::from_ref(texture) as usize),
                     );
-                    let submission = self.execute_own(copy, read_textures);
+                    let (submission, fence) = self.execute_own(copy, read_textures);
                     presenter.ahead[index].1 = submission;
-                    submission
+                    (submission, fence)
                 }
                 None => {
                     self.execute(std::slice::from_ref(&copy));
-                    0
+                    presenter.present_fences.clear();
+                    (0, 0)
                 }
             };
             if let Some(micros) = micros_since(submit_started) {
@@ -441,6 +623,10 @@ impl Host {
                     times.dxgi = in_dxgi.as_micros() as u64;
                 }
                 if sent_as != 0 {
+                    let completed = self.fences[crate::queues::MAIN].GetCompletedValue();
+                    presenter
+                        .present_fences
+                        .record_submitted(present_fence, completed);
                     note_present_sent(sent_as, in_air, in_dxgi);
                 }
             }
@@ -499,6 +685,8 @@ impl Host {
         // Presents sent ahead hold back buffers until they have run.
         settle_now(WHY_SYNC);
         dlssfg::release_before_resize();
+        presenter.present_fences.clear();
+        presenter.fg_render_fences.clear();
         let chain = &presenter.swap_chain;
         let flags = swap_chain_flags();
         // SAFETY: no back buffer is held; every submission has been waited for.
@@ -559,8 +747,11 @@ impl Host {
             let tearing =
                 !tearing_refused && !too_big && tearing_asked.is_ok() && tearing_offered.as_bool();
             TEARING.store(tearing, Ordering::Relaxed);
-            let chain_flags = swap_chain_flags();
-            let description = DXGI_SWAP_CHAIN_DESC1 {
+            let waitable_refused = pegasus_core::env::var("PEGASUS_NO_WAITABLE_SWAPCHAIN")
+                .ok()
+                .is_some_and(|text| switch_on(&text));
+            let graphics_queue = &self.queues[crate::queues::MAIN];
+            let make_desc = |flags: DXGI_SWAP_CHAIN_FLAG| DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -571,13 +762,60 @@ impl Host {
                     Count: 1,
                     Quality: 0,
                 },
-                Flags: chain_flags.0 as u32,
+                Flags: flags.0 as u32,
                 ..Default::default()
             };
-            let graphics_queue = &self.queues[crate::queues::MAIN];
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(graphics_queue, shown_in, &description, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (swap_chain, waitable_created) = if !waitable_refused {
+                let waitable_desc = make_desc(swap_chain_flags_for(tearing, true));
+                match factory.CreateSwapChainForHwnd(
+                    graphics_queue,
+                    shown_in,
+                    &waitable_desc,
+                    None,
+                    None,
+                ) {
+                    Ok(chain) => (chain.cast::<IDXGISwapChain3>()?, true),
+                    Err(err) => {
+                        tracing::info!(
+                            error = %err,
+                            "swap chain: waitable latency flag rejected; falling back without it"
+                        );
+                        let plain_desc = make_desc(swap_chain_flags_for(tearing, false));
+                        let chain = factory
+                            .CreateSwapChainForHwnd(
+                                graphics_queue,
+                                shown_in,
+                                &plain_desc,
+                                None,
+                                None,
+                            )?
+                            .cast::<IDXGISwapChain3>()?;
+                        (chain, false)
+                    }
+                }
+            } else {
+                let plain_desc = make_desc(swap_chain_flags_for(tearing, false));
+                let chain = factory
+                    .CreateSwapChainForHwnd(graphics_queue, shown_in, &plain_desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?;
+                (chain, false)
+            };
+            // Store the exact flag actually accepted at creation so every ResizeBuffers matches it.
+            WAITABLE_SWAPCHAIN.store(waitable_created, Ordering::Relaxed);
+            let latency_waitable = if waitable_created {
+                if let Err(err) = swap_chain.SetMaximumFrameLatency(MAX_SWAPCHAIN_LATENCY) {
+                    tracing::warn!(
+                        error = %err,
+                        latency = MAX_SWAPCHAIN_LATENCY,
+                        "swap chain: SetMaximumFrameLatency failed"
+                    );
+                }
+                let handle = swap_chain.GetFrameLatencyWaitableObject();
+                (!handle.is_invalid() && !handle.0.is_null()).then_some(handle)
+            } else {
+                None
+            };
+            let present_fence_event = CreateEventW(None, false, false, None).ok();
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain in its full-screen state, where a flip
             // model swap chain presents nothing until its buffers are made again for the screen,
@@ -622,12 +860,19 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers = BUFFERS,
                 tearing,
+                waitable = latency_waitable.is_some(),
+                max_latency = if waitable_created { MAX_SWAPCHAIN_LATENCY } else { 0 },
                 "swap chain: made for a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                latency_waitable,
+                present_fence_event,
+                present_fences: PresentFencePacer::default(),
+                fg_render_fences: PresentFencePacer::default(),
                 width,
                 height,
                 format,
@@ -754,5 +999,47 @@ mod tests {
         assert_eq!(free(&[11, 12], 10), (2, None));
         // Finished exactly at its value counts as finished.
         assert_eq!(free(&[10], 10), (0, Some(0)));
+    }
+
+    #[test]
+    fn present_fence_pacer_bounds_in_flight_frames_without_starving() {
+        let mut pacer = PresentFencePacer::default();
+        // Frame 1: nothing in flight -> no wait; record fence 10.
+        assert_eq!(pacer.fence_to_wait(1, 0), None);
+        pacer.record_submitted(10, 0);
+
+        // Frame 2 (GPU still at 5): must wait for fence 10 so CPU cannot build a burst queue.
+        assert_eq!(pacer.fence_to_wait(1, 5), Some(10));
+        // Once fence 10 finishes, recording fence 20 prunes 10 and leaves only 20.
+        pacer.record_submitted(20, 10);
+        assert_eq!(pacer.fence_to_wait(1, 15), Some(20));
+
+        // CPU-bound fast path: fence 20 already completed -> zero wait.
+        assert_eq!(pacer.fence_to_wait(1, 20), None);
+
+        // Deeper queue depth (max_in_flight = 2): allows 2 frames queued before waiting on oldest.
+        pacer.record_submitted(30, 20);
+        assert_eq!(pacer.fence_to_wait(2, 20), None);
+        pacer.record_submitted(40, 20);
+        assert_eq!(pacer.fence_to_wait(2, 20), Some(30));
+
+        // Disabled mode (max_in_flight = 0): never waits.
+        assert_eq!(pacer.fence_to_wait(0, 20), None);
+
+        // Clear resets state cleanly (FG toggles, swap-chain resize, synchronous fallback).
+        pacer.clear();
+        assert_eq!(pacer.fence_to_wait(1, 20), None);
+    }
+
+    #[test]
+    fn parse_max_frames_in_flight_defaults_to_one_and_clamps() {
+        assert_eq!(parse_max_frames_in_flight(None), 1);
+        assert_eq!(parse_max_frames_in_flight(Some("")), 1);
+        assert_eq!(parse_max_frames_in_flight(Some("invalid")), 1);
+        assert_eq!(parse_max_frames_in_flight(Some("0")), 0);
+        assert_eq!(parse_max_frames_in_flight(Some(" 1 ")), 1);
+        assert_eq!(parse_max_frames_in_flight(Some("2")), 2);
+        assert_eq!(parse_max_frames_in_flight(Some("3")), 3);
+        assert_eq!(parse_max_frames_in_flight(Some("99")), 3);
     }
 }

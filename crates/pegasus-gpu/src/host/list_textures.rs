@@ -335,6 +335,7 @@ impl HostList {
             });
             return false;
         }
+        self.mark_non_pure_barrier();
         self.keep_twin(twin);
         if !into_twin {
             self.on_named(depth, |entry| entry.write = true);
@@ -345,7 +346,7 @@ impl HostList {
             false => COPY_SOURCE,
         };
         self.move_own(&twin.colour, copy_side);
-        record_twin_copy(&self.list, depth, twin, range, into_twin);
+        record_twin_copy(self.d3d_list(), depth, twin, range, into_twin);
         self.move_own(&twin.colour, UNORDERED_ACCESS);
         true
     }
@@ -391,11 +392,11 @@ impl HostList {
         }
         crate::query::outside(self, || {
             let [to_depth_write, to_common] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[to_depth_write]);
+            crate::barriers::record_textures(self.d3d_list(), &[to_depth_write]);
             self.move_own(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self.d3d_list(), &depth.texture, &plane.texture);
             self.move_own(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[to_common]);
+            crate::barriers::record_textures(self.d3d_list(), &[to_common]);
         });
         self.plane_pass_left.store(true, Ordering::Relaxed);
     }

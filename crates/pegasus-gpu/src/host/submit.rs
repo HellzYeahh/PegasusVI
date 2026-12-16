@@ -142,6 +142,9 @@ impl Bundle {
         for ev in &mut self.rt_events {
             ev.shift(front);
         }
+        for close in &mut self.deferred_closes {
+            close.shift_index(front);
+        }
     }
 }
 
@@ -580,6 +583,7 @@ impl Host {
             segments: Vec<crate::pegasus_coalesce::ReplaySegment>,
             barriers: crate::pegasus_coalesce::BarrierBatch,
             merged_cmds: usize,
+            merged_streams: usize,
         }
         impl<'a> OpenPending<'a> {
             fn flush(
@@ -591,8 +595,10 @@ impl Host {
                     open.coalesce.set_deferred_close(false);
                     let segments = std::mem::take(&mut self.segments);
                     let barriers = std::mem::take(&mut self.barriers);
+                    let list_index = out.len();
                     closes.push(crate::pegasus_coalesce::DeferredClose::new(
                         open,
+                        list_index,
                         self.native_prefix,
                         segments,
                         barriers,
@@ -605,6 +611,7 @@ impl Host {
                 }
                 self.native_prefix = false;
                 self.merged_cmds = 0;
+                self.merged_streams = 0;
             }
         }
         impl Drop for OpenPending<'_> {
@@ -612,6 +619,7 @@ impl Host {
                 if let Some(open) = self.list.take() {
                     crate::pegasus_coalesce::DeferredClose::new(
                         open,
+                        0,
                         self.native_prefix,
                         std::mem::take(&mut self.segments),
                         std::mem::take(&mut self.barriers),
@@ -626,6 +634,7 @@ impl Host {
             segments: Vec::new(),
             barriers: crate::pegasus_coalesce::BarrierBatch::default(),
             merged_cmds: 0,
+            merged_streams: 0,
         };
         let mut in_submit_rt_reads: Vec<crate::pegasus_async::ResourceRange> = Vec::new();
         for (index, run) in runs.iter().enumerate() {
@@ -774,8 +783,11 @@ impl Host {
                         && run.coalesce.is_deferred_open()
                         && let Some(open) = pending_open.list
                         && open.is_compute() == run.is_compute()
-                        && pending_open.merged_cmds + run.coalesce.stream_cmd_count()
-                            <= crate::pegasus_coalesce::MAX_MERGED_CMDS
+                        && crate::pegasus_coalesce::can_merge_stream(
+                            pending_open.merged_cmds,
+                            run.coalesce.stream_cmd_count(),
+                            pending_open.merged_streams,
+                        )
                     {
                         // Coalesce 2.0: merge this micro-stream title list onto the preceding
                         // open host list, flushing any accumulated tail barriers as an ordered
@@ -795,6 +807,7 @@ impl Host {
                             },
                         );
                         pending_open.merged_cmds += run.coalesce.stream_cmd_count();
+                        pending_open.merged_streams += 1;
                         run.finish_close_discard();
                         crate::pegasus_coalesce::note_merged_stream_list();
                     } else {
@@ -822,8 +835,10 @@ impl Host {
                                     },
                                 );
                                 pending_open.merged_cmds = run.coalesce.stream_cmd_count();
+                                pending_open.merged_streams = 1;
                             } else {
                                 pending_open.merged_cmds = 0;
+                                pending_open.merged_streams = 0;
                             }
                         } else {
                             if run.coalesce.is_stream_capturing() {

@@ -2,6 +2,37 @@
 //! caches in system memory do about it: idle copies are let go sooner when
 //! memory is short, and new optional copies are refused under a floor.
 
+/// System-wide Windows virtual commit usage, limit, and remaining spare bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommitStatus {
+    pub(crate) committed: u64,
+    pub(crate) limit: u64,
+    pub(crate) spare: u64,
+}
+
+/// Reads system-wide virtual commit usage and limit via `K32GetPerformanceInfo`.
+pub(crate) fn commit_status() -> Option<CommitStatus> {
+    use windows_sys::Win32::System::ProcessStatus as status;
+    let bytes = std::mem::size_of::<status::PERFORMANCE_INFORMATION>() as u32;
+    let mut perf = status::PERFORMANCE_INFORMATION {
+        cb: bytes,
+        ..Default::default()
+    };
+    // SAFETY: `perf` is writable and `bytes` is its size.
+    let ok = unsafe { status::K32GetPerformanceInfo(&mut perf, bytes) } != 0;
+    if !ok || perf.PageSize == 0 || perf.CommitLimit == 0 {
+        return None;
+    }
+    let page = perf.PageSize as u64;
+    let committed = (perf.CommitTotal as u64).saturating_mul(page);
+    let limit = (perf.CommitLimit as u64).saturating_mul(page);
+    Some(CommitStatus {
+        committed,
+        limit,
+        spare: limit.saturating_sub(committed),
+    })
+}
+
 /// Free physical memory in bytes, or `None` if the system does not say.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     memory_status().map(|s| s.ullAvailPhys)

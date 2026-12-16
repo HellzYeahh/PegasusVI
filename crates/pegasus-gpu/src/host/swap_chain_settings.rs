@@ -9,8 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows::Win32::Graphics::Dxgi as dxgi;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// Back buffers in the swap chain: one on the screen while the next is drawn.
-pub(super) const BUFFERS: u32 = 2;
+/// Back buffers in the swap chain: triple-buffered flip-discard so one buffer can scan out
+/// while one is queued for DWM/display and one is free for recording or FG blit without DXGI
+/// stalls.
+pub(super) const BUFFERS: u32 = 3;
+
+/// Maximum queued frames allowed by the waitable swap chain (`SetMaximumFrameLatency`).
+/// Keeps DXGI's flip queue tightly bounded (at most `BUFFERS - 1` frames) on all GPU vendors
+/// without starving the card between consecutive frames.
+pub(super) const MAX_SWAPCHAIN_LATENCY: u32 = 2;
 
 /// Set when the swap chain is made: presents need not wait for the screen's refresh, and may
 /// tear, because the system offers it (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`), nobody turned it
@@ -18,6 +25,11 @@ pub(super) const BUFFERS: u32 = 2;
 /// which a variable-refresh screen (G-SYNC, FreeSync) follows; without it every present waits for
 /// the fixed refresh, windowed or full screen.
 pub(super) static TEARING: AtomicBool = AtomicBool::new(false);
+
+/// Set when the swap chain was successfully created with
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, so every `ResizeBuffers` call passes
+/// the exact matching flag bit required by DXGI.
+pub(super) static WAITABLE_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
 
 /// Set when the swap chain is made: it is larger than the monitor its window is on.
 pub(super) static OVERSIZED_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
@@ -36,12 +48,21 @@ fn by_tearing<F>(with: F, without: F) -> F {
     }
 }
 
+/// Pure combination of swap-chain creation/resize flags from `tearing` and `waitable`.
+pub(super) fn swap_chain_flags_for(tearing: bool, waitable: bool) -> dxgi::DXGI_SWAP_CHAIN_FLAG {
+    let mut raw = 0i32;
+    if tearing {
+        raw |= dxgi::DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if waitable {
+        raw |= dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    dxgi::DXGI_SWAP_CHAIN_FLAG(raw)
+}
+
 /// The flags the swap chain is made with, which every resize has to repeat.
 pub(super) fn swap_chain_flags() -> dxgi::DXGI_SWAP_CHAIN_FLAG {
-    by_tearing(
-        dxgi::DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-        dxgi::DXGI_SWAP_CHAIN_FLAG::default(),
-    )
+    swap_chain_flags_for(TEARING.load(Relaxed), WAITABLE_SWAPCHAIN.load(Relaxed))
 }
 
 /// The flags for a present at sync interval 0.

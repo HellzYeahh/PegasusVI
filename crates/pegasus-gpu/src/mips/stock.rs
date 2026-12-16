@@ -276,12 +276,24 @@ impl Stock {
             self.shrink_to_ceiling(frame);
             return;
         };
-        let resident_expanded = crate::resident::is_active()
-            && crate::resident::pressure() < crate::resident::Pressure::EmergencyEvict;
+        let pressure = crate::resident::pressure();
+        let total_phys = crate::host::total_physical_ram().unwrap_or(0);
         self.ceiling = if crate::low_vram::is_active() {
-            crate::low_vram::kept_mip_ceiling(card.budget_bytes, card.in_use, cap_from_env())
+            let base =
+                crate::low_vram::kept_mip_ceiling(card.budget_bytes, card.in_use, cap_from_env());
+            match pressure {
+                crate::resident::Pressure::EmergencyEvict => 0,
+                crate::resident::Pressure::PriorityDowngrade => base.min(256 << 20),
+                _ => base,
+            }
         } else {
-            ceiling_for(card.working_ceiling(), cap_from_env(), resident_expanded)
+            ceiling_for(
+                card.working_ceiling(),
+                total_phys,
+                cap_from_env(),
+                crate::resident::is_active(),
+                pressure,
+            )
         };
         self.shrink_to_ceiling(frame);
         let still_counted: u64 = self.going.iter().map(|g| g.bytes).sum();
@@ -340,13 +352,28 @@ pub(super) fn ceiling(target: u64, cap: Option<u64>) -> u64 {
     }
 }
 
-/// Effective kept-mip ceiling: expands to up to 12 GiB under High-VRAM Resident Mode
-/// when VRAM pressure is below emergency back-off.
-fn ceiling_for(target: u64, cap: Option<u64>, resident_expanded: bool) -> u64 {
-    if resident_expanded {
-        crate::resident::kept_mip_ceiling(target, cap)
+/// Effective kept-mip ceiling under unified VRAM, host-RAM, and Windows commit pressure.
+///
+/// In Resident Mode, scales cleanly by RAM tier (`6 GiB` max on 32 GB RAM, `12 GiB` on 64+ GB)
+/// and steps down smoothly under `SoftCapped` -> `PriorityDowngrade` -> `EmergencyEvict`.
+/// Even outside Resident Mode, sheds idle textures under host commit/RAM pressure.
+fn ceiling_for(
+    target: u64,
+    total_phys: u64,
+    cap: Option<u64>,
+    resident_active: bool,
+    pressure: crate::resident::Pressure,
+) -> u64 {
+    if resident_active {
+        crate::resident::kept_mip_ceiling_for(target, total_phys, pressure, cap)
     } else {
-        ceiling(target, cap)
+        let base = ceiling(target, cap);
+        match pressure {
+            crate::resident::Pressure::Normal => base,
+            crate::resident::Pressure::SoftCapped => base / 2,
+            crate::resident::Pressure::PriorityDowngrade => base.min(256 << 20),
+            crate::resident::Pressure::EmergencyEvict => 0,
+        }
     }
 }
 
@@ -454,5 +481,54 @@ pub(super) fn compare(probe: &Check, handle: u64, got: &[(Piece, u64)]) {
             tracing::debug!("kept mip textures: check mismatch: {}", describe());
         }
         doubt(Doubt::KeptDifferent, describe);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resident::Pressure;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn kept_mip_ceiling_for_responds_to_unified_pressure_in_both_resident_and_standard_modes() {
+        let soft32 = crate::resident::soft_ceiling(32 * GIB);
+        // Resident ON on 32 GiB RAM: 6 GiB normal -> 3 GiB SoftCapped -> 512 MiB Downgrade -> 0 Emergency.
+        assert_eq!(
+            ceiling_for(soft32, 32 * GIB, None, true, Pressure::Normal),
+            6 * GIB
+        );
+        assert_eq!(
+            ceiling_for(soft32, 32 * GIB, None, true, Pressure::SoftCapped),
+            3 * GIB
+        );
+        assert_eq!(
+            ceiling_for(soft32, 32 * GIB, None, true, Pressure::PriorityDowngrade),
+            512 * MIB
+        );
+        assert_eq!(
+            ceiling_for(soft32, 32 * GIB, None, true, Pressure::EmergencyEvict),
+            0
+        );
+
+        // Resident OFF (e.g. 16 GiB GPU): 512 MiB normal -> 256 MiB SoftCapped -> 256 MiB Downgrade -> 0 Emergency.
+        assert_eq!(
+            ceiling_for(14 * GIB, 16 * GIB, None, false, Pressure::Normal),
+            512 * MIB
+        );
+        assert_eq!(
+            ceiling_for(14 * GIB, 16 * GIB, None, false, Pressure::SoftCapped),
+            256 * MIB
+        );
+        assert_eq!(
+            ceiling_for(14 * GIB, 16 * GIB, None, false, Pressure::PriorityDowngrade),
+            256 * MIB
+        );
+        assert_eq!(
+            ceiling_for(14 * GIB, 16 * GIB, None, false, Pressure::EmergencyEvict),
+            0
+        );
     }
 }

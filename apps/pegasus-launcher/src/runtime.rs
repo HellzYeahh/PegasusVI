@@ -273,7 +273,7 @@ pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings
         .env("PEGASUS_DS_TRIGGERS", "1");
 
     if cfg.d3d12_debug {
-        cmd.env("PEGASUS_D3D_DEBUG", "1");
+        cmd.env("PEGASUS_D3D12_DEBUG", "1");
     }
 
     cmd.arg("run")

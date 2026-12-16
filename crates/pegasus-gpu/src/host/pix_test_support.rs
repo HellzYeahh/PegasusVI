@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList_Vtbl,
-    ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList7_Vtbl,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList_Vtbl, ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList7_Vtbl,
 };
 use windows::core::Interface as _;
 
@@ -24,6 +24,17 @@ pub(crate) enum FakePixCall {
     Begin(String),
     End,
     Close,
+    Dispatch(u32, u32, u32),
+    ResourceBarrier {
+        count: u32,
+        first_type: i32,
+        uav_is_global: bool,
+    },
+    CopyBufferRegion {
+        dst_offset: u64,
+        src_offset: u64,
+        bytes: u64,
+    },
 }
 
 /// What a fake list was asked to do, and what went wrong.
@@ -192,6 +203,57 @@ unsafe extern "system" fn end_event(this: *mut c_void) {
     record(&unsafe { fake(this) }.calls, FakePixCall::End);
 }
 
+unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    // SAFETY: COM calls this on a live fake.
+    record(&unsafe { fake(this) }.calls, FakePixCall::Dispatch(x, y, z));
+}
+
+unsafe extern "system" fn resource_barrier(
+    this: *mut c_void,
+    num_barriers: u32,
+    barriers: *const D3D12_RESOURCE_BARRIER,
+) {
+    let (first_type, uav_is_global) = if num_barriers > 0 && !barriers.is_null() {
+        // SAFETY: caller passed `num_barriers` live `D3D12_RESOURCE_BARRIER` entries.
+        let first = unsafe { &*barriers };
+        let ty = first.Type.0;
+        let is_global = ty
+            == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV.0
+            && unsafe { first.Anonymous.UAV.pResource.is_none() };
+        (ty, is_global)
+    } else {
+        (-1, false)
+    };
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::ResourceBarrier {
+            count: num_barriers,
+            first_type,
+            uav_is_global,
+        },
+    );
+}
+
+unsafe extern "system" fn copy_buffer_region(
+    this: *mut c_void,
+    _dst: *mut c_void,
+    dst_offset: u64,
+    _src: *mut c_void,
+    src_offset: u64,
+    bytes: u64,
+) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::CopyBufferRegion {
+            dst_offset,
+            src_offset,
+            bytes,
+        },
+    );
+}
+
 /// Every other slot. Returns 0 whatever the method's return type.
 unsafe extern "system" fn stray(this: *mut c_void) -> usize {
     STRAY_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -217,6 +279,9 @@ static METHODS: MethodTable = MethodTable({
     table[1] = fake_add_ref as *const ();
     table[2] = fake_release as *const ();
     table[slot_of!(Close)] = close as *const ();
+    table[slot_of!(Dispatch)] = dispatch as *const ();
+    table[slot_of!(CopyBufferRegion)] = copy_buffer_region as *const ();
+    table[slot_of!(ResourceBarrier)] = resource_barrier as *const ();
     table[slot_of!(OMSetRenderTargets)] = set_render_targets as *const ();
     table[slot_of!(SetMarker)] = set_marker as *const ();
     table[slot_of!(BeginEvent)] = begin_event as *const ();

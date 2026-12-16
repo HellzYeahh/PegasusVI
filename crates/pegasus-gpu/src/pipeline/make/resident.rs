@@ -60,24 +60,18 @@ pub(super) struct Commit {
     pub(super) ceiling: u64,
 }
 
+impl From<crate::host::CommitStatus> for Commit {
+    fn from(c: crate::host::CommitStatus) -> Self {
+        Commit {
+            committed: c.committed,
+            ceiling: c.limit,
+        }
+    }
+}
+
 impl Commit {
     fn read() -> Option<Commit> {
-        use windows_sys::Win32::System::ProcessStatus as status;
-        let bytes = size_of::<status::PERFORMANCE_INFORMATION>() as u32;
-        let mut perf = status::PERFORMANCE_INFORMATION {
-            cb: bytes,
-            ..Default::default()
-        };
-        // SAFETY: `perf` is writable and `bytes` is its size.
-        let ok = unsafe { status::K32GetPerformanceInfo(&mut perf, bytes) } != 0;
-        if !ok || perf.PageSize == 0 || perf.CommitLimit == 0 {
-            return None;
-        }
-        let page = perf.PageSize as u64;
-        Some(Commit {
-            committed: (perf.CommitTotal as u64).saturating_mul(page),
-            ceiling: (perf.CommitLimit as u64).saturating_mul(page),
-        })
+        crate::host::commit_status().map(Commit::from)
     }
 
     pub(super) fn spare(&self) -> u64 {
@@ -109,19 +103,28 @@ impl Commit {
     }
 }
 
-/// Whether `spare` commit bytes are under the retention floor.
+/// Proportional commit floor for drawn-pipeline retention aligned with the unified
+/// `resident::commit_downgrade_floor`: `4 GiB` on 16 GB RAM, `4.5 GiB` on 24 GB, `6 GiB` on 32+ GB.
+pub(super) fn drawn_floor_for(total_phys_bytes: Option<u64>) -> u64 {
+    let dynamic = total_phys_bytes.map_or(DRAWN_FLOOR, crate::resident::commit_downgrade_floor);
+    dynamic.max(DRAWN_FLOOR)
+}
+
+/// Whether `spare` commit bytes are under the minimum retention floor (`DRAWN_FLOOR`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn under_floor(spare: u64) -> bool {
     spare < DRAWN_FLOOR
 }
 
 /// Looks at the commit headroom and pauses retention for good when it is
-/// under the floor.
+/// under the proportional commit floor.
 pub(super) fn recheck() {
     if PAUSED.load(Ordering::Relaxed) {
         return;
     }
     let Some(commit) = Commit::read() else { return };
-    if !under_floor(commit.spare()) {
+    let floor = drawn_floor_for(crate::host::total_physical_ram());
+    if commit.spare() >= floor {
         return;
     }
     PAUSED.store(true, Ordering::Relaxed);
@@ -130,8 +133,8 @@ pub(super) fn recheck() {
             used_mib = commit.committed >> 20,
             limit_mib = commit.ceiling >> 20,
             spare_mib = commit.spare() >> 20,
-            floor_mib = DRAWN_FLOOR >> 20,
-            "pipelines: commit headroom under 4 GiB; drawn pipelines and quad mask variants are no longer kept"
+            floor_mib = floor >> 20,
+            "pipelines: commit headroom under proportional floor; drawn pipelines and quad mask variants are no longer kept"
         );
     }
 }
@@ -202,7 +205,8 @@ impl Watch {
             }
             self.warned = low;
         }
-        if drawn_retention() && under_floor(commit.spare()) {
+        if drawn_retention() && commit.spare() < drawn_floor_for(crate::host::total_physical_ram())
+        {
             recheck();
         }
     }

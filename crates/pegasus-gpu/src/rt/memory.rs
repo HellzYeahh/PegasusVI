@@ -437,6 +437,134 @@ pub(super) fn range_at(name: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Re
     Some((block.buffer.clone(), given, reservation))
 }
 
+/// Upper sanity bound for routing an oversized title-allocated bottom-level BLAS into a host
+/// `SlabLease` (protects against corrupt prebuild sizes while easily covering every valid BLAS).
+pub(super) const MAX_SLAB_FALLBACK_BYTES: u64 = 256 << 20;
+
+/// Result of attempting to place a title-allocated structure inside its block without refusing
+/// or deleting any standing record.
+pub(super) enum Placement {
+    /// Fits inside the title's block at `name` (with optional sparse tile mapping).
+    InBlock(ID3D12Resource, Option<Arc<ChunkHold>>),
+    /// `name` lies in a valid handed-out title range (`given > 0`), but `host_bytes > given`
+    /// (for example: OMM-attached BLAS, post-update compaction growth, or full rebuild into a
+    /// compacted arena slot). When `allow_slab` is true, bottom-level callers route safely into
+    /// a `SlabLease`.
+    Oversized { given: u64, allow_slab: bool },
+    /// Outside any live handed-out block/range, zero size, or sparse tile allocation failed.
+    Unavailable { counted: bool },
+}
+
+/// Pure routing decision for a title-allocated structure build or copy (unit-tested offline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlacementDecision {
+    /// Place directly in the title's block at `name`.
+    UseTitleBlock,
+    /// Allocate or reuse a host `SlabLease` directly (e.g. OMM-linked or standing-slab BLAS).
+    UseSlabDirect,
+    /// Valid title range was smaller than `host_bytes`; route bottom-level BLAS into a `SlabLease`.
+    UseSlabOversizedFallback { given: u64 },
+    /// Refuse as oversized (top-level TLAS or corrupt size above [`MAX_SLAB_FALLBACK_BYTES`]).
+    RefuseTooLarge { given: u64 },
+    /// Refuse as unplaced (no live title block/range at `name`).
+    RefuseUnplaced,
+}
+
+/// Decides how a title-allocated structure of `host_bytes` should be backed given whether it is
+/// top-level, whether slab backing is already required (OMM / standing slab), and the handed-out
+/// title range `range_given`.
+pub(super) const fn classify_placement(
+    is_top: bool,
+    prefer_slab: bool,
+    range_given: Option<u64>,
+    host_bytes: u64,
+) -> PlacementDecision {
+    if !is_top && prefer_slab {
+        if host_bytes == 0 || host_bytes > MAX_SLAB_FALLBACK_BYTES {
+            return PlacementDecision::RefuseUnplaced;
+        }
+        return PlacementDecision::UseSlabDirect;
+    }
+    let Some(given) = range_given else {
+        return PlacementDecision::RefuseUnplaced;
+    };
+    if given == 0 {
+        return PlacementDecision::RefuseUnplaced;
+    }
+    if host_bytes <= given {
+        return PlacementDecision::UseTitleBlock;
+    }
+    if !is_top && host_bytes <= MAX_SLAB_FALLBACK_BYTES {
+        PlacementDecision::UseSlabOversizedFallback { given }
+    } else {
+        PlacementDecision::RefuseTooLarge { given }
+    }
+}
+
+/// Logs the first 8 oversized bottom-level BLAS slab fallbacks at `DEBUG` so diagnostics remain
+/// observable without emitting false `WARN` refusals.
+pub(super) fn note_oversized_slab_fallback(
+    name: u64,
+    host_bytes: u64,
+    given: u64,
+    what: &'static str,
+) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Relaxed) < 8 {
+        tracing::debug!(
+            at = format_args!("{name:#x}"),
+            host = host_bytes,
+            range = given,
+            what,
+            "host ray tracing: bottom-level host size exceeds title arena range; routing safely to SlabLease"
+        );
+    }
+}
+
+/// Non-destructive placement probe for `name`: takes the sparse mapping when `host_bytes` fits
+/// the handed-out range, reports [`Placement::Oversized`] without removing any standing record
+/// when `host_bytes > given`, and reports [`Placement::Unavailable`] otherwise.
+pub(super) fn try_place(name: u64, host_bytes: u64) -> Placement {
+    let Some((resource, given, reservation)) = range_at(name) else {
+        return Placement::Unavailable { counted: false };
+    };
+    match classify_placement(false, false, Some(given), host_bytes) {
+        PlacementDecision::UseTitleBlock => {}
+        PlacementDecision::UseSlabOversizedFallback { given } => {
+            return Placement::Oversized {
+                given,
+                allow_slab: true,
+            };
+        }
+        PlacementDecision::RefuseTooLarge { given } => {
+            return Placement::Oversized {
+                given,
+                allow_slab: false,
+            };
+        }
+        PlacementDecision::RefuseUnplaced | PlacementDecision::UseSlabDirect => {
+            return Placement::Unavailable { counted: false };
+        }
+    }
+    let Some((tiles, offset)) = reservation else {
+        return Placement::InBlock(resource, None);
+    };
+    let Some(span) = tiles.span(offset, host_bytes) else {
+        return Placement::Unavailable { counted: true };
+    };
+    Placement::InBlock(resource, Some(Arc::new(span)))
+}
+
+/// Records an unrecoverable placement refusal (count + delete any standing record at `name`).
+pub(super) fn refuse_placement(name: u64, why: Option<Counted>) {
+    if let Some(event) = why {
+        event.note();
+    }
+    if let Some(records) = map().as_mut() {
+        gone(records, name);
+    }
+}
+
 /// The buffer a build or copy at `name` writes into, when the host's size `need` fits what the
 /// title gave it ([`range_at`]), with the mapping of those `need` bytes in a reserved block. The
 /// mapping is taken now so it exists before the list that writes the bytes runs (mapping a tile
@@ -448,41 +576,27 @@ pub(super) fn placed(
     host_bytes: u64,
     what: &'static str,
 ) -> Option<(ID3D12Resource, Option<Arc<ChunkHold>>)> {
-    let refuse = |why: Option<Counted>| {
-        if let Some(event) = why {
-            event.note();
+    match try_place(name, host_bytes) {
+        Placement::InBlock(resource, hold) => Some((resource, hold)),
+        Placement::Oversized { given, .. } => {
+            static WARNED: AtomicU32 = AtomicU32::new(0);
+            if WARNED.fetch_add(1, Relaxed) < 8 {
+                tracing::warn!(
+                    at = format_args!("{name:#x}"),
+                    host = host_bytes,
+                    range = given,
+                    what,
+                    "host ray tracing: a structure's host size exceeds the range the title gave it; refused (said for the first 8)"
+                );
+            }
+            refuse_placement(name, Some(Counted::TooLarge));
+            None
         }
-        if let Some(records) = map().as_mut() {
-            gone(records, name);
+        Placement::Unavailable { counted } => {
+            refuse_placement(name, (!counted).then_some(Counted::Unplaced));
+            None
         }
-        None
-    };
-    let Some((resource, given, reservation)) = range_at(name) else {
-        return refuse(Some(Counted::Unplaced));
-    };
-    if given == 0 {
-        return refuse(Some(Counted::Unplaced));
     }
-    if host_bytes > given {
-        static WARNED: AtomicU32 = AtomicU32::new(0);
-        if WARNED.fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{name:#x}"),
-                host = host_bytes,
-                range = given,
-                what,
-                "host ray tracing: a structure's host size exceeds the range the title gave it; refused (said for the first 8)"
-            );
-        }
-        return refuse(Some(Counted::TooLarge));
-    }
-    let Some((tiles, offset)) = reservation else {
-        return Some((resource, None));
-    };
-    let Some(span) = tiles.span(offset, host_bytes) else {
-        return refuse(None);
-    };
-    Some((resource, Some(Arc::new(span))))
 }
 
 /// Streamed memory's range `[base, base + len)` was just reserved (`crate::pager::open`).
@@ -525,4 +639,77 @@ pub(super) fn block_counts() -> (u64, u64, u64, u64) {
         side.1 += block.width;
     }
     (arena.0, arena.1, other.0, other.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SLAB_FALLBACK_BYTES, PlacementDecision, classify_placement};
+
+    #[test]
+    fn oversized_bottom_level_blas_routes_to_slab_instead_of_refusal() {
+        // Exact sizes observed at 0x3cc299c00 in play.log:320-328:
+        // compacted title arena range = 258,304 B; OMM/updated copy = 284,672 B; full rebuild = 382,336 B.
+        assert_eq!(
+            classify_placement(false, false, Some(258_304), 284_672),
+            PlacementDecision::UseSlabOversizedFallback { given: 258_304 }
+        );
+        assert_eq!(
+            classify_placement(false, false, Some(258_304), 382_336),
+            PlacementDecision::UseSlabOversizedFallback { given: 258_304 }
+        );
+        // Normal fit stays inside the title's structure block with zero slab overhead.
+        assert_eq!(
+            classify_placement(false, false, Some(258_304), 258_304),
+            PlacementDecision::UseTitleBlock
+        );
+        assert_eq!(
+            classify_placement(false, false, Some(258_304), 128_000),
+            PlacementDecision::UseTitleBlock
+        );
+        // OMM / standing-slab bottom-level BLAS goes directly to SlabLease without probing block fit.
+        assert_eq!(
+            classify_placement(false, true, Some(258_304), 284_672),
+            PlacementDecision::UseSlabDirect
+        );
+        assert_eq!(
+            classify_placement(false, true, None, 284_672),
+            PlacementDecision::UseSlabDirect
+        );
+    }
+
+    #[test]
+    fn top_level_unplaced_and_corrupt_sizes_stay_guarded() {
+        // Top-level TLASes must fit the title's block (never silently slab-fallback).
+        assert_eq!(
+            classify_placement(true, false, Some(258_304), 284_672),
+            PlacementDecision::RefuseTooLarge { given: 258_304 }
+        );
+        assert_eq!(
+            classify_placement(true, false, Some(258_304), 258_304),
+            PlacementDecision::UseTitleBlock
+        );
+        // Unallocated or zero-sized title ranges are still refused (no slab leak on bogus names).
+        assert_eq!(
+            classify_placement(false, false, None, 65_536),
+            PlacementDecision::RefuseUnplaced
+        );
+        assert_eq!(
+            classify_placement(false, false, Some(0), 65_536),
+            PlacementDecision::RefuseUnplaced
+        );
+        // Corrupt oversized prebuild sizes above MAX_SLAB_FALLBACK_BYTES are still refused.
+        assert_eq!(
+            classify_placement(
+                false,
+                false,
+                Some(258_304),
+                MAX_SLAB_FALLBACK_BYTES + 256
+            ),
+            PlacementDecision::RefuseTooLarge { given: 258_304 }
+        );
+        assert_eq!(
+            classify_placement(false, true, Some(258_304), MAX_SLAB_FALLBACK_BYTES + 256),
+            PlacementDecision::RefuseUnplaced
+        );
+    }
 }

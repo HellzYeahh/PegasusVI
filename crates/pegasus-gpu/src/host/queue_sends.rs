@@ -138,11 +138,9 @@ impl Host {
     /// submission lock beforehand.
     pub(crate) fn execute_async_packet(&self, packet: crate::pegasus_submit::SubmitPacket) {
         let on = packet.queue;
-        let deferred_closes = packet.deferred_closes;
+        let mut deferred_closes = packet.deferred_closes;
+        let mut close_cursor = 0usize;
         let put = crate::submitzones::host(|| -> HResult<()> {
-            if !deferred_closes.is_empty() {
-                crate::pegasus_coalesce::DeferredClose::finish_all(deferred_closes);
-            }
             if packet.flush_wc {
                 crate::bar_memory::flush_wc();
             }
@@ -161,10 +159,22 @@ impl Host {
                 match op {
                     SubmitOp::MainExec(range) => {
                         if !range.is_empty() {
-                            if let Some(slot) = &packet.sent_slot {
-                                slot.record(self, on);
+                            // Feed bounded chunks onto the GPU as soon as their deferred
+                            // micro-streams finish closing so later closes overlap with GPU work.
+                            for chunk in crate::pegasus_coalesce::exec_chunks(
+                                range,
+                                crate::pegasus_coalesce::MAX_EXEC_CHUNK_LISTS,
+                            ) {
+                                crate::pegasus_coalesce::DeferredClose::finish_before(
+                                    &mut deferred_closes,
+                                    &mut close_cursor,
+                                    chunk.end,
+                                );
+                                if let Some(slot) = &packet.sent_slot {
+                                    slot.record(self, on);
+                                }
+                                self.put_on_queue(on, &packet.lists[chunk]);
                             }
-                            self.put_on_queue(on, &packet.lists[range]);
                         }
                     }
                     SubmitOp::MainSignal { value, is_cut } => {
@@ -182,6 +192,10 @@ impl Host {
                     }
                 }
             }
+            crate::pegasus_coalesce::DeferredClose::finish_remaining(
+                &mut deferred_closes,
+                &mut close_cursor,
+            );
             q::sent(on, false);
             Ok(())
         });

@@ -35,7 +35,8 @@ impl Shadow {
         // Locks start empty, the sort flags all off, the optional parts
         // absent.
         let (open_writes, flights, before) = Default::default();
-        let (windowed, bar_mapped, gpu_only, wc_taken, pieces_slots, heap_fed) = Default::default();
+        let (windowed, bar_mapped, gpu_only, pool_placed, wc_taken, pieces_slots, heap_fed) =
+            Default::default();
         let (card, grid, bar_pointer, buffer_object, copyback, slab_place) = Default::default();
         Shadow {
             id: NUMBERS.fetch_add(1, Ordering::Relaxed),
@@ -59,6 +60,7 @@ impl Shadow {
             window: windowed,
             bar_mapped,
             gpu_only,
+            pool_placed,
             wc_taken,
             pieces_slots,
             heap_fed,
@@ -105,14 +107,17 @@ impl Shadow {
     /// copies (`crate::ownedslab`); a committed buffer of its own.
     pub(super) fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let bytes = len.next_multiple_of(LINE);
-        let (buffer, place) = Self::in_pool_heap(start, bytes, window)
-            .map(|pooled| (pooled, None))
-            .or_else(|| Self::in_slab(bytes).map(|(slabbed, place)| (slabbed, Some(place))))
-            .or_else(|| Some((host()?.title_buffer_of_ours(bytes, None)?, None)))?;
+        let (buffer, pool_placed, place) = Self::in_pool_heap(start, bytes, window)
+            .map(|pooled| (pooled, true, None))
+            .or_else(|| {
+                Self::in_slab(bytes).map(|(slabbed, place)| (slabbed, false, Some(place)))
+            })
+            .or_else(|| Some((host()?.title_buffer_of_ours(bytes, None)?, false, None)))?;
         let label = || format!("title memory {start:#x}+{len:#x}, the GPU's");
         crate::host::name(&buffer, label);
         let mut gpu_owned = Shadow::card_only(buffer, start, len);
         gpu_owned.window = window;
+        gpu_owned.pool_placed = pool_placed;
         gpu_owned.slab_place = place;
         gpu_owned.wc_taken = !window && crate::regions::in_taken(start as usize, len as usize);
         for (slot, by) in OWNED_LIVE.iter().zip([1, bytes, u64::from(window)]) {

@@ -359,7 +359,7 @@ impl State {
         let here = std::ptr::from_ref(list) as usize;
         let grid = match LAST_GRID.get() {
             (on, of, grid) if on == here && of == target => grid,
-            _ => crate::capture::probe_cells(&list.list, drawn_into)?,
+            _ => crate::capture::probe_cells(list.d3d_list(), drawn_into)?,
         };
         Some((crate::capture::last_op(), target, grid))
     }
@@ -374,7 +374,7 @@ impl State {
         let Some(drawn_into) = crate::resource::host_made(target as This) else {
             return;
         };
-        let Some(later) = crate::capture::probe_cells(&list.list, drawn_into) else {
+        let Some(later) = crate::capture::probe_cells(list.d3d_list(), drawn_into) else {
             return;
         };
         crate::capture::cells_of_draw(op, target, earlier, later);

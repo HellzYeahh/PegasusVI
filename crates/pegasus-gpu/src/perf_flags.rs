@@ -177,8 +177,8 @@ perf_toggle!(
 perf_toggle!(
     opt_indirect_coalesce,
     "PEGASUS_OPT_INDIRECT_COALESCE",
-    "consecutive same-state ExecuteIndirect multi-draw coalescing and bind elision",
-    on
+    "opt-in consecutive same-state ExecuteIndirect multi-draw coalescing and bind elision",
+    off
 );
 perf_toggle!(
     opt_ring3_wait,
@@ -225,8 +225,8 @@ perf_toggle!(
 perf_toggle!(
     opt_csm_stagger,
     "PEGASUS_OPT_CSM_STAGGER",
-    "selective far-cascade CSM temporal staggering when RT directional shadows are enabled",
-    on
+    "opt-in selective far-cascade CSM temporal staggering when RT directional shadows are enabled",
+    off
 );
 perf_toggle!(
     opt_rr_bypass_denoise,
@@ -331,30 +331,42 @@ pub(crate) fn coalesce_v2_max_cmds() -> usize {
     })
 }
 
-/// Parses `PEGASUS_RT_REFIT_STRIDE` (`1..=4`, default `2`; `1` = opt-out).
+/// Parses `PEGASUS_RT_REFIT_STRIDE` / `PEGASUS_OPT_RT_REFIT_STRIDE`
+/// (`1..=4`, default `1` = full-rate `1/1` foliage BLAS refit).
 fn parse_rt_refit_stride(raw: Option<&ffi::OsStr>) -> u32 {
     let trimmed = raw.and_then(ffi::OsStr::to_str).map(str::trim);
     match trimmed {
-        None | Some("") => 2,
+        None | Some("") => 1,
         Some(s) if s.eq_ignore_ascii_case("off") => 1,
-        Some(s) => s.parse::<u32>().ok().map_or(2, |v| v.clamp(1, 4)),
+        Some(s) => s.parse::<u32>().ok().map_or(1, |v| v.clamp(1, 4)),
     }
 }
 
-/// Distant non-opaque foliage BLAS refit stagger stride (`PEGASUS_RT_REFIT_STRIDE`).
-/// `1` disables staggering; default `2` updates distant foliage round-robin every 2nd frame
-/// while hero, vehicle, opaque, and near BLASes remain `1/1`.
+/// Distant non-opaque foliage BLAS refit stagger stride (`PEGASUS_RT_REFIT_STRIDE` or
+/// `PEGASUS_OPT_RT_REFIT_STRIDE`). Default `1` keeps full-rate `1/1` foliage BVH refit for
+/// console visual parity; opt-in `2..=4` updates distant foliage round-robin every Nth frame.
 #[inline]
 pub(crate) fn rt_refit_stride() -> u32 {
     static STRIDE: OnceLock<u32> = OnceLock::new();
     *STRIDE.get_or_init(|| {
-        let raw = pegasus_core::env::var_os("PEGASUS_RT_REFIT_STRIDE");
+        let non_empty = |v: ffi::OsString| {
+            v.to_str()
+                .is_none_or(|s| !s.trim().is_empty())
+                .then_some(v)
+        };
+        let (flag, raw) = match pegasus_core::env::var_os("PEGASUS_RT_REFIT_STRIDE")
+            .and_then(non_empty)
+        {
+            Some(v) => ("PEGASUS_RT_REFIT_STRIDE", Some(v)),
+            None => match pegasus_core::env::var_os("PEGASUS_OPT_RT_REFIT_STRIDE")
+                .and_then(non_empty)
+            {
+                Some(v) => ("PEGASUS_OPT_RT_REFIT_STRIDE", Some(v)),
+                None => ("PEGASUS_RT_REFIT_STRIDE", None),
+            },
+        };
         let stride = parse_rt_refit_stride(raw.as_deref());
-        tracing::info!(
-            flag = "PEGASUS_RT_REFIT_STRIDE",
-            stride,
-            "pegasus-gpu perf toggle"
-        );
+        tracing::info!(flag, stride, "pegasus-gpu perf toggle");
         stride
     })
 }
@@ -408,13 +420,24 @@ mod tests {
 
     #[test]
     fn rt_refit_stride_parses_and_clamps() {
-        assert_eq!(parse_rt_refit_stride(None), 2);
-        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new(""))), 2);
+        assert_eq!(parse_rt_refit_stride(None), 1);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new(""))), 1);
         assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("off"))), 1);
         assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("1"))), 1);
         assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("0"))), 1);
         assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("3"))), 3);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("4"))), 4);
         assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("99"))), 4);
-        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("bad"))), 2);
+        assert_eq!(parse_rt_refit_stride(Some(ffi::OsStr::new("bad"))), 1);
+    }
+
+    #[test]
+    fn indirect_coalesce_defaults_off_unless_explicitly_enabled() {
+        if pegasus_core::env::var_os("PEGASUS_OPT_INDIRECT_COALESCE").is_none() {
+            assert!(
+                !super::opt_indirect_coalesce(),
+                "PEGASUS_OPT_INDIRECT_COALESCE must default off to avoid zero-saving per-draw atomic overhead"
+            );
+        }
     }
 }

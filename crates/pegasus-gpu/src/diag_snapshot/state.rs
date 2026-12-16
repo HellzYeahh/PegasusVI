@@ -203,7 +203,12 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
     let agility_caps = agility12::caps();
 
     let soft_ceiling_bytes = vram_budget_bytes.map_or(0, resident::soft_ceiling);
-    let kept_mip_cap_bytes = resident::kept_mip_ceiling(soft_ceiling_bytes, None);
+    let kept_mip_cap_bytes = resident::kept_mip_ceiling_for(
+        soft_ceiling_bytes,
+        host::total_physical_ram().unwrap_or(0),
+        resident::pressure(),
+        None,
+    );
 
     let [rw, rh, ow, oh] = dlss::last_sizes();
     let pres = host::present_size();

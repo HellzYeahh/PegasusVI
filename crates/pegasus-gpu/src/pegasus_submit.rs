@@ -46,11 +46,12 @@ use crate::host;
 pub(crate) const MAX_QUEUED_PACKETS: usize = 16;
 
 /// Hot inter-submission Ring-3 wait window in microseconds before parking on `Condvar`.
-/// 350 µs covers typical intra-frame RAGE submission gaps (100–350 µs) with ~150 ns
-/// hardware wakeups while still yielding to `Condvar` (`0.0%` idle CPU) in menus.
-const HOT_WINDOW_US: u64 = 350;
+/// 1500 µs covers typical intra-frame RAGE submission gaps (~9 packets per 16–22 ms frame)
+/// using low-power hardware `MWAITX`/`UMWAIT` (~150 ns wakeups, zero ALU spin) while still
+/// yielding to `Condvar` (`0.0%` idle CPU) during menus, stalls, and long waits.
+const HOT_WINDOW_US: u64 = 1_500;
 /// Per-slice Ring-3 wait timeout in microseconds (bounds shutdown & timer responsiveness).
-const SLICE_US: u64 = 25;
+const SLICE_US: u64 = 50;
 
 const STAT_IMMEDIATE_POPS: usize = 0;
 const STAT_RING3_WAKES: usize = 1;
@@ -548,16 +549,22 @@ impl<T: Send + 'static> FifoWorker<T> {
             let slice_ticks = SLICE_US.saturating_mul(wait_cfg.tsc_per_us);
             let use_ring3 = wait_cfg.backend != Ring3Backend::SpinCondvar;
 
+            let mut guard = st.lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                let item = {
-                    let mut guard = st.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pkt) = guard.queue.pop_front() {
-                        guard.active = true;
-                        st.not_full.notify_one();
-                        WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
-                        TOTAL_WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
-                        Some(pkt)
-                    } else if guard.shutdown {
+                let item = if let Some(pkt) = guard.queue.pop_front() {
+                    guard.active = true;
+                    st.not_full.notify_one();
+                    WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
+                    TOTAL_WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
+                    Some(pkt)
+                } else {
+                    if guard.active {
+                        guard.active = false;
+                        if inf.load(Ordering::Acquire) == 0 {
+                            st.drained.notify_all();
+                        }
+                    }
+                    if guard.shutdown {
                         None
                     } else {
                         // Hot inter-list Ring-3 wait window before falling back to kernel Condvar.
@@ -598,7 +605,7 @@ impl<T: Send + 'static> FifoWorker<T> {
                             st.wake.sleeping_condvar.store(true, Ordering::SeqCst);
                             let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                             guard = st.not_empty.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            st.wake.sleeping_condvar.store(false, Ordering::Relaxed);
+                            st.wake.sleeping_condvar.store(false, Ordering::Release);
                             woke_ring3 = false;
                             WAITER_STATS[STAT_CONDVAR_WAKES].fetch_add(1, Ordering::Relaxed);
                             TOTAL_WAITER_STATS[STAT_CONDVAR_WAKES].fetch_add(1, Ordering::Relaxed);
@@ -608,11 +615,12 @@ impl<T: Send + 'static> FifoWorker<T> {
                 let Some(pkt) = item else {
                     break;
                 };
+                drop(guard);
                 execute(pkt);
                 let remaining = inf.fetch_sub(1, Ordering::AcqRel) - 1;
-                let mut guard = st.lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.active = false;
+                guard = st.lock.lock().unwrap_or_else(|e| e.into_inner());
                 if remaining == 0 && guard.queue.is_empty() {
+                    guard.active = false;
                     st.drained.notify_all();
                 }
             }
@@ -838,6 +846,29 @@ mod tests {
             1,
             "worker must serialize strictly one packet at a time"
         );
+        w.shutdown();
+    }
+
+    #[test]
+    fn consecutive_burst_drains_preserve_order_without_lost_wakes() {
+        let sum = Arc::new(AtomicU64::new(0));
+        let sum_w = sum.clone();
+        let w = FifoWorker::spawn("test-submit-burst", 8, move |v: u64| {
+            sum_w.fetch_add(v, Ordering::Relaxed);
+        })
+        .expect("spawn burst worker");
+
+        let mut expected = 0u64;
+        for round in 0..40u64 {
+            for k in 1..=6u64 {
+                let val = round * 10 + k;
+                w.enqueue(val, 8);
+                expected += val;
+            }
+            w.drain();
+            assert_eq!(w.pending(), 0);
+            assert_eq!(sum.load(Ordering::Acquire), expected);
+        }
         w.shutdown();
     }
 }

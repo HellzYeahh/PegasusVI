@@ -1504,6 +1504,7 @@ pub(crate) fn present(
         (win_dims, swap_fmt),
         (provider_kind, req_n),
     );
+    crate::reflex::set_fg_active(gen_cnt > 0);
     if gen_cnt == 0 {
         return false;
     }
@@ -1835,6 +1836,7 @@ pub(crate) fn present(
 /// Flushes pending synthetic presents and drains the FG fence before a swap-chain resize.
 pub(crate) fn release_before_resize() {
     // drain pacer before swap-chain resize
+    crate::reflex::set_fg_active(false);
     let mut guard = lock_unpoison(&SESSION_LOCK);
     let Some(sess) = guard.as_mut() else { return };
     STAT_DROPPED_GEN.fetch_add(sess.pending_presents.len() as u64, Ordering::Relaxed);
@@ -1899,10 +1901,21 @@ fn pacer_thread_main() {
             Some(due_at) => {
                 let now = Instant::now();
                 if due_at > now {
-                    PACER_WAKE
-                        .wait_timeout(guard, due_at - now)
-                        .unwrap_or_else(|p| p.into_inner())
-                        .0
+                    let rem = due_at - now;
+                    const PRECISE_TAIL: Duration = Duration::from_micros(2_000);
+                    if rem > PRECISE_TAIL {
+                        PACER_WAKE
+                            .wait_timeout(guard, rem - PRECISE_TAIL)
+                            .unwrap_or_else(|p| p.into_inner())
+                            .0
+                    } else {
+                        // Release `SESSION_LOCK` during the <=2 ms precision tail so a new
+                        // native frame never stalls on the pacer, then re-verify `front()`
+                        // under the lock before presenting.
+                        drop(guard);
+                        crate::frame::sleep_until_precise(due_at);
+                        lock_unpoison(&SESSION_LOCK)
+                    }
                 } else {
                     if let Some(sess) = guard.as_mut()
                         && let Some((_, slot)) = sess.pending_presents.pop_front()

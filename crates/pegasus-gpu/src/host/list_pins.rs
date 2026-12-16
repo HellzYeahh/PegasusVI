@@ -310,3 +310,101 @@ fn a_marker_is_recorded_and_its_text_kept_in_order() {
     );
     journal.assert_clean();
 }
+
+#[test]
+fn card_constant_slot_materializes_cmd_stream_before_copy_and_uses_global_uav() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    };
+
+    let (list, journal) = mock_host_list();
+    // Simulate Coalesce 2.0 stream capture active on this list with a prior compute dispatch.
+    list.coalesce.mark_opened(true);
+    assert!(list.coalesce.is_stream_capturing());
+    assert!(list.coalesce.push_dispatch(&list, 8, 1, 1));
+    assert!(journal.ops.lock().unwrap().is_empty());
+
+    // Pre-seed the card-constants backing buffer so the test exercises `card_constant_slot`
+    // deterministically without requiring a live D3D12 device.
+    *list.card_constants.lock().unwrap() = Some((stand_in(0x5000_0000), 0, false));
+    let copy = key_copy(0x10_0000, 0x1000);
+
+    let first = list
+        .card_constant_slot(&copy, 0x10_0100, 256)
+        .expect("card_constant_slot allocates first 256-byte slot");
+    assert_eq!(first.1, 0);
+    assert!(
+        !list.coalesce.is_stream_capturing(),
+        "card_constant_slot MUST materialize CmdStream so submit-time merging cannot drop or reorder it"
+    );
+    assert!(list.coalesce.is_non_pure_barrier());
+
+    // Second allocation transitions `read_as -> COPY_DEST` first and advances offset by 256 bytes.
+    let second = list
+        .card_constant_slot(&copy, 0x10_0200, 128)
+        .expect("card_constant_slot allocates second 256-byte aligned slot");
+    assert_eq!(second.1, 256);
+
+    let ops = journal.ops.lock().unwrap().clone();
+    assert_eq!(
+        ops,
+        vec![
+            // Prior buffered CmdStream command materialized strictly BEFORE CBV copy.
+            FakePixCall::Dispatch(8, 1, 1),
+            // First slot: global UAV barrier -> CopyBufferRegion -> transition to read state.
+            FakePixCall::ResourceBarrier {
+                count: 1,
+                first_type: D3D12_RESOURCE_BARRIER_TYPE_UAV.0,
+                uav_is_global: true,
+            },
+            FakePixCall::CopyBufferRegion {
+                dst_offset: 0,
+                src_offset: 0x100,
+                bytes: 256,
+            },
+            FakePixCall::ResourceBarrier {
+                count: 1,
+                first_type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0,
+                uav_is_global: false,
+            },
+            // Second slot: transition read->COPY_DEST -> global UAV -> CopyBufferRegion -> read.
+            FakePixCall::ResourceBarrier {
+                count: 1,
+                first_type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0,
+                uav_is_global: false,
+            },
+            FakePixCall::ResourceBarrier {
+                count: 1,
+                first_type: D3D12_RESOURCE_BARRIER_TYPE_UAV.0,
+                uav_is_global: true,
+            },
+            FakePixCall::CopyBufferRegion {
+                dst_offset: 256,
+                src_offset: 0x200,
+                bytes: 128,
+            },
+            FakePixCall::ResourceBarrier {
+                count: 1,
+                first_type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0,
+                uav_is_global: false,
+            },
+        ]
+    );
+    journal.assert_clean();
+}
+
+#[test]
+fn end_pix_event_materializes_cmd_stream_before_ending_event() {
+    let (list, journal) = mock_host_list();
+    list.coalesce.mark_opened(true);
+    list.open_events.store(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(list.coalesce.push_dispatch(&list, 2, 1, 1));
+
+    list.end_pix_event();
+    assert!(!list.coalesce.is_stream_capturing());
+    assert_eq!(
+        *journal.ops.lock().unwrap(),
+        vec![FakePixCall::Dispatch(2, 1, 1), FakePixCall::End]
+    );
+    journal.assert_clean();
+}

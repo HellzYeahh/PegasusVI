@@ -36,21 +36,29 @@ pub const EMERGENCY_HEADROOM_BYTES: u64 = 1536 * MIB;
 /// Minimum and maximum dynamic kept-mip texture cache ceiling in Resident Mode.
 const RESIDENT_KEPT_MIN_BYTES: u64 = 2 * GIB;
 const RESIDENT_KEPT_MAX_BYTES: u64 = 12 * GIB;
+/// Host-RAM-aware Resident kept-mip bounds so 32 GB RAM machines do not exhaust Windows commit
+/// via WDDM-backed idle texture caches while 64+ GB RAM machines can still scale to 12 GiB.
+const RESIDENT_KEPT_32G_RAM_MAX_BYTES: u64 = 6 * GIB;
+const RESIDENT_KEPT_24G_RAM_MAX_BYTES: u64 = 4 * GIB;
+/// Recovery hysteresis (`512 MiB`) for host commit / physical RAM pressure transitions.
+const HOST_RECOVERY_HYSTERESIS_BYTES: u64 = 512 * MIB;
 
 /// Minimum free physical system RAM required before extending host-side idle windows.
 const PLENTIFUL_RAM_BYTES: u64 = 6 * GIB;
 
-/// Live VRAM pressure tier derived from DXGI `QueryVideoMemoryInfo`.
+/// Live unified VRAM + host commit/RAM pressure tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Pressure {
-    /// `in_use <= Budget - 2.5 GiB`: full Resident Mode caches, `HIGH` priority, BAR uploads.
+    /// Healthy VRAM (`<= Budget - 2.5 GiB`), commit, and physical RAM headroom.
     Normal = 0,
-    /// `Budget - 2.5 GiB < in_use <= Budget - 2.0 GiB`: stop optional growth, hold priorities.
+    /// Soft cap reached on VRAM (`Budget - 2.5 GiB`) OR host commit/RAM floor: stop optional
+    /// cache growth, pause new OMM bakes, and halve Resident kept-mip / vault / OMM caches.
     SoftCapped = 1,
-    /// `Budget - 2.0 GiB < in_use <= Budget - 1.5 GiB`: downgrade Resident priorities to `NORMAL`.
+    /// Tight VRAM (`Budget - 2.0 GiB`) OR commit/RAM downgrade floor: downgrade WDDM residency
+    /// priorities to `NORMAL`, drain BLAS vault & OMM caches, shrink kept mips, drop TTDB to stock.
     PriorityDowngrade = 2,
-    /// `in_use > Budget - 1.5 GiB`: emergency eviction and aggressive pool trimming.
+    /// Critical VRAM (`Budget - 1.5 GiB`) OR commit/RAM emergency floor: emergency eviction.
     EmergencyEvict = 3,
 }
 
@@ -115,6 +123,155 @@ pub const fn classify_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pressure
     }
 }
 
+#[inline]
+const fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Proportional Windows virtual commit reserve below which `SoftCapped` begins shedding
+/// optional Resident/RT caches (`25%` of physical RAM, clamped to `4..8 GiB`: `4 GiB` on
+/// 16 GB systems, `6 GiB` on 24 GB systems, `8 GiB` on 32+ GB systems).
+#[inline]
+pub const fn commit_soft_floor(total_phys_bytes: u64) -> u64 {
+    if total_phys_bytes == 0 {
+        6 * GIB
+    } else {
+        clamp_u64(total_phys_bytes / 4, 4 * GIB, 8 * GIB)
+    }
+}
+
+/// Windows virtual commit reserve below which `PriorityDowngrade` sheds caches and pauses
+/// pipeline retention (`75%` of `commit_soft_floor`: `3 GiB` on 16 GB, `4.5 GiB` on 24 GB,
+/// `6 GiB` on 32+ GB systems).
+#[inline]
+pub const fn commit_downgrade_floor(total_phys_bytes: u64) -> u64 {
+    (commit_soft_floor(total_phys_bytes) * 3) / 4
+}
+
+/// Windows virtual commit reserve below which `EmergencyEvict` triggers (`50%` of
+/// `commit_soft_floor`: `2 GiB` on 16 GB, `3 GiB` on 24 GB, `4 GiB` on 32+ GB systems).
+#[inline]
+pub const fn commit_emergency_floor(total_phys_bytes: u64) -> u64 {
+    commit_soft_floor(total_phys_bytes) / 2
+}
+
+/// Proportional free physical RAM reserve below which `SoftCapped` begins shedding optional
+/// caches (`18.75%` of physical RAM, clamped to `3..6 GiB`: `3 GiB` on 16 GB, `4.5 GiB` on
+/// 24 GB, `6 GiB` on 32+ GB systems).
+#[inline]
+pub const fn ram_soft_floor(total_phys_bytes: u64) -> u64 {
+    if total_phys_bytes == 0 {
+        4 * GIB
+    } else {
+        clamp_u64((total_phys_bytes * 3) / 16, 3 * GIB, 6 * GIB)
+    }
+}
+
+/// Free physical RAM reserve below which `PriorityDowngrade` triggers (`75%` of `ram_soft_floor`).
+#[inline]
+pub const fn ram_downgrade_floor(total_phys_bytes: u64) -> u64 {
+    (ram_soft_floor(total_phys_bytes) * 3) / 4
+}
+
+/// Free physical RAM reserve below which `EmergencyEvict` triggers (`50%` of `ram_soft_floor`).
+#[inline]
+pub const fn ram_emergency_floor(total_phys_bytes: u64) -> u64 {
+    ram_soft_floor(total_phys_bytes) / 2
+}
+
+#[inline]
+const fn max_pressure(a: Pressure, b: Pressure) -> Pressure {
+    if (a as u8) >= (b as u8) { a } else { b }
+}
+
+#[inline]
+const fn classify_spare_with_hysteresis(
+    spare: u64,
+    soft: u64,
+    downgrade: u64,
+    emergency: u64,
+    prev: Pressure,
+) -> Pressure {
+    if spare < emergency {
+        return Pressure::EmergencyEvict;
+    }
+    if spare < downgrade {
+        return if matches!(prev, Pressure::EmergencyEvict)
+            && spare < emergency.saturating_add(HOST_RECOVERY_HYSTERESIS_BYTES)
+        {
+            Pressure::EmergencyEvict
+        } else {
+            Pressure::PriorityDowngrade
+        };
+    }
+    if spare < soft {
+        return if matches!(prev, Pressure::EmergencyEvict)
+            && spare < emergency.saturating_add(HOST_RECOVERY_HYSTERESIS_BYTES)
+        {
+            Pressure::EmergencyEvict
+        } else if (prev as u8) >= (Pressure::PriorityDowngrade as u8)
+            && spare < downgrade.saturating_add(HOST_RECOVERY_HYSTERESIS_BYTES)
+        {
+            Pressure::PriorityDowngrade
+        } else {
+            Pressure::SoftCapped
+        };
+    }
+    if matches!(prev, Pressure::EmergencyEvict)
+        && spare < emergency.saturating_add(HOST_RECOVERY_HYSTERESIS_BYTES)
+    {
+        Pressure::EmergencyEvict
+    } else if (prev as u8) >= (Pressure::PriorityDowngrade as u8)
+        && spare < downgrade.saturating_add(HOST_RECOVERY_HYSTERESIS_BYTES)
+    {
+        Pressure::PriorityDowngrade
+    } else if (prev as u8) >= (Pressure::SoftCapped as u8)
+        && spare < soft.saturating_add(HOST_RECOVERY_HYSTERESIS_BYTES)
+    {
+        Pressure::SoftCapped
+    } else {
+        Pressure::Normal
+    }
+}
+
+/// Classifies live Windows virtual commit and physical RAM headroom with `512 MiB` recovery
+/// hysteresis so Resident Mode and RT caches shed smoothly well before paging storms occur.
+#[inline]
+pub const fn classify_host_pressure(
+    total_phys_bytes: u64,
+    avail_phys_bytes: Option<u64>,
+    commit_spare_bytes: Option<u64>,
+    prev: Pressure,
+) -> Pressure {
+    let commit_p = match commit_spare_bytes {
+        Some(spare) => classify_spare_with_hysteresis(
+            spare,
+            commit_soft_floor(total_phys_bytes),
+            commit_downgrade_floor(total_phys_bytes),
+            commit_emergency_floor(total_phys_bytes),
+            prev,
+        ),
+        None => Pressure::Normal,
+    };
+    let ram_p = match avail_phys_bytes {
+        Some(avail) => classify_spare_with_hysteresis(
+            avail,
+            ram_soft_floor(total_phys_bytes),
+            ram_downgrade_floor(total_phys_bytes),
+            ram_emergency_floor(total_phys_bytes),
+            prev,
+        ),
+        None => Pressure::Normal,
+    };
+    max_pressure(commit_p, ram_p)
+}
+
 /// Dynamic kept-mip cache ceiling under Resident Mode, honoring any explicit
 /// `PEGASUS_KEPT_MIPS_MB` override.
 #[inline]
@@ -131,6 +288,44 @@ pub const fn kept_mip_ceiling(soft_ceiling_bytes: u64, explicit_cap: Option<u64>
                 half
             }
         }
+    }
+}
+
+/// Unified VRAM-, host-RAM-, and pressure-aware kept-mip cache ceiling for Resident Mode.
+///
+/// On `32 GiB` RAM machines (even with `32 GiB` VRAM), caps base Resident kept mips at `6 GiB`
+/// instead of `12 GiB` so WDDM commit backing stays well inside Windows virtual commit headroom;
+/// on `64+ GiB` RAM machines allows up to `12 GiB`. Under `SoftCapped` halves cleanly, under
+/// `PriorityDowngrade` shrinks to `<= 512 MiB`, and under `EmergencyEvict` drains to `0`.
+#[inline]
+pub const fn kept_mip_ceiling_for(
+    soft_ceiling_bytes: u64,
+    total_phys_bytes: u64,
+    pressure: Pressure,
+    explicit_cap: Option<u64>,
+) -> u64 {
+    let base = match explicit_cap {
+        Some(bytes) => bytes,
+        None => {
+            let vram_cap = kept_mip_ceiling(soft_ceiling_bytes, None);
+            let ram_cap = if total_phys_bytes == 0 || total_phys_bytes >= 48 * GIB {
+                RESIDENT_KEPT_MAX_BYTES
+            } else if total_phys_bytes >= 30 * GIB {
+                RESIDENT_KEPT_32G_RAM_MAX_BYTES
+            } else {
+                RESIDENT_KEPT_24G_RAM_MAX_BYTES
+            };
+            if vram_cap < ram_cap { vram_cap } else { ram_cap }
+        }
+    };
+    match pressure {
+        Pressure::Normal => base,
+        Pressure::SoftCapped => base / 2,
+        Pressure::PriorityDowngrade => {
+            let floor = 512 * MIB;
+            if base < floor { base } else { floor }
+        }
+        Pressure::EmergencyEvict => 0,
     }
 }
 
@@ -173,10 +368,14 @@ static ELIGIBLE: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRIORITY_ELEVATED: AtomicBool = AtomicBool::new(false);
 static PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
+static LAST_HOST_PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
 
 static LAST_DEDICATED: AtomicU64 = AtomicU64::new(0);
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_IN_USE: AtomicU64 = AtomicU64::new(0);
+static LAST_COMMIT_USED: AtomicU64 = AtomicU64::new(0);
+static LAST_COMMIT_LIMIT: AtomicU64 = AtomicU64::new(0);
+static LAST_COMMIT_SPARE: AtomicU64 = AtomicU64::new(0);
 
 static LOGGED_REFUSAL: AtomicBool = AtomicBool::new(false);
 static BAR_UPLOAD_ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -273,11 +472,29 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         );
     }
 
-    let now_pressure = if now_active {
+    let total_phys = crate::host::total_physical_ram().unwrap_or(0);
+    let avail_phys = crate::host::available_physical_ram();
+    let commit = crate::host::commit_status();
+    if let Some(c) = commit {
+        LAST_COMMIT_USED.store(c.committed, Ordering::Relaxed);
+        LAST_COMMIT_LIMIT.store(c.limit, Ordering::Relaxed);
+        LAST_COMMIT_SPARE.store(c.spare, Ordering::Relaxed);
+    }
+
+    let vram_pressure = if now_active {
         classify_pressure(budget_bytes, in_use_bytes)
     } else {
         Pressure::Normal
     };
+    let prev_host_pressure = Pressure::from_u8(LAST_HOST_PRESSURE.load(Ordering::Relaxed));
+    let host_pressure = classify_host_pressure(
+        total_phys,
+        avail_phys,
+        commit.map(|c| c.spare),
+        prev_host_pressure,
+    );
+    LAST_HOST_PRESSURE.store(host_pressure as u8, Ordering::Relaxed);
+    let now_pressure = max_pressure(vram_pressure, host_pressure);
     let prev_pressure = Pressure::from_u8(PRESSURE.swap(now_pressure as u8, Ordering::Relaxed));
 
     if now_active != prev_active {
@@ -288,7 +505,15 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
                 soft_ceiling_mb = soft_ceiling(budget_bytes) >> 20,
                 downgrade_mb = priority_downgrade_limit(budget_bytes) >> 20,
                 emergency_mb = emergency_evict_limit(budget_bytes) >> 20,
-                kept_mip_cap_mb = kept_mip_ceiling(soft_ceiling(budget_bytes), None) >> 20,
+                kept_mip_cap_mb = kept_mip_ceiling_for(
+                    soft_ceiling(budget_bytes),
+                    total_phys,
+                    now_pressure,
+                    None
+                ) >> 20,
+                commit_soft_floor_mb = commit_soft_floor(total_phys) >> 20,
+                commit_spare_mb = commit.map_or(0, |c| c.spare >> 20),
+                free_ram_mb = avail_phys.map_or(0, |b| b >> 20),
                 "resident: High-VRAM Resident Mode ENGAGED"
             );
         } else {
@@ -298,20 +523,27 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
                 "resident: High-VRAM Resident Mode disengaged"
             );
         }
-    } else if now_active && now_pressure != prev_pressure {
+    } else if now_pressure != prev_pressure {
         tracing::info!(
             from = prev_pressure.label(),
             to = now_pressure.label(),
+            vram_pressure = vram_pressure.label(),
+            host_pressure = host_pressure.label(),
+            resident_active = now_active,
             in_use_mb = in_use_bytes >> 20,
             budget_mb = budget_bytes >> 20,
             soft_ceiling_mb = soft_ceiling(budget_bytes) >> 20,
-            "resident: dynamic VRAM pressure transition"
+            commit_used_mb = commit.map_or(0, |c| c.committed >> 20),
+            commit_limit_mb = commit.map_or(0, |c| c.limit >> 20),
+            commit_spare_mb = commit.map_or(0, |c| c.spare >> 20),
+            free_ram_mb = avail_phys.map_or(0, |b| b >> 20),
+            "resident: unified VRAM/commit pressure transition"
         );
     }
 
     // Hysteresis on WDDM residency priority elevation:
-    // - Elevate when active & Normal (`in_use <= Budget - 2.5 GiB`).
-    // - Downgrade back to NORMAL when inactive OR `in_use > Budget - 2.0 GiB`.
+    // - Elevate when active & Normal across BOTH VRAM and host commit/RAM headroom.
+    // - Downgrade back to NORMAL when inactive OR `now_pressure >= PriorityDowngrade`.
     // - Hold previous state across `SoftCapped` to avoid thrashing around the boundary.
     let was_elevated = PRIORITY_ELEVATED.load(Ordering::Relaxed);
     let want_elevated = if !now_active || now_pressure >= Pressure::PriorityDowngrade {
@@ -327,17 +559,17 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         crate::texheap::sync_residency_priority(want_elevated);
     }
 
-    // Immediately release excess empty 128 MiB CardMemory spare heaps and trim BLAS vault
-    // on deactivation or VRAM pressure.
+    // Immediately release excess empty 128 MiB CardMemory spare heaps and trim BLAS vault / OMM
+    // caches on deactivation OR any upward unified VRAM/commit pressure transition (note: kept
+    // mips are trimmed directly inside `mips::stock::Stock::look()` to preserve lock ordering).
     if (!now_active && prev_active)
-        || (now_active && now_pressure >= Pressure::SoftCapped && prev_pressure < now_pressure)
+        || (now_pressure >= Pressure::SoftCapped && prev_pressure < now_pressure)
     {
         crate::rt::trim_vault();
         crate::rt::trim_omm();
     }
     if (!now_active && prev_active)
-        || (now_active
-            && now_pressure >= Pressure::PriorityDowngrade
+        || (now_pressure >= Pressure::PriorityDowngrade
             && prev_pressure < Pressure::PriorityDowngrade)
     {
         crate::heaps::trim_card_spares(1);
@@ -583,6 +815,11 @@ pub(crate) fn per_second_report() {
     };
     let avail_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20);
     let game_ram_mb = crate::host::resident_private_bytes() >> 20;
+    let commit = crate::host::commit_status();
+    let commit_used_mb = commit.map_or(LAST_COMMIT_USED.load(Ordering::Relaxed), |c| c.committed) >> 20;
+    let commit_limit_mb = commit.map_or(LAST_COMMIT_LIMIT.load(Ordering::Relaxed), |c| c.limit) >> 20;
+    let commit_spare_mb = commit.map_or(LAST_COMMIT_SPARE.load(Ordering::Relaxed), |c| c.spare) >> 20;
+    let host_pressure = Pressure::from_u8(LAST_HOST_PRESSURE.load(Ordering::Relaxed)).label();
     let stock = crate::mips::stock_telemetry();
     let tex_reclaimed = crate::mips::returned_bytes();
     let uma = crate::uma_reclaim::stats();
@@ -602,11 +839,15 @@ pub(crate) fn per_second_report() {
 
     tracing::info!(
         mode,
+        host_pressure,
         vram_mb = local[1] >> 20,
         vram_budget_mb = local[0] >> 20,
         shared_mb = shared[1] >> 20,
         free_ram_mb = avail_ram_mb,
         game_ram_mb,
+        commit_used_mb,
+        commit_limit_mb,
+        commit_spare_mb,
         reclaimed_ddr5_mb = total_reclaimed_mb,
         reclaimed_tex_mb = tex_reclaimed >> 20,
         reclaimed_pieces_mb = uma.pieces_bytes >> 20,
@@ -744,5 +985,137 @@ mod tests {
         for on in ["1", "on", "ON", "true", "TRUE", " yes "] {
             assert_eq!(parse_env_flag(Some(on)), Some(true), "{on:?}");
         }
+    }
+
+    #[test]
+    fn host_commit_and_ram_pressure_scales_proportionally_with_hysteresis() {
+        // 16 GiB RAM -> 4/3/2 GiB commit floors, 3/2.25/1.5 GiB RAM floors.
+        assert_eq!(commit_soft_floor(16 * GIB), 4 * GIB);
+        assert_eq!(commit_downgrade_floor(16 * GIB), 3 * GIB);
+        assert_eq!(commit_emergency_floor(16 * GIB), 2 * GIB);
+        assert_eq!(ram_soft_floor(16 * GIB), 3 * GIB);
+
+        // 24 GiB RAM -> 6/4.5/3 GiB commit floors.
+        assert_eq!(commit_soft_floor(24 * GIB), 6 * GIB);
+        assert_eq!(commit_downgrade_floor(24 * GIB), 4608 * MIB);
+        assert_eq!(commit_emergency_floor(24 * GIB), 3 * GIB);
+
+        // 32 GiB and 64 GiB RAM -> 8/6/4 GiB commit floors, 6/4.5/3 GiB RAM floors.
+        for ram in [32 * GIB, 64 * GIB] {
+            assert_eq!(commit_soft_floor(ram), 8 * GIB);
+            assert_eq!(commit_downgrade_floor(ram), 6 * GIB);
+            assert_eq!(commit_emergency_floor(ram), 4 * GIB);
+            assert_eq!(ram_soft_floor(ram), 6 * GIB);
+            assert_eq!(ram_downgrade_floor(ram), 4608 * MIB);
+            assert_eq!(ram_emergency_floor(ram), 3 * GIB);
+        }
+
+        // Reproduce the observed 32 GiB city-session failure state: 3,736 MiB commit spare and
+        // 4,030 MiB free RAM must classify as EmergencyEvict instead of Normal!
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(4030 * MIB),
+                Some(3736 * MIB),
+                Pressure::Normal
+            ),
+            Pressure::EmergencyEvict
+        );
+        // Shedding starts proactively at < 8 GiB commit spare (SoftCapped) and < 6 GiB (Downgrade).
+        assert_eq!(
+            classify_host_pressure(32 * GIB, Some(10 * GIB), Some(8 * GIB), Pressure::Normal),
+            Pressure::Normal
+        );
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(10 * GIB),
+                Some(8 * GIB - 1),
+                Pressure::Normal
+            ),
+            Pressure::SoftCapped
+        );
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(10 * GIB),
+                Some(6 * GIB - 1),
+                Pressure::SoftCapped
+            ),
+            Pressure::PriorityDowngrade
+        );
+        // Recovery hysteresis (+512 MiB) prevents boundary flapping.
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(10 * GIB),
+                Some(8 * GIB + 256 * MIB),
+                Pressure::SoftCapped
+            ),
+            Pressure::SoftCapped
+        );
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(10 * GIB),
+                Some(8 * GIB + 512 * MIB),
+                Pressure::SoftCapped
+            ),
+            Pressure::Normal
+        );
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(10 * GIB),
+                Some(4 * GIB + 256 * MIB),
+                Pressure::EmergencyEvict
+            ),
+            Pressure::EmergencyEvict
+        );
+        assert_eq!(
+            classify_host_pressure(
+                32 * GIB,
+                Some(10 * GIB),
+                Some(4 * GIB + 512 * MIB),
+                Pressure::EmergencyEvict
+            ),
+            Pressure::PriorityDowngrade
+        );
+    }
+
+    #[test]
+    fn kept_mip_ceiling_for_bounds_by_ram_tier_and_scales_under_pressure() {
+        let soft32 = soft_ceiling(32 * GIB);
+        // 32 GiB RAM -> capped at 6 GiB normal, 3 GiB SoftCapped, 512 MiB Downgrade, 0 Emergency.
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 32 * GIB, Pressure::Normal, None),
+            6 * GIB
+        );
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 32 * GIB, Pressure::SoftCapped, None),
+            3 * GIB
+        );
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 32 * GIB, Pressure::PriorityDowngrade, None),
+            512 * MIB
+        );
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 32 * GIB, Pressure::EmergencyEvict, None),
+            0
+        );
+        // 64 GiB RAM -> allows full 12 GiB normal, halved to 6 GiB on SoftCapped.
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 64 * GIB, Pressure::Normal, None),
+            12 * GIB
+        );
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 64 * GIB, Pressure::SoftCapped, None),
+            6 * GIB
+        );
+        // 24 GiB RAM -> capped at 4 GiB normal.
+        assert_eq!(
+            kept_mip_ceiling_for(soft32, 24 * GIB, Pressure::Normal, None),
+            4 * GIB
+        );
     }
 }

@@ -137,14 +137,16 @@ pub(super) fn compute_blas_key(
     Some(*hasher.finalize().as_bytes())
 }
 
-/// Computes `(blas_cap_bytes, pos_pool_cap_bytes)` for the active GPU VRAM tier and live
-/// DXGI VRAM pressure.
+/// Computes `(blas_cap_bytes, pos_pool_cap_bytes)` for the active GPU VRAM tier and unified
+/// VRAM + Windows commit pressure.
 ///
 /// - `<= 8 GiB` VRAM or Low-VRAM Survival active: `(0, 0)` (zero-overhead passthrough).
 /// - `12 GiB` tier: `512 MiB` BLAS vault (`192 MiB` positions cap).
 /// - `16 GiB` tier (or `>= 20 GiB` with Resident Mode OFF): `1.5 GiB` BLAS vault (`256 MiB` pos).
-/// - `24–32 GiB` Resident Mode ON: `2.5–5.0 GiB` BLAS vault (`768 MiB` pos) under `Normal`
-///   pressure, halved under `SoftCapped`, and `0` under `PriorityDowngrade`/`EmergencyEvict`.
+/// - `24–32 GiB` Resident Mode ON: `2.0–3.0 GiB` BLAS vault (`512 MiB` pos) under `Normal`
+///   pressure.
+/// - Under ANY mode (Resident ON or OFF), `SoftCapped` halves caps and
+///   `PriorityDowngrade`/`EmergencyEvict` drains to `(0, 0)`.
 pub(crate) fn vault_caps_for(
     dedicated_vram: u64,
     vram_budget: u64,
@@ -155,25 +157,24 @@ pub(crate) fn vault_caps_for(
     if low_vram_active || dedicated_vram < 10 * GIB {
         return (0, 0);
     }
-    if resident_active {
+    let (base_blas, base_pos) = if resident_active {
         let eff_budget = if vram_budget > 0 {
             vram_budget
         } else {
             dedicated_vram
         };
         let soft = crate::resident::soft_ceiling(eff_budget);
-        let full_blas = ((u128::from(soft) * 18) / 100) as u64;
-        let blas_normal = full_blas.clamp(2560 * MIB, 5120 * MIB);
-        return match pressure {
-            Pressure::Normal => (blas_normal, 768 * MIB),
-            Pressure::SoftCapped => (blas_normal / 2, 384 * MIB),
-            Pressure::PriorityDowngrade | Pressure::EmergencyEvict => (0, 0),
-        };
-    }
-    if dedicated_vram < 14 * GIB {
+        let full_blas = ((u128::from(soft) * 12) / 100) as u64;
+        (full_blas.clamp(2048 * MIB, 3072 * MIB), 512 * MIB)
+    } else if dedicated_vram < 14 * GIB {
         (512 * MIB, 192 * MIB)
     } else {
         (1536 * MIB, 256 * MIB)
+    };
+    match pressure {
+        Pressure::Normal => (base_blas, base_pos),
+        Pressure::SoftCapped => (base_blas / 2, base_pos / 2),
+        Pressure::PriorityDowngrade | Pressure::EmergencyEvict => (0, 0),
     }
 }
 
@@ -760,11 +761,11 @@ mod tests {
             1536 * MIB
         );
 
-        // 24 GiB & 32 GiB Resident Mode ON -> 2.5-5.0 GiB Normal, halved SoftCapped, 0 under pressure.
+        // 24 GiB & 32 GiB Resident Mode ON -> 2.0-3.0 GiB Normal, halved SoftCapped, 0 under pressure.
         let (cap24, _) = vault_caps_for(24 * GIB, 24 * GIB, true, false, Pressure::Normal);
-        assert!(cap24 >= 2560 * MIB && cap24 <= 5120 * MIB);
+        assert!(cap24 >= 2048 * MIB && cap24 <= 3072 * MIB);
         let (cap32, _) = vault_caps_for(32 * GIB, 31 * GIB, true, false, Pressure::Normal);
-        assert!(cap32 >= 4500 * MIB && cap32 <= 5120 * MIB);
+        assert_eq!(cap32, 3072 * MIB);
 
         let (cap32_soft, _) = vault_caps_for(32 * GIB, 31 * GIB, true, false, Pressure::SoftCapped);
         assert_eq!(cap32_soft, cap32 / 2);
@@ -774,6 +775,15 @@ mod tests {
         );
         assert_eq!(
             vault_caps_for(32 * GIB, 31 * GIB, true, false, Pressure::EmergencyEvict),
+            (0, 0)
+        );
+        // Non-Resident GPUs also shed vault under unified host commit/RAM pressure!
+        assert_eq!(
+            vault_caps_for(16 * GIB, 16 * GIB, false, false, Pressure::SoftCapped),
+            (768 * MIB, 128 * MIB)
+        );
+        assert_eq!(
+            vault_caps_for(16 * GIB, 16 * GIB, false, false, Pressure::PriorityDowngrade),
             (0, 0)
         );
     }

@@ -21,7 +21,10 @@ use super::compute::{MOST_GROUPS, decoded_indices, uav_barrier, uav_barrier_for}
 use super::device::{Copies, Setup, buffer, made, ready};
 use super::flags::{ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, Recorded, build_stats};
 use super::inputs::*;
-use super::memory::{SlabLease, placed, range_at};
+use super::memory::{
+    MAX_SLAB_FALLBACK_BYTES, Placement, SlabLease, note_oversized_slab_fallback, placed, range_at,
+    refuse_placement, try_place,
+};
 use super::pool::{Slice, allocate, copy_len, triangles_of};
 use super::records::*;
 use super::slots::shown_built;
@@ -282,9 +285,10 @@ fn apply_force_opaque_flags(task: &mut Job) {
     }
 }
 
-/// Pops up to 4 static `0x14` BLASes confirmed eligible by TLAS observation (plus up to 4
-/// BLASes needing clean revert after `multi_material` / shadow conflict) and builds deferred
-/// rebuild `Job`s that flow through the shared `record_jobs_on` pipeline.
+/// Pops up to 4 static `0x14` BLASes needing clean revert after `multi_material` / shadow
+/// conflict, plus up to the remaining per-frame static upgrade cap of static `0x14` BLASes
+/// confirmed eligible by TLAS observation, building deferred rebuild `Job`s that flow through
+/// the shared `record_jobs_on` pipeline.
 fn take_deferred_omm_jobs(setup: &Setup) -> Vec<Job> {
     let policy = super::omm::active_policy();
     let allow_bakes = setup.omm_baker.is_some();
@@ -328,8 +332,20 @@ fn take_deferred_omm_jobs(setup: &Setup) -> Vec<Job> {
         return out;
     }
 
-    // 2. Deferred static `0x14` OMM / Tier-0 FORCE_OPAQUE upgrades (up to 8/batch).
-    for blas_name in super::omm::pop_static_upgrade_batch(8) {
+    // 2. Deferred static `0x14` OMM / Tier-0 FORCE_OPAQUE upgrades, strictly rate-limited per
+    // frame across all `built()` batches so driving never piles multi-millisecond inline RT
+    // builds onto one frame. Pause cleanly when VRAM/commit pressure disables new OMM bakes so
+    // queued static BLASes stay in the queue until pressure recovers.
+    let static_cap = super::omm::remaining_static_upgrades_this_frame();
+    if static_cap == 0
+        || !super::omm::has_frame_bake_room()
+        || (policy.omm_enabled && !policy.allow_new_omm_bakes)
+    {
+        return out;
+    }
+
+    let mut deferred_for_next_frame = Vec::new();
+    for blas_name in super::omm::pop_static_upgrade_batch(static_cap) {
         let alive_plain = map_read().as_ref().is_some_and(|r| {
             r.get(&blas_name)
                 .is_some_and(|s| !s.is_top && !s.takes_updates && s.omm.is_none())
@@ -363,8 +379,12 @@ fn take_deferred_omm_jobs(setup: &Setup) -> Vec<Job> {
         );
         let has_work = uses_omm || force_opaque.iter().any(|&f| f) || !bake_reqs.is_empty();
         if !has_work {
+            if !super::omm::has_frame_bake_room() {
+                deferred_for_next_frame.push(blas_name);
+            }
             continue;
         }
+        super::omm::consume_static_upgrade_this_frame();
         let mut job = Job::new(
             blas_name,
             false,
@@ -387,11 +407,33 @@ fn take_deferred_omm_jobs(setup: &Setup) -> Vec<Job> {
         job.omm_static_upgrade = true;
         job.orig_non_opaque_mask = compute_non_opaque_mask(&job.host_geometries);
         apply_force_opaque_flags(&mut job);
-        size_job(setup, &mut job);
+        if !job.omm_uses_triangles && !job.omm_bake_reqs.iter().any(|r| !r.classify_only) {
+            size_job(setup, &mut job);
+        }
         out.push(job);
+    }
+    for blas_name in deferred_for_next_frame {
+        super::omm::requeue_static_upgrade(blas_name);
     }
 
     out
+}
+
+/// Resolves `(required_bytes, diagnostic_label)` for a title-allocated build call.
+///
+/// Crucially, when `PERFORM_UPDATE` was cleared (e.g. OMM revert or async summary decision
+/// transition), `updating` is `false` and the build MUST size for `full_bytes` as `"a build"`
+/// instead of passing the stale standing slab size as `"an update"`.
+fn resolve_build_need(
+    updating: bool,
+    standing_bytes: Option<u64>,
+    full_bytes: u64,
+) -> (u64, &'static str) {
+    match (updating, standing_bytes) {
+        (true, Some(bytes)) => (bytes, "an update"),
+        (true, None) => (full_bytes, "an update with no structure, a full build"),
+        (false, _) => (full_bytes, "a build"),
+    }
 }
 
 /// Build descriptions one call is read for at most.
@@ -429,8 +471,6 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         .collect();
     let policy = super::omm::active_policy();
     let allow_bakes = setup.omm_baker.is_some();
-    let mut dynamic_upgrades_this_call = 0u32;
-    const MAX_DYNAMIC_UPGRADES_PER_CALL: u32 = 16;
     let mut tasks = Vec::with_capacity(n + 8);
     for (i, row) in rows.iter().enumerate() {
         let at = row_at(i);
@@ -462,19 +502,20 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         // `0x2b` refits with zero per-frame OMM rebaking) + Tier-0 `FORCE_OPAQUE`.
         // Strictly gated to `is_foliage_majority` (>= 50% non-opaque triangles) so hero characters,
         // NPCs (body hair / beard / groom shells), vehicles, and buildings are NEVER OMM-baked.
-        let mut omm_slab_backed = false;
+        let mut slab_backed = false;
         let dynamic_foliage_ok = super::vault::is_foliage_majority(&task.host_geometries);
         let standing_info = if !task.top && task.updating() {
             map_read()
                 .as_ref()
                 .and_then(|r| r.get(&dest))
                 .filter(|s| s.is_top == task.top && s.takes_updates)
-                .map(|s| (s.bytes, s.omm.clone()))
+                .map(|s| (s.bytes, s.slab_range.is_some(), s.omm.clone()))
         } else {
             None
         };
+        let standing_has_slab = standing_info.as_ref().is_some_and(|&(_, has_slab, _)| has_slab);
         if !task.top && (policy.omm_enabled || policy.force_opaque_enabled) && allow_bakes {
-            let standing_omm = standing_info.as_ref().and_then(|(_, o)| o.clone());
+            let standing_omm = standing_info.as_ref().and_then(|(_, _, o)| o.clone());
 
             if task.updating() {
                 if let Some(bundle) = standing_omm {
@@ -501,7 +542,7 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
                         task.omm_material_sig = mat_sig;
                         task.omm_uses_triangles = uses_omm;
                         apply_force_opaque_flags(&mut task);
-                        omm_slab_backed = uses_omm;
+                        slab_backed = uses_omm;
                     } else if bundle.entries.len() == task.host_geometries.len() {
                         // Steady-state `0x2b` wind-foliage refit: reuse identical OMM linkage,
                         // cached prebuild sizes, and `Arc<OmmBundle>` with ZERO OMM rebaking,
@@ -517,8 +558,8 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
                         task.omm_uses_triangles = bundle.uses_omm_triangles;
                         task.omm_reused_count = reused;
                         apply_force_opaque_flags(&mut task);
-                        omm_slab_backed = bundle.uses_omm_triangles;
-                        if omm_slab_backed && bundle.cached_result_bytes > 0 {
+                        slab_backed = bundle.uses_omm_triangles;
+                        if slab_backed && bundle.cached_result_bytes > 0 {
                             task.sizes.ResultDataMaxSizeInBytes = bundle.cached_result_bytes;
                             task.sizes.ScratchDataSizeInBytes = bundle.cached_scratch_bytes;
                             task.sizes.UpdateScratchDataSizeInBytes = bundle.cached_update_scratch;
@@ -526,49 +567,59 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
                         }
                         task.omm_reused_bundle = Some(bundle);
                     }
-                } else if dynamic_foliage_ok
-                    && dynamic_upgrades_this_call < MAX_DYNAMIC_UPGRADES_PER_CALL
-                    && task.orig_non_opaque_mask != 0
-                    && super::omm::has_pending_dynamic_upgrade(dest)
-                {
-                    // Dynamic wind-foliage BLAS whose `0x0b` ran before TLAS observed its material
-                    // (skinned VB): perform 1-time OMM bake + upgrade now, then reuse across ALL
-                    // future `0x2b` refits with zero OMM rebaking!
-                    let (entries, force_opaque, bake_reqs, mat_sig, uses_omm) =
-                        super::omm::plan_blas_omm(
-                            0,
-                            dest,
-                            &task.host_geometries,
-                            &task.title_ib_vb,
-                            true,
-                            policy,
-                        );
-                    let pending_omm_bake = bake_reqs.iter().any(|r| !r.classify_only);
-                    let has_work =
-                        uses_omm || force_opaque.iter().any(|&f| f) || !bake_reqs.is_empty();
-                    super::omm::mark_dynamic_upgrade_tried(dest);
-                    if has_work {
-                        dynamic_upgrades_this_call += 1;
-                        task.flags &= !PERFORM_UPDATE;
-                        task.omm_entries = entries;
-                        task.omm_force_opaque = force_opaque;
-                        task.omm_bake_reqs = bake_reqs;
-                        task.omm_material_sig = mat_sig;
-                        task.omm_uses_triangles = uses_omm;
-                        task.omm_dynamic_upgrade = true;
-                        apply_force_opaque_flags(&mut task);
-                        omm_slab_backed = uses_omm || pending_omm_bake;
+                } else if dynamic_foliage_ok {
+                    // Track refit maturity under the read lock; only stable wind-foliage BLASes
+                    // surviving `DYNAMIC_MATURITY_REFITS` qualify for a 1-time OMM upgrade, and
+                    // upgrades are globally rate-limited per frame across all `built()` calls.
+                    let _ = super::omm::note_dynamic_refit(dest);
+                    if super::omm::can_take_dynamic_upgrade_this_frame()
+                        && super::omm::has_frame_bake_room()
+                        && (!policy.omm_enabled || policy.allow_new_omm_bakes)
+                        && task.orig_non_opaque_mask != 0
+                        && super::omm::has_pending_dynamic_upgrade(dest)
+                    {
+                        let (entries, force_opaque, bake_reqs, mat_sig, uses_omm) =
+                            super::omm::plan_blas_omm(
+                                0,
+                                dest,
+                                &task.host_geometries,
+                                &task.title_ib_vb,
+                                true,
+                                policy,
+                            );
+                        let pending_omm_bake = bake_reqs.iter().any(|r| !r.classify_only);
+                        let has_work =
+                            uses_omm || force_opaque.iter().any(|&f| f) || !bake_reqs.is_empty();
+                        if has_work {
+                            super::omm::mark_dynamic_upgrade_tried(dest);
+                            super::omm::consume_dynamic_upgrade_this_frame();
+                            task.flags &= !PERFORM_UPDATE;
+                            task.omm_entries = entries;
+                            task.omm_force_opaque = force_opaque;
+                            task.omm_bake_reqs = bake_reqs;
+                            task.omm_material_sig = mat_sig;
+                            task.omm_uses_triangles = uses_omm;
+                            task.omm_dynamic_upgrade = true;
+                            apply_force_opaque_flags(&mut task);
+                            slab_backed = uses_omm || pending_omm_bake;
+                        } else if super::omm::has_frame_bake_room() {
+                            // Only retire the retry when not deferred by per-frame bake budget.
+                            super::omm::mark_dynamic_upgrade_tried(dest);
+                        }
                     }
                 }
             } else if dynamic_foliage_ok {
-                // Initial `0x0b` wind-foliage build: check LRU cache or queue GPU bake once.
+                // Initial `0x0b` wind-foliage build: reuse cached OMM / `FORCE_OPAQUE` decisions
+                // at zero GPU cost, deferring new GPU OMM bakes until the dynamic BLAS proves
+                // maturity across `DYNAMIC_MATURITY_REFITS` refits so transient foliage never
+                // thrashes the OMM cache.
                 let (entries, force_opaque, bake_reqs, mat_sig, uses_omm) =
                     super::omm::plan_blas_omm(
                         0,
                         dest,
                         &task.host_geometries,
                         &task.title_ib_vb,
-                        true,
+                        false,
                         policy,
                     );
                 let pending_omm_bake = bake_reqs.iter().any(|r| !r.classify_only);
@@ -578,17 +629,22 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
                 task.omm_material_sig = mat_sig;
                 task.omm_uses_triangles = uses_omm;
                 apply_force_opaque_flags(&mut task);
-                omm_slab_backed = uses_omm || pending_omm_bake;
+                slab_backed = uses_omm || pending_omm_bake;
             }
         }
 
-        if omm_slab_backed {
-            // OMM BLASes are ~32% larger than non-OMM prebuild estimates (live RTX 5090 probe),
-            // so host them in our 256 B-aligned `SlabLease` + persistent `ScratchRing` instead of
-            // the title's fixed BVH arena slice (`RECORDS` + `INSTANCES_HASH` remap
-            // `target_name -> address`). Skip the redundant plain `size_job` driver query here:
-            // cached refits already carry `task.sizes`, and first-time OMM builds query exact OMM
-            // prebuild sizes inside `record_jobs_on`.
+        // Preserve slab backing for in-place `PERFORM_UPDATE` on a BLAS already hosted in a slab
+        // (for example, after an oversized compaction copy or OMM build) so the update stays in
+        // place at `standing.address` instead of targeting the smaller title arena slice.
+        if !task.top && task.updating() && standing_has_slab {
+            slab_backed = true;
+        }
+
+        if slab_backed {
+            // OMM and oversized-fallback BLASes live in 256 B-aligned `SlabLease` + persistent
+            // `ScratchRing` (`RECORDS` + `INSTANCES_HASH` remap `target_name -> address`).
+            // Skip redundant prebuild queries here: cached refits carry `task.sizes`, and
+            // uncached builds query exact prebuild sizes inside `record_jobs_on`.
             tasks.push(task);
             continue;
         }
@@ -596,35 +652,62 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         // An update writes where its source stands and needs the source's bytes (D3D12: the
         // output of an update needs the same memory as its input), not a full build's: the
         // title updates a compacted structure in the range it allocated at the compacted size.
-        // An update with nothing to update becomes a full build and needs a full build's bytes.
+        // An update whose `PERFORM_UPDATE` was cleared (revert/transition) or with nothing to
+        // update becomes a full build and needs a full build's bytes.
         let full = task.sizes.ResultDataMaxSizeInBytes;
-        let source_bytes = if !task.top {
-            standing_info.map(|(bytes, _)| bytes)
+        let source_bytes = if !task.updating() {
+            None
+        } else if !task.top {
+            standing_info.map(|(bytes, _, _)| bytes)
         } else {
-            task.updating()
-                .then(|| {
-                    map_read()
-                        .as_ref()?
-                        .get(&dest)
-                        .filter(|s| s.is_top == task.top && s.takes_updates)
-                        .map(|s| s.bytes)
-                })
-                .flatten()
+            map_read()
+                .as_ref()
+                .and_then(|r| r.get(&dest))
+                .filter(|s| s.is_top == task.top && s.takes_updates)
+                .map(|s| s.bytes)
         };
-        let (need, what) = match (source_bytes, task.updating()) {
-            (Some(bytes), _) => (bytes, "an update"),
-            (None, true) => (full, "an update with no structure, a full build"),
-            (None, false) => (full, "a build"),
-        };
-        let Some((block, mapping)) = placed(dest, need, what) else {
-            continue;
-        };
-        let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
-            continue;
-        };
-        task.host_block = Some(block);
-        task.mapping = mapping.map(|m| (m, need));
-        task.scratch_slice = Some(scratch);
+        let (need, what) = resolve_build_need(task.updating(), source_bytes, full);
+        if task.top {
+            let Some((block, mapping)) = placed(dest, need, what) else {
+                continue;
+            };
+            let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
+                continue;
+            };
+            task.host_block = Some(block);
+            task.mapping = mapping.map(|m| (m, need));
+            task.scratch_slice = Some(scratch);
+        } else {
+            match try_place(dest, need) {
+                Placement::InBlock(block, mapping) => {
+                    let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
+                        continue;
+                    };
+                    task.host_block = Some(block);
+                    task.mapping = mapping.map(|m| (m, need));
+                    task.scratch_slice = Some(scratch);
+                }
+                Placement::Oversized {
+                    given,
+                    allow_slab: true,
+                } => {
+                    // Valid title range was smaller than the host BLAS (e.g. full rebuild into a
+                    // compacted arena slot after revert/transition or post-update growth). Route
+                    // safely into a `SlabLease` + `ScratchRing` so RT geometry is never dropped.
+                    note_oversized_slab_fallback(dest, need, given, what);
+                }
+                Placement::Oversized {
+                    allow_slab: false, ..
+                } => {
+                    let _ = placed(dest, need, what);
+                    continue;
+                }
+                Placement::Unavailable { counted } => {
+                    refuse_placement(dest, (!counted).then_some(Counted::Unplaced));
+                    continue;
+                }
+            }
+        }
         tasks.push(task);
     }
     // Fold up to 4 deferred static `0x14` OMM upgrades / reverts into this batch cleanly.
@@ -767,12 +850,14 @@ pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, he
             && (omm_policy.omm_enabled || omm_policy.force_opaque_enabled)
             && omm_allow_bakes
         {
+            let allow_new_now = (!omm_policy.omm_enabled || omm_policy.allow_new_omm_bakes)
+                && super::omm::has_frame_bake_room();
             let (entries, force_opaque, bake_reqs, mat_sig, uses_omm) = super::omm::plan_blas_omm(
                 0,
                 dest,
                 &task.host_geometries,
                 &task.title_ib_vb,
-                true,
+                allow_new_now,
                 omm_policy,
             );
             let has_omm_now = uses_omm || force_opaque.iter().any(|&f| f) || !bake_reqs.is_empty();
@@ -931,9 +1016,9 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
                 }
             };
             let has_omm = from.omm.as_ref().is_some_and(|o| o.uses_omm_triangles);
-            (shrink, shrink.unwrap_or(from.bytes), has_omm)
+            (shrink, shrink.unwrap_or(from.bytes), has_omm, from.is_top)
         });
-    let Some((shrink, bytes, from_has_omm)) = sized else {
+    let Some((shrink, bytes, from_has_omm, from_is_top)) = sized else {
         Counted::CopyWithoutSource.note();
         forget(into);
         return;
@@ -943,17 +1028,51 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
     } else {
         "a copy"
     };
-    let (block, mapping, dest_gpu, dest_slab) = match placed(into, bytes, what) {
-        Some((b, m)) => (b, m, into, None),
-        None if from_has_omm => {
-            let Some(lease) = SlabLease::for_structure(bytes) else {
+    let (block, mapping, dest_gpu, dest_slab) = if !from_is_top && from_has_omm {
+        // OMM BLASes always exceed plain non-OMM prebuild estimates; allocate a `SlabLease`
+        // directly instead of triggering a spurious `host > range` warning in `placed`.
+        let Some(lease) = SlabLease::for_structure(bytes) else {
+            forget(into);
+            return;
+        };
+        let buf = lease.resource.clone();
+        let gpu = lease.gpu;
+        (buf, None, gpu, Some(Arc::new(lease)))
+    } else if from_is_top {
+        let Some((b, m)) = placed(into, bytes, what) else {
+            return;
+        };
+        (b, m, into, None)
+    } else {
+        match try_place(into, bytes) {
+            Placement::InBlock(b, m) => (b, m, into, None),
+            Placement::Oversized {
+                given,
+                allow_slab: true,
+            } => {
+                // Valid title destination range is smaller than the source/compacted size
+                // (for example, post-update compaction growth on PC BVH). Route safely into a
+                // `SlabLease` so the copied BLAS is never silently dropped.
+                note_oversized_slab_fallback(into, bytes, given, what);
+                let Some(lease) = SlabLease::for_structure(bytes) else {
+                    forget(into);
+                    return;
+                };
+                let buf = lease.resource.clone();
+                let gpu = lease.gpu;
+                (buf, None, gpu, Some(Arc::new(lease)))
+            }
+            Placement::Oversized {
+                allow_slab: false, ..
+            } => {
+                let _ = placed(into, bytes, what);
                 return;
-            };
-            let buf = lease.resource.clone();
-            let gpu = lease.gpu;
-            (buf, None, gpu, Some(Arc::new(lease)))
+            }
+            Placement::Unavailable { counted } => {
+                refuse_placement(into, (!counted).then_some(Counted::Unplaced));
+                return;
+            }
         }
-        None => return,
     };
     let want_async = crate::perf_flags::opt_async_rt()
         && !crate::pix::capturing()
@@ -1008,6 +1127,11 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
         };
         let copies_positions = from_positions.as_ref().zip(new_positions.as_ref());
         let pool = &setup.copies.pool.resource;
+        let pre_barriers = copy_structure_pre_barriers(
+            &from_buffer,
+            &block,
+            copies_positions.is_some().then_some(pool),
+        );
 
         let offloaded = want_async
             && !hl.is_compute()
@@ -1016,9 +1140,9 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
                 .async_rt
                 .with_open(|cmd, l4, zones, _| {
                     crate::cardzones::own_on(cmd, zones, "layer: ray-tracing structure copies");
-                    // SAFETY: open compute command list; both structures live while `hl` holds them.
+                    // SAFETY: open compute command list; structures and pool live while `hl` holds them.
                     unsafe {
-                        l4.ResourceBarrier(&[uav_barrier_for(&from_buffer)]);
+                        l4.ResourceBarrier(&pre_barriers);
                         l4.CopyRaytracingAccelerationStructure(dest_gpu, from_address, how);
                     }
                     if let Some((from_slice, to_slice)) = copies_positions {
@@ -1051,9 +1175,9 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
             };
             hl.barrier_recorded();
             hl.mark_non_pure_barrier();
-            // SAFETY: an open title_list; both structures live while the title_list holds them.
+            // SAFETY: an open title_list; structures and pool live while the title_list holds them.
             unsafe {
-                l4.ResourceBarrier(&[uav_barrier_for(&from_buffer)]);
+                l4.ResourceBarrier(&pre_barriers);
                 l4.CopyRaytracingAccelerationStructure(dest_gpu, from_address, how);
             }
             if let Some((from_slice, to_slice)) = copies_positions {
@@ -1107,6 +1231,29 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
     if recorded.is_none() {
         Counted::NoList.note();
     }
+}
+
+/// Builds deduplicated pre-copy UAV barriers covering the source AS buffer, the
+/// destination AS buffer (which may share a `SlabLease` with an earlier build in this
+/// list), and (when copying triangle positions) the positions pool buffer.
+fn copy_structure_pre_barriers(
+    from_buffer: &ID3D12Resource,
+    dest_buffer: &ID3D12Resource,
+    positions_pool: Option<&ID3D12Resource>,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut barriers = Vec::with_capacity(3);
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(3);
+    for res in [Some(from_buffer), Some(dest_buffer), positions_pool]
+        .into_iter()
+        .flatten()
+    {
+        let raw = res.as_raw();
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            barriers.push(uav_barrier_for(res));
+        }
+    }
+    barriers
 }
 
 /// Records the copy pass that duplicates `from` into `to` in the pool.
@@ -1629,10 +1776,12 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                         return;
                     };
                     let mut snap_sources: Vec<ID3D12Resource> = Vec::new();
+                    let mut snap_aliased = false;
                     for task in &tasks {
                         if let Some((copy, descs, len)) = &task.instance_copy {
                             copy.refresh(hl, *descs, *len, Ask::sized(Asker::RtRange, *len));
                             hl.keep(&copy.buffer);
+                            snap_aliased |= copy.may_alias();
                             let raw = copy.buffer.as_raw();
                             if snap_sources.iter().all(|r| r.as_raw() != raw) {
                                 snap_sources.push(copy.buffer.clone());
@@ -1640,7 +1789,15 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                         }
                     }
                     let snap_refs: Vec<&ID3D12Resource> = snap_sources.iter().collect();
-                    crate::barriers::copy_buffers_before(hl, &snap_refs);
+                    if snap_aliased {
+                        crate::barriers::wait(hl, crate::barriers::OwnWait::AheadOfCopy);
+                    } else {
+                        let mut before_refs: Vec<&ID3D12Resource> =
+                            Vec::with_capacity(snap_refs.len() + 1);
+                        before_refs.extend_from_slice(&snap_refs);
+                        before_refs.push(&snap.resource);
+                        crate::barriers::copy_buffers_before(hl, &before_refs);
+                    }
                     hl.keep(&snap.resource);
                     let mut cursor = 0u64;
                     let raw_cmd = hl.d3d_list();
@@ -1695,7 +1852,11 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                             D3D12_RESOURCE_STATE_COMMON,
                         )]);
                     }
-                    crate::barriers::copy_buffers_after(hl, &[], &snap_refs);
+                    if snap_aliased {
+                        crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
+                    } else {
+                        crate::barriers::copy_buffers_after(hl, &[&snap.resource], &snap_refs);
+                    }
                     inst_snapshot = Some(snap);
                 });
             }
@@ -2421,8 +2582,6 @@ fn record_jobs_on(
     let mut own_scratch = 0u64;
     // Bottom levels whose copy of positions the triangles pass writes, by task index.
     let mut copies_to_write: Vec<(usize, Arc<Slice>)> = Vec::new();
-    // Unique destination BLAS/TLAS buffers written by this batch (for scoped post-build UAV barriers).
-    let mut built_target_buffers: Vec<ID3D12Resource> = Vec::new();
     // Top levels built: what their view-heap slots switch to.
     #[allow(clippy::type_complexity)]
     type Keeps = (Option<Arc<ChunkHold>>, Option<Arc<BottomKeep>>);
@@ -2465,43 +2624,44 @@ fn record_jobs_on(
         }
         let updating = flags & PERFORM_UPDATE != 0;
 
-        // Priority-staggered distant non-opaque foliage BLAS refit decimation (Pass 11, Strike 11-3):
-        // Hero characters, vehicles, majority-opaque props, near BLASes (<= 28 m), and unknown
-        // BLASes always run 1/1; distant majority-non-opaque foliage updates round-robin every
-        // `PEGASUS_RT_REFIT_STRIDE` frames, skipping both PERFORM_UPDATE and TRIANGLES position
-        // copy while keeping the valid prior BLAS and positions slice intact.
+        // Priority-staggered distant non-opaque foliage BLAS refit decimation (opt-in via
+        // `PEGASUS_RT_REFIT_STRIDE=2..=4` or `PEGASUS_OPT_RT_REFIT_STRIDE=2..=4`; default `1`
+        // keeps every foliage BLAS at full 1/1 rate for console visual parity).
         if !rehydrate && !task.top && updating {
             let refit_stride = crate::perf_flags::rt_refit_stride();
-            let foliage_majority = super::vault::is_foliage_majority(&task.host_geometries);
-            let has_valid_standing = standing
-                .as_ref()
-                .is_some_and(|s| !s.0 && s.1 && s.7.is_some());
-            let dist_sq = if refit_stride > 1 && foliage_majority && has_valid_standing {
-                super::vault::cached_blas_dist_sq(task.target_name)
-            } else {
-                None
-            };
-            if super::vault::should_skip_foliage_refit(
-                task.target_name,
-                super::vault::refit_epoch(),
-                refit_stride,
-                foliage_majority,
-                dist_sq,
-                has_valid_standing,
-                !task.size_asks.is_empty(),
-            ) {
-                if let Some((_, _, _, ref buf, _, ref lease, ref map_hold, ref pos)) = standing {
-                    hl.keep(buf);
-                    keep_span(hl, map_hold);
-                    if let Some(l) = lease {
-                        hl.hold(Box::new(Arc::clone(l)));
+            if refit_stride > 1 {
+                let foliage_majority = super::vault::is_foliage_majority(&task.host_geometries);
+                let has_valid_standing = standing
+                    .as_ref()
+                    .is_some_and(|s| !s.0 && s.1 && s.7.is_some());
+                let dist_sq = if foliage_majority && has_valid_standing {
+                    super::vault::cached_blas_dist_sq(task.target_name)
+                } else {
+                    None
+                };
+                if super::vault::should_skip_foliage_refit(
+                    task.target_name,
+                    super::vault::refit_epoch(),
+                    refit_stride,
+                    foliage_majority,
+                    dist_sq,
+                    has_valid_standing,
+                    !task.size_asks.is_empty(),
+                ) {
+                    if let Some((_, _, _, ref buf, _, ref lease, ref map_hold, ref pos)) = standing
+                    {
+                        hl.keep(buf);
+                        keep_span(hl, map_hold);
+                        if let Some(l) = lease {
+                            hl.hold(Box::new(Arc::clone(l)));
+                        }
+                        if let Some(p) = pos {
+                            hl.hold(Box::new(Arc::clone(p)));
+                        }
                     }
-                    if let Some(p) = pos {
-                        hl.hold(Box::new(Arc::clone(p)));
-                    }
+                    super::vault::note_refit_decimated();
+                    continue;
                 }
-                super::vault::note_refit_decimated();
-                continue;
             }
             super::vault::note_refit_full();
         }
@@ -2525,6 +2685,20 @@ fn record_jobs_on(
         // else into a new range, the old one going when the new record replaces it.
         // Deferred static upgrades/reverts ALWAYS take a fresh slab so in-flight TLASes never race.
         let target: Option<(ID3D12Resource, u64, Option<Arc<SlabLease>>)> = match &task.host_block {
+            Some(_)
+                if !task.top
+                    && !updating
+                    && task
+                        .mapping
+                        .as_ref()
+                        .is_some_and(|(_, mapped)| sizes.ResultDataMaxSizeInBytes > *mapped)
+                    && sizes.ResultDataMaxSizeInBytes <= MAX_SLAB_FALLBACK_BYTES =>
+            {
+                // Update lost its standing source between `built()` and Stage 1, promoting it to a
+                // full build larger than the mapped arena range; route safely to a `SlabLease`.
+                SlabLease::for_structure(sizes.ResultDataMaxSizeInBytes)
+                    .map(|lease| (lease.resource.clone(), lease.gpu, Some(Arc::new(lease))))
+            }
             Some(block) => Some((block.clone(), task.target_name, None)),
             None if task.omm_deferred_rebuild => {
                 SlabLease::for_structure(sizes.ResultDataMaxSizeInBytes)
@@ -2580,8 +2754,11 @@ fn record_jobs_on(
             let standing_bytes = records.get(&task.target_name).map(|s| s.bytes);
             // In a reserved block the build may write only the bytes its mapping was taken for at
             // the call: an update the structure no longer takes is a full build here, larger than
-            // the mapping, and is refused as too large.
-            if let Some((_, mapped)) = &task.mapping {
+            // the mapping, and is refused as too large (bottom-level BLASes already fell back to
+            // a `SlabLease` in Stage 1 above).
+            if slab_range.is_none()
+                && let Some((_, mapped)) = &task.mapping
+            {
                 let writes = if updating {
                     standing_bytes.unwrap_or(sizes.ResultDataMaxSizeInBytes)
                 } else {
@@ -2599,7 +2776,13 @@ fn record_jobs_on(
                 sizes.ScratchDataSizeInBytes
             };
             match task.scratch_slice {
-                // An update made a full build needs a full build's scratch, more than the title gave.
+                // An update promoted to a full build needs full-build scratch, which can exceed
+                // the title's update-sized scratch slice; bottom-level BLASes fall back cleanly
+                // to our own scratch ring instead of dropping the BLAS.
+                Some((_, given)) if scratch_need > given && !task.top => {
+                    scratch_of.push(Err(own_scratch));
+                    own_scratch += scratch_need.max(1).next_multiple_of(256);
+                }
                 Some((_, given)) if scratch_need > given => {
                     Counted::ScratchShort.note();
                     gone(records, task.target_name);
@@ -2618,14 +2801,11 @@ fn record_jobs_on(
                 (None, false) => sizes.ResultDataMaxSizeInBytes,
             };
             hl.keep(&target_buffer);
-            let target_raw = target_buffer.as_raw();
-            if built_target_buffers
-                .iter()
-                .all(|b| b.as_raw() != target_raw)
-            {
-                built_target_buffers.push(target_buffer.clone());
-            }
-            let mapping = task.mapping.as_ref().map(|m| Arc::clone(&m.0));
+            let mapping = if slab_range.is_some() {
+                None
+            } else {
+                task.mapping.as_ref().map(|m| Arc::clone(&m.0))
+            };
             keep_span(hl, &mapping);
             // A prebuilt structure's range is not handed out again before this list has run, should
             // its memory be taken back first.
@@ -2877,19 +3057,11 @@ fn record_jobs_on(
             }
         }
     };
-    // One barrier before the builds: on async compute (where skinning on `MAIN` was already
-    // fenced by queue Wait), scope strictly to our own UAV staging/counts/pool/OMM scratch
-    // buffers; on inline `MAIN`, retain a global UAV barrier for prior title skinning writes.
-    let mut before = Vec::with_capacity(to_read.len() + 5);
-    if async_zones.is_some() {
-        before.push(uav_barrier_for(&setup.counts.resource));
-        before.push(uav_barrier_for(&setup.copies.pool.resource));
-        if let Some(ring) = &setup.omm_scratch_ring {
-            before.push(uav_barrier_for(&ring.resource));
-        }
-    } else {
-        before.push(uav_barrier());
-    }
+    // One barrier before the builds: global UAV barrier orders all earlier shader/OMM/slab/scratch
+    // writes (both on inline `MAIN` and on the isolated async compute RT list), followed by
+    // staging UAV->SRV transitions and post-build buffer transition.
+    let mut before = Vec::with_capacity(to_read.len() + 2);
+    before.push(uav_barrier());
     before.extend(to_read.iter().map(|w| {
         transition(
             w,
@@ -2964,27 +3136,19 @@ fn record_jobs_on(
                 crate::queues::record_hw_dxr_build();
             }
         }
-        let mut after: Vec<D3D12_RESOURCE_BARRIER> =
-            Vec::with_capacity(built_target_buffers.len() + 3);
-        for buf in &built_target_buffers {
-            after.push(uav_barrier_for(buf));
-        }
-        if !copies_to_write.is_empty() {
-            after.push(uav_barrier_for(&setup.copies.pool.resource));
-        }
-        if let Some(p) = &post {
-            if copied_on_card {
-                after.push(transition(
+        // Global UAV barrier orders all built AS destinations, scratch buffers (title transient
+        // scratch, OMM scratch ring, and own/async scratch), positions pool, and post-build info
+        // writes before any subsequent build, trace, or transient-buffer reuse.
+        match (&post, copied_on_card) {
+            (Some(p), true) => l4.ResourceBarrier(&[
+                uav_barrier(),
+                transition(
                     &p.resource,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ));
-            } else {
-                after.push(uav_barrier_for(&p.resource));
-            }
-        }
-        if !after.is_empty() {
-            l4.ResourceBarrier(&after);
+                ),
+            ]),
+            _ => l4.ResourceBarrier(&[uav_barrier()]),
         }
     }
     for (name, buffer, address, (mapping, keep)) in &tops {
@@ -3092,6 +3256,7 @@ fn answer_size_asks(
         hl.keep(&sizes.resource);
     }
     let mut copied_dsts: Vec<ID3D12Resource> = Vec::new();
+    let mut any_dst_alias = false;
     for (_, index, qword) in planned {
         let task = &tasks[*index];
         if task.size_asks.is_empty() {
@@ -3140,6 +3305,7 @@ fn answer_size_asks(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is kept
             // by its refresh).
             unsafe { cmd.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, at, 8) };
+            any_dst_alias |= copy.may_alias();
             let raw = copy.buffer.as_raw();
             if copied_dsts.iter().all(|b| b.as_raw() != raw) {
                 copied_dsts.push(copy.buffer.clone());
@@ -3151,8 +3317,13 @@ fn answer_size_asks(
         // SAFETY: an open list.
         unsafe { cmd.ResourceBarrier(&[uav_barrier()]) };
     } else if !copied_dsts.is_empty() {
-        let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
-        crate::barriers::copy_buffers_after(hl, &dst_refs, &[]);
+        if any_dst_alias {
+            crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
+        } else {
+            let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
+            let src_refs: Vec<&ID3D12Resource> = post.iter().map(|p| &p.resource).collect();
+            crate::barriers::copy_buffers_after(hl, &dst_refs, &src_refs);
+        }
     }
 }
 
@@ -3317,7 +3488,57 @@ fn write_copies(
 
 #[cfg(test)]
 mod cursor_tests {
-    use super::next_indexed as walk;
+    use super::{copy_structure_pre_barriers, next_indexed as walk, resolve_build_need};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    use windows::core::Interface;
+
+    #[test]
+    fn resolve_build_need_uses_full_size_when_update_flag_cleared() {
+        // Active update with standing structure uses standing bytes.
+        assert_eq!(
+            resolve_build_need(true, Some(284_672), 382_336),
+            (284_672, "an update")
+        );
+        // Active update with missing standing structure upgrades to full build.
+        assert_eq!(
+            resolve_build_need(true, None, 382_336),
+            (382_336, "an update with no structure, a full build")
+        );
+        // OMM revert / summary transition cleared PERFORM_UPDATE while standing_bytes was still
+        // captured: MUST request full_bytes as "a build", never stale standing_bytes as "an update".
+        assert_eq!(
+            resolve_build_need(false, Some(284_672), 382_336),
+            (382_336, "a build")
+        );
+        assert_eq!(resolve_build_need(false, None, 382_336), (382_336, "a build"));
+    }
+
+    #[test]
+    fn copy_structure_pre_barriers_cover_source_dest_and_positions_pool() {
+        let src = crate::host::fake_resource::stand_in(0x1000);
+        let dst = crate::host::fake_resource::stand_in(0x2000);
+        let pool = crate::host::fake_resource::stand_in(0x3000);
+
+        let distinct = copy_structure_pre_barriers(&src, &dst, Some(&pool));
+        assert_eq!(distinct.len(), 3);
+        let ptrs: Vec<*mut std::ffi::c_void> = distinct
+            .iter()
+            .map(|b| {
+                assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                // SAFETY: `Type == UAV` selects `Anonymous.UAV`; `pResource` is a borrowed pointer.
+                unsafe { b.Anonymous.UAV.pResource.as_ref().unwrap().as_raw() }
+            })
+            .collect();
+        assert_eq!(ptrs, vec![src.as_raw(), dst.as_raw(), pool.as_raw()]);
+
+        // Same slab for source & destination deduplicates while still covering positions pool.
+        let same_slab = copy_structure_pre_barriers(&src, &src, Some(&pool));
+        assert_eq!(same_slab.len(), 2);
+
+        // Without position copy, source + destination are still both synchronized.
+        let no_pool = copy_structure_pre_barriers(&src, &dst, None);
+        assert_eq!(no_pool.len(), 2);
+    }
 
     /// Walking the jobs in order finds each listed job's value and nothing for the others, and
     /// the position ends past the list.

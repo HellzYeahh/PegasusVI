@@ -414,13 +414,16 @@ impl State {
         if !dispatch && (self.quad_masked_out() || self.csm_cascade_skipped(list)) {
             return true;
         }
-        COALESCE_STATS[STAT_TOTAL_INDIRECT].fetch_add(1, Ordering::Relaxed);
+        let indirect_coalesce = crate::perf_flags::opt_indirect_coalesce();
+        if indirect_coalesce {
+            COALESCE_STATS[STAT_TOTAL_INDIRECT].fetch_add(1, Ordering::Relaxed);
+        }
 
         // Fast same-state continuation: append onto active `PendingIndirect` batch, OR
         // promote from `last_indirect` on call #2 without re-running `prepare_with` / `bind`
         // when pipeline, roots, heaps, targets, fixed-function state, inputs, and barriers
         // are unchanged.
-        if max == 1 && count.is_none() && crate::perf_flags::opt_indirect_coalesce() {
+        if max == 1 && count.is_none() && indirect_coalesce {
             if self.pending_indirect.as_ref().is_some_and(|p| {
                 p.list_id == list.id()
                     && p.state_epoch == self.state_epoch
@@ -517,13 +520,17 @@ impl State {
 
         // Starting a new state / incompatible indirect call: flush any prior batch first
         // while the previous D3D12 state is still bound on `list`.
-        if self
-            .last_indirect
-            .is_some_and(|prev| prev.state_epoch != self.state_epoch)
-        {
-            COALESCE_STATS[STAT_EPOCH_BREAKS].fetch_add(1, Ordering::Relaxed);
+        if indirect_coalesce {
+            if self
+                .last_indirect
+                .is_some_and(|prev| prev.state_epoch != self.state_epoch)
+            {
+                COALESCE_STATS[STAT_EPOCH_BREAKS].fetch_add(1, Ordering::Relaxed);
+            }
+            self.flush_pending_indirect(list);
+        } else if self.pending_indirect.is_some() {
+            self.flush_pending_indirect(list);
         }
-        self.flush_pending_indirect(list);
 
         let refuse = |_why: std::fmt::Arguments| {
             #[cfg(feature = "diagnostics")]
@@ -671,7 +678,7 @@ impl State {
             || crate::diag_snapshot::is_recording();
         #[cfg(not(feature = "diagnostics"))]
         let diag_active = crate::diag_snapshot::is_recording();
-        let can_continue = crate::perf_flags::opt_indirect_coalesce()
+        let can_continue = indirect_coalesce
             && !diag_active
             && max == 1
             && count.is_none()

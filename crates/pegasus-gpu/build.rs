@@ -17,6 +17,7 @@ const SEH_SOURCE: &str = "seh/pso_seh.c";
 const SEH_LIB: &str = "pegasus_pso_seh";
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ALLOCATOR_DIR}");
     println!("cargo:rerun-if-changed={SEH_DIR}");
     emit_git_sha();
@@ -46,20 +47,55 @@ fn build_allocator() {
     allocator.compile(ALLOCATOR_LIB);
 }
 
+fn resolve_git_dir(repo: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return Some(std::path::absolute(&dot_git).unwrap_or(dot_git));
+    }
+    if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = text.trim().strip_prefix("gitdir:")?.trim();
+        let target = std::path::Path::new(rel);
+        let resolved = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            repo.join(target)
+        };
+        return Some(std::path::absolute(&resolved).unwrap_or(resolved));
+    }
+    None
+}
+
 fn emit_git_sha() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..");
-    let head = repo.join(".git").join("HEAD");
-    if head.exists() {
-        println!("cargo:rerun-if-changed={}", head.display());
-        if let Ok(head_text) = std::fs::read_to_string(&head)
-            && let Some(rel) = head_text.trim().strip_prefix("ref: ")
-        {
-            let ref_path = repo.join(".git").join(rel.trim());
-            if ref_path.exists() {
-                println!("cargo:rerun-if-changed={}", ref_path.display());
+    let repo = std::path::absolute(&manifest_repo).unwrap_or(manifest_repo);
+    if let Some(git_dir) = resolve_git_dir(&repo) {
+        let head = git_dir.join("HEAD");
+        if head.is_file() {
+            println!("cargo:rerun-if-changed={}", head.display());
+            if let Ok(head_text) = std::fs::read_to_string(&head)
+                && let Some(rel) = head_text.trim().strip_prefix("ref:")
+            {
+                let mut ref_path = git_dir.clone();
+                for part in rel.trim().split('/') {
+                    if !part.is_empty() {
+                        ref_path.push(part);
+                    }
+                }
+                if ref_path.is_file() {
+                    println!("cargo:rerun-if-changed={}", ref_path.display());
+                } else if let Some(parent) = ref_path.parent()
+                    && parent.is_dir()
+                {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
             }
+        }
+        let packed = git_dir.join("packed-refs");
+        if packed.is_file() {
+            println!("cargo:rerun-if-changed={}", packed.display());
         }
     }
     let sha = std::process::Command::new("git")

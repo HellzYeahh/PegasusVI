@@ -662,16 +662,17 @@ mod diag {
         // layouts they left to where a copy reads it, and back.
         let (to_src, to_back) =
             crate::barriers::bracket(tex_copy, crate::barriers::ACCESS_COPY_SOURCE);
-        crate::barriers::record_textures(&cmd_list.list, &to_src);
-        let main_rb = read_back(&host.device, &cmd_list.list, &tex_copy.texture);
+        let d3d = cmd_list.d3d_list();
+        crate::barriers::record_textures(d3d, &to_src);
+        let main_rb = read_back(&host.device, d3d, &tex_copy.texture);
         // A depth-stencil target of one level and one slice keeps its stencil
         // plane in subresource 1 (the title's lighting reads it: material
         // class in the low bits, 0x08 for "inside a room").
         let has_single_slice = desc.MipLevels == 1 && desc.DepthOrArraySize == 1;
         let stencil_rb = (matches!(desc.Format.0, 19..=22 | 44..=47) && has_single_slice)
-            .then(|| read_back_subresource(&host.device, &cmd_list.list, &tex_copy.texture, 1))
+            .then(|| read_back_subresource(&host.device, d3d, &tex_copy.texture, 1))
             .flatten();
-        crate::barriers::record_textures(&cmd_list.list, &to_back);
+        crate::barriers::record_textures(d3d, &to_back);
         cmd_list.close();
         host.execute(&[&cmd_list]);
 
@@ -1109,7 +1110,7 @@ mod diag {
                 }
                 // SAFETY: open command list and in-bounds buffer copy.
                 unsafe {
-                    cmd_list.list.CopyBufferRegion(
+                    cmd_list.d3d_list().CopyBufferRegion(
                         &state.buffer,
                         slot * BYTES_SLOT_CAP,
                         &src_buf,

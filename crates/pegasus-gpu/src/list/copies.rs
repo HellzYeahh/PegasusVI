@@ -22,6 +22,7 @@ use windows::core::Interface;
 use super::host_list;
 use crate::askwhy::Ask;
 use crate::askwhy::Who::{CopyDest, CopySource};
+use crate::barriers::OwnWait;
 use crate::host::{HostList, StepSource};
 use crate::hostmem::HostPool::{Bind, ReadBack};
 use crate::object::This;
@@ -313,7 +314,12 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
             )
         });
     }
-    crate::barriers::copy_buffers_before(host, &[&source.buffer, &target.buffer]);
+    let aliased = source.may_alias() || target.may_alias();
+    if aliased {
+        crate::barriers::wait(host, OwnWait::AheadOfCopy);
+    } else {
+        crate::barriers::copy_buffers_before(host, &[&source.buffer, &target.buffer]);
+    }
     if std::sync::Arc::ptr_eq(&source, &target) {
         // Within one buffer: through a buffer of the list's own.
         let Some(between) = gpu.uav_buffer(Bind, len) else {
@@ -330,7 +336,11 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::copy_buffer_between(host, &source.buffer);
+            if aliased {
+                crate::barriers::wait(host, OwnWait::BetweenCopies);
+            } else {
+                crate::barriers::copy_buffer_between(host, &source.buffer);
+            }
             cmd.CopyBufferRegion(&target.buffer, write_at, &between, 0, len);
         }
         host.keep(&between);
@@ -355,7 +365,11 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
             };
         }
     }
-    crate::barriers::copy_buffers_after(host, &[&target.buffer], &[&source.buffer]);
+    if aliased {
+        crate::barriers::wait(host, OwnWait::BehindCopy);
+    } else {
+        crate::barriers::copy_buffers_after(host, &[&target.buffer], &[&source.buffer]);
+    }
     true
 }
 
@@ -661,7 +675,9 @@ fn owned_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, at as usize, len as usize);
     let offset = copy.offset(at);
-    crate::barriers::copy_buffers_before(host, &[&copy.buffer]);
+    // Synchronize both GPU-owned buffer writes (including `poolheap` aliases) and
+    // texture copy prerequisites before the buffer-to-texture copy.
+    crate::barriers::wait(host, OwnWait::AheadOfCopy);
     if offset.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((copy.buffer.clone(), offset));
     }
@@ -747,7 +763,9 @@ fn read_back(
         let from = src.on_host(texture);
         let mut into = dst.on_host(&buffer);
         into.footprint = placed;
-        crate::barriers::copy_buffers_before(host, &[&buffer]);
+        // Global copy wait synchronizes BOTH `src.resource` (texture) AND destination `buffer`
+        // (including any `poolheap` alias) before and after `CopyTextureRegion`.
+        crate::barriers::wait(host, OwnWait::AheadOfCopy);
         // SAFETY: an open list; both locations are in the host's layout
         // and name a live texture and the live host copy, which the list
         // keeps; the footprint is inside the copy, as checked; the box is
@@ -756,7 +774,7 @@ fn read_back(
             host.d3d_list()
                 .CopyTextureRegion(into.for_host(), 0, 0, 0, from.for_host(), region)
         };
-        crate::barriers::copy_buffers_after(host, &[&buffer], &[]);
+        crate::barriers::wait(host, OwnWait::BehindCopy);
         return Ok(());
     }
     let staging = gpu

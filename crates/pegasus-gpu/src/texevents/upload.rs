@@ -644,17 +644,10 @@ pub(super) fn hand_to_reader(job: &Arc<Deferred>) {
             .name("pegasus-tex-reader".into())
             .spawn(move || {
                 crate::host::mark_frame_thread();
-                // Keep background texture-read I/O below render & audio threads on <=16T CPUs
-                // so 6C/8C hosts never suffer prep_ms inversion or audio preemption.
-                if std::thread::available_parallelism().is_ok_and(|n| n.get() <= 16) {
-                    // SAFETY: lowers priority of the current worker thread only.
-                    unsafe {
-                        windows_sys::Win32::System::Threading::SetThreadPriority(
-                            windows_sys::Win32::System::Threading::GetCurrentThread(),
-                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                        );
-                    }
-                }
+                // Keep `pegasus-tex-reader` at `NORMAL` priority (strictly below realtime
+                // `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"` audio threads): lowering
+                // live texture streaming reads to `BELOW_NORMAL` on 6C/8C/16T CPUs starves the
+                // reader under city CPU load and forces synchronous fallback reads on submission.
                 for next in jobs {
                     read_into_upload(&next, ReadBy::ReaderWorker);
                 }

@@ -268,6 +268,18 @@ pub fn is_legacy_ignored_key(key: &str) -> bool {
         .iter()
         .any(|legacy| legacy.eq_ignore_ascii_case(key))
 }
+/// Safe world entity LOD distance multipliers (`0.25x..=2.0x`): values above `2.0x` push HD
+/// entity swaps beyond RAGE's fixed streaming bubble, causing parent SLOD bridges/roads to hide
+/// before HD meshes stream in.
+const LOD_SCALE_CHOICES: &[OptionChoice] = &[
+    opt("0.25", 0.25),
+    opt("0.5", 0.5),
+    opt("0.75", 0.75),
+    opt("1", 1.0),
+    opt("1.25", 1.25),
+    opt("1.5", 1.5),
+    opt("2", 2.0),
+];
 const DIST_SCALE_STD: &[OptionChoice] = &[
     opt("0.25", 0.25),
     opt("0.5", 0.5),
@@ -1025,10 +1037,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "lod_scale",
         "Object detail distance",
-        "Distance scale for world object level of detail.",
+        "Distance scale for world object level of detail (max 2.0x to keep HD meshes inside streaming bubble).",
         0x524,
         FieldKind::F32,
-        DIST_SCALE_STD,
+        LOD_SCALE_CHOICES,
         ApplyTiming::Now,
     ),
     // =========================================================================

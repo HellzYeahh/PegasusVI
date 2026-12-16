@@ -154,13 +154,14 @@ impl Host {
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`sending_ahead`]): not waited for, landed with the others.
     /// `textures` are the title textures it reads, so that a compute flight
-    /// writing one finishes first. The caller keeps the list, unreset,
-    /// until the submission whose number comes back has finished.
+    /// writing one finishes first. Returns `(submission_number, main_fence_value)`.
+    /// The caller keeps the list, unreset, until `submission_number` has finished,
+    /// and can pace future presents against `main_fence_value` on `fences[MAIN]`.
     pub(super) fn execute_own(
         &self,
         list: &HostList,
         textures: impl IntoIterator<Item = usize>,
-    ) -> u64 {
+    ) -> (u64, u64) {
         late_threads();
         let started = enter_submit_guard();
         let mut held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,7 +223,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(held);
-        number
+        (number, fence)
     }
 
     /// Before a submission counts as started, under the submission lock

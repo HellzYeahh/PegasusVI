@@ -400,7 +400,7 @@ fn texture(
         bottom: y0 + part_h,
         back: slices,
     };
-    let into = &own.list;
+    let into = own.d3d_list();
     let source = &tex.texture;
     // Where the list's last use left the texture in a layout a copy cannot
     // read, it goes to the copy source layout and back around the copy.
@@ -520,7 +520,7 @@ fn card_copy(
     // SAFETY: the list is open; both buffers are alive and the ranges are
     // inside them (checked above; the destination is the copy's own).
     unsafe {
-        own.list
+        own.d3d_list()
             .CopyBufferRegion(&dest_buf, dest_at, &fed.buffer, from, wanted)
     };
     Ok(spot)

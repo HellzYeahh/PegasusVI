@@ -323,3 +323,31 @@ fn coalesce_dedups_merges_same_sync_and_subsumes_full() {
     full_call.coalesce();
     assert_eq!(full_call.globals, vec![FULL]);
 }
+
+#[test]
+fn own_wait_copy_barriers_cover_all_stages_for_texture_and_buffer_copies() {
+    let ahead = OwnWait::AheadOfCopy.global_for(false);
+    assert_eq!(ahead.sync_before, sync::ALL);
+    assert_eq!(ahead.sync_after, sync::COPY);
+    assert_eq!(ahead.access_before, access::COMMON);
+    assert_eq!(ahead.access_after, access::COMMON);
+
+    let behind = OwnWait::BehindCopy.global_for(false);
+    assert_eq!(behind.sync_before, sync::COPY);
+    assert_eq!(behind.sync_after, sync::ALL);
+    assert_eq!(behind.access_before, access::COPY_SOURCE | access::COPY_DEST);
+    assert_eq!(behind.access_after, access::COMMON);
+
+    // Whole-buffer barriers span `[0, u64::MAX)` and sanitize cleanly for hardware compute lists.
+    let fake = crate::host::fake_resource::stand_in(0x4000);
+    let buf = super::BufferBarrier::whole(
+        &fake,
+        [sync::ALL, sync::COPY],
+        [access::COMMON, access::COMMON],
+        true,
+    );
+    assert_eq!(buf.sync_before & GRAPHICS_ONLY_SYNC, 0);
+    assert_eq!(buf.sync_after & GRAPHICS_ONLY_SYNC, 0);
+    assert_eq!(buf.offset, 0);
+    assert_eq!(buf.size, u64::MAX);
+}

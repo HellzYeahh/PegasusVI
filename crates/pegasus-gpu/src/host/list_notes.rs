@@ -81,7 +81,7 @@ impl HostList {
             return;
         }
         // SAFETY: the list is open and the heap is the list's.
-        unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        unsafe { self.d3d_list().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
 
     /// Diagnostics: tells the capture what the next command does and, with
@@ -211,7 +211,7 @@ impl HostList {
         {
             return;
         }
-        let list = &self.list;
+        let list = self.d3d_list();
         // SAFETY: the list is open and holds the event this ends.
         unsafe { list.EndEvent() };
     }

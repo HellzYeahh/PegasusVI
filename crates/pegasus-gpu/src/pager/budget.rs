@@ -27,6 +27,11 @@ const SMALL_CARD: u64 = 10 * GIB;
 /// Minimum installed system RAM required before scaling the virtual streaming pool upward.
 const MIN_UPLIFT_RAM: u64 = 24 * GIB;
 
+/// Minimum free Windows virtual commit headroom required at startup before uplifting RAGE's
+/// streaming pool above console defaults (`12 GiB`), preventing commit exhaustion on machines
+/// with small pagefiles or heavy background memory load.
+const MIN_UPLIFT_COMMIT_SPARE: u64 = 12 * GIB;
+
 /// Budgets are whole 64 KiB pages, as the title counts its use.
 const WHOLE_PAGES: u64 = !(PAGE as u64 - 1);
 
@@ -58,6 +63,7 @@ pub(super) struct BudgetInputs {
     pub(super) dedicated_vram: u64,
     pub(super) vram_budget: u64,
     pub(super) total_phys_ram: u64,
+    pub(super) commit_spare: Option<u64>,
     pub(super) arena_bytes: u64,
     pub(super) resident_requested: bool,
     pub(super) uplift_enabled: bool,
@@ -123,21 +129,26 @@ pub(super) fn plan_budget(in_: BudgetInputs) -> BudgetPlan {
         && in_.uplift_enabled
         && crate::resident::hardware_eligible(in_.dedicated_vram, eff_budget)
         && in_.total_phys_ram >= MIN_UPLIFT_RAM
+        && in_
+            .commit_spare
+            .is_none_or(|spare| spare >= MIN_UPLIFT_COMMIT_SPARE)
     {
-        // Reserve room for render targets, RT structures, compacted BLAS vault, shadows, and kept mips:
-        // scale virtual streaming pool to ~60% of the soft Resident VRAM ceiling (Budget - 2.5 GiB),
-        // bounded by physical DDR5 safety caps and the reserved streaming arena VA span.
+        // Reserve room for render targets, RT structures, compacted BLAS vault, shadows, kept mips,
+        // and Windows WDDM commit backing: scale virtual streaming pool to ~60% of the soft
+        // Resident VRAM ceiling (Budget - 2.5 GiB), bounded conservatively by host RAM tier
+        // (12 GiB on 32 GB RAM -> +50% over Series X while preserving >= 8 GiB commit headroom,
+        // 18 GiB on 64+ GB RAM) and the reserved streaming arena VA span.
         let soft = crate::resident::soft_ceiling(eff_budget);
         let vram_target = ((u128::from(soft) * 60) / 100) as u64;
         let ram_cap = if in_.total_phys_ram >= 48 * GIB {
-            20 * GIB
+            18 * GIB
         } else if in_.total_phys_ram >= 30 * GIB {
-            16 * GIB
-        } else {
             12 * GIB
+        } else {
+            10 * GIB
         };
         let target = vram_target
-            .clamp(12 * GIB, 20 * GIB)
+            .clamp(10 * GIB, 18 * GIB)
             .min(ram_cap)
             .min(arena_cap)
             & WHOLE_PAGES;
@@ -239,6 +250,7 @@ pub(super) fn apply_budget(arena_bytes: usize) {
         .or_else(|| host_ref.and_then(|h| h.video_memory_groups().map(|[local, _]| local[0])))
         .unwrap_or(0);
     let total_phys_ram = crate::host::total_physical_ram().unwrap_or(0);
+    let commit_spare = crate::host::commit_status().map(|c| c.spare);
     let addresses = title::get();
     let title_pool = title::read(addresses.byte_budget);
 
@@ -248,6 +260,7 @@ pub(super) fn apply_budget(arena_bytes: usize) {
         dedicated_vram,
         vram_budget,
         total_phys_ram,
+        commit_spare,
         arena_bytes: arena_bytes as u64,
         resident_requested: crate::resident::is_requested(),
         uplift_enabled: crate::perf_flags::opt_resident_uplift(),
@@ -260,6 +273,7 @@ pub(super) fn apply_budget(arena_bytes: usize) {
                 dedicated_mb = dedicated_vram >> 20,
                 vram_budget_mb = vram_budget >> 20,
                 phys_ram_mb = total_phys_ram >> 20,
+                commit_spare_mb = commit_spare.map_or(0, |s| s >> 20),
                 resident_requested = inputs.resident_requested,
                 "streamed memory: keeping title pool budget"
             );
@@ -281,6 +295,7 @@ mod tests {
             dedicated_vram: vram_gib * GIB,
             vram_budget: vram_gib * GIB,
             total_phys_ram: ram_gib * GIB,
+            commit_spare: Some(24 * GIB),
             arena_bytes: 24 * GIB,
             resident_requested: resident,
             uplift_enabled: true,
@@ -320,37 +335,38 @@ mod tests {
             BudgetPlan::KeepTitle
         );
 
-        // 24 GiB VRAM + 32 GiB RAM + Resident ON -> uplifted above 8 GiB (approx 12.9 GiB).
+        // 24 GiB VRAM + 32 GiB RAM + Resident ON -> uplifted safely to 12 GiB (preserving commit).
         match plan_budget(base_inputs(24, 32, true)) {
             BudgetPlan::Scale { target, .. } => {
-                assert!(
-                    target >= 12 * GIB && target <= 16 * GIB,
-                    "got {}",
-                    target >> 20
-                );
+                assert_eq!(target, 12 * GIB);
             }
-            other => panic!("expected uplift on 24 GiB card, got {other:?}"),
+            other => panic!("expected 12 GiB uplift on 24 GiB card / 32 GiB RAM, got {other:?}"),
         }
 
-        // 32 GiB VRAM + 32 GiB RAM + Resident ON -> capped safely at 16 GiB by 32 GiB DDR5 guard.
+        // 32 GiB VRAM + 32 GiB RAM + Resident ON -> capped safely at 12 GiB by 32 GiB DDR5/commit guard.
         match plan_budget(base_inputs(32, 32, true)) {
             BudgetPlan::Scale { target, .. } => {
-                assert_eq!(target, 16 * GIB);
+                assert_eq!(target, 12 * GIB);
             }
-            other => panic!("expected 16 GiB uplift on 32 GiB VRAM / 32 GiB RAM, got {other:?}"),
+            other => panic!("expected 12 GiB uplift on 32 GiB VRAM / 32 GiB RAM, got {other:?}"),
         }
 
-        // 32 GiB VRAM + 64 GiB RAM + Resident ON -> scales further (up to ~17.7 GiB, < 20 GiB).
+        // 32 GiB VRAM + 64 GiB RAM + Resident ON -> scales further (~17.7 GiB, <= 18 GiB).
         match plan_budget(base_inputs(32, 64, true)) {
             BudgetPlan::Scale { target, .. } => {
                 assert!(
-                    target > 16 * GIB && target <= 20 * GIB,
+                    target > 16 * GIB && target <= 18 * GIB,
                     "got {}",
                     target >> 20
                 );
             }
             other => panic!("expected >16 GiB uplift on 32 GiB VRAM / 64 GiB RAM, got {other:?}"),
         }
+
+        // Low Windows virtual commit spare (< 12 GiB) refuses Resident uplift cleanly.
+        let mut tight_commit = base_inputs(32, 32, true);
+        tight_commit.commit_spare = Some(8 * GIB);
+        assert_eq!(plan_budget(tight_commit), BudgetPlan::KeepTitle);
 
         // Opt-out PEGASUS_RESIDENT_UPLIFT=0 disables uplift cleanly.
         let mut opt_out = base_inputs(32, 32, true);

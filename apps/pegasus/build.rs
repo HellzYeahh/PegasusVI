@@ -55,6 +55,7 @@ const VARIANT_SUBDIRS: [&str; 12] = [
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PEGASUS_ICON_PATH");
+    watch_git_head();
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo provides OUT_DIR"));
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
@@ -68,6 +69,60 @@ fn main() {
     }
 
     build_shader_replacements();
+}
+
+fn watch_git_head() {
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("cargo provides CARGO_MANIFEST_DIR"),
+    );
+    let Some(ws_root) = manifest_dir.ancestors().nth(2) else {
+        return;
+    };
+    let dot_git = ws_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        std::path::absolute(&dot_git).unwrap_or(dot_git)
+    } else if dot_git.is_file() {
+        let Ok(text) = fs::read_to_string(&dot_git) else {
+            return;
+        };
+        let Some(rel) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
+            return;
+        };
+        let target = Path::new(rel);
+        let resolved = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            ws_root.join(target)
+        };
+        std::path::absolute(&resolved).unwrap_or(resolved)
+    } else {
+        return;
+    };
+    let head = git_dir.join("HEAD");
+    if head.is_file() {
+        println!("cargo:rerun-if-changed={}", head.display());
+        if let Ok(head_text) = fs::read_to_string(&head)
+            && let Some(rel) = head_text.trim().strip_prefix("ref:")
+        {
+            let mut ref_path = git_dir.clone();
+            for part in rel.trim().split('/') {
+                if !part.is_empty() {
+                    ref_path.push(part);
+                }
+            }
+            if ref_path.is_file() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            } else if let Some(parent) = ref_path.parent()
+                && parent.is_dir()
+            {
+                println!("cargo:rerun-if-changed={}", parent.display());
+            }
+        }
+    }
+    let packed = git_dir.join("packed-refs");
+    if packed.is_file() {
+        println!("cargo:rerun-if-changed={}", packed.display());
+    }
 }
 
 fn locate_icon_asset() -> Option<PathBuf> {
@@ -156,8 +211,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,6,2,0
-PRODUCTVERSION 2,6,2,0
+FILEVERSION 2,6,3,0
+PRODUCTVERSION 2,6,3,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -169,12 +224,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v2.6.2"
-            VALUE "FileVersion", "2.6.2.0"
+            VALUE "FileDescription", "PegasusVI v2.6.3"
+            VALUE "FileVersion", "2.6.3.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.6.2.0"
+            VALUE "ProductVersion", "2.6.3.0"
         END
     END
     BLOCK "VarFileInfo"

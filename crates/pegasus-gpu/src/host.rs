@@ -57,7 +57,10 @@ mod clock;
 pub(crate) use clock::{long_ago, moment, next_unique_id, note_used, now_ms, tick};
 
 mod ram;
-pub(crate) use ram::{available_physical_ram, host_memory_ok, ram_idle_ms, total_physical_ram};
+pub(crate) use ram::{
+    CommitStatus, available_physical_ram, commit_status, host_memory_ok, ram_idle_ms,
+    total_physical_ram,
+};
 
 mod card_clock;
 use card_clock::{
@@ -166,7 +169,8 @@ mod presenting;
 use presenting::Presenter;
 mod swap_chain_settings;
 use swap_chain_settings::{
-    BUFFERS, OVERSIZED_SWAPCHAIN, PRESENT_SIZE, SHOWN_IN, TEARING, swap_chain_flags,
+    BUFFERS, MAX_SWAPCHAIN_LATENCY, OVERSIZED_SWAPCHAIN, PRESENT_SIZE, SHOWN_IN, TEARING,
+    WAITABLE_SWAPCHAIN, swap_chain_flags, swap_chain_flags_for,
 };
 pub(crate) use swap_chain_settings::{present_flags, present_size, swap_format};
 mod texture_writes;
@@ -198,7 +202,7 @@ use steps::Step;
 use steps::Deferred;
 mod crossing;
 #[cfg(test)]
-mod fake_resource;
+pub(crate) mod fake_resource;
 #[cfg(test)]
 mod list_pins;
 #[cfg(test)]

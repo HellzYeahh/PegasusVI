@@ -73,6 +73,12 @@ views! {
     /// its own heap ([`Shadow::on_element`]).
     has_grids(c) -> bool => c.grid.is_some();
 
+    /// Another distinct `ID3D12Resource` can alias this copy's underlying heap
+    /// memory (either another placed buffer in `crate::poolheap` or an offset
+    /// grid buffer from [`Shadow::on_element`]). Scoped single-resource barriers
+    /// cannot synchronize accesses made through aliased resources.
+    may_alias(c) -> bool => c.pool_placed || c.grid.is_some();
+
     /// Shaders see this copy in the card's memory while the CPU fills a
     /// twin in the PC's memory.
     carded(c) -> bool => c.card.is_some();

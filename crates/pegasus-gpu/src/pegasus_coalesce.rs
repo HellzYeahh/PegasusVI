@@ -59,7 +59,45 @@ use crate::barriers::{self, BufferBarrier, GlobalBarrier, TextureBarrier};
 
 /// Maximum combined replayed commands folded onto a single merged host command list.
 /// Keeps `pegasus-submit` replay latency bounded while collapsing consecutive tiny lists.
-pub(crate) const MAX_MERGED_CMDS: usize = 2048;
+pub(crate) const MAX_MERGED_CMDS: usize = 1024;
+
+/// Maximum consecutive micro-stream title lists merged onto a single host command list
+/// (including the opening stream). Prevents 20+ list replay bursts from delaying GPU kick-off.
+pub(crate) const MAX_MERGED_STREAMS: usize = 8;
+
+/// Maximum host command lists submitted per incremental `ExecuteCommandLists` chunk on
+/// `pegasus-submit`. Lets the GPU start executing early lists while later `DeferredClose`
+/// micro-streams finish replaying on `pegasus-submit`.
+pub(crate) const MAX_EXEC_CHUNK_LISTS: usize = 8;
+
+/// Returns whether a following micro-stream of `incoming_cmds` commands can merge onto
+/// the active open host list carrying `current_cmds` across `current_streams` streams.
+#[inline]
+pub(crate) const fn can_merge_stream(
+    current_cmds: usize,
+    incoming_cmds: usize,
+    current_streams: usize,
+) -> bool {
+    current_streams < MAX_MERGED_STREAMS
+        && current_cmds.saturating_add(incoming_cmds) <= MAX_MERGED_CMDS
+}
+
+/// Splits a `MainExec` list range into ordered, non-overlapping sub-ranges of at most
+/// `max_chunk` lists so `pegasus-submit` feeds steady GPU work instead of lump bursts.
+pub(crate) fn exec_chunks(
+    range: std::ops::Range<usize>,
+    max_chunk: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let step = max_chunk.max(1);
+    let mut out = Vec::with_capacity(range.len().div_ceil(step));
+    let mut cur = range.start;
+    while cur < range.end {
+        let end = cur.saturating_add(step).min(range.end);
+        out.push(cur..end);
+        cur = end;
+    }
+    out
+}
 
 /// Root-argument address kind mirrored from `draw::sent::Arg`.
 pub(crate) const ROOT_ARG_SRV: u8 = 0;
@@ -1645,6 +1683,7 @@ unsafe impl Send for ReplaySegment {}
 /// `pegasus-submit` for async late graphics submissions.
 pub(crate) struct DeferredClose {
     list: *const crate::host::HostList,
+    list_index: usize,
     native_prefix: bool,
     segments: Vec<ReplaySegment>,
     tail_barriers: BarrierBatch,
@@ -1658,17 +1697,25 @@ impl DeferredClose {
     #[inline]
     pub(crate) fn new(
         list: &crate::host::HostList,
+        list_index: usize,
         native_prefix: bool,
         segments: Vec<ReplaySegment>,
         tail_barriers: BarrierBatch,
     ) -> Self {
         Self {
             list: std::ptr::from_ref(list),
+            list_index,
             native_prefix,
             segments,
             tail_barriers,
             finished: false,
         }
+    }
+
+    /// Shifts this close job's position in `Bundle::lists` after prepending `front` layer lists.
+    #[inline]
+    pub(crate) fn shift_index(&mut self, front: usize) {
+        self.list_index += front;
     }
 
     #[inline]
@@ -1742,6 +1789,26 @@ impl DeferredClose {
     pub(crate) fn finish_all(items: Vec<Self>) {
         for item in items {
             item.finish();
+        }
+    }
+
+    /// Finalizes every sorted deferred close starting at `*cursor` whose `list_index < end_exclusive`,
+    /// advancing `*cursor` past the finished prefix so each incremental `ExecuteCommandLists` chunk
+    /// only closes the command lists it is about to submit.
+    #[inline]
+    pub(crate) fn finish_before(items: &mut [Self], cursor: &mut usize, end_exclusive: usize) {
+        while *cursor < items.len() && items[*cursor].list_index < end_exclusive {
+            items[*cursor].finish_in_place();
+            *cursor += 1;
+        }
+    }
+
+    /// Finalizes any remaining deferred closes from `*cursor` to the end of `items`.
+    #[inline]
+    pub(crate) fn finish_remaining(items: &mut [Self], cursor: &mut usize) {
+        while *cursor < items.len() {
+            items[*cursor].finish_in_place();
+            *cursor += 1;
         }
     }
 }
@@ -2058,5 +2125,38 @@ mod tests {
         c2.fold_into_segments(&mut accum, &mut segments);
         assert_eq!(segments.len(), 1);
         assert_eq!(accum.textures.len(), 2);
+    }
+
+    #[test]
+    fn can_merge_stream_enforces_command_and_stream_count_caps() {
+        assert_eq!(MAX_MERGED_CMDS, 1024);
+        assert_eq!(MAX_MERGED_STREAMS, 8);
+        assert_eq!(MAX_EXEC_CHUNK_LISTS, 8);
+
+        // Under both caps: merges cleanly.
+        assert!(can_merge_stream(512, 512, 1));
+        assert!(can_merge_stream(0, 1024, 7));
+
+        // Exceeding MAX_MERGED_CMDS splits cleanly.
+        assert!(!can_merge_stream(1000, 25, 1));
+        assert!(!can_merge_stream(usize::MAX, 1, 1));
+
+        // Reaching MAX_MERGED_STREAMS splits cleanly even with tiny streams.
+        assert!(!can_merge_stream(10, 10, MAX_MERGED_STREAMS));
+        assert!(!can_merge_stream(0, 1, MAX_MERGED_STREAMS + 2));
+    }
+
+    #[test]
+    fn exec_chunks_bounds_execute_batches_and_covers_full_range() {
+        assert!(exec_chunks(5..5, MAX_EXEC_CHUNK_LISTS).is_empty());
+        assert_eq!(exec_chunks(2..7, MAX_EXEC_CHUNK_LISTS), vec![2..7]);
+        assert_eq!(exec_chunks(0..8, MAX_EXEC_CHUNK_LISTS), vec![0..8]);
+        assert_eq!(
+            exec_chunks(0..21, MAX_EXEC_CHUNK_LISTS),
+            vec![0..8, 8..16, 16..21]
+        );
+        assert_eq!(exec_chunks(3..12, 4), vec![3..7, 7..11, 11..12]);
+        // Zero chunk size clamps to 1 rather than looping infinitely.
+        assert_eq!(exec_chunks(4..7, 0), vec![4..5, 5..6, 6..7]);
     }
 }

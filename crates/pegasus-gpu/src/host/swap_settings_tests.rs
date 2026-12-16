@@ -41,28 +41,52 @@ fn swap_format_per_format_number() {
 }
 
 #[test]
-fn chain_and_present_flags_follow_tearing() {
-    // The only test that writes the switch; it is put back as it was.
-    let before = TEARING.load(Ordering::Relaxed);
-    for tearing in [false, true, false] {
+fn chain_and_present_flags_follow_tearing_and_waitable() {
+    // The only test that writes the switches; both are restored before exit.
+    let before_tearing = TEARING.load(Ordering::Relaxed);
+    let before_waitable = WAITABLE_SWAPCHAIN.load(Ordering::Relaxed);
+
+    assert_eq!(swap_chain_flags_for(false, false).0, 0);
+    assert_eq!(
+        swap_chain_flags_for(false, true),
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    );
+    assert_eq!(swap_chain_flags_for(false, true).0, 0x40);
+    assert_eq!(
+        swap_chain_flags_for(true, false),
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    );
+    assert_eq!(swap_chain_flags_for(true, false).0, 0x800);
+    assert_eq!(swap_chain_flags_for(true, true).0, 0x840);
+
+    for (tearing, waitable, expected_chain, expected_present) in [
+        (false, false, 0x0, 0x0),
+        (false, true, 0x40, 0x0),
+        (true, false, 0x800, 0x200),
+        (true, true, 0x840, 0x200),
+        (false, false, 0x0, 0x0),
+    ] {
         TEARING.store(tearing, Ordering::Relaxed);
+        WAITABLE_SWAPCHAIN.store(waitable, Ordering::Relaxed);
         let (chain, present) = (swap_chain_flags(), present_flags());
-        if tearing {
-            assert_eq!(chain, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-            assert_eq!(chain.0, 0x800);
-            assert_eq!(present, DXGI_PRESENT_ALLOW_TEARING);
-            assert_eq!(present.0, 0x200);
-        } else {
-            assert_eq!(chain.0, 0);
-            assert_eq!(present.0, 0);
-        }
+        assert_eq!(
+            chain.0, expected_chain,
+            "tearing={tearing}, waitable={waitable}"
+        );
+        assert_eq!(
+            present.0, expected_present,
+            "tearing={tearing}, waitable={waitable}"
+        );
     }
-    TEARING.store(before, Ordering::Relaxed);
+    TEARING.store(before_tearing, Ordering::Relaxed);
+    WAITABLE_SWAPCHAIN.store(before_waitable, Ordering::Relaxed);
 }
 
 #[test]
-fn two_buffers() {
-    assert_eq!(BUFFERS, 2);
+fn three_buffers_and_bounded_latency() {
+    assert_eq!(BUFFERS, 3);
+    assert_eq!(MAX_SWAPCHAIN_LATENCY, 2);
+    assert!(MAX_SWAPCHAIN_LATENCY < BUFFERS);
 }
 
 #[test]

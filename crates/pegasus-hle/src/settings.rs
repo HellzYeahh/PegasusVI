@@ -392,6 +392,21 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
     {
         return choices.iter().position(|c| c.text == "low").map(Some);
     }
+    if spec.key == "lod_scale"
+        && let Ok(val) = trimmed.parse::<f64>()
+        && val.is_finite()
+        && val > 2.0
+    {
+        tracing::info!(
+            requested = val,
+            clamped = 2.0,
+            "settings: clamping lod_scale > 2.0 to 2.0 to prevent out-of-bubble LOD/bridge pop-in"
+        );
+        return choices
+            .iter()
+            .position(|c| (c.value - 2.0).abs() < 1e-4)
+            .map(Some);
+    }
     if spec.key == "sharpen_intensity"
         && let Ok(val) = trimmed.parse::<f64>()
         && (0.0..=2.0).contains(&val)
@@ -2258,5 +2273,30 @@ mod tests {
         // SAFETY: `target_bits` is a local 4-byte-aligned `u32`.
         unsafe { super::write_sharpen_mirror(addr, 0.7) };
         assert!((f32::from_bits(target_bits) - 0.7f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lod_scale_caps_unsafe_legacy_values_above_2x_cleanly() {
+        let spec = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "lod_scale")
+            .expect("lod_scale");
+        assert!(
+            spec.choices.iter().all(|c| c.value <= 2.0),
+            "lod_scale choices must stay <= 2.0x to avoid out-of-bubble bridge pop-in"
+        );
+        // Legacy `lod_scale = 4` (or `3.5`) from older settings.ini clamps cleanly to `2` (`2.0`).
+        for raw in ["4", "4.0", "3.5"] {
+            let pick = parse_setting_value(spec, raw)
+                .flatten()
+                .unwrap_or_else(|| panic!("expected clamped choice for {raw}"));
+            assert_eq!(spec.choices[pick].text, "2", "raw={raw}");
+            assert!((spec.choices[pick].value - 2.0).abs() < 1e-6);
+        }
+        for (raw, expected) in [("0.5", 0.5), ("1", 1.0), ("1.25", 1.25), ("2", 2.0)] {
+            let pick = parse_setting_value(spec, raw).flatten().unwrap();
+            assert!((spec.choices[pick].value - expected).abs() < 1e-6, "{raw}");
+        }
+        assert_eq!(parse_setting_value(spec, "default"), Some(None));
     }
 }

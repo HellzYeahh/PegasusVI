@@ -231,7 +231,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[Read]) -> usize {
             unsafe {
                 reader
                     .own
-                    .list
+                    .d3d_list()
                     .CopyBufferRegion(landing, filled, ring, from, len)
             };
             offsets.push(filled);

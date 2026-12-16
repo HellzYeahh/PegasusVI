@@ -30,16 +30,15 @@ use crate::{hostmem::HostPool, shadow::Shadow};
 /// The device-local buffer of a list's constants copied on the card.
 const CARD_CONSTANTS_BYTES: u64 = 1 << 20;
 
-/// A scoped UAV barrier borrowing `resource` without incrementing its COM refcount
-/// (matching `crate::host::transition`). Caller must keep `resource` alive through the call.
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    // SAFETY: borrowed COM pointer stored in `ManuallyDrop`; never released by the barrier.
-    let target: std::mem::ManuallyDrop<Option<ID3D12Resource>> =
-        unsafe { std::mem::transmute_copy(resource) };
+/// A barrier that orders every unordered-access write before what follows
+/// (`pResource = None`), covering placed-resource aliases in `poolheap` and `Shadow::grid`.
+fn all_writes_first() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: target }),
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
         },
         ..Default::default()
     }
@@ -124,20 +123,9 @@ impl HostList {
                 // upload heap, common, promoted to copy destinations), which
                 // then go to the read state for the list's draws.
                 let mut targets: Vec<&ID3D12Resource> = Vec::new();
-                let mut src_seen: Vec<*mut std::ffi::c_void> = Vec::new();
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-                for (_, _, copy, _, _) in &on_card {
-                    let raw = copy.buffer.as_raw();
-                    if !src_seen.contains(&raw) {
-                        src_seen.push(raw);
-                        uav_barriers.push(uav_barrier_for(&copy.buffer));
-                    }
-                }
                 // SAFETY: the side list is open; chunks and copies are live.
                 unsafe {
-                    if !uav_barriers.is_empty() {
-                        side.ResourceBarrier(&uav_barriers);
-                    }
+                    side.ResourceBarrier(&[all_writes_first()]);
                     for (chunk, into, copy, from, bytes) in &on_card {
                         side.CopyBufferRegion(chunk, *into, &copy.buffer, *from, *bytes);
                         let raw = chunk.as_raw();
@@ -205,15 +193,20 @@ impl HostList {
         address: u64,
         bytes: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        let host = host()?;
         let source_at = copy.offset_in(address)?;
         if bytes == 0 || copy.left(address) < bytes {
             return None;
         }
         let taken = bytes.next_multiple_of(256);
+        // Materialize any buffered Coalesce 2.0 micro-stream BEFORE locking `card_constants`
+        // and recording direct barriers/copies so stream-merged lists never drop or reorder
+        // CBV copies ahead of earlier dispatches in the same list.
+        self.materialize_stream();
+        self.mark_non_pure_barrier();
         // Held to the end: the buffer's state and use go with the commands.
         let mut slot = locked(&self.card_constants);
         if slot.is_none() {
+            let host = host()?;
             let made = host.uav_buffer(HostPool::Bind, CARD_CONSTANTS_BYTES)?;
             name(&made, || "list constants on the card".into());
             *slot = Some((made, 0, false));
@@ -232,7 +225,7 @@ impl HostList {
         if !self.is_compute_type() {
             read_as |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         }
-        let list = &self.list;
+        let list = self.d3d_list();
         // SAFETY: the list is open; both buffers are alive and the ranges
         // lie in them (checked above).
         unsafe {
@@ -243,8 +236,9 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
-            // Behind what this list's shaders wrote to this exact host copy.
-            list.ResourceBarrier(&[uav_barrier_for(&copy.buffer)]);
+            // Behind what this list's shaders wrote to the host copy (global UAV barrier
+            // also covers placed-resource aliases in `poolheap` and `Shadow::grid`).
+            list.ResourceBarrier(&[all_writes_first()]);
             list.CopyBufferRegion(buffer, offset, &copy.buffer, source_at, bytes);
             list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, read_as)]);
         }

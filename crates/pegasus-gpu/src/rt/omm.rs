@@ -28,7 +28,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -71,6 +71,30 @@ const MAX_OMM_TRIS_PER_GEOM: u32 = 262_144;
 /// Minimum triangles in a geometry before allocating an OMM array (tiny 1–3 tri quads still run
 /// lightweight Tier-0 `FORCE_OPAQUE` classification when eligible, or OMM if >= 4 tris).
 const MIN_OMM_TRIS_PER_GEOM: u32 = 4;
+
+/// Maximum new GPU OMM bakes permitted across an entire rendered frame (all `built()` and
+/// `rehydrated()` calls combined) so city driving never slams `>4 ms` of inline RT rebuilds onto
+/// one frame.
+pub(super) const MAX_OMM_BAKES_PER_FRAME: u32 = 4;
+/// Maximum newly baked OMM triangles per frame (the first bake of a frame is always allowed even
+/// if a single tree exceeds this threshold, preventing starvation while capping batch spikes).
+pub(super) const MAX_OMM_BAKE_TRIS_PER_FRAME: u32 = 16_384;
+/// Maximum deferred static `0x14` BLAS OMM upgrades per frame across all `built()` calls.
+pub(super) const MAX_STATIC_UPGRADES_PER_FRAME: u32 = 2;
+/// Maximum dynamic `0x2b` wind-foliage BLAS OMM upgrades per frame across all `built()` calls.
+pub(super) const MAX_DYNAMIC_UPGRADES_PER_FRAME: u32 = 2;
+/// Minimum `0x2b` refits a dynamic BLAS must survive before qualifying for a new GPU OMM bake,
+/// filtering out transient/churning LOD meshes while reusing existing cache hits immediately.
+pub(super) const DYNAMIC_MATURITY_REFITS: u32 = 8;
+/// Frames an evicted `OmmCacheKey` remains on cooldown before a new GPU OMM bake is permitted,
+/// eliminating evict-and-immediately-rebuild thrashing loops.
+const EVICTION_COOLDOWN_FRAMES: u64 = 300;
+/// Hysteresis low-water percentage (85%) evicted down to when VRAM cap is exceeded.
+const EVICTION_LOW_WATER_PCT: u64 = 85;
+/// Maximum 0-VRAM `DECISION_PLAIN` / `DECISION_FORCE_OPAQUE` negative/positive cache entries.
+const MAX_DECISION_CACHE_ENTRIES: usize = 32_768;
+/// Maximum eviction cooldown entries tracked before pruning expired entries.
+const MAX_COOLDOWN_ENTRIES: usize = 16_384;
 
 // =================================================================================================
 // 1. Telemetry Counters
@@ -165,6 +189,9 @@ pub(super) fn note_reused_refit(count: u64) {
 pub(crate) struct OmmPolicy {
     /// True when hardware `OPACITY_MICROMAP_ARRAY` + `OMM_TRIANGLES` baking is enabled.
     pub(crate) omm_enabled: bool,
+    /// True when new GPU OMM array bakes are allowed (paused cleanly under `SoftCapped`+ VRAM or
+    /// Windows commit pressure so existing OMMs stay resident without eviction thrash).
+    pub(crate) allow_new_omm_bakes: bool,
     /// True when Tier-0 `FORCE_OPAQUE` classification & promotion is enabled (DXR 1.1+!).
     pub(crate) force_opaque_enabled: bool,
     /// Subdivision level (`2` = 16, `3` = 64, `4` = 256 micro-tris/triangle).
@@ -173,7 +200,8 @@ pub(crate) struct OmmPolicy {
     pub(crate) budget_bytes: u64,
 }
 
-/// Pure multi-hardware OMM policy calculation (unit-tested across all GPU tiers).
+/// Pure multi-hardware OMM policy calculation (unit-tested across all GPU tiers and VRAM/commit
+/// pressure states).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn omm_policy_for(
     rt_tier: u64,
@@ -201,29 +229,37 @@ pub(crate) fn omm_policy_for(
     if !hw_omm_capable || !omm_toggle {
         return OmmPolicy {
             omm_enabled: false,
+            allow_new_omm_bakes: false,
             force_opaque_enabled,
             subdiv_level: subdiv_override.unwrap_or(2).clamp(2, 4),
             budget_bytes: 0,
         };
     }
 
+    // Scale OMM budget across GPU tiers instead of a single fixed 256 MiB cap so 24-32 GB cards
+    // avoid long-session LRU thrashing while 8-16 GB cards stay compact.
     let (base_budget_mb, default_subdiv) = if low_vram_active || dedicated_vram < 10 * GIB {
         (0u64, 2u32)
-    } else if dedicated_vram >= 20 * GIB {
-        (256u64, 3u32)
+    } else if dedicated_vram < 14 * GIB {
+        (96u64, 2u32)
+    } else if dedicated_vram < 20 * GIB {
+        (160u64, 2u32)
+    } else if dedicated_vram < 28 * GIB {
+        (384u64, 3u32)
     } else {
-        (64u64, 2u32)
+        (512u64, 3u32)
     };
 
     let raw_budget_mb = budget_mb_override.unwrap_or(base_budget_mb);
-    let scaled_budget_bytes = match pressure {
-        Pressure::Normal => raw_budget_mb * MIB,
-        Pressure::SoftCapped => (raw_budget_mb / 2) * MIB,
-        Pressure::PriorityDowngrade | Pressure::EmergencyEvict => 0,
+    let (scaled_budget_bytes, allow_new_omm_bakes) = match pressure {
+        Pressure::Normal => (raw_budget_mb * MIB, raw_budget_mb > 0),
+        Pressure::SoftCapped => ((raw_budget_mb / 2) * MIB, false),
+        Pressure::PriorityDowngrade | Pressure::EmergencyEvict => (0, false),
     };
 
     OmmPolicy {
         omm_enabled: scaled_budget_bytes > 0,
+        allow_new_omm_bakes,
         force_opaque_enabled,
         subdiv_level: subdiv_override.unwrap_or(default_subdiv).clamp(2, 4),
         budget_bytes: scaled_budget_bytes,
@@ -482,6 +518,8 @@ pub(crate) struct ObservedBlasMeta {
     pub(crate) static_upgrade_queued: bool,
     pub(crate) dynamic_upgrade_tried: bool,
     pub(crate) skips_counted: bool,
+    /// Number of `0x2b` refits observed on this BLAS (lock-free atomic under read lock).
+    pub(crate) refit_count: Arc<AtomicU32>,
 }
 
 /// Geometry count + non-opaque bitmask registered for each live BLAS so the TLAS observer knows
@@ -517,8 +555,20 @@ fn eligible_material_sig(geoms: &[HitGeomMeta], non_opaque_mask: u64) -> u64 {
     sig
 }
 
-/// True if dynamic BLAS `blas_name` now has TLAS-observed eligible non-opaque material metadata
-/// and has not yet attempted its one-time OMM upgrade.
+/// Increments the refit maturity counter for dynamic BLAS `blas_name` under the read lock only
+/// (zero write-lock contention on hot `0x2b` refits).
+pub(super) fn note_dynamic_refit(blas_name: u64) -> u32 {
+    let guard = BLAS_OBSERVED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(obs) = guard.as_ref().and_then(|m| m.get(&blas_name)) else {
+        return 0;
+    };
+    obs.refit_count
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+}
+
+/// True if dynamic BLAS `blas_name` has survived [`DYNAMIC_MATURITY_REFITS`], has TLAS-observed
+/// eligible non-opaque material metadata, and has not yet attempted its one-time OMM upgrade.
 pub(super) fn has_pending_dynamic_upgrade(blas_name: u64) -> bool {
     let guard = BLAS_OBSERVED.read().unwrap_or_else(|e| e.into_inner());
     let Some(obs) = guard.as_ref().and_then(|m| m.get(&blas_name)) else {
@@ -527,10 +577,142 @@ pub(super) fn has_pending_dynamic_upgrade(blas_name: u64) -> bool {
     !obs.dynamic_upgrade_tried
         && !obs.multi_material
         && !obs.needs_plain_revert
+        && obs.refit_count.load(Ordering::Relaxed) >= DYNAMIC_MATURITY_REFITS
         && obs
             .geoms
             .iter()
             .any(|m| matches!(check_eligibility(m, false), Eligibility::Eligible { .. }))
+}
+
+/// Global per-frame OMM bake & upgrade rate limiter (amortizes work across frames so driving
+/// never piles `>4 ms` of inline RT builds onto a single frame).
+#[derive(Debug, Default)]
+pub(super) struct FrameOmmBudget {
+    frame: u64,
+    bakes: u32,
+    bake_tris: u32,
+    static_upgrades: u32,
+    dynamic_upgrades: u32,
+}
+
+impl FrameOmmBudget {
+    fn sync_frame(&mut self, frame: u64) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.bakes = 0;
+            self.bake_tris = 0;
+            self.static_upgrades = 0;
+            self.dynamic_upgrades = 0;
+        }
+    }
+
+    pub(super) fn has_bake_room(&mut self, frame: u64) -> bool {
+        self.sync_frame(frame);
+        self.bakes < MAX_OMM_BAKES_PER_FRAME
+            && (self.bakes == 0 || self.bake_tris < MAX_OMM_BAKE_TRIS_PER_FRAME)
+    }
+
+    pub(super) fn try_take_bake(&mut self, frame: u64, tri_count: u32) -> bool {
+        self.sync_frame(frame);
+        if self.bakes >= MAX_OMM_BAKES_PER_FRAME {
+            return false;
+        }
+        if self.bakes > 0 && self.bake_tris.saturating_add(tri_count) > MAX_OMM_BAKE_TRIS_PER_FRAME
+        {
+            return false;
+        }
+        self.bakes += 1;
+        self.bake_tris = self.bake_tris.saturating_add(tri_count);
+        true
+    }
+
+    pub(super) fn remaining_static_upgrades(&mut self, frame: u64) -> usize {
+        self.sync_frame(frame);
+        MAX_STATIC_UPGRADES_PER_FRAME.saturating_sub(self.static_upgrades) as usize
+    }
+
+    pub(super) fn consume_static_upgrade(&mut self, frame: u64) {
+        self.sync_frame(frame);
+        self.static_upgrades = self.static_upgrades.saturating_add(1);
+    }
+
+    pub(super) fn can_take_dynamic_upgrade(&mut self, frame: u64) -> bool {
+        self.sync_frame(frame);
+        self.dynamic_upgrades < MAX_DYNAMIC_UPGRADES_PER_FRAME
+    }
+
+    pub(super) fn consume_dynamic_upgrade(&mut self, frame: u64) {
+        self.sync_frame(frame);
+        self.dynamic_upgrades = self.dynamic_upgrades.saturating_add(1);
+    }
+}
+
+static FRAME_OMM_BUDGET: Mutex<FrameOmmBudget> = Mutex::new(FrameOmmBudget {
+    frame: u64::MAX,
+    bakes: 0,
+    bake_tris: 0,
+    static_upgrades: 0,
+    dynamic_upgrades: 0,
+});
+
+pub(super) fn has_frame_bake_room() -> bool {
+    let frame = crate::frame::frame_index();
+    FRAME_OMM_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_bake_room(frame)
+}
+
+fn try_take_frame_bake(tri_count: u32) -> bool {
+    let frame = crate::frame::frame_index();
+    FRAME_OMM_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_take_bake(frame, tri_count)
+}
+
+pub(super) fn remaining_static_upgrades_this_frame() -> usize {
+    let frame = crate::frame::frame_index();
+    FRAME_OMM_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remaining_static_upgrades(frame)
+}
+
+pub(super) fn consume_static_upgrade_this_frame() {
+    let frame = crate::frame::frame_index();
+    FRAME_OMM_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .consume_static_upgrade(frame);
+}
+
+pub(super) fn can_take_dynamic_upgrade_this_frame() -> bool {
+    let frame = crate::frame::frame_index();
+    FRAME_OMM_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .can_take_dynamic_upgrade(frame)
+}
+
+pub(super) fn consume_dynamic_upgrade_this_frame() {
+    let frame = crate::frame::frame_index();
+    FRAME_OMM_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .consume_dynamic_upgrade(frame);
+}
+
+/// Re-queues a static `0x14` BLAS upgrade at the back of `PENDING_STATIC_UPGRADE` when deferred by
+/// the per-frame bake budget so it upgrades smoothly on a subsequent frame.
+pub(super) fn requeue_static_upgrade(blas_name: u64) {
+    const MAX_UPGRADE_QUEUE: usize = 512;
+    let mut q = PENDING_STATIC_UPGRADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if q.len() < MAX_UPGRADE_QUEUE {
+        q.push_back(blas_name);
+    }
 }
 
 /// Marks dynamic BLAS `blas_name` as having attempted its one-time OMM upgrade (or leaves false
@@ -727,6 +909,7 @@ where
             static_upgrade_queued: false,
             dynamic_upgrade_tried: false,
             skips_counted: false,
+            refit_count: Arc::new(AtomicU32::new(0)),
         });
 
         let prev_multi = entry.multi_material;
@@ -957,6 +1140,7 @@ pub(super) const DECISION_PENDING_CLASSIFY: u8 = 4;
 
 /// One baked (or classified) geometry's OMM artifacts + zero-stall summary decision.
 pub(super) struct OmmEntry {
+    pub(super) cache_key: OmmCacheKey,
     /// Built `OPACITY_MICROMAP_ARRAY` living in a 256 B-aligned `SlabLease` (`None` if classify-only).
     pub(super) array_lease: Mutex<Option<Arc<SlabLease>>>,
     /// Persistent `i32` per-triangle `OpacityMicromapIndexBuffer` (permanently in `NON_PIXEL_SHADER_RESOURCE`).
@@ -1040,7 +1224,9 @@ impl OmmEntry {
         self.decision.store(next, Ordering::Release);
         *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Release GPU OMM memory immediately when promoted to Tier-0 FORCE_OPAQUE or downgraded.
+        // Release GPU OMM memory immediately when promoted to Tier-0 FORCE_OPAQUE or downgraded,
+        // move the 0-VRAM decision into `OMM_DECISION_CACHE` (never evicted by VRAM pressure),
+        // and remove this key from `OMM_CACHE` so its old byte weight is reclaimed immediately.
         if next == DECISION_FORCE_OPAQUE || next == DECISION_PLAIN {
             let freed = self.vram_bytes.swap(0, Ordering::AcqRel);
             if freed > 0 {
@@ -1048,6 +1234,7 @@ impl OmmEntry {
             }
             *self.array_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.index_buf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            record_zero_vram_decision(self.cache_key, next);
         }
         next
     }
@@ -1225,6 +1412,8 @@ pub(super) struct OmmCacheKey {
 struct LruOmmCache<T> {
     entries: HashMap<OmmCacheKey, (u64, u64, T)>,
     lru: BTreeMap<u64, OmmCacheKey>,
+    /// Evicted keys kept on cooldown for [`EVICTION_COOLDOWN_FRAMES`] to prevent evict-rebuild thrash.
+    cooldown: HashMap<OmmCacheKey, u64>,
     next_stamp: u64,
     bytes: u64,
 }
@@ -1234,6 +1423,7 @@ impl<T> LruOmmCache<T> {
         Self {
             entries: HashMap::new(),
             lru: BTreeMap::new(),
+            cooldown: HashMap::new(),
             next_stamp: 1,
             bytes: 0,
         }
@@ -1250,33 +1440,100 @@ impl<T> LruOmmCache<T> {
         self.entries.get(key).map(|(_, _, v)| v)
     }
 
-    fn insert(&mut self, key: OmmCacheKey, entry_bytes: u64, value: T, cap_bytes: u64) -> Vec<T> {
+    fn remove_key(&mut self, key: &OmmCacheKey) -> Option<T> {
+        let (old_stamp, old_bytes, old_val) = self.entries.remove(key)?;
+        self.lru.remove(&old_stamp);
+        self.bytes = self.bytes.saturating_sub(old_bytes);
+        Some(old_val)
+    }
+
+    /// Reconciles tracked `self.bytes` against each live entry's current VRAM footprint (for
+    /// example after async `poll_decision` freed an entry's OMM array).
+    fn reconcile_bytes(&mut self, mut live_bytes: impl FnMut(&T) -> u64) {
+        let mut total = 0u64;
+        for (_, tracked, val) in self.entries.values_mut() {
+            let now = live_bytes(val);
+            *tracked = now;
+            total = total.saturating_add(now);
+        }
+        self.bytes = total;
+    }
+
+    fn is_in_cooldown(&self, key: &OmmCacheKey, now_frame: u64) -> bool {
+        self.cooldown
+            .get(key)
+            .is_some_and(|&evicted_at| now_frame.saturating_sub(evicted_at) < EVICTION_COOLDOWN_FRAMES)
+    }
+
+    fn note_cooldown(&mut self, key: OmmCacheKey, now_frame: u64) {
+        if self.cooldown.len() >= MAX_COOLDOWN_ENTRIES && !self.cooldown.contains_key(&key) {
+            self.cooldown.retain(|_, &mut evicted_at| {
+                now_frame.saturating_sub(evicted_at) < EVICTION_COOLDOWN_FRAMES
+            });
+            if self.cooldown.len() >= MAX_COOLDOWN_ENTRIES {
+                self.cooldown.clear();
+            }
+        }
+        self.cooldown.insert(key, now_frame);
+    }
+
+    fn insert(
+        &mut self,
+        key: OmmCacheKey,
+        entry_bytes: u64,
+        value: T,
+        cap_bytes: u64,
+        now_frame: u64,
+    ) -> Vec<T> {
         let mut evicted = Vec::new();
         if let Some((old_stamp, old_bytes, old_val)) = self.entries.remove(&key) {
             self.lru.remove(&old_stamp);
             self.bytes = self.bytes.saturating_sub(old_bytes);
             evicted.push(old_val);
         }
+        self.cooldown.remove(&key);
         let stamp = self.next_stamp;
         self.next_stamp = self.next_stamp.wrapping_add(1);
         self.entries.insert(key, (stamp, entry_bytes, value));
         self.lru.insert(stamp, key);
         self.bytes = self.bytes.saturating_add(entry_bytes);
-        evicted.extend(self.evict_to(cap_bytes));
+        evicted.extend(self.evict_to(cap_bytes, now_frame));
         evicted
     }
 
-    fn evict_to(&mut self, cap_bytes: u64) -> Vec<T> {
+    /// Evicts oldest entries with 15% hysteresis (`EVICTION_LOW_WATER_PCT`) whenever `cap_bytes`
+    /// is exceeded, recording each evicted key in the cooldown map so churning geometries never
+    /// immediately re-bake in a loop.
+    fn evict_to(&mut self, cap_bytes: u64, now_frame: u64) -> Vec<T> {
         let mut evicted = Vec::new();
-        // Always bound raw metadata entries even for 0-byte ForceOpaque/Plain decisions.
         const MAX_CACHED_ENTRIES: usize = 16_384;
-        while self.bytes > cap_bytes || self.entries.len() > MAX_CACHED_ENTRIES {
+        let over_bytes = self.bytes > cap_bytes;
+        let over_count = self.entries.len() > MAX_CACHED_ENTRIES;
+        if !over_bytes && !over_count {
+            return evicted;
+        }
+        let target_bytes = if cap_bytes == 0 {
+            0
+        } else if over_bytes {
+            (cap_bytes.saturating_mul(EVICTION_LOW_WATER_PCT)) / 100
+        } else {
+            cap_bytes
+        };
+        let target_entries = if over_count {
+            (MAX_CACHED_ENTRIES * EVICTION_LOW_WATER_PCT as usize) / 100
+        } else {
+            MAX_CACHED_ENTRIES
+        };
+        while self.bytes > target_bytes || self.entries.len() > target_entries {
             let Some((&oldest_stamp, &oldest_key)) = self.lru.iter().next() else {
                 break;
             };
             self.lru.remove(&oldest_stamp);
             if let Some((_, b, val)) = self.entries.remove(&oldest_key) {
                 self.bytes = self.bytes.saturating_sub(b);
+                if cap_bytes > 0 {
+                    self.note_cooldown(oldest_key, now_frame);
+                }
                 evicted.push(val);
             }
         }
@@ -1284,7 +1541,119 @@ impl<T> LruOmmCache<T> {
     }
 }
 
+/// Bounded 0-VRAM cache storing finalized `DECISION_PLAIN` and `DECISION_FORCE_OPAQUE` outcomes
+/// so already-classified geometries are never evicted by VRAM pressure or re-baked in a loop.
+struct DecisionCache {
+    map: HashMap<OmmCacheKey, u8>,
+    order: VecDeque<OmmCacheKey>,
+}
+
+impl DecisionCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &OmmCacheKey) -> Option<u8> {
+        self.map.get(key).copied()
+    }
+
+    fn insert(&mut self, key: OmmCacheKey, decision: u8) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = decision;
+            return;
+        }
+        while self.map.len() >= MAX_DECISION_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key, decision);
+        self.order.push_back(key);
+    }
+}
+
 static OMM_CACHE: Mutex<Option<LruOmmCache<Arc<OmmEntry>>>> = Mutex::new(None);
+static OMM_DECISION_CACHE: Mutex<Option<DecisionCache>> = Mutex::new(None);
+
+/// Memoized `(tri_count, subdiv_level) -> (result_bytes, scratch_bytes)` table for DXR 1.2
+/// 1-entry `OC1_4_STATE` OMM array prebuilds, avoiding redundant synchronous driver queries.
+static OMM_PREBUILD_CACHE: Mutex<Option<HashMap<(u32, u32), (u64, u64)>>> = Mutex::new(None);
+
+fn lookup_or_query_omm_prebuild(
+    setup: &Setup,
+    tri_count: u32,
+    subdiv_level: u32,
+    histogram: &D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY,
+) -> (u64, u64) {
+    {
+        let guard = OMM_PREBUILD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.as_ref().and_then(|m| m.get(&(tri_count, subdiv_level))) {
+            return cached;
+        }
+    }
+    let array_desc = D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC {
+        NumOmmHistogramEntries: 1,
+        _pad0: 0,
+        pOmmHistogram: histogram,
+        InputBuffer: setup.empty.gpu,
+        PerOmmDescs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+            StartAddress: setup.empty.gpu,
+            StrideInBytes: size_of::<D3D12_RAYTRACING_OPACITY_MICROMAP_DESC>() as u64,
+        },
+    };
+    let omm_inputs = omm_array_inputs(
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+        &array_desc,
+    );
+    let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: `omm_inputs` & `array_desc` match Windows SDK 10.0.26100.0 ABI (verified on RTX 5090).
+    unsafe {
+        setup
+            .device
+            .GetRaytracingAccelerationStructurePrebuildInfo(&omm_inputs, &mut pre);
+    }
+    let sizes = (pre.ResultDataMaxSizeInBytes, pre.ScratchDataSizeInBytes);
+    if sizes.0 > 0 {
+        const MAX_PREBUILD_CACHE: usize = 4096;
+        let mut guard = OMM_PREBUILD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(|| HashMap::with_capacity(512));
+        if map.len() >= MAX_PREBUILD_CACHE && !map.contains_key(&(tri_count, subdiv_level)) {
+            map.clear();
+        }
+        map.insert((tri_count, subdiv_level), sizes);
+    }
+    sizes
+}
+
+fn decision_cache_get(key: &OmmCacheKey) -> Option<u8> {
+    let guard = OMM_DECISION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.get(key)
+}
+
+fn record_zero_vram_decision(key: OmmCacheKey, decision: u8) {
+    {
+        let mut guard = OMM_DECISION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(DecisionCache::new)
+            .insert(key, decision);
+    }
+    let dropped = {
+        let mut guard = OMM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().and_then(|c| c.remove_key(&key))
+    };
+    drop(dropped);
+}
+
+fn cache_in_cooldown(key: &OmmCacheKey, now_frame: u64) -> bool {
+    let guard = OMM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|c| c.is_in_cooldown(key, now_frame))
+}
 
 /// Looks up a cached `Arc<OmmEntry>` by `key` (touching LRU timestamp).
 pub(super) fn cache_get(key: &OmmCacheKey) -> Option<Arc<OmmEntry>> {
@@ -1292,13 +1661,18 @@ pub(super) fn cache_get(key: &OmmCacheKey) -> Option<Arc<OmmEntry>> {
     guard.as_mut()?.get_touch(key).cloned()
 }
 
-/// Inserts `entry` into the VRAM-budgeted LRU OMM cache, dropping evicted entries outside lock.
+/// Inserts `entry` into the VRAM-budgeted LRU OMM cache, reconciling live VRAM bytes before
+/// evicting and dropping evicted entries outside lock.
 pub(super) fn cache_put(key: OmmCacheKey, entry: Arc<OmmEntry>, budget_bytes: u64) {
     let entry_bytes = entry.vram_bytes.load(Ordering::Relaxed);
+    let now_frame = crate::frame::frame_index();
     let evicted = {
         let mut guard = OMM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let cache = guard.get_or_insert_with(LruOmmCache::new);
-        cache.insert(key, entry_bytes, entry, budget_bytes)
+        if cache.bytes.saturating_add(entry_bytes) > budget_bytes {
+            cache.reconcile_bytes(|e| e.vram_bytes.load(Ordering::Relaxed));
+        }
+        cache.insert(key, entry_bytes, entry, budget_bytes, now_frame)
     };
     if !evicted.is_empty() {
         OMM_EVICTIONS.fetch_add(evicted.len() as u64, Ordering::Relaxed);
@@ -1306,15 +1680,17 @@ pub(super) fn cache_put(key: OmmCacheKey, entry: Arc<OmmEntry>, budget_bytes: u6
     }
 }
 
-/// Trims cached OMM entries immediately on VRAM pressure transitions (`resident::apply_state`).
+/// Trims cached OMM entries immediately on VRAM/commit pressure transitions (`resident::apply_state`).
 pub(crate) fn trim_to_pressure() {
     let budget = active_policy().budget_bytes;
+    let now_frame = crate::frame::frame_index();
     let evicted = {
         let mut guard = OMM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cache) = guard.as_mut() else {
             return;
         };
-        cache.evict_to(budget)
+        cache.reconcile_bytes(|e| e.vram_bytes.load(Ordering::Relaxed));
+        cache.evict_to(budget, now_frame)
     };
     if !evicted.is_empty() {
         OMM_EVICTIONS.fetch_add(evicted.len() as u64, Ordering::Relaxed);
@@ -1501,28 +1877,9 @@ pub(super) fn execute_bake_batch(
             });
             continue;
         }
-        let array_desc = D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC {
-            NumOmmHistogramEntries: 1,
-            _pad0: 0,
-            pOmmHistogram: &histogram,
-            InputBuffer: setup.empty.gpu,
-            PerOmmDescs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                StartAddress: setup.empty.gpu,
-                StrideInBytes: size_of::<D3D12_RAYTRACING_OPACITY_MICROMAP_DESC>() as u64,
-            },
-        };
-        let omm_inputs = omm_array_inputs(
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
-            &array_desc,
-        );
-        let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: `omm_inputs` & `array_desc` match Windows SDK 10.0.26100.0 ABI (verified on RTX 5090).
-        unsafe {
-            setup
-                .device
-                .GetRaytracingAccelerationStructurePrebuildInfo(&omm_inputs, &mut pre);
-        }
-        if pre.ResultDataMaxSizeInBytes == 0 {
+        let (result_bytes, scratch_bytes) =
+            lookup_or_query_omm_prebuild(setup, req.tri_count, req.subdiv_level, &histogram);
+        if result_bytes == 0 {
             continue;
         }
         let data_bytes = (u64::from(req.tri_count) * u64::from(stride)).next_multiple_of(256);
@@ -1532,7 +1889,7 @@ pub(super) fn execute_bake_batch(
         let desc_offset = inputs_cursor;
         inputs_cursor += desc_bytes;
         let scratch_offset = scratch_cursor;
-        scratch_cursor += pre.ScratchDataSizeInBytes.max(256).next_multiple_of(256);
+        scratch_cursor += scratch_bytes.max(256).next_multiple_of(256);
 
         planned.push(PlannedBake {
             req,
@@ -1540,7 +1897,7 @@ pub(super) fn execute_bake_batch(
             data_offset,
             desc_offset,
             scratch_offset,
-            result_bytes: pre.ResultDataMaxSizeInBytes,
+            result_bytes,
             histogram,
         });
     }
@@ -1747,6 +2104,7 @@ pub(super) fn execute_bake_batch(
         OMM_TRIS_BAKED.fetch_add(u64::from(req.tri_count), Ordering::Relaxed);
 
         let entry = Arc::new(OmmEntry {
+            cache_key: req.cache_key,
             array_lease: Mutex::new(array_lease),
             index_buf: Mutex::new(index_pair),
             array_gpu,
@@ -2002,7 +2360,22 @@ pub(super) fn plan_blas_omm(
             subdiv_level: policy.subdiv_level,
         };
 
-        // Check LRU OMM cache first (0 GPU work on `0x2b` refits!).
+        // Check 0-VRAM finalized decision cache first (never evicted by VRAM pressure, preventing
+        // infinite re-bakes of `DECISION_PLAIN` or `DECISION_FORCE_OPAQUE` geometries).
+        if let Some(dec) = decision_cache_get(&key) {
+            match dec {
+                DECISION_FORCE_OPAQUE if !forbid_opaque && policy.force_opaque_enabled => {
+                    force_opaque[g_idx] = true;
+                    continue;
+                }
+                DECISION_PLAIN => {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Check LRU OMM cache next (0 GPU work on `0x2b` refits!).
         if let Some(cached) = cache_get(&key) {
             let decision = cached.poll_decision();
             match decision {
@@ -2031,13 +2404,27 @@ pub(super) fn plan_blas_omm(
         if !allow_new_bakes {
             continue;
         }
-        let classify_only = !policy.omm_enabled || tri_count < MIN_OMM_TRIS_PER_GEOM;
-        if classify_only && (forbid_opaque || !policy.force_opaque_enabled) {
+        let classify_only =
+            !policy.omm_enabled || !policy.allow_new_omm_bakes || tri_count < MIN_OMM_TRIS_PER_GEOM;
+        if classify_only
+            && (forbid_opaque
+                || !policy.force_opaque_enabled
+                || (!policy.allow_new_omm_bakes && policy.omm_enabled))
+        {
+            continue;
+        }
+        if !classify_only && cache_in_cooldown(&key, crate::frame::frame_index()) {
+            continue;
+        }
+        if !has_frame_bake_room() {
             continue;
         }
 
         match crate::descriptor::inspect_omm_views(meta.uv_vb_srv, meta.alpha_tex_srv) {
             OmmViewProbe::Ready(access) => {
+                if !try_take_frame_bake(tri_count) {
+                    continue;
+                }
                 let index_width = if tri.IndexFormat
                     == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT
                 {
@@ -2208,7 +2595,7 @@ mod tests {
 
     #[test]
     fn multi_hardware_policy_scales_across_dxr11_and_dxr12_gpus() {
-        // RTX 5090 (32 GiB, DXR 1.2, NVIDIA): 256 MB, L=3, OMM + FORCE_OPAQUE ON
+        // RTX 5090 (32 GiB, DXR 1.2, NVIDIA): 512 MB, L=3, OMM + new bakes + FORCE_OPAQUE ON
         let p5090 = omm_policy_for(
             12,
             0x69,
@@ -2223,11 +2610,49 @@ mod tests {
             None,
         );
         assert!(p5090.omm_enabled);
+        assert!(p5090.allow_new_omm_bakes);
         assert!(p5090.force_opaque_enabled);
         assert_eq!(p5090.subdiv_level, 3);
-        assert_eq!(p5090.budget_bytes, 256 * MIB);
+        assert_eq!(p5090.budget_bytes, 512 * MIB);
 
-        // RTX 4070 / 5070 (12-16 GiB, DXR 1.2, NVIDIA): 64 MB, L=2
+        // RTX 4090 (24 GiB, DXR 1.2, NVIDIA): 384 MB, L=3
+        let p4090 = omm_policy_for(
+            12,
+            0x69,
+            true,
+            24 * GIB,
+            false,
+            Pressure::Normal,
+            true,
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(p4090.omm_enabled);
+        assert!(p4090.allow_new_omm_bakes);
+        assert_eq!(p4090.subdiv_level, 3);
+        assert_eq!(p4090.budget_bytes, 384 * MIB);
+
+        // RTX 5080 / 5070 Ti (16 GiB, DXR 1.2, NVIDIA): 160 MB, L=2
+        let p5080 = omm_policy_for(
+            12,
+            0x69,
+            true,
+            16 * GIB,
+            false,
+            Pressure::Normal,
+            true,
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(p5080.omm_enabled);
+        assert_eq!(p5080.subdiv_level, 2);
+        assert_eq!(p5080.budget_bytes, 160 * MIB);
+
+        // RTX 4070 / 5070 (12 GiB, DXR 1.2, NVIDIA): 96 MB, L=2
         let p4070 = omm_policy_for(
             12,
             0x69,
@@ -2243,7 +2668,25 @@ mod tests {
         );
         assert!(p4070.omm_enabled);
         assert_eq!(p4070.subdiv_level, 2);
-        assert_eq!(p4070.budget_bytes, 64 * MIB);
+        assert_eq!(p4070.budget_bytes, 96 * MIB);
+
+        // SoftCapped (VRAM or commit pressure): halves budget and pauses new OMM bakes
+        let psoft = omm_policy_for(
+            12,
+            0x69,
+            true,
+            32 * GIB,
+            false,
+            Pressure::SoftCapped,
+            true,
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(psoft.omm_enabled);
+        assert!(!psoft.allow_new_omm_bakes);
+        assert_eq!(psoft.budget_bytes, 256 * MIB);
 
         // 8 GiB DXR 1.2 GPU: 0 MB OMM, Tier-0 FORCE_OPAQUE ON
         let p8g = omm_policy_for(
@@ -2260,6 +2703,7 @@ mod tests {
             None,
         );
         assert!(!p8g.omm_enabled);
+        assert!(!p8g.allow_new_omm_bakes);
         assert!(p8g.force_opaque_enabled);
         assert_eq!(p8g.budget_bytes, 0);
 
@@ -2311,7 +2755,7 @@ mod tests {
             None,
         );
         assert!(prdna4_opt.omm_enabled);
-        assert_eq!(prdna4_opt.budget_bytes, 64 * MIB);
+        assert_eq!(prdna4_opt.budget_bytes, 160 * MIB);
 
         // Pressure downgrade drops OMM budget to 0 cleanly
         let ppress = omm_policy_for(
@@ -2328,6 +2772,7 @@ mod tests {
             None,
         );
         assert!(!ppress.omm_enabled);
+        assert!(!ppress.allow_new_omm_bakes);
         assert_eq!(ppress.budget_bytes, 0);
     }
 
@@ -2392,7 +2837,7 @@ mod tests {
     }
 
     #[test]
-    fn lru_omm_cache_enforces_vram_cap_in_lru_order() {
+    fn lru_omm_cache_enforces_vram_cap_hysteresis_cooldown_and_reconciliation() {
         let mut cache = LruOmmCache::<u32>::new();
         let k = |id: u64| OmmCacheKey {
             ib_gpu: id,
@@ -2401,13 +2846,70 @@ mod tests {
             material_sig: id,
             subdiv_level: 3,
         };
-        assert!(cache.insert(k(1), 40, 1, 100).is_empty());
-        assert!(cache.insert(k(2), 40, 2, 100).is_empty());
-        // Touch key 1 so key 2 becomes LRU
+        assert!(cache.insert(k(1), 40, 1, 100, 10).is_empty());
+        assert!(cache.insert(k(2), 40, 2, 100, 10).is_empty());
+        // Touch key 1 so key 2 becomes LRU.
         assert_eq!(cache.get_touch(&k(1)), Some(&1));
-        let evicted = cache.insert(k(3), 40, 3, 100);
+        // Inserting 40 B takes total to 120 > 100 -> evicts down to <= 85% (85 B), dropping key 2.
+        let evicted = cache.insert(k(3), 40, 3, 100, 10);
         assert_eq!(evicted, vec![2]);
         assert_eq!(cache.bytes, 80);
+        // Evicted key 2 enters cooldown for EVICTION_COOLDOWN_FRAMES.
+        assert!(cache.is_in_cooldown(&k(2), 10));
+        assert!(cache.is_in_cooldown(&k(2), 10 + EVICTION_COOLDOWN_FRAMES - 1));
+        assert!(!cache.is_in_cooldown(&k(2), 10 + EVICTION_COOLDOWN_FRAMES));
+
+        // Reconciling live bytes reclaims phantom bytes when an entry frees its VRAM.
+        cache.reconcile_bytes(|&v| if v == 1 { 0 } else { 40 });
+        assert_eq!(cache.bytes, 40);
+        // Now inserting 40 B fits without triggering spurious eviction!
+        assert!(cache.insert(k(4), 40, 4, 100, 11).is_empty());
+        assert_eq!(cache.bytes, 80);
+    }
+
+    #[test]
+    fn frame_omm_budget_caps_bakes_tris_and_upgrades_per_frame() {
+        let mut b = FrameOmmBudget::default();
+        assert_eq!(b.remaining_static_upgrades(1), MAX_STATIC_UPGRADES_PER_FRAME as usize);
+        b.consume_static_upgrade(1);
+        b.consume_static_upgrade(1);
+        assert_eq!(b.remaining_static_upgrades(1), 0);
+
+        assert!(b.can_take_dynamic_upgrade(1));
+        b.consume_dynamic_upgrade(1);
+        b.consume_dynamic_upgrade(1);
+        assert!(!b.can_take_dynamic_upgrade(1));
+
+        // First bake allowed even if large; subsequent bakes enforce tri + count caps.
+        assert!(b.try_take_bake(1, 10_000));
+        assert!(b.try_take_bake(1, 6_000));
+        assert!(!b.try_take_bake(1, 1_000)); // 17,000 > MAX_OMM_BAKE_TRIS_PER_FRAME
+        assert!(b.try_take_bake(1, 384)); // fits exact cap
+        assert!(b.try_take_bake(1, 0));
+        assert!(!b.try_take_bake(1, 1)); // hit MAX_OMM_BAKES_PER_FRAME
+
+        // Advancing to frame 2 resets all per-frame budgets cleanly.
+        assert_eq!(b.remaining_static_upgrades(2), MAX_STATIC_UPGRADES_PER_FRAME as usize);
+        assert!(b.can_take_dynamic_upgrade(2));
+        assert!(b.try_take_bake(2, 50_000)); // single large mesh allowed as 1st bake
+        assert!(!b.try_take_bake(2, 100)); // 2nd bake blocked by tri budget
+    }
+
+    #[test]
+    fn decision_cache_retains_zero_vram_outcomes_without_vram_eviction() {
+        let mut dc = DecisionCache::new();
+        let k = OmmCacheKey {
+            ib_gpu: 0x100,
+            vb_gpu: 0x200,
+            tri_count: 64,
+            material_sig: 0xABCD,
+            subdiv_level: 3,
+        };
+        assert_eq!(dc.get(&k), None);
+        dc.insert(k, DECISION_PLAIN);
+        assert_eq!(dc.get(&k), Some(DECISION_PLAIN));
+        dc.insert(k, DECISION_FORCE_OPAQUE);
+        assert_eq!(dc.get(&k), Some(DECISION_FORCE_OPAQUE));
     }
 
     #[test]

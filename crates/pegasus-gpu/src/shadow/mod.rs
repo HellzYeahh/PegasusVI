@@ -196,6 +196,10 @@ pub(crate) struct Shadow {
     /// card's memory is their only home, `data` is null, and nothing is
     /// copied to or from title memory.
     gpu_only: bool,
+    /// For such a copy: `buffer` is a placed resource inside the alias pool's
+    /// shared `ID3D12Heap` (`crate::poolheap`), so distinct `ID3D12Resource`
+    /// objects can alias the same underlying memory.
+    pool_placed: bool,
     /// For such a copy: the buffer comes from the write-combined heap the
     /// GPU keeps from creation to release (`crate::wcheap`) rather than from
     /// the alias pool.

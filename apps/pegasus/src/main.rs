@@ -1,4 +1,4 @@
-//! `pegasus`: PegasusVI v2.6.1 command-line front end and runtime launcher.
+//! `pegasus`: PegasusVI command-line front end and runtime launcher.
 //!
 //! Reads user-supplied title artifacts and restricts writes strictly to stdout
 //! or configured external cache/data directories outside the source tree.
@@ -31,7 +31,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "pegasus",
     version = pegasus_core::VERSION,
-    about = "PegasusVI v2.6.1 — Run an Xbox Series title natively on Windows"
+    about = "PegasusVI — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     /// Display language tag (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
@@ -307,4 +307,24 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and PEGASUS_GAME_DIR is not set"
     );
     Ok(configured.into_iter().collect())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_metadata_uses_dynamic_core_version_without_hardcoded_about_version() {
+        let cmd = Cli::command();
+        assert_eq!(cmd.get_version(), Some(pegasus_core::VERSION));
+        let about = cmd
+            .get_about()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            !about.contains("v2.6.1"),
+            "CLI about string must not hardcode an outdated version: {about}"
+        );
+    }
 }

@@ -1186,6 +1186,16 @@ fn shutdown_queue(queue_id: u64) {
     }
 }
 
+/// Active title DirectStorage streaming workers feed visible world geometry, bridges, roads,
+/// and LOD meshes on demand, so they MUST run at `NORMAL` priority (strictly below XMA/audio
+/// `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"`, while never starving behind busy
+/// render/worker threads on 6C/8C/16T CPUs). Non-critical disk-cache persistence stays
+/// `BELOW_NORMAL` in `dstorage/store.rs`.
+#[cfg(windows)]
+const fn dstorage_worker_priority() -> i32 {
+    windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+}
+
 fn worker_main(pool: &'static WorkerPool) {
     // Pin background decompression onto CCD1 / E-cores on asymmetric CPUs
     // (`7950X3D`, `14900K`) so streaming never evicts RAGE's V-Cache / P-cores.
@@ -1194,12 +1204,11 @@ fn worker_main(pool: &'static WorkerPool) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading as win_threading;
-        // SAFETY: pseudo-handle is always valid for the current worker thread;
-        // lowering priority keeps streaming decode from starving title threads.
+        // SAFETY: pseudo-handle is always valid for the current worker thread.
         unsafe {
             win_threading::SetThreadPriority(
                 win_threading::GetCurrentThread(),
-                win_threading::THREAD_PRIORITY_BELOW_NORMAL,
+                dstorage_worker_priority(),
             );
         }
     }
@@ -2276,5 +2285,15 @@ mod tests {
             inflate_zlib_impl(&[0xDE, 0xAD, 0xBE, 0xEF], &mut out),
             Err(HRESULT_INVALID_DATA)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dstorage_workers_run_at_normal_priority_below_realtime_audio() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        assert_eq!(dstorage_worker_priority(), THREAD_PRIORITY_NORMAL);
+        assert!(dstorage_worker_priority() < THREAD_PRIORITY_TIME_CRITICAL);
     }
 }

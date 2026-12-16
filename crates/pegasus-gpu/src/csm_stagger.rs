@@ -12,9 +12,11 @@
 //!   far-cascade depth slices resident in VRAM.
 //! - Skips raster/mesh/indirect shadow draws whose viewport falls strictly
 //!   inside a skipped far cascade band (`y in [2W, 3W)` or `[3W, 4W)`).
+//! - Disabled by default (full-rate `1/1` Cascade 0/1/2/3 shadow maps for console visual
+//!   parity and flat frame pacing); opt in explicitly with `PEGASUS_OPT_CSM_STAGGER=1`.
 //! - Immediately forces a full `1/1` refresh of all 4 cascades whenever:
 //!   - `rt_directional_shadows` is OFF (strict auto-passthrough) or
-//!     `PEGASUS_OPT_CSM_STAGGER=0`;
+//!     `PEGASUS_OPT_CSM_STAGGER` is not opted in;
 //!   - the camera cuts, teleports, moves faster than a sub-texel threshold,
 //!     rotates noticeably, changes FOV, or camera telemetry is unavailable;
 //!   - the directional-light sun basis CBV changes angle;
@@ -823,5 +825,17 @@ mod tests {
         set_rt_directional_shadows(false);
         assert!(!enabled());
         assert!(!may_skip_draws());
+    }
+
+    #[test]
+    fn csm_stagger_defaults_off_even_with_rt_directional_shadows_on() {
+        if std::env::var_os("PEGASUS_OPT_CSM_STAGGER").is_some() {
+            return;
+        }
+        set_rt_directional_shadows(true);
+        assert!(!crate::perf_flags::opt_csm_stagger());
+        assert!(!enabled());
+        assert!(!may_skip_draws());
+        set_rt_directional_shadows(false);
     }
 }
