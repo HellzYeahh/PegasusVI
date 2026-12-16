@@ -219,6 +219,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Güneş ekran gölgeleri",
     "setting.directional_shadow_quality.about": "Gerçek artan sırada güneş gölge çözünürlüğü (1280, 1536, 2048 veya 4096).",
     "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
+    "setting.disable_local_exposure.about": "Renk düzenlemesinde yerel parlaklık ayarlarını atlar. Genel pozlama etkin kalır.",
+    "setting.disable_local_exposure.label": "Yerel pozlamayı kapat",
     "setting.exposure.about": "Son görüntü için canlı parlaklık EV sapması (-2,0 ile +2,0 EV). Yeniden başlatmadan çalışır.",
     "setting.exposure.label": "Pozlama (EV)",
     "setting.frame_generation.about": "Kare üretimi Açık iken toplam kare hızı çarpanı (desteklenen GPU'larda 2x–6x; FSR en fazla 2x).",

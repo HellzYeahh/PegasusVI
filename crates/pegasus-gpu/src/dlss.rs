@@ -1844,6 +1844,14 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             None
         };
 
+        if crate::diag_snapshot::is_recording() {
+            crate::diag_snapshot::targets::capture_upscaler_inputs(
+                cmd_list,
+                crate::resource::host_resource(color_guest),
+                crate::resource::host_resource(depth_guest),
+            );
+        }
+
         let mut created_in_dispatch = false;
         let mut use_rr = rr_guides.is_some();
         let cur_frame = crate::frame::frame_index();

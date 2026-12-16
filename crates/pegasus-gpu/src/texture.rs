@@ -503,9 +503,19 @@ pub(crate) fn detile_into(
     for part in parts {
         let fp = part.footprint.Footprint;
         let row_pitch = fp.RowPitch as usize;
-        let slice_pitch = row_pitch.saturating_mul(part.rows as usize);
-        let total_len = slice_pitch.saturating_mul(fp.Depth as usize);
-        // SAFETY: Caller guarantees `data` spans every part footprint `[Offset..Offset+total_len)`.
+        let Some(mip) = tex_layout.mips.get(part.mip as usize) else {
+            return false;
+        };
+        let row_bytes = mip.width as usize * tex_layout.desc.element_bytes as usize;
+        if mip.height > part.rows || mip.depth > fp.Depth || row_bytes > row_pitch {
+            return false;
+        }
+        let slice_pitch = row_pitch * part.rows as usize;
+        // GetCopyableFootprints can omit padding after the final row.
+        let total_len = (mip.depth as usize - 1) * slice_pitch
+            + (mip.height as usize - 1) * row_pitch
+            + row_bytes;
+        // SAFETY: Caller provides this footprint through its last logical byte.
         let dst = unsafe {
             std::slice::from_raw_parts_mut(data.add(part.footprint.Offset as usize), total_len)
         };
@@ -644,6 +654,68 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_upload_preserves_format_offsets_and_depth_pitch() {
+        use pegasus_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        for (format, width, height, depth, bytes) in [
+            (96, 128, 128, 1, 16),
+            (10, 32, 64, 32, 8),
+            (10, 32, 32, 32, 8),
+            (54, 256, 32, 8, 2),
+        ] {
+            assert_eq!(crate::resource::pc_format(format), format);
+            let cube = format == 96;
+            let texture = Texture::new(&TextureDesc {
+                dimension: if cube {
+                    Dimension::Tex2d
+                } else {
+                    Dimension::Tex3d
+                },
+                width,
+                height,
+                depth_or_array: if cube { 6 } else { depth },
+                mips: 1,
+                format,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap();
+            let layout = &texture.planes[0].layout;
+            let mut tiled = vec![0; layout.size as usize];
+            let mip = &layout.mips[0];
+            let slice = if cube { 5 } else { 0 };
+            let row = mip.width * bytes;
+            let pitch = row + 256;
+            let stride = pitch * mip.height;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            footprint.Offset = 512;
+            footprint.Footprint.RowPitch = pitch;
+            footprint.Footprint.Depth = depth;
+            let part = TexturePart {
+                mip: 0,
+                slice,
+                footprint,
+                rows: mip.height,
+            };
+            let mut upload = vec![0xcc; (512 + stride * depth - 256) as usize];
+            let mut expected = upload.clone();
+            for z in 0..depth {
+                let src = layout
+                    .offset(0, mip.width - 1, mip.height - 1, slice + z)
+                    .unwrap() as usize;
+                let dst = (512 + stride * (z + 1) - 256 - bytes) as usize;
+                tiled[src..src + bytes as usize].fill(0x80 + z as u8);
+                for y in 0..mip.height {
+                    let base = (512 + z * stride + y * pitch) as usize;
+                    expected[base..base + row as usize].fill(0);
+                }
+                expected[dst..dst + bytes as usize].fill(0x80 + z as u8);
+            }
+            assert!(detile_into(layout, &tiled, upload.as_mut_ptr(), &[part]));
+            assert!(upload == expected, "format {format}, depth {depth}");
+        }
+    }
 
     #[test]
     fn host_written_index_tracks_and_purges_spans_by_owner() {

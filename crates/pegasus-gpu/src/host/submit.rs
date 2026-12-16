@@ -571,7 +571,8 @@ impl Host {
         let coalesce_on = crate::perf_flags::opt_coalesce_lists()
             && sent_ahead
             && !ours
-            && !crate::pix::capturing();
+            && !crate::pix::capturing()
+            && !crate::diag_snapshot::is_recording();
         let coalesce_v2 = coalesce_on && crate::perf_flags::opt_coalesce_v2();
         struct OpenPending<'a> {
             list: Option<&'a HostList>,
@@ -1230,6 +1231,14 @@ impl Host {
             for (index, call) in calls.iter().enumerate() {
                 self.run_call(&mut held, runs, index, call, number, host_queue);
             }
+        }
+        if crate::diag_snapshot::is_recording() || runs.iter().any(|r| r.card_zones.has_marks()) {
+            let mut layers = cardzones::layers_sent(runs.len(), host_queue);
+            for (index, run) in runs.iter().enumerate() {
+                cardzones::layers_landed(&mut layers, index, cardzones::Sending::default());
+                cardzones::landed(host_queue, run, cardzones::Sending::default());
+            }
+            cardzones::layers_landed(&mut layers, runs.len(), cardzones::Sending::default());
         }
         cardzones::layers_unread();
         FINISHED.store(number, SeqCst);

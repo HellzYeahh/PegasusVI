@@ -7,13 +7,18 @@
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
-struct HardwareSpecs {
-    cpu_brand: String,
-    base_mhz: u32,
-    threads: usize,
-    ram_gb: f64,
-    ram_smbios: Option<(u32, u32)>,
-    gpu: Option<(String, u64)>,
+pub(crate) struct HardwareSpecs {
+    pub(crate) cpu_brand: String,
+    pub(crate) base_mhz: u32,
+    pub(crate) threads: usize,
+    pub(crate) ram_gb: f64,
+    pub(crate) ram_smbios: Option<(u32, u32)>,
+    pub(crate) gpu: Option<(String, u64)>,
+}
+
+/// Returns a cloned snapshot of the cached host PC hardware specifications.
+pub(crate) fn snapshot() -> HardwareSpecs {
+    cached().clone()
 }
 
 fn cached() -> &'static HardwareSpecs {

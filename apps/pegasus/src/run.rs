@@ -167,9 +167,6 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
 
     let images_cache = config.cache_subdir("images")?;
     pegasus_hle::modules::d3d12x::use_shader_cache(config.cache_subdir("shaders")?);
-    if let Err(err) = pegasus_hle::modules::d3d12x::shader_replace::load_overrides() {
-        return Err(anyhow::Error::msg(err));
-    }
     pegasus_hle::modules::dstorage::use_cache(config.cache_subdir("dstorage")?);
 
     let mapped = pegasus_loader::load(&prepared, &images_cache)?;
@@ -219,6 +216,12 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     };
     let settings_path = title_meta.settings_file();
     let console = select_console_profile(opts.console, &settings_path);
+    // The catalog selects the composite when it is first scanned. Apply the
+    // title's saved preference before that scan and any pipeline warmup.
+    pegasus_hle::modules::d3d12x::shader_replace::load_title_overrides(
+        pegasus_hle::settings::local_exposure_disabled(&settings_path),
+    )
+    .map_err(anyhow::Error::msg)?;
     if pegasus_hle::settings::fix_full_rt(&settings_path) {
         println!("full rt        on (settings full_rt or PEGASUS_FULL_RT)");
     }
@@ -283,6 +286,15 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     hle_place::start();
     let active_settings_file = pegasus_hle::runtime::title().settings_file();
     pegasus_hle::settings::load(active_settings_file);
+    pegasus_hle::diag_snapshot::register_app_provider(|| {
+        let (ttdb_enabled, ttdb_mode, ttdb_budgets) = title_hooks::ttdb_snapshot();
+        pegasus_hle::diag_snapshot::AppStateSnapshot {
+            agility_sdk_version: crate::agility::D3D12SDKVersion,
+            ttdb_enabled,
+            ttdb_mode,
+            ttdb_budgets,
+        }
+    });
 
     let title_img = TitleImage::new(mapped.base());
     let image_base = title_img.base();

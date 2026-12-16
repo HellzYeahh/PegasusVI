@@ -2304,6 +2304,55 @@ mod tests {
     }
 
     #[test]
+    fn hdr_blocks_and_fp16_volume_slices_match_independent_addressing() {
+        // The signed and unsigned BC6H views share a physical block layout. No
+        // conversion of the endpoint bits or FP16 payload belongs in this copy.
+        let mut rng = SplitMix64(0x6bc6_000a_0036_0060);
+        for (format, extent, bytes, block) in [
+            (96, [128, 128, 6], 16, 4),
+            (95, [128, 128, 6], 16, 4),
+            (10, [32, 64, 32], 8, 1),
+            (10, [32, 32, 32], 8, 1),
+            (54, [256, 32, 8], 2, 1),
+        ] {
+            let cube = block == 4;
+            let desc = TextureDesc {
+                dimension: if cube {
+                    Dimension::Tex2d
+                } else {
+                    Dimension::Tex3d
+                },
+                format,
+                mips: 1,
+                ..rgba8_thick_volume(extent)
+            };
+            let texture = Texture::new(&desc).unwrap();
+            let layout = &texture.planes[0].layout;
+            assert_eq!(
+                (layout.desc.element_bytes, layout.desc.block),
+                (bytes, block)
+            );
+            let pitch = (extent[0] / block * bytes).next_multiple_of(256) as usize;
+            let stride = pitch * (extent[1] / block) as usize;
+            let mut tiled = vec![0; layout.size as usize];
+            rng.fill_bytes(&mut tiled);
+            for face in 0..if cube { 6 } else { 1 } {
+                let mut expected = vec![0x55; stride * if cube { 1 } else { extent[2] as usize }];
+                let mut result = expected.clone();
+                independent_copy::<true>(layout, &tiled, &mut expected, 0, face, pitch, stride)
+                    .unwrap();
+                layout
+                    .detile(&tiled, 0, face, &mut result, pitch, stride)
+                    .unwrap();
+                assert!(
+                    result == expected,
+                    "format {format}, extent {extent:?}, face {face}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fixed_layout_grid_matches_independent_addressing() {
         // Widths and heights: single elements, odd sizes around one 16x16
         // block, sizes around 256 that straddle block edges, and long thin

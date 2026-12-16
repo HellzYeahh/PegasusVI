@@ -130,6 +130,9 @@ impl State {
         } else {
             cardzones::mark(list, self.targets.zone | 2, || self.targets_name());
         }
+        if crate::diag_snapshot::is_recording() {
+            self.record_forensic_bind(list, pipeline, compute);
+        }
         if CAST_DIRTY.replace(false) {
             CAST_USE.with_borrow_mut(|cast| cast.restart());
         }
@@ -146,6 +149,84 @@ impl State {
             crate::formatviews::both_ways(&pipeline.name);
         }
         true
+    }
+
+    /// Cold-path metadata capture for the 1-frame `F10` forensic GPU Pass X-Ray.
+    #[cold]
+    #[inline(never)]
+    fn record_forensic_bind(&self, list: &HostList, pipeline: &HostPipeline, compute: bool) {
+        use crate::diag_snapshot::passes::{TargetInfo, shaders_of_pipeline};
+        let target_info = |guest_addr: usize| -> Option<TargetInfo> {
+            let res = crate::resource::host_resource(guest_addr as This)?;
+            // SAFETY: live host D3D12 resource.
+            let desc = unsafe { res.GetDesc() };
+            Some(TargetInfo {
+                format: crate::diag_snapshot::passes::dxgi_format_name(desc.Format),
+                format_id: desc.Format.0,
+                width: desc.Width as u32,
+                height: desc.Height,
+            })
+        };
+
+        let render_targets: Vec<TargetInfo> = if compute {
+            Vec::new()
+        } else {
+            self.targets
+                .colour
+                .iter()
+                .filter_map(|&addr| target_info(addr))
+                .collect()
+        };
+        let depth_target = if compute || self.targets.depth == 0 {
+            None
+        } else {
+            target_info(self.targets.depth)
+        };
+        let mut uavs: Vec<TargetInfo> = Vec::new();
+        if compute {
+            let mut seen_addrs: [usize; 8] = [0; 8];
+            let mut seen_n = 0usize;
+            for root in self.roots_ref(true) {
+                if let Root::Table(table) = *root
+                    && table != 0
+                {
+                    for slot in 0u64..32 {
+                        let addr = table.wrapping_add(slot * 32);
+                        if let Some(crate::descriptor::View::Unordered(r, _, _)) =
+                            crate::descriptor::view(addr)
+                            && r != 0
+                            && !seen_addrs[..seen_n].contains(&r)
+                            && let Some(info) = target_info(r)
+                        {
+                            seen_addrs[seen_n] = r;
+                            seen_n += 1;
+                            uavs.push(info);
+                            if seen_n >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    if seen_n >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        let shaders = shaders_of_pipeline(pipeline);
+        cardzones::set_current_forensic_meta(list, |m| {
+            if m.shaders.is_empty() {
+                m.shaders = shaders;
+            }
+            if !render_targets.is_empty() && m.render_targets.is_empty() {
+                m.render_targets = render_targets;
+            }
+            if m.depth_target.is_none() {
+                m.depth_target = depth_target;
+            }
+            if !uavs.is_empty() && m.uav_targets.is_empty() {
+                m.uav_targets = uavs;
+            }
+        });
     }
 
     /// The descriptor heaps, root signature and pipeline state, each set only

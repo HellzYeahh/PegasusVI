@@ -662,6 +662,9 @@ pub(crate) fn bypass_denoise_for_rr(
             };
             copy_texture(cmd, &backup, LAYOUT_COMMON, &src.texture, src_layout);
             dispatch_linear_unpack(cmd, state, host, unpacker, &backup, &dst, &dst_desc);
+            if crate::diag_snapshot::is_recording() {
+                crate::diag_snapshot::targets::capture_local_shadow_mask(cmd, &dst.texture);
+            }
             if RR_BYPASS_POISSON.fetch_add(1, Relaxed) == 0 {
                 tracing::info!(
                     shader = shader_hash,
@@ -740,6 +743,9 @@ pub(crate) fn unpack_after_denoise(
         Role::Denoise.atlas_layout(),
     );
     dispatch_linear_unpack(cmd, state, host, unpacker, &backup, &atlas, &desc);
+    if crate::diag_snapshot::is_recording() {
+        crate::diag_snapshot::targets::capture_local_shadow_mask(cmd, &atlas.texture);
+    }
     if UNPACKS.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),

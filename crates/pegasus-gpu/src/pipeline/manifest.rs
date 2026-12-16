@@ -5,11 +5,13 @@
 //! host root signature when the manifest maps their 16-byte title key to a 16-byte blob key
 //! whose file already exists on disk (`super::blobs::on_disk`).
 //!
-//! The manifest header stores a 32-byte BLAKE3 environment digest covering the executable
-//! binary, translator settings, shader replacements, Full RT configuration, GPU driver and
-//! Blackwell identity, static-sampler table ordering, loaded D3D12 DLL metadata, and all
-//! non-runtime `PEGASUS_*`/`VKD3D_*` environment variables. Any mismatch invalidates the
-//! manifest cleanly on load.
+//! The manifest header stores a 32-byte BLAKE3 environment digest covering the deterministic
+//! shader ABI fingerprint (translator sources, shader cache codec, explicit pipeline schema
+//! version, static-sampler table ordering, diagnostics flag), translator settings, shader
+//! replacements, Full RT configuration, GPU driver and Blackwell identity, loaded D3D12 DLL
+//! metadata, and all non-runtime `PEGASUS_*`/`VKD3D_*` environment variables, plus the
+//! 32-byte static shader ABI digest so external tools (like `pegasus-launcher`) can check
+//! cache freshness without invalidating on non-shader executable rebuilds.
 
 use std::{
     collections::HashMap,
@@ -24,16 +26,20 @@ use std::{
 };
 
 const MANIFEST_FILENAME: &str = "warm-manifest-pegasus-v1.bin";
-const MANIFEST_MAGIC: [u8; 8] = *b"PEGMAN01";
-const FORMAT_SALT: &[u8] = b"pegasus-warm-manifest-v1";
+const MANIFEST_MAGIC: [u8; 8] = *b"PEGMAN02";
+const FORMAT_SALT: &[u8] = b"pegasus-warm-manifest-v2";
+const SHADER_ABI_SALT: &[u8] = b"pegasus-shader-abi-v1";
+/// Explicit schema version bumped ONLY when pipeline descriptor/root-signature/blob layout changes.
+const PIPELINE_DESC_SCHEMA_VERSION: u32 = 1;
 const DIGEST_LEN: usize = 32;
-const HEADER_LEN: usize = 8 + DIGEST_LEN;
+/// Header layout (`PEGMAN02`): 8-byte magic + 32-byte full env digest + 32-byte static shader ABI.
+const HEADER_LEN: usize = 8 + DIGEST_LEN + DIGEST_LEN;
 const ENTRY_BYTES: usize = 32;
 
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 51] = [
+const RUNTIME_ONLY_KNOBS: [&str; 66] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -52,6 +58,21 @@ const RUNTIME_ONLY_KNOBS: [&str; 51] = [
     "AUTO_A",
     "EXIT_AFTER_S",
     "CAPTURE",
+    "CAPTURE_NATIVE",
+    "DIAG_SNAPSHOT_AT_S",
+    "DIAG_SNAPSHOT_DIR",
+    "ECOQOS",
+    "PIX_MARKERS",
+    "SUBRENDER_WORKERS",
+    "CORES",
+    "DSTORAGE_WORKERS",
+    "DSTORAGE_CACHE_MB",
+    "DSTORAGE_CACHE_GB",
+    "DSTORAGE_CACHE",
+    "DSTORAGE_STAGING_MB",
+    "XMA_PRIORITY",
+    "MUTE_AUDIO",
+    "HITCH_MS",
     "DATA_DIR",
     "GAME_DIR",
     "CACHE_DIR",
@@ -138,6 +159,7 @@ struct ActiveManifest {
     mode: ManifestMode,
     disk_path: PathBuf,
     env_digest: [u8; DIGEST_LEN],
+    static_shader_abi: [u8; DIGEST_LEN],
     catalog: Mutex<MutableCatalog>,
 }
 
@@ -195,13 +217,14 @@ pub(crate) fn read_in() {
     };
 
     let started = std::time::Instant::now();
-    let Some(env_digest) = capture_environment_digest(blobs_dir) else {
+    let static_shader_abi = static_shader_abi_digest();
+    let Some(env_digest) = capture_environment_digest(blobs_dir, static_shader_abi) else {
         return;
     };
     let disk_path = blobs_dir.join(MANIFEST_FILENAME);
 
     let (mapping, load_status) = match std::fs::read(&disk_path) {
-        Ok(raw_bytes) => match decode_manifest(&raw_bytes, &env_digest) {
+        Ok(raw_bytes) => match decode_manifest(&raw_bytes, &env_digest, &static_shader_abi) {
             Some(map) => (map, "matched"),
             None => (ManifestMap::new(), "stale_digest"),
         },
@@ -221,6 +244,7 @@ pub(crate) fn read_in() {
         mode: active_mode,
         disk_path,
         env_digest,
+        static_shader_abi,
         catalog: Mutex::new(MutableCatalog {
             mapping,
             modified: false,
@@ -343,7 +367,7 @@ pub(crate) fn write_out() -> Option<io::Result<usize>> {
     };
 
     let written = snapshot.len();
-    let encoded = encode_manifest(&active.env_digest, snapshot);
+    let encoded = encode_manifest(&active.env_digest, &active.static_shader_abi, snapshot);
     match write_file_atomic(&active.disk_path, &encoded) {
         Ok(()) => {
             let skipped = WARM_SKIPS.load(Ordering::Relaxed);
@@ -363,10 +387,15 @@ pub(crate) fn write_out() -> Option<io::Result<usize>> {
     }
 }
 
-fn decode_manifest(raw: &[u8], expected_digest: &[u8; DIGEST_LEN]) -> Option<ManifestMap> {
+fn decode_manifest(
+    raw: &[u8],
+    expected_digest: &[u8; DIGEST_LEN],
+    expected_static_abi: &[u8; DIGEST_LEN],
+) -> Option<ManifestMap> {
     if raw.len() < HEADER_LEN
         || raw[..8] != MANIFEST_MAGIC
-        || raw[8..HEADER_LEN] != expected_digest[..]
+        || raw[8..8 + DIGEST_LEN] != expected_digest[..]
+        || raw[8 + DIGEST_LEN..HEADER_LEN] != expected_static_abi[..]
     {
         return None;
     }
@@ -379,11 +408,16 @@ fn decode_manifest(raw: &[u8], expected_digest: &[u8; DIGEST_LEN]) -> Option<Man
     Some(table)
 }
 
-fn encode_manifest(env_digest: &[u8; DIGEST_LEN], mut pairs: Vec<KeyPair>) -> Vec<u8> {
+fn encode_manifest(
+    env_digest: &[u8; DIGEST_LEN],
+    static_abi: &[u8; DIGEST_LEN],
+    mut pairs: Vec<KeyPair>,
+) -> Vec<u8> {
     pairs.sort_unstable();
     let mut out = Vec::with_capacity(HEADER_LEN + pairs.len() * ENTRY_BYTES);
     out.extend_from_slice(&MANIFEST_MAGIC);
     out.extend_from_slice(env_digest);
+    out.extend_from_slice(static_abi);
     for (k, v) in pairs {
         out.extend_from_slice(&k);
         out.extend_from_slice(&v);
@@ -436,11 +470,54 @@ fn format_hex16(bytes: &[u8; 16]) -> String {
     chars
 }
 
+/// Deterministic 256-bit digest of this binary's static shader/pipeline ABI
+/// (translator sources, `shader_cache.rs` codec, crate version, explicit pipeline schema
+/// version, static-sampler ordering identity, and diagnostics build bit).
+///
+/// Computed without GPU initialization so both `pegasus.exe shader-abi` and `pegasus-launcher`
+/// can verify warm-manifest freshness in milliseconds across non-shader `.exe` rebuilds.
+pub fn static_shader_abi_digest() -> [u8; DIGEST_LEN] {
+    static DIGEST: OnceLock<[u8; DIGEST_LEN]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut digest = blake3::Hasher::default();
+        let mut push_slice = |data: &[u8]| {
+            digest.update(&(data.len() as u64).to_le_bytes());
+            digest.update(data);
+        };
+        push_slice(SHADER_ABI_SALT);
+        for src in pegasus_shader::sources()
+            .iter()
+            .copied()
+            .chain(std::iter::once(include_str!("../shader_cache.rs")))
+        {
+            push_slice(src.as_bytes());
+        }
+        push_slice(env!("CARGO_PKG_VERSION").as_bytes());
+        push_slice(&PIPELINE_DESC_SCHEMA_VERSION.to_le_bytes());
+        let sampler_table_digest = super::samplers::canonical_table_digest();
+        push_slice(&sampler_table_digest);
+        push_slice(&[u8::from(cfg!(feature = "diagnostics"))]);
+        *digest.finalize().as_bytes()
+    })
+}
+
+/// Lowercase 64-hex string form of [`static_shader_abi_digest`].
+pub fn static_shader_abi_hex() -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let bytes = static_shader_abi_digest();
+    let mut chars = String::with_capacity(DIGEST_LEN * 2);
+    for b in bytes {
+        chars.push(DIGITS[usize::from(b >> 4)] as char);
+        chars.push(DIGITS[usize::from(b & 0x0f)] as char);
+    }
+    chars
+}
+
 /// Inputs that uniquely determine the mapping from a console pipeline key to its host blob key.
 #[derive(Clone)]
 struct EnvironmentInputs {
     blobs_dir: Vec<u8>,
-    exe_digest: [u8; 32],
+    shader_abi_digest: [u8; 32],
     translator_digest: [u8; 32],
     diagnostics_build: bool,
     replacements_digest: [u8; 32],
@@ -463,7 +540,7 @@ impl EnvironmentInputs {
 
         push_slice(FORMAT_SALT);
         push_slice(&self.blobs_dir);
-        push_slice(&self.exe_digest);
+        push_slice(&self.shader_abi_digest);
         push_slice(&self.translator_digest);
         push_slice(&[u8::from(self.diagnostics_build)]);
         push_slice(&self.replacements_digest);
@@ -491,21 +568,14 @@ impl EnvironmentInputs {
     }
 }
 
-fn capture_environment_digest(blobs_dir: &Path) -> Option<[u8; DIGEST_LEN]> {
-    let exe_digest = match hash_current_executable() {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::warn!(
-                reason = %err,
-                "unable to hash executable for warm pipeline manifest; manifest disabled"
-            );
-            return None;
-        }
-    };
+fn capture_environment_digest(
+    blobs_dir: &Path,
+    shader_abi_digest: [u8; 32],
+) -> Option<[u8; DIGEST_LEN]> {
     let host_ref = crate::host::host();
     let inputs = EnvironmentInputs {
         blobs_dir: blobs_dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe_digest,
+        shader_abi_digest,
         translator_digest: hash_translator_settings(),
         diagnostics_build: cfg!(feature = "diagnostics"),
         replacements_digest: crate::shader_replace::replacements_digest(),
@@ -550,13 +620,6 @@ fn hash_translator_settings() -> [u8; 32] {
         }
     }
     *digest.finalize().as_bytes()
-}
-
-fn hash_current_executable() -> io::Result<[u8; 32]> {
-    let exe_file = File::open(std::env::current_exe()?)?;
-    let mut digest = blake3::Hasher::default();
-    digest.update_reader(exe_file)?;
-    Ok(*digest.finalize().as_bytes())
 }
 
 fn fingerprint_loaded_module(dll_name: &str) -> Vec<u8> {
@@ -634,7 +697,7 @@ mod tests {
     fn baseline_inputs() -> EnvironmentInputs {
         EnvironmentInputs {
             blobs_dir: b"C:/cache/pipelines/blobs".to_vec(),
-            exe_digest: [0x11; 32],
+            shader_abi_digest: [0x11; 32],
             translator_digest: [0x22; 32],
             diagnostics_build: false,
             replacements_digest: [0x33; 32],
@@ -656,7 +719,7 @@ mod tests {
         type Mutator = fn(&mut EnvironmentInputs);
         let mutations: [(&str, Mutator); 18] = [
             ("blobs_dir", |i| i.blobs_dir.push(b'x')),
-            ("exe_digest", |i| i.exe_digest[0] ^= 1),
+            ("shader_abi_digest", |i| i.shader_abi_digest[0] ^= 1),
             ("translator_digest", |i| i.translator_digest[31] ^= 1),
             ("diagnostics_build", |i| i.diagnostics_build = true),
             ("replacements_digest", |i| i.replacements_digest[7] ^= 1),
@@ -756,32 +819,40 @@ mod tests {
     #[test]
     fn binary_manifest_round_trips_ignores_torn_tail_and_writes_atomically() {
         let digest = [0x5a; DIGEST_LEN];
+        let static_abi = [0xa5; DIGEST_LEN];
         let pairs = vec![
             ([1u8; 16], [2u8; 16]),
             ([3u8; 16], [4u8; 16]),
             ([5u8; 16], [6u8; 16]),
         ];
-        let raw = encode_manifest(&digest, pairs.clone());
+        let raw = encode_manifest(&digest, &static_abi, pairs.clone());
         assert_eq!(raw.len(), HEADER_LEN + 3 * ENTRY_BYTES);
 
         let expected: ManifestMap = pairs.iter().copied().collect();
-        assert_eq!(decode_manifest(&raw, &digest), Some(expected.clone()));
+        assert_eq!(
+            decode_manifest(&raw, &digest, &static_abi),
+            Some(expected.clone())
+        );
         assert_eq!(
             raw,
-            encode_manifest(&digest, pairs.iter().rev().copied().collect())
+            encode_manifest(&digest, &static_abi, pairs.iter().rev().copied().collect())
         );
 
         let mut torn = raw.clone();
         torn.extend_from_slice(&[0xff; ENTRY_BYTES - 1]);
-        assert_eq!(decode_manifest(&torn, &digest), Some(expected.clone()));
+        assert_eq!(
+            decode_manifest(&torn, &digest, &static_abi),
+            Some(expected.clone())
+        );
 
-        assert!(decode_manifest(&raw, &[0x99; DIGEST_LEN]).is_none());
+        assert!(decode_manifest(&raw, &[0x99; DIGEST_LEN], &static_abi).is_none());
+        assert!(decode_manifest(&raw, &digest, &[0x11; DIGEST_LEN]).is_none());
         let mut wrong_magic = raw.clone();
         wrong_magic[0] ^= 0xff;
-        assert!(decode_manifest(&wrong_magic, &digest).is_none());
-        assert!(decode_manifest(&raw[..HEADER_LEN - 1], &digest).is_none());
+        assert!(decode_manifest(&wrong_magic, &digest, &static_abi).is_none());
+        assert!(decode_manifest(&raw[..HEADER_LEN - 1], &digest, &static_abi).is_none());
         assert_eq!(
-            decode_manifest(&raw[..HEADER_LEN], &digest),
+            decode_manifest(&raw[..HEADER_LEN], &digest, &static_abi),
             Some(ManifestMap::new())
         );
 
@@ -789,11 +860,16 @@ mod tests {
         overridden.extend_from_slice(&[3u8; 16]);
         overridden.extend_from_slice(&[9u8; 16]);
         assert_eq!(
-            decode_manifest(&overridden, &digest)
+            decode_manifest(&overridden, &digest, &static_abi)
                 .unwrap()
                 .get(&[3u8; 16]),
             Some(&[9u8; 16])
         );
+
+        let hex = static_shader_abi_hex();
+        assert_eq!(hex.len(), DIGEST_LEN * 2);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(hex, static_shader_abi_hex());
 
         let since_epoch = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
         let nonce = since_epoch.as_nanos();
@@ -941,7 +1017,7 @@ mod tests {
             ]
         );
 
-        let runtime_only = "CAPTURE AUTO_A EXIT_AFTER_S PERF_OVERLAY OVERLAY_STYLE DISPLAY_MODE HIDDEN_WINDOW DATA_DIR";
+        let runtime_only = "CAPTURE CAPTURE_NATIVE DIAG_SNAPSHOT_AT_S ECOQOS PIX_MARKERS SUBRENDER_WORKERS AUTO_A EXIT_AFTER_S PERF_OVERLAY OVERLAY_STYLE DISPLAY_MODE HIDDEN_WINDOW DATA_DIR";
         assert!(RUNTIME_ONLY_KNOBS.contains(&"HIDDEN_WINDOW"));
         for runtime in runtime_only
             .split(' ')

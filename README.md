@@ -2,10 +2,10 @@
   <img src="assets/pegasus-logo.png" alt="PegasusVI Logo" width="220" />
 </p>
 
-<h1 align="center">PegasusVI v2.6.1</h1>
+<h1 align="center">PegasusVI v2.6.2</h1>
 
 <p align="center">
-  <strong>Resident Mode 2.0 &bull; Live Zero-Restart 6-Context Prompts &bull; Compiler 2.2 &bull; Live Hardware DXR 1.2 OMM &bull; CPU &amp; Submission Overdrive</strong>
+  <strong>Zero-Rebuild Warm Manifest (`PEGMAN02`) &bull; 1-Key `F10` Black-Box Forensic Snapshot &bull; Scoped Enhanced Barriers &bull; Resident Mode 2.0 &bull; Live Hardware DXR 1.2 OMM</strong>
 </p>
 
 A native Windows Direct3D 12 compatibility layer that runs a user-supplied Xbox Series title on PC.
@@ -16,7 +16,16 @@ PegasusVI is an independent open-source **GPL-3.0-or-later** project built upon 
 
 ---
 
-## Flagship Highlights in `v2.6.1`
+## What's New in `v2.6.2` (Zero Shader-Cache Rebuild from `v2.6.1`!)
+
+- **Zero-Rebuild `PEGMAN02` Shader-ABI Warm Manifest & Launcher Match:** Replaces whole-executable hashing with a deterministic `shader_abi_digest` (`pegasus.exe shader-abi`) so non-shader updates keep your `86,000+` warm-manifest skip entries intact (**`~12.8s` warm boot**, `created_without_blob = 0`, and **`WARM & FRESH`** in the Launcher immediately after updating).
+- **1-Key `F10` Black-Box Forensic Snapshot (`~0.5 ns` idle overhead):** Press **`F10`** anytime mid-session to asynchronously capture a self-contained forensic bundle in `captures\diag_<ts>_f<frame>\` — lossless 4K PNG, 1-frame GPU-timed shader/pass X-ray (`passes.json`/`passes.txt`), barrier-safe intermediate targets (`pre_upscale_color`, `depth`, `local_shadow_mask`, RR G-buffers), privacy-sanitized `state.json`, 300-frame `frametimes.csv`, 512-line `tail.log`, optional `.wpix`, and a 3-second Obsidian & Gold HUD toast.
+- **Scoped Enhanced Buffer & RT UAV Barriers + Lock-Free Host Overdrive:** Tightly scoped Enhanced Buffer & RT UAV barriers (`-1.0 to -1.4 ms` active GPU in heavy city scenes, `ECL max` slashed `53.7 → 4.2 ms`), Windows 11 EcoQoS disabled by default with independent `IGNORE_TIMER_RESOLUTION` fallback for crackle-free audio, linearizable lock-free `HostHeap` fast path, 3-level 64 KiB `PageBits` radix table, off-lock `VirtualFree`, thread-local `titleviews` positive span cache (`8.98 → 2.71 ns`), 64-shard `dstorage` catalog, failed-capture back-buffer state recovery, and `#547` closed-list `CmdStream` fix (`D3D12_DEBUG=1`: `0` CORRUPTION / `0` `#1422` / `0` `#547`).
+- **3D Volume Texture Fixes, Hardened Read-Only TTDB Shadowing & `Disable Local Exposure`:** Fixed 3D volume CPU readback/upload tail handling + `BC6H_SF16`/3D LUT tests, added hardened read-only `mods\vfs\data\ttdb\*.ttpf` shadowing, `PEGASUS_CAPTURE_NATIVE=1` 4K captures, and an opt-in **`Disable Local Exposure`** toggle in `F1 → Graphics` (defaults OFF, 7 locales, dual-heap `1M`/`2M`).
+
+---
+
+## Flagship Highlights (`v2.6.x`)
 
 ### 1. Pass 11 — Memory & Residency 2.0
 - **`uma_reclaim` DDR5 Reclamation:** Reclaims **`-440 to -960 MB`** of redundant host system RAM once textures and geometry settle into dedicated VRAM.
@@ -47,7 +56,7 @@ PegasusVI is an independent open-source **GPL-3.0-or-later** project built upon 
 
 ## Universal Multi-Hardware & Clean-Room Guarantee
 
-- **100% Clean-Room Modular Engine (`0%` LarpCity, `0%` Darner):** **`471` clean modular GPU Rust files across `33` domain folders**, **`90` dual-heap HLSL replacement shaders**, and **`1,505` passing automated tests (`0` warnings)** — never a recycled `16,500`-line monolith.
+- **100% Clean-Room Modular Engine (`0%` LarpCity, `0%` Darner):** **`471+` clean modular GPU Rust files across `34` domain folders**, **`91` dual-heap HLSL replacement shaders**, and **`1,537` passing automated tests (`0` warnings)** — never a recycled `16,500`-line monolith.
 - **Native `~1.62 MiB` Pure-Rust Direct2D Launcher (`pegasus-launcher.exe`, Zero WebView2):** Full 6-tab Obsidian & Gold GUI (Win32 + Direct2D + DirectWrite + WinHTTP) with lossless Quick Config, 1-Click PC Health & `nv-profile` Auto-Fix, Commit-Aware Shader Pre-Warmer, Backup-First SHA-256 Save/Mod Manager, Plain-English Crash Doctor, and strictly On-Demand GTAHub Updater + 1-Click DLSS Installer + Atomic Rollback (`0` background telemetry).
 - **Multi-Hardware Portability Out of the Box:**
   - **NVIDIA RTX 20 / 30 / 40 / 50 (`1M` heap):** Hardware DXR 1.2 OMM on supported RTX GPUs with automatic DXR 1.1 fallback on RTX 20/30, opt-in Full RT, DLSS SR + Multi-FG (`2×–6×` HUD-less) + DLSS Ray Reconstruction (`310.9.16.0`), and boost-safe Reflex.
@@ -57,13 +66,13 @@ PegasusVI is an independent open-source **GPL-3.0-or-later** project built upon 
 
 ---
 
-## Downloads & Quick Start (`v2.6.1`)
+## Downloads & Quick Start (`v2.6.2`)
 
-Portable builds are split into `< 50 MiB` archives for fast downloads:
+Portable builds are split into `< 50 MiB` archives for fast downloads — **download ONLY `core-win64-portable.zip` first** (the Launcher installs optional NVIDIA DLSS packs in 1 click with SHA-256 verification):
 
-1. **Required (All GPUs — AMD, NVIDIA, Intel, Windows & Linux/Proton):** Download and extract **`PegasusVI-v2.6.1-win64-portable.zip`** (universal portable `x86-64` `pegasus-launcher.exe` + `bin\pegasus.exe`, Agility SDK `1.621.0`, `SDL3.dll`, VC++ runtime, docs, and all `90` dual-heap `1M` + `heap-2097152` replacement shaders including `var-lds/`).
-2. **Optional (NVIDIA RTX — DLSS Super Resolution & Frame Generation `310.9.16.0`):** Extract **`PegasusVI-v2.6.1-dlss-sr-fg-pack.zip`** into the same PegasusVI folder (`bin\dlss\nvngx_dlss.dll` + `nvngx_dlssg.dll`) — or install in 1 click from the launcher's **Updates** tab.
-3. **Optional (NVIDIA RTX — DLSS Ray Reconstruction `310.9.16.0`):** Extract **`PegasusVI-v2.6.1-dlss-rr-pack.zip`** into the same PegasusVI folder (`bin\dlss\nvngx_dlssd.dll`) — or install in 1 click from the launcher's **Updates** tab.
+1. **Required (All GPUs — AMD, NVIDIA, Intel, Windows & Linux/Proton):** Download and extract **`PegasusVI-v2.6.2-core-win64-portable.zip`** (universal portable `x86-64` `pegasus-launcher.exe` + `bin\pegasus.exe`, Agility SDK `1.621.0`, `SDL3.dll`, VC++ runtime, docs, and all dual-heap `1M` + `heap-2097152` replacement shaders including `var-lds/` & `no-local-exposure/`).
+2. **Optional (NVIDIA RTX — DLSS Super Resolution & Frame Generation `310.9.16.0`):** Extract **`PegasusVI-v2.6.2-optional-dlss-sr-fg.zip`** into the same PegasusVI folder (`bin\dlss\nvngx_dlss.dll` + `nvngx_dlssg.dll`) — or install in 1 click from the launcher's **Updates** tab.
+3. **Optional (NVIDIA RTX — DLSS Ray Reconstruction `310.9.16.0`):** Extract **`PegasusVI-v2.6.2-optional-dlss-rr.zip`** into the same PegasusVI folder (`bin\dlss\nvngx_dlssd.dll`) — or install in 1 click from the launcher's **Updates** tab.
 4. **Optional (AMD FSR 3.1):** Drop user-supplied `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, and `amd_fidelityfx_framegeneration_dx12.dll` into `bin\fsr\` (or set `PEGASUS_FSR_PATH`). *(Source checkouts contain no `.dll` binaries.)*
 5. Launch **`pegasus-launcher.exe`** (or run **`configure.cmd`** + **`play.cmd`** for CLI workflows), point it to your unpacked game directory (containing `game_scarlett_master.exe` and `.rpf` archives), run **PC Health → Auto-Fix** on NVIDIA GPUs to set the `2048 MiB` shader heap (`--mb 1024` on 8 GB cards), and click **Play**. Wait for the top pipeline compilation bar to reach 100% before pressing input.
 
@@ -78,6 +87,7 @@ Portable builds are split into `< 50 MiB` archives for fast downloads:
 | **`Shift + F2`** | Cycle Performance HUD mode (`Simple` → `Medium` → `Extended`) |
 | **`F5`** / **`Y`** *(in `F1` Menu)* | **Save & Restart** — flush `settings.ini` and cleanly relaunch with updated startup settings |
 | **`F6`** / **`F8`** *(in-game)* | Toggle Mouse Y-invert / cycle Vehicle Camera Auto-Center (`Auto 1.5s` → `Off` → `On`) |
+| **`F10`** | Capture a 1-key **Black-Box Forensic Snapshot** (`4K PNG` + 1-frame GPU pass X-ray + intermediate targets + sanitized state/log) |
 | **`Alt + Enter`** | Toggle borderless fullscreen / windowed mode |
 | **`View + Menu`** *(Gamepad)* | Open / close the **PegasusVI Settings Menu** (`LB + RB + View` also works) |
 
@@ -112,7 +122,7 @@ Portable builds are split into `< 50 MiB` archives for fast downloads:
 # Local CPU-tuned build (enables instructions specific to the build machine)
 .\build.ps1 -Native
 
-# Build and run the full workspace test suite (1,505 tests)
+# Build and run the full workspace test suite (1,537 tests)
 .\build.ps1 -Test
 ```
 

@@ -523,14 +523,98 @@ struct PendingWrite {
     ticket: WriteTicket,
 }
 
+const CATALOG_SHARDS: usize = 64;
+
+/// 64-way sharded in-memory catalog eliminating reader/writer lock contention
+/// across concurrent DirectStorage streaming workers and the cache writer thread.
+struct ShardedCatalog {
+    shards: [RwLock<HashMap<[u8; 16], SlotLoc>>; CATALOG_SHARDS],
+    total: AtomicU64,
+}
+
+impl ShardedCatalog {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            total: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(tag: &[u8; 16]) -> usize {
+        (tag[0] as usize) & (CATALOG_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get(&self, tag: &[u8; 16]) -> Option<SlotLoc> {
+        self.shards[Self::shard_idx(tag)]
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tag)
+            .copied()
+    }
+
+    #[inline]
+    fn contains_key(&self, tag: &[u8; 16]) -> bool {
+        self.shards[Self::shard_idx(tag)]
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(tag)
+    }
+
+    fn insert(&self, tag: [u8; 16], slot: SlotLoc) -> u64 {
+        let prev = self.shards[Self::shard_idx(&tag)]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tag, slot);
+        if prev.is_none() {
+            self.total.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.total.load(Ordering::Relaxed)
+        }
+    }
+
+    fn remove_if_eq(&self, tag: &[u8; 16], expected: &SlotLoc) {
+        let mut shard = self.shards[Self::shard_idx(tag)]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if shard.get(tag) == Some(expected) {
+            shard.remove(tag);
+            self.total.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn populate_from(&self, entries: HashMap<[u8; 16], SlotLoc>) -> u64 {
+        let count = entries.len() as u64;
+        let mut buckets: [Vec<([u8; 16], SlotLoc)>; CATALOG_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (tag, slot) in entries {
+            buckets[Self::shard_idx(&tag)].push((tag, slot));
+        }
+        for (idx, items) in buckets.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let mut shard = self.shards[idx].write().unwrap_or_else(|p| p.into_inner());
+            shard.reserve(items.len());
+            for (tag, slot) in items {
+                shard.insert(tag, slot);
+            }
+        }
+        self.total.store(count, Ordering::Relaxed);
+        count
+    }
+}
+
 struct CacheRuntime {
     data_path: PathBuf,
     cap_bytes: u64,
-    catalog: RwLock<HashMap<[u8; 16], SlotLoc>>,
+    catalog: ShardedCatalog,
     pending: Mutex<VecDeque<PendingWrite>>,
     wake_writer: Condvar,
     writes_enabled: AtomicBool,
     cap_reached: AtomicBool,
+    approx_disk_bytes: AtomicU64,
     pending_bytes: AtomicU64,
 }
 
@@ -567,11 +651,12 @@ pub(super) fn open(dir: PathBuf) {
     let runtime = CacheRuntime {
         data_path: dir.join("data.bin"),
         cap_bytes,
-        catalog: RwLock::new(HashMap::new()),
+        catalog: ShardedCatalog::new(),
         pending: Mutex::new(VecDeque::new()),
         wake_writer: Condvar::new(),
         writes_enabled: AtomicBool::new(true),
         cap_reached: AtomicBool::new(false),
+        approx_disk_bytes: AtomicU64::new(FILE_HEADER_LEN as u64),
         pending_bytes: AtomicU64::new(0),
     };
     if RUNTIME.set(runtime).is_err() {
@@ -588,6 +673,16 @@ pub(super) fn open(dir: PathBuf) {
 }
 
 fn writer_thread_main(dir: &Path) {
+    // Keep background cache serialization below render/audio workers on <=16T CPUs.
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() <= 16) {
+        // SAFETY: lowers priority of the current background cache thread only.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+    }
     let Some(rt) = RUNTIME.get() else {
         return;
     };
@@ -605,11 +700,12 @@ fn writer_thread_main(dir: &Path) {
         }
     };
 
-    let entry_count = catalog.len() as u64;
+    let entry_count = rt.catalog.populate_from(catalog);
     let disk_bytes = journal.data_cursor;
-    *rt.catalog
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner()) = catalog;
+    rt.approx_disk_bytes.store(disk_bytes, Ordering::Relaxed);
+    if disk_bytes >= rt.cap_bytes {
+        rt.cap_reached.store(true, Ordering::Relaxed);
+    }
     COUNTERS.live_entries.store(entry_count, Ordering::Relaxed);
     COUNTERS.disk_bytes.store(disk_bytes, Ordering::Relaxed);
 
@@ -653,26 +749,16 @@ fn writer_thread_main(dir: &Path) {
         };
 
         let tag = item.digest.short_tag();
-        let already_present = rt
-            .catalog
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains_key(&tag);
-        if already_present {
+        if rt.catalog.contains_key(&tag) {
             COUNTERS.duplicates.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 
         match journal.append_entry(&item.digest, &item.ticket.payload) {
             Ok(Some(slot)) => {
-                let total_entries = {
-                    let mut cat = rt
-                        .catalog
-                        .write()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    cat.insert(tag, slot);
-                    cat.len() as u64
-                };
+                let total_entries = rt.catalog.insert(tag, slot);
+                rt.approx_disk_bytes
+                    .store(journal.data_cursor, Ordering::Relaxed);
                 COUNTERS.stored.fetch_add(1, Ordering::Relaxed);
                 COUNTERS
                     .stored_bytes
@@ -750,14 +836,7 @@ impl CacheLookup<'_> {
         }
         let rt = RUNTIME.get()?;
         let tag = self.digest.short_tag();
-        let slot = {
-            let cat = rt
-                .catalog
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-            cat.get(&tag).copied()
-        };
-        let Some(slot) = slot else {
+        let Some(slot) = rt.catalog.get(&tag) else {
             COUNTERS.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -776,13 +855,7 @@ impl CacheLookup<'_> {
             }
             Err(ReadFailure::Corrupt) => {
                 COUNTERS.corrupt.fetch_add(1, Ordering::Relaxed);
-                let mut cat = rt
-                    .catalog
-                    .write()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                if cat.get(&tag) == Some(&slot) {
-                    cat.remove(&tag);
-                }
+                rt.catalog.remove_if_eq(&tag, &slot);
                 None
             }
         }
@@ -820,11 +893,18 @@ impl CacheLookup<'_> {
         {
             return None;
         }
-        if rt.cap_reached.load(Ordering::Relaxed) {
+        let len = payload.len() as u64;
+        let frame_len = (FRAME_HEADER_LEN as u64).saturating_add(len);
+        if rt.cap_reached.load(Ordering::Relaxed)
+            || rt
+                .approx_disk_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(frame_len)
+                > rt.cap_bytes
+        {
             COUNTERS.cap_skipped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let len = payload.len() as u64;
         let reserved = rt
             .pending_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {

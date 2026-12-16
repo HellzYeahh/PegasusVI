@@ -423,9 +423,48 @@ fn auto_a_down() -> bool {
     auto_a_active_at(secs, began.elapsed())
 }
 
-/// Virtual-key codes for PegasusVI overlays (`F1` Settings Menu, `F2` Performance HUD).
+/// Virtual-key codes for PegasusVI overlays (`F1` Settings Menu, `F2` Performance HUD,
+/// `F10` 1-Key Black-Box Forensic Snapshot).
 pub(crate) const SETTINGS_HOTKEY_VK: u8 = 0x70; // VK_F1
 pub(crate) const PERF_HUD_HOTKEY_VK: u8 = 0x71; // VK_F2
+pub(crate) const DIAG_SNAPSHOT_HOTKEY_VK: u8 = 0x79; // VK_F10
+
+/// Pure rising-edge filter for `F10` forensic snapshot capture:
+/// - When `capturing_rebind` is true, passes all keys through untouched so `F1 -> Controls`
+///   keybind capture stays unobstructed.
+/// - Otherwise triggers `on_trigger` once per rising edge of `VK_F10` and strips `VK_F10`
+///   from the key vector delivered to the title.
+fn filter_snapshot_hotkey_with(
+    mut held_keys: Vec<KeyState>,
+    prev_down: &std::sync::atomic::AtomicBool,
+    capturing_rebind: bool,
+    on_trigger: impl FnOnce(),
+) -> Vec<KeyState> {
+    if capturing_rebind {
+        prev_down.store(false, Ordering::Relaxed);
+        return held_keys;
+    }
+    let is_down = held_keys
+        .iter()
+        .any(|k| k.virtual_key == DIAG_SNAPSHOT_HOTKEY_VK);
+    let was_down = prev_down.swap(is_down, Ordering::Relaxed);
+    if is_down && !was_down {
+        on_trigger();
+    }
+    held_keys.retain(|k| k.virtual_key != DIAG_SNAPSHOT_HOTKEY_VK);
+    held_keys
+}
+
+/// Intercepts `F10` (1-Key Black-Box Forensic Snapshot) unconditionally in release &
+/// diagnostic builds, swallowing the key from title visibility unless `F1 -> Controls`
+/// is actively capturing a keybind.
+fn filter_snapshot_hotkey(held_keys: Vec<KeyState>) -> Vec<KeyState> {
+    use std::sync::atomic::AtomicBool;
+    static F10_DOWN: AtomicBool = AtomicBool::new(false);
+    filter_snapshot_hotkey_with(held_keys, &F10_DOWN, mouse::is_capturing_rebind(), || {
+        let _ = pegasus_gpu::diag_snapshot::on_key();
+    })
+}
 
 /// Intercepts `F2` (toggle Perf HUD) and `Shift+F2` (cycle HUD detail level)
 /// on rising edge and strips `F2` from keys delivered to the title.
@@ -1033,6 +1072,7 @@ impl Hub {
         }
         #[cfg(feature = "diagnostics")]
         let raw_keys = filter_diagnostic_hotkeys(raw_keys);
+        let raw_keys = filter_snapshot_hotkey(raw_keys);
         let mut keys = filter_perf_hotkey(raw_keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay, an active mod menu, or pipeline prewarm owns input.
@@ -2821,5 +2861,60 @@ mod auto_a_tests {
             dog.poll_page(&page, super::DOWN, t0 + Duration::from_secs(5)),
             NAV_SUPPRESS_MASK
         );
+    }
+
+    #[test]
+    fn f10_snapshot_hotkey_edge_triggers_swallows_and_yields_to_rebind_capture() {
+        use std::sync::atomic::AtomicBool;
+        let state = AtomicBool::new(false);
+        let key = |vk: u8| super::KeyState {
+            scan_code: 0,
+            code_point: 0,
+            virtual_key: vk,
+            dead_key: false,
+        };
+
+        // Rising edge triggers once and swallows VK_F10 while preserving other keys.
+        let mut triggers = 0u32;
+        let out = super::filter_snapshot_hotkey_with(
+            vec![key(b'W'), key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
+            &state,
+            false,
+            || triggers += 1,
+        );
+        assert_eq!(triggers, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].virtual_key, b'W');
+
+        // Sustained hold must not re-trigger, still swallowed.
+        let out = super::filter_snapshot_hotkey_with(
+            vec![key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
+            &state,
+            false,
+            || triggers += 1,
+        );
+        assert_eq!(triggers, 1);
+        assert!(out.is_empty());
+
+        // Release resets latch; next press triggers again.
+        let _ = super::filter_snapshot_hotkey_with(vec![], &state, false, || triggers += 1);
+        let _ = super::filter_snapshot_hotkey_with(
+            vec![key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
+            &state,
+            false,
+            || triggers += 1,
+        );
+        assert_eq!(triggers, 2);
+
+        // During F1 -> Controls rebind capture, VK_F10 passes through untouched without triggering.
+        let out = super::filter_snapshot_hotkey_with(
+            vec![key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
+            &state,
+            true,
+            || triggers += 1,
+        );
+        assert_eq!(triggers, 2);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].virtual_key, super::DIAG_SNAPSHOT_HOTKEY_VK);
     }
 }

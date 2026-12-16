@@ -58,14 +58,21 @@ pub(crate) fn card_times_enabled() -> bool {
 
 #[inline(always)]
 fn profiling_active() -> bool {
-    pegasus_tracy::ON || card_times_enabled()
+    pegasus_tracy::ON || card_times_enabled() || crate::diag_snapshot::is_recording()
 }
 
 /// Returns true when graphics draws are split by pipeline rather than render-target set.
-pub(crate) use card_times_enabled as draws_by_pipeline;
+#[inline(always)]
+pub(crate) fn draws_by_pipeline() -> bool {
+    card_times_enabled() || crate::diag_snapshot::is_recording()
+}
 
 fn max_marks_per_list() -> usize {
-    if card_times_enabled() { 4095 } else { 255 }
+    if card_times_enabled() || crate::diag_snapshot::is_recording() {
+        4095
+    } else {
+        255
+    }
 }
 
 /// Increments the frame denominator used by [`report`].
@@ -108,6 +115,8 @@ struct ListZoneState {
     active: bool,
     resolved_count: usize,
     measured_resolve: bool,
+    forensic_recorded: bool,
+    forensic_meta: Vec<Option<crate::diag_snapshot::passes::ForensicPassMeta>>,
 }
 
 // SAFETY: `mapped_u64` points to a persistently mapped D3D12 readback buffer owned by `QueryRing`.
@@ -126,9 +135,15 @@ impl ListZones {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// True if at least one timestamp mark was recorded onto this list since last reset.
+    #[inline(always)]
+    pub(crate) fn has_marks(&self) -> bool {
+        self.last_key.load(Ordering::Relaxed) != 0
+    }
+
     /// Clears recorded marks so a recycled command list starts fresh.
     pub(crate) fn reset(&self) {
-        if !profiling_active() {
+        if !profiling_active() && !self.has_marks() {
             return;
         }
         self.last_key.store(0, Ordering::Relaxed);
@@ -137,6 +152,8 @@ impl ListZones {
         st.active = false;
         st.resolved_count = 0;
         st.measured_resolve = false;
+        st.forensic_recorded = false;
+        st.forensic_meta.clear();
     }
 
     /// Clears only the dedup key before replaying a captured micro-stream onto its own list.
@@ -276,10 +293,32 @@ pub(crate) fn own_on(
 /// Closes and resolves timestamps on an arbitrary open command list and its
 /// dedicated `ListZones`.
 pub(crate) fn close_on(cmd: &d3d12::ID3D12GraphicsCommandList, zones: &ListZones) {
-    if !profiling_active() {
+    if !profiling_active() && !zones.has_marks() {
         return;
     }
     resolve_on(cmd, zones);
+}
+
+/// Attaches or updates rich pass metadata on the most recently opened zone of `list`
+/// during a 1-frame `F10` forensic snapshot. Zero cost when not recording.
+pub(crate) fn set_current_forensic_meta(
+    list: &gpu_host::HostList,
+    update: impl FnOnce(&mut crate::diag_snapshot::passes::ForensicPassMeta),
+) {
+    if !crate::diag_snapshot::is_recording() {
+        return;
+    }
+    let mut st = list.card_zones.lock_state();
+    if !st.active || st.entries.is_empty() {
+        return;
+    }
+    st.forensic_recorded = true;
+    let idx = st.entries.len() - 1;
+    if st.forensic_meta.len() <= idx {
+        st.forensic_meta.resize_with(idx + 1, || None);
+    }
+    let slot = st.forensic_meta[idx].get_or_insert_with(Default::default);
+    update(slot);
 }
 
 /// Replays a captured `CmdStream` timestamp mark onto `cmd` and `zones`, preserving
@@ -308,10 +347,15 @@ fn record_mark_on(
 ) {
     zones.last_key.store(combined_key, Ordering::Relaxed);
     let mut st = zones.lock_state();
+    let forensic = crate::diag_snapshot::is_recording();
+    if forensic {
+        st.forensic_recorded = true;
+    }
     if st.entries.is_empty() {
-        st.active = card_times_enabled() || pegasus_tracy::connected();
-        if st.active && st.queries.is_none() {
-            st.queries = allocate_query_ring(max_marks_per_list() as u32 + 2);
+        st.active = card_times_enabled() || pegasus_tracy::connected() || forensic;
+        let needed = max_marks_per_list() as u32 + 2;
+        if st.active && st.queries.as_ref().is_none_or(|q| q.slot_cap < needed) {
+            st.queries = allocate_query_ring(needed);
             st.active = st.queries.is_some();
         }
     }
@@ -328,11 +372,14 @@ fn record_mark_on(
         unsafe { cmd.EndQuery(&q.heap, d3d12::D3D12_QUERY_TYPE_TIMESTAMP, query_idx) };
     }
     st.entries.push(ZoneMark { outer_scope, label });
+    if st.forensic_recorded {
+        st.forensic_meta.push(None);
+    }
 }
 
 /// Writes the closing timestamp and resolves all recorded timestamps on `cmd_list`.
 pub(crate) fn close(cmd_list: &gpu_host::HostList) {
-    if !profiling_active() {
+    if !profiling_active() && !cmd_list.card_zones.has_marks() {
         return;
     }
     resolve_on(cmd_list.raw_d3d_list(), &cmd_list.card_zones);
@@ -486,7 +533,11 @@ fn begin_layer(
     pre: bool,
     zone: &'static str,
 ) {
-    if !profiling_active() || !(card_times_enabled() || pegasus_tracy::connected()) {
+    if !profiling_active()
+        || !(card_times_enabled()
+            || pegasus_tracy::connected()
+            || crate::diag_snapshot::is_recording())
+    {
         return;
     }
     let recycled = spare_layer_pool()
@@ -532,7 +583,7 @@ fn begin_layer(
 
 /// Closes and resolves the timestamp zone of a layer-internal command list.
 pub(crate) fn layer_close(cmd: &d3d12::ID3D12GraphicsCommandList) {
-    if !profiling_active() {
+    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
         return;
     }
     let key = cmd.as_raw() as usize;
@@ -590,7 +641,7 @@ pub(crate) fn sent_at() -> SubmitStamp {
 
 /// Assigns unplaced layer lists on this thread to run immediately before title list `run_idx`.
 pub(crate) fn layers_before(run_idx: usize, queue: usize) {
-    if !profiling_active() {
+    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
         return;
     }
     PENDING_LAYERS.with(|cell| {
@@ -605,7 +656,7 @@ pub(crate) fn layers_before(run_idx: usize, queue: usize) {
 
 /// Extracts all layer lists recorded for a submission, ordered by execution sequence.
 pub(crate) fn layers_sent(run_count: usize, queue: usize) -> Vec<LayerRecord> {
-    if !profiling_active() {
+    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
         return Vec::new();
     }
     layers_before(run_count, queue);
@@ -618,7 +669,7 @@ pub(crate) fn layers_sent(run_count: usize, queue: usize) -> Vec<LayerRecord> {
 pub(crate) use discard_pending_layers as layers_unread;
 
 pub(crate) fn discard_pending_layers() {
-    if !profiling_active() {
+    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
         return;
     }
     let _ = SUBMIT_META.replace(SubmitStamp::BLANK);
@@ -724,7 +775,7 @@ pub(crate) fn stamp_for_queue(queue: &d3d12::ID3D12CommandQueue) -> SubmitStamp 
 /// Processes resolved GPU timestamps from a completed host-side async-compute
 /// command list into the compute queue's `PEGASUS_CARD_TIMES` / Tracy telemetry.
 pub(crate) fn land_compute_zones(zones: &ListZones, stamp: SubmitStamp) {
-    if !profiling_active() {
+    if !profiling_active() && !zones.has_marks() {
         return;
     }
     consume_landed_zones(crate::queues::COMPUTE, zones, stamp);
@@ -732,7 +783,8 @@ pub(crate) fn land_compute_zones(zones: &ListZones, stamp: SubmitStamp) {
 
 /// Processes resolved GPU timestamps for `list` after its flight completes on `queue`.
 pub(crate) fn landed(queue: usize, list: &gpu_host::HostList, stamp: SubmitStamp) {
-    if !profiling_active() {
+    crate::diag_snapshot::targets::mark_list_landed(list.id());
+    if !profiling_active() && !list.card_zones.has_marks() {
         return;
     }
     consume_landed_zones(queue, &list.card_zones, stamp);
@@ -790,7 +842,7 @@ fn queue_telemetry(queue: usize) -> &'static Mutex<QueueTelemetry> {
 }
 
 fn consume_landed_zones(queue: usize, zones: &ListZones, stamp: SubmitStamp) {
-    let st = zones.lock_state();
+    let mut st = zones.lock_state();
     let Some(q) = st
         .queries
         .as_ref()
@@ -801,6 +853,46 @@ fn consume_landed_zones(queue: usize, zones: &ListZones, stamp: SubmitStamp) {
     let sample_len = st.resolved_count + usize::from(st.measured_resolve);
     // SAFETY: flight has completed so D3D12 wrote all `sample_len` u64 timestamps into `q.mapped_u64`.
     let ticks = unsafe { std::slice::from_raw_parts(q.mapped_u64, sample_len) };
+
+    if st.forensic_recorded {
+        st.forensic_recorded = false;
+        let freq = crate::host::host()
+            .and_then(|h| h.queue_clock(queue))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz > 0);
+        let q_name = if queue == crate::queues::MAIN {
+            "graphics"
+        } else {
+            "compute"
+        };
+        let mut forensic_metas = std::mem::take(&mut st.forensic_meta);
+        if forensic_metas.len() < st.entries.len() {
+            forensic_metas.resize_with(st.entries.len(), || None);
+        }
+        let mut batch = Vec::with_capacity(st.entries.len());
+        for (idx, mark) in st.entries.iter().enumerate() {
+            let delta = ticks[idx + 1].saturating_sub(ticks[idx]);
+            let gpu_ms = freq.map_or(0.0, |hz| (delta as f64) * 1000.0 / (hz as f64));
+            let mut meta = forensic_metas[idx].take().unwrap_or_default();
+            if meta.kind == crate::diag_snapshot::passes::PassKind::Other {
+                if mark.label.as_ref() == LIST_OPEN_ZONE {
+                    meta.kind = crate::diag_snapshot::passes::PassKind::ListOpen;
+                } else if mark.label.starts_with("layer:") {
+                    meta.kind = crate::diag_snapshot::passes::PassKind::Layer;
+                }
+            }
+            batch.push(crate::diag_snapshot::passes::LandedPass {
+                queue: q_name,
+                outer_scope: mark.outer_scope,
+                label: mark.label.as_ref().to_owned(),
+                gpu_ms,
+                begin_tick: ticks[idx],
+                end_tick: ticks[idx + 1],
+                meta,
+            });
+        }
+        crate::diag_snapshot::passes::push_landed(batch);
+    }
 
     if card_times_enabled() {
         let mut tel = queue_telemetry(queue)
@@ -1177,10 +1269,9 @@ pub(crate) fn pipeline(pso: &HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(cached)
 }
 
-/// Resolves a shader `(stage, hash)` to its friendly name from `PEGASUS_SHADER_NAMES`, if provided.
-pub(crate) fn program(shader_stage: &str, shader_hash: &str) -> Cow<'static, str> {
+fn shader_symbol_table() -> &'static HashMap<String, String> {
     static SYMBOL_TABLE: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let table = SYMBOL_TABLE.get_or_init(|| {
+    SYMBOL_TABLE.get_or_init(|| {
         let mut map = HashMap::new();
         if let Some(path) = pegasus_core::env::var_os("PEGASUS_SHADER_NAMES")
             && let Ok(contents) = std::fs::read_to_string(path)
@@ -1196,7 +1287,17 @@ pub(crate) fn program(shader_stage: &str, shader_hash: &str) -> Cow<'static, str
             }
         }
         map
-    });
+    })
+}
+
+/// Looks up a user-supplied friendly shader name from `PEGASUS_SHADER_NAMES`, if configured.
+pub(crate) fn external_shader_name(shader_hash: &str) -> Option<String> {
+    shader_symbol_table().get(shader_hash).cloned()
+}
+
+/// Resolves a shader `(stage, hash)` to its friendly name from `PEGASUS_SHADER_NAMES`, if provided.
+pub(crate) fn program(shader_stage: &str, shader_hash: &str) -> Cow<'static, str> {
+    let table = shader_symbol_table();
     match table.get(shader_hash) {
         Some(friendly) if card_times_enabled() => {
             Cow::Owned(format!("{friendly} [{shader_stage} {shader_hash}]"))

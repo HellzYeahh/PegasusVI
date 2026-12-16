@@ -1847,6 +1847,31 @@ fn decode_bc1_fast(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn bc6h_mode_11_preserves_signed_endpoint_bits() {
+        // Mode 11 stores two RGB triples directly as six ten-bit fields.
+        // Cross the sign boundary in both directions using a zero predictor.
+        let mut record = [0u8; 32];
+        record[30] = 10;
+        record[4..16].copy_from_slice(&[1, 0, 0, 1, 0, 0, 31, 31, 30, 31, 0, 2]);
+        let mut block = [0u8; 16];
+        bc6(
+            std::iter::once(record.as_slice()),
+            std::iter::once(block.as_mut_slice()),
+            &[],
+        )
+        .unwrap();
+        let packed = u128::from_le_bytes(block);
+        assert_eq!(packed & 31, 3);
+        let signed = std::array::from_fn(|i| {
+            let field = (packed >> (5 + i * 10)) as i16;
+            (field << 6) >> 6
+        });
+        assert_eq!(signed, [511, -511, -512, 0, -1, -508]);
+        // The anchor has only three bits. Every other zero residual maps to 8.
+        assert_eq!(packed >> 65, 0x4444_4444_4444_4440);
+    }
+
     fn decode_bc1_reference(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
         let blocks = dst.len() / 8;
         let widths = &BC1_WIDTHS;

@@ -189,6 +189,12 @@ pub(crate) fn settle_before_suspend() {
     settle_now(WHY_SYNC);
 }
 
+/// Settles all flights in the air at the end of a 1-frame `F10` forensic snapshot
+/// so every command-list timestamp and intermediate GPU readback has landed.
+pub(crate) fn settle_for_diag_snapshot() {
+    settle_now(WHY_SYNC);
+}
+
 /// Since the last frame-rate line: 0 the most host lists waiting in
 /// `Line::landed` at once; 1 the longest time in microseconds from a
 /// flight's landing to the reset of its lists.

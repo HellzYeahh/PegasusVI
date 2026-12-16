@@ -6,9 +6,8 @@ Extract or build the PegasusVI release directory (`pegasus-public\`) so it looks
 
 ```text
 pegasus-public\
-├── pegasus-launcher.exe     Native Direct2D GUI launcher, PC Health Doctor, Pre-Warmer, Save/Mod Manager & Updater
-├── configure.cmd            CLI first-time setup (alternative to the launcher)
-├── play.cmd                 CLI main launcher (alternative to the launcher)
+├── configure.cmd            Interactive first-time setup
+├── play.cmd                 Main launcher
 ├── settings.example.ini     Example graphics & overlay settings
 ├── controls.example.ini     Optional custom Mouse & Keyboard bindings
 ├── LICENSE
@@ -18,23 +17,20 @@ pegasus-public\
     ├── pegasus.exe          PegasusVI runtime & CLI
     ├── SDL3.dll             Optional gamepad runtime (DualSense / DualShock / XInput)
     ├── D3D12\
-    │   ├── D3D12Core.dll        DirectX 12 Agility SDK 1.621.0 runtime (D3D12SDKVersion = 621)
-    │   └── d3d12SDKLayers.dll   DirectX 12 Agility SDK 1.621.0 debug layers (optional/redistributable)
+    │   └── D3D12Core.dll    DirectX 12 Agility SDK runtime
     ├── shader-replace\      Pre-compiled replacement shaders (*.dxil, *.views, *.interface)
-    ├── dlss\                (Optional) NVIDIA DLSS / FG / RR DLLs (from the optional DLSS release packs)
+    ├── dlss\                (Optional) Drop nvngx_dlss.dll / nvngx_dlssg.dll here
     └── fsr\                 (Optional) Drop amd_fidelityfx_*_dx12.dll here
 ```
 
 > **Note:** Keep your game files, caches (`cache\`), and save data (`data\`) outside any source checkout containing `.pegasus-root`.
->
-> **DirectX 12 Agility SDK `1.621.0` Requirement:** `pegasus.exe` exports `D3D12SDKVersion = 621` and `D3D12SDKPath = ".\D3D12\"`. Both `D3D12Core.dll` and `d3d12SDKLayers.dll` (`1.621.0`) are included in the portable release bundle under `bin\D3D12\`. If building from source into a fresh directory, copy the x64 redistributable binaries from the official `Microsoft.Direct3D.D3D12` `1.621.0` NuGet package (`build\native\bin\x64\`) into `bin\D3D12\`.
 
 ---
 
 ## 2. First-Time Setup
 
-1. Launch **`pegasus-launcher.exe`** (or run **`configure.cmd`** if you prefer CLI setup) and select your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files). This saves the path to `game-dir.txt`.
-2. **NVIDIA GPUs:** Use the launcher's **PC Health → 1-Click Auto-Fix**, or open **PowerShell as Administrator** inside `pegasus-public\` and increase the NVIDIA driver shader heap once (prevents `0x887A0005` Device Removed crashes):
+1. Run **`configure.cmd`** and enter the path to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files). This saves the path to `game-dir.txt`.
+2. **NVIDIA GPUs:** Open **PowerShell as Administrator** inside `pegasus-public\` and increase the NVIDIA driver shader heap once (prevents `0x887A0005` Device Removed crashes):
    ```powershell
    .\bin\pegasus.exe nv-profile --mb 2048
    ```
@@ -45,7 +41,7 @@ pegasus-public\
 
 ## 3. Choosing a Console Profile
 
-Configure **Profile Type** (`Xbox Series X` or `Xbox Series S`) directly from **`F1` → `Graphics` → `Profile Type`** and click **Save & Restart (`F5`)** to persist it in `settings.ini`, or override it per-launch in `options.ini` (`console = ...`) or via `PEGASUS_CONSOLE`:
+Set `console` in `options.ini` or pass `PEGASUS_CONSOLE`:
 
 | Profile | Recommended VRAM | Behavior |
 |---|---|---|

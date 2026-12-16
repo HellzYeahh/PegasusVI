@@ -12,8 +12,11 @@ pub mod menu_ui;
 pub mod perf; // F2 performance telemetry HUD
 mod specs;
 
+pub(crate) use specs::snapshot as specs_snapshot;
+
 use std::sync::Mutex;
 use std::sync::atomic::{self, Ordering};
+use std::time::{Duration, Instant};
 
 use draw::{Rect, draw_sparkline, fill_gradient_bar, fill_rounded_rect, stroke_rounded_rect};
 use font::FontRole;
@@ -75,6 +78,11 @@ pub enum RowStyle {
         capacity: usize,
         colour: [u8; 3],
     },
+    /// Obsidian & Gold auto-expiring notification banner (e.g. `F10` Forensic Snapshot toast).
+    Toast {
+        title: String,
+        detail: String,
+    },
 }
 
 /// Text span inside a panel row (`column == 0` left-aligned, `column > 0` right-aligned or positioned).
@@ -121,13 +129,15 @@ enum AnchorSlot {
     TopLeft = 1,
     TopCenter = 2,
     CustomMod = 3,
+    BottomCenter = 4,
 }
 
-const ALL_ANCHORS: [AnchorSlot; 4] = [
+const ALL_ANCHORS: [AnchorSlot; 5] = [
     AnchorSlot::Center,
     AnchorSlot::TopLeft,
     AnchorSlot::TopCenter,
     AnchorSlot::CustomMod,
+    AnchorSlot::BottomCenter,
 ];
 
 struct LayerSlot {
@@ -136,7 +146,12 @@ struct LayerSlot {
     payload: Mutex<Option<(u64, OverlayPayload)>>,
 }
 
-static LAYERS: [LayerSlot; 4] = [
+static LAYERS: [LayerSlot; 5] = [
+    LayerSlot {
+        visible: atomic::AtomicBool::new(false),
+        revision: atomic::AtomicU64::new(0),
+        payload: Mutex::new(None),
+    },
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
@@ -163,6 +178,8 @@ static VISIBILITY_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_REVISION: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static LAST_OUTPUT_SIZE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static LIVE_MOD_RECT: Mutex<Option<(i32, i32, u32, u32, u32, u32)>> = Mutex::new(None);
+static TOAST_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static TOAST_EXPIRES_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn publish_layer(anchor: AnchorSlot, payload: OverlayPayload) {
     let layer = &LAYERS[anchor as usize];
@@ -218,8 +235,43 @@ pub(crate) fn clear_top_card() {
     clear_layer(AnchorSlot::TopCenter);
 }
 
+/// Shows a crisp Obsidian & Gold bottom-center HUD toast notification for `duration`.
+pub fn show_toast(title: &str, detail: &str, duration: Duration) {
+    let card = Card {
+        columns: 72,
+        rows: vec![Line {
+            look: RowStyle::Toast {
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+            },
+            pieces: Vec::new(),
+        }],
+    };
+    *TOAST_EXPIRES_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + duration);
+    TOAST_ACTIVE.store(true, Ordering::Release);
+    publish_layer(AnchorSlot::BottomCenter, OverlayPayload::Card(card));
+}
+
+/// Auto-clears the HUD toast once its expiry time elapses (single relaxed atomic check when idle).
+#[inline]
+pub(crate) fn tick_toast() {
+    if !TOAST_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let expired = {
+        let guard = TOAST_EXPIRES_AT.lock().unwrap_or_else(|p| p.into_inner());
+        guard.is_none_or(|deadline| Instant::now() >= deadline)
+    };
+    if expired {
+        TOAST_ACTIVE.store(false, Ordering::Release);
+        *TOAST_EXPIRES_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        clear_layer(AnchorSlot::BottomCenter);
+    }
+}
+
 /// Returns `true` if any overlay is currently visible.
 pub(crate) fn menu_visible() -> bool {
+    tick_toast();
     ANY_VISIBLE.load(Ordering::Acquire)
 }
 
@@ -337,6 +389,14 @@ const HUD_PILL_H: i32 = 38;
 
 fn panel_logical_size(panel: &Card) -> (i32, i32) {
     if panel.rows.len() == 1
+        && let RowStyle::Toast { title, detail } = &panel.rows[0].look
+    {
+        let title_w = font::measure_text(FontRole::UiSemibold, 13, title).0 as i32;
+        let detail_w = font::measure_text(FontRole::MonoSemibold, 13, detail).0 as i32;
+        let w = (title_w.max(detail_w) + 52).clamp(320, 860);
+        return (w, 60);
+    }
+    if panel.rows.len() == 1
         && let RowStyle::Pill(segments) = &panel.rows[0].look
     {
         let mut w = 24;
@@ -362,6 +422,7 @@ fn panel_logical_size(panel: &Card) -> (i32, i32) {
             RowStyle::Pill(_) => HUD_PILL_H,
             RowStyle::Meter { thick, .. } => i32::from(*thick) + 8,
             RowStyle::StripGraph { .. } => HUD_STRIP_H + 4,
+            RowStyle::Toast { .. } => 52,
             RowStyle::Body => HUD_ROW_H,
         };
     }
@@ -379,8 +440,13 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
     let si = |v: i32| (v as f32 * s).round() as i32;
 
     let card = Rect::new(1, 1, width as i32 - 2, height as i32 - 2);
+    let is_toast = panel.rows.len() == 1 && matches!(panel.rows[0].look, RowStyle::Toast { .. });
     let is_pill = panel.rows.len() == 1 && matches!(panel.rows[0].look, RowStyle::Pill(_));
-    let radius = if is_pill { 12.0 * s } else { 9.0 * s };
+    let radius = if is_pill || is_toast {
+        12.0 * s
+    } else {
+        9.0 * s
+    };
     fill_rounded_rect(&mut pixels, width, height, card, radius, CARD_BG, 1.0);
     stroke_rounded_rect(
         &mut pixels,
@@ -389,7 +455,7 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
         card,
         radius,
         (1.15 * s).max(1.0),
-        BORDER,
+        if is_toast { ACCENT_MID } else { BORDER },
         1.0,
     );
 
@@ -403,6 +469,50 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
         ACCENT_MID,
         ACCENT_RIGHT,
     );
+
+    if is_toast && let RowStyle::Toast { title, detail } = &panel.rows[0].look {
+        let badge = Rect::new(card.x + si(14), card.y + si(14), si(4), card.h - si(26));
+        fill_rounded_rect(
+            &mut pixels,
+            width,
+            height,
+            badge,
+            2.0 * s,
+            tone_rgb(Shade::Active),
+            1.0,
+        );
+        let text_x = card.x + si(28);
+        let avail_w = (card.w - si(42)).max(40) as u32;
+        font::draw_text(
+            &mut pixels,
+            width,
+            height,
+            text_x,
+            card.y + si(12),
+            avail_w,
+            FontRole::UiSemibold,
+            spx(13.0),
+            title,
+            tone_rgb(Shade::Value),
+        );
+        font::draw_text(
+            &mut pixels,
+            width,
+            height,
+            text_x,
+            card.y + si(32),
+            avail_w,
+            FontRole::MonoSemibold,
+            spx(13.0),
+            detail,
+            tone_rgb(Shade::Heading),
+        );
+        return Bitmap {
+            width,
+            height,
+            texels: pixels,
+        };
+    }
 
     if is_pill && let RowStyle::Pill(segments) = &panel.rows[0].look {
         let lbl_px = spx(11.0);
@@ -676,7 +786,7 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                 );
                 rh
             }
-            RowStyle::Body | RowStyle::Pill(_) => {
+            RowStyle::Body | RowStyle::Pill(_) | RowStyle::Toast { .. } => {
                 let rh = si(HUD_ROW_H);
                 draw_row_spans(
                     &mut pixels,
@@ -1004,7 +1114,7 @@ mod uploader {
         ((raw * 8.0).round() / 8.0).clamp(0.75, 2.25)
     }
 
-    static SURFACES: [Mutex<Option<AnchorSurface>>; 4] = [const { Mutex::new(None) }; 4];
+    static SURFACES: [Mutex<Option<AnchorSurface>>; 5] = [const { Mutex::new(None) }; 5];
 
     struct HudRasterJob {
         rev: u64,
@@ -1391,6 +1501,12 @@ mod uploader {
             AnchorSlot::Center => ((width - sub.Width) / 2, (height - sub.Height) / 2),
             AnchorSlot::TopLeft => (pad, pad),
             AnchorSlot::TopCenter => ((width - sub.Width) / 2, pad),
+            AnchorSlot::BottomCenter => {
+                let y = height
+                    .saturating_sub(sub.Height)
+                    .saturating_sub(pad.max(20));
+                ((width - sub.Width) / 2, y)
+            }
             AnchorSlot::CustomMod => {
                 let (mode, ox, oy) = surf.custom_pos;
                 let max_x = (width - sub.Width) as i32;

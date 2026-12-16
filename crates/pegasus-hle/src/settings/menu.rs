@@ -297,6 +297,7 @@ fn is_toggle_setting(def: &Setting) -> bool {
             | Target::FrameGenerationEnabled
             | Target::RayReconstruction
             | Target::FullRt
+            | Target::DisableLocalExposure
             | Target::HighVramResident
     )
 }
@@ -310,6 +311,7 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
         Target::FrameGenerationEnabled
         | Target::RayReconstruction
         | Target::FullRt
+        | Target::DisableLocalExposure
         | Target::HighVramResident => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
         _ => match opt.saved {
             Some(i) => opt.spec.choices[i].value != 0.0,

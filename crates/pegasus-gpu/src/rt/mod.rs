@@ -53,8 +53,12 @@ pub(crate) use self::device::{
     SLOT_INSTANCES, SLOT_POOL, counters, instances_view, is_positions_slot, pool, status_info,
 };
 pub(crate) use self::memory::{block, freed, window_opened};
+pub(crate) use self::omm::{
+    OmmPolicy as OmmPolicySnapshot, OmmTelemetry as OmmTelemetrySnapshot,
+    active_policy as omm_policy_snapshot, telemetry as omm_telemetry,
+    telemetry as omm_telemetry_snapshot, trim_to_pressure as trim_omm,
+};
 pub use self::omm::{pair_bvh_geometry, record_hit_record_tls, register_hit_record_table};
-pub(crate) use self::omm::{telemetry as omm_telemetry, trim_to_pressure as trim_omm};
 pub(crate) use self::records::{released, size_copied, structure};
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::report::report;

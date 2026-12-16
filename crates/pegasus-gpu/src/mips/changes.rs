@@ -346,7 +346,7 @@ pub(super) fn filled(
     }
     held.level0.slices.extend(made.level0);
     if held.range.cpu_reads_level0 && held.level0.image.is_none() {
-        held.level0.image = level0_image(&mut held.level0.slices, form);
+        held.level0.image = level0_image(&mut held.level0.slices, form.layout());
     }
     let Some(change) = held.open_changes.iter_mut().find(|c| c.number == number) else {
         return;
@@ -363,10 +363,13 @@ pub(super) fn filled(
     settle(&mut layer.store, handle, held);
 }
 
-/// The plain image of level 0 once every slice of `shape`'s layout has one.
-fn level0_image(slices: &mut BTreeMap<u32, Vec<u8>>, form: &LevelShape) -> Option<PlainLevel> {
-    let laid = form.layout();
-    if (slices.len() as u32) < laid.slices {
+/// Level 0 is ready once each array layer (one for a volume) has arrived.
+fn level0_image(
+    slices: &mut BTreeMap<u32, Vec<u8>>,
+    laid: &pegasus_formats::texture::Layout,
+) -> Option<PlainLevel> {
+    let layers = layout_layers(laid);
+    if (slices.len() as u32) < layers {
         return None;
     }
     let top = laid.mips.first()?;
@@ -376,11 +379,41 @@ fn level0_image(slices: &mut BTreeMap<u32, Vec<u8>>, form: &LevelShape) -> Optio
         bytes: joined.into(),
         width: laid.desc.width,
         height: laid.desc.height,
-        depth: laid.slices,
+        depth: top.depth.max(layers),
         row_len: laid.desc.element_bytes * top.width,
         rows: top.height,
     };
     Some(image)
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_top_of_volume_is_one_piece_with_all_depth_planes() {
+    use pegasus_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    let texture = Texture::new(&TextureDesc {
+        dimension: Dimension::Tex3d,
+        width: 32,
+        height: 64,
+        depth_or_array: 32,
+        mips: 1,
+        format: 10,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_S,
+    })
+    .unwrap();
+    let layout = &texture.planes[0].layout;
+    let mut tiled = vec![0; layout.size as usize];
+    for z in 0..32 {
+        tiled[layout.offset(0, 3, 5, z).unwrap() as usize] = (z + 1) as u8;
+    }
+    let plain = super::detile::tight_level0(layout, &tiled, 0).unwrap();
+    let mut slices = BTreeMap::from([(0, plain)]);
+    let image = level0_image(&mut slices, layout).unwrap();
+    assert_eq!((image.row_len, image.rows, image.depth), (256, 64, 32));
+    assert_eq!(image.bytes.len(), 256 * 64 * 32);
+    for z in 0..32 {
+        assert_eq!(image.bytes[(z * 64 + 5) * 256 + 3 * 8], (z + 1) as u8);
+    }
 }
 
 /// Finishes `held`'s changes from the oldest while they are ready; stops at

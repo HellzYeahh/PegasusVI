@@ -344,9 +344,77 @@ impl Wide {
     }
 }
 
+/// Whole TTDB files only. The caller has already resolved a mounted path.
+/// Keep the original available for a missing, locked or unreadable override.
+fn ttdb_override(root: &Path, request: &[u16]) -> Option<Vec<u16>> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let path = String::from_utf16(
+        request
+            .strip_prefix(&VERBATIM_WIDE_PREFIX)
+            .unwrap_or(request),
+    )
+    .ok()?;
+    if !path
+        .get(path.len().checked_sub(5)?..)?
+        .eq_ignore_ascii_case(".ttpf")
+    {
+        return None;
+    }
+    let mut parts = path.split(['/', '\\']);
+    if !parts.next()?.eq_ignore_ascii_case("G:")
+        || !parts.next()?.eq_ignore_ascii_case("data")
+        || !parts.next()?.eq_ignore_ascii_case("ttdb")
+    {
+        return None;
+    }
+    let mut candidate = root.to_path_buf();
+    for part in ["mods", "vfs", "data", "ttdb"].into_iter().chain(parts) {
+        // Reject relative components, streams, drive prefixes, wildcards,
+        // Windows device names and aliases normalized by Win32.
+        if part.is_empty()
+            || part.ends_with('.')
+            || !part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return None;
+        }
+        let stem = part.split('.').next()?.to_ascii_uppercase();
+        if matches!(stem.as_str(), "" | "CON" | "PRN" | "AUX" | "NUL")
+            || matches!(
+                stem.as_bytes(),
+                [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+            )
+        {
+            return None;
+        }
+        candidate.push(part);
+        let info = candidate.symlink_metadata().ok()?;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    if !candidate.is_file() {
+        return None;
+    }
+    Some(candidate.as_os_str().encode_wide().chain([0]).collect())
+}
+
+fn read_only_open(access: u32, disposition: u32, flags: u32) -> bool {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, OPEN_EXISTING};
+    access == GENERIC_READ && disposition == OPEN_EXISTING && flags & FILE_FLAG_DELETE_ON_CLOSE == 0
+}
+
 fn wide(path: *const u16) -> Wide {
+    wide_open(path, false).0
+}
+
+fn wide_open(path: *const u16, read_only: bool) -> (Wide, Option<Vec<u16>>) {
     if path.is_null() {
-        return Wide(path, None);
+        return (Wide(path, None), None);
     }
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
@@ -355,7 +423,15 @@ fn wide(path: *const u16) -> Wide {
     };
     let resolved = translate(path_slice);
     log_path_translation(path_slice, resolved.as_deref());
-    Wide(path, resolved)
+    let alternate = if read_only && resolved.is_some() {
+        static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| Some(std::env::current_exe().ok()?.parent()?.parent()?.to_owned()))
+            .as_deref()
+            .and_then(|root| ttdb_override(root, path_slice))
+    } else {
+        None
+    };
+    (Wide(path, resolved), alternate)
 }
 
 fn log_path_translation(source: &[u16], rewritten: Option<&[u16]>) {
@@ -394,16 +470,30 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
-        p.ptr(),
-        access,
-        share,
-        security,
-        disposition,
-        flags,
-        template,
-    )
+    open_file_w(path, access, share, security, disposition, flags, template).0
+}
+
+/// The second result tells DirectStorage to bypass the original file's
+/// decoded-block cache, even for an override of identical length and mtime.
+pub(super) fn open_file_w(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> (Handle, bool) {
+    let (p, alternate) = wide_open(path, read_only_open(access, disposition, flags));
+    let create = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle);
+    let open = |name| create(name, access, share, security, disposition, flags, template);
+    if let Some(name) = alternate {
+        let handle = open(name.as_ptr());
+        if handle as isize != -1 {
+            return (handle, true);
+        }
+    }
+    (open(p.ptr()), false)
 }
 
 pub extern "system" fn CreateFileA(
@@ -973,6 +1063,60 @@ mod tests {
             "output must be NUL-terminated"
         );
         String::from_utf16_lossy(&units[..units.len() - 1])
+    }
+
+    #[test]
+    fn only_existing_read_handles_may_shadow_ttdb() {
+        const READ: u32 = 0x8000_0000;
+        assert!(read_only_open(READ, 3, 0x4000_0000));
+        for access in [0, 0x4000_0000, READ | 2, READ | 0x10000, 0x1000_0000] {
+            assert!(!read_only_open(access, 3, 0));
+        }
+        for mode in [1, 2, 4, 5] {
+            assert!(!read_only_open(READ, mode, 0));
+        }
+        assert!(!read_only_open(READ, 3, 0x0400_0000));
+    }
+
+    #[test]
+    fn ttdb_shadow_requires_exact_mounted_relative_path() {
+        let root = std::env::temp_dir().join(format!("pegasus-ttdb-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder = root.join(r"mods\vfs\data\ttdb\lighting");
+        std::fs::create_dir_all(&folder).unwrap();
+        let lookup = |path| ttdb_override(&root, &encode_wide(path));
+        let asset = folder.join("probe.ttpf");
+        let request = r"G:\data\ttdb\lighting\probe.ttpf";
+        assert!(lookup(request).is_none());
+        std::fs::write(&asset, b"synthetic").unwrap();
+        std::fs::write(folder.join("probe.rpf"), b"synthetic").unwrap();
+        std::fs::create_dir(folder.join("folder.ttpf")).unwrap();
+        for path in [
+            request,
+            "g:/DATA/ttdb/lighting/probe.TTPF",
+            r"\\?\G:\data\ttdb\lighting\probe.ttpf",
+        ] {
+            let resolved = decode_zwide(&lookup(path).unwrap());
+            assert_eq!(
+                std::fs::canonicalize(resolved).unwrap(),
+                asset.canonicalize().unwrap()
+            );
+        }
+        for path in [
+            r"T:\data\ttdb\lighting\probe.ttpf",
+            r"G:data\ttdb\lighting\probe.ttpf",
+            r"G:\data\ttdb\lighting\probe.rpf",
+            r"G:\data\ttdb\lighting\folder.ttpf",
+            r"G:\data\ttdb\lighting\..\lighting\probe.ttpf",
+            r"G:\data\ttdb\lighting\.\probe.ttpf",
+            r"G:\data\ttdb\lighting\\probe.ttpf",
+            r"G:\data\ttdb\lighting\probe.ttpf:stream.ttpf",
+            r"G:\data\ttdb\lighting\NUL.ttpf",
+            r"G:\data\ttdb\other\probe.ttpf",
+        ] {
+            assert!(lookup(path).is_none(), "{path}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

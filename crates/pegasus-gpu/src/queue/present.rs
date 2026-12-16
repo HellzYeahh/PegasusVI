@@ -137,6 +137,7 @@ pub(super) extern "system" fn present(
     if let Some(&then) = AFTER_PRESENT.get() {
         then();
     }
+    crate::diag_snapshot::on_present_completed(frame);
     // The profiler's frame runs from one present to the next.
     tracy::frame_mark();
     S_OK

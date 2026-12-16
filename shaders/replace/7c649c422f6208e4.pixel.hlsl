@@ -272,8 +272,9 @@ PSOutput main(PSInput inp) {
 
     // Tonemapping + 3D LUT color grading (or rational filmic fallback).
     if (use_lut) {
-        const float4 r3c0 = CB4(960);
         float local_gain = 1.0f;
+#ifndef PEGASUS_DISABLE_LOCAL_EXPOSURE
+        const float4 r3c0 = CB4(960);
         if (asuint(r3c0.x) != 0u) {
             const float4 strip4 = strip_tex.Load(int3(4, 0, 0));
             const float log_exp = log2(exp_in);
@@ -292,6 +293,7 @@ PSOutput main(PSInput inp) {
             const float slope = (key_ev > 0.0f) ? r3c0.z : r3c0.y;
             local_gain = exp2(mad(slope, key_ev, mad(r3c0.w, detail, -2.4739310741424560546875f - (log_exp + log_l))));
         }
+#endif
 
         const float2 r040 = CB4(64).xy;
         const float4 r520 = CB4(1312);

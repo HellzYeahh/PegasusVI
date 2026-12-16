@@ -1561,6 +1561,81 @@ pub(crate) fn set_capturing_rebind(capturing: bool, listening: bool) {
     }
 }
 
+/// True while the `F1 -> Controls` menu is actively waiting for the user to press a rebind key.
+#[inline]
+pub(crate) fn is_capturing_rebind() -> bool {
+    REBIND_CAPTURING.load(Ordering::Acquire)
+}
+
+/// Returns a sanitized snapshot of active controls configuration and keybinds
+/// (strictly parsed option/binding values, zero filesystem paths) for `F10` diagnostics.
+pub(crate) fn controls_snapshot() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    out.push((
+        "input_mode".to_owned(),
+        guard.input_mode.as_str().to_owned(),
+    ));
+    out.push(("profile".to_owned(), guard.profile.as_str().to_owned()));
+    out.push((
+        "mouse_camera".to_owned(),
+        if guard.mouse_camera_direct {
+            "direct".to_owned()
+        } else {
+            "stick".to_owned()
+        },
+    ));
+    out.push(("map_mouse".to_owned(), guard.map_mouse.to_string()));
+    out.push(("prompts".to_owned(), guard.prompt_pref.as_str().to_owned()));
+    out.push(("sensitivity".to_owned(), format!("{:.3}", guard.sens)));
+    out.push((
+        "ads_sensitivity".to_owned(),
+        format!("{:.3}", guard.ads_sens),
+    ));
+    out.push(("invert_y".to_owned(), guard.invert_y.to_string()));
+    out.push((
+        "wheel_scroll_invert".to_owned(),
+        guard.wheel_invert.to_string(),
+    ));
+    out.push(("lmb_melee".to_owned(), guard.lmb_melee.to_string()));
+    out.push((
+        "vehicle_auto_center".to_owned(),
+        guard.vehicle_auto_center.as_str().to_owned(),
+    ));
+    out.push((
+        "keyboard_driving".to_owned(),
+        guard.keyboard_driving.to_string(),
+    ));
+
+    let mut extra: Vec<(String, String)> = guard
+        .entries
+        .iter()
+        .filter(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            !matches!(
+                kl.as_str(),
+                "input_mode"
+                    | "profile"
+                    | "mouse_camera"
+                    | "map_mouse"
+                    | "prompts"
+                    | "sensitivity"
+                    | "ads_sensitivity"
+                    | "invert_y"
+                    | "wheel_scroll_invert"
+                    | "lmb_melee"
+                    | "vehicle_auto_center"
+                    | "keyboard_driving"
+            ) && !v.contains('\\')
+                && !v.contains('/')
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(extra);
+    out
+}
+
 pub(crate) fn take_rebind_mouse_vk() -> Option<u8> {
     match REBIND_MOUSE_VK.swap(0, Ordering::AcqRel) {
         0 => None,

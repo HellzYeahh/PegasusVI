@@ -34,6 +34,7 @@ pub(crate) mod samplers;
 pub(crate) mod seh_guard;
 
 pub use make::keep_pso_resident;
+pub use manifest::static_shader_abi_hex;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -97,6 +98,34 @@ pub(crate) struct Translated {
     pub(crate) writes_images: bool,
     pub(crate) group_size: Option<[u32; 3]>,
     pub(crate) from_override: bool,
+    pub(crate) override_variant: &'static str,
+}
+
+fn classify_override_variant(path: Option<&std::path::Path>) -> &'static str {
+    let Some(p) = path else {
+        return "stock";
+    };
+    for comp in p.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("no-local-exposure") {
+            return "no-local-exposure";
+        }
+        if name.eq_ignore_ascii_case("var-lds") {
+            return "var-lds";
+        }
+        if name.eq_ignore_ascii_case("full-rt") {
+            return "full-rt";
+        }
+        if name.eq_ignore_ascii_case("nvidia-od") {
+            return "nvidia-od";
+        }
+        if name.eq_ignore_ascii_case("counts") {
+            return "counts";
+        }
+    }
+    "replace"
 }
 
 /// Cumulative translation time in nanoseconds: `[active_work_ns, contended_wait_ns]`.
@@ -250,6 +279,7 @@ impl Shader {
                 let replaced_path =
                     crate::shader_replace::apply(effective_hash, self.stage, &mut tr.host);
                 tr.from_override = replaced_path.is_some();
+                tr.override_variant = classify_override_variant(replaced_path.as_deref());
                 if standalone_fallback && !tr.from_override {
                     outcome = Err(
                         "untranslatable shader whose standalone replacement was refused".to_owned(),
@@ -450,6 +480,7 @@ pub(crate) fn quad_mask_stage(front_stage: &Shader) -> Option<Arc<Shader>> {
         writes_images: false,
         group_size: None,
         from_override: false,
+        override_variant: "stock",
     }));
 
     let synthesized = Shader {
@@ -530,6 +561,7 @@ fn assemble_translated(host: HostShader, progs: Vec<NativeProgram>) -> Translate
         writes_images: writes_textures,
         group_size: group_threads,
         from_override: false,
+        override_variant: "stock",
     }
 }
 

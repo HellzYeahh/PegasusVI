@@ -188,6 +188,15 @@ pub fn set_active_input(is_pad: bool, is_playstation: bool) {
     }
 }
 
+/// Returns the live active input device label (`keyboard_mouse`, `xbox`, or `playstation`).
+pub fn active_device_label() -> &'static str {
+    match ACTIVE_DEVICE.load(Ordering::Acquire) {
+        DEVICE_PLAYSTATION => "playstation",
+        DEVICE_XBOX => "xbox",
+        _ => "keyboard_mouse",
+    }
+}
+
 /// Resolves the icon movie style to serve right now (`None` = keep stock Xbox icons).
 pub fn active_style() -> Option<Style> {
     match preference() {

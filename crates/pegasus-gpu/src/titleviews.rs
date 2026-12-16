@@ -6,7 +6,9 @@
 //! which other addresses do the same bytes show ([`aliases_of_block`] and
 //! [`aliases_of_range`], for the write guards).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// One view: its length in bytes, and where it starts in which section.
@@ -43,6 +45,28 @@ fn locked() -> MutexGuard<'static, ViewMap> {
     MAP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Only MAP writers advance this sequence, under the mutex and *before*
+// editing either index (also safe on unwind). Only a reader holding that
+// same mutex can seed a span. Thus no reader can get a new stamp with old
+// data, and a hit needs just one acquire to validate its private snapshot.
+// At saturation permanently use the locked path instead of reusing a stamp.
+static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn invalidate_spans() {
+    let next = SEQUENCE.load(Ordering::Relaxed).saturating_add(1);
+    SEQUENCE.store(next, Ordering::Release);
+}
+
+// No mapping, section handle or pointer escapes the lock. As in
+// aliases_of_range, xmem removes overlapping views before placing new ones.
+// Cache positive coverage only. The caller's Reading still pins the bytes.
+const SLOTS: usize = 32;
+thread_local! {
+    static SPANS: [Cell<(u64, usize, usize)>; SLOTS] = const {
+        [const { Cell::new((0, 0, 0)) }; SLOTS]
+    };
+}
+
 impl ViewMap {
     /// The view that holds `address`, with its start.
     fn holding(&self, address: usize) -> Option<(usize, Mapping)> {
@@ -76,6 +100,7 @@ impl ViewMap {
     /// `mapping` now shows at `start`, replacing whatever view started
     /// there.
     fn place(&mut self, start: usize, mapping: Mapping) {
+        invalidate_spans();
         if let Some(replaced) = self.by_address.insert(start, mapping) {
             self.reindex(start, replaced, false);
         }
@@ -177,6 +202,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             .range(at.saturating_add(1)..stop)
             .map(|(&s, _)| s),
     );
+    if !starts.is_empty() {
+        invalidate_spans();
+    }
     for start in starts {
         if let Some(mapping) = map.by_address.remove(&start) {
             map.reindex(start, mapping, false);
@@ -190,8 +218,17 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// mapping of the range from changing
 /// (`crate::watch::title_memory_reading_now`).
 pub(crate) fn shown(from: usize, bytes: usize) -> bool {
+    let Some(stop) = from.checked_add(bytes.max(1)) else {
+        return false;
+    };
+    let block = from / BLOCK;
+    let slot = (block ^ (block >> 5)) % SLOTS;
+    let (stamp, lo, hi) = SPANS.with(|spans| spans[slot].get());
+    if lo <= from && stop <= hi && stamp == SEQUENCE.load(Ordering::Acquire) {
+        return true;
+    }
+    // A miss or concurrent change goes straight to the authoritative map.
     let map = locked();
-    let stop = from + bytes.max(1);
     let Some((start, mapping)) = map.holding(from) else {
         return false;
     };
@@ -201,6 +238,10 @@ pub(crate) fn shown(from: usize, bytes: usize) -> bool {
             Some(next) => covered += next.bytes,
             None => return false,
         }
+    }
+    let stamp = SEQUENCE.load(Ordering::Relaxed);
+    if stamp != u64::MAX {
+        SPANS.with(|spans| spans[slot].set((stamp, start, covered)));
     }
     true
 }
@@ -316,6 +357,50 @@ mod tests {
         assert_eq!(aliases_of_block(base + 20 * b), Vec::<usize>::new());
         views_gone(base, 32 * b);
         assert!(!shown(base + 10 * b, 1));
+    }
+
+    #[test]
+    fn cached_coverage_follows_other_threads_replacing_and_removing_views() {
+        const BASE: usize = 0x7650_0000_0000;
+        let phase = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for side in 0..2 {
+                let phase = &phase;
+                scope.spawn(move || {
+                    let start = BASE + side * BLOCK;
+                    for round in 0..512 {
+                        match round % 3 {
+                            0 => place_view(start, BLOCK, 0x5ec7_1010 + side, 0),
+                            1 => place_view(start, BLOCK / 2, 0x5ec7_1010 + side, 0),
+                            _ => views_gone(start, BLOCK),
+                        }
+                        phase.wait();
+                        phase.wait();
+                    }
+                });
+            }
+            for _ in 0..2 {
+                let phase = &phase;
+                scope.spawn(move || {
+                    let mut correct = true;
+                    for round in 0..512 {
+                        // During publication either result is possible for the
+                        // inside, but never coverage past the second block.
+                        correct &= !shown(BASE, 2 * BLOCK + 1);
+                        phase.wait();
+                        for _ in 0..2 {
+                            correct &= shown(BASE, 2 * BLOCK) == (round % 3 == 0);
+                            correct &= shown(BASE, 0) == (round % 3 != 2);
+                            correct &= shown(BASE + BLOCK, BLOCK) == (round % 3 == 0);
+                        }
+                        phase.wait();
+                    }
+                    assert!(correct);
+                });
+            }
+        });
+        views_gone(BASE, 2 * BLOCK);
+        assert!(!shown(usize::MAX, 1));
     }
 
     /// Not a check: how long the views of a frame reset take to look up,

@@ -33,6 +33,7 @@ impl HostList {
             && crate::perf_flags::opt_coalesce_lists()
             && crate::perf_flags::opt_coalesce_v2()
             && !crate::pix::capturing()
+            && !crate::diag_snapshot::is_recording()
             && !diag_timing
             && !super::dred_on()
     }
@@ -41,7 +42,7 @@ impl HostList {
     /// directly onto the underlying D3D12 command list in exact program order.
     #[inline]
     pub(crate) fn materialize_stream(&self) {
-        if self.coalesce.is_stream_capturing() {
+        if self.coalesce.is_stream_capturing() && !self.coalesce.is_host_closed() {
             self.coalesce.materialize_into(self);
         }
     }
@@ -135,6 +136,7 @@ impl HostList {
             && self.for_title
             && crate::perf_flags::opt_coalesce_lists()
             && !crate::pix::capturing()
+            && !crate::diag_snapshot::is_recording()
             && self.is_pure_barrier_only();
         if pure_barrier {
             // If Coalesce 2.0 captured this pure-barrier list in CmdStream without
@@ -155,6 +157,7 @@ impl HostList {
             && self.for_title
             && crate::perf_flags::opt_coalesce_lists()
             && !crate::pix::capturing()
+            && !crate::diag_snapshot::is_recording()
             && !self.closes_at_write()
             && !self.is_gpu_empty();
         if defer && !self.coalesce.is_host_closed() {
@@ -165,6 +168,7 @@ impl HostList {
         // captured stream commands onto `self.list` before `Close()`.
         if self.coalesce.is_stream_capturing() {
             if self.is_gpu_empty() {
+                self.coalesce.discard_stream();
                 self.finish_close_discard();
                 return;
             }

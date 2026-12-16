@@ -667,9 +667,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let diag_active = crate::passrec::is_recording()
             || crate::capture::bytes_wanted().is_some()
-            || crate::capture::listed(crate::queue::presented().saturating_add(1));
+            || crate::capture::listed(crate::queue::presented().saturating_add(1))
+            || crate::diag_snapshot::is_recording();
         #[cfg(not(feature = "diagnostics"))]
-        let diag_active = false;
+        let diag_active = crate::diag_snapshot::is_recording();
         let can_continue = crate::perf_flags::opt_indirect_coalesce()
             && !diag_active
             && max == 1
@@ -807,9 +808,21 @@ impl State {
         }
         if !dispatch {
             self.counts.draws += 1;
+            if crate::diag_snapshot::is_recording() {
+                crate::cardzones::set_current_forensic_meta(list, |m| {
+                    m.kind = crate::diag_snapshot::passes::PassKind::IndirectDraw;
+                    m.draw_count = m.draw_count.saturating_add(max.max(1));
+                });
+            }
             return true;
         }
         self.counts.dispatches += 1;
+        if crate::diag_snapshot::is_recording() {
+            crate::cardzones::set_current_forensic_meta(list, |m| {
+                m.kind = crate::diag_snapshot::passes::PassKind::IndirectDispatch;
+                m.dispatch_count = m.dispatch_count.saturating_add(max.max(1));
+            });
+        }
         if list.is_compute() {
             crate::queues::record_hw_dispatch();
         }

@@ -54,9 +54,10 @@
 //! frame dump's ops file, and the report counts them (`diag`).
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
+    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -84,6 +85,7 @@ pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = access::UNORDERED_ACCESS;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = access::SHADER_RESOURCE;
 pub(crate) const ACCESS_COPY_DEST: u32 = access::COPY_DEST;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = access::COPY_SOURCE;
+pub(crate) const LAYOUT_UNDEFINED: u32 = layout::UNDEFINED;
 pub(crate) const LAYOUT_COMMON: u32 = layout::COMMON;
 pub(crate) const LAYOUT_GENERIC_READ: u32 = layout::GENERIC_READ;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = layout::UNORDERED_ACCESS;
@@ -219,6 +221,43 @@ impl GlobalBarrier {
     }
 }
 
+/// A buffer barrier on one host buffer, laid out as `D3D12_BUFFER_BARRIER`.
+/// D3D12 Enhanced Barriers specify whole-buffer barriers via `offset = 0`, `size = u64::MAX`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct BufferBarrier {
+    pub(crate) sync_before: u32,
+    pub(crate) sync_after: u32,
+    pub(crate) access_before: u32,
+    pub(crate) access_after: u32,
+    resource: *mut std::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+
+impl BufferBarrier {
+    /// Whole-buffer enhanced barrier on `resource` with `[before, after]` syncs and accesses,
+    /// sanitized for hardware compute command lists when `compute` is true.
+    pub(crate) fn whole(
+        resource: &ID3D12Resource,
+        stages: [u32; 2],
+        accesses: [u32; 2],
+        compute: bool,
+    ) -> Self {
+        let g = GlobalBarrier::between(stages, accesses);
+        let g = if compute { g.for_compute() } else { g };
+        Self {
+            sync_before: g.sync_before,
+            sync_after: g.sync_after,
+            access_before: g.access_before,
+            access_after: g.access_after,
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+}
+
 /// A texture barrier on a host texture, laid out as
 /// `D3D12_TEXTURE_BARRIER`. The texture is borrowed: whoever records the
 /// barrier holds it. The range is the barrier's subresource range (an
@@ -243,6 +282,8 @@ const _ABI: () = {
     use std::mem::{align_of, size_of};
     assert!(size_of::<GlobalBarrier>() == size_of::<D3D12_GLOBAL_BARRIER>());
     assert!(align_of::<GlobalBarrier>() == align_of::<D3D12_GLOBAL_BARRIER>());
+    assert!(size_of::<BufferBarrier>() == size_of::<D3D12_BUFFER_BARRIER>());
+    assert!(align_of::<BufferBarrier>() == align_of::<D3D12_BUFFER_BARRIER>());
     assert!(size_of::<TextureBarrier>() == size_of::<D3D12_TEXTURE_BARRIER>());
     assert!(align_of::<TextureBarrier>() == align_of::<D3D12_TEXTURE_BARRIER>());
 };
@@ -545,7 +586,14 @@ pub(crate) fn record_raw(
     textures: &[TextureBarrier],
 ) {
     if !(globals.is_empty() && textures.is_empty()) {
-        record(into, globals, textures);
+        record_all(into, globals, &[], textures);
+    }
+}
+
+/// Public crate-internal entry for `pegasus_coalesce` to emit scoped buffer barriers.
+pub(crate) fn record_buffers_raw(into: &ID3D12GraphicsCommandList7, buffers: &[BufferBarrier]) {
+    if !buffers.is_empty() {
+        record_all(into, &[], buffers, &[]);
     }
 }
 
@@ -557,11 +605,26 @@ fn record(
     globals: &[GlobalBarrier],
     textures: &[TextureBarrier],
 ) {
+    record_all(into, globals, &[], textures);
+}
+
+fn record_all(
+    into: &ID3D12GraphicsCommandList7,
+    globals: &[GlobalBarrier],
+    buffers: &[BufferBarrier],
+    textures: &[TextureBarrier],
+) {
     let global_group = (!globals.is_empty()).then(|| {
         let at = D3D12_BARRIER_GROUP_0 {
             pGlobalBarriers: globals.as_ptr().cast(),
         };
         group(D3D12_BARRIER_TYPE_GLOBAL, globals.len(), at)
+    });
+    let buffer_group = (!buffers.is_empty()).then(|| {
+        let at = D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: buffers.as_ptr().cast(),
+        };
+        group(D3D12_BARRIER_TYPE_BUFFER, buffers.len(), at)
     });
     let texture_group = (!textures.is_empty()).then(|| {
         let list_id = into.as_raw() as usize;
@@ -573,15 +636,17 @@ fn record(
         };
         group(D3D12_BARRIER_TYPE_TEXTURE, textures.len(), at)
     });
-    let mut call: [D3D12_BARRIER_GROUP; 2] = Default::default();
+    let mut call: [D3D12_BARRIER_GROUP; 3] = Default::default();
     let mut filled = 0;
-    for made in [global_group, texture_group].into_iter().flatten() {
+    for made in [global_group, buffer_group, texture_group]
+        .into_iter()
+        .flatten()
+    {
         call[filled] = made;
         filled += 1;
     }
-    // SAFETY: the list is open; `GlobalBarrier` and `TextureBarrier` have the layouts of
-    // the D3D12 barriers, outlive the call, and the caller holds the
-    // textures they name.
+    // SAFETY: the list is open; `GlobalBarrier`, `BufferBarrier` and `TextureBarrier`
+    // match D3D12 layouts, outlive the call, and the caller holds every named resource.
     unsafe { into.Barrier(&call[..filled]) };
 }
 
@@ -663,6 +728,136 @@ pub(crate) fn wait(list: &HostList, kind: OwnWait) {
         return;
     }
     record(list.d3d_list_v7(), &[barrier], &[]);
+}
+
+/// Emits scoped whole-buffer enhanced barriers (`D3D12_BARRIER_TYPE_BUFFER`) for one or
+/// more exact host buffers, avoiding a GPU-wide global barrier stall across unrelated
+/// render targets and textures. Deduplicates identical `ID3D12Resource` pointers.
+fn emit_scoped_buffers(
+    list: &HostList,
+    kind: OwnWait,
+    entries: &[(&ID3D12Resource, [u32; 2], [u32; 2])],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let compute = list.is_compute_type();
+    list.barrier_recorded();
+    list.mark_non_pure_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        let g = kind.global_for(compute);
+        diag::waited(list, kind, &g);
+        crate::passes::by(kind.site());
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = kind;
+
+    // Deduplicate by raw resource pointer while merging accesses if the same buffer appears twice.
+    let mut dedup_res: Vec<&ID3D12Resource> = Vec::with_capacity(entries.len());
+    let mut dedup_params: Vec<([u32; 2], [u32; 2])> = Vec::with_capacity(entries.len());
+    for &(res, stages, accesses) in entries {
+        let raw = res.as_raw();
+        if let Some(pos) = dedup_res.iter().position(|r| r.as_raw() == raw) {
+            let (prev_s, prev_a) = &mut dedup_params[pos];
+            prev_s[0] = if prev_s[0] == sync::ALL || stages[0] == sync::ALL {
+                sync::ALL
+            } else {
+                prev_s[0] | stages[0]
+            };
+            prev_s[1] = if prev_s[1] == sync::ALL || stages[1] == sync::ALL {
+                sync::ALL
+            } else {
+                prev_s[1] | stages[1]
+            };
+            prev_a[0] = if prev_a[0] == access::COMMON || accesses[0] == access::COMMON {
+                access::COMMON
+            } else {
+                prev_a[0] | accesses[0]
+            };
+            prev_a[1] = if prev_a[1] == access::COMMON || accesses[1] == access::COMMON {
+                access::COMMON
+            } else {
+                prev_a[1] | accesses[1]
+            };
+        } else {
+            dedup_res.push(res);
+            dedup_params.push((stages, accesses));
+        }
+    }
+
+    let mut sanitized: Vec<(&ID3D12Resource, [u32; 2], [u32; 2])> =
+        Vec::with_capacity(dedup_res.len());
+    for (&res, &(stages, accesses)) in dedup_res.iter().zip(&dedup_params) {
+        let b = BufferBarrier::whole(res, stages, accesses, compute);
+        sanitized.push((
+            res,
+            [b.sync_before, b.sync_after],
+            [b.access_before, b.access_after],
+        ));
+    }
+    if list.coalesce.push_buffer_barriers(list, &sanitized) {
+        return;
+    }
+    let raw_barriers: Vec<BufferBarrier> = sanitized
+        .iter()
+        .map(|&(res, stages, accesses)| BufferBarrier::whole(res, stages, accesses, false))
+        .collect();
+    record_all(list.d3d_list_v7(), &[], &raw_barriers, &[]);
+}
+
+/// Scoped enhanced buffer barrier before a card-side copy touching `buffers`.
+pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) {
+    let entries: Vec<(&ID3D12Resource, [u32; 2], [u32; 2])> = buffers
+        .iter()
+        .map(|&res| {
+            (
+                res,
+                [sync::ALL, sync::COPY],
+                [access::COMMON, access::COMMON],
+            )
+        })
+        .collect();
+    emit_scoped_buffers(list, OwnWait::AheadOfCopy, &entries);
+}
+
+/// Scoped enhanced buffer barrier between two card-side copies on the same `buffer`.
+pub(crate) fn copy_buffer_between(list: &HostList, buffer: &ID3D12Resource) {
+    emit_scoped_buffers(
+        list,
+        OwnWait::BetweenCopies,
+        &[(
+            buffer,
+            [sync::COPY, sync::COPY],
+            [access::COPY_SOURCE, access::COPY_DEST],
+        )],
+    );
+}
+
+/// Scoped enhanced buffer barrier after a card-side copy: synchronizes `dst_buffers`
+/// (`COPY_DEST -> ALL/COMMON`, ensuring shader SRV/UAV/indirect/4-byte counter reads see
+/// the copy) and `src_buffers` (`COPY_SOURCE -> ALL/COMMON`).
+pub(crate) fn copy_buffers_after(
+    list: &HostList,
+    dst_buffers: &[&ID3D12Resource],
+    src_buffers: &[&ID3D12Resource],
+) {
+    let mut entries = Vec::with_capacity(dst_buffers.len() + src_buffers.len());
+    for &dst in dst_buffers {
+        entries.push((
+            dst,
+            [sync::COPY, sync::ALL],
+            [access::COPY_DEST, access::COMMON],
+        ));
+    }
+    for &src in src_buffers {
+        entries.push((
+            src,
+            [sync::COPY, sync::ALL],
+            [access::COPY_SOURCE, access::COMMON],
+        ));
+    }
+    emit_scoped_buffers(list, OwnWait::BehindCopy, &entries);
 }
 
 /// Global enhanced barrier inserted before Fast-path B scattered `ExecuteIndirect`

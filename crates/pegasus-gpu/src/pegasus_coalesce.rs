@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use crate::barriers::{self, GlobalBarrier, TextureBarrier};
+use crate::barriers::{self, BufferBarrier, GlobalBarrier, TextureBarrier};
 
 /// Maximum combined replayed commands folded onto a single merged host command list.
 /// Keeps `pegasus-submit` replay latency bounded while collapsing consecutive tiny lists.
@@ -81,6 +81,16 @@ pub(crate) struct RtvSpec {
 pub(crate) struct DsvSpec {
     pub(crate) res_idx: u32,
     pub(crate) desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
+}
+
+/// Captured scoped whole-buffer enhanced barrier referencing an interned resource in `CmdStream`.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamBufferBarrier {
+    res_idx: u32,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
 }
 
 /// Captured `cardzones` timestamp mark replayed onto the target host list.
@@ -201,6 +211,10 @@ pub(crate) enum StreamCmd {
         t_first: u32,
         t_count: u32,
     },
+    EnhancedBufferBarrier {
+        b_first: u32,
+        b_count: u32,
+    },
     CopyBufferRegion {
         dst_idx: u32,
         dst_off: u64,
@@ -233,6 +247,7 @@ pub(crate) struct CmdStream {
     rtvs: Vec<RtvSpec>,
     dsvs: Vec<DsvSpec>,
     globals: Vec<GlobalBarrier>,
+    buffer_barriers: Vec<StreamBufferBarrier>,
     textures: Vec<TextureBarrier>,
     zones: Vec<ZoneMarkCmd>,
     /// True once any GPU work command (draw/dispatch/indirect/copy/clear/barrier) is pushed.
@@ -264,6 +279,7 @@ impl CmdStream {
         self.rtvs.clear();
         self.dsvs.clear();
         self.globals.clear();
+        self.buffer_barriers.clear();
         self.textures.clear();
         self.zones.clear();
         self.has_gpu_work = false;
@@ -357,6 +373,7 @@ impl CmdStream {
         let mut rtv_scratch: [D3D12_CPU_DESCRIPTOR_HANDLE; 8] =
             [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
         let mut tex_barrier_scratch: Vec<TextureBarrier> = Vec::new();
+        let mut buf_barrier_scratch: Vec<BufferBarrier> = Vec::new();
         let sanitize_barriers = has_prior_work || has_following_work;
 
         for &op in &self.cmds {
@@ -664,6 +681,21 @@ impl CmdStream {
                         barriers::record_raw(cmd_v7, gs, ts);
                     }
                 }
+                StreamCmd::EnhancedBufferBarrier { b_first, b_count } => {
+                    let bs = &self.buffer_barriers
+                        [b_first as usize..b_first as usize + b_count as usize];
+                    buf_barrier_scratch.clear();
+                    for b in bs {
+                        let res = &self.resources[b.res_idx as usize];
+                        buf_barrier_scratch.push(BufferBarrier::whole(
+                            res,
+                            [b.sync_before, b.sync_after],
+                            [b.access_before, b.access_after],
+                            false,
+                        ));
+                    }
+                    barriers::record_buffers_raw(cmd_v7, &buf_barrier_scratch);
+                }
                 StreamCmd::CopyBufferRegion {
                     dst_idx,
                     dst_off,
@@ -909,9 +941,23 @@ impl ListCoalesce {
         self.stream_len.load(Ordering::Acquire)
     }
 
+    /// Stops stream capture and drops any buffered commands without replaying
+    /// them (used when discarding a GPU-empty list before closing it).
+    pub(crate) fn discard_stream(&self) {
+        self.stream_capturing.store(false, Ordering::Release);
+        self.stream_has_gpu_work.store(false, Ordering::Relaxed);
+        self.stream_len.store(0, Ordering::Relaxed);
+        let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.clear();
+    }
+
     /// Stops stream capture and drains any captured commands onto `target` directly.
     /// Safe to call multiple times (only the first transition replays).
     pub(crate) fn materialize_into(&self, target: &crate::host::HostList) {
+        if self.is_host_closed() {
+            self.discard_stream();
+            return;
+        }
         if !self.stream_capturing.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -1396,6 +1442,33 @@ impl ListCoalesce {
         })
     }
 
+    pub(crate) fn push_buffer_barriers(
+        &self,
+        target: &crate::host::HostList,
+        entries: &[(&ID3D12Resource, [u32; 2], [u32; 2])],
+    ) -> bool {
+        if entries.is_empty() {
+            return self.is_stream_capturing();
+        }
+        self.with_stream_or_materialize(target, true, false, |s| {
+            let b_first = s.buffer_barriers.len() as u32;
+            for &(res, stages, accesses) in entries {
+                let res_idx = s.intern_resource(res);
+                s.buffer_barriers.push(StreamBufferBarrier {
+                    res_idx,
+                    sync_before: stages[0],
+                    sync_after: stages[1],
+                    access_before: accesses[0],
+                    access_after: accesses[1],
+                });
+            }
+            s.cmds.push(StreamCmd::EnhancedBufferBarrier {
+                b_first,
+                b_count: entries.len() as u32,
+            });
+        })
+    }
+
     pub(crate) fn push_copy_buffer_region(
         &self,
         target: &crate::host::HostList,
@@ -1790,6 +1863,36 @@ pub(crate) fn note_merged_stream_list() {
     STATS[MERGED_STREAM_LISTS].fetch_add(1, Ordering::Relaxed);
 }
 
+static LAST_RATES: Mutex<[f64; 6]> = Mutex::new([0.0; 6]);
+
+/// Non-destructive Coalesce 2.0 snapshot for `F10` forensic diagnostics.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CoalesceSnapshot {
+    pub(crate) lists_enabled: bool,
+    pub(crate) v2_enabled: bool,
+    pub(crate) submitted_per_frame: f64,
+    pub(crate) stream_merged_per_frame: f64,
+    pub(crate) state_elided_per_frame: f64,
+    pub(crate) materialized_per_frame: f64,
+    pub(crate) barrier_folded_per_frame: f64,
+    pub(crate) write_only_per_frame: f64,
+}
+
+/// Returns the latest non-destructive per-frame Coalesce 2.0 rates without resetting counters.
+pub(crate) fn snapshot() -> CoalesceSnapshot {
+    let r = *LAST_RATES.lock().unwrap_or_else(|e| e.into_inner());
+    CoalesceSnapshot {
+        lists_enabled: crate::perf_flags::opt_coalesce_lists(),
+        v2_enabled: crate::perf_flags::opt_coalesce_v2(),
+        submitted_per_frame: r[0],
+        stream_merged_per_frame: r[1],
+        state_elided_per_frame: r[2],
+        materialized_per_frame: r[3],
+        barrier_folded_per_frame: r[4],
+        write_only_per_frame: r[5],
+    }
+}
+
 /// Emits one periodic diagnostic line summarizing per-frame command-list coalescing.
 pub(crate) fn report_line(frame_count: f64) {
     if !crate::perf_flags::opt_coalesce_lists() || frame_count <= 0.0 {
@@ -1805,15 +1908,24 @@ pub(crate) fn report_line(frame_count: f64) {
     if folded == 0 && write_only == 0 && submitted == 0 && merged == 0 {
         return;
     }
+    let sub_f = submitted as f64 / frame_count;
+    let mer_f = merged as f64 / frame_count;
+    let eli_f = elided as f64 / frame_count;
+    let mat_f = mat as f64 / frame_count;
+    let fol_f = folded as f64 / frame_count;
+    let wr_f = write_only as f64 / frame_count;
+    if let Ok(mut last) = LAST_RATES.lock() {
+        *last = [sub_f, mer_f, eli_f, mat_f, fol_f, wr_f];
+    }
     tracing::info!(
         "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f",
-        submitted as f64 / frame_count,
-        merged as f64 / frame_count,
-        elided as f64 / frame_count,
-        mat as f64 / frame_count,
-        folded as f64 / frame_count,
+        sub_f,
+        mer_f,
+        eli_f,
+        mat_f,
+        fol_f,
         emitted as f64 / frame_count,
-        write_only as f64 / frame_count,
+        wr_f,
     );
 }
 
@@ -1896,6 +2008,9 @@ mod tests {
         c.mark_opened(true);
         assert!(!c.is_host_closed());
         assert!(c.is_stream_capturing());
+        c.discard_stream();
+        assert!(!c.is_stream_capturing());
+        assert_eq!(c.stream_cmd_count(), 0);
         assert!(c.claim_close());
     }
 

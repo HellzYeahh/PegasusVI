@@ -41,7 +41,7 @@ const STAGE_SPECS: [(ShaderKind, &str); 4] = [
 ];
 
 /// Every directory scanned when computing replacement folder identity and loading variants.
-const ALL_VARIANT_SUBDIRS: [&str; 10] = [
+const ALL_VARIANT_SUBDIRS: [&str; 12] = [
     "",
     "heap-2097152",
     "nvidia-od",
@@ -52,6 +52,8 @@ const ALL_VARIANT_SUBDIRS: [&str; 10] = [
     "counts/heap-2097152",
     "var-lds",
     "var-lds/heap-2097152",
+    "no-local-exposure",
+    "no-local-exposure/heap-2097152",
 ];
 
 /// Probed null-slot index (`views - 1`) for portable `1,000,000`-view heaps (NVIDIA default).
@@ -218,7 +220,7 @@ pub(crate) fn replacements_digest() -> [u8; 32] {
     *digest.finalize().as_bytes()
 }
 
-fn compute_directory_fingerprint(root: &Path) -> [u8; 32] {
+fn compute_directory_fingerprint(root: &Path, disable_local_exposure: bool) -> [u8; 32] {
     let mut digest = blake3::Hasher::default();
     let mut feed_chunk = |data: &[u8]| {
         digest.update(&(data.len() as u64).to_le_bytes());
@@ -226,6 +228,9 @@ fn compute_directory_fingerprint(root: &Path) -> [u8; 32] {
     };
 
     feed_chunk(root.as_os_str().as_encoded_bytes());
+    if disable_local_exposure {
+        feed_chunk(b"no-local-exposure");
+    }
     for subdir in ALL_VARIANT_SUBDIRS {
         let target_dir = if subdir.is_empty() {
             root.to_path_buf()
@@ -302,6 +307,12 @@ fn resolve_replace_dir() -> Result<PathBuf, String> {
 /// Scans and validates the replacement shader directory once per process.
 #[inline]
 pub fn load_overrides() -> Result<(), String> {
+    load_title_overrides(false)
+}
+
+/// Apply the title's restart-only choice during the first and only scan.
+/// The pipeline manifest must describe the same choice as the catalog.
+pub fn load_title_overrides(disable_local_exposure: bool) -> Result<(), String> {
     let init = CATALOG.get_or_init(|| {
         if replacements_disabled() {
             tracing::info!(
@@ -310,8 +321,8 @@ pub fn load_overrides() -> Result<(), String> {
             return Ok(BundleCatalog::new());
         }
         let dir = resolve_replace_dir()?;
-        let _ = SNAPSHOT_FINGERPRINT.set(compute_directory_fingerprint(&dir));
-        scan_replace_directory(&dir)
+        let _ = SNAPSHOT_FINGERPRINT.set(compute_directory_fingerprint(&dir, disable_local_exposure));
+        scan_replace_directory(&dir, disable_local_exposure)
     });
     match init {
         Ok(_) => Ok(()),
@@ -343,7 +354,10 @@ fn parse_filename_key(
     Some((digest, canonical_stage, shader_kind))
 }
 
-fn scan_replace_directory(root: &Path) -> Result<BundleCatalog, String> {
+fn scan_replace_directory(
+    root: &Path,
+    disable_local_exposure: bool,
+) -> Result<BundleCatalog, String> {
     let read_iter = std::fs::read_dir(root).map_err(|err| {
         format!(
             "failed reading shader-replace directory {}: {err}",
@@ -381,6 +395,17 @@ fn scan_replace_directory(root: &Path) -> Result<BundleCatalog, String> {
                     .expect("loaded file has filename")
                     .to_owned();
                 let default_pair = build_heap_pair(root, "", &fname, binary, &mut refused_total);
+                let default_pair = if disable_local_exposure
+                    && fname == "7c649c422f6208e4.pixel.dxil"
+                {
+                    load_optional_pair(root, "no-local-exposure", &fname, &mut refused_total)
+                        .unwrap_or_else(|| {
+                            tracing::warn!("local exposure override unavailable, keeping stock");
+                            default_pair
+                        })
+                } else {
+                    default_pair
+                };
                 let nvidia_od_pair =
                     load_optional_pair(root, "nvidia-od", &fname, &mut refused_total);
                 let full_rt_pair = load_optional_pair(root, "full-rt", &fname, &mut refused_total);
@@ -1515,6 +1540,10 @@ mod tests {
             mock_pair("full-rt/base.dxil", Some("full-rt/heap-2097152/base.dxil")),
             mock_pair("counts/base.dxil", Some("counts/heap-2097152/base.dxil")),
             mock_pair(
+                "no-local-exposure/base.dxil",
+                Some("no-local-exposure/heap-2097152/base.dxil"),
+            ),
+            mock_pair(
                 "nvidia-od/base.dxil",
                 Some("nvidia-od/heap-2097152/base.dxil"),
             ),
@@ -1565,12 +1594,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fp_root);
         std::fs::create_dir_all(&fp_root).unwrap();
 
-        let mut last_fp = compute_directory_fingerprint(&fp_root);
+        let mut last_fp = compute_directory_fingerprint(&fp_root, false);
+        assert_ne!(last_fp, compute_directory_fingerprint(&fp_root, true));
         for subdir in [
             "heap-2097152",
             "nvidia-od/heap-2097152",
             "full-rt/heap-2097152",
             "counts/heap-2097152",
+            "no-local-exposure/heap-2097152",
         ] {
             let sub_path = fp_root.join(subdir);
             std::fs::create_dir_all(&sub_path).unwrap();
@@ -1579,7 +1610,7 @@ mod tests {
                 subdir.as_bytes(),
             )
             .unwrap();
-            let next_fp = compute_directory_fingerprint(&fp_root);
+            let next_fp = compute_directory_fingerprint(&fp_root, false);
             assert_ne!(
                 next_fp, last_fp,
                 "fingerprint did not detect change in {subdir}"

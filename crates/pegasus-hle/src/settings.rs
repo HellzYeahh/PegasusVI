@@ -249,17 +249,30 @@ pub fn full_rt_asked(path: &Path) -> bool {
     {
         return flag >= 0.5;
     }
+    startup_toggle(path, "full_rt")
+}
+
+fn startup_toggle(path: &Path, name: &str) -> bool {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
     };
-    let doc = file::IniDoc::from_str(&raw);
+    startup_toggle_in(&raw, name)
+}
+
+fn startup_toggle_in(raw: &str, name: &str) -> bool {
+    let doc = file::IniDoc::from_str(raw);
     let mut enabled = false;
     for pair in doc.pairs() {
-        if pair.name == "full_rt" {
+        if pair.name == name {
             enabled = parse_bool_word(pair.val).is_some_and(|v| v >= 0.5);
         }
     }
     enabled
+}
+
+/// Resolve the saved composite preference before the replacement catalog opens.
+pub fn local_exposure_disabled(path: &Path) -> bool {
+    startup_toggle(path, "disable_local_exposure")
 }
 
 /// Locks the Full RT enablement state prior to title startup and returns whether it is active.
@@ -554,6 +567,7 @@ fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
         SettingTarget::FrameGenerationEnabled
         | SettingTarget::RayReconstruction
         | SettingTarget::FullRt
+        | SettingTarget::DisableLocalExposure
         | SettingTarget::HighVramResident => parse_bool_word(trimmed),
         SettingTarget::FrameGeneration => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "off" => Some(0.0),
@@ -625,6 +639,7 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         }
         SettingTarget::FrameGenerationEnabled
         | SettingTarget::FrameGeneration
+        | SettingTarget::DisableLocalExposure
         | SettingTarget::ConsoleProfile => {}
         SettingTarget::Upscaler => pegasus_gpu::dlss::request_backend(value.map(|v| v as u32)),
         SettingTarget::UpscalerModel => pegasus_gpu::dlss::ask_model(value.map(|v| v as u32)),
@@ -782,6 +797,7 @@ fn layer_status(dest: SettingTarget) -> String {
         SettingTarget::TextureDetail => pegasus_gpu::cardmem::mip_drop_status(),
         SettingTarget::HighVramResident => pegasus_gpu::resident::status_text(),
         SettingTarget::ConsoleProfile
+        | SettingTarget::DisableLocalExposure
         | SettingTarget::Language
         | SettingTarget::PerfOverlay
         | SettingTarget::OverlayStyle
@@ -1231,6 +1247,81 @@ pub fn load(ini_path: PathBuf) {
     {
         let msg_handler = crate::modules::gameinput::mouse::handle_window_message;
         pegasus_gpu::on_presenter_message(Some(msg_handler));
+    }
+    pegasus_gpu::diag_snapshot::register_hle_provider(capture_hle_diag_state);
+}
+
+/// Captures a sanitized HLE state snapshot (active `settings.ini` + `controls.ini`
+/// values and live Scaleform prompt telemetry, zero personal file paths) for `F10` diagnostics.
+fn capture_hle_diag_state() -> pegasus_gpu::diag_snapshot::HleStateSnapshot {
+    let settings = if let Some(rt) = lock_runtime().as_ref() {
+        rt.slots
+            .iter()
+            .map(|slot| {
+                let val = if let Some((raw_env, _)) = &slot.env_override {
+                    format!("{raw_env} (env)")
+                } else {
+                    slot.log_label(slot.active)
+                };
+                (slot.spec.key.to_owned(), val)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let controls = crate::modules::gameinput::mouse::controls_snapshot();
+
+    #[cfg(windows)]
+    let (
+        prompt_preference,
+        prompt_context,
+        prompt_active_style,
+        prompt_active_device,
+        prompt_live_refresh,
+        prompt_live_swaps,
+    ) = {
+        use pegasus_game::prompts::{Style, hook};
+        let style_label = match hook::active_style() {
+            Some(Style::KeyCaps) => "pc_keycaps",
+            Some(Style::PlayStation) => "playstation",
+            None => "xbox",
+        };
+        (
+            hook::preference().as_str().to_owned(),
+            hook::prompt_context().as_str().to_owned(),
+            style_label.to_owned(),
+            hook::active_device_label().to_owned(),
+            hook::live_refresh_active(),
+            hook::live_swap_count(),
+        )
+    };
+    #[cfg(not(windows))]
+    let (
+        prompt_preference,
+        prompt_context,
+        prompt_active_style,
+        prompt_active_device,
+        prompt_live_refresh,
+        prompt_live_swaps,
+    ) = (
+        String::from("auto"),
+        String::from("on_foot"),
+        String::from("xbox"),
+        String::from("keyboard_mouse"),
+        false,
+        0,
+    );
+
+    pegasus_gpu::diag_snapshot::HleStateSnapshot {
+        settings,
+        controls,
+        prompt_preference,
+        prompt_context,
+        prompt_active_style,
+        prompt_active_device,
+        prompt_live_refresh,
+        prompt_live_swaps,
     }
 }
 
@@ -1727,6 +1818,20 @@ fn current_thread_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::{SETTING_DEFS, parse_setting_value};
+
+    #[test]
+    fn local_exposure_is_stock_unless_explicitly_disabled() {
+        let name = "disable_local_exposure";
+        let spec = SETTING_DEFS.iter().find(|s| s.key == name).unwrap();
+        assert_eq!(spec.target.layer_default(), Some("off"));
+        assert!(!super::startup_toggle_in("full_rt = on", name));
+        for (word, disabled) in [("default", false), ("off", false), ("on", true)] {
+            let ini = format!("[graphics]\n{name} = on\n{name} = {word}\nfull_rt = off");
+            assert_eq!(super::startup_toggle_in(&ini, name), disabled);
+            let menu = parse_setting_value(spec, word).unwrap();
+            assert_eq!(menu.is_some_and(|i| spec.choices[i].value == 1.0), disabled);
+        }
+    }
 
     #[test]
     fn frame_rate_accepts_30_40_60_120_and_uncapped_aliases() {

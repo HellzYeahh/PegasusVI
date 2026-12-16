@@ -906,6 +906,16 @@ pub(crate) fn record_guide_pass(
         crate::barriers::record_textures(raw_list, &post_barriers);
     }
 
+    if crate::diag_snapshot::is_recording() {
+        crate::diag_snapshot::targets::capture_rr_guides(
+            cmd_list,
+            &guides.resources[0],
+            &guides.resources[1],
+            &guides.resources[2],
+            hit_dist.is_some().then_some(&guides.resources[4]),
+        );
+    }
+
     for tex in &guides.resources {
         cmd_list.keep(tex);
     }

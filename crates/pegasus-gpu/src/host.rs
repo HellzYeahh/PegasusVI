@@ -234,7 +234,8 @@ use blocking::blocked_by;
 use blocking::{merge_copy_spans, merge_spans, touches, touches_other};
 use relay::{LAND_STATS, RelayFetch, relay_hand_back};
 pub(crate) use relay::{
-    late_met, late_signal, settle_before_suspend, settle_for_fence, settle_now,
+    late_met, late_signal, settle_before_suspend, settle_for_diag_snapshot, settle_for_fence,
+    settle_now,
 };
 mod line_report;
 use line_report::late_line;

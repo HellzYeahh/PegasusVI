@@ -219,6 +219,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Cienie słońca ekran",
     "setting.directional_shadow_quality.about": "Rozdzielczość cieni słońca w prawdziwej kolejności rosnącej (1280 do 4096).",
     "setting.directional_shadow_quality.label": "Cienie słońca",
+    "setting.disable_local_exposure.about": "Pomija lokalną korektę jasności przy gradacji barw. Ekspozycja globalna pozostaje aktywna.",
+    "setting.disable_local_exposure.label": "Wyłącz lokalną ekspozycję",
     "setting.exposure.about": "Korekta jasności w EV na żywo (-2,0 do +2,0 EV). Działa od razu bez restartu.",
     "setting.exposure.label": "Ekspozycja (EV)",
     "setting.frame_generation.about": "Łączny mnożnik klatek przy włączonym generowaniu klatek (2x do 6x na obsługiwanych GPU; FSR maks. 2x).",

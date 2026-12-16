@@ -37,6 +37,7 @@ mod copystat;
 pub mod csm_stagger;
 pub mod descriptor;
 pub mod device;
+pub mod diag_snapshot;
 pub mod dlss;
 pub mod dlssfg;
 mod draw;
@@ -148,6 +149,7 @@ pub use host::{
     on_presenter_message, on_report, pass_presenter_message,
 };
 pub use hostmem::note_title_wc_allocator;
+pub use pipeline::static_shader_abi_hex;
 pub use titleviews::title_view_mapped;
 /// Runs `call`, one of the runtime's changes to how title memory is mapped
 /// (`pegasus-hle` xmem): mapping a view (`unmap` false) or taking one away

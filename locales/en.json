@@ -219,6 +219,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Sun screen-space shadows",
     "setting.directional_shadow_quality.about": "Sun shadow map resolution in true ascending order (1280, 1536, 2048, or 4096).",
     "setting.directional_shadow_quality.label": "Sun shadow quality",
+    "setting.disable_local_exposure.about": "Skip local brightness adjustments during color grading. Global exposure stays active.",
+    "setting.disable_local_exposure.label": "Disable local exposure",
     "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
     "setting.exposure.label": "Exposure (EV)",
     "setting.frame_generation.about": "Total frame rate multiplier when Frame generation is On (2x to 6x on supported GPUs; FSR clamps to 2x).",

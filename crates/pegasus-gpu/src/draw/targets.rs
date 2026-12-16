@@ -190,6 +190,25 @@ impl super::State {
                 let desc = view.depth_desc();
                 t.depth = view.resource as usize;
                 t.depth_use = depth_use(texture, desc.as_ref());
+                if crate::diag_snapshot::is_recording()
+                    && let Some(copy) = crate::resource::host_copy_made(view.resource)
+                {
+                    // SAFETY: live host texture held by `Arc`.
+                    let res_desc = unsafe { copy.texture.GetDesc() };
+                    if res_desc.Dimension
+                        == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && res_desc.DepthOrArraySize == 1
+                        && res_desc.SampleDesc.Count == 1
+                    {
+                        if res_desc.Width >= 1024
+                            && u64::from(res_desc.Height) == res_desc.Width * 4
+                        {
+                            crate::diag_snapshot::targets::note_csm_atlas(copy);
+                        } else if res_desc.Width >= 512 && res_desc.Height >= 256 {
+                            crate::diag_snapshot::targets::note_fallback_depth(copy);
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::capture::note_target(view.resource);
                 if capturing {

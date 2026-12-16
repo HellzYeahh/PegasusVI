@@ -235,7 +235,9 @@ impl Host {
 
         // Frame generation shows the frame itself, after the frames it generates ahead of it,
         // unless the frame is read back right away.
-        let saved_now = crate::capture::wanted(frame);
+        let diag_now = crate::diag_snapshot::is_recording_present(frame);
+        let capture_now = crate::capture::wanted(frame);
+        let saved_now = capture_now || diag_now;
         let read_now = saved_now || crate::capture::listed(frame);
         let generation_planes: Vec<crate::dlssfg::Over> = laid
             .iter()
@@ -351,8 +353,7 @@ impl Host {
             }
             crate::overlay::note_output_size(width, height);
             let panel_shown = crate::overlay::menu_visible();
-            let closing = closing_steps(back_state, panel_shown);
-            if let Some((from, to)) = closing.for_panel {
+            if let Some((from, to)) = closing_steps(back_state, panel_shown).for_panel {
                 debug_assert_eq!(from, back_state);
                 move_back(&mut back_state, to);
             }
@@ -365,7 +366,7 @@ impl Host {
             if let Some(micros) = micros_since(panel_started) {
                 times.panel = micros;
             }
-            let saved_copy = crate::capture::wanted(frame)
+            let saved_copy = saved_now
                 .then(|| match planes_drawn || panel.is_some() {
                     true => {
                         move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -383,14 +384,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let flash_rows = crate::passrec::rows(list, source, frame);
             crate::barriers::record_textures(list, &out_of_reads);
-            if saved_copy.is_some() && back_state != D3D12_RESOURCE_STATE_PRESENT {
-                list.ResourceBarrier(&[transition(
-                    &back_buffer,
-                    back_state,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                )]);
-            } else if let Some((from, to)) = closing.for_present {
-                debug_assert_eq!(from, back_state);
+            let diag_kept = if diag_now {
+                crate::diag_snapshot::record_present_targets(frame, &self.device, list)
+            } else {
+                Vec::new()
+            };
+            // Readback allocation can fail after moving the back buffer to
+            // COPY_SOURCE. Close from the recorded state even on that path.
+            if let Some((from, to)) = closing_steps(back_state, false).for_present {
                 list.ResourceBarrier(&[transition(&back_buffer, from, to)]);
             }
             cardzones::layer_close(list);
@@ -421,7 +422,14 @@ impl Host {
                 // Kept until the list that copies from it has run.
                 retire(panel_resource);
             }
-            if let Some((buffer, footprint)) = saved_copy {
+            if diag_now {
+                crate::diag_snapshot::finalize_present(
+                    frame,
+                    saved_copy.as_ref().map(|(b, fp)| (b, fp)),
+                );
+            }
+            drop(diag_kept);
+            if capture_now && let Some((buffer, footprint)) = saved_copy {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {

@@ -202,6 +202,24 @@ pub(crate) fn claim_own_run() -> bool {
     EPHEMERAL_SLOT_USED.replace(false)
 }
 
+/// Returns a deterministic compile-time digest of the canonical static-sampler table.
+///
+/// Unlike [`order_identity`], this does not depend on whether GPU device initialization
+/// has called [`prime`], so `pegasus.exe shader-abi` and live runtime manifest checks
+/// always agree on the static shader/pipeline ABI digest.
+#[inline]
+pub(crate) fn canonical_table_digest() -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"pegasus-canonical-samplers-v1");
+    h.update(&(CANONICAL_SAMPLERS.len() as u64).to_le_bytes());
+    for entry in &CANONICAL_SAMPLERS {
+        for word in entry.0 {
+            h.update(&word.to_le_bytes());
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 /// Returns the static-sampler ordering identity tag embedded into the warm manifest digest.
 #[inline]
 pub(crate) fn order_identity() -> &'static [u8] {

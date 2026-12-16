@@ -219,6 +219,8 @@
     "setting.directional_screen_space_shadow_quality.label": "太陽螢幕陰影",
     "setting.directional_shadow_quality.about": "依真實升冪排列的太陽陰影解析度（1280、1536、2048 或 4096）。",
     "setting.directional_shadow_quality.label": "太陽陰影品質",
+    "setting.disable_local_exposure.about": "調色時略過局部亮度調整。全域曝光仍然生效。",
+    "setting.disable_local_exposure.label": "停用局部曝光",
     "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
     "setting.exposure.label": "曝光 (EV)",
     "setting.frame_generation.about": "開啟幀生成後的總幀率倍率（支援 2x 至 6x；FSR 上限 2x）。",

@@ -37,7 +37,7 @@ const VAR_LDS_STEMS: &[&str] = &["34fb51b8a0312e82.compute"];
 /// Shaders that require `-enable-16bit-types` (SM 6.6 `float16_t` / `uint16_t`).
 const FP16_STEMS: &[&str] = &[];
 
-const VARIANT_SUBDIRS: [&str; 10] = [
+const VARIANT_SUBDIRS: [&str; 12] = [
     "",
     HEAP_2M_SUBDIR,
     "nvidia-od",
@@ -48,6 +48,8 @@ const VARIANT_SUBDIRS: [&str; 10] = [
     "counts/heap-2097152",
     "var-lds",
     "var-lds/heap-2097152",
+    "no-local-exposure",
+    "no-local-exposure/heap-2097152",
 ];
 
 fn main() {
@@ -154,8 +156,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,6,1,0
-PRODUCTVERSION 2,6,1,0
+FILEVERSION 2,6,2,0
+PRODUCTVERSION 2,6,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -167,12 +169,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v2.6.1"
-            VALUE "FileVersion", "2.6.1.0"
+            VALUE "FileDescription", "PegasusVI v2.6.2"
+            VALUE "FileVersion", "2.6.2.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.6.1.0"
+            VALUE "ProductVersion", "2.6.2.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -376,6 +378,14 @@ fn enqueue_hlsl_variants(
 
     if stem == NVIDIA_OD_STEM {
         base_builds.push((output_root.join("nvidia-od"), "-Od", false, None));
+    }
+    if stem == "7c649c422f6208e4.pixel" {
+        base_builds.push((
+            output_root.join("no-local-exposure"),
+            "-O3",
+            false,
+            Some("PEGASUS_DISABLE_LOCAL_EXPOSURE=1"),
+        ));
     }
     if FULL_RT_STEMS.contains(&stem) {
         base_builds.push((

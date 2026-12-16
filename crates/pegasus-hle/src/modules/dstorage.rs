@@ -305,7 +305,7 @@ extern "system" fn factory_open_file(
     }
 
     // Route through virtual-drive HLE so console paths (`G:\...`, etc.) resolve.
-    let raw_handle = super::files::CreateFileW(
+    let (raw_handle, overridden) = super::files::open_file_w(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -324,7 +324,11 @@ extern "system" fn factory_open_file(
     tracing::debug!(path = %path_str, iid = %format_guid(iid), "dstorage: opened file");
     // SAFETY: `CreateFileW` returned a fresh handle owned exclusively by this object.
     let file = unsafe { File::from_raw_handle(raw_handle) };
-    let file_tag = disk_cache::SourceFileTag::from_open_file(&path_str, &file);
+    let file_tag = if overridden {
+        None
+    } else {
+        disk_cache::SourceFileTag::from_open_file(&path_str, &file)
+    };
     let obj = ComObject::alloc("dstorage file", &FILE_VTABLE, OpenFile { file, file_tag });
     put(out, obj)
 }

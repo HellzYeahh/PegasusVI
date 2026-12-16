@@ -290,6 +290,7 @@ fn a_bind_plan_is_laid_out_from_the_program() {
         writes_images: false,
         group_size: None,
         from_override: false,
+        override_variant: "stock",
     };
     let plan = BindPlan::of(&translated);
     assert!(plan.tables_by_list && !plan.reads_memory && !plan.traces_structures);

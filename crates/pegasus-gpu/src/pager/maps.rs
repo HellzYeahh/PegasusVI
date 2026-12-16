@@ -165,6 +165,10 @@ pub unsafe fn alloc_map(resource_map: *mut u8) -> bool {
             }
         }
         count(Tally::MapsUndone, 1);
+        let pending = arena.take_pending_decommits();
+        drop(guard);
+        drop(title);
+        arena::finish_pending_decommits(pending);
         return false;
     }
     for chunk in 0..chunks {
@@ -179,6 +183,10 @@ pub unsafe fn alloc_map(resource_map: *mut u8) -> bool {
     }
     title.raise_peak();
     map.set_base_to_first();
+    let pending = arena.take_pending_decommits();
+    drop(guard);
+    drop(title);
+    arena::finish_pending_decommits(pending);
     true
 }
 
@@ -239,4 +247,8 @@ pub unsafe fn free_map(resource_map: *mut u8) {
             crate::texevents::unmapped(address, rounded as usize);
         }
     }
+    let pending = arena.take_pending_decommits();
+    drop(guard);
+    drop(title);
+    arena::finish_pending_decommits(pending);
 }

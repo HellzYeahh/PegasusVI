@@ -128,6 +128,8 @@ enum Command {
     /// Show the paths the environment gives (`PEGASUS_GAME_DIR`,
     /// `PEGASUS_CACHE_DIR`, `PEGASUS_DATA_DIR`) and check them.
     Config,
+    /// Print this binary's deterministic static shader/pipeline ABI fingerprint and exit.
+    ShaderAbi,
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -160,6 +162,18 @@ pub enum Console {
 }
 
 fn main() -> Result<()> {
+    // Fast zero-init path for launcher/tooling ABI inspection (`--print-shader-abi` or `shader-abi`).
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--print-shader-abi" || a == "shader-abi")
+        && std::env::args_os().len() == 2
+    {
+        println!(
+            "PEGASUS_SHADER_ABI_V1:{}",
+            pegasus_hle::static_shader_abi_hex()
+        );
+        return Ok(());
+    }
     use pegasus_core::logging as core_log;
     use pegasus_tracy as tracy;
     core_log::init();
@@ -228,6 +242,13 @@ fn main() -> Result<()> {
             })
         }
         Command::Config => print_environment_config(),
+        Command::ShaderAbi => {
+            println!(
+                "PEGASUS_SHADER_ABI_V1:{}",
+                pegasus_hle::static_shader_abi_hex()
+            );
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile {

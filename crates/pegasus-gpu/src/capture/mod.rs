@@ -1,6 +1,7 @@
 //! PegasusVI frame screenshot capture and diagnostics target/pixel inspection.
 //!
-//! When `PEGASUS_CAPTURE=<dir>` is set, saves half-resolution RGB PNG frames
+//! When `PEGASUS_CAPTURE=<dir>` is set, saves RGB PNG frames at half resolution
+//! (set `PEGASUS_CAPTURE_NATIVE=1` for output-resolution screenshots)
 //! asynchronously on a background encoder thread (using `zlib-rs` + IEEE CRC32)
 //! on power-of-two frames, requested frame lists, world-entry cadence, or on
 //! demand (F7 / `now` trigger file). Under `feature = "diagnostics"`, also
@@ -143,7 +144,7 @@ pub(crate) fn wanted(frame_idx: u64) -> bool {
     frame_idx.is_power_of_two() || listed(frame_idx) || pre_world_sample || in_world_sample
 }
 
-/// Spawns an asynchronous half-resolution PNG write for `frame_idx`.
+/// Spawns an asynchronous screenshot write for `frame_idx`.
 pub(crate) fn save(
     frame_idx: u64,
     width: u32,
@@ -152,7 +153,7 @@ pub(crate) fn save(
     is_bgra: bool,
     pixels: &[u8],
 ) {
-    write_half_png(
+    write_capture_png(
         &format!("frame-{frame_idx}"),
         width,
         height,
@@ -162,7 +163,7 @@ pub(crate) fn save(
     );
 }
 
-fn write_half_png(
+fn write_capture_png(
     stem: &str,
     width: u32,
     height: u32,
@@ -173,16 +174,20 @@ fn write_half_png(
     let Some(dir) = capture_dir() else {
         return;
     };
-    let out_w = (width / 2).max(1);
-    let out_h = (height / 2).max(1);
+    static NATIVE: OnceLock<bool> = OnceLock::new();
+    let native = *NATIVE
+        .get_or_init(|| pegasus_core::env::var("PEGASUS_CAPTURE_NATIVE").is_ok_and(|v| v == "1"));
+    let step = if native { 1 } else { 2 };
+    let out_w = (width / step).max(1);
+    let out_h = (height / step).max(1);
     let mut scanlines = Vec::with_capacity((out_w as usize * 3 + 1) * out_h as usize);
 
     for dst_y in 0..out_h as usize {
         scanlines.push(0u8); // PNG filter type: None
-        let src_y = (dst_y * 2).min(height.saturating_sub(1) as usize);
+        let src_y = (dst_y * step as usize).min(height.saturating_sub(1) as usize);
         let row_slice = &pixels[src_y * row_pitch..];
         for dst_x in 0..out_w as usize {
-            let src_x = (dst_x * 2).min(width.saturating_sub(1) as usize);
+            let src_x = (dst_x * step as usize).min(width.saturating_sub(1) as usize);
             let px = &row_slice[src_x * 4..src_x * 4 + 3];
             if is_bgra {
                 scanlines.extend_from_slice(&[px[2], px[1], px[0]]);
@@ -210,7 +215,7 @@ fn write_half_png(
     }
 }
 
-fn encode_rgb8_png(width: u32, height: u32, scanlines: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_rgb8_png(width: u32, height: u32, scanlines: &[u8]) -> Vec<u8> {
     let mut png = Vec::with_capacity(scanlines.len() / 2 + 64);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
@@ -399,8 +404,7 @@ pub(crate) use diag::{
 
 #[cfg(feature = "diagnostics")]
 mod bytes_file;
-#[cfg(feature = "diagnostics")]
-mod texels;
+pub(crate) mod texels;
 
 #[cfg(feature = "diagnostics")]
 mod diag {
@@ -416,7 +420,7 @@ mod diag {
     use super::texels;
     use super::{
         DEMAND_FRAME, FIRST_WORLD_FRAME, capture_dir, is_on_demand_frame, listed, read_back,
-        read_back_subresource, world_capture_enabled, write_half_png,
+        read_back_subresource, world_capture_enabled, write_capture_png,
     };
 
     pub(crate) const FOLLOW_BYTE_CAP: u64 = 1024 * 1024;
@@ -723,7 +727,7 @@ mod diag {
                         "frame-{frame_idx}-{ord:02}-{res_ptr:?}-{}x{}-f{}",
                         desc.Width, desc.Height, desc.Format.0
                     );
-                    write_half_png(
+                    write_capture_png(
                         &stem,
                         info.Width,
                         info.Height,

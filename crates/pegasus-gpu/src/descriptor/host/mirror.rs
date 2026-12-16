@@ -7,7 +7,7 @@
 //! slot's record (`super::super::write_event_record`) are made under the same lock
 //! ([`HostHeap::apart`]).
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -114,7 +114,7 @@ impl HostHeap {
         let Some(made) = self.records.made.get(slot as usize) else {
             return;
         };
-        let was = made.swap(0, Relaxed);
+        let was = made.swap(0, AcqRel);
         if was == 0 {
             return;
         }
@@ -196,6 +196,25 @@ impl HostHeap {
             }
             return None;
         }
+        // Linearizable lock-free fast path for unchanged draw reads (`MirrorCause::Draw`, `!again`):
+        // Writers clear `made` to `0` before modifying the host slot and only publish `key` with
+        // `Release` AFTER descriptor, shift table, buffer bitmap, and `keep` are all written.
+        // Confirming `made.load(Acquire) == key` after `read_title` guarantees zero torn/raced reads.
+        if drawing && !again {
+            let made = &self.records.made[slot as usize];
+            let before = made.load(Acquire);
+            if before != 0 && before != MOVED_ON {
+                let (key, named) = read_title(record);
+                if key == before
+                    && let Some(live) = named
+                    && made.load(Acquire) == key
+                {
+                    #[cfg(feature = "diagnostics")]
+                    super::drawstat::add(super::drawstat::STRIPE_LOOKS, 1);
+                    return Some(live);
+                }
+            }
+        }
         let stripe_lock = self.records.stripe(slot);
         #[cfg(not(feature = "diagnostics"))]
         let _held = stripe_lock
@@ -266,7 +285,7 @@ impl HostHeap {
         self.say_let_go(slot, record, by, again, before);
         #[cfg(not(feature = "diagnostics"))]
         let _ = again;
-        self.records.made[slot as usize].store(0, Relaxed);
+        self.records.made[slot as usize].store(0, Release);
         let null = if self.sampler {
             kind::NOT_NULL
         } else {
@@ -307,7 +326,7 @@ impl HostHeap {
                     // made it of, while the record names another texture
                     // now; the making that ends the hold makes it.
                     if again && prior == key {
-                        made.store(MOVED_ON, Relaxed);
+                        made.store(MOVED_ON, Release);
                         #[cfg(feature = "diagnostics")]
                         super::super::RECORDS[super::super::REMADE_KEPT].fetch_add(1, Relaxed);
                     }
@@ -335,7 +354,10 @@ impl HostHeap {
             self.texture_to_wait_for(named, record, by)
         };
         let later = !drawing && (named.views_buffer() || waiting.is_some());
-        made.store(if later { 0 } else { key }, Relaxed);
+        // Invalidate `made` BEFORE modifying the host slot so lock-free `Draw` readers fall
+        // back to the stripe lock until descriptor, shift, and `keep` are all published below.
+        made.store(0, Release);
+        let mut publish_key = if later { 0 } else { key };
         #[cfg(feature = "diagnostics")]
         let _timed = drawing.then(|| {
             use super::drawstat;
@@ -376,7 +398,7 @@ impl HostHeap {
                 // be shown): the slot reads null and is not counted as made,
                 // so the record's own event, which writes the same words,
                 // makes it later. It shows nothing of the registry meanwhile.
-                made.store(0, Relaxed);
+                publish_key = 0;
                 crate::texevents::unshown(record);
             } else if let Some(making) = making {
                 crate::texevents::slot_made(making);
@@ -437,6 +459,11 @@ impl HostHeap {
         }
         if !null_kept {
             self.keep(slot, resource);
+        }
+        if publish_key != 0 {
+            // Publish `key` strictly last with `Release` so lock-free `Draw` readers observe
+            // the completed host descriptor, shift table, buffer bitmap, and held resource.
+            made.store(publish_key, Release);
         }
     }
 

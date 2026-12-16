@@ -22,7 +22,7 @@ mod upscaling;
 pub use diag::{mip_counts, speech};
 pub use memory::{
     bvh_memory, capacities, constant_uploads, range_allocator, stream_pager, streamed_final,
-    ttdb_budget, view_pool_free, wcheap_final,
+    ttdb_budget, ttdb_snapshot, view_pool_free, wcheap_final,
 };
 pub(crate) use memory::{read_buffer_desc, read_lock_desc};
 pub use platform::{audio_mix_unlock, rage_accel, rage_hooks_on, settings, ui_pool_for_resolution};

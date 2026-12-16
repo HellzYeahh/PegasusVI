@@ -11,6 +11,7 @@
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use std::arch::global_asm;
+#[cfg(any(test, feature = "diagnostics"))]
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -161,18 +162,22 @@ pub(crate) mod how {
     /// Direct copy from a permanently committed title heap or pager arena.
     pub(crate) const HEAPS: u8 = Kind::FromHeaps as u8;
     /// No title memory read occurred.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) const NONE: u8 = Kind::NoRead as u8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = Kind::Total as usize;
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 const OUTSIDE_STEP: u8 = u8::MAX;
 
+#[cfg(any(test, feature = "diagnostics"))]
 thread_local! {
     static ACTIVE_STEP_MODE: Cell<u8> = const { Cell::new(OUTSIDE_STEP) };
 }
 
 /// Scoped guard tracking how a copy/fill step performs its first title-memory read.
+/// Zero-sized no-op in release builds without `diagnostics`.
 pub(crate) struct Step {
     _private: (),
 }
@@ -185,6 +190,7 @@ impl Step {
     }
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 impl Drop for Step {
     fn drop(&mut self) {
         ACTIVE_STEP_MODE.with(|slot| slot.set(OUTSIDE_STEP));
@@ -192,18 +198,24 @@ impl Drop for Step {
 }
 
 /// Begins tracking title-memory read classification for the current copy/fill step.
+#[inline(always)]
 pub(crate) fn begin_step() -> Step {
+    #[cfg(any(test, feature = "diagnostics"))]
     ACTIVE_STEP_MODE.with(|slot| slot.set(how::NONE));
     Step { _private: () }
 }
 
 /// Latches `mode` as the active step's read method if no method has been recorded yet.
+#[inline(always)]
 pub(crate) fn step_read(mode: u8) {
+    #[cfg(any(test, feature = "diagnostics"))]
     ACTIVE_STEP_MODE.with(|slot| {
         if slot.get() == how::NONE {
             slot.set(mode);
         }
     });
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let _ = mode;
 }
 
 #[cfg(feature = "diagnostics")]

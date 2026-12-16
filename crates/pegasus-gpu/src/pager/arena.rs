@@ -163,6 +163,33 @@ fn decommit(base: usize, page: u32, pages: u32) {
     super::tally::decommitted(bytes as u64);
 }
 
+/// A block removed from live tracking whose OS `VirtualFree(MEM_DECOMMIT)` can run
+/// off-lock before returning its buddy pages to `Arena::free`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingDecommit {
+    base: usize,
+    page: u32,
+    log2_pages: u8,
+    committed_pages: u32,
+}
+
+/// Runs deferred `VirtualFree(MEM_DECOMMIT)` calls completely off `TitleLock` and `THE_ARENA`,
+/// then briefly acquires `THE_ARENA` alone (preserving lock order) to return freed blocks.
+pub(super) fn finish_pending_decommits(batch: Vec<PendingDecommit>) {
+    if batch.is_empty() {
+        return;
+    }
+    for item in &batch {
+        decommit(item.base, item.page, item.committed_pages);
+    }
+    let mut guard = lock();
+    if let Some(arena) = guard.as_mut() {
+        for item in batch {
+            arena.free.give(item.page, usize::from(item.log2_pages));
+        }
+    }
+}
+
 pub(super) struct Arena {
     base: usize,
     pages: u32,
@@ -171,6 +198,8 @@ pub(super) struct Arena {
     live_blocks: BTreeMap<u32, Block>,
     small: SmallPages,
     waiting_on_reads: Vec<Resting>,
+    /// Blocks removed from `live_blocks`/`small` awaiting off-lock `VirtualFree(MEM_DECOMMIT)`.
+    pending_decommits: Vec<PendingDecommit>,
     /// Bytes handed out by the allocator's own count: each block's chunk rounded to 64 KiB,
     /// 64 KiB per small page.
     handed_out: u64,
@@ -183,10 +212,16 @@ impl Arena {
             live_blocks: BTreeMap::new(),
             small: SmallPages::new(),
             waiting_on_reads: Vec::new(),
+            pending_decommits: Vec::new(),
             handed_out: 0,
             base,
             pages,
         }
+    }
+
+    /// Takes queued off-lock decommits to execute after releasing both `THE_ARENA` and `TitleLock`.
+    pub(super) fn take_pending_decommits(&mut self) -> Vec<PendingDecommit> {
+        std::mem::take(&mut self.pending_decommits)
     }
 
     #[cfg(test)]
@@ -215,9 +250,9 @@ impl Arena {
             .filter(|&page| self.page_address(page) == address)
     }
 
-    /// A block nothing holds any more goes back: its committed pages to the system and it to
-    /// the free lists; or, while a storage read still writes into it, it waits in the resting
-    /// list unchanged.
+    /// A block nothing holds any more goes back: queued for off-lock decommit (staying out of
+    /// `self.free` until `VirtualFree(MEM_DECOMMIT)` finishes), or while a storage read still
+    /// writes into it, it waits in the resting list unchanged.
     fn let_go(&mut self, page: u32, log2_pages: u8, committed_pages: u32) {
         if read_lands_in(self.base, page, log2_pages) {
             self.waiting_on_reads.push(Resting {
@@ -228,11 +263,16 @@ impl Arena {
             count(Tally::Rested, 1);
             return;
         }
-        decommit(self.base, page, committed_pages);
-        self.free.give(page, usize::from(log2_pages));
+        self.pending_decommits.push(PendingDecommit {
+            base: self.base,
+            page,
+            log2_pages,
+            committed_pages,
+        });
     }
 
-    /// Frees the resting blocks whose reads have landed.
+    /// Frees resting blocks whose storage reads have landed before taking a new block so the
+    /// buddy allocator always hands out the lowest free address that fits.
     fn free_landed(&mut self) {
         let arena_base = self.base;
         let free = &mut self.free;

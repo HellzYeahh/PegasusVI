@@ -89,6 +89,7 @@ fn translated(program: Fixture) -> Translated {
         writes_images: false,
         group_size: None,
         from_override: false,
+        override_variant: "stock",
     }
 }
 

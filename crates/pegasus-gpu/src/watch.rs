@@ -163,11 +163,443 @@ static JOURNAL: RwLock<DirtyJournal> = RwLock::new(DirtyJournal {
     submission_locked: false,
 });
 
+const RADIX_LEAF_BITS: u32 = 12; // 4,096 pages (256 MiB) per leaf = 64 x u64 words (512 B)
+const RADIX_MID_BITS: u32 = 10; // 1,024 leaves (256 GiB) per mid
+const RADIX_TOP_BITS: u32 = 10; // 1,024 mids (256 TiB = full 48-bit x86-64 VA space)
+const RADIX_LEAF_WORDS: usize = 1 << (RADIX_LEAF_BITS - 6); // 64
+const RADIX_MID_LEN: usize = 1 << RADIX_MID_BITS; // 1024
+const RADIX_TOP_LEN: usize = 1 << RADIX_TOP_BITS; // 1024
+#[cfg(test)]
+const RADIX_LEAF_SPAN: usize = 1 << RADIX_LEAF_BITS; // 4096
+const RADIX_CAP: usize = 1usize << (RADIX_LEAF_BITS + RADIX_MID_BITS + RADIX_TOP_BITS); // 2^32 pages = 256 TiB
+
+struct RadixLeaf {
+    words: [u64; RADIX_LEAF_WORDS],
+}
+
+impl RadixLeaf {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            words: [0u64; RADIX_LEAF_WORDS],
+        })
+    }
+}
+
+struct RadixMid {
+    leaves: Box<[Option<Box<RadixLeaf>>; RADIX_MID_LEN]>,
+}
+
+impl RadixMid {
+    fn new_boxed() -> Box<Self> {
+        let vec: Vec<Option<Box<RadixLeaf>>> = (0..RADIX_MID_LEN).map(|_| None).collect();
+        let leaves = vec
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("radix mid length matches");
+        Box::new(Self { leaves })
+    }
+}
+
+/// 3-level 64 KiB page radix bitset covering the entire 48-bit user VA space (`2^32` 64 KiB
+/// pages = 256 TiB) in `O(1)` lookup and 64-pages-per-word range scans, with zero heap
+/// allocations on `contains`, `remove`, `remove_range`, `first_gap`, and full-range checks.
+///
+/// Pages `>= 2^32` (only reachable in synthetic `usize::MAX` tests) fall back to `overflow`.
+struct PageBits {
+    top: Option<Box<[Option<Box<RadixMid>>; RADIX_TOP_LEN]>>,
+    overflow: BTreeSet<usize>,
+    len: usize,
+}
+
+impl PageBits {
+    const fn empty() -> Self {
+        Self {
+            top: None,
+            overflow: BTreeSet::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn split(page: usize) -> (usize, usize, usize, u64) {
+        let top_i = (page >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) & (RADIX_TOP_LEN - 1);
+        let mid_i = (page >> RADIX_LEAF_BITS) & (RADIX_MID_LEN - 1);
+        let word_i = (page >> 6) & (RADIX_LEAF_WORDS - 1);
+        let bit = 1u64 << (page & 63);
+        (top_i, mid_i, word_i, bit)
+    }
+
+    #[inline]
+    fn contains(&self, page: &usize) -> bool {
+        let p = *page;
+        if p >= RADIX_CAP {
+            return self.overflow.contains(&p);
+        }
+        let Some(top) = self.top.as_ref() else {
+            return false;
+        };
+        let (top_i, mid_i, word_i, bit) = Self::split(p);
+        let Some(mid) = top[top_i].as_ref() else {
+            return false;
+        };
+        let Some(leaf) = mid.leaves[mid_i].as_ref() else {
+            return false;
+        };
+        (leaf.words[word_i] & bit) != 0
+    }
+
+    #[inline]
+    fn word_mut(&mut self, top_i: usize, mid_i: usize, word_i: usize) -> &mut u64 {
+        let top = self.top.get_or_insert_with(|| {
+            let vec: Vec<Option<Box<RadixMid>>> = (0..RADIX_TOP_LEN).map(|_| None).collect();
+            vec.into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("radix top length matches")
+        });
+        let mid = top[top_i].get_or_insert_with(RadixMid::new_boxed);
+        let leaf = mid.leaves[mid_i].get_or_insert_with(RadixLeaf::new_boxed);
+        &mut leaf.words[word_i]
+    }
+
+    fn insert(&mut self, page: usize) -> bool {
+        if page >= RADIX_CAP {
+            let added = self.overflow.insert(page);
+            self.len += usize::from(added);
+            return added;
+        }
+        let (top_i, mid_i, word_i, bit) = Self::split(page);
+        let w = self.word_mut(top_i, mid_i, word_i);
+        if (*w & bit) != 0 {
+            return false;
+        }
+        *w |= bit;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn remove(&mut self, page: &usize) -> bool {
+        let p = *page;
+        if p >= RADIX_CAP {
+            let removed = self.overflow.remove(&p);
+            self.len -= usize::from(removed);
+            return removed;
+        }
+        let Some(top) = self.top.as_mut() else {
+            return false;
+        };
+        let (top_i, mid_i, word_i, bit) = Self::split(p);
+        let Some(mid) = top[top_i].as_mut() else {
+            return false;
+        };
+        let Some(leaf) = mid.leaves[mid_i].as_mut() else {
+            return false;
+        };
+        let w = &mut leaf.words[word_i];
+        if (*w & bit) == 0 {
+            return false;
+        }
+        *w &= !bit;
+        self.len -= 1;
+        true
+    }
+
+    fn insert_range(&mut self, mut cur: usize, hi: usize) {
+        if cur >= hi {
+            return;
+        }
+        let radix_hi = hi.min(RADIX_CAP);
+        while cur < radix_hi {
+            let (top_i, mid_i, word_i, _) = Self::split(cur);
+            let bit_lo = cur & 63;
+            let word_end = (cur - bit_lo) + 64;
+            let bit_hi = radix_hi.min(word_end) - (cur - bit_lo);
+            let mask = if bit_hi == 64 {
+                u64::MAX << bit_lo
+            } else {
+                ((1u64 << bit_hi) - 1) & (u64::MAX << bit_lo)
+            };
+            let w = self.word_mut(top_i, mid_i, word_i);
+            let newly_set = (mask & !*w).count_ones() as usize;
+            *w |= mask;
+            self.len += newly_set;
+            cur = radix_hi.min(word_end);
+        }
+        while cur < hi {
+            self.insert(cur);
+            cur += 1;
+        }
+    }
+
+    #[cfg(test)]
+    fn extend(&mut self, iter: impl IntoIterator<Item = usize>) {
+        for p in iter {
+            self.insert(p);
+        }
+    }
+
+    fn remove_range(&mut self, mut cur: usize, hi: usize) {
+        if self.len == 0 || cur >= hi {
+            return;
+        }
+        let radix_hi = hi.min(RADIX_CAP);
+        if let Some(top) = self.top.as_mut() {
+            while cur < radix_hi {
+                let top_i = (cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) & (RADIX_TOP_LEN - 1);
+                let Some(mid) = top[top_i].as_mut() else {
+                    let next_top = ((cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) + 1)
+                        << (RADIX_LEAF_BITS + RADIX_MID_BITS);
+                    cur = next_top.min(radix_hi);
+                    continue;
+                };
+                let mid_i = (cur >> RADIX_LEAF_BITS) & (RADIX_MID_LEN - 1);
+                let Some(leaf) = mid.leaves[mid_i].as_mut() else {
+                    let next_leaf = ((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS;
+                    cur = next_leaf.min(radix_hi);
+                    continue;
+                };
+                let leaf_end = (((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS).min(radix_hi);
+                while cur < leaf_end {
+                    let word_i = (cur >> 6) & (RADIX_LEAF_WORDS - 1);
+                    let bit_lo = cur & 63;
+                    let word_end = (cur - bit_lo) + 64;
+                    let bit_hi = leaf_end.min(word_end) - (cur - bit_lo);
+                    let mask = if bit_hi == 64 {
+                        u64::MAX << bit_lo
+                    } else {
+                        ((1u64 << bit_hi) - 1) & (u64::MAX << bit_lo)
+                    };
+                    let w = &mut leaf.words[word_i];
+                    let cleared = (*w & mask).count_ones() as usize;
+                    *w &= !mask;
+                    self.len -= cleared;
+                    cur = leaf_end.min(word_end);
+                }
+            }
+        }
+        if !self.overflow.is_empty() && hi > RADIX_CAP {
+            let ov_lo = cur.max(RADIX_CAP);
+            let doomed: Vec<usize> = self.overflow.range(ov_lo..hi).copied().collect();
+            for p in doomed {
+                if self.overflow.remove(&p) {
+                    self.len -= 1;
+                }
+            }
+        }
+    }
+
+    fn collect_range(&self, mut cur: usize, hi: usize, out: &mut Vec<usize>) {
+        if self.len == 0 || cur >= hi {
+            return;
+        }
+        let radix_hi = hi.min(RADIX_CAP);
+        if let Some(top) = self.top.as_ref() {
+            while cur < radix_hi {
+                let top_i = (cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) & (RADIX_TOP_LEN - 1);
+                let Some(mid) = top[top_i].as_ref() else {
+                    let next_top = ((cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) + 1)
+                        << (RADIX_LEAF_BITS + RADIX_MID_BITS);
+                    cur = next_top.min(radix_hi);
+                    continue;
+                };
+                let mid_i = (cur >> RADIX_LEAF_BITS) & (RADIX_MID_LEN - 1);
+                let Some(leaf) = mid.leaves[mid_i].as_ref() else {
+                    let next_leaf = ((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS;
+                    cur = next_leaf.min(radix_hi);
+                    continue;
+                };
+                let leaf_end = (((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS).min(radix_hi);
+                while cur < leaf_end {
+                    let word_base = cur & !63;
+                    let word_i = (cur >> 6) & (RADIX_LEAF_WORDS - 1);
+                    let bit_lo = cur & 63;
+                    let word_end = word_base + 64;
+                    let bit_hi = leaf_end.min(word_end) - word_base;
+                    let mask = if bit_hi == 64 {
+                        u64::MAX << bit_lo
+                    } else {
+                        ((1u64 << bit_hi) - 1) & (u64::MAX << bit_lo)
+                    };
+                    let mut bits = leaf.words[word_i] & mask;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        out.push(word_base + tz);
+                        bits &= bits - 1;
+                    }
+                    cur = leaf_end.min(word_end);
+                }
+            }
+        }
+        if !self.overflow.is_empty() && hi > RADIX_CAP {
+            out.extend(self.overflow.range(cur.max(RADIX_CAP)..hi).copied());
+        }
+    }
+
+    fn first_gap(&self, mut cur: usize, hi: usize) -> usize {
+        if cur >= hi {
+            return hi;
+        }
+        let radix_hi = hi.min(RADIX_CAP);
+        if cur < radix_hi {
+            let Some(top) = self.top.as_ref() else {
+                return cur;
+            };
+            while cur < radix_hi {
+                let top_i = (cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) & (RADIX_TOP_LEN - 1);
+                let Some(mid) = top[top_i].as_ref() else {
+                    return cur;
+                };
+                let mid_i = (cur >> RADIX_LEAF_BITS) & (RADIX_MID_LEN - 1);
+                let Some(leaf) = mid.leaves[mid_i].as_ref() else {
+                    return cur;
+                };
+                let leaf_end = (((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS).min(radix_hi);
+                while cur < leaf_end {
+                    let word_base = cur & !63;
+                    let word_i = (cur >> 6) & (RADIX_LEAF_WORDS - 1);
+                    let bit_lo = cur & 63;
+                    let word_end = word_base + 64;
+                    let limit = leaf_end.min(word_end);
+                    let shifted = leaf.words[word_i] >> bit_lo;
+                    let ones = shifted.trailing_ones() as usize;
+                    if cur + ones < limit {
+                        return cur + ones;
+                    }
+                    cur = limit;
+                }
+            }
+        }
+        if cur < hi {
+            let mut expect = cur;
+            for &blk in self.overflow.range(cur..hi) {
+                if blk != expect {
+                    break;
+                }
+                expect += 1;
+            }
+            return expect;
+        }
+        hi
+    }
+
+    fn extract_missing_runs(&self, mut cur: usize, hi: usize) -> Vec<(usize, usize)> {
+        let mut missing: Vec<(usize, usize)> = Vec::new();
+        if cur >= hi {
+            return missing;
+        }
+        let push_run = |out: &mut Vec<(usize, usize)>, run_lo: usize, run_hi: usize| {
+            if run_lo >= run_hi {
+                return;
+            }
+            if let Some(last) = out.last_mut()
+                && last.1 == run_lo
+            {
+                last.1 = run_hi;
+            } else {
+                out.push((run_lo, run_hi));
+            }
+        };
+        let radix_hi = hi.min(RADIX_CAP);
+        if cur < radix_hi {
+            let Some(top) = self.top.as_ref() else {
+                push_run(&mut missing, cur, radix_hi);
+                cur = radix_hi;
+                if cur < hi {
+                    let mut expect = cur;
+                    for &blk in self.overflow.range(cur..hi) {
+                        if blk > expect {
+                            push_run(&mut missing, expect, blk);
+                        }
+                        expect = blk + 1;
+                    }
+                    if expect < hi {
+                        push_run(&mut missing, expect, hi);
+                    }
+                }
+                return missing;
+            };
+            while cur < radix_hi {
+                let top_i = (cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) & (RADIX_TOP_LEN - 1);
+                let Some(mid) = top[top_i].as_ref() else {
+                    let next_top = (((cur >> (RADIX_LEAF_BITS + RADIX_MID_BITS)) + 1)
+                        << (RADIX_LEAF_BITS + RADIX_MID_BITS))
+                        .min(radix_hi);
+                    push_run(&mut missing, cur, next_top);
+                    cur = next_top;
+                    continue;
+                };
+                let mid_i = (cur >> RADIX_LEAF_BITS) & (RADIX_MID_LEN - 1);
+                let Some(leaf) = mid.leaves[mid_i].as_ref() else {
+                    let next_leaf =
+                        (((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS).min(radix_hi);
+                    push_run(&mut missing, cur, next_leaf);
+                    cur = next_leaf;
+                    continue;
+                };
+                let leaf_end = (((cur >> RADIX_LEAF_BITS) + 1) << RADIX_LEAF_BITS).min(radix_hi);
+                while cur < leaf_end {
+                    let word_base = cur & !63;
+                    let word_i = (cur >> 6) & (RADIX_LEAF_WORDS - 1);
+                    let word = leaf.words[word_i];
+                    let word_end = (word_base + 64).min(leaf_end);
+                    if word == u64::MAX {
+                        cur = word_end;
+                        continue;
+                    }
+                    if word == 0 {
+                        push_run(&mut missing, cur, word_end);
+                        cur = word_end;
+                        continue;
+                    }
+                    let mut pos = cur;
+                    while pos < word_end {
+                        let bit_off = pos - word_base;
+                        let rem = word_end - pos;
+                        let shifted = word >> bit_off;
+                        let present_run = (shifted.trailing_ones() as usize).min(rem);
+                        pos += present_run;
+                        if pos >= word_end {
+                            break;
+                        }
+                        let bit_off2 = pos - word_base;
+                        let rem2 = word_end - pos;
+                        let shifted2 = word >> bit_off2;
+                        let gap_run = (shifted2.trailing_zeros() as usize).min(rem2);
+                        push_run(&mut missing, pos, pos + gap_run);
+                        pos += gap_run;
+                    }
+                    cur = word_end;
+                }
+            }
+        }
+        if cur < hi {
+            let mut expect = cur;
+            for &blk in self.overflow.range(cur..hi) {
+                if blk > expect {
+                    push_run(&mut missing, expect, blk);
+                }
+                expect = blk + 1;
+            }
+            if expect < hi {
+                push_run(&mut missing, expect, hi);
+            }
+        }
+        missing
+    }
+}
+
 struct GuardTable {
-    guarded: BTreeSet<usize>,
-    clean: BTreeSet<usize>,
-    uncommitted: BTreeSet<usize>,
-    known_views: BTreeSet<usize>,
+    guarded: PageBits,
+    clean: PageBits,
+    uncommitted: PageBits,
+    known_views: PageBits,
     alias_to_owners: BTreeMap<usize, BTreeSet<usize>>,
     owner_to_aliases: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -175,10 +607,10 @@ struct GuardTable {
 impl GuardTable {
     const fn empty() -> Self {
         Self {
-            guarded: BTreeSet::new(),
-            clean: BTreeSet::new(),
-            uncommitted: BTreeSet::new(),
-            known_views: BTreeSet::new(),
+            guarded: PageBits::empty(),
+            clean: PageBits::empty(),
+            uncommitted: PageBits::empty(),
+            known_views: PageBits::empty(),
             alias_to_owners: BTreeMap::new(),
             owner_to_aliases: BTreeMap::new(),
         }
@@ -642,6 +1074,7 @@ pub(crate) fn writes(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)>
 }
 
 /// Returns the first block in `[lo, hi)` missing from `present`, or `hi` if full coverage.
+#[cfg(test)]
 #[inline]
 fn first_gap_in(present: &BTreeSet<usize>, lo: usize, hi: usize) -> usize {
     if lo >= hi {
@@ -659,6 +1092,7 @@ fn first_gap_in(present: &BTreeSet<usize>, lo: usize, hi: usize) -> usize {
 
 /// Collects maximal contiguous runs of blocks in `[lo, hi)` absent from `present`.
 /// Zero heap allocation when every block in `[lo, hi)` is already present.
+#[cfg(test)]
 fn extract_missing_runs(present: &BTreeSet<usize>, lo: usize, hi: usize) -> Vec<(usize, usize)> {
     let mut missing: Vec<(usize, usize)> = Vec::new();
     if lo >= hi {
@@ -701,14 +1135,14 @@ fn guard_view_range(start: usize, end: usize) -> Option<Vec<usize>> {
     }
 
     if !marked_view {
-        table.known_views.extend(lo_blk..hi_blk);
+        table.known_views.insert_range(lo_blk, hi_blk);
     }
     Some(guard_known_view_locked(&mut table, lo_blk, hi_blk))
 }
 
 fn guard_known_view_locked(table: &mut GuardTable, lo_blk: usize, hi_blk: usize) -> Vec<usize> {
     let _zone = pegasus_tracy::zone_fine!("watch: guard_known_view");
-    let unclean = extract_missing_runs(&table.clean, lo_blk, hi_blk);
+    let unclean = table.clean.extract_missing_runs(lo_blk, hi_blk);
     if unclean.is_empty() {
         return Vec::new();
     }
@@ -818,8 +1252,8 @@ fn vprotect_blocks(lo_blk: usize, hi_blk: usize, protect: u32) -> bool {
 fn protect_block_span(table: &mut GuardTable, lo_blk: usize, hi_blk: usize) {
     let _zone = pegasus_tracy::zone!("watch: protect_block_span");
     if vprotect_blocks(lo_blk, hi_blk, PAGE_READONLY) {
-        table.guarded.extend(lo_blk..hi_blk);
-        table.clean.extend(lo_blk..hi_blk);
+        table.guarded.insert_range(lo_blk, hi_blk);
+        table.clean.insert_range(lo_blk, hi_blk);
     } else {
         for blk in lo_blk..hi_blk {
             if vprotect_blocks(blk, blk + 1, PAGE_READONLY) {
@@ -927,7 +1361,7 @@ pub(crate) fn read_only_why(base: usize, size: usize) -> u8 {
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => return CONTENDED,
     };
-    if first_gap_in(&table.guarded, lo_blk, hi_blk) == hi_blk {
+    if table.guarded.first_gap(lo_blk, hi_blk) == hi_blk {
         return READ_ONLY;
     }
     let all_known = (lo_blk..hi_blk).all(|b| {
@@ -984,7 +1418,8 @@ fn collect_blocks_to_unlock(
         return false;
     }
 
-    let direct: Vec<usize> = table.guarded.range(lo_blk..hi_blk).copied().collect();
+    let mut direct: Vec<usize> = Vec::new();
+    table.guarded.collect_range(lo_blk, hi_blk, &mut direct);
     let via_aliases: Vec<usize> = if table.alias_to_owners.is_empty() {
         Vec::new()
     } else {
@@ -1438,23 +1873,14 @@ fn clear_guards_for_remap(base: usize, size: usize) {
         return;
     }
 
-    if !table.uncommitted.is_empty() {
-        let doomed: Vec<usize> = table.uncommitted.range(lo_blk..hi_blk).copied().collect();
-        for blk in doomed {
-            table.uncommitted.remove(&blk);
-        }
-    }
-    if !table.known_views.is_empty() {
-        let doomed: Vec<usize> = table.known_views.range(lo_blk..hi_blk).copied().collect();
-        for blk in doomed {
-            table.known_views.remove(&blk);
-        }
-    }
+    table.uncommitted.remove_range(lo_blk, hi_blk);
+    table.known_views.remove_range(lo_blk, hi_blk);
     if !table.guarded.is_empty() {
-        let doomed: Vec<usize> = table.guarded.range(lo_blk..hi_blk).copied().collect();
+        let mut doomed: Vec<usize> = Vec::new();
+        table.guarded.collect_range(lo_blk, hi_blk, &mut doomed);
+        table.guarded.remove_range(lo_blk, hi_blk);
+        table.clean.remove_range(lo_blk, hi_blk);
         for blk in doomed {
-            table.guarded.remove(&blk);
-            table.clean.remove(&blk);
             let _opened = detach_aliases_of(&mut table, blk);
             #[cfg(feature = "diagnostics")]
             vmcalls::aliases_released(_opened);
@@ -2111,6 +2537,58 @@ mod tests {
         assert!(!table.guarded.contains(&10) && !table.guarded.contains(&20));
         assert!(table.alias_to_owners.is_empty());
         assert!(table.owner_to_aliases.is_empty());
+    }
+
+    #[test]
+    fn page_bits_matches_btreeset_across_radix_boundaries() {
+        let mut bits = PageBits::empty();
+        let mut ref_set = BTreeSet::new();
+
+        // Exercise leaf (4096) and mid (4096*1024) boundaries plus synthetic >48-bit overflow.
+        let ranges = [
+            (0usize, 130usize),
+            (RADIX_LEAF_SPAN - 5, RADIX_LEAF_SPAN + 70),
+            (
+                RADIX_LEAF_SPAN * RADIX_MID_LEN - 3,
+                RADIX_LEAF_SPAN * RADIX_MID_LEN + 5,
+            ),
+            (usize::MAX - 4, usize::MAX),
+        ];
+        for (lo, hi) in ranges {
+            bits.insert_range(lo, hi);
+            ref_set.extend(lo..hi);
+            assert_eq!(bits.first_gap(lo, hi), hi);
+            let none = bits.extract_missing_runs(lo, hi);
+            assert!(none.is_empty());
+            assert_eq!(none.capacity(), 0);
+        }
+        bits.remove_range(60, 72);
+        for p in 60..72 {
+            ref_set.remove(&p);
+        }
+        bits.remove(&(RADIX_LEAF_SPAN + 2));
+        ref_set.remove(&(RADIX_LEAF_SPAN + 2));
+        bits.remove(&(usize::MAX - 2));
+        ref_set.remove(&(usize::MAX - 2));
+
+        assert_eq!(bits.first_gap(0, 130), 60);
+        assert_eq!(bits.extract_missing_runs(0, 130), [(60, 72)]);
+        assert_eq!(
+            bits.extract_missing_runs(RADIX_LEAF_SPAN - 10, RADIX_LEAF_SPAN + 10),
+            [
+                (RADIX_LEAF_SPAN - 10, RADIX_LEAF_SPAN - 5),
+                (RADIX_LEAF_SPAN + 2, RADIX_LEAF_SPAN + 3),
+            ]
+        );
+        assert_eq!(
+            bits.extract_missing_runs(usize::MAX - 4, usize::MAX),
+            [(usize::MAX - 2, usize::MAX - 1)]
+        );
+
+        let mut collected = Vec::new();
+        bits.collect_range(0, RADIX_LEAF_SPAN + 80, &mut collected);
+        let expected: Vec<usize> = ref_set.range(0..RADIX_LEAF_SPAN + 80).copied().collect();
+        assert_eq!(collected, expected);
     }
 
     #[test]

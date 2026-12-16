@@ -554,21 +554,34 @@ static PENDING_PLAIN_REVERT: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 static TLAS_OBS_TICK: AtomicU64 = AtomicU64::new(0);
 static TLAS_OBS_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Registers a built/rehydrated BLAS's geometry shape for secondary TLAS observation.
-/// Uses a read-lock fast path so steady-state `0x2b` refits never contend on the write lock.
-pub(super) fn register_blas_shape(blas_name: u64, shape: BlasShape) {
+/// Registers a batch of BLAS geometry shapes under at most one read lock and (only if any
+/// entry is new or changed) one write lock.
+pub(super) fn register_blas_shapes_batch(entries: &[(u64, BlasShape)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut dirty: Vec<(u64, BlasShape)> = Vec::new();
     {
         let rguard = BLAS_SHAPES.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = rguard.as_ref().and_then(|m| m.get(&blas_name))
-            && *existing == shape
-        {
-            return;
+        match rguard.as_ref() {
+            Some(map) => {
+                for &(name, shape) in entries {
+                    if map.get(&name) != Some(&shape) {
+                        dirty.push((name, shape));
+                    }
+                }
+            }
+            None => dirty.extend_from_slice(entries),
         }
     }
+    if dirty.is_empty() {
+        return;
+    }
     let mut guard = BLAS_SHAPES.write().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(|| HashMap::with_capacity(4096))
-        .insert(blas_name, shape);
+    let map = guard.get_or_insert_with(|| HashMap::with_capacity(4096));
+    for (name, shape) in dirty {
+        map.insert(name, shape);
+    }
 }
 
 /// Cleans up per-BLAS observation records when a BLAS is destroyed (`rt::records::ended`).

@@ -1628,13 +1628,19 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                     let Some(snap) = crate::pegasus_async::alloc_scratch(total_snap) else {
                         return;
                     };
+                    let mut snap_sources: Vec<ID3D12Resource> = Vec::new();
                     for task in &tasks {
                         if let Some((copy, descs, len)) = &task.instance_copy {
                             copy.refresh(hl, *descs, *len, Ask::sized(Asker::RtRange, *len));
                             hl.keep(&copy.buffer);
+                            let raw = copy.buffer.as_raw();
+                            if snap_sources.iter().all(|r| r.as_raw() != raw) {
+                                snap_sources.push(copy.buffer.clone());
+                            }
                         }
                     }
-                    crate::barriers::wait(hl, crate::barriers::OwnWait::AheadOfCopy);
+                    let snap_refs: Vec<&ID3D12Resource> = snap_sources.iter().collect();
+                    crate::barriers::copy_buffers_before(hl, &snap_refs);
                     hl.keep(&snap.resource);
                     let mut cursor = 0u64;
                     let raw_cmd = hl.d3d_list();
@@ -1689,7 +1695,7 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                             D3D12_RESOURCE_STATE_COMMON,
                         )]);
                     }
-                    crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
+                    crate::barriers::copy_buffers_after(hl, &[], &snap_refs);
                     inst_snapshot = Some(snap);
                 });
             }
@@ -2114,6 +2120,7 @@ fn drain_deferred_compactions(hl: &HostList, l4: &ID3D12GraphicsCommandList4) ->
         return false;
     }
     let mut compacted_any = false;
+    let mut compacted_bufs: Vec<ID3D12Resource> = Vec::new();
     for (name, retries) in candidates {
         let ready = {
             let guard = map_read();
@@ -2182,6 +2189,10 @@ fn drain_deferred_compactions(hl: &HostList, l4: &ID3D12GraphicsCommandList4) ->
         }
         hl.keep(&new_buf);
         hl.hold(Box::new(new_arc));
+        let new_raw = new_buf.as_raw();
+        if compacted_bufs.iter().all(|b| b.as_raw() != new_raw) {
+            compacted_bufs.push(new_buf.clone());
+        }
         // SAFETY: both `old_gpu` and `new_gpu` are 256-byte aligned addresses inside live
         // `SlabLease` buffers permanently in `RAYTRACING_ACCELERATION_STRUCTURE` state; the
         // source BLAS finished building before its postbuild qword became non-zero.
@@ -2196,8 +2207,10 @@ fn drain_deferred_compactions(hl: &HostList, l4: &ID3D12GraphicsCommandList4) ->
         compacted_any = true;
     }
     if compacted_any {
-        // SAFETY: open command list; orders compacted BLAS writes before subsequent TLAS builds.
-        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> =
+            compacted_bufs.iter().map(uav_barrier_for).collect();
+        // SAFETY: open command list; orders compacted BLAS slab writes before subsequent TLAS builds.
+        unsafe { l4.ResourceBarrier(&barriers) };
     }
     compacted_any
 }
@@ -2352,12 +2365,48 @@ fn record_jobs_on(
                 });
         flagged && (!barriers_merged || !task.size_asks.is_empty() || !refit_with_size)
     };
-    let qwords = {
+    #[allow(clippy::type_complexity)]
+    let (qwords, standing_snaps): (
+        u32,
+        Vec<
+            Option<(
+                bool,
+                bool,
+                u64,
+                ID3D12Resource,
+                u64,
+                Option<Arc<SlabLease>>,
+                Option<Arc<ChunkHold>>,
+                Option<Arc<Slice>>,
+            )>,
+        >,
+    ) = {
         let records = map_read();
-        tasks
+        let qwords = tasks
             .iter()
             .filter(|task| wants_size(task, records.as_ref()))
-            .count() as u32
+            .count() as u32;
+        let snaps = tasks
+            .iter()
+            .map(|task| {
+                records
+                    .as_ref()
+                    .and_then(|r| r.get(&task.target_name))
+                    .map(|record| {
+                        (
+                            record.is_top,
+                            record.takes_updates,
+                            record.bytes,
+                            record.buffer.clone(),
+                            record.address,
+                            record.slab_range.clone(),
+                            record.mapping.clone(),
+                            record.positions.clone(),
+                        )
+                    })
+            })
+            .collect();
+        (qwords, snaps)
     };
     let post = if qwords == 0 {
         None
@@ -2372,39 +2421,38 @@ fn record_jobs_on(
     let mut own_scratch = 0u64;
     // Bottom levels whose copy of positions the triangles pass writes, by task index.
     let mut copies_to_write: Vec<(usize, Arc<Slice>)> = Vec::new();
+    // Unique destination BLAS/TLAS buffers written by this batch (for scoped post-build UAV barriers).
+    let mut built_target_buffers: Vec<ID3D12Resource> = Vec::new();
     // Top levels built: what their view-heap slots switch to.
     #[allow(clippy::type_complexity)]
     type Keeps = (Option<Arc<ChunkHold>>, Option<Arc<BottomKeep>>);
     type BuiltTop = (u64, Resource, u64, Keeps);
     let mut tops: Vec<BuiltTop> = Vec::new();
+
+    // Stage 1 (unlocked): evaluate updates/decimation and allocate any new slab leases off the
+    // `RECORDS` write lock so VRAM allocation never blocks other threads reading RT records.
+    struct StagedTask {
+        index: usize,
+        flags: u32,
+        updating: bool,
+        compaction_allowed: bool,
+        host_build_inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        target: Option<(ID3D12Resource, u64, Option<Arc<SlabLease>>)>,
+        instances: Option<(u64, Arc<BottomKeep>, Arc<Vec<Arc<Slice>>>)>,
+    }
+    let mut to_forget: Vec<u64> = Vec::new();
+    let mut staged: Vec<StagedTask> = Vec::with_capacity(tasks.len());
     let mut table_at = 0usize;
-    for (index, task) in tasks.iter_mut().enumerate() {
+    for ((index, task), standing) in tasks.iter().enumerate().zip(standing_snaps) {
         let instances = next_indexed(&tables, &mut table_at, index);
         if task.top && task.count != 0 && (task.instance_slice.is_none() || instances.is_none()) {
             // No room for its instance array (counted there), or no instance pass ran.
             if task.instance_slice.is_some() {
                 Rejection::NoHostCopy.refused();
             }
-            forget(task.target_name);
+            to_forget.push(task.target_name);
             continue;
         }
-        // What stands there now; the records are not locked over the device calls below.
-        let standing = map_read()
-            .as_ref()
-            .and_then(|r| r.get(&task.target_name))
-            .map(|record| {
-                let (kind, buffer) = (record.is_top, record.buffer.clone());
-                (
-                    kind,
-                    record.takes_updates,
-                    record.bytes,
-                    buffer,
-                    record.address,
-                    record.slab_range.clone(),
-                    record.mapping.clone(),
-                    record.positions.clone(),
-                )
-            });
         let mut flags = task.flags;
         let standing_slab_update_ok =
             !task.omm_uses_triangles || standing.as_ref().is_some_and(|s| s.5.is_some());
@@ -2497,189 +2545,249 @@ fn record_jobs_on(
                     .map(|lease| (lease.resource.clone(), lease.gpu, Some(Arc::new(lease)))),
             },
         };
+        staged.push(StagedTask {
+            index,
+            flags,
+            updating,
+            compaction_allowed,
+            host_build_inputs,
+            target,
+            instances: instances.map(|t| (t.0, Arc::clone(&t.1), Arc::clone(&t.2))),
+        });
+    }
+
+    // Stage 2 (single batched `RECORDS` write lock for the entire build batch).
+    let mut blas_shapes_batch: Vec<(u64, super::omm::BlasShape)> = Vec::new();
+    let mut compact_queue: Vec<u64> = Vec::new();
+    let mut diag_built: Vec<(usize, bool)> = Vec::new();
+    if !to_forget.is_empty() || !staged.is_empty() {
         let mut guard = map();
         let records = guard.get_or_insert_with(BTreeMap::new);
-        let Some((target_buffer, address, slab_range)) = target else {
-            gone(records, task.target_name);
-            continue;
-        };
-        let standing_bytes = records.get(&task.target_name).map(|s| s.bytes);
-        // In a reserved block the build may write only the bytes its mapping was taken for at
-        // the call: an update the structure no longer takes is a full build here, larger than
-        // the mapping, and is refused as too large.
-        if let Some((_, mapped)) = &task.mapping {
-            let writes = if updating {
-                standing_bytes.unwrap_or(sizes.ResultDataMaxSizeInBytes)
-            } else {
-                sizes.ResultDataMaxSizeInBytes
+        for name in to_forget {
+            gone(records, name);
+        }
+        for item in staged {
+            let index = item.index;
+            let task = &tasks[index];
+            let flags = item.flags;
+            let updating = item.updating;
+            let compaction_allowed = item.compaction_allowed;
+            let sizes = task.sizes;
+            let Some((target_buffer, address, slab_range)) = item.target else {
+                gone(records, task.target_name);
+                continue;
             };
-            if writes > *mapped {
-                Counted::TooLarge.note();
-                gone(records, task.target_name);
-                continue;
-            }
-        }
-        let scratch_need = if updating {
-            sizes.UpdateScratchDataSizeInBytes
-        } else {
-            sizes.ScratchDataSizeInBytes
-        };
-        match task.scratch_slice {
-            // An update made a full build needs a full build's scratch, more than the title gave.
-            Some((_, given)) if scratch_need > given => {
-                Counted::ScratchShort.note();
-                gone(records, task.target_name);
-                continue;
-            }
-            Some((title_scratch_at, _)) => scratch_of.push(Ok(title_scratch_at)),
-            None => {
-                scratch_of.push(Err(own_scratch));
-                own_scratch += scratch_need.max(1).next_multiple_of(256);
-            }
-        }
-        // A slab range keeps its size; an update keeps the structure's.
-        let bytes = match (&slab_range, updating) {
-            (Some(lease), _) => lease.len,
-            (None, true) => standing_bytes.unwrap_or(sizes.ResultDataMaxSizeInBytes),
-            (None, false) => sizes.ResultDataMaxSizeInBytes,
-        };
-        hl.keep(&target_buffer);
-        let mapping = task.mapping.as_ref().map(|m| Arc::clone(&m.0));
-        keep_span(hl, &mapping);
-        // A prebuilt structure's range is not handed out again before this list has run, should
-        // its memory be taken back first.
-        if let Some(lease) = &slab_range {
-            hl.hold(Box::new(Arc::clone(lease)));
-        }
-        let keep = instances.map(|t| Arc::clone(&t.1));
-        if let Some(keep) = &keep {
-            keep_holds(hl, keep);
-        }
-        let bottom_copies = instances.map(|t| Arc::clone(&t.2));
-        if let Some(copies) = &bottom_copies {
-            hl.hold(Box::new(Arc::clone(copies)));
-        }
-        // A bottom level's copy of positions goes into its own range again where it is built in
-        // place (an update always is) and the range is large enough, else into a new one. A top
-        // level built earlier keeps the range it was built with, so a structure whose copy moved
-        // is read through the old copy until the next top-level build.
-        let chosen_positions = if task.top {
-            task.instance_slice.clone()
-        } else {
-            let (len, triangles) = copy_len(&task.host_geometries);
-            let reusable = records
-                .get(&task.target_name)
-                .filter(|s| s.address == address)
-                .and_then(|s| s.positions.clone())
-                .filter(|p| p.len >= len);
-            let chosen = match (triangles, reusable) {
-                (0, _) => None,
-                (_, Some(reused)) => {
-                    Positions::CopiesInPlace.note();
-                    Some(reused)
+            let standing_bytes = records.get(&task.target_name).map(|s| s.bytes);
+            // In a reserved block the build may write only the bytes its mapping was taken for at
+            // the call: an update the structure no longer takes is a full build here, larger than
+            // the mapping, and is refused as too large.
+            if let Some((_, mapped)) = &task.mapping {
+                let writes = if updating {
+                    standing_bytes.unwrap_or(sizes.ResultDataMaxSizeInBytes)
+                } else {
+                    sizes.ResultDataMaxSizeInBytes
+                };
+                if writes > *mapped {
+                    Counted::TooLarge.note();
+                    gone(records, task.target_name);
+                    continue;
                 }
-                (_, None) => allocate(len, triangles, false),
-            };
-            if let Some(copy) = &chosen {
-                copies_to_write.push((index, Arc::clone(copy)));
             }
-            chosen
-        };
-        let size_slot = post
-            .as_ref()
-            .filter(|_| wants_size(task, Some(records)) && qwords_given < qwords)
-            .map(|sizes_buffer| {
-                qwords_given += 1;
-                (Arc::clone(sizes_buffer), qwords_given - 1)
-            });
-        let qword = size_slot.as_ref().map(|s| s.1);
-        if task.top {
-            let keeps = (mapping.clone(), keep.clone());
-            tops.push((task.target_name, target_buffer.clone(), address, keeps));
-        }
-        // An update keeps the full build's size slot of what it updates; its own is its newest.
-        let before = records.get(&task.target_name);
-        if updating && before.is_some_and(|s| s.compaction.resized()) {
-            Counted::UpdateResized.note();
-        }
-        let compaction = if updating {
-            Compaction {
-                allowed: compaction_allowed,
-                full: before.and_then(|s| s.compaction.full.clone()),
-                latest: size_slot,
-            }
-        } else {
-            Compaction {
-                allowed: compaction_allowed,
-                full: size_slot,
-                latest: None,
-            }
-        };
-        let should_compact = !task.top
-            && (flags & ALLOW_UPDATE) == 0
-            && compaction_allowed
-            && task.vault_key.is_some()
-            && slab_range.is_some()
-            && qword.is_some();
-        let has_omm_meta = task.omm_entries.iter().any(Option::is_some)
-            || task.omm_force_opaque.iter().any(|&f| f);
-        let omm_bundle = if !task.top && has_omm_meta {
-            let bundle = if let Some(reused) = task.omm_reused_bundle.as_ref()
-                && reused.cached_result_bytes > 0
-            {
-                Arc::clone(reused)
+            let scratch_need = if updating {
+                sizes.UpdateScratchDataSizeInBytes
             } else {
-                Arc::new(super::omm::OmmBundle {
-                    entries: task.omm_entries.clone(),
-                    force_opaque: task.omm_force_opaque.clone(),
-                    uses_omm_triangles: task.omm_uses_triangles,
-                    material_sig: task.omm_material_sig,
-                    cached_result_bytes: sizes.ResultDataMaxSizeInBytes,
-                    cached_scratch_bytes: sizes.ScratchDataSizeInBytes,
-                    cached_update_scratch: sizes.UpdateScratchDataSizeInBytes,
-                })
+                sizes.ScratchDataSizeInBytes
             };
-            bundle.keep_on(hl);
-            Some(bundle)
-        } else {
-            None
-        };
-        let has_non_opaque = !task.top
-            && task
-                .host_geometries
+            match task.scratch_slice {
+                // An update made a full build needs a full build's scratch, more than the title gave.
+                Some((_, given)) if scratch_need > given => {
+                    Counted::ScratchShort.note();
+                    gone(records, task.target_name);
+                    continue;
+                }
+                Some((title_scratch_at, _)) => scratch_of.push(Ok(title_scratch_at)),
+                None => {
+                    scratch_of.push(Err(own_scratch));
+                    own_scratch += scratch_need.max(1).next_multiple_of(256);
+                }
+            }
+            // A slab range keeps its size; an update keeps the structure's.
+            let bytes = match (&slab_range, updating) {
+                (Some(lease), _) => lease.len,
+                (None, true) => standing_bytes.unwrap_or(sizes.ResultDataMaxSizeInBytes),
+                (None, false) => sizes.ResultDataMaxSizeInBytes,
+            };
+            hl.keep(&target_buffer);
+            let target_raw = target_buffer.as_raw();
+            if built_target_buffers
                 .iter()
-                .any(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0);
-        let blas_shape = (!task.top).then(|| super::omm::BlasShape {
-            geom_count: task.host_geometries.len().min(u16::MAX as usize) as u16,
-            has_non_opaque: has_non_opaque
-                || omm_bundle.is_some()
-                || task.orig_non_opaque_mask != 0,
-            non_opaque_mask: task.orig_non_opaque_mask,
-            is_static: (rehydrate || task.omm_deferred_rebuild) && (flags & ALLOW_UPDATE) == 0,
-            omm_or_forced: omm_bundle.is_some(),
-            material_sig: task.omm_material_sig,
-        });
-        let record = HostStructure {
-            buffer: target_buffer,
-            address,
-            bytes,
-            slab_range,
-            mapping,
-            is_top: task.top,
-            takes_updates: flags & ALLOW_UPDATE != 0,
-            keep,
-            positions: chosen_positions,
-            bottom_copies,
-            compaction,
-            vault_key: task.vault_key,
-            vault_compacted: false,
-            omm: omm_bundle,
-        };
-        put(records, task.target_name, record);
-        drop(guard);
-        if let Some(shape) = blas_shape {
-            super::omm::register_blas_shape(task.target_name, shape);
+                .all(|b| b.as_raw() != target_raw)
+            {
+                built_target_buffers.push(target_buffer.clone());
+            }
+            let mapping = task.mapping.as_ref().map(|m| Arc::clone(&m.0));
+            keep_span(hl, &mapping);
+            // A prebuilt structure's range is not handed out again before this list has run, should
+            // its memory be taken back first.
+            if let Some(lease) = &slab_range {
+                hl.hold(Box::new(Arc::clone(lease)));
+            }
+            let keep = item.instances.as_ref().map(|t| Arc::clone(&t.1));
+            if let Some(keep) = &keep {
+                keep_holds(hl, keep);
+            }
+            let bottom_copies = item.instances.as_ref().map(|t| Arc::clone(&t.2));
+            if let Some(copies) = &bottom_copies {
+                hl.hold(Box::new(Arc::clone(copies)));
+            }
+            // A bottom level's copy of positions goes into its own range again where it is built in
+            // place (an update always is) and the range is large enough, else into a new one. A top
+            // level built earlier keeps the range it was built with, so a structure whose copy moved
+            // is read through the old copy until the next top-level build.
+            let chosen_positions = if task.top {
+                task.instance_slice.clone()
+            } else {
+                let (len, triangles) = copy_len(&task.host_geometries);
+                let reusable = records
+                    .get(&task.target_name)
+                    .filter(|s| s.address == address)
+                    .and_then(|s| s.positions.clone())
+                    .filter(|p| p.len >= len);
+                let chosen = match (triangles, reusable) {
+                    (0, _) => None,
+                    (_, Some(reused)) => {
+                        Positions::CopiesInPlace.note();
+                        Some(reused)
+                    }
+                    (_, None) => allocate(len, triangles, false),
+                };
+                if let Some(copy) = &chosen {
+                    copies_to_write.push((index, Arc::clone(copy)));
+                }
+                chosen
+            };
+            let size_slot = post
+                .as_ref()
+                .filter(|_| wants_size(task, Some(records)) && qwords_given < qwords)
+                .map(|sizes_buffer| {
+                    qwords_given += 1;
+                    (Arc::clone(sizes_buffer), qwords_given - 1)
+                });
+            let qword = size_slot.as_ref().map(|s| s.1);
+            if task.top {
+                let keeps = (mapping.clone(), keep.clone());
+                tops.push((task.target_name, target_buffer.clone(), address, keeps));
+            }
+            // An update keeps the full build's size slot of what it updates; its own is its newest.
+            let before = records.get(&task.target_name);
+            if updating && before.is_some_and(|s| s.compaction.resized()) {
+                Counted::UpdateResized.note();
+            }
+            let compaction = if updating {
+                Compaction {
+                    allowed: compaction_allowed,
+                    full: before.and_then(|s| s.compaction.full.clone()),
+                    latest: size_slot,
+                }
+            } else {
+                Compaction {
+                    allowed: compaction_allowed,
+                    full: size_slot,
+                    latest: None,
+                }
+            };
+            let should_compact = !task.top
+                && (flags & ALLOW_UPDATE) == 0
+                && compaction_allowed
+                && task.vault_key.is_some()
+                && slab_range.is_some()
+                && qword.is_some();
+            let has_omm_meta = task.omm_entries.iter().any(Option::is_some)
+                || task.omm_force_opaque.iter().any(|&f| f);
+            let omm_bundle = if !task.top && has_omm_meta {
+                let bundle = if let Some(reused) = task.omm_reused_bundle.as_ref()
+                    && reused.cached_result_bytes > 0
+                {
+                    Arc::clone(reused)
+                } else {
+                    Arc::new(super::omm::OmmBundle {
+                        entries: task.omm_entries.clone(),
+                        force_opaque: task.omm_force_opaque.clone(),
+                        uses_omm_triangles: task.omm_uses_triangles,
+                        material_sig: task.omm_material_sig,
+                        cached_result_bytes: sizes.ResultDataMaxSizeInBytes,
+                        cached_scratch_bytes: sizes.ScratchDataSizeInBytes,
+                        cached_update_scratch: sizes.UpdateScratchDataSizeInBytes,
+                    })
+                };
+                bundle.keep_on(hl);
+                Some(bundle)
+            } else {
+                None
+            };
+            let has_non_opaque = !task.top
+                && task
+                    .host_geometries
+                    .iter()
+                    .any(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0);
+            if !task.top {
+                blas_shapes_batch.push((
+                    task.target_name,
+                    super::omm::BlasShape {
+                        geom_count: task.host_geometries.len().min(u16::MAX as usize) as u16,
+                        has_non_opaque: has_non_opaque
+                            || omm_bundle.is_some()
+                            || task.orig_non_opaque_mask != 0,
+                        non_opaque_mask: task.orig_non_opaque_mask,
+                        is_static: (rehydrate || task.omm_deferred_rebuild)
+                            && (flags & ALLOW_UPDATE) == 0,
+                        omm_or_forced: omm_bundle.is_some(),
+                        material_sig: task.omm_material_sig,
+                    },
+                ));
+            }
+            let record = HostStructure {
+                buffer: target_buffer,
+                address,
+                bytes,
+                slab_range,
+                mapping,
+                is_top: task.top,
+                takes_updates: flags & ALLOW_UPDATE != 0,
+                keep,
+                positions: chosen_positions,
+                bottom_copies,
+                compaction,
+                vault_key: task.vault_key,
+                vault_compacted: false,
+                omm: omm_bundle,
+            };
+            put(records, task.target_name, record);
+            if should_compact {
+                compact_queue.push(task.target_name);
+            }
+            // The scratch address is filled in once the call's own scratch buffer exists.
+            let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: address,
+                SourceAccelerationStructureData: if updating { address } else { 0 },
+                Inputs: item.host_build_inputs,
+                ..Default::default()
+            };
+            planned.push((build, index, qword));
+            match (rehydrate, task.top, updating) {
+                (true, ..) => Counted::Rehydrated,
+                (false, true, _) => Counted::TopBuilt,
+                (false, false, true) => Counted::Updated,
+                (false, false, false) => Counted::Built,
+            }
+            .note();
+            diag_built.push((index, updating));
         }
+    }
+    // Stage 3 (unlocked): batch OMM shape publish and vault compaction queue updates.
+    super::omm::register_blas_shapes_batch(&blas_shapes_batch);
+    for &(index, updating) in &diag_built {
+        let task = &mut tasks[index];
         if task.omm_reused_count > 0 {
             super::omm::note_reused_refit(task.omm_reused_count);
         }
@@ -2689,26 +2797,13 @@ fn record_jobs_on(
         if task.omm_dynamic_upgrade {
             super::omm::note_dynamic_upgrade();
         }
-        if should_compact {
-            super::vault::enqueue_compact(task.target_name);
-        }
-        // The scratch address is filled in once the call's own scratch buffer exists.
-        let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-            DestAccelerationStructureData: address,
-            SourceAccelerationStructureData: if updating { address } else { 0 },
-            Inputs: host_build_inputs,
-            ..Default::default()
-        };
-        planned.push((build, index, qword));
-        match (rehydrate, task.top, updating) {
-            (true, ..) => Counted::Rehydrated,
-            (false, true, _) => Counted::TopBuilt,
-            (false, false, true) => Counted::Updated,
-            (false, false, false) => Counted::Built,
-        }
-        .note();
         #[cfg(feature = "diagnostics")]
         remember_build(task, rehydrate, updating);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = updating;
+    }
+    for name in compact_queue {
+        super::vault::enqueue_compact(name);
     }
 
     if planned.is_empty() {
@@ -2782,11 +2877,19 @@ fn record_jobs_on(
             }
         }
     };
-    // One barrier before the builds: every earlier UAV write (skinning, decoded inputs, instance
-    // tables, pool, counters), the buffers this call's passes wrote to shader reads, and the post-build
-    // buffer from common to unordered access.
-    let mut before = Vec::with_capacity(to_read.len() + 2);
-    before.push(uav_barrier());
+    // One barrier before the builds: on async compute (where skinning on `MAIN` was already
+    // fenced by queue Wait), scope strictly to our own UAV staging/counts/pool/OMM scratch
+    // buffers; on inline `MAIN`, retain a global UAV barrier for prior title skinning writes.
+    let mut before = Vec::with_capacity(to_read.len() + 5);
+    if async_zones.is_some() {
+        before.push(uav_barrier_for(&setup.counts.resource));
+        before.push(uav_barrier_for(&setup.copies.pool.resource));
+        if let Some(ring) = &setup.omm_scratch_ring {
+            before.push(uav_barrier_for(&ring.resource));
+        }
+    } else {
+        before.push(uav_barrier());
+    }
     before.extend(to_read.iter().map(|w| {
         transition(
             w,
@@ -2861,16 +2964,27 @@ fn record_jobs_on(
                 crate::queues::record_hw_dxr_build();
             }
         }
-        match (&post, copied_on_card) {
-            (Some(p), true) => l4.ResourceBarrier(&[
-                uav_barrier(),
-                transition(
+        let mut after: Vec<D3D12_RESOURCE_BARRIER> =
+            Vec::with_capacity(built_target_buffers.len() + 3);
+        for buf in &built_target_buffers {
+            after.push(uav_barrier_for(buf));
+        }
+        if !copies_to_write.is_empty() {
+            after.push(uav_barrier_for(&setup.copies.pool.resource));
+        }
+        if let Some(p) = &post {
+            if copied_on_card {
+                after.push(transition(
                     &p.resource,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-            ]),
-            _ => l4.ResourceBarrier(&[uav_barrier()]),
+                ));
+            } else {
+                after.push(uav_barrier_for(&p.resource));
+            }
+        }
+        if !after.is_empty() {
+            l4.ResourceBarrier(&after);
         }
     }
     for (name, buffer, address, (mapping, keep)) in &tops {
@@ -2977,7 +3091,7 @@ fn answer_size_asks(
         }
         hl.keep(&sizes.resource);
     }
-    let mut copied_any = false;
+    let mut copied_dsts: Vec<ID3D12Resource> = Vec::new();
     for (_, index, qword) in planned {
         let task = &tasks[*index];
         if task.size_asks.is_empty() {
@@ -3026,15 +3140,19 @@ fn answer_size_asks(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is kept
             // by its refresh).
             unsafe { cmd.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, at, 8) };
-            copied_any = true;
+            let raw = copy.buffer.as_raw();
+            if copied_dsts.iter().all(|b| b.as_raw() != raw) {
+                copied_dsts.push(copy.buffer.clone());
+            }
             Counted::SizeGiven.note();
         }
     }
     if !barriers_merged {
         // SAFETY: an open list.
         unsafe { cmd.ResourceBarrier(&[uav_barrier()]) };
-    } else if copied_any {
-        crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
+    } else if !copied_dsts.is_empty() {
+        let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
+        crate::barriers::copy_buffers_after(hl, &dst_refs, &[]);
     }
 }
 

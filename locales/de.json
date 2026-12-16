@@ -219,6 +219,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Sonnen-SS-Schatten",
     "setting.directional_shadow_quality.about": "Sonnenschatten-Auflösung in echter aufsteigender Reihenfolge (1280 bis 4096).",
     "setting.directional_shadow_quality.label": "Sonnenschatten",
+    "setting.disable_local_exposure.about": "Lokale Helligkeitsanpassung bei der Farbkorrektur abschalten. Die globale Belichtung bleibt aktiv.",
+    "setting.disable_local_exposure.label": "Lokale Belichtung aus",
     "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
     "setting.exposure.label": "Belichtung (EV)",
     "setting.frame_generation.about": "Gesamt-Multiplikator bei aktiver Frame-Generierung (2x bis 6x auf unterstützten GPUs; FSR maximal 2x).",

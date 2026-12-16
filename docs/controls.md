@@ -7,6 +7,7 @@
 | **`F1`** | Toggle **PegasusVI Settings Menu** (releases & displays mouse cursor automatically) |
 | **`F2`** | Toggle **Performance HUD** |
 | **`Shift + F2`** | Cycle Performance HUD style (`Simple` → `Medium` → `Extended`) |
+| **`F10`** | Capture **1-Key Black-Box Forensic Snapshot** (`captures/diag_<timestamp>_f<frame>/`: native lossless PNG, 1-frame GPU pass X-Ray, intermediate render targets, telemetry state, frametime history & log tail) |
 | **`Alt + Enter`** | Toggle borderless fullscreen / windowed mode |
 | **`View + Menu`** *(Gamepad)* | Toggle **PegasusVI Settings Menu** (`LB + RB + View` also supported) |
 

@@ -4,7 +4,7 @@
 //! 24-bit depth planes and stencil planes.
 
 /// Decodes an IEEE half-precision value.
-pub(super) fn half_float(bits: u16) -> f32 {
+pub(crate) fn half_float(bits: u16) -> f32 {
     let negative = bits & 0x8000 != 0;
     let exponent = i32::from((bits >> 10) & 0x1f);
     let fraction = f32::from(bits & 0x3ff);
@@ -19,7 +19,7 @@ pub(super) fn half_float(bits: u16) -> f32 {
 
 /// An unsigned float with a 5-bit exponent above `mantissa_bits` bits of
 /// mantissa: the 11- and 10-bit channels of R11G11B10_FLOAT.
-pub(super) fn packed_float(bits: u32, mantissa_bits: u32) -> f32 {
+pub(crate) fn packed_float(bits: u32, mantissa_bits: u32) -> f32 {
     let steps = (1u32 << mantissa_bits) as f32;
     let exponent = (bits >> mantissa_bits) & 0x1f;
     let mantissa = (bits & ((1 << mantissa_bits) - 1)) as f32;
@@ -111,6 +111,7 @@ fn cube_rooted(format: u32) -> bool {
 
 /// What a target read as numbers holds.
 #[derive(Debug, PartialEq)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(super) struct Values {
     pub(super) low: f32,
     pub(super) high: f32,
@@ -122,6 +123,7 @@ pub(super) struct Values {
 
 /// An R32_UINT target read as packed light (R9G9B9E5) and as plain words.
 #[derive(Debug, PartialEq)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(super) struct Words {
     /// Texels with any bit set, in percent.
     pub(super) nonzero_bits_percent: f32,
@@ -133,8 +135,9 @@ pub(super) struct Words {
 }
 
 /// A target turned into a picture.
-pub(super) struct Picture {
-    pub(super) rgba: Vec<u8>,
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) struct Picture {
+    pub(crate) rgba: Vec<u8>,
     /// For formats read as numbers.
     pub(super) values: Option<Values>,
     /// For small float colour targets (16 texels or fewer): every texel's
@@ -147,7 +150,7 @@ pub(super) struct Picture {
 /// The texels of `rows` (`pitch` bytes apart) in host format `format` as
 /// 8-bit RGBA, `None` for a format the dump does not read. A texel with a
 /// NaN channel is magenta, one with an infinite channel cyan.
-pub(super) fn picture(
+pub(crate) fn picture(
     format: u32,
     across: usize,
     down: usize,
@@ -282,6 +285,7 @@ pub(super) fn picture(
 
 /// Most common first: `(distinct values, up to `keep` of (value, count))`.
 /// Values of equal count come lowest first.
+#[cfg(any(feature = "diagnostics", test))]
 fn most_common(
     counts: std::collections::HashMap<u32, u32>,
     keep: usize,
@@ -295,6 +299,7 @@ fn most_common(
 
 /// A 24-bit depth plane read back as 32-bit words: its depth values (low 24
 /// bits) and its top bytes, each as (distinct values, the 12 most common).
+#[cfg(any(feature = "diagnostics", test))]
 pub(super) fn depth24_counts(
     across: usize,
     down: usize,
@@ -316,6 +321,7 @@ pub(super) fn depth24_counts(
 /// A stencil plane: the 16 most common values (value, texels), the texels
 /// having each bit, and the box (left, top, right, bottom) of the texels
 /// with bit 3 (0x08; `u32::MAX, u32::MAX, 0, 0` when none has it).
+#[cfg(any(feature = "diagnostics", test))]
 pub(super) struct Stencil {
     pub(super) values: Vec<(usize, u32)>,
     pub(super) bits: [u32; 8],
@@ -324,6 +330,7 @@ pub(super) struct Stencil {
 
 /// Counts a stencil plane of one byte a texel; the last row may stop at
 /// `width` bytes.
+#[cfg(any(feature = "diagnostics", test))]
 pub(super) fn stencil_counts(across: usize, down: usize, pitch: usize, rows: &[u8]) -> Stencil {
     let mut per_value = [0u32; 256];
     let mut bits = [0u32; 8];
@@ -362,6 +369,7 @@ pub(super) fn stencil_counts(across: usize, down: usize, pitch: usize, rows: &[u
 
 /// `PEGASUS_DUMP_RAW`'s list of `<width>x<height>` sizes; entries that do
 /// not parse are left out (an empty result means every size).
+#[cfg(any(feature = "diagnostics", test))]
 pub(super) fn raw_sizes(text: &str) -> Vec<(u64, u32)> {
     text.split(',')
         .filter_map(|entry| {
@@ -373,6 +381,7 @@ pub(super) fn raw_sizes(text: &str) -> Vec<(u64, u32)> {
 
 /// Whether a target of `width` x `height` is written raw, given the parsed
 /// switch (`None`: unset).
+#[cfg(any(feature = "diagnostics", test))]
 pub(super) fn raw_size_wanted(sizes: Option<&[(u64, u32)]>, width: u64, height: u32) -> bool {
     match sizes {
         None => false,

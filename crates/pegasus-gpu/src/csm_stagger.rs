@@ -409,6 +409,11 @@ pub(crate) fn plan_clear(resource: usize, texture: &ID3D12Resource) -> ClearPlan
         return ClearPlan::Full;
     }
     let width = desc.Width as u32;
+    if crate::diag_snapshot::is_recording()
+        && let Some(copy) = crate::resource::host_copy_made(resource as crate::object::This)
+    {
+        crate::diag_snapshot::targets::note_csm_atlas(copy);
+    }
     let frame_idx = crate::frame::frame_index();
     let mut st = lock_state();
 
@@ -611,6 +616,39 @@ pub(crate) fn should_skip_draw(
         SKIPPED_DRAWS_C3.fetch_add(1, Ordering::Relaxed);
     }
     true
+}
+
+/// Non-destructive telemetry snapshot for `F10` forensic diagnostics.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StaggerSnapshot {
+    pub(crate) enabled: bool,
+    pub(crate) rt_directional_shadows: bool,
+    pub(crate) current_mask: u8,
+    pub(crate) skipped_c2: u64,
+    pub(crate) skipped_c3: u64,
+    pub(crate) skipped_clear_slices: u64,
+    pub(crate) staggered_frames: u64,
+    pub(crate) full_refresh_frames: u64,
+    pub(crate) inv_camera: u64,
+    pub(crate) inv_sun: u64,
+    pub(crate) inv_settings: u64,
+}
+
+/// Returns a non-destructive snapshot of CSM stagger state and cumulative counters.
+pub(crate) fn snapshot() -> StaggerSnapshot {
+    StaggerSnapshot {
+        enabled: enabled(),
+        rt_directional_shadows: RT_DIRECTIONAL_SHADOWS.load(Ordering::Relaxed),
+        current_mask: CURRENT_FRAME_MASK.load(Ordering::Relaxed),
+        skipped_c2: SKIPPED_DRAWS_C2.load(Ordering::Relaxed),
+        skipped_c3: SKIPPED_DRAWS_C3.load(Ordering::Relaxed),
+        skipped_clear_slices: SKIPPED_CLEAR_SLICES.load(Ordering::Relaxed),
+        staggered_frames: STAGGERED_FRAMES.load(Ordering::Relaxed),
+        full_refresh_frames: FULL_REFRESH_FRAMES.load(Ordering::Relaxed),
+        inv_camera: INVALIDATIONS_CAMERA.load(Ordering::Relaxed),
+        inv_sun: INVALIDATIONS_SUN.load(Ordering::Relaxed),
+        inv_settings: INVALIDATIONS_SETTINGS.load(Ordering::Relaxed),
+    }
 }
 
 /// Periodic telemetry line emitted alongside `host::frame_meter` reports.

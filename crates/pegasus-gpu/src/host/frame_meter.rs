@@ -263,6 +263,10 @@ pub(super) struct Meter {
     /// last report ([`Meter::report_present_spread`]).
     previous_present: Option<Instant>,
     present_gaps: Vec<u32>,
+    /// Per-frame delta state for the 300-frame `diag_snapshot` frametime ring buffer.
+    ring_last_draws: u64,
+    ring_last_dropped: u64,
+    ring_last_gpu_ms: f32,
     /// The window's own caption, read once, that the frame rate is appended to.
     own_caption: Option<Vec<u16>>,
     plots: ProfilerPlots,
@@ -288,6 +292,9 @@ impl Meter {
             reported_at: started,
             previous_present: None,
             present_gaps: Vec::new(),
+            ring_last_draws: crate::draw::drawn(),
+            ring_last_dropped: crate::draw::drops_so_far(),
+            ring_last_gpu_ms: f32::NAN,
             own_caption: None,
             plots: ProfilerPlots::new(),
         }
@@ -319,11 +326,31 @@ impl Meter {
     /// Counts one presented frame into the window `window`'s caption and the report lines.
     pub(super) fn frame(&mut self, window: HWND) {
         let presented_at = Instant::now();
-        if let Some(before) = self.previous_present.replace(presented_at) {
+        let dt_ms = if let Some(before) = self.previous_present.replace(presented_at) {
             let micros = presented_at.duration_since(before).as_micros();
             self.present_gaps
                 .push(micros.min(u128::from(u32::MAX)) as u32);
-        }
+            micros as f32 / 1000.0
+        } else {
+            0.0
+        };
+        let draws_now = crate::draw::drawn();
+        let dropped_now = crate::draw::drops_so_far();
+        let frame_draws = draws_now
+            .saturating_sub(self.ring_last_draws)
+            .min(u64::from(u32::MAX)) as u32;
+        let frame_dropped = dropped_now
+            .saturating_sub(self.ring_last_dropped)
+            .min(u64::from(u32::MAX)) as u32;
+        self.ring_last_draws = draws_now;
+        self.ring_last_dropped = dropped_now;
+        crate::diag_snapshot::record_frame_sample(
+            crate::queue::presented(),
+            dt_ms,
+            frame_draws,
+            frame_dropped,
+            self.ring_last_gpu_ms,
+        );
         #[cfg(feature = "diagnostics")]
         {
             let token = crate::frame::frame_index();
@@ -416,12 +443,13 @@ impl Meter {
             crate::skinstat::line(frame_count);
             crate::nullviews::line(frame_count);
         }
-        crate::overlay::perf::second(
-            say_card_clock(frame_count, second.ms_per_frame),
-            back_mb,
-            second.draws_per_frame,
-            dropped,
-        );
+        let active_gpu_ms = say_card_clock(frame_count, second.ms_per_frame);
+        self.ring_last_gpu_ms = if active_gpu_ms.is_finite() && active_gpu_ms >= 0.0 {
+            active_gpu_ms as f32
+        } else {
+            f32::NAN
+        };
+        crate::overlay::perf::second(active_gpu_ms, back_mb, second.draws_per_frame, dropped);
         hostmem::per_second();
         crate::resident::per_second_report();
         crate::heapfeed::line(frame_count);

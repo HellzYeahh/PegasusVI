@@ -201,28 +201,76 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+fn parse_ecoqos_allowed(raw: Option<&std::ffi::OsStr>) -> bool {
+    let Some(val) = raw else {
+        return false;
+    };
+    let s = val.to_string_lossy();
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
+/// Gives the process the console's millisecond timers and disables Windows 11
+/// EcoQoS execution-speed throttling by default (`PEGASUS_ECOQOS=1` opts back in).
+///
+/// The two `SetProcessInformation(ProcessPowerThrottling)` requests are issued
+/// independently so an OS or Wine/Proton build that rejects one flag never
+/// silently drops the high-resolution timer opt-out needed by the 5.3 ms audio
+/// mixer. Process-wide, for the whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading as thr;
-    let keep = thr::PROCESS_POWER_THROTTLING_STATE {
+    let keep_timer = thr::PROCESS_POWER_THROTTLING_STATE {
         Version: thr::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: thr::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    // SAFETY: plain process settings; `keep_timer` outlives the call.
     unsafe {
         thr::SetProcessInformation(
             thr::GetCurrentProcess(),
             thr::ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
+            (&raw const keep_timer).cast(),
+            size_of_val(&keep_timer) as u32,
         );
+    }
+    if !parse_ecoqos_allowed(pegasus_core::env::var_os("PEGASUS_ECOQOS").as_deref()) {
+        let disable_ecoqos = thr::PROCESS_POWER_THROTTLING_STATE {
+            Version: thr::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: thr::PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: independent call clearing EcoQoS execution throttling.
+        unsafe {
+            thr::SetProcessInformation(
+                thr::GetCurrentProcess(),
+                thr::ProcessPowerThrottling,
+                (&raw const disable_ecoqos).cast(),
+                size_of_val(&disable_ecoqos) as u32,
+            );
+        }
+    }
+    // SAFETY: process-wide 1 ms timer resolution for audio mixer pacing.
+    unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod ecoqos_tests {
+    use super::parse_ecoqos_allowed;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn ecoqos_disabled_by_default_and_opt_in_via_env() {
+        assert!(!parse_ecoqos_allowed(None));
+        for off in ["", "0", "off", "false", "no", "invalid"] {
+            assert!(!parse_ecoqos_allowed(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "TRUE", " yes "] {
+            assert!(parse_ecoqos_allowed(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 }

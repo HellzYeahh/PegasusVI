@@ -219,6 +219,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Ombres solaires écran",
     "setting.directional_shadow_quality.about": "Résolution des ombres solaires en ordre croissant réel (1280 à 4096).",
     "setting.directional_shadow_quality.label": "Ombres du soleil",
+    "setting.disable_local_exposure.about": "Désactive la correction locale de luminosité pendant l’étalonnage. L’exposition globale reste active.",
+    "setting.disable_local_exposure.label": "Désactiver l’exposition locale",
     "setting.exposure.about": "Décalage de luminosité en direct en EV pour l'image finale (-2,0 à +2,0 EV). Sans redémarrage.",
     "setting.exposure.label": "Exposition (EV)",
     "setting.frame_generation.about": "Multiplicateur total d'images lorsque la génération d'images est activée (2x à 6x selon le GPU ; FSR limité à 2x).",

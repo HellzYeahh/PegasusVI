@@ -231,6 +231,19 @@ struct Slot {
     row_len: u64,
 }
 
+/// One array layer or a complete volume. A volume has one subresource per
+/// mip, with all its depth planes at consecutive slice pitches.
+pub(super) fn tight_level0(layout: &Layout, bytes: &[u8], layer: u32) -> Option<Vec<u8>> {
+    let top = layout.mips.first()?;
+    let row = (top.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+    let plane = row.checked_mul(top.height as usize)?;
+    let mut plain = vec![0u8; plane.checked_mul(top.depth as usize)?];
+    layout
+        .detile(bytes, 0, layer, &mut plain, row, plane)
+        .ok()?;
+    Some(plain)
+}
+
 /// Detiles the levels of `to.levels` that lie whole in `read` into upload
 /// memory, as one upload into `to.hosted`.
 ///
@@ -342,17 +355,11 @@ pub(super) fn detile_read(to: Target<'_>, read: Read<'_>, wants: Wants) -> Detil
             copies.push((s.sub, fp));
         }
         // A CPU reader wants level 0 as a tight image.
-        if wants.level0 && group.iter().any(|s| s.title_level == 0) {
-            let mip0 = &layout.mips[0];
-            let row = mip0.width as usize * layout.desc.element_bytes as usize;
-            let mut plain = vec![0u8; mip0.height as usize * row];
-            let plane = plain.len();
-            if view
-                .detile(read.bytes, 0, layer, &mut plain, row, plane)
-                .is_ok()
-            {
-                out.level0.push((slice, plain));
-            }
+        if wants.level0
+            && group.iter().any(|s| s.title_level == 0)
+            && let Some(plain) = tight_level0(&view, read.bytes, layer)
+        {
+            out.level0.push((slice, plain));
         }
     }
     if let [_, ..] = copies[..] {

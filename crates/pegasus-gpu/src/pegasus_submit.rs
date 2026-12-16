@@ -56,6 +56,31 @@ const STAT_IMMEDIATE_POPS: usize = 0;
 const STAT_RING3_WAKES: usize = 1;
 const STAT_CONDVAR_WAKES: usize = 2;
 static WAITER_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Non-destructive cumulative waiter totals for `F10` forensic diagnostics.
+static TOTAL_WAITER_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Last periodic `ring3-wakes/f` rate encoded as `f64::to_bits()`.
+static LAST_RING3_PER_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Non-destructive `pegasus-submit` waiter snapshot for `F10` forensic diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubmitWaiterSnapshot {
+    pub(crate) backend: &'static str,
+    pub(crate) ring3_wakes_total: u64,
+    pub(crate) condvar_wakes_total: u64,
+    pub(crate) immediate_pops_total: u64,
+    pub(crate) ring3_wakes_per_frame: f64,
+}
+
+/// Returns a non-destructive snapshot of the `pegasus-submit` waiter backend and totals.
+pub(crate) fn snapshot() -> SubmitWaiterSnapshot {
+    SubmitWaiterSnapshot {
+        backend: active_backend().label(),
+        ring3_wakes_total: TOTAL_WAITER_STATS[STAT_RING3_WAKES].load(Ordering::Relaxed),
+        condvar_wakes_total: TOTAL_WAITER_STATS[STAT_CONDVAR_WAKES].load(Ordering::Relaxed),
+        immediate_pops_total: TOTAL_WAITER_STATS[STAT_IMMEDIATE_POPS].load(Ordering::Relaxed),
+        ring3_wakes_per_frame: f64::from_bits(LAST_RING3_PER_FRAME.load(Ordering::Relaxed)),
+    }
+}
 
 /// Active Ring-3 waiter backend selected once at boot via CPUID + VEH safety probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,10 +456,12 @@ pub(crate) fn report_line(frame_count: f64) {
     if imm == 0 && r3 == 0 && cv == 0 {
         return;
     }
+    let r3_per_frame = r3 as f64 / frame_count;
+    LAST_RING3_PER_FRAME.store(r3_per_frame.to_bits(), Ordering::Relaxed);
     tracing::info!(
         "submit waiter ({}): {:.1} ring3-wakes/f, {:.1} condvar-wakes/f, {:.1} immediate/f",
         active_backend().label(),
-        r3 as f64 / frame_count,
+        r3_per_frame,
         cv as f64 / frame_count,
         imm as f64 / frame_count,
     );
@@ -528,6 +555,7 @@ impl<T: Send + 'static> FifoWorker<T> {
                         guard.active = true;
                         st.not_full.notify_one();
                         WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
+                        TOTAL_WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
                         Some(pkt)
                     } else if guard.shutdown {
                         None
@@ -557,6 +585,8 @@ impl<T: Send + 'static> FifoWorker<T> {
                                 st.not_full.notify_one();
                                 if woke_ring3 {
                                     WAITER_STATS[STAT_RING3_WAKES].fetch_add(1, Ordering::Relaxed);
+                                    TOTAL_WAITER_STATS[STAT_RING3_WAKES]
+                                        .fetch_add(1, Ordering::Relaxed);
                                 }
                                 break Some(pkt);
                             }
@@ -571,6 +601,7 @@ impl<T: Send + 'static> FifoWorker<T> {
                             st.wake.sleeping_condvar.store(false, Ordering::Relaxed);
                             woke_ring3 = false;
                             WAITER_STATS[STAT_CONDVAR_WAKES].fetch_add(1, Ordering::Relaxed);
+                            TOTAL_WAITER_STATS[STAT_CONDVAR_WAKES].fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 };

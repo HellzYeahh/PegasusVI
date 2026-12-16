@@ -124,6 +124,17 @@ impl State {
             self.settle(list, watched, None);
         }
         self.counts.draws += 1;
+        if crate::diag_snapshot::is_recording() {
+            let kind = if word == "mesh" {
+                crate::diag_snapshot::passes::PassKind::Mesh
+            } else {
+                crate::diag_snapshot::passes::PassKind::Draw
+            };
+            crate::cardzones::set_current_forensic_meta(list, |m| {
+                m.kind = kind;
+                m.draw_count = m.draw_count.saturating_add(1);
+            });
+        }
     }
 
     /// After a draw of any kind: the title's open occlusion queries hear of
@@ -180,12 +191,18 @@ impl State {
         let Some(vp) = self.fixed.first_viewport() else {
             return false;
         };
-        crate::csm_stagger::should_skip_draw(
+        let skipped = crate::csm_stagger::should_skip_draw(
             self.targets.depth,
             vp,
             self.fixed.first_scissor(),
             self.graphics_table(1),
-        )
+        );
+        if skipped && crate::diag_snapshot::is_recording() {
+            crate::cardzones::set_current_forensic_meta(list, |m| {
+                m.csm_skipped_draws = m.csm_skipped_draws.saturating_add(1);
+            });
+        }
+        skipped
     }
 
     pub(crate) fn draw(
@@ -319,6 +336,12 @@ impl State {
         self.trace("mesh", groups, 0);
         let mut ran = self.prepare(list, Feed::Mesh);
         if ran {
+            if crate::diag_snapshot::is_recording() {
+                crate::cardzones::set_current_forensic_meta(list, |m| {
+                    m.kind = crate::diag_snapshot::passes::PassKind::Mesh;
+                    m.grid_dims = Some([groups, 1, 1]);
+                });
+            }
             match list.raw_d3d_list().cast::<ID3D12GraphicsCommandList6>() {
                 Ok(mesh_list) => self.issue_draw(
                     list,
@@ -606,6 +629,13 @@ impl State {
             self.settle(list, watched, None);
         }
         self.counts.dispatches += 1;
+        if crate::diag_snapshot::is_recording() {
+            crate::cardzones::set_current_forensic_meta(list, |m| {
+                m.kind = crate::diag_snapshot::passes::PassKind::Dispatch;
+                m.dispatch_count = m.dispatch_count.saturating_add(1);
+                m.grid_dims = Some([width, rows, layers]);
+            });
+        }
         if list.is_compute() {
             crate::queues::record_hw_dispatch();
         }

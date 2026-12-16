@@ -45,6 +45,8 @@ pub enum SettingTarget {
     RayReconstruction, // layer-owned DLSS-RR toggle
     /// Full ray tracing (`pegasus_gpu::fullrt`): 0 off, 1 on.
     FullRt, // layer-owned full RT overdrive toggle
+    /// Use unit local gain during the LUT composite. Global exposure is unchanged.
+    DisableLocalExposure,
     /// Post-upscale sharpening strength (`pegasus_gpu::sharpen`): 0.0 to 1.0.
     Sharpening, // layer-owned sharpening intensity
     /// Live exposure brightness offset in EV (`pegasus_gpu::planes`): -2.0 to +2.0.
@@ -87,6 +89,7 @@ impl SettingTarget {
             Self::Upscaler | Self::FrameGenerator => Some("DLSS where available, else FSR"),
             Self::RayReconstruction
             | Self::FullRt
+            | Self::DisableLocalExposure
             | Self::Sharpening
             | Self::FrameGenerationEnabled
             | Self::HighVramResident
@@ -804,6 +807,16 @@ pub const SETTINGS: &[OptionSpec] = &[
         TOGGLE_CHOICES,
         ApplyTiming::Start("the title's ray tracing programs and dials are chosen once, at start"),
         Some("PEGASUS_FULL_RT"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "disable_local_exposure",
+        "Disable local exposure",
+        "Skip local brightness adjustments during color grading. Global exposure stays active.",
+        SettingTarget::DisableLocalExposure,
+        TOGGLE_CHOICES,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
+        None,
     ),
     make_opt(
         MenuTab::Graphics,
@@ -1731,6 +1744,7 @@ mod tests {
             "resolution",
             "console_profile",
             "full_rt",
+            "disable_local_exposure",
             "vrs_enabled",
             "bvh_quality",
             "rt_directional_shadows",

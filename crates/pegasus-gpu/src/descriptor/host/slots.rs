@@ -202,6 +202,13 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, slot: u32) {
         let [freed, of_buffers] = &super::FREED_SLOTS;
         freed.fetch_add(1, Relaxed);
+        let word = self.buffers.bits.get(slot as usize / 64);
+        let bit = 1u64 << (slot % 64);
+        // Fast lock-free filter: slots that never held a buffer view skip `buffer_set` mutex.
+        if crate::perf_flags::opt_view_mirror() && word.is_some_and(|w| w.load(Acquire) & bit == 0)
+        {
+            return;
+        }
         let held_buffer = self.buffer_set().contains(&slot);
         if held_buffer {
             of_buffers.fetch_add(1, Relaxed);
@@ -258,13 +265,13 @@ impl HostHeap {
         let mut set = self.buffer_set();
         let touched = if is_buffer {
             if let Some(word) = word {
-                word.fetch_or(bit, Relaxed);
+                word.fetch_or(bit, Release);
             }
             set.insert(slot);
             true
         } else {
             if let Some(word) = word {
-                word.fetch_and(!bit, Relaxed);
+                word.fetch_and(!bit, Release);
             }
             set.remove(&slot)
         };

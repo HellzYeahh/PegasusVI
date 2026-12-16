@@ -16,9 +16,12 @@ use crate::runtime::{LauncherConfig, format_timestamp_display, pegasus_exe_path}
 use crate::settings_io::ConsoleProfile;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MANIFEST_MAGIC: &[u8; 8] = b"PEGMAN01";
-const MANIFEST_HEADER_LEN: usize = 40;
+const MANIFEST_MAGIC_V1: &[u8; 8] = b"PEGMAN01";
+const MANIFEST_MAGIC_V2: &[u8; 8] = b"PEGMAN02";
+const MANIFEST_HEADER_LEN_V1: usize = 40;
+const MANIFEST_HEADER_LEN_V2: usize = 72;
 const MANIFEST_ENTRY_BYTES: usize = 32;
+const SHADER_ABI_PREFIX: &str = "PEGASUS_SHADER_ABI_V1:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheFreshness {
@@ -68,28 +71,136 @@ pub fn warm_manifest_path(runtime_root: &Path) -> PathBuf {
         .join("warm-manifest-pegasus-v1.bin")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedManifestHeader {
+    entries: u64,
+    static_shader_abi: Option<[u8; 32]>,
+}
+
+fn parse_manifest_header(raw: &[u8]) -> Option<ParsedManifestHeader> {
+    if raw.len() >= MANIFEST_HEADER_LEN_V2 && &raw[..8] == MANIFEST_MAGIC_V2 {
+        let mut abi = [0u8; 32];
+        abi.copy_from_slice(&raw[40..72]);
+        let entries = ((raw.len() - MANIFEST_HEADER_LEN_V2) / MANIFEST_ENTRY_BYTES) as u64;
+        return Some(ParsedManifestHeader {
+            entries,
+            static_shader_abi: Some(abi),
+        });
+    }
+    if raw.len() >= MANIFEST_HEADER_LEN_V1 && &raw[..8] == MANIFEST_MAGIC_V1 {
+        let entries = ((raw.len() - MANIFEST_HEADER_LEN_V1) / MANIFEST_ENTRY_BYTES) as u64;
+        return Some(ParsedManifestHeader {
+            entries,
+            static_shader_abi: None,
+        });
+    }
+    None
+}
+
+fn parse_shader_abi_output(stdout: &str) -> Option<[u8; 32]> {
+    for line in stdout.lines() {
+        let Some(hex) = line.trim().strip_prefix(SHADER_ABI_PREFIX) else {
+            continue;
+        };
+        let bytes = hex.trim().as_bytes();
+        if bytes.len() != 64 {
+            continue;
+        }
+        let hex_val = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut out = [0u8; 32];
+        let mut ok = true;
+        for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            if let (Some(hi), Some(lo)) = (hex_val(pair[0]), hex_val(pair[1])) {
+                *dst = (hi << 4) | lo;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn query_exe_shader_abi(exe_path: &Path) -> Option<[u8; 32]> {
+    if !exe_path.is_file() {
+        return None;
+    }
+    let output = Command::new(exe_path)
+        .arg("shader-abi")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_shader_abi_output(&text)
+}
+
+fn evaluate_cache_freshness(
+    parsed: Option<ParsedManifestHeader>,
+    exe_abi: Option<[u8; 32]>,
+    manifest_mtime: Option<SystemTime>,
+    exe_mtime: Option<SystemTime>,
+) -> CacheFreshness {
+    let Some(hdr) = parsed.filter(|h| h.entries > 0) else {
+        return CacheFreshness::ColdMissing;
+    };
+    if let (Some(m_abi), Some(e_abi)) = (hdr.static_shader_abi, exe_abi) {
+        return if m_abi == e_abi {
+            CacheFreshness::WarmAndFresh
+        } else {
+            CacheFreshness::StaleExeNewer
+        };
+    }
+    if let (Some(m_ts), Some(e_ts)) = (manifest_mtime, exe_mtime) {
+        if m_ts < e_ts {
+            return CacheFreshness::StaleExeNewer;
+        }
+    }
+    CacheFreshness::WarmAndFresh
+}
+
 /// Inspects the warm-manifest header and cache directory size (safe to run on a worker thread).
 pub fn inspect_shader_cache(runtime_root: &Path) -> ShaderCacheStats {
     let cache_dir = runtime_root.join("cache");
     let manifest_path = warm_manifest_path(runtime_root);
-    let exe_mtime = fs::metadata(pegasus_exe_path(runtime_root))
-        .ok()
-        .and_then(|m| m.modified().ok());
+    let exe_path = pegasus_exe_path(runtime_root);
+    let exe_mtime = fs::metadata(&exe_path).ok().and_then(|m| m.modified().ok());
 
-    let mut manifest_entries = 0u64;
     let mut manifest_mtime: Option<SystemTime> = None;
-    let mut valid_magic = false;
+    let mut parsed_header: Option<ParsedManifestHeader> = None;
 
     if let Ok(meta) = fs::metadata(&manifest_path) {
         manifest_mtime = meta.modified().ok();
         let len = meta.len() as usize;
-        if len >= MANIFEST_HEADER_LEN {
+        if len >= MANIFEST_HEADER_LEN_V1 {
             if let Ok(mut f) = fs::File::open(&manifest_path) {
                 use std::io::Read;
-                let mut hdr = [0u8; 8];
-                if f.read_exact(&mut hdr).is_ok() && &hdr == MANIFEST_MAGIC {
-                    valid_magic = true;
-                    manifest_entries = ((len - MANIFEST_HEADER_LEN) / MANIFEST_ENTRY_BYTES) as u64;
+                let mut hdr_buf = [0u8; MANIFEST_HEADER_LEN_V2];
+                let to_read = len.min(MANIFEST_HEADER_LEN_V2);
+                if f.read_exact(&mut hdr_buf[..to_read]).is_ok() {
+                    if let Some(mut hdr) = parse_manifest_header(&hdr_buf[..to_read]) {
+                        let hdr_len = if hdr.static_shader_abi.is_some() {
+                            MANIFEST_HEADER_LEN_V2
+                        } else {
+                            MANIFEST_HEADER_LEN_V1
+                        };
+                        hdr.entries = ((len - hdr_len) / MANIFEST_ENTRY_BYTES) as u64;
+                        parsed_header = Some(hdr);
+                    }
                 }
             }
         }
@@ -108,17 +219,13 @@ pub fn inspect_shader_cache(runtime_root: &Path) -> ShaderCacheStats {
         }
     }
 
-    let freshness = if !valid_magic || manifest_entries == 0 {
-        CacheFreshness::ColdMissing
-    } else if let (Some(m_ts), Some(e_ts)) = (manifest_mtime, exe_mtime) {
-        if m_ts < e_ts {
-            CacheFreshness::StaleExeNewer
-        } else {
-            CacheFreshness::WarmAndFresh
-        }
+    let exe_abi = if parsed_header.and_then(|h| h.static_shader_abi).is_some() {
+        query_exe_shader_abi(&exe_path)
     } else {
-        CacheFreshness::WarmAndFresh
+        None
     };
+    let manifest_entries = parsed_header.map_or(0, |h| h.entries);
+    let freshness = evaluate_cache_freshness(parsed_header, exe_abi, manifest_mtime, exe_mtime);
 
     ShaderCacheStats {
         freshness,
@@ -419,5 +526,63 @@ mod tests {
         assert_eq!(p.compiled, 58003);
         assert_eq!(p.manifest_skipped, 57910);
         assert!((p.fraction() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn v2_manifest_stays_warm_and_fresh_across_newer_exe_with_matching_shader_abi() {
+        let abi = [0x42u8; 32];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MANIFEST_MAGIC_V2);
+        raw.extend_from_slice(&[0x11u8; 32]);
+        raw.extend_from_slice(&abi);
+        raw.extend_from_slice(&[0xaa; MANIFEST_ENTRY_BYTES * 3]);
+
+        let parsed = parse_manifest_header(&raw).expect("valid v2 manifest");
+        assert_eq!(parsed.entries, 3);
+        assert_eq!(parsed.static_shader_abi, Some(abi));
+
+        let older = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let newer = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        // Even though pegasus.exe is newer than the manifest, matching shader ABI is WARM & FRESH.
+        assert_eq!(
+            evaluate_cache_freshness(Some(parsed), Some(abi), Some(older), Some(newer)),
+            CacheFreshness::WarmAndFresh
+        );
+        // A changed shader ABI flags StaleExeNewer even if manifest mtime is newer.
+        let mut changed = abi;
+        changed[0] ^= 1;
+        assert_eq!(
+            evaluate_cache_freshness(Some(parsed), Some(changed), Some(newer), Some(older)),
+            CacheFreshness::StaleExeNewer
+        );
+        // Zero entries or missing manifest is ColdMissing.
+        assert_eq!(
+            evaluate_cache_freshness(
+                Some(ParsedManifestHeader {
+                    entries: 0,
+                    static_shader_abi: Some(abi)
+                }),
+                Some(abi),
+                Some(newer),
+                Some(older)
+            ),
+            CacheFreshness::ColdMissing
+        );
+        assert_eq!(
+            evaluate_cache_freshness(None, Some(abi), None, Some(newer)),
+            CacheFreshness::ColdMissing
+        );
+    }
+
+    #[test]
+    fn parses_pegasus_shader_abi_cli_marker() {
+        let hex = "0123456789abcdef".repeat(4);
+        let parsed = parse_shader_abi_output(&format!("PEGASUS_SHADER_ABI_V1:{hex}\r\n"))
+            .expect("valid shader ABI line");
+        assert_eq!(parsed[0], 0x01);
+        assert_eq!(parsed[1], 0x23);
+        assert_eq!(parsed[31], 0xef);
+        assert!(parse_shader_abi_output("PEGASUS_SHADER_ABI_V1:short").is_none());
+        assert!(parse_shader_abi_output("unrelated output").is_none());
     }
 }

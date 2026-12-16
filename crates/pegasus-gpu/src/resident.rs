@@ -229,6 +229,15 @@ pub fn should_elevate_priority() -> bool {
     PRIORITY_ELEVATED.load(Ordering::Relaxed)
 }
 
+/// Returns cumulative `(allocations, bytes)` served via write-only ReBAR `GPU_UPLOAD` arenas.
+#[inline]
+pub(crate) fn bar_upload_totals() -> (u64, u64) {
+    (
+        BAR_UPLOAD_ALLOCS.load(Ordering::Relaxed),
+        BAR_UPLOAD_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 /// Evaluates Resident eligibility, pressure tier, and live priority transitions from
 /// the current DXGI adapter & budget sample (called at most once per frame by `cardmem`).
 pub(crate) fn update_from_sample(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {

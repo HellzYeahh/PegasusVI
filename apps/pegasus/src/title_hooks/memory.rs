@@ -1367,6 +1367,29 @@ extern "system" fn hook_ttdb_set_mode(mode: u32) {
     }
 }
 
+/// Returns a non-destructive snapshot of TTDB streaming budget status for `F10` diagnostics:
+/// `(enabled, active_mode, active_budgets)`.
+pub fn ttdb_snapshot() -> (bool, Option<u32>, Option<[u32; 3]>) {
+    let enabled = ttdb_budget_enabled();
+    let raw_mode = TTDB_MODE.load(Ordering::Acquire);
+    let mode = (raw_mode != TTDB_MODE_UNSET).then_some(raw_mode);
+    let base = TTDB_LIMITS_ADDR.load(Ordering::Acquire);
+    let budgets = if base != 0 && TTDB_APPLIED_FIRST.load(Ordering::Relaxed) != 0 {
+        // SAFETY: `base` was verified mapped `.data` (`3 x u32`) when `ttdb_budget` installed.
+        let (h, m, l) = unsafe {
+            (
+                std::ptr::read_volatile(base as *const u32),
+                std::ptr::read_volatile((base + 4) as *const u32),
+                std::ptr::read_volatile((base + 8) as *const u32),
+            )
+        };
+        Some([h, m, l])
+    } else {
+        None
+    };
+    (enabled, mode, budgets)
+}
+
 /// Re-evaluates the TTDB gameplay budget tier on render frames once the host D3D12
 /// adapter's VRAM size or High-VRAM Resident Mode state becomes known (no-op during loads).
 pub(super) fn refresh_ttdb_budget_on_frame() {

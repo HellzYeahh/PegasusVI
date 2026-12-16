@@ -39,15 +39,16 @@ use crate::{cardzones, hostmem};
 /// A copy in the card's memory with the ranges of it to send up.
 type Changed = (Arc<Shadow>, Vec<(usize, usize)>);
 
-/// A barrier after every shader write so far, of any resource.
-fn every_write() -> D3D12_RESOURCE_BARRIER {
+/// A scoped UAV barrier borrowing `resource` without incrementing its COM refcount.
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    // SAFETY: borrowed COM pointer stored in `ManuallyDrop`; never released by the barrier.
+    let target: std::mem::ManuallyDrop<Option<ID3D12Resource>> =
+        unsafe { std::mem::transmute_copy(resource) };
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: target }),
         },
     }
 }
@@ -412,8 +413,19 @@ impl Host {
                 memory.Reset()?;
                 list.Reset(memory, None)?;
                 cardzones::layer(list, false, "layer: compare of card copies");
-                // Behind what the submission's shaders wrote.
-                list.ResourceBarrier(&[every_write()]);
+                // Behind what the submission's shaders wrote to the compared shadow buffers.
+                let mut seen_src: Vec<*mut std::ffi::c_void> = Vec::new();
+                let mut pre_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                for range in planned.ranges.iter().filter(|range| range.compared) {
+                    let raw = range.shadow.buffer.as_raw();
+                    if !seen_src.contains(&raw) {
+                        seen_src.push(raw);
+                        pre_barriers.push(uav_barrier_for(&range.shadow.buffer));
+                    }
+                }
+                if !pre_barriers.is_empty() {
+                    list.ResourceBarrier(&pre_barriers);
+                }
                 list.SetComputeRootSignature(&area.root);
                 list.SetPipelineState(&area.pso);
                 list.SetComputeRootUnorderedAccessView(3, area.differs.0.GetGPUVirtualAddress());
@@ -432,9 +444,24 @@ impl Host {
                     CARD_PASSES[2].fetch_add(1, Relaxed);
                 }
                 if flown && let Some(ring) = &area.inflight {
-                    // Behind every compare of the list: the pieces they
-                    // flagged go to the ring's slots in the PC's memory.
-                    list.ResourceBarrier(&[every_write()]);
+                    // Behind every compare of the list: scope strictly to `area.differs` and
+                    // the hash buffers written by the compare pass.
+                    let mut seen_cmp: Vec<*mut std::ffi::c_void> = vec![area.differs.0.as_raw()];
+                    let mut keep_hashes: Vec<ID3D12Resource> = Vec::new();
+                    let mut mid_barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                        vec![uav_barrier_for(&area.differs.0)];
+                    for range in planned.ranges.iter().filter(|range| range.compared) {
+                        if let Some((_, Some(hashes), _)) = range.shadow.card_sides() {
+                            let raw = hashes.as_raw();
+                            if !seen_cmp.contains(&raw) {
+                                seen_cmp.push(raw);
+                                mid_barriers.push(uav_barrier_for(&hashes));
+                                keep_hashes.push(hashes);
+                            }
+                        }
+                    }
+                    list.ResourceBarrier(&mid_barriers);
+                    drop(keep_hashes);
                     list.SetComputeRootSignature(&ring.root);
                     list.SetPipelineState(&ring.pso);
                     list.SetComputeRootUnorderedAccessView(

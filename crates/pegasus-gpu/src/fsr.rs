@@ -420,6 +420,14 @@ pub(crate) fn dispatch(
             patched.enable_sharpening = u8::from(sharp > 0.0);
             patched.rcas_sharpness = sharp;
 
+            if crate::diag_snapshot::is_recording() {
+                crate::diag_snapshot::targets::capture_upscaler_inputs(
+                    cmd_list,
+                    host_surfaces[0],
+                    host_surfaces[1],
+                );
+            }
+
             crate::cardzones::own(cmd_list, "layer: upscaler (FSR)");
             let mut raw_ctx = handle.ctx.lock().unwrap_or_else(|p| p.into_inner());
             // SAFETY: open host command list, live host resources, and locked FFX context.
