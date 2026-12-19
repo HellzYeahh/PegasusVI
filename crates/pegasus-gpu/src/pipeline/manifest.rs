@@ -30,7 +30,7 @@ const MANIFEST_MAGIC: [u8; 8] = *b"PEGMAN02";
 const FORMAT_SALT: &[u8] = b"pegasus-warm-manifest-v2";
 const SHADER_ABI_SALT: &[u8] = b"pegasus-shader-abi-v1";
 /// Explicit schema version bumped ONLY when pipeline descriptor/root-signature/blob layout changes.
-const PIPELINE_DESC_SCHEMA_VERSION: u32 = 1;
+const PIPELINE_DESC_SCHEMA_VERSION: u32 = 2;
 const DIGEST_LEN: usize = 32;
 /// Header layout (`PEGMAN02`): 8-byte magic + 32-byte full env digest + 32-byte static shader ABI.
 const HEADER_LEN: usize = 8 + DIGEST_LEN + DIGEST_LEN;
@@ -39,7 +39,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 66] = [
+const RUNTIME_ONLY_KNOBS: [&str; 72] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -77,7 +77,9 @@ const RUNTIME_ONLY_KNOBS: [&str; 66] = [
     "GAME_DIR",
     "CACHE_DIR",
     "DLSS_PATH",
+    "DLSS_NR",
     "FSR_PATH",
+    "XESS_PATH",
     "PERF_OVERLAY",
     "OVERLAY_STYLE",
     "DISPLAY_MODE",
@@ -106,10 +108,15 @@ const RUNTIME_ONLY_KNOBS: [&str; 66] = [
     "RT_BLAS_VAULT",
     "RT_REFIT_STRIDE",
     "RT_HASH_INSTANCES",
+    "FG_RT_WATER",
+    "FG_RT_LIGHTS",
+    "BAR_UPLOAD",
+    "RAGE_HOOKS",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
-const RUNTIME_ONLY_FAMILIES: [&str; 3] = ["PRELOAD_", "LOG_", "OPT_"];
+const RUNTIME_ONLY_FAMILIES: [&str; 6] =
+    ["PRELOAD_", "LOG_", "OPT_", "DLSS_NR_", "DLSSNR_", "SIM_"];
 
 /// Whether `upper`, an upper-case variable name, is one of ours that only
 /// changes how a run goes.
@@ -676,7 +683,7 @@ fn env_key_affects_pso_blobs(key: &OsStr) -> bool {
     if !in_namespace {
         return false;
     }
-    !runtime_only(&upper)
+    pegasus_shader::SWITCHES.contains(&upper.as_str()) || !runtime_only(&upper)
 }
 
 fn collect_blob_affecting_env(
@@ -1085,5 +1092,40 @@ mod tests {
             Some(blob_name),
             true
         ));
+    }
+
+    #[test]
+    fn anvilsim_and_rebar_knobs_are_strictly_runtime_only_and_never_invalidate_manifest() {
+        for var in [
+            "PEGASUS_SIM_VRAM_MB",
+            "PEGASUS_SIM_RAM_MB",
+            "PEGASUS_SIM_COMMIT_MB",
+            "PEGASUS_SIM_NO_REBAR",
+            "PEGASUS_BAR_UPLOAD",
+            "PEGASUS_RAGE_HOOKS",
+        ] {
+            assert!(
+                runtime_only(var),
+                "{var} must be classified as runtime_only"
+            );
+            assert!(
+                !env_key_affects_pso_blobs(OsStr::new(var)),
+                "{var} must never invalidate PEGMAN02"
+            );
+        }
+        let base_env = collect_blob_affecting_env(std::iter::empty());
+        let with_sim = collect_blob_affecting_env(
+            [
+                ("PEGASUS_SIM_VRAM_MB", "8192"),
+                ("PEGASUS_SIM_RAM_MB", "16384"),
+                ("PEGASUS_SIM_COMMIT_MB", "24576"),
+                ("PEGASUS_SIM_NO_REBAR", "1"),
+                ("PEGASUS_BAR_UPLOAD", "0"),
+                ("PEGASUS_RAGE_HOOKS", "0"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        assert_eq!(base_env, with_sim);
     }
 }

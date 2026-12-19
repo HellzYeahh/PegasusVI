@@ -3,7 +3,7 @@
 //! `pegasus_shader::emit::SLOT_TABLES`).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -210,6 +210,479 @@ pub(super) fn table_constants(
     #[cfg(feature = "diagnostics")]
     ds::add(ds::CONSTANTS_FILLED, 1);
     Some(ConstSource::Buffer(buffer.to_owned(), offset))
+}
+
+/// Lazily initializes the process-wide 64 KiB read-only zeroed CBV buffer.
+fn zero_cbv_backing() -> Option<&'static (ID3D12Resource, u64)> {
+    use std::sync::OnceLock;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+    static ZERO_CBV: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
+    ZERO_CBV
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let size = u64::from(pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES);
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid 64 KiB upload buffer creation on the live host device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut out,
+                    )
+                    .ok()?;
+            }
+            let buf = out?;
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
+            // SAFETY: upload heap buffer of `size` bytes is CPU-mappable and zero-initialized here.
+            unsafe {
+                buf.Map(0, Some(&empty_read), Some(&mut ptr)).ok()?;
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize);
+                buf.Unmap(0, None);
+            }
+            // SAFETY: live D3D12 buffer resource.
+            let va = unsafe { buf.GetGPUVirtualAddress() };
+            if va == 0 || !va.is_multiple_of(256) {
+                return None;
+            }
+            Some((buf, va))
+        })
+        .as_ref()
+}
+
+/// Returns `(gpu_va, size_bytes)` for the process-lifetime 64 KiB zeroed CBV
+/// buffer without COM `AddRef`/`Release` (safe because the static lives forever).
+#[inline]
+pub(in crate::draw) fn promoted_zero_cbv_va(min_bytes: u32) -> Option<(u64, u32)> {
+    let (_, gpu_va) = zero_cbv_backing()?;
+    let size_bytes = min_bytes
+        .max(256)
+        .next_multiple_of(256)
+        .min(pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES);
+    Some((*gpu_va, size_bytes))
+}
+
+/// Returns a lazily allocated 64 KiB read-only zeroed host CBV buffer for
+/// promoted `space2` constant buffer slots left null/unbound by the title on
+/// conditional shader branches (never binds VA 0, preserves exact zero reads).
+fn promoted_zero_cbv(min_bytes: u32) -> Option<(ID3D12Resource, u64, u32)> {
+    let (res, gpu_va) = zero_cbv_backing()?;
+    let size_bytes = min_bytes
+        .max(256)
+        .next_multiple_of(256)
+        .min(pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES);
+    Some((res.clone(), *gpu_va, size_bytes))
+}
+
+/// Outcome of resolving a Compiler 3.0 promoted `space2` CBV source buffer.
+pub(in crate::draw) enum PromotedCbvFetch {
+    /// Ready CBV/RawCbvSrv source `(resource, gpu_va, size_bytes)` requiring `KeptAlive`.
+    Ready(ID3D12Resource, u64, u32),
+    /// Ready process-lifetime `'static` backing `(gpu_va, size_bytes)` (`heapfeed` or zero CBV):
+    /// zero COM `AddRef`/`Release`, zero `GetGPUVirtualAddress()` call, zero `KeptAlive` push.
+    ReadyStatic(u64, u32),
+    /// Requires a GPU-side `card_constants` copy/barrier, which is disallowed mid-`MegaIndirect`
+    /// capture so pending buffered draws flush first in exact program order.
+    DeferredCardCopy,
+    /// Cannot satisfy promoted CBV invariants; fall back to baseline pipeline.
+    Unavailable,
+}
+
+/// Resolves a promoted `space2` constant buffer view `(address, size)` into a
+/// live `(resource, gpu_va, size_bytes)` triple satisfying D3D12's 256-byte
+/// alignment, `<= 65536` size, and backing-room invariants.
+///
+/// Null/empty views bind [`promoted_zero_cbv`]. Short CPU-authored views
+/// (`0 < size < min_bytes`, common on conditional uber-shader branches) are
+/// staged into 256B-aligned list scratch with zero-padded tails so unrelated
+/// memory is never exposed. When `allow_card_copy` is `false` and the view
+/// requires a GPU-side `card_constants` copy/barrier, returns
+/// [`PromotedCbvFetch::DeferredCardCopy`] without mutating `list`.
+pub(in crate::draw) fn promoted_cbv_source(
+    list: &HostList,
+    memo: &mut FindAnswers,
+    address: u64,
+    size: u32,
+    min_bytes: u32,
+    allow_card_copy: bool,
+) -> PromotedCbvFetch {
+    if address == 0 || size == 0 {
+        return match promoted_zero_cbv(min_bytes) {
+            Some((res, va, sz)) => PromotedCbvFetch::Ready(res, va, sz),
+            None => PromotedCbvFetch::Unavailable,
+        };
+    }
+    if size > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES
+        || min_bytes > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES
+    {
+        return PromotedCbvFetch::Unavailable;
+    }
+    let aligned_va = |buffer: ID3D12Resource, offset: u64, sz: u32| -> PromotedCbvFetch {
+        // SAFETY: live D3D12 buffer resource.
+        let base_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let Some(gpu_va) = base_va.checked_add(offset) else {
+            return PromotedCbvFetch::Unavailable;
+        };
+        if gpu_va == 0 || !gpu_va.is_multiple_of(256) {
+            return PromotedCbvFetch::Unavailable;
+        }
+        PromotedCbvFetch::Ready(buffer, gpu_va, sz)
+    };
+
+    let bytes_n = u64::from(size);
+    let (from, to) = (address as usize, address as usize + size as usize);
+
+    // Short view (`size < min_bytes`): zero-pad `[size..padded]` in 256B-aligned
+    // scratch whenever the source is CPU-readable (not GPU-written).
+    if size < min_bytes {
+        let gpu_written = (crate::host::sending_ahead() && crate::host::flights_write(from, to))
+            || crate::regions::owned(from, size as usize);
+        if gpu_written {
+            return PromotedCbvFetch::Unavailable;
+        }
+        let padded = min_bytes.next_multiple_of(256);
+        let Some((buffer, offset, _, fill_at)) = list.scratch_view(u64::from(padded)) else {
+            return PromotedCbvFetch::Unavailable;
+        };
+        if !offset.is_multiple_of(256) {
+            return PromotedCbvFetch::Unavailable;
+        }
+        // SAFETY: `fill_at` owns `padded` bytes in mapped list upload scratch; zero the tail past `size`.
+        unsafe {
+            std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize);
+        }
+        list.defer_fill(
+            fill_at,
+            address as *const u8,
+            size as usize,
+            crate::host::StepSource::TableFill,
+        );
+        return aligned_va(buffer.to_owned(), offset, padded);
+    }
+
+    let size_bytes = size.next_multiple_of(256);
+    if size_bytes == 0 || size_bytes > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES {
+        return PromotedCbvFetch::Unavailable;
+    }
+    let room_n = u64::from(size_bytes);
+
+    // 1. Fed graphics heap in place when 256B-aligned with sufficient room (`'static` lifetime).
+    if let Some(fed) = crate::heapfeed::copy_holding(address, bytes_n).filter(|c| c.fed())
+        && fed.room(address) >= room_n
+    {
+        let gpu_va = fed.gpu(address);
+        if gpu_va != 0 && gpu_va.is_multiple_of(256) {
+            fed.refresh(
+                list,
+                address,
+                bytes_n,
+                Ask::sized(askwhy::Who::TableCbv, bytes_n),
+            );
+            return PromotedCbvFetch::ReadyStatic(gpu_va, size_bytes);
+        }
+    }
+
+    // 2. Flights-written GPU memory via card copy.
+    if crate::host::sending_ahead()
+        && crate::host::flights_write(from, to)
+        && let Some(copy) = memo.find_ref(address, bytes_n, Seeker::Constants)
+        && !copy.writes_stay()
+        && crate::host::flights_write_only(copy, from, to)
+    {
+        if !allow_card_copy {
+            return PromotedCbvFetch::DeferredCardCopy;
+        }
+        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 0) {
+            return aligned_va(buffer, offset, size_bytes);
+        }
+    }
+
+    // 3. GPU-owned region or piece via card copy.
+    if (crate::regions::owned(from, size as usize) || crate::pieces::holds(address, bytes_n))
+        && let Some(copy) = memo.find_ref(address, bytes_n, Seeker::Constants)
+        && copy.owned()
+    {
+        if !allow_card_copy {
+            return PromotedCbvFetch::DeferredCardCopy;
+        }
+        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 3) {
+            return aligned_va(buffer, offset, size_bytes);
+        }
+    }
+
+    if crate::regions::touches_owned(from, size as usize) {
+        crate::regions::refused(crate::regions::FellBack::Constants, from, size as usize);
+    }
+
+    // 4. CPU-authored title memory via 256B-aligned list scratch view.
+    let Some((buffer, offset, _, fill_at)) = list.scratch_view(room_n) else {
+        return PromotedCbvFetch::Unavailable;
+    };
+    if !offset.is_multiple_of(256) {
+        return PromotedCbvFetch::Unavailable;
+    }
+    let (title_bytes, span) = (address as *const u8, size as usize);
+    list.defer_fill(
+        fill_at,
+        title_bytes,
+        span,
+        crate::host::StepSource::TableFill,
+    );
+    aligned_va(buffer.to_owned(), offset, size_bytes)
+}
+
+/// Direct Iron (`PromotedKind::RawCbvSrv`) zero-copy/scratch/fallback telemetry counters.
+static S2_RAW_SRV_ZERO_COPY: AtomicU64 = AtomicU64::new(0);
+static S2_RAW_SRV_SHADOW_ZERO_COPY: AtomicU64 = AtomicU64::new(0);
+static S2_RAW_SRV_CACHE_HIT: AtomicU64 = AtomicU64::new(0);
+static S2_RAW_SRV_SCRATCH: AtomicU64 = AtomicU64::new(0);
+static S2_RAW_SRV_CARD_COPY: AtomicU64 = AtomicU64::new(0);
+static S2_RAW_SRV_ZERO_NULL: AtomicU64 = AtomicU64::new(0);
+static S2_RAW_SRV_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(in crate::draw) fn note_raw_srv_cache_hit() {
+    S2_RAW_SRV_CACHE_HIT.fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(in crate::draw) fn note_raw_srv_zero_null() {
+    S2_RAW_SRV_ZERO_NULL.fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(in crate::draw) fn note_raw_srv_fallback() {
+    S2_RAW_SRV_FALLBACK.fetch_add(1, Relaxed);
+}
+
+/// Coined telemetry identity for the PegasusVI promoted root-binding engine (`DirectIron`).
+pub(crate) const IRON_BIND_IDENTITY: &str = "IronBind";
+
+/// Periodic Direct Iron (`space2` graphics `RawCbvSrv`) telemetry line.
+pub(crate) fn report_space2_raw_srv_line(frames: f64) {
+    let zc_fed = S2_RAW_SRV_ZERO_COPY.swap(0, Relaxed);
+    let zc_sh = S2_RAW_SRV_SHADOW_ZERO_COPY.swap(0, Relaxed);
+    let cache = S2_RAW_SRV_CACHE_HIT.swap(0, Relaxed);
+    let scratch = S2_RAW_SRV_SCRATCH.swap(0, Relaxed);
+    let card = S2_RAW_SRV_CARD_COPY.swap(0, Relaxed);
+    let null = S2_RAW_SRV_ZERO_NULL.swap(0, Relaxed);
+    let fb = S2_RAW_SRV_FALLBACK.swap(0, Relaxed);
+    let total = zc_fed + zc_sh + cache + scratch + card + null + fb;
+    if total == 0 {
+        return;
+    }
+    let zero_copy_total = zc_fed + zc_sh + cache + null;
+    let zc_pct = 100.0 * (zero_copy_total as f64) / (total as f64);
+    tracing::info!(
+        subsystem = IRON_BIND_IDENTITY,
+        "IronBind space2 direct-iron raw_cbv_srv: total={:.1}/f, zero_copy={:.1}% [fed={:.1}/f shadow={:.1}/f cache={:.1}/f null={:.1}/f], scratch={:.1}/f, card_copy={:.1}/f, fallback={:.1}/f",
+        total as f64 / frames,
+        zc_pct,
+        zc_fed as f64 / frames,
+        zc_sh as f64 / frames,
+        cache as f64 / frames,
+        null as f64 / frames,
+        scratch as f64 / frames,
+        card as f64 / frames,
+        fb as f64 / frames,
+    );
+}
+
+/// Resolves a Direct Iron graphics promoted `space2` Root `ByteAddressBuffer` SRV
+/// `(address, size)` into a live `(resource, gpu_va, size_bytes)` triple requiring only
+/// 4-byte GPU VA alignment (`SetGraphicsRootShaderResourceView`) — binding fed graphics
+/// heap and aligned `Shadow` constant buffers zero-copy with zero 256B `scratch_view`
+/// or `defer_fill` churn.
+pub(in crate::draw) fn promoted_raw_cbv_srv_source(
+    list: &HostList,
+    memo: &mut FindAnswers,
+    address: u64,
+    size: u32,
+    min_bytes: u32,
+    allow_card_copy: bool,
+) -> PromotedCbvFetch {
+    if address == 0 || size == 0 {
+        S2_RAW_SRV_ZERO_NULL.fetch_add(1, Relaxed);
+        return match promoted_zero_cbv_va(min_bytes) {
+            Some((va, sz)) => PromotedCbvFetch::ReadyStatic(va, sz),
+            None => PromotedCbvFetch::Unavailable,
+        };
+    }
+    if min_bytes > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES {
+        return PromotedCbvFetch::Unavailable;
+    }
+    let aligned_srv_va = |buffer: ID3D12Resource, offset: u64, sz: u32| -> PromotedCbvFetch {
+        // SAFETY: live D3D12 buffer resource.
+        let base_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let Some(gpu_va) = base_va.checked_add(offset) else {
+            return PromotedCbvFetch::Unavailable;
+        };
+        if gpu_va == 0 || !gpu_va.is_multiple_of(4) {
+            return PromotedCbvFetch::Unavailable;
+        }
+        PromotedCbvFetch::Ready(buffer, gpu_va, sz)
+    };
+
+    let bytes_n = u64::from(size);
+    let (from, to) = (address as usize, address as usize + size as usize);
+
+    // Short view (`size < min_bytes`): zero-pad `[size..padded]` in 16B-aligned
+    // scratch whenever the source is CPU-readable so out-of-bounds reads return 0.0.
+    if size < min_bytes {
+        let gpu_written = (crate::host::sending_ahead() && crate::host::flights_write(from, to))
+            || crate::regions::owned(from, size as usize);
+        if gpu_written {
+            return PromotedCbvFetch::Unavailable;
+        }
+        let padded = min_bytes.next_multiple_of(16);
+        let Some((buffer, offset, _, fill_at)) = list.scratch_view(u64::from(padded)) else {
+            return PromotedCbvFetch::Unavailable;
+        };
+        if !offset.is_multiple_of(4) {
+            return PromotedCbvFetch::Unavailable;
+        }
+        // SAFETY: `fill_at` owns `padded` bytes in mapped list upload scratch; zero the tail past `size`.
+        unsafe {
+            std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize);
+        }
+        list.defer_fill(
+            fill_at,
+            address as *const u8,
+            size as usize,
+            crate::host::StepSource::TableFill,
+        );
+        S2_RAW_SRV_SCRATCH.fetch_add(1, Relaxed);
+        return aligned_srv_va(buffer.to_owned(), offset, padded);
+    }
+
+    let needed_n = u64::from(min_bytes).max(bytes_n);
+
+    // 1. Zero-Copy Fed Graphics Heap fast path: 4B-aligned `'static` GPU VA with zero COM
+    //    `AddRef`/`Release`, zero `GetGPUVirtualAddress()`, zero scratch/defer_fill/card_copy.
+    //    `fed.refresh` moves no bytes on `list`, so it is safe even mid-`MegaIndirect` capture.
+    if let Some(fed) = crate::heapfeed::copy_holding(address, bytes_n).filter(|c| c.fed())
+        && fed.room(address) >= needed_n
+    {
+        let gpu_va = fed.gpu(address);
+        if gpu_va != 0 && gpu_va.is_multiple_of(4) {
+            fed.refresh(
+                list,
+                address,
+                bytes_n,
+                Ask::sized(askwhy::Who::TableCbv, bytes_n),
+            );
+            S2_RAW_SRV_ZERO_COPY.fetch_add(1, Relaxed);
+            return PromotedCbvFetch::ReadyStatic(gpu_va, size);
+        }
+    }
+
+    // 2. Flights-written GPU memory: zero-copy direct Shadow bind when 4B-aligned with room,
+    //    respecting `allow_card_copy` so mid-`MegaIndirect` flushes before mutating `list`.
+    if crate::host::sending_ahead()
+        && crate::host::flights_write(from, to)
+        && let Some(copy) = memo.find_ref(address, bytes_n, Seeker::Constants)
+        && !copy.writes_stay()
+        && crate::host::flights_write_only(copy, from, to)
+    {
+        if !allow_card_copy {
+            return PromotedCbvFetch::DeferredCardCopy;
+        }
+        if copy.room(address) >= needed_n
+            && copy.gpu(address).is_multiple_of(4)
+            && let Some(offset) = copy.offset_in(address).filter(|at| at.is_multiple_of(4))
+        {
+            copy.refresh(
+                list,
+                address,
+                bytes_n,
+                Ask::sized(askwhy::Who::TableCbv, bytes_n),
+            );
+            S2_RAW_SRV_SHADOW_ZERO_COPY.fetch_add(1, Relaxed);
+            return aligned_srv_va(copy.buffer.clone(), offset, size);
+        }
+        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 0) {
+            S2_RAW_SRV_CARD_COPY.fetch_add(1, Relaxed);
+            return aligned_srv_va(buffer, offset, size);
+        }
+    }
+
+    // 3. GPU-owned region or piece: zero-copy direct Shadow bind when 4B-aligned with room.
+    if (crate::regions::owned(from, size as usize) || crate::pieces::holds(address, bytes_n))
+        && let Some(copy) = memo.find_ref(address, bytes_n, Seeker::Constants)
+        && copy.owned()
+    {
+        if !allow_card_copy {
+            return PromotedCbvFetch::DeferredCardCopy;
+        }
+        if copy.room(address) >= needed_n
+            && copy.gpu(address).is_multiple_of(4)
+            && let Some(offset) = copy.offset_in(address).filter(|at| at.is_multiple_of(4))
+        {
+            copy.refresh(
+                list,
+                address,
+                bytes_n,
+                Ask::sized(askwhy::Who::TableCbv, bytes_n),
+            );
+            S2_RAW_SRV_SHADOW_ZERO_COPY.fetch_add(1, Relaxed);
+            return aligned_srv_va(copy.buffer.clone(), offset, size);
+        }
+        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 3) {
+            S2_RAW_SRV_CARD_COPY.fetch_add(1, Relaxed);
+            return aligned_srv_va(buffer, offset, size);
+        }
+    }
+
+    if crate::regions::touches_owned(from, size as usize) {
+        crate::regions::refused(crate::regions::FellBack::Constants, from, size as usize);
+    }
+
+    // 4. Fallback for non-fed CPU-authored title memory: 16B-aligned scratch + `defer_fill`.
+    let padded = size.next_multiple_of(16);
+    let Some((buffer, offset, _, fill_at)) = list.scratch_view(u64::from(padded)) else {
+        return PromotedCbvFetch::Unavailable;
+    };
+    if !offset.is_multiple_of(4) {
+        return PromotedCbvFetch::Unavailable;
+    }
+    if padded > size {
+        // SAFETY: `fill_at` owns `padded` bytes in mapped list upload scratch; zero tail padding.
+        unsafe {
+            std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize);
+        }
+    }
+    list.defer_fill(
+        fill_at,
+        address as *const u8,
+        size as usize,
+        crate::host::StepSource::TableFill,
+    );
+    S2_RAW_SRV_SCRATCH.fetch_add(1, Relaxed);
+    aligned_srv_va(buffer.to_owned(), offset, padded)
 }
 
 /// The word for a table entry whose record carries fed-heap bytes

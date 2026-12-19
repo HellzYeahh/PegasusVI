@@ -42,8 +42,9 @@ mod records;
 #[cfg(feature = "diagnostics")]
 mod report;
 mod slots;
+mod superbatch;
 mod tallies;
-mod vault;
+pub(crate) mod vault;
 
 // The diagnostics report reads `POSITION_COUNTS_AT`; the replacement shaders' sources state it.
 pub(crate) use self::build::{built, copied, prebuild, rehydrated};
@@ -52,7 +53,7 @@ pub(crate) use self::device::POSITION_COUNTS_AT;
 pub(crate) use self::device::{
     SLOT_INSTANCES, SLOT_POOL, counters, instances_view, is_positions_slot, pool, status_info,
 };
-pub(crate) use self::memory::{block, freed, window_opened};
+pub(crate) use self::memory::{block, freed, overlaps_rt_block, window_opened};
 pub(crate) use self::omm::{
     OmmPolicy as OmmPolicySnapshot, OmmTelemetry as OmmTelemetrySnapshot,
     active_policy as omm_policy_snapshot, telemetry as omm_telemetry,
@@ -63,6 +64,12 @@ pub(crate) use self::records::{released, size_copied, structure};
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::report::report;
 pub(crate) use self::slots::{heap_structures, show};
+pub(crate) use self::superbatch::{
+    SuperBatchFlushReason, SuperBatchSnapshot, discard_pending_blas, flush_pending_blas,
+    report_superbatch_line, superbatch_telemetry_snapshot,
+    try_absorb_async_rt_scratch_barrier_groups, try_absorb_async_rt_scratch_barrier_legacy,
+    try_absorb_scratch_barrier_groups, try_absorb_scratch_barrier_legacy,
+};
 pub(crate) use self::tallies::{walks_bound, walks_unbuilt};
 pub(crate) use self::vault::{telemetry as vault_telemetry, trim_to_pressure as trim_vault};
 

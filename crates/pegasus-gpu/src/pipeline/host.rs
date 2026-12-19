@@ -10,7 +10,10 @@ use std::{
     ffi::{CStr, CString},
     fmt::Write as _,
     mem::ManuallyDrop,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use windows::{
@@ -397,6 +400,35 @@ impl TitleGraphics {
         }
         placed
     }
+
+    /// Deep-clones the title graphics state with repointed `SemanticName` pointers
+    /// so promoted pipelines can lazily construct a paired baseline fallback PSO.
+    fn clone_state(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(elem, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*elem
+            })
+            .collect();
+        Self {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
 }
 
 /// An input element as a draw binds it: vertex buffer slot, byte offset,
@@ -413,6 +445,16 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// Per-stage compact Tier-2 promoted `space2` descriptor table plan.
+pub(crate) struct PromotedTablePlan {
+    /// Root parameter index of the `D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE`.
+    pub(crate) param: u32,
+    /// Ordered entries written into contiguous dynamic slots `[0..entries.len())`.
+    pub(crate) entries: Vec<pegasus_shader::emit::PromotedBinding>,
+    /// Deterministic fingerprint of `(visibility, entries)` for per-list table caching.
+    pub(crate) sig_hash: u64,
+}
+
 /// One stage of a host pipeline, and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -423,6 +465,10 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs, each a table of one view.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Tier-1 direct promoted `space2` Root CBVs: `(binding, root_param)`.
+    pub(crate) promoted_cbvs: Vec<(pegasus_shader::emit::PromotedBinding, u32)>,
+    /// Tier-2 compact promoted `space2` descriptor table (SRVs, UAVs, and any demoted CBVs).
+    pub(crate) promoted_table: Option<PromotedTablePlan>,
     /// The program walks structures through the sites table
     /// (`pegasus_shader::emit::sites::listed`), with no host structure view
     /// bound; each bind tells `crate::rt::walks_bound`.
@@ -434,6 +480,9 @@ pub(crate) struct Stage {
     /// The stage runs the quad mask variant of its program
     /// (`Shader::masked_translated`).
     pub(crate) masked: bool,
+    /// The stage runs the forced baseline (`space0`/`space1`) variant of its program
+    /// (`Shader::translated_baseline`).
+    pub(crate) baseline: bool,
     /// The stage's bind plan ([`BindPlan`]).
     pub(crate) bind_plan: BindPlan,
 }
@@ -519,6 +568,27 @@ impl TableBinds {
                 named.resize(at + 1, None);
             }
             named[at].get_or_insert(entry.kind);
+        }
+        // Ensure every promoted `space2` binding is marked as read in its source
+        // table so `table_lists` always performs its transitions, refreshes, and
+        // `L833-844` stale-descriptor checks.
+        for binding in &program.promoted {
+            if binding.table_slot != slot {
+                continue;
+            }
+            let at = (binding.table_dword / 8) as usize;
+            if at >= named.len() {
+                named.resize(at + 1, None);
+            }
+            let kind = match binding.kind {
+                pegasus_shader::emit::PromotedKind::Cbv
+                | pegasus_shader::emit::PromotedKind::RawCbvSrv => {
+                    pegasus_shader::ResourceType::Cbv
+                }
+                pegasus_shader::emit::PromotedKind::Srv => pegasus_shader::ResourceType::Srv,
+                pegasus_shader::emit::PromotedKind::Uav => pegasus_shader::ResourceType::Uav,
+            };
+            named[at].get_or_insert(kind);
         }
         // As many words as the highest named entry needs.
         let mut named_words: Vec<u64> = std::iter::repeat_n(0, named.len().div_ceil(64)).collect();
@@ -609,6 +679,7 @@ impl BindPlan {
             .map(|entry| entry.slot)
             .collect();
         table_slots.extend(through_tables.iter().map(|entry| entry.slot));
+        table_slots.extend(program.promoted.iter().map(|entry| entry.table_slot));
         table_slots.sort_unstable();
         table_slots.dedup();
         let table_plans = table_slots
@@ -617,7 +688,7 @@ impl BindPlan {
             .collect();
         let roots = &program.root_srvs;
         Self {
-            tables_by_list: roots.contains(&SLOT_TABLES),
+            tables_by_list: roots.contains(&SLOT_TABLES) || !program.promoted.is_empty(),
             reads_memory: roots.contains(&SLOT_MEMORY),
             traces_structures: roots.iter().copied().any(sites::is_rtas_slot),
             bias_bits,
@@ -635,16 +706,103 @@ impl BindPlan {
 }
 
 impl Stage {
-    /// The translated program the stage runs: the quad mask variant or the
-    /// plain one. Inlined into every bind.
+    /// The translated program the stage runs: quad mask, forced baseline, or
+    /// primary. Inlined into every bind.
     #[inline(always)]
     pub(crate) fn translated(&self) -> &Translated {
         let program = if self.masked {
             self.shader.masked_translated()
+        } else if self.baseline {
+            self.shader.translated_baseline()
         } else {
             self.shader.translated()
         };
         program.expect("host pipelines are made from translated shaders")
+    }
+}
+
+/// Inputs retained on promoted pipelines to lazily construct their paired baseline
+/// (`space0`/`space1`) fallback PSO on first draw-time validation fallback.
+struct BaselineRecipe {
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<TitleGraphics>,
+    quad: bool,
+}
+
+/// Typed opaque vs translucent / write-hazard classification derived once at
+/// PSO creation from the effective host blend, depth/stencil, rasterizer, and
+/// shader-stage UAV metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PipelineDrawMeta {
+    pub(crate) any_blend_enable: bool,
+    pub(crate) depth_write: bool,
+    pub(crate) depth_func_monotonic: bool,
+    pub(crate) stencil_enable: bool,
+    pub(crate) stencil_write: bool,
+    pub(crate) depth_biased: bool,
+    pub(crate) has_uav_write: bool,
+}
+
+impl PipelineDrawMeta {
+    /// Conservative draw-reordering predicate for Phase 4 `MegaIndirect`:
+    /// returns `true` iff draws write depth monotonically with zero blending,
+    /// zero logic ops, zero stencil writes, zero depth bias, and zero shader
+    /// UAV/image writes (Z-buffer resolves visibility deterministically).
+    #[inline]
+    pub(crate) const fn is_strictly_opaque_reorderable(self) -> bool {
+        !self.any_blend_enable
+            && self.depth_write
+            && self.depth_func_monotonic
+            && !self.stencil_write
+            && !self.depth_biased
+            && !self.has_uav_write
+    }
+}
+
+/// Classifies a graphics or mesh pipeline's effective host blend, depth/stencil,
+/// rasterizer bias, and UAV-write state for Phase 4 `MegaIndirect` bucketing.
+///
+/// Uses [`host_blend`] so console blending flags stripped from integer RTVs
+/// (e.g. `R8_UINT`) do not falsely classify opaque integer-target passes as
+/// blended, and checks `depth_format != DXGI_FORMAT_UNKNOWN` so color-only
+/// passes inheriting [`TitleGraphics::default`]'s depth defaults are never
+/// misclassified as depth-writing.
+pub(crate) fn classify_title_graphics(g: &TitleGraphics, has_uav_write: bool) -> PipelineDrawMeta {
+    let effective_blend = host_blend(&g.blend, &g.targets);
+    let rt_count = (g.targets.NumRenderTargets as usize).min(8);
+    let any_blend_enable = if rt_count == 0 {
+        false
+    } else if effective_blend.IndependentBlendEnable.as_bool() {
+        (0..rt_count).any(|i| {
+            effective_blend.RenderTarget[i].BlendEnable.as_bool()
+                || effective_blend.RenderTarget[i].LogicOpEnable.as_bool()
+        })
+    } else {
+        effective_blend.RenderTarget[0].BlendEnable.as_bool()
+            || effective_blend.RenderTarget[0].LogicOpEnable.as_bool()
+    };
+    let has_dsv = g.depth_format != DXGI_FORMAT_UNKNOWN;
+    let depth_write = has_dsv
+        && g.depth.DepthEnable.as_bool()
+        && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    let depth_func_monotonic = matches!(
+        g.depth.DepthFunc,
+        D3D12_COMPARISON_FUNC_LESS
+            | D3D12_COMPARISON_FUNC_LESS_EQUAL
+            | D3D12_COMPARISON_FUNC_GREATER
+            | D3D12_COMPARISON_FUNC_GREATER_EQUAL
+    );
+    let stencil_enable = has_dsv && g.depth.StencilEnable.as_bool();
+    let stencil_write = stencil_enable && g.depth.StencilWriteMask != 0;
+    let depth_biased = g.rasterizer.DepthBias != 0 || g.rasterizer.SlopeScaledDepthBias != 0.0;
+    PipelineDrawMeta {
+        any_blend_enable,
+        depth_write,
+        depth_func_monotonic,
+        stencil_enable,
+        stencil_write,
+        depth_biased,
+        has_uav_write,
     }
 }
 
@@ -658,6 +816,22 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// The vertex then the pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// True when at least one stage binds promoted `space2` root CBVs or compact tables.
+    pub(crate) has_promoted: bool,
+    /// True when any active host render target has color blending or logic ops enabled.
+    pub(crate) any_blend_enable: bool,
+    /// True when a DSV is bound with depth test enabled and `D3D12_DEPTH_WRITE_MASK_ALL`.
+    pub(crate) depth_write: bool,
+    /// True when `DepthFunc` is a monotonic Z-order test (`LESS`/`LESS_EQUAL`/`GREATER`/`GREATER_EQUAL`).
+    pub(crate) depth_func_monotonic: bool,
+    /// True when a DSV is bound with stencil testing enabled (`OMSetStencilRef` observable).
+    pub(crate) stencil_enable: bool,
+    /// True when a DSV is bound with stencil enabled and a non-zero `StencilWriteMask`.
+    pub(crate) stencil_write: bool,
+    /// True when rasterizer depth bias or slope-scaled depth bias is non-zero (e.g. coplanar decals).
+    pub(crate) depth_biased: bool,
+    /// True when any stage in this pipeline writes buffers or images through UAVs/raw memory.
+    pub(crate) has_uav_write: bool,
     /// The vertex buffer slots it reads, a bit each.
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -683,6 +857,11 @@ pub(crate) struct HostPipeline {
     /// The name the card's time in it is counted under
     /// (`crate::cardzones::pipeline`), made at its first mark and kept.
     pub(crate) zone_name: std::sync::OnceLock<&'static str>,
+    /// Recipe and non-blocking async cache for the paired baseline fallback
+    /// pipeline (populated only when `has_promoted` is true).
+    baseline_recipe: Option<Box<BaselineRecipe>>,
+    baseline_fallback: Arc<OnceLock<Option<HostPipeline>>>,
+    baseline_started: AtomicBool,
 }
 
 /// Says that a pipeline gets no host pipeline, once for each reason.
@@ -696,11 +875,14 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
-/// The program a stage runs: its quad mask variant or its plain one.
-fn translation(shader: &Shader, quad: bool) -> Option<&Translated> {
-    match quad {
-        true => shader.masked_translated(),
-        false => shader.translated(),
+/// The program a stage runs: quad mask, forced baseline, or plain primary.
+fn translation(shader: &Shader, quad: bool, force_baseline: bool) -> Option<&Translated> {
+    if quad {
+        shader.masked_translated()
+    } else if force_baseline {
+        shader.translated_baseline()
+    } else {
+        shader.translated()
     }
 }
 
@@ -729,6 +911,7 @@ struct Made<'a> {
     listed: String,
     host: &'static crate::host::Host,
     lineup: Vec<Lined<'a>>,
+    force_baseline: bool,
     root: ID3D12RootSignature,
     /// The serialized root signature and the static samplers' places in
     /// the driver: part of every blob name on disk.
@@ -745,7 +928,7 @@ impl Made<'_> {
         stage_code(
             self.lineup
                 .get(at)
-                .and_then(|&(shader, _, quad)| translation(shader, quad)),
+                .and_then(|&(shader, _, quad)| translation(shader, quad, self.force_baseline)),
         )
     }
 
@@ -754,7 +937,7 @@ impl Made<'_> {
         match self
             .lineup
             .get(at)
-            .and_then(|&(shader, _, quad)| translation(shader, quad))
+            .and_then(|&(shader, _, quad)| translation(shader, quad, self.force_baseline))
         {
             Some(program) => bytecode(&program.host.dxil),
             None => D3D12_SHADER_BYTECODE::default(),
@@ -779,10 +962,38 @@ impl Made<'_> {
             Some(g) => (g.samples.Count.max(1), g.sample_mask),
             None => (1, u32::MAX),
         };
+        let has_promoted = self
+            .bound
+            .iter()
+            .any(|st| !st.promoted_cbvs.is_empty() || st.promoted_table.is_some());
+        let stage_uav_write = self.bound.iter().any(|st| {
+            let tr = st.translated();
+            tr.writes || tr.writes_images
+        });
+        let draw_meta = match title {
+            Some(g) => classify_title_graphics(g, stage_uav_write),
+            None => PipelineDrawMeta {
+                any_blend_enable: false,
+                depth_write: false,
+                depth_func_monotonic: false,
+                stencil_enable: false,
+                stencil_write: false,
+                depth_biased: false,
+                has_uav_write: stage_uav_write,
+            },
+        };
         HostPipeline {
             pso,
             root: self.root,
             stages: self.bound,
+            has_promoted,
+            any_blend_enable: draw_meta.any_blend_enable,
+            depth_write: draw_meta.depth_write,
+            depth_func_monotonic: draw_meta.depth_func_monotonic,
+            stencil_enable: draw_meta.stencil_enable,
+            stencil_write: draw_meta.stencil_write,
+            depth_biased: draw_meta.depth_biased,
+            has_uav_write: draw_meta.has_uav_write,
             compute: title.is_none(),
             mesh: false,
             name: Arc::from(self.listed.as_str()),
@@ -794,6 +1005,9 @@ impl Made<'_> {
             rects: false,
             state: String::new(),
             zone_name: OnceLock::new(),
+            baseline_recipe: None,
+            baseline_fallback: Arc::new(OnceLock::new()),
+            baseline_started: AtomicBool::new(false),
         }
     }
 
@@ -895,11 +1109,13 @@ impl Made<'_> {
         // drawing rectangles.
         let mut rect_gs: Option<Vec<u8>> = None;
         if g.topology.0 == RECTANGLES {
-            let vertex = &self.lineup[0].0.translated()?.host.dxil;
+            let vertex = &translation(self.lineup[0].0, false, self.force_baseline)?
+                .host
+                .dxil;
             let pixel = self
                 .lineup
                 .get(1)
-                .and_then(|&(shader, _, quad)| translation(shader, quad));
+                .and_then(|&(shader, _, quad)| translation(shader, quad, self.force_baseline));
             match pegasus_shader::emit::rect_list_gs(vertex, pixel.map(|p| p.host.dxil.as_slice()))
             {
                 Ok(code) => rect_gs = Some(code),
@@ -1013,6 +1229,102 @@ fn bounds_test(asked: bool, host: &crate::host::Host) -> bool {
 }
 
 impl HostPipeline {
+    /// Conservative Phase 4 `MegaIndirect` cross-PSO reordering gate:
+    /// `true` iff this is a graphics/mesh pipeline whose draws write depth
+    /// monotonically without blending, logic ops, stencil writes, depth bias,
+    /// or shader UAV writes.
+    #[inline]
+    pub(crate) fn is_strictly_opaque_reorderable(&self) -> bool {
+        !self.compute
+            && PipelineDrawMeta {
+                any_blend_enable: self.any_blend_enable,
+                depth_write: self.depth_write,
+                depth_func_monotonic: self.depth_func_monotonic,
+                stencil_enable: self.stencil_enable,
+                stencil_write: self.stencil_write,
+                depth_biased: self.depth_biased,
+                has_uav_write: self.has_uav_write,
+            }
+            .is_strictly_opaque_reorderable()
+    }
+
+    /// Returns the paired baseline (`space0`/`space1`-only) fallback pipeline
+    /// once built, kicking off an asynchronous background build on first
+    /// draw-time fallback so a cold `nvgpucomp64` compile never stalls the live
+    /// render thread (preventing RAGE's 25s watchdog crash).
+    pub(crate) fn baseline_fallback(&self) -> Option<&HostPipeline> {
+        if let Some(cached) = self.baseline_fallback.get() {
+            return cached.as_ref();
+        }
+        let recipe = self.baseline_recipe.as_deref()?;
+        if !self.baseline_started.swap(true, Ordering::AcqRel) {
+            let slot = Arc::clone(&self.baseline_fallback);
+            let shaders = recipe.shaders.clone();
+            let graphics = recipe.graphics.as_ref().map(TitleGraphics::clone_state);
+            let quad = recipe.quad;
+            let _ = std::thread::Builder::new()
+                .name("pegasus-space2-fallback".to_owned())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let built = Self::build_with_mode(&shaders, graphics.as_ref(), quad, true);
+                    let _ = slot.set(built);
+                });
+        }
+        None
+    }
+
+    /// Builds an ephemeral in-memory compute `HostPipeline` directly on the
+    /// host D3D12 device WITHOUT touching `pipeline::blobs`, `blobs::MADE`,
+    /// `created`, or `warm-manifest` (zero disk cache churn).
+    ///
+    /// Used by Section 4.5 Omnissiah RT plug-ins for their small fixed set of
+    /// on-demand compute pipeline variants.
+    pub(crate) fn build_ephemeral_compute(
+        shader: Arc<Shader>,
+        label: &str,
+    ) -> Option<HostPipeline> {
+        let host = host()?;
+        let device = &host.device;
+        let shaders = [shader];
+        let lineup: Vec<Lined> = vec![(&shaders[0], D3D12_SHADER_VISIBILITY_ALL, false)];
+        let translated = translation(&shaders[0], false, false)?;
+        let (layout, bound) = root::Layout::of_mode(&lineup, false)?;
+        let (root, named_root) = match layout.make(device, true) {
+            Ok(signature) => signature,
+            Err(error) => {
+                tracing::warn!(%error, label, "omnissiah ephemeral compute root signature refused");
+                return None;
+            }
+        };
+        let cs_bc = bytecode(&translated.host.dxil);
+        let desc = compute_desc(&root, cs_bc);
+        let seh_on = super::seh_guard::is_guard_enabled_for(host.is_nvidia());
+        let outcome = super::seh_guard::create_pso_guarded(label, "compute-plugin", seh_on, || {
+            // SAFETY: `desc` and its borrowed root signature + DXIL slice stay alive for the call.
+            unsafe { device.CreateComputePipelineState(&desc) }
+        });
+        let pso = match outcome {
+            Ok(pso) => pso,
+            Err(error) => {
+                tracing::warn!(%error, label, "omnissiah ephemeral compute PSO refused");
+                host.log_messages();
+                return None;
+            }
+        };
+        let made = Made {
+            shaders: &shaders,
+            listed: label.to_owned(),
+            host,
+            lineup,
+            force_baseline: false,
+            root,
+            named_root,
+            bound,
+            added_pixel: false,
+        };
+        Some(made.finish(pso, None))
+    }
+
     /// A host pipeline for vertex (or mesh) and pixel shaders under the
     /// title's graphics state `g`, or for one compute shader; with `quad`,
     /// the graphics one's quad mask variant (`super::masked_pipeline`).
@@ -1021,6 +1333,39 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&TitleGraphics>,
         quad: bool,
+    ) -> Option<HostPipeline> {
+        if let Some(mut built) = Self::build_with_mode(shaders, g, quad, false) {
+            if built.has_promoted {
+                built.baseline_recipe = Some(Box::new(BaselineRecipe {
+                    shaders: shaders.to_vec(),
+                    graphics: g.map(TitleGraphics::clone_state),
+                    quad,
+                }));
+            }
+            return Some(built);
+        }
+        if blobs::warm_skipped() {
+            return None;
+        }
+        let any_promoted = shaders.iter().any(|sh| {
+            sh.translated()
+                .is_some_and(|tr| !tr.host.promoted.is_empty())
+        });
+        if any_promoted {
+            tracing::debug!(
+                ?shaders,
+                "space2: promoted pipeline layout or compilation fell back to baseline"
+            );
+            return Self::build_with_mode(shaders, g, quad, true);
+        }
+        None
+    }
+
+    fn build_with_mode(
+        shaders: &[Arc<Shader>],
+        g: Option<&TitleGraphics>,
+        quad: bool,
+        force_baseline: bool,
     ) -> Option<HostPipeline> {
         let _span = pegasus_tracy::zone!("host pipeline", "{shaders:?}");
         let listed = format!("{shaders:?}");
@@ -1076,19 +1421,19 @@ impl HostPipeline {
         // Every stage translated, in order, before anything is made.
         if lineup
             .iter()
-            .any(|&(shader, _, quad)| translation(shader, quad).is_none())
+            .any(|&(shader, _, quad)| translation(shader, quad, force_baseline).is_none())
         {
             return None;
         }
         let host = host()?;
 
         let device = &host.device;
-        let (layout, bound) = root::Layout::of(&lineup)?;
+        let (layout, bound) = root::Layout::of_mode(&lineup, force_baseline)?;
         // Where the driver keeps each stage's static samplers
         // (`super::samplers`), asked before the root signature is made.
         let mut sampler_places: Vec<u8> = Vec::new();
         for &(shader, _, quad) in &lineup {
-            let program = &translation(shader, quad)?.host;
+            let program = &translation(shader, quad, force_baseline)?.host;
             sampler_places.extend(super::samplers::places(device, &program.static_samplers));
         }
         let (root, mut named_root) = match layout.make(device, compute) {
@@ -1104,6 +1449,7 @@ impl HostPipeline {
             listed,
             host,
             lineup,
+            force_baseline,
             root,
             named_root,
             bound,
@@ -1448,5 +1794,115 @@ mod sharing_tests {
             stream::kept_device2(&warp).is_none(),
             "another device asks afresh"
         );
+    }
+}
+
+#[cfg(test)]
+mod mega_meta_tests {
+    use super::*;
+
+    fn opaque_gbuffer() -> TitleGraphics {
+        let mut g = TitleGraphics::default();
+        g.targets.NumRenderTargets = 4;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R10G10B10A2_UNORM;
+        g.targets.RTFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        g
+    }
+
+    #[test]
+    fn opaque_gbuffer_and_depth_only_shadow_passes_are_reorderable() {
+        let g = opaque_gbuffer();
+        let meta = classify_title_graphics(&g, false);
+        assert!(!meta.any_blend_enable);
+        assert!(meta.depth_write);
+        assert!(meta.depth_func_monotonic);
+        assert!(!meta.stencil_write);
+        assert!(!meta.depth_biased);
+        assert!(!meta.has_uav_write);
+        assert!(meta.is_strictly_opaque_reorderable());
+
+        // Depth-only shadow pass: NumRenderTargets == 0 ignores stale RT[0] blend bit.
+        let mut shadow = opaque_gbuffer();
+        shadow.targets.NumRenderTargets = 0;
+        shadow.blend.RenderTarget[0].BlendEnable = true.into();
+        let shadow_meta = classify_title_graphics(&shadow, false);
+        assert!(!shadow_meta.any_blend_enable);
+        assert!(shadow_meta.depth_write);
+        assert!(shadow_meta.is_strictly_opaque_reorderable());
+
+        // Console blend bit on integer RTV (R8_UINT) is stripped by `host_blend`.
+        let mut int_rt = opaque_gbuffer();
+        int_rt.targets.NumRenderTargets = 1;
+        int_rt.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        int_rt.blend.RenderTarget[0].BlendEnable = true.into();
+        let int_meta = classify_title_graphics(&int_rt, false);
+        assert!(!int_meta.any_blend_enable);
+        assert!(int_meta.is_strictly_opaque_reorderable());
+    }
+
+    #[test]
+    fn blended_non_depth_biased_stencil_uav_and_always_passes_are_never_reordered() {
+        // Color-only pass inheriting default depth struct with DXGI_FORMAT_UNKNOWN.
+        let mut color_only = TitleGraphics::default();
+        color_only.targets.NumRenderTargets = 1;
+        color_only.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(!classify_title_graphics(&color_only, false).depth_write);
+        assert!(!classify_title_graphics(&color_only, false).is_strictly_opaque_reorderable());
+
+        // DepthFunc::ALWAYS overwrites depth unconditionally in draw order.
+        let mut always = opaque_gbuffer();
+        always.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        let always_meta = classify_title_graphics(&always, false);
+        assert!(always_meta.depth_write);
+        assert!(!always_meta.depth_func_monotonic);
+        assert!(!always_meta.is_strictly_opaque_reorderable());
+
+        // Standard translucent blend on RT0.
+        let mut blended = opaque_gbuffer();
+        blended.blend.RenderTarget[0].BlendEnable = true.into();
+        assert!(classify_title_graphics(&blended, false).any_blend_enable);
+        assert!(!classify_title_graphics(&blended, false).is_strictly_opaque_reorderable());
+
+        // Independent blend enabled only on RT2.
+        let mut ind = opaque_gbuffer();
+        ind.blend.IndependentBlendEnable = true.into();
+        ind.blend.RenderTarget[2].BlendEnable = true.into();
+        assert!(classify_title_graphics(&ind, false).any_blend_enable);
+        assert!(!classify_title_graphics(&ind, false).is_strictly_opaque_reorderable());
+
+        // LogicOp enabled.
+        let mut logic = opaque_gbuffer();
+        logic.blend.RenderTarget[0].LogicOpEnable = true.into();
+        assert!(classify_title_graphics(&logic, false).any_blend_enable);
+        assert!(!classify_title_graphics(&logic, false).is_strictly_opaque_reorderable());
+
+        // Stencil write enabled.
+        let mut stencil = opaque_gbuffer();
+        stencil.depth.StencilEnable = true.into();
+        stencil.depth.StencilWriteMask = 0xFF;
+        assert!(classify_title_graphics(&stencil, false).stencil_write);
+        assert!(!classify_title_graphics(&stencil, false).is_strictly_opaque_reorderable());
+
+        // Depth bias / slope-scaled depth bias (coplanar decals).
+        let mut biased = opaque_gbuffer();
+        biased.rasterizer.DepthBias = -4;
+        assert!(classify_title_graphics(&biased, false).depth_biased);
+        assert!(!classify_title_graphics(&biased, false).is_strictly_opaque_reorderable());
+
+        let mut sloped = opaque_gbuffer();
+        sloped.rasterizer.SlopeScaledDepthBias = 1.0;
+        assert!(classify_title_graphics(&sloped, false).depth_biased);
+        assert!(!classify_title_graphics(&sloped, false).is_strictly_opaque_reorderable());
+
+        // Shader UAV/image writes.
+        let uav_meta = classify_title_graphics(&opaque_gbuffer(), true);
+        assert!(uav_meta.has_uav_write);
+        assert!(!uav_meta.is_strictly_opaque_reorderable());
     }
 }

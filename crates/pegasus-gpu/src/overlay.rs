@@ -895,6 +895,21 @@ fn draw_row_spans(
     );
 }
 
+/// Returns `(inner_w_px, label_px, value_px)` for a rendered `Card` at `scale`,
+/// matching `raster_panel` / `draw_row_spans` geometry for layout overflow tests.
+#[cfg(test)]
+pub(crate) fn card_row_metrics_px(panel: &Card, scale: f32) -> (u32, u32, u32) {
+    let s = scale.clamp(0.65, 2.25);
+    let (lw, _) = panel_logical_size(panel);
+    let width = (lw as f32 * s).round().max(1.0) as i32;
+    let pad_x = (HUD_PAD_X as f32 * s).round() as i32;
+    let inner_l = 1 + pad_x;
+    let inner_r = (width - 1) - pad_x;
+    let avail = (inner_r - inner_l).max(20) as u32;
+    let px = (14.0 * s).round().max(1.0) as u32;
+    (avail, px, px)
+}
+
 /// Rasterizes a HUD/progress `Card` and encodes it as an 8-bit RGB PNG.
 pub fn encode_png(panel: &Card, scale: f32) -> Vec<u8> {
     let pic = raster_panel(panel, scale);
@@ -955,6 +970,8 @@ enum SurfaceFormat {
     Rgba8Unorm,
     Bgra8Unorm,
     Rgb10A2Unorm,
+    /// `R10G10B10A2_UNORM` on an HDR10 chain: BT.2020 PQ at this UI paper white (`f32` bits).
+    Rgb10A2Pq(u32),
     Rgba16Float,
 }
 
@@ -962,9 +979,34 @@ impl SurfaceFormat {
     fn stride_bytes(self) -> usize {
         match self {
             Self::Rgba16Float => 8,
-            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::Rgb10A2Unorm => 4,
+            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::Rgb10A2Unorm | Self::Rgb10A2Pq(_) => 4,
         }
     }
+
+    /// Distinguishes surfaces packed for different HDR placements of the same format.
+    fn encoding_tag(self) -> u32 {
+        match self {
+            Self::Rgb10A2Pq(paper_white_bits) => paper_white_bits,
+            _ => 0,
+        }
+    }
+}
+
+/// The sRGB8 -> PQ packer for `paper_white_bits`, rebuilt only when the calibration changes.
+fn pq_packer(paper_white_bits: u32) -> std::sync::Arc<crate::hdr_color::Srgb8ToPq10> {
+    type Cached = Option<(u32, std::sync::Arc<crate::hdr_color::Srgb8ToPq10>)>;
+    static PACKER: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let mut guard = PACKER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((bits, packer)) = guard.as_ref()
+        && *bits == paper_white_bits
+    {
+        return std::sync::Arc::clone(packer);
+    }
+    let packer = std::sync::Arc::new(crate::hdr_color::Srgb8ToPq10::new(f32::from_bits(
+        paper_white_bits,
+    )));
+    *guard = Some((paper_white_bits, std::sync::Arc::clone(&packer)));
+    packer
 }
 
 fn f32_to_ieee_f16(val: f32) -> u16 {
@@ -1036,6 +1078,14 @@ unsafe fn pack_rgb_surface(pic: &Bitmap, fmt: SurfaceFormat, dst: *mut u8, row_p
                     unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
                 }
             }
+            SurfaceFormat::Rgb10A2Pq(paper_white_bits) => {
+                let packer = pq_packer(paper_white_bits);
+                for (col, &rgb) in src_row.iter().enumerate() {
+                    let packed = packer.pack(rgb);
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
+                }
+            }
             SurfaceFormat::Rgba16Float => {
                 let lut = srgb8_to_linear_f16_table();
                 let alpha_one = f32_to_ieee_f16(1.0);
@@ -1090,7 +1140,7 @@ mod uploader {
     unsafe impl Send for RingBuffer {}
 
     struct AnchorSurface {
-        target_key: (u32, u32, i32),
+        target_key: (u32, u32, i32, u32),
         ring: Vec<RingBuffer>,
         active: Option<(usize, d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         drawn_rev: u64,
@@ -1127,7 +1177,7 @@ mod uploader {
 
     struct HudPackedFrame {
         rev: u64,
-        target_key: (u32, u32, i32),
+        target_key: (u32, u32, i32, u32),
         pic_w: u32,
         pic_h: u32,
         row_pitch: u64,
@@ -1191,7 +1241,12 @@ mod uploader {
             unsafe { pack_rgb_surface(&pic, job.surf_fmt, scratch.as_mut_ptr(), pitch as usize) };
             let packed = HudPackedFrame {
                 rev: job.rev,
-                target_key: (job.width, job.height, job.dxgi_fmt.0),
+                target_key: (
+                    job.width,
+                    job.height,
+                    job.dxgi_fmt.0,
+                    job.surf_fmt.encoding_tag(),
+                ),
                 pic_w: pic.width,
                 pic_h: pic.height,
                 row_pitch: pitch,
@@ -1251,6 +1306,9 @@ mod uploader {
         match fmt {
             dxgi::DXGI_FORMAT_R8G8B8A8_UNORM => Some(SurfaceFormat::Rgba8Unorm),
             dxgi::DXGI_FORMAT_B8G8R8A8_UNORM => Some(SurfaceFormat::Bgra8Unorm),
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM if crate::planes::back_buffer_is_pq() => Some(
+                SurfaceFormat::Rgb10A2Pq(crate::hdr::paper_white().to_bits()),
+            ),
             dxgi::DXGI_FORMAT_R10G10B10A2_UNORM => Some(SurfaceFormat::Rgb10A2Unorm),
             dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT => Some(SurfaceFormat::Rgba16Float),
             _ => None,
@@ -1361,7 +1419,7 @@ mod uploader {
         let mut guard = SURFACES[anchor as usize]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let target_key = (width, height, dxgi_fmt.0);
+        let target_key = (width, height, dxgi_fmt.0, surf_fmt.encoding_tag());
         if guard.as_ref().is_some_and(|s| s.target_key != target_key) {
             *guard = None;
         }
@@ -1561,5 +1619,39 @@ mod uploader {
         // SAFETY: open command list; back buffer in COPY_DEST state and destination rect bounds-checked.
         unsafe { cmd_list.CopyTextureRegion(&dst_loc, dst_x, dst_y, 0, &src_loc, None) };
         Some(OverlayHold(slot.backing.clone(), Arc::clone(&slot.lease)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_pq_packer_targets_calibrated_paper_white_and_tracks_changes() {
+        let bmp = Bitmap {
+            width: 2,
+            height: 1,
+            texels: vec![[255, 255, 255], [0, 0, 0]],
+        };
+        let mut buf = [0u8; 8];
+        for pw in [100.0f32, 200.0, 400.0] {
+            let fmt = SurfaceFormat::Rgb10A2Pq(pw.to_bits());
+            assert_eq!(fmt.encoding_tag(), pw.to_bits());
+            assert_ne!(
+                fmt.encoding_tag(),
+                SurfaceFormat::Rgb10A2Unorm.encoding_tag()
+            );
+            // SAFETY: `buf` holds 2 * 4 = 8 bytes matching `bmp` and `row_pitch = 8`.
+            unsafe { pack_rgb_surface(&bmp, fmt, buf.as_mut_ptr(), 8) };
+            let white = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let black = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            assert_eq!(white >> 30, 3, "alpha must be opaque");
+            assert_eq!(black >> 30, 3, "alpha must be opaque");
+            for ch in crate::hdr_color::unpack_rgb10(white) {
+                let nits = crate::hdr_color::pq_decode_nits(f32::from(ch) / 1023.0);
+                assert!((nits - pw).abs() <= pw * 0.02, "pw={pw} got {nits}");
+            }
+            assert_eq!(crate::hdr_color::unpack_rgb10(black), [0, 0, 0]);
+        }
     }
 }

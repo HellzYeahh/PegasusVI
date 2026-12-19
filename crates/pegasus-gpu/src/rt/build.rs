@@ -193,6 +193,74 @@ impl Job {
     fn updating(&self) -> bool {
         self.flags & PERFORM_UPDATE != 0
     }
+
+    pub(super) fn scratch_estimate(&self) -> u64 {
+        let raw = if self.updating() {
+            self.sizes.UpdateScratchDataSizeInBytes
+        } else {
+            self.sizes.ScratchDataSizeInBytes
+        };
+        let est = if raw == 0 && !self.host_geometries.is_empty() {
+            256 * 1024
+        } else {
+            raw.max(256)
+        };
+        est.next_multiple_of(256)
+    }
+
+    pub(super) fn decode_bytes_estimate(&self) -> u64 {
+        let packed: u64 = self
+            .packed_streams
+            .iter()
+            .map(|p| decoded_indices(p.triangles))
+            .sum();
+        let quant: u64 = self
+            .quantised_streams
+            .iter()
+            .map(|q| (u64::from(q.vertices) * 12).next_multiple_of(256))
+            .sum();
+        packed.saturating_add(quant)
+    }
+
+    pub(super) fn transform_count(&self) -> usize {
+        self.placed_transforms.len()
+    }
+
+    pub(super) fn clear_title_scratch(&mut self) {
+        self.scratch_slice = None;
+    }
+
+    pub(super) fn instance_copy_span(&self) -> Option<(u64, u64)> {
+        self.instance_copy
+            .as_ref()
+            .filter(|(_, _, len)| *len > 0)
+            .map(|(_, descs, len)| (*descs, descs.saturating_add(*len)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_stub(dest: u64, top_level: bool, flags: u32) -> Self {
+        Self::new(dest, top_level, flags, 1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_scratch(&mut self, host_addr: u64, slice_len: u64, scratch_need: u64) {
+        self.scratch_slice = Some((host_addr, slice_len));
+        self.sizes.ScratchDataSizeInBytes = scratch_need;
+        self.sizes.UpdateScratchDataSizeInBytes = scratch_need;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_title_scratch(&self) -> bool {
+        self.scratch_slice.is_some()
+    }
+}
+
+fn take_to_refresh() -> Vec<(Arc<Shadow>, u64, u64)> {
+    TO_REFRESH.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
+}
+
+fn take_to_refresh_scratch() -> Vec<(Arc<Shadow>, u64, u64)> {
+    TO_REFRESH_SCRATCH.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
 }
 
 thread_local! {
@@ -459,6 +527,40 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         std::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<u8>(), n * BUILD_DESC_BYTES)
     });
     let row_at = |i: usize| batch as u64 + (i * BUILD_DESC_BYTES) as u64;
+    let superbatch_on = crate::perf_flags::opt_fg_rt_superbatch();
+    if superbatch_on && crate::list::has_pending_blas(title_list as crate::object::This) {
+        let mut incoming_has_top = false;
+        let mut incoming_all_top = true;
+        let mut incoming_dests = Vec::with_capacity(n);
+        for (i, row) in rows.iter().enumerate() {
+            let at = row_at(i);
+            let dest = if whole {
+                Some(le64(row, 0))
+            } else {
+                title::<u64>(at)
+            };
+            if let Some(d) = dest.filter(|&d| d != 0) {
+                incoming_dests.push(d);
+            }
+            let kind = if whole {
+                Some(le32(row, 8))
+            } else {
+                title::<u32>(at + 8)
+            };
+            // `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL == 0`.
+            if kind == Some(0) {
+                incoming_has_top = true;
+            } else {
+                incoming_all_top = false;
+            }
+        }
+        super::superbatch::flush_before_built_if_needed(
+            title_list,
+            incoming_has_top,
+            incoming_all_top,
+            &incoming_dests,
+        );
+    }
     // Each description's scratch address (+0x28); a build's slice runs to the next one's.
     let scratches: Vec<u64> = (0..n)
         .map(|i| {
@@ -472,6 +574,8 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
     let policy = super::omm::active_policy();
     let allow_bakes = setup.omm_baker.is_some();
     let mut tasks = Vec::with_capacity(n + 8);
+    let mut title_scratch_spans: Vec<(u64, u64)> = Vec::new();
+    let mut host_scratch_spans: Vec<(u64, u64)> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let at = row_at(i);
         let dest = if whole {
@@ -513,7 +617,9 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         } else {
             None
         };
-        let standing_has_slab = standing_info.as_ref().is_some_and(|&(_, has_slab, _)| has_slab);
+        let standing_has_slab = standing_info
+            .as_ref()
+            .is_some_and(|&(_, has_slab, _)| has_slab);
         if !task.top && (policy.omm_enabled || policy.force_opaque_enabled) && allow_bakes {
             let standing_omm = standing_info.as_ref().and_then(|(_, _, o)| o.clone());
 
@@ -674,6 +780,15 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
                 continue;
             };
+            if superbatch_on || crate::perf_flags::opt_async_rt() {
+                let est = task.scratch_estimate();
+                let title_lo = scratches[i];
+                title_scratch_spans.push((title_lo, title_lo.saturating_add(est)));
+                if superbatch_on {
+                    let host_lo = scratch.0;
+                    host_scratch_spans.push((host_lo, host_lo.saturating_add(est)));
+                }
+            }
             task.host_block = Some(block);
             task.mapping = mapping.map(|m| (m, need));
             task.scratch_slice = Some(scratch);
@@ -683,6 +798,15 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
                     let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
                         continue;
                     };
+                    if superbatch_on || crate::perf_flags::opt_async_rt() {
+                        let est = task.scratch_estimate();
+                        let title_lo = scratches[i];
+                        title_scratch_spans.push((title_lo, title_lo.saturating_add(est)));
+                        if superbatch_on {
+                            let host_lo = scratch.0;
+                            host_scratch_spans.push((host_lo, host_lo.saturating_add(est)));
+                        }
+                    }
                     task.host_block = Some(block);
                     task.mapping = mapping.map(|m| (m, need));
                     task.scratch_slice = Some(scratch);
@@ -710,9 +834,191 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         }
         tasks.push(task);
     }
-    // Fold up to 4 deferred static `0x14` OMM upgrades / reverts into this batch cleanly.
-    tasks.extend(take_deferred_omm_jobs(setup));
-    record(title_list, tasks, false);
+    let refreshes = take_to_refresh();
+    let scratch_refreshes = take_to_refresh_scratch();
+    if superbatch_on {
+        if tasks.is_empty() {
+            if !crate::list::has_pending_blas(title_list as crate::object::This) {
+                let deferred = take_deferred_omm_jobs(setup);
+                if !deferred.is_empty() {
+                    record_batch(
+                        title_list,
+                        deferred,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                        0,
+                    );
+                }
+            }
+            return;
+        }
+        if tasks.iter().all(|t| !t.top) {
+            let max_scratch = setup
+                .omm_scratch_ring
+                .as_ref()
+                .map_or(super::superbatch::FALLBACK_MAX_BATCH_SCRATCH_BYTES, |r| {
+                    r.max_single_alloc
+                });
+            match super::superbatch::try_queue_bottom_call(
+                title_list,
+                tasks,
+                refreshes,
+                scratch_refreshes,
+                title_scratch_spans.clone(),
+                host_scratch_spans,
+                max_scratch,
+            ) {
+                Ok(()) => return,
+                Err((tasks, refreshes, scratch_refreshes)) => {
+                    record_with_deferred_omm(
+                        setup,
+                        title_list,
+                        tasks,
+                        refreshes,
+                        scratch_refreshes,
+                        title_scratch_spans,
+                        0,
+                    );
+                    return;
+                }
+            }
+        }
+        if tasks.iter().all(|t| t.top) {
+            let max_scratch = setup
+                .omm_scratch_ring
+                .as_ref()
+                .map_or(super::superbatch::FALLBACK_MAX_BATCH_SCRATCH_BYTES, |r| {
+                    r.max_single_alloc
+                });
+            match super::superbatch::try_queue_top_call(
+                title_list,
+                tasks,
+                refreshes,
+                scratch_refreshes,
+                title_scratch_spans.clone(),
+                host_scratch_spans,
+                max_scratch,
+            ) {
+                Ok(()) => return,
+                Err((tasks, refreshes, scratch_refreshes)) => {
+                    record_with_deferred_omm(
+                        setup,
+                        title_list,
+                        tasks,
+                        refreshes,
+                        scratch_refreshes,
+                        title_scratch_spans,
+                        0,
+                    );
+                    return;
+                }
+            }
+        }
+        // Mixed BLAS+TLAS call: flush any pending wave first so ordering is strictly preserved.
+        super::superbatch::flush_pending_blas(
+            title_list,
+            super::superbatch::SuperBatchFlushReason::Tlas,
+        );
+        record_with_deferred_omm(
+            setup,
+            title_list,
+            tasks,
+            refreshes,
+            scratch_refreshes,
+            title_scratch_spans,
+            0,
+        );
+        return;
+    }
+    record_with_deferred_omm(
+        setup,
+        title_list,
+        tasks,
+        refreshes,
+        scratch_refreshes,
+        title_scratch_spans,
+        0,
+    );
+}
+
+/// Records a `built()` batch plus up to 4 deferred static `0x14` OMM upgrades/reverts without
+/// risking a duplicate `target_name` inside the same parallel wave or poisoning hardware async
+/// compute offload of a fused super-batch / TLAS wave with direct-only OMM bake dispatches.
+#[allow(clippy::too_many_arguments)]
+fn record_with_deferred_omm(
+    setup: &Setup,
+    title_list: usize,
+    mut tasks: Vec<Job>,
+    refreshes: Vec<(Arc<Shadow>, u64, u64)>,
+    scratch_refreshes: Vec<(Arc<Shadow>, u64, u64)>,
+    title_scratch_spans: Vec<(u64, u64)>,
+    absorbed_barriers: u32,
+) {
+    let deferred = take_deferred_omm_jobs(setup);
+    let async_on = crate::perf_flags::opt_async_rt()
+        && !crate::pix::capturing()
+        && crate::pegasus_async::available();
+    let mut deferred_inline_omm = Vec::new();
+    let mut followup = Vec::new();
+    for job in deferred {
+        if async_on && !job.omm_bake_reqs.is_empty() {
+            // Keep direct-only OMM GPU bakes on their own inline batch BEFORE splitting to
+            // async compute so a 1-4 BLAS static upgrade never forces a 320-BLAS super-batch
+            // or TLAS wave inline onto `MAIN`.
+            deferred_inline_omm.push(job);
+        } else if tasks.iter().any(|t| t.target_name == job.target_name) {
+            followup.push(job);
+        } else {
+            tasks.push(job);
+        }
+    }
+    if !deferred_inline_omm.is_empty() {
+        record_batch(
+            title_list,
+            deferred_inline_omm,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            0,
+        );
+    }
+    record_batch(
+        title_list,
+        tasks,
+        refreshes,
+        scratch_refreshes,
+        title_scratch_spans,
+        false,
+        absorbed_barriers,
+    );
+    if !followup.is_empty() {
+        record_batch(
+            title_list,
+            followup,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            0,
+        );
+    }
+}
+
+/// Flushes a finalized [`super::superbatch::PendingBlasBatch`] onto `title_list`.
+pub(super) fn flush_batch_jobs(title_list: usize, batch: super::superbatch::PendingBlasBatch) {
+    let Some(setup) = made() else { return };
+    record_with_deferred_omm(
+        setup,
+        title_list,
+        batch.tasks,
+        batch.refreshes,
+        batch.scratch_refreshes,
+        batch.title_scratch_spans,
+        batch.absorbed_scratch_barriers,
+    );
 }
 
 /// The slice of the title's scratch buffer given to the build at `dest`: address `at` there
@@ -766,6 +1072,12 @@ fn title_scratch(name: u64, scratch_at: u64, call_scratches: &[u64]) -> Option<(
 /// compare their leaves' opaque bits with the geometries').
 pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, headers: *const u64) {
     let Some(setup) = ready() else { return };
+    if crate::list::has_pending_blas(title_list as crate::object::This) {
+        super::superbatch::flush_pending_blas(
+            title_list,
+            super::superbatch::SuperBatchFlushReason::RtOther,
+        );
+    }
     Counted::RehydrateCalls.note();
     // (entry, description address, destination)
     let entries: Vec<(u64, u64, u64)> = (0..u64::from(entries_n.min(MOST_PER_CALL)))
@@ -984,6 +1296,12 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
     const COMPACTING: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     const CLONE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32;
     let Some(setup) = ready() else { return };
+    if crate::list::has_pending_blas(title_list as crate::object::This) {
+        super::superbatch::flush_pending_blas(
+            title_list,
+            super::superbatch::SuperBatchFlushReason::RtOther,
+        );
+    }
     Counted::CopyCalls.note();
     if !matches!(copy_mode, COMPACTING | CLONE) {
         Counted::CopyOtherMode.note();
@@ -1710,27 +2028,126 @@ fn can_offload_batch(tasks: &[Job]) -> bool {
 
 /// Records `tasks` on the host list of the title's list `list` (or offloads
 /// onto `hl.async_rt`'s hardware compute list when eligible).
-fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
-    let refreshes = TO_REFRESH.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
-    let scratch_refreshes =
-        TO_REFRESH_SCRATCH.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+fn record(list: usize, tasks: Vec<Job>, rehydrate: bool) {
+    let refreshes = take_to_refresh();
+    let scratch_refreshes = take_to_refresh_scratch();
+    record_batch(
+        list,
+        tasks,
+        refreshes,
+        scratch_refreshes,
+        Vec::new(),
+        rehydrate,
+        0,
+    );
+}
+
+/// Partitions a bottom-level BLAS batch when it mixes direct-only inline jobs (such as GPU OMM
+/// bakes) with async-eligible BLAS jobs, returning `Ok((inline_jobs, async_jobs))` or `Err(items)`
+/// when the batch is homogeneous or contains a top-level structure.
+fn partition_async_eligible<T>(
+    items: Vec<T>,
+    is_top: impl Fn(&T) -> bool,
+    needs_inline: impl Fn(&T) -> bool,
+) -> Result<(Vec<T>, Vec<T>), Vec<T>> {
+    if items.iter().any(&is_top)
+        || !items.iter().any(&needs_inline)
+        || !items.iter().any(|t| !needs_inline(t))
+    {
+        return Err(items);
+    }
+    Ok(items.into_iter().partition(needs_inline))
+}
+
+fn split_inline_omm_bakes_for_async(tasks: Vec<Job>) -> Result<(Vec<Job>, Vec<Job>), Vec<Job>> {
+    partition_async_eligible(tasks, |t| t.top, |t| !t.omm_bake_reqs.is_empty())
+}
+
+/// Plans compact 16-byte-aligned exact active instance descriptor slices `(res_raw, src_off, len)`
+/// for one async-RT TLAS snapshot, deduplicating identical `(res_raw, src_off, len)` slices so we
+/// copy only the exact active instance descriptors (~250 KB) instead of amplifying into multi-MB
+/// whole-buffer copies across distinct per-TLAS `Shadow` buffers.
+///
+/// Returns `(unique_copies: Vec<(res_raw, src_off, len, dst_off)>, task_dst_offsets, total_bytes)`.
+fn plan_exact_inst_slices(
+    slices: &[(usize, u64, u64)],
+) -> (Vec<(usize, u64, u64, u64)>, Vec<u64>, u64) {
+    let mut unique: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(slices.len());
+    let mut task_offsets: Vec<u64> = Vec::with_capacity(slices.len());
+    let mut cursor = 0u64;
+    for &(res_raw, src_off, len) in slices {
+        if let Some(&(_, _, _, existing_dst)) = unique
+            .iter()
+            .find(|&&(r, o, l, _)| r == res_raw && o == src_off && l == len)
+        {
+            task_offsets.push(existing_dst);
+        } else {
+            let dst_off = cursor;
+            unique.push((res_raw, src_off, len, dst_off));
+            task_offsets.push(dst_off);
+            cursor = cursor.saturating_add(len.next_multiple_of(16));
+        }
+    }
+    (unique, task_offsets, cursor)
+}
+
+fn record_batch(
+    list: usize,
+    mut tasks: Vec<Job>,
+    refreshes: Vec<(Arc<Shadow>, u64, u64)>,
+    scratch_refreshes: Vec<(Arc<Shadow>, u64, u64)>,
+    title_scratch_spans: Vec<(u64, u64)>,
+    rehydrate: bool,
+    absorbed_barriers: u32,
+) {
     if tasks.is_empty() {
         return;
     }
     let Some(setup) = made() else { return };
+    if crate::perf_flags::opt_async_rt()
+        && !crate::pix::capturing()
+        && crate::pegasus_async::available()
+    {
+        match split_inline_omm_bakes_for_async(tasks) {
+            Ok((inline_omm, async_rest)) => {
+                if can_offload_batch(&async_rest) {
+                    record_batch(
+                        list,
+                        inline_omm,
+                        refreshes.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        rehydrate,
+                        absorbed_barriers,
+                    );
+                    record_batch(
+                        list,
+                        async_rest,
+                        refreshes,
+                        scratch_refreshes,
+                        title_scratch_spans,
+                        rehydrate,
+                        absorbed_barriers,
+                    );
+                    return;
+                }
+                let mut restored = inline_omm;
+                restored.extend(async_rest);
+                tasks = restored;
+            }
+            Err(orig) => tasks = orig,
+        }
+    }
     let want_async = can_offload_batch(&tasks);
 
-    // Snapshot top-level instance descriptor inputs into a private fence-gated
-    // pooled buffer on `MAIN` before splitting to async compute. The title
-    // immediately writes its 2 MiB instance buffer via a UAV after the TLAS
-    // build; snapshotting breaks that WAR hazard so the ~30 following graphics
-    // lists overlap with the BLAS + TLAS builds. For card-owned (`only_held`)
-    // instance buffers <= 4 MiB, we snapshot the whole buffer once and cache it
-    // on the open async-RT list so consecutive batched TLAS calls (`16+16+6`)
-    // share a single ~1 us GPU copy and a single split/launch.
-    const WHOLE_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    // Snapshot top-level instance descriptor inputs into a compact private fence-gated
+    // pooled buffer on `MAIN` before splitting to async compute. Each TLAS owns its own
+    // `Shadow` buffer (512 KiB - 2 MiB capacity) while active descriptors are only 64 B - ~200 KiB;
+    // packing only the exact active `(res, src_off, len)` slices cuts copy volume from 10.9-22.2 MiB
+    // down to ~250 KiB (~44-88x reduction) and pairs with TLAS super-batching to emit ONE snapshot
+    // and ONE split across all consecutive TLAS waves (`16 + 16 + 6`).
     let mut inst_snapshot: Option<crate::pegasus_async::ScratchBuf> = None;
-    let mut new_whole_snaps: Vec<(usize, u64, u64, u64)> = Vec::new();
+    let mut new_slice_snaps: Vec<(usize, u64, u64, u64)> = Vec::new();
     if want_async && tasks.iter().any(|t| t.instance_copy.is_some()) {
         // Fast path: reuse snapshots already cached on the open async-RT list
         // when no intervening direct GPU work has run on this `HostList`.
@@ -1744,29 +2161,27 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                     if let Some(addr) = hl.async_rt.lookup_inst_snapshot(res_raw, *descs, *len) {
                         task.instance_source = Some((addr, (addr & 15) as u32));
                         task.instance_copy = None;
+                        crate::pegasus_async::note_inst_snap_hit();
                     }
                 }
             }
         });
 
-        // Snapshot any remaining uncached instance sources once on `MAIN`.
+        // Snapshot any remaining uncached active instance slices once on `MAIN`.
         if tasks.iter().any(|t| t.instance_copy.is_some()) {
-            let mut whole_copies: Vec<(usize, Arc<Shadow>, u64, u64)> = Vec::new();
-            let mut total_snap = 0u64;
-            for task in &tasks {
-                if let Some((copy, _, len)) = &task.instance_copy {
-                    let (start, full_len) = copy.bounds();
-                    if copy.only_held() && full_len > 0 && full_len <= WHOLE_SNAPSHOT_MAX_BYTES {
+            let mut slice_reqs: Vec<(usize, u64, u64)> = Vec::new();
+            let mut slice_tasks: Vec<usize> = Vec::new();
+            for (idx, task) in tasks.iter().enumerate() {
+                if let Some((copy, descs, len)) = &task.instance_copy {
+                    if *len > 0 {
                         let res_raw = copy.buffer.as_raw() as usize;
-                        if !whole_copies.iter().any(|(r, ..)| *r == res_raw) {
-                            whole_copies.push((res_raw, Arc::clone(copy), start, full_len));
-                            total_snap += full_len.next_multiple_of(16);
-                        }
-                    } else {
-                        total_snap += len.next_multiple_of(16);
+                        let src_off = copy.offset(*descs);
+                        slice_reqs.push((res_raw, src_off, *len));
+                        slice_tasks.push(idx);
                     }
                 }
             }
+            let (unique_copies, task_dst_offsets, total_snap) = plan_exact_inst_slices(&slice_reqs);
             if total_snap > 0 {
                 crate::list::with_recording(list as crate::object::This, |hl, _| {
                     if hl.is_compute() {
@@ -1777,15 +2192,25 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                     };
                     let mut snap_sources: Vec<ID3D12Resource> = Vec::new();
                     let mut snap_aliased = false;
-                    for task in &tasks {
-                        if let Some((copy, descs, len)) = &task.instance_copy {
-                            copy.refresh(hl, *descs, *len, Ask::sized(Asker::RtRange, *len));
+                    // Resolve one representative `(Shadow, descs)` per unique `(res_raw, src_off, len)`.
+                    let mut copy_ops: Vec<(Arc<Shadow>, u64, u64, u64, u64)> =
+                        Vec::with_capacity(unique_copies.len());
+                    for &(res_raw, src_off, len, dst_off) in &unique_copies {
+                        if let Some((copy, descs)) = slice_tasks.iter().find_map(|&idx| {
+                            let (c, d, l) = tasks[idx].instance_copy.as_ref()?;
+                            (c.buffer.as_raw() as usize == res_raw
+                                && c.offset(*d) == src_off
+                                && *l == len)
+                                .then(|| (Arc::clone(c), *d))
+                        }) {
+                            copy.refresh(hl, descs, len, Ask::sized(Asker::RtRange, len));
                             hl.keep(&copy.buffer);
                             snap_aliased |= copy.may_alias();
                             let raw = copy.buffer.as_raw();
                             if snap_sources.iter().all(|r| r.as_raw() != raw) {
                                 snap_sources.push(copy.buffer.clone());
                             }
+                            copy_ops.push((copy, descs, src_off, len, dst_off));
                         }
                     }
                     let snap_refs: Vec<&ID3D12Resource> = snap_sources.iter().collect();
@@ -1799,64 +2224,41 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                         crate::barriers::copy_buffers_before(hl, &before_refs);
                     }
                     hl.keep(&snap.resource);
-                    let mut cursor = 0u64;
                     let raw_cmd = hl.d3d_list();
-                    for (res_raw, copy, start, full_len) in &whole_copies {
+                    for (copy, descs, src_off, len, dst_off) in &copy_ops {
                         // SAFETY: open direct list; `snap` and `copy.buffer` are held by `hl`,
-                        // and `full_len` is the copy's exact byte length.
+                        // and `copy.left(descs) >= len` was verified in `job_from`.
                         unsafe {
                             raw_cmd.CopyBufferRegion(
                                 &snap.resource,
-                                cursor,
+                                *dst_off,
                                 &copy.buffer,
-                                0,
-                                *full_len,
+                                *src_off,
+                                *len,
                             );
                         }
-                        new_whole_snaps.push((*res_raw, *start, snap.gpu + cursor, *full_len));
-                        cursor += full_len.next_multiple_of(16);
+                        new_slice_snaps.push((
+                            copy.buffer.as_raw() as usize,
+                            *descs,
+                            snap.gpu + *dst_off,
+                            *len,
+                        ));
                     }
-                    for task in &mut tasks {
-                        if let Some((copy, descs, len)) = task.instance_copy.take() {
-                            let res_raw = copy.buffer.as_raw() as usize;
-                            if let Some(&(_, start, base_gpu, _)) =
-                                new_whole_snaps.iter().find(|(r, ..)| *r == res_raw)
-                            {
-                                let addr = base_gpu + (descs - start);
-                                task.instance_source = Some((addr, (addr & 15) as u32));
-                            } else {
-                                let src_off = copy.offset(descs);
-                                // SAFETY: open direct list; `snap` and `copy.buffer` are held by `hl`,
-                                // and `copy.left(descs) >= len` was verified in `job_from`.
-                                unsafe {
-                                    raw_cmd.CopyBufferRegion(
-                                        &snap.resource,
-                                        cursor,
-                                        &copy.buffer,
-                                        src_off,
-                                        len,
-                                    );
-                                }
-                                task.instance_source = Some((snap.gpu + cursor, 0));
-                                cursor += len.next_multiple_of(16);
-                            }
-                        }
+                    for (&task_idx, &dst_off) in slice_tasks.iter().zip(&task_dst_offsets) {
+                        tasks[task_idx].instance_copy = None;
+                        tasks[task_idx].instance_source = Some((snap.gpu + dst_off, 0));
                     }
-                    // Return `snap` explicitly to `COMMON` before `hl` closes so `COMPUTE`
-                    // promotes it cleanly from `COMMON` on every GPU/driver.
-                    // SAFETY: `snap.resource` was implicitly promoted `COMMON -> COPY_DEST` above.
-                    unsafe {
-                        raw_cmd.ResourceBarrier(&[transition(
-                            &snap.resource,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_COMMON,
-                        )]);
-                    }
+                    // Pure Enhanced Barrier post-copy sync: transitions `snap.resource`
+                    // `COPY_DEST -> COMMON` (and `snap_refs` `COPY_SOURCE -> COMMON`) without
+                    // mixing Legacy `ResourceBarrier` + Enhanced `Barrier` on the same resource,
+                    // keeping `D3D12_DEBUG=1` clean while leaving `snap.resource` in `COMMON` for
+                    // cross-queue `COMPUTE` promotion on NVIDIA, AMD RDNA, and Intel Arc.
                     if snap_aliased {
                         crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
                     } else {
                         crate::barriers::copy_buffers_after(hl, &[&snap.resource], &snap_refs);
                     }
+                    crate::pegasus_async::note_inst_snap_copy(total_snap);
                     inst_snapshot = Some(snap);
                 });
             }
@@ -1882,13 +2284,15 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
             }
         }
         if want_async && !hl.is_compute() && hl.is_direct_gpu_empty() {
-            // Force private fence-gated pooled UAV scratch on async compute so we never race
-            // with `MAIN` over the title's transient `gbuf_new_rw_transient` buffer.
-            let mut async_tasks = std::mem::take(&mut tasks);
-            for task in &mut async_tasks {
-                task.scratch_slice = None;
-            }
+            let offloaded_targets: Vec<u64> = tasks.iter().map(|t| t.target_name).collect();
             let outcome = hl.async_rt.with_open(|cmd, l4, zones, scratches| {
+                // Only commit to private compute scratch once the list is open.
+                // Allocation/reset failure must leave jobs, title scratch and
+                // any new snapshot intact for the inline path below.
+                let mut async_tasks = std::mem::take(&mut tasks);
+                for task in &mut async_tasks {
+                    task.scratch_slice = None;
+                }
                 if let Some(snap) = inst_snapshot.take() {
                     scratches.push(snap);
                 }
@@ -1900,13 +2304,15 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                     Some(zones),
                     async_tasks,
                     rehydrate,
+                    false,
                     Some(scratches),
+                    absorbed_barriers,
                 )
             });
             if let Some((_, _, dxr_builds)) = outcome {
-                for &(res_raw, start, base_gpu, full_len) in &new_whole_snaps {
+                for &(res_raw, start, base_gpu, slice_len) in &new_slice_snaps {
                     hl.async_rt
-                        .add_inst_snapshot(res_raw, start, base_gpu, full_len);
+                        .add_inst_snapshot(res_raw, start, base_gpu, slice_len);
                 }
                 hl.async_rt.add_read_ranges(
                     refreshes
@@ -1920,6 +2326,8 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
                         })
                         .chain(extra_read_ranges),
                 );
+                hl.async_rt
+                    .record_offloaded_meta(&title_scratch_spans, &offloaded_targets);
                 hl.async_rt.note_call(dxr_builds);
                 return;
             }
@@ -1941,8 +2349,20 @@ fn record(list: usize, mut tasks: Vec<Job>, rehydrate: bool) {
         let Ok(l4) = raw_cmd.cast::<ID3D12GraphicsCommandList4>() else {
             return;
         };
-        let (ran_pass, ran_omm_heaps, _) =
-            record_jobs_on(setup, hl, raw_cmd, &l4, None, tasks, rehydrate, None);
+        let fold_instance_wait = crate::perf_flags::opt_rt_barriers()
+            && can_fold_instance_wait(&tasks, &scratch_refreshes);
+        let (ran_pass, ran_omm_heaps, _) = record_jobs_on(
+            setup,
+            hl,
+            raw_cmd,
+            &l4,
+            None,
+            tasks,
+            rehydrate,
+            fold_instance_wait,
+            None,
+            absorbed_barriers,
+        );
         if ran_omm_heaps {
             // The OMM bake pass bound a host descriptor heap, unsetting both root signatures.
             state.compute_heaps_taken();
@@ -2073,6 +2493,96 @@ fn decode_inputs(
 /// what it keeps of the bottom levels.
 type InstanceTable = (u64, Arc<BottomKeep>, Arc<Vec<Arc<Slice>>>);
 
+/// The instance pass reads a title buffer. Never move the build wait across that
+/// read if scratch can overwrite it, even via a different placed resource.
+fn independent_buffers(a: &Resource, a_alias: bool, b: &Resource, b_alias: bool) -> bool {
+    a.as_raw() != b.as_raw() && !(a_alias && b_alias)
+}
+
+/// Cover the title's 16 + 16 + 6 TLAS calls (see `record`). Bound both
+/// dimensions to 16, so the proof visits at most 256 job/range pairs.
+/// Larger batches retain the ordinary wait without scanning any pairs.
+const INSTANCE_WAIT_LIMIT: usize = 16;
+
+/// Only inline, pure TLAS calls with title scratch. Each title_scratch slice has
+/// its owning Shadow in scratch_refreshes. Check *every* source against the
+/// entire batch, including scratch assigned to another TLAS. Reject snapshots,
+/// missing provenance and private scratch (which can fail allocation later).
+fn can_fold_instance_wait(tasks: &[Job], scratch_refreshes: &[(Arc<Shadow>, u64, u64)]) -> bool {
+    if tasks.is_empty()
+        || tasks.len() > INSTANCE_WAIT_LIMIT
+        || scratch_refreshes.len() > INSTANCE_WAIT_LIMIT
+        || scratch_refreshes.len() < tasks.len()
+    {
+        return false;
+    }
+    tasks.iter().all(|task| {
+        let (true, Some(slice)) = (task.top, task.scratch_slice) else {
+            return false;
+        };
+        let source = match (&task.instance_copy, task.instance_source) {
+            (Some((copy, at, _)), Some((gpu, _))) if copy.gpu(*at) == gpu => Some(copy),
+            (None, None) if task.count == 0 => None,
+            _ => return false,
+        };
+        let mut found = false;
+        for (scratch, at, len) in scratch_refreshes {
+            found |= slice == (scratch.gpu(*at), *len);
+            if let Some(input) = source
+                && !independent_buffers(
+                    &input.buffer,
+                    input.may_alias(),
+                    &scratch.buffer,
+                    scratch.may_alias(),
+                )
+            {
+                return false;
+            }
+        }
+        found
+    })
+}
+
+/// Local to one command list and one Batched2X call. The first actual dispatch
+/// can use the build's global UAV barrier in place of its pool-only barrier.
+/// A repeated slice still needs a new pool barrier after the prior dispatch.
+struct InstanceWaits {
+    merged: bool,
+    fold: bool,
+    written: Vec<(u64, u64)>,
+}
+
+impl InstanceWaits {
+    fn before_write(
+        &mut self,
+        pool: &Resource,
+        slice: (u64, u64),
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
+        let first = self.written.is_empty();
+        let wait = if first && self.merged && self.fold {
+            Some(uav_barrier())
+        } else if first
+            || !self.merged
+            || self
+                .written
+                .iter()
+                .any(|&(lo, hi)| lo < slice.1 && slice.0 < hi)
+        {
+            self.written.clear();
+            Some(uav_barrier_for(pool))
+        } else {
+            None
+        };
+        self.written.push(slice);
+        wait
+    }
+
+    fn needs_build_wait(&self) -> bool {
+        // No upload, allocation or actual dispatch means no earlier global wait.
+        !self.merged || !self.fold || self.written.is_empty()
+    }
+}
+
 /// Gives every top level its instance array and records the instance pass for those with
 /// instances, all writing into one buffer for the call (each top level's rewritten instances
 /// on 256 bytes). Returns, by task index, what each top level's build reads, and the buffer when
@@ -2082,6 +2592,7 @@ fn write_instances(
     hl: &HostList,
     cmd: &ID3D12GraphicsCommandList,
     tasks: &mut [Job],
+    waits: &mut InstanceWaits,
 ) -> (Vec<(usize, InstanceTable)>, Option<ID3D12Resource>) {
     let mut tables = Vec::new();
     let rewritten_bytes = |count: u32| (u64::from(count) * 64).max(256).next_multiple_of(256);
@@ -2110,7 +2621,6 @@ fn write_instances(
     };
     // SAFETY: a live buffer.
     let batch_base = unsafe { batch.GetGPUVirtualAddress() };
-    let barriers_merged = crate::perf_flags::opt_rt_barriers();
     let pool = &setup.copies.pool;
     let misses = setup.counts.gpu + u64::from(sites::RT_COUNTS) * 4;
     let use_hash =
@@ -2119,8 +2629,6 @@ fn write_instances(
     // `(pairs_or_hash_gpu, offsets_gpu, count_or_mask, entry_count, keep, copies)`.
     #[allow(clippy::type_complexity)]
     let mut bottoms: Option<(u64, u64, u32, u32, Arc<BottomKeep>, Arc<Vec<Arc<Slice>>>)> = None;
-    let mut pool_barrier_done = false;
-    let mut written_since_barrier: Vec<(u64, u64)> = Vec::new();
     let mut cursor = 0u64;
     let mut wrote_any = false;
     for (index, task) in tasks.iter_mut().enumerate() {
@@ -2221,13 +2729,6 @@ fn write_instances(
             [task.count, param1, bias, 0]
         };
         let slice = (array.at, array.at + array.len);
-        // The array may be rewritten in place after a dispatch on this list read it. With merged
-        // barriers the pool barrier is issued once before the first pass and again only when a
-        // later array overlaps one already to_read in this call.
-        let overlaps = written_since_barrier
-            .iter()
-            .any(|&(start, end)| start < slice.1 && slice.0 < end);
-        let pool_barrier = !barriers_merged || !pool_barrier_done || overlaps;
         // SAFETY: an open list; every address is of a live buffer the list holds.
         unsafe {
             cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
@@ -2244,12 +2745,9 @@ fn write_instances(
                 cmd.SetComputeRootUnorderedAccessView(5, misses);
                 cmd.SetComputeRootUnorderedAccessView(6, pool.gpu + array.at);
             }
-            if pool_barrier {
-                cmd.ResourceBarrier(&[uav_barrier_for(&pool.resource)]);
-                pool_barrier_done = true;
-                written_since_barrier.clear();
+            if let Some(wait) = waits.before_write(&pool.resource, slice) {
+                cmd.ResourceBarrier(&[wait]);
             }
-            written_since_barrier.push(slice);
             cmd.Dispatch(task.count.div_ceil(64), 1, 1);
         }
         hl.keep(&setup.counts.resource);
@@ -2387,7 +2885,9 @@ fn record_jobs_on(
     async_zones: Option<&crate::cardzones::ListZones>,
     mut tasks: Vec<Job>,
     rehydrate: bool,
+    fold_instance_wait: bool,
     async_scratches: Option<&mut Vec<crate::pegasus_async::ScratchBuf>>,
+    absorbed_barriers: u32,
 ) -> (bool, bool, u32) {
     let _zone = pegasus_tracy::zone!("ray tracing: record host builds");
     let mut ran_pass = drain_deferred_compactions(hl, l4);
@@ -2415,6 +2915,19 @@ fn record_jobs_on(
     }));
     // Buffers our passes wrote, moved to shader reads before the builds.
     let mut to_read: Vec<ID3D12Resource> = Vec::new();
+    let has_decode_work = tasks
+        .iter()
+        .any(|t| !t.packed_streams.is_empty() || !t.quantised_streams.is_empty());
+    let has_pre_build_compute = has_decode_work
+        || (async_zones.is_none()
+            && setup.omm_baker.is_some()
+            && tasks.iter().any(|t| !t.omm_bake_reqs.is_empty()));
+    if absorbed_barriers > 0 && has_pre_build_compute {
+        // Ensure any absorbed scratch UAV barrier still orders prior GPU UAV writes ahead of
+        // `decode_inputs` and DXR 1.2 OMM GPU baking when a fused super-batch runs compute passes.
+        // SAFETY: an open command list.
+        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+    }
     let decoded_buf = match decode_inputs(setup, cmd, &mut tasks) {
         Ok(Some(decoded)) => {
             ran_pass = true;
@@ -2505,13 +3018,18 @@ fn record_jobs_on(
         }
     }
 
-    let (tables, instances_buffer) = write_instances(setup, hl, cmd, &mut tasks);
+    let barriers_merged = crate::perf_flags::opt_rt_barriers();
+    let mut waits = InstanceWaits {
+        merged: barriers_merged,
+        fold: fold_instance_wait,
+        written: Vec::new(),
+    };
+    let (tables, instances_buffer) = write_instances(setup, hl, cmd, &mut tasks, &mut waits);
     ran_pass |= instances_buffer.is_some();
     to_read.extend(instances_buffer);
     for w in &to_read {
         hl.keep(w);
     }
-    let barriers_merged = crate::perf_flags::opt_rt_barriers();
 
     // A qword of the call's post-build buffer for every structure built with ALLOW_COMPACTION
     // (a qword taken by a structure dropped below stays unused). With merged barriers, in-place
@@ -2943,6 +3461,9 @@ fn record_jobs_on(
                 omm: omm_bundle,
             };
             put(records, task.target_name, record);
+            if task.top && task.count >= 256 && pegasus_framegraph::has_hooks() {
+                crate::omnissiah_rt_plugins::note_tlas(address);
+            }
             if should_compact {
                 compact_queue.push(task.target_name);
             }
@@ -3026,10 +3547,11 @@ fn record_jobs_on(
                         return (ran_pass, ran_omm_heaps, 0);
                     }
                 }
-            } else if let Some((base, res)) = setup
-                .omm_scratch_ring
-                .as_ref()
-                .and_then(|ring| ring.alloc(bytes).map(|base| (base, ring.resource.clone())))
+            } else if !hl.is_compute()
+                && let Some((base, res)) = setup
+                    .omm_scratch_ring
+                    .as_ref()
+                    .and_then(|ring| ring.alloc(bytes).map(|base| (base, ring.resource.clone())))
             {
                 (base, Some(res))
             } else {
@@ -3057,11 +3579,15 @@ fn record_jobs_on(
             }
         }
     };
-    // One barrier before the builds: global UAV barrier orders all earlier shader/OMM/slab/scratch
-    // writes (both on inline `MAIN` and on the isolated async compute RT list), followed by
-    // staging UAV->SRV transitions and post-build buffer transition.
+    // Pure TLAS can already have ordered prior AS, scratch and pool accesses
+    // at the first instance dispatch. Its only output consumed by the builds
+    // is the private descriptor buffer, still transitioned UAV -> SRV here.
+    // Counts and position arrays are not DXR inputs and remain covered by the
+    // unconditional post-build global barrier. All other paths wait here.
     let mut before = Vec::with_capacity(to_read.len() + 2);
-    before.push(uav_barrier());
+    if waits.needs_build_wait() {
+        before.push(uav_barrier());
+    }
     before.extend(to_read.iter().map(|w| {
         transition(
             w,
@@ -3510,7 +4036,112 @@ mod cursor_tests {
             resolve_build_need(false, Some(284_672), 382_336),
             (382_336, "a build")
         );
-        assert_eq!(resolve_build_need(false, None, 382_336), (382_336, "a build"));
+        assert_eq!(
+            resolve_build_need(false, None, 382_336),
+            (382_336, "a build")
+        );
+    }
+
+    #[test]
+    fn instance_wait_requires_independent_title_scratch_for_every_tlas() {
+        use super::{Job, Shadow, can_fold_instance_wait, independent_buffers};
+        use crate::host::fake_resource::stand_in;
+        use std::sync::Arc;
+
+        let input = Arc::new(Shadow::pieces(stand_in(0x10000), 0x10000, 256));
+        let scratch = Arc::new(Shadow::pieces(stand_in(0x20000), 0x20000, 512));
+        let ranges = [
+            (Arc::clone(&scratch), 0x20000, 256),
+            (Arc::clone(&scratch), 0x20100, 256),
+        ];
+        let mut jobs = [Job::new(1, true, 0, 1), Job::new(2, true, 0, 1)];
+        for (job, (_, at, len)) in jobs.iter_mut().zip(&ranges) {
+            job.scratch_slice = Some((*at, *len));
+            job.instance_source = Some((0x10000, 0));
+            job.instance_copy = Some((Arc::clone(&input), 0x10000, 64));
+        }
+        assert!(can_fold_instance_wait(&jobs, &ranges));
+        assert!(!can_fold_instance_wait(&jobs, &[]));
+        assert!(!independent_buffers(
+            &input.buffer,
+            true,
+            &scratch.buffer,
+            true
+        ));
+
+        // Even the first TLAS's input must be independent of the second's scratch.
+        jobs[1].scratch_slice = Some((0x10000, 256));
+        jobs[1].instance_copy = None;
+        jobs[1].instance_source = None;
+        jobs[1].count = 0;
+        assert!(!can_fold_instance_wait(&jobs, &ranges)); // no matching owner
+        let shared = [ranges[0].clone(), (Arc::clone(&input), 0x10000, 256)];
+        assert!(!can_fold_instance_wait(&jobs, &shared));
+        jobs[1].scratch_slice = Some((0x20100, 256));
+        assert!(can_fold_instance_wait(&jobs, &ranges));
+        jobs[1].top = false;
+        assert!(!can_fold_instance_wait(&jobs, &ranges));
+        jobs[1].top = true;
+        jobs[1].scratch_slice = None;
+        assert!(!can_fold_instance_wait(&jobs, &ranges));
+        jobs[0].instance_copy = None; // snapshot or missing source
+        assert!(!can_fold_instance_wait(&jobs[..1], &ranges));
+    }
+
+    #[test]
+    fn instance_wait_bounds_both_dimensions_before_scanning() {
+        use super::{INSTANCE_WAIT_LIMIT, Job, Shadow, can_fold_instance_wait};
+        use crate::host::fake_resource::stand_in;
+        use std::sync::Arc;
+
+        let n = INSTANCE_WAIT_LIMIT;
+        let bytes = (n as u64 + 1) * 256;
+        let scratch = Arc::new(Shadow::pieces(stand_in(0x20000), 0x20000, bytes));
+        let mut jobs = Vec::new();
+        let mut ranges = Vec::new();
+        for i in 0..=n {
+            let at = 0x20000 + i as u64 * 256;
+            let mut job = Job::new(i as u64 + 1, true, 0, 0);
+            job.scratch_slice = Some((at, 256));
+            jobs.push(job);
+            ranges.push((Arc::clone(&scratch), at, 256));
+        }
+        assert!(can_fold_instance_wait(&jobs[..n], &ranges[..n]));
+        assert!(!can_fold_instance_wait(&jobs[..1], &ranges));
+        assert!(!can_fold_instance_wait(&jobs, &ranges));
+    }
+
+    #[test]
+    fn instance_wait_folds_only_the_first_dispatch_and_keeps_overlap_order() {
+        let pool = crate::host::fake_resource::stand_in(0x1000);
+        for merged in [false, true] {
+            for fold in [false, true] {
+                let mut waits = super::InstanceWaits {
+                    merged,
+                    fold,
+                    written: Vec::new(),
+                };
+                assert!(waits.needs_build_wait()); // skipped uploads or no dispatch
+                let slices = [(0, 64), (64, 128), (32, 48), (64, 128), (64, 128)];
+                // The third dispatch overlaps the first and resets the protected
+                // ranges. The fourth can reuse the second. The fifth must wait.
+                for (i, slice) in slices.into_iter().enumerate() {
+                    let wait = waits.before_write(&pool, slice);
+                    assert_eq!(wait.is_some(), !merged || matches!(i, 0 | 2 | 4));
+                    if let Some(barrier) = wait {
+                        assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                        // SAFETY: the UAV type selects the borrowed resource field.
+                        let resource = unsafe { barrier.Anonymous.UAV.pResource.as_ref() };
+                        if merged && fold && i == 0 {
+                            assert!(resource.is_none());
+                        } else {
+                            assert_eq!(resource.unwrap().as_raw(), pool.as_raw());
+                        }
+                    }
+                    assert_eq!(waits.needs_build_wait(), !(merged && fold));
+                }
+            }
+        }
     }
 
     #[test]
@@ -3538,6 +4169,44 @@ mod cursor_tests {
         // Without position copy, source + destination are still both synchronized.
         let no_pool = copy_structure_pre_barriers(&src, &dst, None);
         assert_eq!(no_pool.len(), 2);
+    }
+
+    #[test]
+    fn partition_async_eligible_splits_mixed_blas_batches_only() {
+        use super::partition_async_eligible;
+        // (id, is_top, has_omm_bake)
+        let mixed = vec![(1u32, false, false), (2, false, true), (3, false, false)];
+        let (inline, async_ok) =
+            partition_async_eligible(mixed, |x| x.1, |x| x.2).expect("mixed BLAS splits");
+        assert_eq!(inline, vec![(2, false, true)]);
+        assert_eq!(async_ok, vec![(1, false, false), (3, false, false)]);
+
+        // Homogeneous plain BLAS batch stays unsplit (zero extra overhead).
+        let plain = vec![(1u32, false, false), (2, false, false)];
+        assert!(partition_async_eligible(plain, |x| x.1, |x| x.2).is_err());
+
+        // Homogeneous baking BLAS batch stays unsplit.
+        let all_bake = vec![(1u32, false, true), (2, false, true)];
+        assert!(partition_async_eligible(all_bake, |x| x.1, |x| x.2).is_err());
+
+        // Batch containing any TLAS is never split across BLAS/TLAS order.
+        let with_tlas = vec![(1u32, true, false), (2, false, true)];
+        assert!(partition_async_eligible(with_tlas, |x| x.1, |x| x.2).is_err());
+    }
+
+    #[test]
+    fn plan_exact_inst_slices_packs_unique_ranges_with_16b_alignment() {
+        use super::plan_exact_inst_slices;
+        let slices = [
+            (0x100usize, 0x0u64, 198_912u64),
+            (0x200usize, 0x40u64, 64u64),
+            (0x100usize, 0x0u64, 198_912u64), // duplicate of slice 0 -> reused
+            (0x300usize, 0x0u64, 72u64),      // 72 -> 80 aligned
+        ];
+        let (unique, task_offs, total) = plan_exact_inst_slices(&slices);
+        assert_eq!(unique.len(), 3);
+        assert_eq!(task_offs, vec![0, 198_912, 0, 198_976]);
+        assert_eq!(total, 198_976 + 80);
     }
 
     /// Walking the jobs in order finds each listed job's value and nothing for the others, and

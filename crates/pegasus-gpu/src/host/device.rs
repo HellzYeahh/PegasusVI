@@ -58,6 +58,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 
 /// Makes the device and everything [`Host`] holds from the start.
 pub(super) fn create() -> windows::core::Result<Host> {
+    pegasus_core::sim::log_if_active_once();
+
     // These three must come before the device: vkd3d-proton reads its
     // options when the device is made, PIX hooks that making, and Aftermath
     // ignores devices that were made before it was switched on.
@@ -103,6 +105,9 @@ pub(super) fn create() -> windows::core::Result<Host> {
     let graphics_fence = make_fence(&device)?;
     let compute_fence = make_fence(&device)?;
     let copy_line = make_queue(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
+    super::name(&graphics_queue, || "Pegasus MAIN".into());
+    super::name(&compute_queue, || "Pegasus COMPUTE".into());
+    super::name(&copy_line, || "Pegasus COPY".into());
     let copy_signal = make_fence(&device)?;
     let tiles_signal = make_fence(&device)?;
     // SAFETY: an unnamed auto-reset event, not yet signalled.
@@ -118,6 +123,8 @@ pub(super) fn create() -> windows::core::Result<Host> {
         None => false,
     };
     pegasus_shader::emit::set_host_nvidia(nvidia);
+    pegasus_framegraph::set_host_nvidia(nvidia);
+    crate::omnissiah_rt_plugins::init_from_env();
     if nvidia {
         let float_bits = pegasus_shader::emit::host_float_bits();
         if float_bits != 0 {
@@ -436,7 +443,9 @@ impl Candidate {
             Err(error) => Err((error, "no enhanced barriers")),
         });
         let vendor = format!("{:#06x}", self.desc.map_or(0, |d| d.VendorId));
-        let vram_mb = self.desc.map_or(0, |d| d.DedicatedVideoMemory >> 20);
+        let vram_mb = self.desc.map_or(0, |d| {
+            pegasus_core::sim::clamp_vram_dedicated(d.DedicatedVideoMemory as u64) >> 20
+        });
         let adapter = &self.shown_as;
         match checked {
             Ok(chosen) => {

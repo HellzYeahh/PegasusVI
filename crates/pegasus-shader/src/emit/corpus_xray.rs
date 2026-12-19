@@ -295,3 +295,243 @@ fn corpus_xray_hot_shaders() {
         );
     }
 }
+
+#[test]
+#[ignore = "offline full created-shaders.bin Direct Iron + t253 + dxil.dll validation audit"]
+fn corpus_direct_iron_audit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::emit::{PromotedKind, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, translate_baseline};
+
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
+    let bytes = std::fs::read(&bin_path).expect("read created-shaders.bin");
+    assert!(bytes.starts_with(b"VICPSHD1"), "bad magic");
+
+    let mut slices: Vec<&[u8]> = Vec::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after_hdr)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after_hdr.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        slices.push(slice);
+    }
+    let total_corpus = slices.len();
+    println!("Loaded {total_corpus} total containers from {bin_path}");
+
+    let next_idx = AtomicUsize::new(0);
+    let translated_ok = AtomicUsize::new(0);
+    let translated_err = AtomicUsize::new(0);
+    let val_ok = AtomicUsize::new(0);
+    let val_fail = AtomicUsize::new(0);
+    let val_fail_new = AtomicUsize::new(0);
+
+    let gfx_total = AtomicUsize::new(0);
+    let gfx_promoted_shaders = AtomicUsize::new(0);
+    let gfx_promoted_bindings = AtomicUsize::new(0);
+    let gfx_dropped_t252 = AtomicUsize::new(0);
+    let gfx_over_32_dw_stage = AtomicUsize::new(0);
+    let gfx_raw_srv_hist = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+
+    let cs_total = AtomicUsize::new(0);
+    let cs_promoted_cbv_shaders = AtomicUsize::new(0);
+    let cs_strides_no_heap_write = AtomicUsize::new(0);
+    let cs_heap_write = AtomicUsize::new(0);
+
+    let has_t253_all = AtomicUsize::new(0);
+    let no_t253_all = AtomicUsize::new(0);
+    let has_t253_gfx = AtomicUsize::new(0);
+    let no_t253_gfx = AtomicUsize::new(0);
+
+    let fail_samples = std::sync::Mutex::new(Vec::<String>::new());
+    let val_path = Validator::default_path();
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(12))
+        .unwrap_or(8);
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_threads {
+            let slices_ref = &slices;
+            let next_ref = &next_idx;
+            let val_path_ref = &val_path;
+            let fail_ref = &fail_samples;
+
+            let translated_ok = &translated_ok;
+            let translated_err = &translated_err;
+            let val_ok = &val_ok;
+            let val_fail = &val_fail;
+            let val_fail_new = &val_fail_new;
+            let gfx_total = &gfx_total;
+            let gfx_promoted_shaders = &gfx_promoted_shaders;
+            let gfx_promoted_bindings = &gfx_promoted_bindings;
+            let gfx_dropped_t252 = &gfx_dropped_t252;
+            let gfx_over_32_dw_stage = &gfx_over_32_dw_stage;
+            let gfx_raw_srv_hist = &gfx_raw_srv_hist;
+            let cs_total = &cs_total;
+            let cs_promoted_cbv_shaders = &cs_promoted_cbv_shaders;
+            let cs_strides_no_heap_write = &cs_strides_no_heap_write;
+            let cs_heap_write = &cs_heap_write;
+            let has_t253_all = &has_t253_all;
+            let no_t253_all = &no_t253_all;
+            let has_t253_gfx = &has_t253_gfx;
+            let no_t253_gfx = &no_t253_gfx;
+
+            scope.spawn(move || {
+                let mut validator = val_path_ref
+                    .as_deref()
+                    .and_then(|p| Validator::load(Some(p)).ok());
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let slice = slices_ref[i];
+                    let mut host = match translate(slice) {
+                        Ok(h) => {
+                            translated_ok.fetch_add(1, Ordering::Relaxed);
+                            h
+                        }
+                        Err(_) => {
+                            translated_err.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    if let Some(v) = &mut validator {
+                        match v.validate(&mut host.dxil) {
+                            Ok(_) => {
+                                val_ok.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                val_fail.fetch_add(1, Ordering::Relaxed);
+                                // Check whether baseline also fails or if this is a NEW Direct Iron failure.
+                                let base_ok = translate_baseline(slice)
+                                    .ok()
+                                    .is_some_and(|mut bh| v.validate(&mut bh.dxil).is_ok());
+                                if base_ok {
+                                    val_fail_new.fetch_add(1, Ordering::Relaxed);
+                                    let hash = blake3::hash(slice).to_hex()[..16].to_owned();
+                                    let mut g = fail_ref.lock().unwrap();
+                                    if g.len() < 20 {
+                                        g.push(format!("{hash} {:?}: {e}", host.stage));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let has_shifts = host.root_srvs.contains(&SLOT_SHIFTS);
+                    if has_shifts {
+                        has_t253_all.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        no_t253_all.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    if host.stage == HwStage::Cs {
+                        cs_total.fetch_add(1, Ordering::Relaxed);
+                        if host.promoted.iter().any(|b| b.kind == PromotedKind::Cbv) {
+                            cs_promoted_cbv_shaders.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if host.writes_resource_heap {
+                            cs_heap_write.fetch_add(1, Ordering::Relaxed);
+                        } else if host.root_srvs.contains(&SLOT_STRIDES) {
+                            cs_strides_no_heap_write.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        gfx_total.fetch_add(1, Ordering::Relaxed);
+                        if has_shifts {
+                            has_t253_gfx.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            no_t253_gfx.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let raw_cnt = host
+                            .promoted
+                            .iter()
+                            .filter(|b| b.kind == PromotedKind::RawCbvSrv)
+                            .count();
+                        gfx_raw_srv_hist[raw_cnt.min(6)].fetch_add(1, Ordering::Relaxed);
+                        if raw_cnt > 0 {
+                            gfx_promoted_shaders.fetch_add(1, Ordering::Relaxed);
+                            gfx_promoted_bindings.fetch_add(raw_cnt, Ordering::Relaxed);
+                            if !host.root_srvs.contains(&SLOT_TABLES) {
+                                gfx_dropped_t252.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        let stage_dw = host.user_data_dwords()
+                            + 2 * host.root_cbvs.len() as u32
+                            + host
+                                .root_srvs
+                                .iter()
+                                .map(|&r| if r == SLOT_TABLES { 1u32 } else { 2u32 })
+                                .sum::<u32>()
+                            + host.root_uavs.len() as u32
+                            + 2 * raw_cnt as u32;
+                        if stage_dw > 32 {
+                            gfx_over_32_dw_stage.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let tok = translated_ok.load(Ordering::Relaxed);
+    let terr = translated_err.load(Ordering::Relaxed);
+    let vok = val_ok.load(Ordering::Relaxed);
+    let vfail = val_fail.load(Ordering::Relaxed);
+    let vnew = val_fail_new.load(Ordering::Relaxed);
+    let gt = gfx_total.load(Ordering::Relaxed);
+    let gps = gfx_promoted_shaders.load(Ordering::Relaxed);
+    let gpb = gfx_promoted_bindings.load(Ordering::Relaxed);
+    let gd252 = gfx_dropped_t252.load(Ordering::Relaxed);
+    let g32 = gfx_over_32_dw_stage.load(Ordering::Relaxed);
+    let ct = cs_total.load(Ordering::Relaxed);
+    let cpc = cs_promoted_cbv_shaders.load(Ordering::Relaxed);
+    let cs_snhw = cs_strides_no_heap_write.load(Ordering::Relaxed);
+    let cs_hw = cs_heap_write.load(Ordering::Relaxed);
+    let t253_all = has_t253_all.load(Ordering::Relaxed);
+    let no253_all = no_t253_all.load(Ordering::Relaxed);
+    let t253_gfx = has_t253_gfx.load(Ordering::Relaxed);
+    let no253_gfx = no_t253_gfx.load(Ordering::Relaxed);
+
+    println!("\n=== FULL CORPUS DIRECT IRON AUDIT ({total_corpus} containers) ===");
+    println!("Translated: {tok} ok / {terr} unsupported");
+    println!("dxil.dll  : {vok} PASS / {vfail} total fail / {vnew} NEW Direct Iron regressions");
+    println!(
+        "Graphics  : {gt} shaders | {gps} ({:.1}%) promoted RawCbvSrv ({gpb} bindings total) | {gd252} dropped t252 | {g32} stages > 32 DW",
+        100.0 * gps as f64 / gt.max(1) as f64
+    );
+    println!(
+        "Gfx RawCbvSrv hist [0..=6]: {:?}",
+        gfx_raw_srv_hist.map(|c| c.load(Ordering::Relaxed))
+    );
+    println!(
+        "Compute   : {ct} shaders | {cpc} promoted Cbv | writes_resource_heap={cs_hw} | t255_strides_without_heap_write={cs_snhw}"
+    );
+    println!(
+        "t253 (SLOT_SHIFTS): ALL kept={t253_all} / elided={no253_all} ({:.1}% t253-free) | GFX kept={t253_gfx} / elided={no253_gfx} ({:.1}% t253-free)",
+        100.0 * no253_all as f64 / tok.max(1) as f64,
+        100.0 * no253_gfx as f64 / gt.max(1) as f64,
+    );
+    let fails = fail_samples.lock().unwrap();
+    for line in fails.iter() {
+        println!("  [NEW VAL FAIL] {line}");
+    }
+    assert_eq!(
+        vnew, 0,
+        "Direct Iron introduced NEW dxil.dll validation failures!"
+    );
+}

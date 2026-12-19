@@ -558,7 +558,7 @@ fn under_contention_nothing_is_dropped_while_a_submission_may_use_it() {
             start.wait();
             let mut round = 0u64;
             loop {
-                let take = next_slot.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |slot| {
+                let take = next_slot.try_update(Ordering::SeqCst, Ordering::SeqCst, |slot| {
                     let more = !stop.load(Ordering::Relaxed) || slot < 400;
                     (slot < MOST && more).then_some(slot + 1)
                 });

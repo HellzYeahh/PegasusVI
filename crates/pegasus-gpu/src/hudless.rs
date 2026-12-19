@@ -38,7 +38,10 @@ pub(crate) fn hudless_wanted() -> bool {
             tracing::info!("pegasus hudless: disabled via PEGASUS_FG_HUDLESS=0");
         }
     }
-    !DISABLED.load(Ordering::Relaxed) && crate::dlssfg::extra_frames() != 0
+    !DISABLED.load(Ordering::Relaxed)
+        && (crate::dlssnr::wants_guides()
+            || (crate::dlssfg::extra_frames() != 0
+                && crate::dlssfg::active_provider() != Some(crate::dlssfg::FgProvider::Xess)))
 }
 
 const PRESENT_RING_LEN: usize = 4;

@@ -21,6 +21,17 @@ use super::{
 use crate::queues::{self as q, COMPUTE, MAIN};
 use crate::{cardzones, pieces};
 
+/// A riding submission normally publishes sends at its final signal.
+/// A launch before the first MAIN list reuses the previous MAIN signal,
+/// which precedes any tile updates just issued. Prepended lists shift
+/// launches past a fresh producer signal in the RT planner.
+fn defer_sends<T>(ahead: usize, events: &[crate::pegasus_async::RtEvent<T>]) -> bool {
+    ahead != 0
+        || !events
+            .iter()
+            .any(|event| matches!(event, crate::pegasus_async::RtEvent::Launch { pos: 0, .. }))
+}
+
 impl Host {
     /// Puts host queue `queue` behind the other host queue's fence at
     /// `value` (a value already signalled there), counted for `why` (a
@@ -120,6 +131,11 @@ impl Host {
     /// for the compute queue ([`Host::sends_signal`]).
     pub(super) fn graphics_send(&self, kind: usize, touches: impl Fn(&QueueReach) -> bool) {
         self.sends_made.store(true, Relaxed);
+        // Before the first compute submission no flight can need a wait.
+        // Still publish this send so that first submission will see it.
+        if self.signalled[COMPUTE].load(Acquire) == 0 {
+            return;
+        }
         let found = self.flights(COMPUTE, 0, |air, told| send_waits_for(air, told, &touches));
         let Some(Some((newest, named))) = found else {
             return;
@@ -134,16 +150,30 @@ impl Host {
     /// made any): the graphics fence is signalled behind them, and every
     /// compute submission from here on waits for that value
     /// ([`Host::compute_waits`]).
-    pub(super) fn sends_signal(&self, submitted: &mut [u64; 2], _late: bool) {
+    /// Returns true if the submission's final signal will publish the sends.
+    pub(super) fn sends_signal<T>(
+        &self,
+        submitted: &mut [u64; 2],
+        ride: bool,
+        ahead: usize,
+        events: &[crate::pegasus_async::RtEvent<T>],
+    ) -> bool {
         if !self.sends_made.swap(false, Relaxed) {
-            return;
+            return false;
         }
+        if ride && defer_sends(ahead, events) {
+            return true;
+        }
+        // A newer immediate MAIN mark cannot overtake any older packet,
+        // even on the first non-riding (e.g. compute) submission.
+        crate::pegasus_submit::drain();
         match self.signal(submitted, MAIN) {
             Ok(value) => self.sends_at.store(value, Release),
             Err(e) => end_on_gpu_failure(format_args!(
                 "the sends to the graphics queue could not be followed by a signal ({e})"
             )),
         }
+        false
     }
 
     /// Before a graphics submission whose lists touch `g` goes to the
@@ -228,31 +258,32 @@ impl Host {
         cardzones::behind(COMPUTE, cardzones::WAIT_FETCH);
     }
 
-    /// Tile mappings of reserved buffers (`crate::sparse`): `put` puts
-    /// them on the graphics queue, ahead of the submission's lists. Taking
-    /// mappings out (`taking_out`) first puts the queue behind every copy and
-    /// every compute flight sent so far, which may still use the tiles;
-    /// new mappings need no wait. Either way the send is noted, so that
-    /// later compute submissions go behind it ([`Host::sends_signal`]).
-    pub(crate) fn tiles_send(&self, taking_out: bool, put: impl FnOnce(&ID3D12CommandQueue)) {
+    /// Issue one sparse batch under the submission lock. A deferred packet
+    /// can own the copy wait already recorded in copy_waited. Put it on the
+    /// queue before testing that watermark or issuing any mapping.
+    pub(crate) fn tiles_send(&self, geometry: bool, put: impl FnOnce(&ID3D12CommandQueue)) {
         crate::pegasus_submit::drain();
-        if !taking_out {
-            self.sends_made.store(true, Relaxed);
-        } else {
+        if geometry {
+            // Preserve the geometry handoff for both new and NULL ranges.
+            // Shared uploads themselves now follow these mappings on MAIN.
             self.behind_copies(MAIN);
-            self.graphics_send(q::SEND_TILES, |_| false);
-            if crate::pegasus_async::is_active() {
-                crate::pegasus_async::direct_wait_pending(&self.queues[MAIN], MAIN);
-            }
+        }
+        // Bindless compute reach and offloaded AS writes are not enumerated
+        // by the upload records. Guard pending users in either direction of
+        // a mapping change, and publish this send to later compute work.
+        self.graphics_send(q::SEND_TILES, |_| false);
+        if crate::pegasus_async::is_active() {
+            crate::pegasus_async::direct_wait_pending(&self.queues[MAIN], MAIN);
         }
         crate::submitzones::host(|| put(&self.queues[MAIN]));
+        if geometry {
+            self.tiles_mapped_on_graphics();
+        }
     }
 
-    /// After `crate::sparse::send` mapped chunks of the pieces' buffers on
-    /// the graphics queue (under the submission lock): the tile fence is
-    /// signalled there behind them, for the copy queue
-    /// ([`Host::copies_wait_for_tiles`]).
-    pub(crate) fn tiles_mapped_on_graphics(&self) {
+    /// Signal after all geometry changes, including NULL-only batches. No
+    /// subsequent copy can wait on the signal until it is on MAIN.
+    fn tiles_mapped_on_graphics(&self) {
         let next = self.tiles_sent.load(Relaxed) + 1;
         // SAFETY: our queue and our fence.
         let signalled = unsafe { self.queues[MAIN].Signal(&self.tiles_fence, next) };
@@ -356,5 +387,35 @@ impl Host {
             self.queue_behind_fetch();
             turn
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::defer_sends;
+    use crate::pegasus_async::{PlanOp, RtEvent, RtWaitTarget, plan_submit_ops};
+
+    #[test]
+    fn immediate_tiles_precede_zero_position_rt_even_after_a_wait() {
+        let mut events = vec![RtEvent::Wait {
+            pos: 0,
+            target: RtWaitTarget::AllPending,
+        }];
+        assert!(defer_sends(0, &events));
+        events.push(RtEvent::Launch { pos: 0, rec: () });
+        assert!(!defer_sends(0, &events));
+        assert!(defer_sends(1, &events));
+
+        let mut main = 8;
+        let plan = plan_submit_ops(0, &[], None, events, Some(3), &mut main, &mut 0, &mut 0);
+        assert!(matches!(
+            plan.ops.first(),
+            Some(PlanOp::LaunchRt {
+                wait_main_fence: 8,
+                wait_copy_fence: Some(3),
+                ..
+            })
+        ));
+        assert!(defer_sends(0, &[RtEvent::Launch { pos: 1, rec: () }]));
     }
 }

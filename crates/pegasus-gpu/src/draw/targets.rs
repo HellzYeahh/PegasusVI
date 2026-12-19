@@ -89,7 +89,10 @@ impl super::State {
         if crate::host::host().is_none() {
             return;
         }
-        self.flush_pending_indirect(list);
+        self.flush_pending_with(
+            list,
+            crate::omnissiah_mega_indirect::FlushReason::RenderTarget,
+        );
         self.bump_state_epoch();
         let t = &mut self.targets;
         t.chosen = true;
@@ -108,10 +111,17 @@ impl super::State {
             }
         }
         t.depth_view = crate::descriptor::dsv_record(depth);
-        // While Ray Reconstruction is on, a set of six targets may be the
-        // G-buffer its guides come from (`crate::rr`).
-        if handles.len() == 6 && crate::rr::following() {
-            crate::rr::note(&t.views);
+        // While Ray Reconstruction or Section 4.5 frame-graph hooks are active,
+        // a set of six targets may be the deferred G-buffer (`crate::rr`, `omnissiah_rt_plugins`).
+        let rr_on = crate::rr::following();
+        let fg_hooks = pegasus_framegraph::has_hooks();
+        if handles.len() == 6 && (rr_on || fg_hooks) {
+            if rr_on {
+                crate::rr::note(&t.views);
+            }
+            if fg_hooks {
+                crate::omnissiah_rt_plugins::note_gbuffer_targets(&t.views, t.depth_view);
+            }
         }
         if t.depth_view
             .is_some_and(|view| crate::resource::depth_and_unordered(view.resource))

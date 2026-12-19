@@ -40,6 +40,7 @@ const FED: u8 = 1;
 const CAST_VIEWED: u8 = 2;
 #[cfg(feature = "diagnostics")]
 const LIST_WROTE: u8 = 4;
+const POOLED: u8 = 8;
 
 /// A texture on the host card: a title texture's copy, or one of the
 /// layer's own (a depth texture's twin, a loaded handle's texture). The
@@ -205,16 +206,21 @@ impl HostTexture {
     }
 
     /// A title texture's copy, made in host layout `layout` (`hosted`):
-    /// whether the title fills it, and the formats it can be viewed in
-    /// (counted while it lives).
+    /// whether the title fills it, whether it was placed in the alias pool
+    /// (`crate::poolheap`), and the formats it can be viewed in (counted while
+    /// it lives).
     pub(super) fn of_title(
         made: ID3D12Resource,
         layout: u32,
         filled: bool,
+        pooled: bool,
         viewable_as: Box<[u32]>,
     ) -> HostTexture {
         let mut title_copy = HostTexture::new(made, layout);
         title_copy.filled = filled;
+        if pooled {
+            title_copy.told.set(POOLED);
+        }
         if !viewable_as.is_empty() {
             for (counter, amount) in [
                 (Metric::Created, 1),
@@ -279,6 +285,13 @@ impl HostTexture {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn title_fills(&self) -> bool {
         self.made_flags & GPU_WRITTEN == 0
+    }
+
+    /// Whether the host texture was placed in the shared alias pool heap
+    /// (`crate::poolheap`), where distinct `ID3D12Resource`s may alias the same memory.
+    #[inline]
+    pub(crate) fn pool_placed(&self) -> bool {
+        self.told.has(POOLED)
     }
 
     /// Whether the title's events upload its contents.
@@ -545,7 +558,7 @@ pub(super) fn host_texture(
     clear: *const c_void,
     title_casts: Option<&[u32]>,
     at: usize,
-) -> Option<(ID3D12Resource, Box<[u32]>)> {
+) -> Option<(ID3D12Resource, Box<[u32]>, bool)> {
     if desc.dimension == BUFFER {
         return None;
     }
@@ -583,7 +596,7 @@ pub(super) fn host_texture(
         )?;
         label(&in_heap, false);
         crate::host::note_texture(kind_noted, &in_heap);
-        return Some((in_heap, Box::new([])));
+        return Some((in_heap, Box::new([]), false));
     };
     // The clear value, whose first word is a format, in the host's format.
     let clear = (!clear.is_null()).then(|| {
@@ -665,7 +678,7 @@ pub(super) fn host_texture(
     }
     label(&made, !viewable_as.is_empty());
     crate::host::note_texture(kind_noted, &made);
-    Some((made, viewable_as.into_boxed_slice()))
+    Some((made, viewable_as.into_boxed_slice(), pooled))
 }
 
 /// A set of yes-or-no marks, each a bit, read and set without a lock.

@@ -517,7 +517,7 @@ pub fn build_safe_diagnostic_report(
          GPU        : {} ({:.1} GiB VRAM, budget={:.1} GiB, used={:.1} GiB, tier={}, ReBAR={:?})\n\
          CPU        : {} [{}] ({} threads, CLZERO={}, AVX-512={})\n\
          Memory     : {:.0} GiB RAM, {:.1} GiB disk free\n\
-         Settings   : profile={}, resident={}, upscaler={}, fg={}, full_rt={}, hud={}\n\
+         Settings   : profile={}, resident={}, upscaler={}, mode={}, generator={}, fg={}, hud={}\n\
          PC Health  : {} OK, {} WARN, {} MISSING\n\
          Crash Doc  : [{}] {} — {}\n\
          Evidence   : {}\n\
@@ -539,9 +539,10 @@ pub fn build_safe_diagnostic_report(
         hw.disk_free_gib(),
         qs.console_profile.label(),
         if qs.high_vram_resident { "on" } else { "off" },
-        qs.upscaler.short_label(),
+        qs.upscaler.label(),
+        qs.upscaler_mode.unwrap_or("custom"),
+        qs.frame_generator.label(),
         qs.frame_gen.label(),
-        if qs.full_rt { "on" } else { "off" },
         qs.hud_mode.label(),
         health.ok_count,
         health.warn_count,

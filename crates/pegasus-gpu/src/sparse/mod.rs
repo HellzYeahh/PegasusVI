@@ -42,25 +42,15 @@
 //! # Queue work
 //!
 //! [`send`] runs from `Host::submit` beside the layer's other sends, ahead of the submission's
-//! lists and under the submission lock. Every taken chunk is mapped on the graphics queue, and
-//! that send is marked so that every compute submission from then on goes behind it. Every
-//! chunk to unmap is mapped to NULL there too, behind every compute flight in the air, and its
-//! piece returns once the submission has finished (`crate::host::retire`). All of a buffer's
-//! mappings go to that one queue, so they run in the order they were decided. A span taken
-//! while a list is recorded has its chunks mapped at the start of the next submission, ahead of
-//! its lists; the list itself is submitted then or later, behind the mapping in the graphics
-//! queue's order or by the compute queue's wait for the sends.
+//! lists and under the submission lock. Every taken chunk is mapped on the graphics queue.
+//! A change to any chunk is a write to its reserved buffer for queue ordering. Both new mappings
+//! and NULL mappings follow pending compute users, and later compute work follows the
+//! graphics send. Unmapped pieces and ended buffers retire with the submission.
 //!
-//! The pieces' buffers ([`Purpose::Geometry`]) are also written from the copy queue (a piece's
-//! bytes going up, `Host::pieces_send`), which nothing above orders against the graphics
-//! queue. So every send that maps a chunk of theirs is followed by a signal of their own fence
-//! on the graphics queue (`Host::tiles_mapped_on_graphics`), and the copy queue waits for it before
-//! that submission's copies and every later one (`Host::copies_wait_for_tiles`). Unmapping needs
-//! no such wait: a chunk is unmapped only when no piece holds it, and a piece that takes it
-//! later maps it anew behind the unmapping on the same queue. A copy queued for a piece that
-//! was released since may run with its chunk unmapped; that is harmless because these buffers
-//! are reserved only from tier 2, where writes to NULL tiles are dropped and reads return zero
-//! (a read rounded up past a piece's end may reach a chunk without memory).
+//! Geometry mappings and uploads into shared stores use the same graphics
+//! queue. The geometry fence still brackets both new and NULL mappings for
+//! the piece uploads on COPY. A queued shared upload can outlive its piece
+//! and write a NULL tile on tier 2, which drops those bytes.
 //!
 //! # Lock order
 //!

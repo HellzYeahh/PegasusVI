@@ -189,8 +189,8 @@ perf_toggle!(
 perf_toggle!(
     opt_async_rt,
     "PEGASUS_OPT_ASYNC_RT",
-    "opt-in host-side hardware async compute RT structure builds without worker loss",
-    off
+    "hardware async compute RT 2.0 (super-batched BLAS+TLAS offload, exact-slice snapshots, quantized scratch pool)",
+    on
 );
 perf_toggle!(
     opt_uma_reclaim,
@@ -231,8 +231,8 @@ perf_toggle!(
 perf_toggle!(
     opt_rr_bypass_denoise,
     "PEGASUS_OPT_RR_BYPASS_DENOISE",
-    "bypass redundant RAGE spatial shadow denoisers when DLSS Ray Reconstruction is active",
-    on
+    "opt-in bypass of RAGE spatial shadow denoisers when DLSS Ray Reconstruction is active",
+    off
 );
 perf_toggle!(
     opt_var_lds_gi,
@@ -312,19 +312,22 @@ pub(crate) fn rt_omm_budget_mb_override() -> Option<u64> {
 
 /// Optional `PEGASUS_OPT_COALESCE_V2_MAX_CMDS` cap on per-list deferred micro-stream
 /// commands before auto-materializing directly onto the parallel worker's command list.
-/// Default `384`: keeps tiny/medium lists coalesced on `pegasus-submit` while large
-/// GBuffer/shadow worker lists continue recording in full parallel across CPU cores.
+/// Defaults to `2048` when Phase 3 `PEGASUS_FG_DAG` is active (enabling full render-pass
+/// and compute-wave DAG fusion) or `384` when `PEGASUS_FG_DAG=0`.
 #[inline]
 pub(crate) fn coalesce_v2_max_cmds() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
+        let dag_on = pegasus_framegraph::dag_enabled();
+        let default_cap = if dag_on { 2048 } else { 384 };
         let parsed = pegasus_core::env::var_os("PEGASUS_OPT_COALESCE_V2_MAX_CMDS")
             .and_then(|v| v.to_str().and_then(|s| s.trim().parse::<usize>().ok()))
             .map(|n| n.clamp(32, 8192))
-            .unwrap_or(384);
+            .unwrap_or(default_cap);
         tracing::info!(
             flag = "PEGASUS_OPT_COALESCE_V2_MAX_CMDS",
             max_cmds = parsed,
+            dag = dag_on,
             "pegasus-gpu perf toggle"
         );
         parsed
@@ -342,6 +345,81 @@ fn parse_rt_refit_stride(raw: Option<&ffi::OsStr>) -> u32 {
     }
 }
 
+/// Evaluates a Section 4.5 Omnissiah RT plug-in toggle against the master
+/// `PEGASUS_FRAMEGRAPH` switch (strictly default OFF for pure Series X parity).
+#[inline]
+pub(crate) fn evaluate_fg_rt_plugin(master_on: bool, raw: Option<&ffi::OsStr>) -> bool {
+    master_on && evaluate_env(raw, FlagDefault::OffByDefault)
+}
+
+/// Section 4.5 Plug-In A: Pure DXR 1.2 RT Water Reflections (`PEGASUS_FG_RT_WATER`,
+/// default OFF; opt-in via `=1` or live `F1 -> Graphics` toggle).
+#[inline]
+pub(crate) fn opt_fg_rt_water() -> bool {
+    static STATE: OnceLock<bool> = OnceLock::new();
+    *STATE.get_or_init(|| {
+        let master = pegasus_framegraph::framegraph_enabled();
+        let raw = pegasus_core::env::var_os("PEGASUS_FG_RT_WATER");
+        let enabled = evaluate_fg_rt_plugin(master, raw.as_deref());
+        tracing::info!(
+            flag = "PEGASUS_FG_RT_WATER",
+            enabled,
+            master,
+            description = "Section 4.5 Pure DXR 1.2 RT Water Reflections plug-in (SSR-less twin + water-only budget lift)",
+            "pegasus-framegraph toggle"
+        );
+        enabled
+    })
+}
+
+/// Section 4.5 Plug-In B: Direct Physical RT Local Lights & Directional RT Shadows
+/// (`PEGASUS_FG_RT_LIGHTS`, default OFF; opt-in via `=1` or live `F1 -> Graphics` toggle).
+#[inline]
+pub(crate) fn opt_fg_rt_lights() -> bool {
+    static STATE: OnceLock<bool> = OnceLock::new();
+    *STATE.get_or_init(|| {
+        let master = pegasus_framegraph::framegraph_enabled();
+        let raw = pegasus_core::env::var_os("PEGASUS_FG_RT_LIGHTS");
+        let enabled = evaluate_fg_rt_plugin(master, raw.as_deref());
+        tracing::info!(
+            flag = "PEGASUS_FG_RT_LIGHTS",
+            enabled,
+            master,
+            description =
+                "Section 4.5 Full-Rate RT Local Lights & Directional 1/2 RPP HQ Shadows plug-in",
+            "pegasus-framegraph toggle"
+        );
+        enabled
+    })
+}
+
+/// Evaluates `PEGASUS_FG_RT_SUPERBATCH` against the master `PEGASUS_FRAMEGRAPH` switch.
+/// Default ON when `master_on` is true unless explicitly set to `0`/`off`.
+#[inline]
+pub(crate) fn evaluate_fg_rt_superbatch(master_on: bool, raw: Option<&ffi::OsStr>) -> bool {
+    master_on && evaluate_env(raw, FlagDefault::OnByDefault)
+}
+
+/// Phase 3D: Omnissiah RT BLAS Super-Batcher (`PEGASUS_FG_RT_SUPERBATCH`, default ON when
+/// `PEGASUS_FRAMEGRAPH` is enabled; `0`/`off` disables cleanly).
+#[inline]
+pub(crate) fn opt_fg_rt_superbatch() -> bool {
+    static STATE: OnceLock<bool> = OnceLock::new();
+    *STATE.get_or_init(|| {
+        let master = pegasus_framegraph::framegraph_enabled();
+        let raw = pegasus_core::env::var_os("PEGASUS_FG_RT_SUPERBATCH");
+        let enabled = evaluate_fg_rt_superbatch(master, raw.as_deref());
+        tracing::info!(
+            flag = "PEGASUS_FG_RT_SUPERBATCH",
+            enabled,
+            master,
+            description = "Phase 3D Omnissiah RT BLAS super-batcher (fuses consecutive BLAS builds on the same command list)",
+            "pegasus-framegraph toggle"
+        );
+        enabled
+    })
+}
+
 /// Distant non-opaque foliage BLAS refit stagger stride (`PEGASUS_RT_REFIT_STRIDE` or
 /// `PEGASUS_OPT_RT_REFIT_STRIDE`). Default `1` keeps full-rate `1/1` foliage BVH refit for
 /// console visual parity; opt-in `2..=4` updates distant foliage round-robin every Nth frame.
@@ -349,22 +427,18 @@ fn parse_rt_refit_stride(raw: Option<&ffi::OsStr>) -> u32 {
 pub(crate) fn rt_refit_stride() -> u32 {
     static STRIDE: OnceLock<u32> = OnceLock::new();
     *STRIDE.get_or_init(|| {
-        let non_empty = |v: ffi::OsString| {
-            v.to_str()
-                .is_none_or(|s| !s.trim().is_empty())
-                .then_some(v)
-        };
-        let (flag, raw) = match pegasus_core::env::var_os("PEGASUS_RT_REFIT_STRIDE")
-            .and_then(non_empty)
-        {
-            Some(v) => ("PEGASUS_RT_REFIT_STRIDE", Some(v)),
-            None => match pegasus_core::env::var_os("PEGASUS_OPT_RT_REFIT_STRIDE")
-                .and_then(non_empty)
-            {
-                Some(v) => ("PEGASUS_OPT_RT_REFIT_STRIDE", Some(v)),
-                None => ("PEGASUS_RT_REFIT_STRIDE", None),
-            },
-        };
+        let non_empty =
+            |v: ffi::OsString| v.to_str().is_none_or(|s| !s.trim().is_empty()).then_some(v);
+        let (flag, raw) =
+            match pegasus_core::env::var_os("PEGASUS_RT_REFIT_STRIDE").and_then(non_empty) {
+                Some(v) => ("PEGASUS_RT_REFIT_STRIDE", Some(v)),
+                None => match pegasus_core::env::var_os("PEGASUS_OPT_RT_REFIT_STRIDE")
+                    .and_then(non_empty)
+                {
+                    Some(v) => ("PEGASUS_OPT_RT_REFIT_STRIDE", Some(v)),
+                    None => ("PEGASUS_RT_REFIT_STRIDE", None),
+                },
+            };
         let stride = parse_rt_refit_stride(raw.as_deref());
         tracing::info!(flag, stride, "pegasus-gpu perf toggle");
         stride
@@ -439,5 +513,63 @@ mod tests {
                 "PEGASUS_OPT_INDIRECT_COALESCE must default off to avoid zero-saving per-draw atomic overhead"
             );
         }
+    }
+
+    #[test]
+    fn rr_bypass_denoise_defaults_off_to_preserve_sparse_shadow_tiles() {
+        if pegasus_core::env::var_os("PEGASUS_OPT_RR_BYPASS_DENOISE").is_none() {
+            assert!(
+                !super::opt_rr_bypass_denoise(),
+                "PEGASUS_OPT_RR_BYPASS_DENOISE must default off so CS_DenoiseShadowMaskPoissonDisc reconstructs sparse 8x8 local RT shadow tiles"
+            );
+        }
+    }
+
+    #[test]
+    fn fg_rt_superbatch_defaults_on_and_respects_framegraph_master_kill_switch() {
+        assert!(super::evaluate_fg_rt_superbatch(true, None));
+        assert!(super::evaluate_fg_rt_superbatch(
+            true,
+            Some(ffi::OsStr::new("1"))
+        ));
+        assert!(!super::evaluate_fg_rt_superbatch(
+            true,
+            Some(ffi::OsStr::new("0"))
+        ));
+        assert!(!super::evaluate_fg_rt_superbatch(
+            true,
+            Some(ffi::OsStr::new("off"))
+        ));
+        // Master PEGASUS_FRAMEGRAPH=0 force-disables even if sub-toggle is explicitly 1.
+        assert!(!super::evaluate_fg_rt_superbatch(false, None));
+        assert!(!super::evaluate_fg_rt_superbatch(
+            false,
+            Some(ffi::OsStr::new("1"))
+        ));
+    }
+
+    #[test]
+    fn fg_rt_plugins_default_off_and_respect_framegraph_master_kill_switch() {
+        assert!(!super::evaluate_fg_rt_plugin(true, None));
+        assert!(!super::evaluate_fg_rt_plugin(
+            true,
+            Some(ffi::OsStr::new("0"))
+        ));
+        assert!(!super::evaluate_fg_rt_plugin(
+            true,
+            Some(ffi::OsStr::new("off"))
+        ));
+        assert!(super::evaluate_fg_rt_plugin(
+            true,
+            Some(ffi::OsStr::new("1"))
+        ));
+        assert!(super::evaluate_fg_rt_plugin(
+            true,
+            Some(ffi::OsStr::new("on"))
+        ));
+        assert!(!super::evaluate_fg_rt_plugin(
+            false,
+            Some(ffi::OsStr::new("1"))
+        ));
     }
 }

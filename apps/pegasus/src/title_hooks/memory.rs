@@ -1304,9 +1304,9 @@ fn ttdb_budget_enabled() -> bool {
     })
 }
 
-/// Computes the VRAM- and unified-pressure-tiered TTDB per-frame streaming budgets
+/// Computes the VRAM- and local-VRAM-pressure-tiered TTDB per-frame streaming budgets
 /// (`[high, mid, low]`):
-/// - `<= 10 GiB` or `PriorityDowngrade`/`EmergencyEvict` (VRAM, RAM, or commit pressure):
+/// - `<= 10 GiB` or `PriorityDowngrade`/`EmergencyEvict` local VRAM pressure:
 ///   stock `[128, 512, 1024]` (`1x`)
 /// - `12–16 GiB` (`Normal`) or `>= 20 GiB`/Resident (`SoftCapped`):
 ///   `[256, 768, 1536]` (`2x` high, `1.5x` mid/low)
@@ -1316,10 +1316,10 @@ fn ttdb_budget_enabled() -> bool {
 const fn ttdb_gameplay_tier(
     effective_vram_bytes: u64,
     resident_active: bool,
-    pressure: pegasus_hle::resident::Pressure,
+    vram_pressure: pegasus_hle::resident::Pressure,
 ) -> [u32; 3] {
     use pegasus_hle::resident::Pressure;
-    match pressure {
+    match vram_pressure {
         Pressure::PriorityDowngrade | Pressure::EmergencyEvict => TTDB_STOCK_GAMEPLAY,
         Pressure::SoftCapped => {
             if resident_active || effective_vram_bytes >= 20 * TTDB_GIB {
@@ -1347,8 +1347,9 @@ fn apply_ttdb_gameplay_tier(force_write: bool) {
     }
     let vram_bytes = pegasus_hle::cardmem::effective_vram_bytes();
     let resident_active = pegasus_hle::resident::is_active();
-    let pressure = pegasus_hle::resident::pressure();
-    let tier = ttdb_gameplay_tier(vram_bytes, resident_active, pressure);
+    let vram_pressure = pegasus_hle::resident::vram_pressure();
+    let host_pressure = pegasus_hle::resident::host_memory_pressure();
+    let tier = ttdb_gameplay_tier(vram_bytes, resident_active, vram_pressure);
     let prev = TTDB_APPLIED_FIRST.load(Ordering::Relaxed);
     if !force_write && prev == tier[0] {
         return;
@@ -1364,7 +1365,8 @@ fn apply_ttdb_gameplay_tier(force_write: bool) {
         tracing::info!(
             vram_mb = vram_bytes >> 20,
             resident = resident_active,
-            pressure = pressure.label(),
+            vram_pressure = vram_pressure.label(),
+            host_pressure = host_pressure.label(),
             high = tier[0],
             mid = tier[1],
             low = tier[2],
@@ -1543,8 +1545,8 @@ mod tests {
             ttdb_gameplay_tier(16 * TTDB_GIB, true, Pressure::Normal),
             TTDB_HIGH_VRAM_GAMEPLAY
         );
-        // SoftCapped steps down one tier cleanly; PriorityDowngrade / EmergencyEvict drop to
-        // stock limits even when Resident Mode is OFF (unified commit/RAM pressure).
+        // SoftCapped steps down one tier cleanly; PriorityDowngrade / EmergencyEvict local VRAM
+        // pressure drops to stock limits even when Resident Mode is OFF.
         assert_eq!(
             ttdb_gameplay_tier(32 * TTDB_GIB, true, Pressure::SoftCapped),
             TTDB_MID_VRAM_GAMEPLAY
@@ -1560,6 +1562,21 @@ mod tests {
         assert_eq!(
             ttdb_gameplay_tier(32 * TTDB_GIB, true, Pressure::EmergencyEvict),
             TTDB_STOCK_GAMEPLAY
+        );
+        // Host-RAM pressure alone (while local VRAM is Normal on 32 GB GPU) keeps full TTDB tier!
+        let split_host_tight = pegasus_hle::resident::classify_pressure_split(
+            30 * TTDB_GIB,
+            12 * TTDB_GIB,
+            32 * TTDB_GIB,
+            Some(4 * TTDB_GIB),
+            Some(5 * TTDB_GIB),
+            Pressure::Normal,
+        );
+        assert_eq!(split_host_tight.vram, Pressure::Normal);
+        assert_eq!(split_host_tight.host, Pressure::PriorityDowngrade);
+        assert_eq!(
+            ttdb_gameplay_tier(32 * TTDB_GIB, false, split_host_tight.vram),
+            TTDB_HIGH_VRAM_GAMEPLAY
         );
 
         assert!(parse_ttdb_budget_env(None));

@@ -351,6 +351,71 @@ impl HostHeap {
         self.set_shift(slot, 0);
     }
 
+    /// Writes a typed D3D12 null descriptor matching a promoted `space2`
+    /// binding's `(kind, dxil_shape)` into dynamic `slot`.
+    pub(crate) fn make_null_promoted(
+        &self,
+        slot: u32,
+        kind: pegasus_shader::emit::PromotedKind,
+        dxil_shape: u32,
+    ) {
+        super::nulls::null_promoted(kind, dxil_shape, self.cpu(slot));
+        self.set_shift(slot, 0);
+        #[cfg(feature = "diagnostics")]
+        self.set_null_why(slot, 0);
+    }
+
+    /// Writes a constant buffer view (`CBV`) into dynamic slot `slot`.
+    /// Caller guarantees `gpu_va` is 256-byte aligned and `size_bytes` is a
+    /// non-zero multiple of 256 up to `65536`.
+    pub(crate) fn make_cbv(
+        &self,
+        slot: u32,
+        gpu_va: u64,
+        size_bytes: u32,
+        resource: Option<&ID3D12Resource>,
+    ) {
+        let Some(device) = host().map(|h| &h.device) else {
+            return;
+        };
+        let at = self.cpu(slot);
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu_va,
+            SizeInBytes: size_bytes,
+        };
+        // SAFETY: `slot` is an owned dynamic slot in this heap and `desc` is valid.
+        unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+        crate::shows::wrote(at, resource, "as a promoted compact CBV");
+        self.set_shift(slot, 0);
+        #[cfg(feature = "diagnostics")]
+        self.set_null_why(slot, 0);
+    }
+
+    /// Strict variant of [`HostHeap::make_held`] for promoted `space2` compact
+    /// texture tables: builds `view` into dynamic `slot` and returns its kept host
+    /// resource ONLY when creation succeeds with a live resource and zero raw shift.
+    /// Never substitutes a null descriptor on failure.
+    pub(crate) fn make_held_strict(&self, slot: u32, view: &View) -> Option<ID3D12Resource> {
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::nullviews::forget_note();
+            crate::nullviews::path(crate::nullviews::PATH_LIST);
+        }
+        let at = self.cpu(slot);
+        let (shown, shift) = make(view, at)?;
+        if shift != 0 {
+            return None;
+        }
+        let resource = shown?;
+        self.set_shift(slot, 0);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.set_null_why(slot, crate::nullviews::last_note());
+            crate::host::shown_after_let_go(&resource, slot, "held by a promoted compact table");
+        }
+        Some(resource)
+    }
+
     /// Slot `slot` now shows `resource`, or nothing of the host's. What it
     /// showed before may still be read by a running submission: it is
     /// retired, not released.

@@ -12,13 +12,18 @@ use anyhow::{Context, Result};
 pub enum ConsoleProfile {
     SeriesX,
     SeriesS,
+    Ps5Pro,
 }
 
 impl ConsoleProfile {
+    // Display order is independent of the legacy numeric settings.
+    pub const ALL: [Self; 3] = [Self::SeriesX, Self::Ps5Pro, Self::SeriesS];
+
     pub fn as_ini(self) -> &'static str {
         match self {
             Self::SeriesX => "series-x",
             Self::SeriesS => "series-s",
+            Self::Ps5Pro => "ps5-pro",
         }
     }
 
@@ -26,125 +31,131 @@ impl ConsoleProfile {
         match self {
             Self::SeriesX => "Series X",
             Self::SeriesS => "Series S",
+            Self::Ps5Pro => "PS5 Pro",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "series-s" | "series_s" | "seriess" => Self::SeriesS,
+            "1" | "s" | "series-s" | "series_s" | "series s" | "seriess" | "xbox series s" => {
+                Self::SeriesS
+            }
+            "2" | "pro" | "ps5-pro" | "ps5_pro" | "ps5 pro" | "ps5pro" | "playstation5 pro"
+            | "playstation 5 pro" => Self::Ps5Pro,
             _ => Self::SeriesX,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpscalerPreset {
-    DlssQuality,
-    DlssBalanced,
-    DlssPerformance,
-    Dlaa,
+pub enum Provider {
+    Auto,
+    Dlss,
     Fsr,
+    Xess,
     Off,
+    Custom,
 }
 
-impl UpscalerPreset {
-    pub const ALL: [Self; 6] = [
-        Self::DlssQuality,
-        Self::DlssBalanced,
-        Self::DlssPerformance,
-        Self::Dlaa,
-        Self::Fsr,
-        Self::Off,
-    ];
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::DlssQuality => "DLSS Qual",
-            Self::DlssBalanced => "DLSS Bal",
-            Self::DlssPerformance => "DLSS Perf",
-            Self::Dlaa => "DLAA",
-            Self::Fsr => "FSR 3",
-            Self::Off => "Off",
-        }
-    }
-
-    pub fn to_ini_pair(self) -> (&'static str, &'static str) {
-        match self {
-            Self::DlssQuality => ("dlss", "quality"),
-            Self::DlssBalanced => ("dlss", "balanced"),
-            Self::DlssPerformance => ("dlss", "performance"),
-            Self::Dlaa => ("dlss", "native"),
-            Self::Fsr => ("fsr", "quality"),
-            Self::Off => ("off", "default"),
-        }
-    }
-
-    pub fn from_ini(upscaler: Option<&str>, mode: Option<&str>) -> Self {
-        let up = upscaler.unwrap_or("default").trim().to_ascii_lowercase();
-        let md = mode.unwrap_or("quality").trim().to_ascii_lowercase();
-        match up.as_str() {
-            "off" | "none" => Self::Off,
+impl Provider {
+    fn from_ini(value: Option<&str>) -> Self {
+        match value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "default" | "auto" | "" => Self::Auto,
+            "dlss" => Self::Dlss,
             "fsr" => Self::Fsr,
-            _ => match md.as_str() {
-                "native" | "dlaa" => Self::Dlaa,
-                "balanced" => Self::DlssBalanced,
-                "performance" | "ultra performance" => Self::DlssPerformance,
-                _ => Self::DlssQuality,
-            },
+            "xess" => Self::Xess,
+            "off" | "none" => Self::Off,
+            _ => Self::Custom,
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dlss => "DLSS",
+            Self::Fsr => "FSR",
+            Self::Xess => "XeSS",
+            Self::Off => "Off",
+            Self::Custom => "Custom",
+        }
+    }
+
+    fn token(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some("default"),
+            Self::Dlss => Some("dlss"),
+            Self::Fsr => Some("fsr"),
+            Self::Xess => Some("xess"),
+            Self::Off => Some("off"),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// INI token and compact label. "native" is DLAA only with DLSS.
+pub const SCALE_PRESETS: [(&str, &str); 6] = [
+    ("default", "Default"),
+    ("native", "Native"),
+    ("quality", "Quality"),
+    ("balanced", "Balanced"),
+    ("performance", "Perf."),
+    ("ultra performance", "Ultra Perf."),
+];
+
+fn scale_token(value: Option<&str>) -> Option<&'static str> {
+    let value = value.unwrap_or("default").trim();
+    if value.eq_ignore_ascii_case("dlaa") {
+        return Some("native");
+    }
+    SCALE_PRESETS
+        .iter()
+        .map(|&(token, _)| token)
+        .find(|t| t.eq_ignore_ascii_case(value))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameGenPreset {
     Off,
-    Dlss2x,
-    Dlss3x,
-    Dlss4x,
-    Dlss5x,
-    Dlss6x,
+    X2,
+    X3,
+    X4,
+    X5,
+    X6,
 }
 
 impl FrameGenPreset {
-    pub const ALL: [Self; 6] = [
-        Self::Off,
-        Self::Dlss2x,
-        Self::Dlss3x,
-        Self::Dlss4x,
-        Self::Dlss5x,
-        Self::Dlss6x,
-    ];
+    pub const ALL: [Self; 6] = [Self::Off, Self::X2, Self::X3, Self::X4, Self::X5, Self::X6];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::Dlss2x => "2x",
-            Self::Dlss3x => "3x",
-            Self::Dlss4x => "4x",
-            Self::Dlss5x => "5x",
-            Self::Dlss6x => "6x",
+            Self::X2 => "2x",
+            Self::X3 => "3x",
+            Self::X4 => "4x",
+            Self::X5 => "5x",
+            Self::X6 => "6x",
         }
     }
 
     pub fn from_ini(enabled: Option<&str>, mult: Option<&str>) -> Self {
         let en = enabled.unwrap_or("off").trim().to_ascii_lowercase();
         let m = mult.unwrap_or("default").trim().to_ascii_lowercase();
-        if matches!(en.as_str(), "off" | "0" | "false" | "no")
-            && matches!(m.as_str(), "off" | "0" | "default" | "")
-        {
-            return Self::Off;
-        }
         if matches!(en.as_str(), "off" | "0" | "false" | "no") {
             return Self::Off;
         }
         match m.as_str() {
             "off" | "0" => Self::Off,
-            "3x" | "3" => Self::Dlss3x,
-            "4x" | "4" => Self::Dlss4x,
-            "5x" | "5" => Self::Dlss5x,
-            "6x" | "6" => Self::Dlss6x,
-            "2x" | "2" => Self::Dlss2x,
-            _ if matches!(en.as_str(), "on" | "1" | "true" | "yes") => Self::Dlss2x,
+            "3x" | "3" => Self::X3,
+            "4x" | "4" => Self::X4,
+            "5x" | "5" => Self::X5,
+            "6x" | "6" => Self::X6,
+            "2x" | "2" => Self::X2,
+            _ if matches!(en.as_str(), "on" | "1" | "true" | "yes") => Self::X2,
             _ => Self::Off,
         }
     }
@@ -193,9 +204,10 @@ impl HudMode {
 pub struct QuickSettings {
     pub high_vram_resident: bool,
     pub console_profile: ConsoleProfile,
-    pub upscaler: UpscalerPreset,
+    pub upscaler: Provider,
+    pub upscaler_mode: Option<&'static str>,
+    pub frame_generator: Provider,
     pub frame_gen: FrameGenPreset,
-    pub full_rt: bool,
     pub hud_mode: HudMode,
 }
 
@@ -204,12 +216,26 @@ impl Default for QuickSettings {
         Self {
             high_vram_resident: false,
             console_profile: ConsoleProfile::SeriesX,
-            upscaler: UpscalerPreset::DlssQuality,
+            // Legacy launcher presets only. They are never written by unrelated edits.
+            upscaler: Provider::Dlss,
+            upscaler_mode: Some("quality"),
+            frame_generator: Provider::Auto,
             frame_gen: FrameGenPreset::Off,
-            full_rt: false,
             hud_mode: HudMode::Off,
         }
     }
+}
+
+/// Carry only the user's edit. The INI may have changed since the UI last read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickEdit {
+    Console(ConsoleProfile),
+    Upscaler(Provider),
+    Scale(&'static str),
+    Generator(Provider),
+    FrameGen(FrameGenPreset),
+    Resident(bool),
+    Hud(HudMode),
 }
 
 /// Comment-preserving line document for `settings.ini`.
@@ -248,10 +274,14 @@ impl LosslessIni {
     /// Updates `key` in place (preserving trailing inline comments if present), or inserts
     /// at the end of `[section]` without disturbing other sections or comments.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
-        let replacement = format!("{key} = {value}");
+        let mut replacement = format!("{key} = {value}");
         if let Some(idx) = self.lines.iter().rposition(|line| {
             parse_assignment(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
         }) {
+            let line = &self.lines[idx];
+            if let Some(pos) = line.find([';', '#']) {
+                replacement.push_str(&line[line[..pos].trim_end().len()..]);
+            }
             self.lines[idx] = replacement;
             return;
         }
@@ -297,67 +327,77 @@ impl LosslessIni {
             .get("console_profile")
             .map(ConsoleProfile::parse)
             .unwrap_or(ConsoleProfile::SeriesX);
-        let upscaler = UpscalerPreset::from_ini(self.get("upscaler"), self.get("upscaler_mode"));
+        let (upscaler, upscaler_mode) = match (self.get("upscaler"), self.get("upscaler_mode")) {
+            (None, None) => {
+                let defaults = QuickSettings::default();
+                (defaults.upscaler, defaults.upscaler_mode)
+            }
+            (provider, mode) => (Provider::from_ini(provider), scale_token(mode)),
+        };
+        let frame_generator = Provider::from_ini(self.get("frame_generator"));
         let frame_gen = FrameGenPreset::from_ini(
             self.get("frame_generation_enabled"),
             self.get("frame_generation"),
         );
-        let full_rt = self.get("full_rt").is_some_and(|v| {
-            matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes")
-        });
         let hud_mode = HudMode::from_ini(self.get("perf_overlay"), self.get("overlay_style"));
 
         QuickSettings {
             high_vram_resident,
             console_profile,
             upscaler,
+            upscaler_mode,
+            frame_generator,
             frame_gen,
-            full_rt,
             hud_mode,
         }
     }
 
-    pub fn apply_quick_settings(&mut self, qs: &QuickSettings) {
-        self.set(
-            "graphics",
-            "high_vram_resident",
-            if qs.high_vram_resident { "on" } else { "off" },
-        );
-        self.set("graphics", "console_profile", qs.console_profile.as_ini());
-        let (up, mode) = qs.upscaler.to_ini_pair();
-        self.set("display", "upscaler", up);
-        self.set("display", "upscaler_mode", mode);
-
-        match qs.frame_gen {
-            FrameGenPreset::Off => {
+    fn apply_edit(&mut self, edit: QuickEdit) {
+        match edit {
+            QuickEdit::Console(profile) => {
+                self.set("graphics", "console_profile", profile.as_ini())
+            }
+            QuickEdit::Upscaler(provider) | QuickEdit::Generator(provider) => {
+                if let Some(value) = provider.token() {
+                    let key = if matches!(edit, QuickEdit::Upscaler(_)) {
+                        "upscaler"
+                    } else {
+                        "frame_generator"
+                    };
+                    self.set("display", key, value);
+                }
+            }
+            QuickEdit::Scale(value) => self.set("display", "upscaler_mode", value),
+            QuickEdit::FrameGen(FrameGenPreset::Off) => {
+                // Preserve the generator and its multiplier for later use.
                 self.set("display", "frame_generation_enabled", "off");
-                self.set("display", "frame_generation", "default");
             }
-            other => {
+            QuickEdit::FrameGen(mult) => {
                 self.set("display", "frame_generation_enabled", "on");
-                self.set("display", "frame_generator", "dlss");
-                self.set("display", "frame_generation", other.label());
+                self.set("display", "frame_generation", mult.label());
             }
-        }
-
-        self.set("graphics", "full_rt", if qs.full_rt { "on" } else { "off" });
-
-        match qs.hud_mode {
-            HudMode::Off => {
-                self.set("overlay", "perf_overlay", "off");
-            }
-            HudMode::Minimal => {
-                self.set("overlay", "perf_overlay", "on");
-                self.set("overlay", "overlay_style", "simple");
-            }
-            HudMode::Medium => {
-                self.set("overlay", "perf_overlay", "on");
-                self.set("overlay", "overlay_style", "medium");
-            }
-            HudMode::Extended => {
-                self.set("overlay", "perf_overlay", "on");
-                self.set("overlay", "overlay_style", "extended");
-            }
+            QuickEdit::Resident(on) => self.set(
+                "graphics",
+                "high_vram_resident",
+                if on { "on" } else { "off" },
+            ),
+            QuickEdit::Hud(mode) => match mode {
+                HudMode::Off => {
+                    self.set("overlay", "perf_overlay", "off");
+                }
+                HudMode::Minimal => {
+                    self.set("overlay", "perf_overlay", "on");
+                    self.set("overlay", "overlay_style", "simple");
+                }
+                HudMode::Medium => {
+                    self.set("overlay", "perf_overlay", "on");
+                    self.set("overlay", "overlay_style", "medium");
+                }
+                HudMode::Extended => {
+                    self.set("overlay", "perf_overlay", "on");
+                    self.set("overlay", "overlay_style", "extended");
+                }
+            },
         }
     }
 }
@@ -370,7 +410,7 @@ pub fn load_quick_settings(ini_path: &Path) -> QuickSettings {
 }
 
 /// Atomically updates `settings.ini` while preserving every comment and untouched key.
-pub fn save_quick_settings(ini_path: &Path, qs: &QuickSettings) -> Result<()> {
+pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickSettings> {
     let mut doc = if ini_path.is_file() {
         let src = fs::read_to_string(ini_path)
             .with_context(|| format!("reading {}", ini_path.display()))?;
@@ -384,7 +424,7 @@ pub fn save_quick_settings(ini_path: &Path, qs: &QuickSettings) -> Result<()> {
              [advanced]\n",
         )
     };
-    doc.apply_quick_settings(qs);
+    doc.apply_edit(edit);
     if let Some(parent) = ini_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -396,12 +436,154 @@ pub fn save_quick_settings(ini_path: &Path, qs: &QuickSettings) -> Result<()> {
             fs::remove_file(&tmp)
         })
         .with_context(|| format!("committing {}", ini_path.display()))?;
-    Ok(())
+    Ok(doc.to_quick_settings())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_profile_aliases_keep_legacy_values_and_safe_defaults() {
+        use ConsoleProfile::*;
+        assert_eq!(QuickSettings::default().console_profile, SeriesX);
+        for raw in [
+            "",
+            "default",
+            "0",
+            "series-x",
+            "3",
+            "ps5",
+            "2 --other",
+            "pro\ns",
+        ] {
+            assert_eq!(ConsoleProfile::parse(raw), SeriesX, "{raw:?}");
+        }
+        for raw in [
+            "1",
+            "s",
+            "series-s",
+            "series_s",
+            "series s",
+            "SeriesS",
+            "Xbox Series S",
+        ] {
+            assert_eq!(ConsoleProfile::parse(raw), SeriesS, "{raw:?}");
+        }
+        for raw in [
+            "2",
+            "pro",
+            "ps5-pro",
+            "ps5_pro",
+            " PS5 Pro ",
+            "PS5Pro",
+            "PlayStation5 Pro",
+            "PlayStation 5 Pro",
+        ] {
+            assert_eq!(ConsoleProfile::parse(raw), Ps5Pro, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn console_profiles_roundtrip_as_canonical_launch_arguments() {
+        use ConsoleProfile::*;
+        let mut doc = LosslessIni::parse(
+            "[graphics]\r\n; user note\r\nconsole_profile = 1  # profile\r\nbvh_quality = high\r\n",
+        );
+        assert_eq!(doc.to_quick_settings().console_profile, SeriesS);
+        for (profile, token) in [
+            (Ps5Pro, "ps5-pro"),
+            (SeriesX, "series-x"),
+            (SeriesS, "series-s"),
+        ] {
+            doc.apply_edit(QuickEdit::Console(profile));
+            let out = doc.serialize();
+            assert_eq!(profile.as_ini(), token);
+            assert!(out.contains(&format!(
+                "; user note\r\nconsole_profile = {token}  # profile\r\n"
+            )));
+            assert!(out.contains("bvh_quality = high\r\n"));
+            assert_eq!(
+                LosslessIni::parse(&out).to_quick_settings().console_profile,
+                profile
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_fallback_and_explicit_auto_never_materialize_as_forced_dlss() {
+        let mut empty = LosslessIni::parse("");
+        let qs = empty.to_quick_settings();
+        assert_eq!(qs.upscaler, Provider::Dlss);
+        assert_eq!(qs.upscaler_mode, Some("quality"));
+        assert_eq!(qs.frame_generator, Provider::Auto);
+        empty.apply_edit(QuickEdit::Resident(true));
+        assert_eq!(empty.get("upscaler"), None);
+        assert_eq!(empty.get("upscaler_mode"), None);
+        assert_eq!(empty.get("frame_generator"), None);
+        let mut auto =
+            LosslessIni::parse("[display]\nupscaler = default\nupscaler_mode = default\n");
+        auto.apply_edit(QuickEdit::Resident(true));
+        assert_eq!(auto.to_quick_settings().upscaler, Provider::Auto);
+        assert_eq!(auto.get("upscaler"), Some("default"));
+        assert_eq!(auto.get("upscaler_mode"), Some("default"));
+    }
+
+    #[test]
+    fn provider_selection_never_enables_or_rewrites_other_controls() {
+        let mut doc = LosslessIni::parse("[display]\n");
+        assert_eq!(doc.to_quick_settings(), QuickSettings::default());
+        doc.apply_edit(QuickEdit::Generator(Provider::Xess));
+        assert_eq!(doc.serialize(), "[display]\nframe_generator = xess\n");
+        doc.apply_edit(QuickEdit::Upscaler(Provider::Xess));
+        let qs = doc.to_quick_settings();
+        assert_eq!(qs.upscaler, Provider::Xess);
+        assert_eq!(qs.frame_generator, Provider::Xess);
+        assert_eq!(qs.frame_gen, FrameGenPreset::Off);
+        assert_eq!(doc.get("upscaler_mode"), None);
+        assert_eq!(doc.get("frame_generation_enabled"), None);
+        doc.apply_edit(QuickEdit::FrameGen(FrameGenPreset::X3));
+        doc.apply_edit(QuickEdit::Upscaler(Provider::Dlss));
+        assert_eq!(doc.get("frame_generator"), Some("xess"));
+        assert_eq!(doc.get("frame_generation_enabled"), Some("on"));
+        doc.apply_edit(QuickEdit::FrameGen(FrameGenPreset::Off));
+        assert_eq!(doc.get("frame_generator"), Some("xess"));
+        assert_eq!(doc.get("frame_generation"), Some("3x"));
+        assert_eq!(doc.to_quick_settings().frame_gen, FrameGenPreset::Off);
+        doc.apply_edit(QuickEdit::Generator(Provider::Auto));
+        assert_eq!(doc.get("frame_generator"), Some("default"));
+        assert_eq!(doc.get("upscaler"), Some("dlss"));
+    }
+
+    #[test]
+    fn unrelated_edits_preserve_raw_requests_and_all_quality_modes() {
+        for (name, provider) in [
+            ("default", Provider::Auto),
+            ("dlss", Provider::Dlss),
+            ("fsr", Provider::Fsr),
+            ("XeSs", Provider::Xess),
+            ("future", Provider::Custom),
+        ] {
+            for (token, _) in SCALE_PRESETS {
+                let display = format!(
+                    "[display]\r\nupscaler = off\r\nUPSCALER = {name} ; keep\r\nupscaler_mode = {token}\r\n\
+                     ray_reconstruction = on\r\nframe_generator = {name} # keep\r\n\
+                     frame_generation_enabled = on\r\nframe_generation = 4x\r\n"
+                );
+                let mut doc = LosslessIni::parse(&display);
+                doc.apply_edit(QuickEdit::Hud(HudMode::Minimal));
+                assert!(doc.serialize().starts_with(&display));
+                let qs = doc.to_quick_settings();
+                assert_eq!((qs.upscaler, qs.frame_generator), (provider, provider));
+                assert_eq!(qs.upscaler_mode, Some(token));
+                assert_eq!(qs.frame_gen, FrameGenPreset::X4);
+                doc.apply_edit(QuickEdit::Scale("native"));
+                assert_eq!(doc.get("upscaler"), Some(name));
+                assert_eq!(doc.get("frame_generator"), Some(name));
+                assert_eq!(doc.get("ray_reconstruction"), Some("on"));
+            }
+        }
+    }
 
     #[test]
     fn lossless_roundtrip_preserves_comments_and_pass8_dials() {
@@ -424,7 +606,7 @@ overlay_style = default
 console_profile = default
 high_vram_resident = on
 global_illumination_quality = high
-full_rt = default
+full_rt = on
 
 [advanced]
 ; Keep Pass 8 hidden dials intact
@@ -437,15 +619,15 @@ sharpen_intensity = 0.5
         let mut qs = doc.to_quick_settings();
         assert!(qs.high_vram_resident);
         assert_eq!(qs.console_profile, ConsoleProfile::SeriesX);
-        assert_eq!(qs.upscaler, UpscalerPreset::DlssQuality);
-        assert_eq!(qs.frame_gen, FrameGenPreset::Dlss2x);
-        assert!(!qs.full_rt);
+        assert_eq!(qs.upscaler, Provider::Dlss);
+        assert_eq!(qs.upscaler_mode, Some("quality"));
+        assert_eq!(qs.frame_gen, FrameGenPreset::X2);
         assert_eq!(qs.hud_mode, HudMode::Off);
 
-        qs.frame_gen = FrameGenPreset::Dlss4x;
+        qs.frame_gen = FrameGenPreset::X4;
         qs.hud_mode = HudMode::Extended;
-        qs.full_rt = true;
-        doc.apply_quick_settings(&qs);
+        doc.apply_edit(QuickEdit::FrameGen(qs.frame_gen));
+        doc.apply_edit(QuickEdit::Hud(qs.hud_mode));
         let serialized = doc.serialize();
 
         assert!(serialized.contains("; Header comment stays verbatim"));
@@ -458,6 +640,7 @@ sharpen_intensity = 0.5
         assert!(serialized.contains("frame_generation = 4x"));
         assert!(serialized.contains("perf_overlay = on"));
         assert!(serialized.contains("overlay_style = extended"));
+        // Retired full_rt line is tolerated cleanly without crashing or corrupting the INI.
         assert!(serialized.contains("full_rt = on"));
 
         // Parse back and verify exact round-trip.

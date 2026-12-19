@@ -32,6 +32,7 @@ fn shader(stage: &'static str, hash: &str) -> Shader {
         hash: hash.to_owned(),
         console_code: vec![7; 4],
         translated: OnceLock::new(),
+        baseline: OnceLock::new(),
         masked: OnceLock::new(),
     }
 }

@@ -134,6 +134,20 @@ impl PendingIndirect {
     }
 }
 
+/// Emits one single-argument graphics `ExecuteIndirect(1)` for a Phase 4 `MegaIndirect`
+/// passthrough bucket (`< 3` draws or signature fallback).
+pub(super) fn emit_passthrough_indirect(
+    list: &HostList,
+    kind: u32,
+    stride: u32,
+    buf: &ID3D12Resource,
+    offset: u64,
+) {
+    if let Some(sig) = command_signature(kind, stride) {
+        emit_execute_indirect(list, false, &sig, 1, buf, offset, None, 0);
+    }
+}
+
 /// Emits one `ExecuteIndirect` call either into the active `CmdStream` or directly onto D3D12.
 #[allow(clippy::too_many_arguments)]
 fn emit_execute_indirect(
@@ -146,12 +160,17 @@ fn emit_execute_indirect(
     count_buf: Option<&ID3D12Resource>,
     count_off: u64,
 ) {
+    list.keep(sig);
+    list.keep(arg_buf);
+    if let Some(cnt) = count_buf {
+        list.keep(cnt);
+    }
     if list.coalesce.push_execute_indirect(
         list, !dispatch, sig, max_count, arg_buf, arg_off, count_buf, count_off,
     ) {
         return;
     }
-    // SAFETY: `list` is open with bound state; all COM objects are live for the flight.
+    // SAFETY: `list` is open with bound state; all COM objects are kept for the flight.
     unsafe {
         list.d3d_list()
             .ExecuteIndirect(sig, max_count, arg_buf, arg_off, count_buf, count_off);
@@ -290,16 +309,37 @@ pub(super) fn runs_kind(kind: Option<Indirect>, rect_topology: bool, shape: Shap
 }
 
 impl State {
-    /// Flushes any pending coalesced `ExecuteIndirect` batch onto `list` in exact
-    /// program order. Fast 1-branch no-op when no batch is pending.
+    /// Flushes any pending coalesced `ExecuteIndirect` batch and any buffered
+    /// Phase 4 `MegaIndirect` draws onto `list` in exact program order.
+    /// Fast branch-predicted no-op (zero atomics) when nothing is pending.
     #[inline]
     pub(crate) fn flush_pending_indirect(&mut self, list: &HostList) {
+        self.flush_pending_with(list, crate::omnissiah_mega_indirect::FlushReason::Barrier);
+    }
+
+    /// Flushes pending legacy indirect and Phase 4 `MegaIndirect` batches with
+    /// an explicit [`crate::omnissiah_mega_indirect::FlushReason`] for telemetry.
+    #[inline]
+    pub(crate) fn flush_pending_with(
+        &mut self,
+        list: &HostList,
+        reason: crate::omnissiah_mega_indirect::FlushReason,
+    ) {
         self.last_indirect = None;
-        let Some(p) = self.pending_indirect.take() else {
+        let had_legacy = self.pending_indirect.is_some();
+        let had_mega = !self.mega_collector.is_empty();
+        if !had_legacy && !had_mega {
             return;
-        };
+        }
         list.set_pending_indirect(false);
-        self.emit_pending_indirect(list, p);
+        if let Some(p) = self.pending_indirect.take() {
+            self.emit_pending_indirect(list, p);
+        }
+        if had_mega {
+            let mut batch = std::mem::take(&mut self.mega_collector);
+            batch.flush_into_list(list, reason, self);
+            self.mega_collector = batch;
+        }
     }
 
     #[cold]
@@ -414,6 +454,65 @@ impl State {
         if !dispatch && (self.quad_masked_out() || self.csm_cascade_skipped(list)) {
             return true;
         }
+
+        // Phase 4 Omnissiah Frame Graph: capture single-record graphics/mesh
+        // `ExecuteIndirect(1)` draws (even when `b0` constants or Root CBV/SRVs
+        // change every draw!) into `MegaDrawCollector` for multi-argument collapsing.
+        if !dispatch
+            && max == 1
+            && count.is_none()
+            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect_gpu()
+            && let Some(mega_kind) =
+                crate::omnissiah_mega_indirect::MegaDrawKind::from_indirect_kind(kind)
+            && stride >= mega_kind.tail_bytes()
+            && stride % 4 == 0
+            && let Some(host) = crate::pipeline::host_pipeline(pipeline)
+        {
+            let rect_topology = self.fixed.topology() == TOPOLOGY_RECTS;
+            let may_halve = class == Some(Indirect::Plain) && rect_topology && !host.rects;
+            let shape = Shape {
+                compute: host.compute,
+                mesh: host.mesh,
+                rect_stage: host.rects,
+                per_vertex: may_halve && host.inputs.iter().any(|input| !input.per_instance),
+            };
+            if runs_kind(class, rect_topology, shape)
+                && !first_triangle_only(class, rect_topology, shape)
+                && let Some(records) =
+                    self.finds
+                        .find(first_record, u64::from(stride), Seeker::Indirect)
+            {
+                let offset = records.offset(first_record);
+                if offset % 4 == 0 {
+                    records.refresh(
+                        list,
+                        first_record,
+                        u64::from(stride),
+                        crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, u64::from(stride)),
+                    );
+                    let tail = crate::omnissiah_mega_indirect::MegaDrawTail::Indirect {
+                        buf: records.buffer.clone(),
+                        offset,
+                        stride,
+                        kind_u32: kind,
+                    };
+                    if self
+                        .capture_mega_draw(
+                            list,
+                            host,
+                            mega_kind,
+                            crate::omnissiah_mega_indirect::MegaSourceMode::GpuIndirect,
+                            tail,
+                        )
+                        .is_some()
+                    {
+                        self.counts.draws += 1;
+                        return true;
+                    }
+                }
+            }
+        }
+
         let indirect_coalesce = crate::perf_flags::opt_indirect_coalesce();
         if indirect_coalesce {
             COALESCE_STATS[STAT_TOTAL_INDIRECT].fetch_add(1, Ordering::Relaxed);
@@ -527,9 +626,23 @@ impl State {
             {
                 COALESCE_STATS[STAT_EPOCH_BREAKS].fetch_add(1, Ordering::Relaxed);
             }
-            self.flush_pending_indirect(list);
-        } else if self.pending_indirect.is_some() {
-            self.flush_pending_indirect(list);
+            self.flush_pending_with(
+                list,
+                if dispatch {
+                    crate::omnissiah_mega_indirect::FlushReason::ComputeDispatch
+                } else {
+                    crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw
+                },
+            );
+        } else if self.pending_indirect.is_some() || !self.mega_collector.is_empty() {
+            self.flush_pending_with(
+                list,
+                if dispatch {
+                    crate::omnissiah_mega_indirect::FlushReason::ComputeDispatch
+                } else {
+                    crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw
+                },
+            );
         }
 
         let refuse = |_why: std::fmt::Arguments| {
@@ -537,7 +650,7 @@ impl State {
             crate::pipeline::note_why(format!("indirect kind {kind}: {_why}"));
             false
         };
-        let Some(host) = crate::pipeline::host_pipeline(pipeline) else {
+        let Some(mut host) = crate::pipeline::host_pipeline(pipeline) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(pipeline);
             return false;
@@ -565,6 +678,20 @@ impl State {
                 host.mesh,
                 self.fixed.topology()
             ));
+        }
+        let mut fg_hook_swapped = false;
+        if dispatch
+            && pegasus_framegraph::has_hooks()
+            && let Some(hash) = host.stages.first().map(|stage| stage.shader.hash.as_str())
+        {
+            match crate::omnissiah_rt_plugins::before_compute_dispatch(self, host, hash) {
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Keep => {}
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Suppress => return true,
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
+                    host = alt;
+                    fg_hook_swapped = true;
+                }
+            }
         }
         let span = u64::from(stride) * u64::from(max.max(1));
         let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
@@ -644,6 +771,13 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        let program = match dispatch {
+            true => host.stages.first().map(|stage| stage.shader.hash.as_str()),
+            false => None,
+        };
+        if let Some(hash) = program {
+            crate::rr::before_compute(list, self, hash);
+        }
         let prepared = match class {
             Some(Indirect::Plain) => self.prepare_with(list, host, Feed::Vertices),
             Some(Indirect::Indexed) => self.prepare_with(list, host, Feed::Indexed),
@@ -654,12 +788,8 @@ impl State {
         if !prepared {
             return refuse(format_args!("prepare failed"));
         }
-        let program = match dispatch {
-            true => host.stages.first().map(|stage| stage.shader.hash.as_str()),
-            false => None,
-        };
         if let Some(hash) = program {
-            crate::rr::note_raytrace_vbuffer(self, hash);
+            crate::rr::note_raytrace_vbuffer(self, host, hash);
             if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
                 return true;
             }
@@ -670,7 +800,13 @@ impl State {
         // Call #1 emits immediately with zero COM clones or deferred flushes; only if
         // call #2 arrives at identical `(list_id, state_epoch, fence_epoch, kind, stride)`
         // does `PendingIndirect` activate for zero-rebind Fast-path A/B coalescing.
-        let special_compute = program.is_some_and(crate::shadow_atlas::touches_shader);
+        let special_compute = fg_hook_swapped
+            || program.is_some_and(|h| {
+                crate::shadow_atlas::touches_shader(h)
+                    || crate::rr::touches_shader(h)
+                    || (pegasus_framegraph::has_hooks()
+                        && crate::omnissiah_rt_plugins::touches_shader(h))
+            });
         #[cfg(feature = "diagnostics")]
         let diag_active = crate::passrec::is_recording()
             || crate::capture::bytes_wanted().is_some()
@@ -680,6 +816,7 @@ impl State {
         let diag_active = crate::diag_snapshot::is_recording();
         let can_continue = indirect_coalesce
             && !diag_active
+            && !host.has_promoted
             && max == 1
             && count.is_none()
             && parts.is_none()
@@ -687,6 +824,10 @@ impl State {
             && !special_compute
             && !list.queries().any_open()
             && !crate::host::dred_on();
+
+        if host.has_promoted {
+            self.last_indirect = None;
+        }
 
         if can_continue {
             #[cfg(not(feature = "diagnostics"))]
@@ -804,6 +945,7 @@ impl State {
         Self::recorded(list, &mut watched);
         if let Some(hash) = program {
             crate::shadow_atlas::unpack_after_denoise(list, self, hash);
+            crate::rr::after_compute(list, self, hash);
         }
         #[cfg(feature = "diagnostics")]
         {

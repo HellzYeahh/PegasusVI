@@ -7,7 +7,7 @@
 //! The list records no layout change for a title texture: the title's
 //! barriers already have it where a use needs it (`crate::barriers`).
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES};
@@ -16,6 +16,7 @@ use super::{
     HostList, TextureUse, WRITE_STATES, legal_for, record_plane_pass, record_twin_copy, transition,
     use_class,
 };
+use crate::dlssfg::FgProvider;
 use crate::resource::{HostTexture, Twin};
 
 /// Legacy resource states (`D3D12_RESOURCE_STATE_*`) named here.
@@ -35,6 +36,66 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The key a texture's host copy is filed under: its address.
 fn key_of<T>(shared: &Arc<T>) -> usize {
     Arc::as_ptr(shared) as usize
+}
+
+// Debug evidence travels with the recording, including detached lists.
+// A reset discards it with the other holds. Never key it by a guest pointer.
+struct DepthCheck {
+    texture: Arc<HostTexture>,
+    provider: FgProvider,
+    checked: AtomicBool,
+}
+
+static WATCHING: AtomicU64 = AtomicU64::new(0);
+// Recorded, first submissions, replays, discarded before submission, incompatible.
+static ORDERED: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+
+impl Drop for DepthCheck {
+    fn drop(&mut self) {
+        if !self.checked.load(Ordering::Relaxed) {
+            ORDERED[self.provider.slot()][3].fetch_add(1, Ordering::Relaxed);
+        }
+        WATCHING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// Mirror HostTexture's Layouts::set. A zero mip count encodes a flat
+// subresource index (or ALL). Otherwise each axis must include zero.
+fn layout_at_zero(ranges: impl DoubleEndedIterator<Item = ([u32; 6], u32)>) -> Option<u32> {
+    ranges
+        .rev()
+        .find_map(|([mip, mips, slice, slices, plane, planes], layout)| {
+            let covers = if mips == 0 {
+                mip == u32::MAX || mip == 0
+            } else {
+                mip == 0 && slice == 0 && slices > 0 && plane == 0 && planes > 0
+            };
+            covers.then_some(layout)
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn subresource_zero_follows_only_covering_barriers() {
+    let all = (crate::barriers::WHOLE, 1);
+    let zero = ([0; 6], 2);
+    let other = ([1, 0, 0, 0, 0, 0], 3);
+    let ranged = ([0, 3, 0, 1, 0, 2], 4);
+    let unrelated = [
+        other,
+        ([1, 3, 0, 1, 0, 1], 5),
+        ([0, 1, 1, 1, 0, 1], 6),
+        ([0, 1, 0, 1, 1, 1], 7),
+        ([0, 1, 0, 0, 0, 1], 8),
+        ([0, 1, 0, 1, 0, 0], 9),
+    ];
+    assert_eq!(layout_at_zero(unrelated.into_iter()), None);
+    let submitted = [zero, other];
+    let layout = |local: &[_]| layout_at_zero(submitted.iter().chain(local).copied());
+    assert_eq!(layout(&unrelated), Some(2));
+    assert_eq!(layout(&[all, ranged, other]), Some(4));
+    assert_eq!(layout(&[ranged, all]), Some(1));
+    assert_eq!(layout(&[all, zero, other]), Some(2));
 }
 
 impl TextureUse {
@@ -183,11 +244,72 @@ impl HostList {
         held(&self.entries).push((Arc::clone(host_copy), range, layout));
     }
 
+    /// The SR binding must have named this exact copy as a shader read.
+    pub(crate) fn fg_shader_read(&self, texture: &Arc<HostTexture>) -> bool {
+        const SRV: u32 = 0x40;
+        legal_for(texture.bind_flags(), SRV) == SRV
+            && held(&self.named).get(&key_of(texture)).is_some_and(|use_| {
+                Arc::ptr_eq(&use_._copy, texture)
+                    && use_.last == super::TEXTURE_READ
+                    && use_.seen & SRV != 0
+            })
+    }
+
+    pub(crate) fn verify_fg_depth(&self, texture: &Arc<HostTexture>, provider: FgProvider) {
+        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*DEBUG.get_or_init(|| pegasus_core::switch::on("PEGASUS_D3D12_DEBUG")) {
+            return;
+        }
+        WATCHING.fetch_add(1, Ordering::Relaxed);
+        ORDERED[provider.slot()][0].fetch_add(1, Ordering::Relaxed);
+        self.hold(Box::new(DepthCheck {
+            texture: texture.clone(),
+            provider,
+            checked: AtomicBool::new(false),
+        }));
+    }
+
+    pub(crate) fn fg_depth_totals(provider: FgProvider) -> [u64; 5] {
+        std::array::from_fn(|i| ORDERED[provider.slot()][i].load(Ordering::Relaxed))
+    }
+
+    #[cold]
+    fn check_incoming_depth(&self) {
+        let work = self.deferred();
+        for check in work
+            .held
+            .iter()
+            .filter_map(|item| item.downcast_ref::<DepthCheck>())
+        {
+            // There was no covering barrier before the copy. At this point
+            // all preceding lists, including folded barriers, have published.
+            let layout = layout_at_zero(check.texture.barrier_ranges().into_iter());
+            let replay = check.checked.swap(true, Ordering::Relaxed);
+            let counts = &ORDERED[check.provider.slot()];
+            counts[1 + usize::from(replay)].fetch_add(1, Ordering::Relaxed);
+            if !crate::dlssfg::copy_layout(layout, self.is_compute_type())
+                && counts[4].fetch_add(1, Ordering::Relaxed) == 0
+            {
+                crate::dlssfg::ordered_depth_failure(
+                    check.provider,
+                    format!(
+                        "FG ordered depth BLOCKER: list={} layout={layout:?} compute={} replay={replay}",
+                        self.id(),
+                        self.is_compute_type()
+                    ),
+                );
+            }
+        }
+    }
+
     /// At the list's submission, in the title's order: each texture takes
     /// the layouts the list's barriers leave it in
     /// (`crate::resource::HostTexture::stated`), with the entries locked
     /// the whole time.
     pub(super) fn layouts_submitted(&self) {
+        if WATCHING.load(Ordering::Relaxed) != 0 {
+            self.check_incoming_depth();
+        }
         let entries = held(&self.entries);
         for (host_copy, range, layout) in entries.iter() {
             host_copy.stated(*range, *layout);
@@ -210,6 +332,33 @@ impl HostList {
             .filter(|(texture, _, _)| Arc::ptr_eq(texture, host_copy))
             .last();
         Some(own.map_or(submitted, |&(_, _, layout)| layout))
+    }
+
+    /// Only an ordered barrier in this recording proves the local before-layout
+    /// for a corrective SR transition. Earlier lists may still await submission.
+    pub(crate) fn layout_zero_local(&self, host_copy: &Arc<HostTexture>) -> Option<u32> {
+        let entries = held(&self.entries);
+        layout_at_zero(entries.iter().filter_map(|(texture, range, layout)| {
+            Arc::ptr_eq(texture, host_copy).then_some((*range, *layout))
+        }))
+    }
+
+    /// Effective mip/slice/plane zero layout and whether it is local.
+    pub(crate) fn layout_zero_with_source(
+        &self,
+        host_copy: &Arc<HostTexture>,
+    ) -> (Option<u32>, bool) {
+        match self.layout_zero_local(host_copy) {
+            Some(layout) => (Some(layout), true),
+            None => (
+                layout_at_zero(host_copy.barrier_ranges().into_iter()),
+                false,
+            ),
+        }
+    }
+
+    pub(crate) fn layout_zero_now(&self, host_copy: &Arc<HostTexture>) -> Option<u32> {
+        self.layout_zero_with_source(host_copy).0
     }
 
     /// One of the layer's own textures (`crate::resource::HostTexture::resting_state`)

@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::json::JsonWriter;
 use crate::{
-    agility12, cardmem, csm_stagger, dlss, dlssfg, host, hostmem, overlay, resident, rr, rt,
+    agility12, cardmem, csm_stagger, dlss, dlssfg, dlssnr, host, hostmem, low_vram, overlay,
+    resident, rr, rt,
 };
 
 /// Snapshot of HLE-side settings, controls, and Scaleform prompt telemetry.
@@ -56,6 +57,7 @@ pub(crate) struct CapturedState {
     pub(crate) timestamp_utc: String,
     pub(crate) pix_wpix: Option<String>,
     pub(crate) console: &'static str,
+    pub(crate) anvilsim: pegasus_core::sim::SimEnvelope,
     pub(crate) cpu_brand: String,
     pub(crate) cpu_base_mhz: u32,
     pub(crate) cpu_threads: usize,
@@ -81,13 +83,32 @@ pub(crate) struct CapturedState {
     pub(crate) resident_eligible: bool,
     pub(crate) resident_active: bool,
     pub(crate) resident_pressure: &'static str,
+    pub(crate) resident_vram_pressure: &'static str,
+    pub(crate) resident_host_pressure: &'static str,
     pub(crate) resident_soft_ceiling_mb: u64,
     pub(crate) resident_kept_mip_cap_mb: u64,
     pub(crate) resident_bar_uploads: (u64, u64),
+    pub(crate) low_vram_active: bool,
+    pub(crate) low_vram_auto_mip_drop: u32,
+    pub(crate) low_vram_shared_spill_latched: bool,
     pub(crate) omm_policy: rt::OmmPolicySnapshot,
     pub(crate) omm_stats: rt::OmmTelemetrySnapshot,
     pub(crate) csm_stats: csm_stagger::StaggerSnapshot,
     pub(crate) coalesce_stats: crate::pegasus_coalesce::CoalesceSnapshot,
+    pub(crate) framegraph_enabled: bool,
+    pub(crate) framegraph_scoped_barriers: bool,
+    pub(crate) framegraph_unified_arena: bool,
+    pub(crate) framegraph_dag: bool,
+    pub(crate) framegraph_dag_wave_pack: bool,
+    pub(crate) framegraph_parallel_replay: bool,
+    pub(crate) framegraph_auto_async: bool,
+    pub(crate) framegraph_mega_indirect: bool,
+    pub(crate) framegraph_mega_indirect_gpu: bool,
+    pub(crate) framegraph_rt_superbatch: bool,
+    pub(crate) framegraph_stats: pegasus_framegraph::TelemetrySnapshot,
+    pub(crate) framegraph_mega_stats: crate::omnissiah_mega_indirect::MegaTelemetrySnapshot,
+    pub(crate) framegraph_rt_superbatch_stats: rt::SuperBatchSnapshot,
+    pub(crate) framegraph_rt_plugins: crate::omnissiah_rt_plugins::RtPluginsTelemetrySnapshot,
     pub(crate) submit_stats: crate::pegasus_submit::SubmitWaiterSnapshot,
     pub(crate) upscaler_backend: &'static str,
     pub(crate) upscaler_scale: f32,
@@ -98,8 +119,16 @@ pub(crate) struct CapturedState {
     pub(crate) rr_hit_dist_passes: u64,
     pub(crate) fg_provider: Option<&'static str>,
     pub(crate) fg_extra_frames: u32,
+    pub(crate) fg_stats: dlssfg::FgTelemetrySnapshot,
+    pub(crate) dlssnr_stats: dlssnr::NrTelemetrySnapshot,
     pub(crate) scene_res: Option<[u32; 2]>,
     pub(crate) output_res: Option<[u32; 2]>,
+    pub(crate) hdr_requested: bool,
+    pub(crate) hdr_active: bool,
+    pub(crate) hdr_paper_white_nits: f32,
+    pub(crate) hdr_peak_nits: f32,
+    pub(crate) hdr_world_space: &'static str,
+    pub(crate) hdr_ui_space: &'static str,
     pub(crate) camera: Option<dlssfg::Camera>,
     pub(crate) log_errors: u64,
     pub(crate) log_warns: u64,
@@ -107,6 +136,10 @@ pub(crate) struct CapturedState {
     pub(crate) dispatches_total: u64,
     pub(crate) draws_dropped_total: u64,
     pub(crate) pso_counts: [u64; 4],
+    pub(crate) low1_pct_of_median: f64,
+    pub(crate) draw_sawtooth_sd: f64,
+    pub(crate) commit_spare_gib: Option<f64>,
+    pub(crate) rr_hit_dist_pct: Option<f64>,
     pub(crate) hle: HleStateSnapshot,
     pub(crate) app: AppStateSnapshot,
 }
@@ -136,7 +169,7 @@ fn query_sys_ram() -> (u64, u64) {
         msx.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: properly sized `MEMORYSTATUSEX` out-pointer.
         if unsafe { GlobalMemoryStatusEx(&mut msx) } != 0 {
-            return (msx.ullTotalPhys, msx.ullAvailPhys);
+            return pegasus_core::sim::clamp_physical_ram(msx.ullTotalPhys, msx.ullAvailPhys);
         }
     }
     (0, 0)
@@ -223,6 +256,7 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
     let upscaler_backend = match backend_id {
         dlss::DLSS => "DLSS",
         dlss::FSR => "FSR",
+        dlss::XESS => "XeSS",
         _ => "Native TAA2",
     };
     let scene_res = if rw > 0 && rh > 0 {
@@ -240,16 +274,27 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
     let hle = HLE_PROVIDER.get().map_or_else(Default::default, |cb| cb());
     let app = APP_PROVIDER.get().map_or_else(Default::default, |cb| cb());
 
-    let console = match crate::console::current() {
-        crate::console::Console::SeriesX => "Xbox Series X",
-        crate::console::Console::SeriesS => "Xbox Series S",
+    let console = crate::console::current().name();
+    let (hdr_world_space, hdr_ui_space) = crate::planes::plane_space_labels();
+    let rr_active = dlss::ray_reconstruction_active();
+    let rr_passes = rr::passes();
+    let rr_hit_dist_passes = rr::hit_distance_passes();
+    let rr_hit_dist_pct = if rr_active && rr_passes > 0 {
+        Some(((rr_hit_dist_passes as f64 / rr_passes as f64) * 100.0).clamp(0.0, 100.0))
+    } else {
+        None
     };
+    let frametimes = super::snapshot_frametimes();
+    let low1_pct_of_median = super::compute_low1_pct_of_median(&frametimes);
+    let draw_sawtooth_sd = super::snapshot_draw_sawtooth_sd();
+    let commit_spare_gib = host::commit_status().map(|c| c.spare as f64 / 1_073_741_824.0);
 
     CapturedState {
         frame_idx,
         timestamp_utc: format_utc_iso_now(),
         pix_wpix,
         console,
+        anvilsim: pegasus_core::sim::envelope(),
         cpu_brand: specs.cpu_brand,
         cpu_base_mhz: specs.base_mhz,
         cpu_threads: specs.threads,
@@ -275,25 +320,52 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
         resident_eligible: resident::is_eligible(),
         resident_active: resident::is_active(),
         resident_pressure: resident::pressure().label(),
+        resident_vram_pressure: resident::vram_pressure().label(),
+        resident_host_pressure: resident::host_memory_pressure().label(),
         resident_soft_ceiling_mb: soft_ceiling_bytes >> 20,
         resident_kept_mip_cap_mb: kept_mip_cap_bytes >> 20,
         resident_bar_uploads: resident::bar_upload_totals(),
+        low_vram_active: low_vram::is_active(),
+        low_vram_auto_mip_drop: low_vram::auto_mip_drop(),
+        low_vram_shared_spill_latched: low_vram::is_shared_spill_latched(),
         omm_policy: rt::omm_policy_snapshot(),
         omm_stats: rt::omm_telemetry_snapshot(),
         csm_stats: csm_stagger::snapshot(),
         coalesce_stats: crate::pegasus_coalesce::snapshot(),
+        framegraph_enabled: pegasus_framegraph::framegraph_enabled(),
+        framegraph_scoped_barriers: pegasus_framegraph::scoped_barriers_enabled(),
+        framegraph_unified_arena: pegasus_framegraph::unified_arena_enabled(),
+        framegraph_dag: pegasus_framegraph::dag_enabled(),
+        framegraph_dag_wave_pack: pegasus_framegraph::dag_wave_pack_enabled(),
+        framegraph_parallel_replay: pegasus_framegraph::parallel_replay_enabled(),
+        framegraph_auto_async: pegasus_framegraph::auto_async_enabled(),
+        framegraph_mega_indirect: pegasus_framegraph::mega_indirect_enabled(),
+        framegraph_mega_indirect_gpu: crate::omnissiah_mega_indirect::opt_fg_mega_indirect_gpu(),
+        framegraph_rt_superbatch: crate::perf_flags::opt_fg_rt_superbatch(),
+        framegraph_stats: pegasus_framegraph::snapshot_cumulative(),
+        framegraph_mega_stats: crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot(),
+        framegraph_rt_superbatch_stats: rt::superbatch_telemetry_snapshot(),
+        framegraph_rt_plugins: crate::omnissiah_rt_plugins::telemetry_snapshot(),
         submit_stats: crate::pegasus_submit::snapshot(),
         upscaler_backend,
         upscaler_scale: dlss::active_scale(),
         fsr_version: crate::fsr::runtime_version(),
         rr_available: dlss::ray_reconstruction_available(),
-        rr_active: dlss::ray_reconstruction_active(),
-        rr_passes: rr::passes(),
-        rr_hit_dist_passes: rr::hit_distance_passes(),
+        rr_active,
+        rr_passes,
+        rr_hit_dist_passes,
         fg_provider: dlssfg::active_provider().map(|p| p.label()),
         fg_extra_frames: dlssfg::extra_frames(),
+        fg_stats: dlssfg::telemetry_snapshot(),
+        dlssnr_stats: dlssnr::telemetry_snapshot(),
         scene_res,
         output_res,
+        hdr_requested: crate::hdr::hdr_enabled(),
+        hdr_active: crate::hdr::hdr_active(),
+        hdr_paper_white_nits: crate::hdr::paper_white(),
+        hdr_peak_nits: crate::hdr::peak_nits(),
+        hdr_world_space,
+        hdr_ui_space,
         camera: dlssfg::read_camera(),
         log_errors,
         log_warns,
@@ -301,6 +373,10 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
         dispatches_total: crate::draw::dispatched(),
         draws_dropped_total: crate::draw::drops_so_far(),
         pso_counts: crate::pipeline::pso_counts(),
+        low1_pct_of_median,
+        draw_sawtooth_sd,
+        commit_spare_gib,
+        rr_hit_dist_pct,
         hle,
         app,
     }
@@ -316,6 +392,16 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_u64("frame_idx", st.frame_idx);
     w.key_str("console_profile", st.console);
     w.key_opt_str("pix_wpix", st.pix_wpix.as_deref());
+
+    // AnvilSim simulated mid-range hardware envelope
+    w.key_object("anvilsim");
+    w.key_str("engine", pegasus_core::sim::SUBSYSTEM_IDENTITY);
+    w.key_bool("active", st.anvilsim.active);
+    w.key_opt_u64("vram_mb", st.anvilsim.vram_mb);
+    w.key_opt_u64("ram_mb", st.anvilsim.ram_mb);
+    w.key_opt_u64("commit_mb", st.anvilsim.commit_mb);
+    w.key_bool("no_rebar", st.anvilsim.no_rebar);
+    w.end_object();
 
     // Host hardware & GPU capabilities
     w.key_object("host");
@@ -401,6 +487,15 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_opt_str("fg_provider", st.fg_provider);
     w.key_u64("fg_extra_frames", u64::from(st.fg_extra_frames));
     w.key_u64("fg_multiplier", u64::from(st.fg_extra_frames) + 1);
+    w.key_u64("fg_native_frames", st.fg_stats.native_frames);
+    w.key_u64("fg_gen_frames", st.fg_stats.gen_frames);
+    w.key_u64("fg_presents", st.fg_stats.presents);
+    w.key_u64("fg_bypassed", st.fg_stats.bypassed);
+    w.key_u64("fg_no_input", st.fg_stats.no_input);
+    w.key_u64("fg_no_cam", st.fg_stats.no_cam);
+    w.key_u64("fg_fails", st.fg_stats.fails);
+    w.key_u64("fg_dropped_gen", st.fg_stats.dropped_gen);
+    w.key_bool("fg_movie_gate_active", st.fg_stats.movie_gate_active);
     w.key_opt_u32_array(
         "scene_resolution",
         st.scene_res.as_ref().map(|r| r.as_slice()),
@@ -419,6 +514,8 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_bool("eligible", st.resident_eligible);
     w.key_bool("active", st.resident_active);
     w.key_str("pressure", st.resident_pressure);
+    w.key_str("vram_pressure", st.resident_vram_pressure);
+    w.key_str("host_pressure", st.resident_host_pressure);
     w.key_u64("soft_ceiling_mb", st.resident_soft_ceiling_mb);
     w.key_u64("kept_mip_cap_mb", st.resident_kept_mip_cap_mb);
     w.key_u64("bar_upload_allocs", st.resident_bar_uploads.0);
@@ -426,6 +523,25 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
         "bar_upload_mb",
         st.resident_bar_uploads.1 as f64 / 1_048_576.0,
     );
+    w.end_object();
+
+    w.key_object("low_vram");
+    w.key_bool("active", st.low_vram_active);
+    w.key_u64("auto_mip_drop", u64::from(st.low_vram_auto_mip_drop));
+    w.key_bool("shared_spill_latched", st.low_vram_shared_spill_latched);
+    w.key_u64(
+        "shared_spill_watermark_mib",
+        low_vram::SHARED_SPILL_WATERMARK_MIB,
+    );
+    w.key_u64("budget_debounce_mib", low_vram::BUDGET_DEBOUNCE_MIB);
+    w.end_object();
+
+    w.key_object("iron_bind");
+    w.key_str("engine", crate::draw::IRON_BIND_IDENTITY);
+    w.end_object();
+
+    w.key_object("chronos_dial");
+    w.key_str("engine", "ChronosDial");
     w.end_object();
 
     w.key_object("ttdb_streaming");
@@ -498,6 +614,184 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     );
     w.end_object();
 
+    w.key_object("framegraph");
+    w.key_str("dag_engine", pegasus_framegraph::DAG_IDENTITY);
+    w.key_bool("enabled", st.framegraph_enabled);
+    w.key_bool("scoped_barriers", st.framegraph_scoped_barriers);
+    w.key_bool("unified_arena", st.framegraph_unified_arena);
+    w.key_bool("dag", st.framegraph_dag);
+    w.key_bool("dag_wave_pack", st.framegraph_dag_wave_pack);
+    w.key_bool("parallel_replay", st.framegraph_parallel_replay);
+    w.key_bool("auto_async", st.framegraph_auto_async);
+    w.key_bool("mega_indirect", st.framegraph_mega_indirect);
+    w.key_bool("mega_indirect_gpu", st.framegraph_mega_indirect_gpu);
+    w.key_bool("rt_superbatch", st.framegraph_rt_superbatch);
+    w.key_u64(
+        "scoped_buf_barriers",
+        st.framegraph_stats.scoped_buf_barriers,
+    );
+    w.key_u64(
+        "global_barriers_killed",
+        st.framegraph_stats.global_barriers_killed,
+    );
+    w.key_u64(
+        "global_barriers_kept",
+        st.framegraph_stats.global_barriers_kept,
+    );
+    w.key_u64("buf_resolve_shadow", st.framegraph_stats.buf_resolve_shadow);
+    w.key_u64(
+        "buf_resolve_heapfeed",
+        st.framegraph_stats.buf_resolve_heapfeed,
+    );
+    w.key_u64("buf_resolve_pieces", st.framegraph_stats.buf_resolve_pieces);
+    w.key_u64("buf_resolve_miss", st.framegraph_stats.buf_resolve_miss);
+    w.key_u64(
+        "buf_barriers_coalesced",
+        st.framegraph_stats.buf_barriers_coalesced,
+    );
+    w.key_u64("arena_allocs", st.framegraph_stats.arena_allocs);
+    w.key_u64("arena_reuses", st.framegraph_stats.arena_reuses);
+    w.key_u64("dag_passes_tracked", st.framegraph_stats.dag_passes_tracked);
+    w.key_u64("dag_nodes_compiled", st.framegraph_stats.dag_nodes_compiled);
+    w.key_u64("dag_waves_packed", st.framegraph_stats.dag_waves_packed);
+    w.key_u64(
+        "dag_barriers_pruned",
+        st.framegraph_stats.dag_barriers_pruned,
+    );
+    w.key_u64("dag_opaque_fences", st.framegraph_stats.dag_opaque_fences);
+    w.key_u64(
+        "dag_compute_nodes_tracked",
+        st.framegraph_stats.dag_compute_nodes_tracked,
+    );
+    w.key_u64(
+        "dag_buffer_globals_pruned",
+        st.framegraph_stats.dag_buffer_globals_pruned,
+    );
+    w.key_u64(
+        "parallel_replay_batches",
+        st.framegraph_stats.parallel_replay_batches,
+    );
+    w.key_u64(
+        "parallel_replay_lists",
+        st.framegraph_stats.parallel_replay_lists,
+    );
+    w.key_u64(
+        "async_passes_dispatched",
+        st.framegraph_stats.async_passes_dispatched,
+    );
+    w.key_u64(
+        "async_waves_offloaded",
+        st.framegraph_stats.async_waves_offloaded,
+    );
+    w.key_u64(
+        "mega_indirect_batches",
+        st.framegraph_mega_stats
+            .mega_batches_out
+            .max(st.framegraph_stats.mega_indirect_batches),
+    );
+    w.key_u64("mega_draws_in", st.framegraph_mega_stats.mega_draws_in);
+    w.key_u64(
+        "mega_batches_out",
+        st.framegraph_mega_stats.mega_batches_out,
+    );
+    w.key_u64(
+        "mega_draws_collapsed",
+        st.framegraph_mega_stats.mega_draws_collapsed,
+    );
+    w.key_u64(
+        "mega_direct_collapsed",
+        st.framegraph_mega_stats.mega_direct_collapsed,
+    );
+    w.key_u64(
+        "mega_indirect_collapsed",
+        st.framegraph_mega_stats.mega_indirect_collapsed,
+    );
+    w.key_u64(
+        "mega_gather_dispatches",
+        st.framegraph_mega_stats.mega_gather_dispatches,
+    );
+    w.key_u64(
+        "mega_gather_bursts",
+        st.framegraph_mega_stats.mega_gather_bursts,
+    );
+    w.key_u64(
+        "mega_sigs_cached",
+        st.framegraph_mega_stats.mega_sigs_cached,
+    );
+    w.key_u64(
+        "mega_flushes_barrier",
+        st.framegraph_mega_stats.mega_flushes_barrier,
+    );
+    w.key_u64(
+        "mega_flushes_state",
+        st.framegraph_mega_stats.mega_flushes_state,
+    );
+    w.key_u64(
+        "mega_flushes_noop_elided",
+        st.framegraph_mega_stats.mega_flushes_noop_elided,
+    );
+    w.key_u64(
+        "rt_superbatch_calls_in",
+        st.framegraph_rt_superbatch_stats.calls_in,
+    );
+    w.key_u64(
+        "rt_superbatch_flushes_out",
+        st.framegraph_rt_superbatch_stats.flushes_out,
+    );
+    w.key_u64(
+        "rt_superbatch_blases_total",
+        st.framegraph_rt_superbatch_stats.blases_total,
+    );
+    w.key_u64(
+        "rt_superbatch_blases_fused",
+        st.framegraph_rt_superbatch_stats.blases_fused,
+    );
+    w.key_u64(
+        "rt_superbatch_scratch_barriers_absorbed",
+        st.framegraph_rt_superbatch_stats.scratch_barriers_absorbed,
+    );
+    w.end_object();
+
+    w.key_object("omnissiah_framegraph");
+    w.key_bool("rt_water_active", st.framegraph_rt_plugins.rt_water_active);
+    w.key_bool(
+        "rt_lights_active",
+        st.framegraph_rt_plugins.rt_lights_active,
+    );
+    w.key_u64("rt_water_swaps", st.framegraph_rt_plugins.rt_water_swaps);
+    w.key_u64(
+        "rt_water_twin_swaps",
+        st.framegraph_rt_plugins.rt_water_twin_swaps,
+    );
+    w.key_u64(
+        "rt_water_budget_swaps",
+        st.framegraph_rt_plugins.rt_water_budget_swaps,
+    );
+    w.key_u64("rt_lights_swaps", st.framegraph_rt_plugins.rt_lights_swaps);
+    w.key_u64(
+        "rt_lights_local_swaps",
+        st.framegraph_rt_plugins.rt_lights_local_swaps,
+    );
+    w.key_u64(
+        "rt_lights_dir_swaps",
+        st.framegraph_rt_plugins.rt_lights_dir_swaps,
+    );
+    w.key_u64(
+        "scene_handles_captured",
+        st.framegraph_rt_plugins.scene_handles_captured,
+    );
+    w.key_u64("tlas_gpu_va", st.framegraph_rt_plugins.tlas_gpu_va);
+    w.key_bool("has_gbuffer", st.framegraph_rt_plugins.has_gbuffer);
+    w.key_bool(
+        "has_water_targets",
+        st.framegraph_rt_plugins.has_water_targets,
+    );
+    w.key_bool(
+        "has_light_buffer",
+        st.framegraph_rt_plugins.has_light_buffer,
+    );
+    w.end_object();
+
     w.key_object("submit_waiter");
     w.key_str("backend", st.submit_stats.backend);
     w.key_u64("ring3_wakes_total", st.submit_stats.ring3_wakes_total);
@@ -516,6 +810,40 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_str("active_device", &st.hle.prompt_active_device);
     w.key_bool("live_refresh", st.hle.prompt_live_refresh);
     w.key_u64("live_swaps", st.hle.prompt_live_swaps);
+    w.end_object();
+
+    w.key_object("hdr10");
+    w.key_str("engine", crate::hdr::HDR_IDENTITY);
+    w.key_bool("requested", st.hdr_requested);
+    w.key_bool("active", st.hdr_active);
+    w.key_f64("paper_white_nits", f64::from(st.hdr_paper_white_nits));
+    w.key_f64("peak_nits", f64::from(st.hdr_peak_nits));
+    w.key_str("world_space", st.hdr_world_space);
+    w.key_str("ui_space", st.hdr_ui_space);
+    w.end_object();
+
+    w.key_object("dlssnr");
+    w.key_bool("available", st.dlssnr_stats.available);
+    w.key_bool("requested", st.dlssnr_stats.requested);
+    w.key_bool("active", st.dlssnr_stats.active);
+    w.key_opt_str(
+        "unavailable_reason",
+        st.dlssnr_stats.unavailable_reason.as_deref(),
+    );
+    w.key_str("preset", st.dlssnr_stats.preset);
+    w.key_u64("style", u64::from(st.dlssnr_stats.style));
+    w.key_f64("intensity", f64::from(st.dlssnr_stats.intensity));
+    w.key_f64("scale", f64::from(st.dlssnr_stats.scale));
+    w.key_u64("scale_pct", u64::from(st.dlssnr_stats.scale_pct));
+    w.key_u32_array("working_res", &st.dlssnr_stats.work_res);
+    w.key_u32_array("output_res", &st.dlssnr_stats.output_res);
+    w.key_u64("evaluated", st.dlssnr_stats.evaluated_frames);
+    w.key_u64("skipped", st.dlssnr_stats.skipped_frames);
+    w.key_u64("skipped_menu", st.dlssnr_stats.skipped_menu);
+    w.key_u64("resets", st.dlssnr_stats.resets);
+    w.key_u64("fails", st.dlssnr_stats.fails);
+    w.key_f64("gpu_eval_ms", f64::from(st.dlssnr_stats.gpu_eval_ms));
+    w.key_f64("gpu_total_ms", f64::from(st.dlssnr_stats.gpu_total_ms));
     w.end_object();
 
     w.end_object(); // subsystems
@@ -550,6 +878,14 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_u64("pipelines_waiting", st.pso_counts[3]);
     w.end_object();
 
+    // Signature pacing & quality telemetry
+    w.key_object("pacing_signature");
+    w.key_f64("low1_pct_of_median", st.low1_pct_of_median);
+    w.key_f64("draw_sawtooth_sd", st.draw_sawtooth_sd);
+    w.key_opt_f64("commit_spare_gib", st.commit_spare_gib);
+    w.key_opt_f64("rr_hit_dist_pct", st.rr_hit_dist_pct);
+    w.end_object();
+
     // Active settings & controls (strictly sanitized values, zero file paths)
     w.key_object("settings");
     for (k, v) in &st.hle.settings {
@@ -567,4 +903,109 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     let mut out = w.into_string();
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_json_exports_cumulative_fg_telemetry_under_upscaling() {
+        let mut st = capture_state(42, None);
+        st.fg_provider = Some("DLSS");
+        st.fg_extra_frames = 3;
+        st.fg_stats = dlssfg::FgTelemetrySnapshot {
+            native_frames: 1200,
+            gen_frames: 3600,
+            presents: 4800,
+            bypassed: 2,
+            no_input: 5,
+            no_cam: 1,
+            fails: 0,
+            dropped_gen: 3,
+            movie_gate_active: false,
+        };
+        let json = format_state_json(&st);
+        for needle in [
+            "\"anvilsim\": {",
+            "\"engine\": \"AnvilSim\"",
+            "\"no_rebar\":",
+            "\"low_vram\": {",
+            "\"shared_spill_watermark_mib\": 1152",
+            "\"budget_debounce_mib\": 288",
+            "\"iron_bind\": {",
+            "\"engine\": \"IronBind\"",
+            "\"chronos_dial\": {",
+            "\"engine\": \"ChronosDial\"",
+            "\"dag_engine\": \"AegisDAG\"",
+            "\"engine\": \"VesperHDR\"",
+            "\"pacing_signature\": {",
+            "\"low1_pct_of_median\":",
+            "\"draw_sawtooth_sd\":",
+            "\"commit_spare_gib\":",
+            "\"rr_hit_dist_pct\":",
+            "\"fg_native_frames\": 1200",
+            "\"fg_gen_frames\": 3600",
+            "\"fg_presents\": 4800",
+            "\"fg_bypassed\": 2",
+            "\"fg_no_input\": 5",
+            "\"fg_no_cam\": 1",
+            "\"fg_fails\": 0",
+            "\"fg_dropped_gen\": 3",
+            "\"fg_movie_gate_active\": false",
+            "\"hdr10\": {",
+            "\"paper_white_nits\":",
+            "\"dlssnr\": {",
+            "\"skipped_menu\":",
+            "\"working_res\":",
+            "\"vram_pressure\":",
+            "\"host_pressure\":",
+            "\"framegraph\": {",
+            "\"parallel_replay\":",
+            "\"scoped_buf_barriers\":",
+            "\"global_barriers_killed\":",
+            "\"global_barriers_kept\":",
+            "\"buf_barriers_coalesced\":",
+            "\"mega_draws_in\":",
+            "\"mega_batches_out\":",
+            "\"mega_draws_collapsed\":",
+            "\"mega_direct_collapsed\":",
+            "\"mega_indirect_collapsed\":",
+            "\"mega_gather_dispatches\":",
+            "\"mega_gather_bursts\":",
+            "\"mega_flushes_noop_elided\":",
+            "\"mega_indirect_gpu\":",
+            "\"mega_sigs_cached\":",
+            "\"dag_nodes_compiled\":",
+            "\"dag_waves_packed\":",
+            "\"dag_barriers_pruned\":",
+            "\"dag_opaque_fences\":",
+            "\"dag_compute_nodes_tracked\":",
+            "\"dag_buffer_globals_pruned\":",
+            "\"dag_wave_pack\":",
+            "\"parallel_replay_batches\":",
+            "\"parallel_replay_lists\":",
+            "\"async_waves_offloaded\":",
+            "\"rt_superbatch\":",
+            "\"rt_superbatch_calls_in\":",
+            "\"rt_superbatch_flushes_out\":",
+            "\"rt_superbatch_blases_fused\":",
+            "\"rt_superbatch_scratch_barriers_absorbed\":",
+            "\"omnissiah_framegraph\": {",
+            "\"rt_water_active\":",
+            "\"rt_lights_active\":",
+            "\"rt_water_swaps\":",
+            "\"rt_water_twin_swaps\":",
+            "\"rt_water_budget_swaps\":",
+            "\"rt_lights_swaps\":",
+            "\"rt_lights_local_swaps\":",
+            "\"rt_lights_dir_swaps\":",
+            "\"scene_handles_captured\":",
+            "\"has_gbuffer\":",
+            "\"has_water_targets\":",
+            "\"has_light_buffer\":",
+        ] {
+            assert!(json.contains(needle), "missing {needle} in:\n{json}");
+        }
+    }
 }

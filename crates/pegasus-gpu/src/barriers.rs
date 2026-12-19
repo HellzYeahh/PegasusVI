@@ -125,6 +125,26 @@ impl GlobalBarrier {
         }
     }
 
+    /// Crate-internal constructor from explicit `[before, after]` sync and access masks.
+    #[inline]
+    pub(crate) const fn from_parts(stages: [u32; 2], accesses: [u32; 2]) -> Self {
+        Self {
+            sync_before: stages[0],
+            sync_after: stages[1],
+            access_before: accesses[0],
+            access_after: accesses[1],
+        }
+    }
+
+    /// Raw `[sync_before, sync_after]` and `[access_before, access_after]` payload.
+    #[inline]
+    pub(crate) const fn parts(self) -> ([u32; 2], [u32; 2]) {
+        (
+            [self.sync_before, self.sync_after],
+            [self.access_before, self.access_after],
+        )
+    }
+
     /// Whether an indirect argument fetch behind it is ordered by it: its
     /// sync after takes in execute-indirect and its access after is any
     /// access or indirect arguments. (vkd3d-proton decides the same way
@@ -256,6 +276,65 @@ impl BufferBarrier {
             size: u64::MAX,
         }
     }
+
+    /// Constructs a whole-buffer `D3D12_BUFFER_BARRIER` from an already-validated
+    /// [`pegasus_framegraph::hazard::BufferBarrierDesc`].
+    #[inline]
+    pub(crate) fn from_desc(
+        resource: &ID3D12Resource,
+        desc: pegasus_framegraph::hazard::BufferBarrierDesc,
+    ) -> Self {
+        Self {
+            sync_before: desc.sync_before,
+            sync_after: desc.sync_after,
+            access_before: desc.access_before,
+            access_after: desc.access_after,
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+
+    /// Raw borrowed `ID3D12Resource` pointer identity for deduplication/merging.
+    #[inline]
+    pub(crate) fn resource_ptr(&self) -> usize {
+        self.resource as usize
+    }
+
+    /// Resource-agnostic sync/access payload.
+    #[inline]
+    pub(crate) fn desc(&self) -> pegasus_framegraph::hazard::BufferBarrierDesc {
+        pegasus_framegraph::hazard::BufferBarrierDesc::new(
+            self.sync_before,
+            self.sync_after,
+            self.access_before,
+            self.access_after,
+        )
+    }
+
+    /// Replaces this barrier's sync/access fields with a validated descriptor.
+    #[inline]
+    pub(crate) fn set_desc(&mut self, desc: pegasus_framegraph::hazard::BufferBarrierDesc) {
+        self.sync_before = desc.sync_before;
+        self.sync_after = desc.sync_after;
+        self.access_before = desc.access_before;
+        self.access_after = desc.access_after;
+    }
+
+    /// Whether an indirect argument fetch behind this buffer barrier is ordered by it.
+    #[inline]
+    pub(crate) fn feeds_indirect(&self) -> bool {
+        self.desc().feeds_indirect()
+    }
+
+    /// Equivalent `GlobalBarrier` (used only for defensive fail-closed demotion).
+    #[inline]
+    pub(crate) fn as_global(&self) -> GlobalBarrier {
+        GlobalBarrier::between(
+            [self.sync_before, self.sync_after],
+            [self.access_before, self.access_after],
+        )
+    }
 }
 
 /// A texture barrier on a host texture, laid out as
@@ -288,11 +367,42 @@ const _ABI: () = {
     assert!(align_of::<TextureBarrier>() == align_of::<D3D12_TEXTURE_BARRIER>());
 };
 
+/// Returns `true` iff D3D12 barrier layout `l` is strictly legal on a hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (zero `DIRECT_QUEUE_*` or graphics-only layouts).
+#[inline]
+pub(crate) const fn is_compute_legal_layout(l: u32) -> bool {
+    matches!(
+        l,
+        layout::COMMON
+            | layout::GENERIC_READ
+            | layout::UNORDERED_ACCESS
+            | layout::SHADER_RESOURCE
+            | layout::COPY_SOURCE
+            | layout::COPY_DEST
+            | layout::COMPUTE_COMMON
+            | layout::COMPUTE_READ
+            | layout::COMPUTE_UNORDERED
+            | layout::COMPUTE_SHADER
+            | layout::COMPUTE_COPY_SOURCE
+            | layout::COMPUTE_COPY_DEST
+    )
+}
+
 impl TextureBarrier {
     /// Raw borrowed `ID3D12Resource` pointer identity for overlap checks.
     #[inline]
     pub(crate) fn resource_ptr(&self) -> usize {
         self.texture as usize
+    }
+
+    /// Returns `true` if both layouts, syncs, and accesses are strictly legal on a hardware
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list without altering layout semantics.
+    #[inline]
+    pub(crate) const fn is_compute_queue_legal(&self) -> bool {
+        if ((self.sync_before | self.sync_after) & sync::SPLIT) != 0 {
+            return false;
+        }
+        is_compute_legal_layout(self.layout_before) && is_compute_legal_layout(self.layout_after)
     }
 
     /// Promotes `D3D12_BARRIER_SYNC_NONE` on `sync_before` / `sync_after` to
@@ -346,7 +456,7 @@ impl TextureBarrier {
     /// The barrier as a hardware compute list may state it: compute
     /// layouts (a layout after of UNDEFINED becomes COMMON), then per side
     /// compute syncs and texture accesses, cut to what the layout allows.
-    fn for_compute(self) -> Self {
+    pub(crate) fn for_compute(self) -> Self {
         let before = tables::compute_layout(self.layout_before);
         let after = match tables::compute_layout(self.layout_after) {
             layout::UNDEFINED => layout::COMMON,
@@ -453,6 +563,35 @@ pub(crate) fn around_for(
     compute: bool,
 ) -> [TextureBarrier; 2] {
     around_raw(texture.as_raw(), subresources, now, wanted, compute)
+}
+
+/// Single-texture UAV-to-UAV execution and cache-flush barrier in `LAYOUT_UNORDERED_ACCESS`,
+/// sanitized for hardware compute command lists when `compute` is true.
+pub(crate) fn uav_texture_barrier(
+    texture: &ID3D12Resource,
+    subresources: [u32; 6],
+    compute: bool,
+) -> TextureBarrier {
+    let stages = if compute {
+        [
+            sync::COMPUTE_SHADING,
+            sync::COMPUTE_SHADING | sync::RAYTRACING,
+        ]
+    } else {
+        [sync::COMPUTE_SHADING, sync::ALL_SHADING]
+    };
+    let barrier = TextureBarrier::new(
+        texture,
+        stages,
+        [access::UNORDERED_ACCESS, access::UNORDERED_ACCESS],
+        [layout::UNORDERED_ACCESS, layout::UNORDERED_ACCESS],
+        subresources,
+    );
+    if compute {
+        barrier.for_compute()
+    } else {
+        barrier
+    }
 }
 
 fn around_raw(
@@ -579,14 +718,16 @@ fn group(
     }
 }
 
-/// Public crate-internal entry for `pegasus_coalesce` to emit a coalesced barrier batch.
-pub(crate) fn record_raw(
+/// Public crate-internal entry for `pegasus_coalesce` to emit `[globals, buffers, textures]`
+/// in one `ID3D12GraphicsCommandList7::Barrier` call.
+pub(crate) fn record_all_raw(
     into: &ID3D12GraphicsCommandList7,
     globals: &[GlobalBarrier],
+    buffers: &[BufferBarrier],
     textures: &[TextureBarrier],
 ) {
-    if !(globals.is_empty() && textures.is_empty()) {
-        record_all(into, globals, &[], textures);
+    if !(globals.is_empty() && buffers.is_empty() && textures.is_empty()) {
+        record_all(into, globals, buffers, textures);
     }
 }
 
@@ -938,6 +1079,57 @@ pub(crate) fn sync_on(
     let barrier = if compute { FULL.for_compute() } else { FULL };
     record(&list.cast()?, &[barrier], &[]);
     Ok(())
+}
+
+/// Emits periodic Omnissiah Frame Graph Phase 1 and Phase 3 telemetry lines when active.
+pub(crate) fn report_framegraph_line(frame_count: f64) {
+    if !pegasus_framegraph::framegraph_enabled() || frame_count <= 0.0 {
+        return;
+    }
+    let s = pegasus_framegraph::snapshot_and_reset();
+    let total_buf_entries = s.global_barriers_killed + s.global_barriers_kept;
+    if total_buf_entries > 0 || s.scoped_buf_barriers > 0 {
+        let killed_pct = if total_buf_entries > 0 {
+            (s.global_barriers_killed as f64 * 100.0) / total_buf_entries as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            "omnissiah: framegraph phase1: scoped={:.1}/f, globals_killed={:.1}/f ({:.1}%), globals_kept={:.1}/f, coalesced={:.1}/f [shadow={:.1} heapfeed={:.1} pieces={:.1} miss={:.1}]",
+            s.scoped_buf_barriers as f64 / frame_count,
+            s.global_barriers_killed as f64 / frame_count,
+            killed_pct,
+            s.global_barriers_kept as f64 / frame_count,
+            s.buf_barriers_coalesced as f64 / frame_count,
+            s.buf_resolve_shadow as f64 / frame_count,
+            s.buf_resolve_heapfeed as f64 / frame_count,
+            s.buf_resolve_pieces as f64 / frame_count,
+            s.buf_resolve_miss as f64 / frame_count,
+        );
+    }
+    if s.dag_nodes_compiled > 0
+        || s.dag_waves_packed > 0
+        || s.dag_barriers_pruned > 0
+        || s.dag_compute_nodes_tracked > 0
+        || s.dag_buffer_globals_pruned > 0
+        || s.parallel_replay_batches > 0
+        || s.async_waves_offloaded > 0
+    {
+        tracing::info!(
+            "omnissiah: framegraph phase3: dag_nodes={:.1}/f, dag_waves={:.1}/f, barriers_pruned={:.1}/f, opaque_fences={:.1}/f, tracked_cs={:.1}/f, buf_globals_pruned={:.1}/f, parallel_batches={:.1}/f, parallel_lists={:.1}/f, async_waves={:.1}/f",
+            s.dag_nodes_compiled as f64 / frame_count,
+            s.dag_waves_packed as f64 / frame_count,
+            s.dag_barriers_pruned as f64 / frame_count,
+            s.dag_opaque_fences as f64 / frame_count,
+            s.dag_compute_nodes_tracked as f64 / frame_count,
+            s.dag_buffer_globals_pruned as f64 / frame_count,
+            s.parallel_replay_batches as f64 / frame_count,
+            s.parallel_replay_lists as f64 / frame_count,
+            s.async_waves_offloaded as f64 / frame_count,
+        );
+    }
+    crate::draw::report_space2_raw_srv_line(frame_count);
+    crate::omnissiah_rt_plugins::report_periodic_line(frame_count);
 }
 
 #[cfg(test)]

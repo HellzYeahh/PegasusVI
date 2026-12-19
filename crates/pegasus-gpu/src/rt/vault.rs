@@ -137,8 +137,8 @@ pub(super) fn compute_blas_key(
     Some(*hasher.finalize().as_bytes())
 }
 
-/// Computes `(blas_cap_bytes, pos_pool_cap_bytes)` for the active GPU VRAM tier and unified
-/// VRAM + Windows commit pressure.
+/// Computes `(blas_cap_bytes, pos_pool_cap_bytes)` for the active GPU VRAM tier and local
+/// VRAM pressure.
 ///
 /// - `<= 8 GiB` VRAM or Low-VRAM Survival active: `(0, 0)` (zero-overhead passthrough).
 /// - `12 GiB` tier: `512 MiB` BLAS vault (`192 MiB` positions cap).
@@ -190,7 +190,7 @@ pub(super) fn active_caps() -> (u64, u64) {
         budget,
         crate::resident::is_active(),
         crate::low_vram::is_active(),
-        crate::resident::pressure(),
+        crate::resident::vram_pressure(),
     )
 }
 
@@ -783,7 +783,13 @@ mod tests {
             (768 * MIB, 128 * MIB)
         );
         assert_eq!(
-            vault_caps_for(16 * GIB, 16 * GIB, false, false, Pressure::PriorityDowngrade),
+            vault_caps_for(
+                16 * GIB,
+                16 * GIB,
+                false,
+                false,
+                Pressure::PriorityDowngrade
+            ),
             (0, 0)
         );
     }

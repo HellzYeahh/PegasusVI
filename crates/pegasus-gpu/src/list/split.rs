@@ -129,6 +129,7 @@ pub(super) fn cut_using(
     if this.is_null() {
         return;
     }
+    super::flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::CopyOrOther);
     // SAFETY: one of our lists; one thread records it at a time, and it is
     // not submitted while it records.
     let list = unsafe { TitleList::at_mut(this) };
@@ -194,6 +195,7 @@ pub(super) fn write_ends_part(
     next_list: impl FnOnce(bool) -> Option<HostList>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write as tally};
+    super::flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::CopyOrOther);
     // SAFETY: one of our lists (the caller has its host list); one thread
     // records it at a time, and it is not submitted while it records.
     let list = unsafe { TitleList::at_mut(this) };
@@ -247,6 +249,7 @@ pub(crate) fn split_before_async_rt(this: This) {
     if !super::is_our_list(this) {
         return;
     }
+    super::flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::RtOther);
     // SAFETY: verified to be one of our lists; recorded by one thread at a time.
     let list = unsafe { TitleList::at_mut(this) };
     if list.on_compute() {

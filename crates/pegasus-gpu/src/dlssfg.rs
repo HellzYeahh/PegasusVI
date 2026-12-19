@@ -20,6 +20,31 @@ use crate::dlss::{self, NgxParameter, ParamTable};
 use crate::host::{self, Host, HostList};
 use crate::object::This;
 
+pub(crate) mod xess;
+
+/// Explicit generator selection only. Auto continues to choose DLSS or FSR.
+pub const XESS: u32 = 3;
+
+pub fn shutdown_xess() {
+    if let Some(host) = host::host_if_made() {
+        host.shutdown_xess_fg();
+    }
+    for provider in FgProvider::ALL {
+        let [recorded, checked, replay, discard, bad] = HostList::fg_depth_totals(provider);
+        if recorded != 0 {
+            tracing::info!(
+                provider = provider.label(),
+                recorded,
+                checked,
+                replay,
+                discard,
+                bad,
+                "FG ordered depth totals"
+            );
+        }
+    }
+}
+
 const NGX_FEAT_FRAME_GEN: i32 = 11;
 const MAX_GENERATED_FRAMES: u32 = 5; // up to 6x output rate (5 generated + 1 native)
 const FSR_MAX_GENERATED: u32 = 1;
@@ -39,16 +64,18 @@ pub enum FgProvider {
     // active FG provider
     Dlss, // NVIDIA NGX DLSS-G
     Fsr,  // AMD FidelityFX FG
+    Xess, // Intel proxy swap chain + XeLL
 }
 
 impl FgProvider {
     // provider helpers
-    const ALL: [Self; 2] = [Self::Dlss, Self::Fsr];
+    const ALL: [Self; 3] = [Self::Dlss, Self::Fsr, Self::Xess];
 
-    fn slot(self) -> usize {
+    pub(crate) fn slot(self) -> usize {
         match self {
             Self::Dlss => 0,
             Self::Fsr => 1,
+            Self::Xess => 2,
         }
     }
 
@@ -57,16 +84,17 @@ impl FgProvider {
         match self {
             Self::Dlss => "DLSS",
             Self::Fsr => "FSR",
+            Self::Xess => "XeSS",
         }
     }
 }
 
 static REQ_COUNT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 static REQ_GEN: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-static CAPABILITIES: [OnceLock<Result<u32, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+static CAPABILITIES: [OnceLock<Result<u32, String>>; 3] = [const { OnceLock::new() }; 3];
 static FSR_OFFERED_VERS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_ACTIVE_VER: Mutex<Option<String>> = Mutex::new(None);
-static DISABLED_WHY: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static DISABLED_WHY: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
 const ERR_NO_UPSCALER: &str =
     "host upscaler disabled; depth and motion vectors require upscaler interception";
@@ -97,6 +125,8 @@ fn pick_generator() -> FgProvider {
         FgProvider::Dlss
     } else if raw == 2 {
         FgProvider::Fsr
+    } else if raw == XESS {
+        FgProvider::Xess
     } else if !provider_usable(FgProvider::Dlss) && provider_usable(FgProvider::Fsr) {
         FgProvider::Fsr
     } else {
@@ -126,11 +156,12 @@ pub fn ask(gen_count: u32) -> u32 {
     resolve_target().1
 }
 
-/// Selects a frame generator (`Some(1)` = DLSS, `Some(2)` = FSR, `None` = Auto).
+/// Selects a frame generator (`Some(1)` = DLSS, `Some(2)` = FSR, `Some(3)` = XeSS, `None` = Auto).
 pub fn ask_generator(choice: Option<u32>) {
     let encoded = match choice {
         Some(1) => 1u32,
         Some(2) => 2u32,
+        Some(XESS) => XESS,
         _ => 0u32,
     };
     REQ_GEN.store(encoded, Ordering::Relaxed);
@@ -150,6 +181,11 @@ pub fn status_text() -> String {
     if !dlss::on() {
         return pegasus_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
+    if provider_kind == FgProvider::Xess
+        && let Some(reason) = xess::blocked()
+    {
+        return pegasus_core::i18n::format("status.not_there", &[&reason]);
+    }
     let effective = req.min(max_n);
     let mut text = if (active_provider(), extra_frames()) != (Some(provider_kind), effective) {
         pegasus_core::i18n::format("status.fg_next_present", &[&provider_kind.label()])
@@ -157,6 +193,9 @@ pub fn status_text() -> String {
         match provider_kind {
             FgProvider::Dlss => {
                 pegasus_core::i18n::format("status.fg_dlss_active", &[&effective, &(effective + 1)])
+            }
+            FgProvider::Xess => {
+                pegasus_core::i18n::format("status.fg_xess_active", &[&effective, &(effective + 1)])
             }
             FgProvider::Fsr => pegasus_core::i18n::format(
                 "status.fg_fsr_active",
@@ -242,10 +281,14 @@ pub fn probe_providers() -> Vec<String> {
     // startup FG capability probe
     let mut summary = Vec::with_capacity(3);
     for provider_kind in FgProvider::ALL {
+        if provider_kind == FgProvider::Xess && !xess::requested() {
+            continue;
+        }
         let probe = CAPABILITIES[provider_kind.slot()]
             .get_or_init(|| match provider_kind {
                 FgProvider::Dlss => probe_dlss_fg(),
                 FgProvider::Fsr => probe_fsr_fg(),
+                FgProvider::Xess => xess::probe(),
             })
             .clone();
         let label = provider_kind.label();
@@ -273,6 +316,16 @@ pub fn probe_providers() -> Vec<String> {
 
     let ((provider_kind, start_n), req_n) = (resolve_target(), requested_count());
     let mode_line = match start_n {
+        n if provider_kind == FgProvider::Xess && req_n != 0 => {
+            if n == 0 {
+                "pegasus XeSS-FG unavailable, generation off".into()
+            } else {
+                format!(
+                    "pegasus XeSS-FG requested ({}x), awaiting real frame inputs",
+                    n + 1
+                )
+            }
+        }
         0 => String::from("pegasus FG starts off (toggle live in F1 menu)"),
         n if n < req_n => {
             let (now, asked) = (n + 1, req_n + 1);
@@ -349,10 +402,64 @@ fn probe_fsr_fg() -> Result<u32, String> {
     Ok(FSR_MAX_GENERATED)
 }
 
+/// Evidence for a title shader read with no intervening local barrier.
+/// NGX and FSR supply their actual binding. XeSS resolves the guest inside
+/// dispatch and holds the exact Arc via HostList::uses before the callback.
+pub(crate) struct DepthRead {
+    guest: This,
+    host: Arc<crate::resource::HostTexture>,
+    declared: u32,
+}
+
+impl DepthRead {
+    pub(crate) fn capture(
+        slot: crate::ffx::FfxResource,
+        bound: Option<*mut c_void>,
+    ) -> Option<Self> {
+        let guest = slot.resource as This;
+        if guest.is_null() || !shader_read(slot.state) || crate::resource::alias_of(guest).is_some()
+        {
+            return None;
+        }
+        let host = crate::resource::host_copy_made(guest)?;
+        if bound.is_some_and(|ptr| ptr != host.texture.as_raw()) {
+            return None;
+        }
+        Some(Self {
+            guest,
+            host,
+            declared: slot.state,
+        })
+    }
+
+    fn matches(
+        &self,
+        list: &HostList,
+        guest: This,
+        host: &Arc<crate::resource::HostTexture>,
+    ) -> bool {
+        self.guest == guest
+            && Arc::ptr_eq(&self.host, host)
+            && shader_read(self.declared)
+            && list.fg_shader_read(host)
+    }
+}
+
+// Only pure input states. The host widens SHADER_RESOURCE to GENERIC_READ
+// and includes COPY_SOURCE access and sync (barriers::tables::side).
+fn shader_read(state: u32) -> bool {
+    matches!(
+        state,
+        crate::ffx::STATE_COMPUTE_READ | crate::ffx::STATE_PIXEL_COMPUTE_READ
+    )
+}
+
 /// Upscaler dispatch metadata handed to frame generation before presentation.
-pub(crate) struct FgHandoff {
+pub(crate) struct FgHandoff<'a> {
     // upscaler-to-FG handoff packet
-    pub depth: This,             // guest depth buffer
+    pub depth: This, // guest depth buffer
+    // Synchronous, after the FG-on gate and only without a local barrier.
+    pub depth_read: &'a dyn Fn() -> Option<DepthRead>,
     pub vectors: This,           // guest motion vector surface
     pub render: [u32; 2],        // render dims
     pub upscale: [u32; 2],       // upscaled output dims
@@ -366,10 +473,14 @@ pub(crate) struct FgHandoff {
     pub vectors_at_output: bool, // display-resolution motion vectors
 }
 
-struct SavedInputSurfaces {
+// Both caches hold one mip, one slice and the original format. Keep
+// ALLOW_DEPTH_STENCIL in the key even for a typeless depth surface.
+type InputSignature = [(u64, u32, i32, d3d12::D3D12_RESOURCE_FLAGS); 2];
+
+pub(crate) struct SavedInputSurfaces {
     depth: d3d12::ID3D12Resource,
     vectors: d3d12::ID3D12Resource,
-    signature: [(u64, u32, i32); 2],
+    signature: InputSignature,
 }
 
 struct FrameInputs {
@@ -385,12 +496,51 @@ struct FrameInputs {
     mv_jittered: bool,
     mv_at_output: bool,
     cam_snapshot: Option<Camera>,
+    output_dims: [u32; 2],
+    xess: bool,
+    producer: usize,
+    submit_id: Option<u32>,
+}
+
+/// Non-destructive upscaler guide snapshot shared with DLSS 5 Neural Rendering (`crate::dlssnr`).
+pub(crate) struct NrGuideInputs {
+    pub(crate) surfaces_hold: Arc<SavedInputSurfaces>,
+    pub(crate) depth: d3d12::ID3D12Resource,
+    pub(crate) vectors: d3d12::ID3D12Resource,
+    pub(crate) render_dims: [u32; 2],
+    pub(crate) mv_dims: [u32; 2],
+    pub(crate) mv_scale: [f32; 2],
+    pub(crate) inv_depth: bool,
+    pub(crate) reset_hist: bool,
 }
 
 static INPUT_CACHE: Mutex<Option<Arc<SavedInputSurfaces>>> = Mutex::new(None);
 static PENDING_BY_LIST: Mutex<Vec<(usize, FrameInputs)>> = Mutex::new(Vec::new());
 static HAS_PENDING_INPUTS: atomic::AtomicBool = atomic::AtomicBool::new(false);
-static READY_INPUTS: Mutex<Option<FrameInputs>> = Mutex::new(None);
+static READY_INPUTS: Mutex<Option<Arc<FrameInputs>>> = Mutex::new(None);
+
+/// Peeks the current frame's ready upscaler guides non-destructively so `dlssnr` can read
+/// motion vectors and depth without stealing or cloning GPU surfaces from Frame Generation.
+pub(crate) fn peek_ready_inputs() -> Option<NrGuideInputs> {
+    let guard = lock_unpoison(&READY_INPUTS);
+    let item = guard.as_ref()?;
+    Some(NrGuideInputs {
+        surfaces_hold: Arc::clone(&item.surfaces),
+        depth: item.surfaces.depth.clone(),
+        vectors: item.surfaces.vectors.clone(),
+        render_dims: item.render_dims,
+        mv_dims: item.mv_dims,
+        mv_scale: item.mv_scale,
+        inv_depth: item.inv_depth,
+        reset_hist: item.reset_hist,
+    })
+}
+
+/// Drains unconsumed ready upscaler inputs when Frame Generation is inactive so stale 3D
+/// guides never leak onto a subsequent loading screen or 2D menu frame.
+pub(crate) fn discard_ready_inputs() {
+    let _ = lock_unpoison(&READY_INPUTS).take();
+}
 
 static STAT_GEN: [atomic::AtomicU64; 2] = [atomic::AtomicU64::new(0), atomic::AtomicU64::new(0)];
 static STAT_PRESENTS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
@@ -407,6 +557,97 @@ static STAT_ORPHAN_LISTS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static STAT_FEATURES_BUILT: [atomic::AtomicU64; 2] =
     [atomic::AtomicU64::new(0), atomic::AtomicU64::new(0)];
 static STAT_INPUT_PAIRS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+/// Cumulative frame-generation telemetry exported to `F10` `state.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FgTelemetrySnapshot {
+    pub(crate) native_frames: u64,
+    pub(crate) gen_frames: u64,
+    pub(crate) presents: u64,
+    pub(crate) bypassed: u64,
+    pub(crate) no_input: u64,
+    pub(crate) no_cam: u64,
+    pub(crate) fails: u64,
+    pub(crate) dropped_gen: u64,
+    pub(crate) movie_gate_active: bool,
+}
+
+/// Captures cumulative (monotonic) Frame Generation telemetry counters.
+pub(crate) fn telemetry_snapshot() -> FgTelemetrySnapshot {
+    FgTelemetrySnapshot {
+        native_frames: STAT_NATIVE_FRAMES.load(Ordering::Relaxed),
+        gen_frames: STAT_GEN[0]
+            .load(Ordering::Relaxed)
+            .saturating_add(STAT_GEN[1].load(Ordering::Relaxed))
+            .saturating_add(xess::GENERATED.load(Ordering::Relaxed)),
+        presents: STAT_PRESENTS.load(Ordering::Relaxed),
+        bypassed: STAT_BYPASSED.load(Ordering::Relaxed),
+        no_input: STAT_NO_INPUT.load(Ordering::Relaxed),
+        no_cam: STAT_NO_CAM.load(Ordering::Relaxed),
+        fails: STAT_FAILS[0]
+            .load(Ordering::Relaxed)
+            .saturating_add(STAT_FAILS[1].load(Ordering::Relaxed))
+            .saturating_add(xess::FAILS.load(Ordering::Relaxed)),
+        dropped_gen: STAT_DROPPED_GEN.load(Ordering::Relaxed),
+        movie_gate_active: movie_gate_active(),
+    }
+}
+
+const CONSECUTIVE_BYPASS_WARN_THRESHOLD: u32 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BypassReason {
+    ForcePlain,
+    MovieGate,
+    NoCam,
+    EvalFail,
+}
+
+impl BypassReason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ForcePlain => "force_plain",
+            Self::MovieGate => "movie_gate",
+            Self::NoCam => "no_cam",
+            Self::EvalFail => "eval_fail",
+        }
+    }
+}
+
+/// Tracks consecutive 3D gameplay frames where Frame Generation bypassed while
+/// upscaler inputs were present, firing a one-shot warning at `>= 120` frames.
+#[derive(Debug, Default)]
+struct BypassStreakTracker {
+    consecutive: u32,
+    warned: bool,
+}
+
+impl BypassStreakTracker {
+    fn note_bypass(
+        &mut self,
+        has_inputs: bool,
+        reason: BypassReason,
+    ) -> Option<(u32, &'static str)> {
+        if !has_inputs {
+            self.consecutive = 0;
+            return None;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        if !self.warned && self.consecutive >= CONSECUTIVE_BYPASS_WARN_THRESHOLD {
+            self.warned = true;
+            return Some((self.consecutive, reason.label()));
+        }
+        None
+    }
+
+    fn note_non_3d(&mut self) {
+        self.consecutive = 0;
+    }
+
+    fn note_generated(&mut self) {
+        self.consecutive = 0;
+    }
+}
 
 fn surface_shape(res: &d3d12::ID3D12Resource) -> (d3d12::D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: live D3D12 resource.
@@ -455,24 +696,31 @@ pub(crate) fn fg_texture(
 }
 
 fn acquire_input_surfaces(
-    dep: &d3d12::ID3D12Resource,
-    mv: &d3d12::ID3D12Resource,
+    descs: [d3d12::D3D12_RESOURCE_DESC; 2],
+    xess: bool,
 ) -> Option<Arc<SavedInputSurfaces>> {
-    let (dep_desc, dep_sig) = surface_shape(dep);
-    let (mv_desc, mv_sig) = surface_shape(mv);
+    let signature = descs.map(|d| (d.Width, d.Height, d.Format.0, d.Flags));
+    if xess {
+        return xess::acquire(descs, signature);
+    }
     let mut cache = lock_unpoison(&INPUT_CACHE);
-    if let Some(hit) = cache.as_ref().filter(|s| s.signature == [dep_sig, mv_sig]) {
+    if let Some(hit) = cache.as_ref().filter(|s| s.signature == signature) {
         return Some(Arc::clone(hit));
     }
-    let clean_desc = |mut d: d3d12::D3D12_RESOURCE_DESC| {
-        d.Alignment = 0;
-        d.Flags &= d3d12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        d
-    };
+    let pair = allocate_pair(descs, signature)?;
+    *cache = Some(pair.clone());
+    Some(pair)
+}
+
+fn allocate_pair(
+    [dep_desc, mv_desc]: [d3d12::D3D12_RESOURCE_DESC; 2],
+    signature: InputSignature,
+) -> Option<Arc<SavedInputSurfaces>> {
+    let [dep_sig, mv_sig] = signature;
     let pair = Arc::new(SavedInputSurfaces {
-        depth: fg_texture(&clean_desc(dep_desc), STATE_INPUT_IDLE)?,
-        vectors: fg_texture(&clean_desc(mv_desc), STATE_INPUT_IDLE)?,
-        signature: [dep_sig, mv_sig],
+        depth: fg_texture(&dep_desc, STATE_INPUT_IDLE)?,
+        vectors: fg_texture(&mv_desc, STATE_INPUT_IDLE)?,
+        signature,
     });
     STAT_INPUT_PAIRS.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
@@ -480,29 +728,286 @@ fn acquire_input_surfaces(
         mv = format_args!("{}x{} fmt={}", mv_sig.0, mv_sig.1, mv_sig.2),
         "pegasus FG: allocated depth/MV snapshot pair"
     );
-    *cache = Some(Arc::clone(&pair));
     Some(pair)
+}
+
+// Preserve the exact format family and full dimensions of subresource 0.
+// For depth/stencil pairs only the depth plane is copied and sampled.
+fn snapshot_desc(
+    mut d: d3d12::D3D12_RESOURCE_DESC,
+    extent: [u32; 3],
+    depth: bool,
+) -> Result<d3d12::D3D12_RESOURCE_DESC, &'static str> {
+    if d.Dimension != d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.MipLevels == 0
+        || d.DepthOrArraySize != 1
+        || d.SampleDesc.Count != 1
+        || d.SampleDesc.Quality != 0
+    {
+        return Err("expected single-sample 2D texture, one slice");
+    }
+    let stencil = matches!(
+        d.Format,
+        dxgi::DXGI_FORMAT_R32G8X24_TYPELESS
+            | dxgi::DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | dxgi::DXGI_FORMAT_R24G8_TYPELESS
+            | dxgi::DXGI_FORMAT_D24_UNORM_S8_UINT
+    );
+    if (stencil && !depth) || extent != [u32::from(d.MipLevels), 1, if stencil { 2 } else { 1 }] {
+        return Err("inconsistent extent or unsupported planes");
+    }
+    d.Alignment = 0;
+    d.Layout = d3d12::D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Flags &= d3d12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    d.MipLevels = 1;
+    Ok(d)
+}
+
+pub(crate) fn copy_layout(layout: Option<u32>, compute: bool) -> bool {
+    use d3d12::*;
+    let Some(layout) = layout else { return false };
+    let common = [
+        D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+    ];
+    let queue = if compute {
+        [
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE,
+        ]
+    } else {
+        [
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE,
+        ]
+    };
+    common
+        .into_iter()
+        .chain(queue)
+        .any(|v| v.0 as u32 == layout)
+}
+
+// A local barrier wins even when it conflicts with the declaration. Without
+// one the recording-time submitted sample can belong to an earlier frame.
+// True means the copy depends on the title contract and needs ordered audit.
+fn depth_contract(
+    (layout, local): (Option<u32>, bool),
+    compute: bool,
+    declared: impl FnOnce() -> bool,
+) -> Result<bool, &'static str> {
+    if local {
+        return copy_layout(layout, compute)
+            .then_some(false)
+            .ok_or("incompatible local depth layout");
+    }
+    declared()
+        .then_some(true)
+        .ok_or("no exact title shader-read binding")
+}
+
+fn snapshot_source(
+    list: &HostList,
+    texture: &Arc<crate::resource::HostTexture>,
+    depth_packet: Option<&FgHandoff>,
+    use_xess: bool,
+) -> Option<(d3d12::D3D12_RESOURCE_DESC, bool)> {
+    let depth = depth_packet.is_some();
+    let mut contract = false;
+    // SAFETY: texture remains pinned by the Arc.
+    let d = unsafe { texture.texture.GetDesc() };
+    let extent = texture.extent();
+    let compute = list.is_compute_type();
+    let rest = texture.resting_state();
+    let mut layout = None;
+    let mut observed = None;
+    let result = snapshot_desc(d, extent, depth).and_then(|desc| {
+        if let Some(rest) = rest {
+            // HostList::uses moves owned textures, except for graphics-only
+            // states on compute lists.
+            if compute
+                && rest & (0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000 | 0x100_0000)
+                    != 0
+            {
+                return Err("graphics-only state on compute");
+            }
+        } else {
+            let source = list.layout_zero_with_source(texture);
+            observed = Some(source);
+            layout = source.0;
+            if let Some(pkt) = depth_packet {
+                contract = depth_contract(source, compute, || {
+                    (pkt.depth_read)().is_some_and(|read| read.matches(list, pkt.depth, texture))
+                })?;
+            } else if !copy_layout(layout, compute) {
+                return Err("subresource 0 has no proven copy-source layout");
+            }
+        }
+        Ok(desc)
+    });
+    result
+        .inspect_err(|reason| {
+            if use_xess {
+                xess::summary::declined(depth, observed);
+            }
+            static FIRST: Once = Once::new();
+            FIRST.call_once(|| {
+                tracing::warn!(
+                    source = if depth { "depth" } else { "motion" }, reason = *reason,
+                    width = d.Width, height = d.Height, format = d.Format.0, flags = d.Flags.0,
+                    dimension = d.Dimension.0, mips_slices_planes = ?extent,
+                    samples = d.SampleDesc.Count, quality = d.SampleDesc.Quality,
+                    compute, ?rest, ?layout, local = ?observed.map(|(_, local)| local), "FG snapshot skipped"
+                )
+            });
+        })
+        .ok().map(|desc| (desc, contract))
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn only_an_exact_read_can_replace_a_parallel_submitted_sample() {
+        let write = Some(d3d12::D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32);
+        let read = Some(crate::barriers::LAYOUT_GENERIC_READ);
+        for declared in [4, 12] {
+            assert_eq!(
+                depth_contract((write, false), false, || shader_read(declared)),
+                Ok(true)
+            );
+        }
+        for uncertain in [0, 2, 6, 8, 14, 16, 0x8004] {
+            assert!(depth_contract((read, false), false, || shader_read(uncertain)).is_err());
+        }
+        assert!(depth_contract((write, true), false, || panic!("local write wins")).is_err());
+        assert_eq!(
+            depth_contract((read, true), false, || panic!("local read wins")),
+            Ok(false)
+        );
+        assert!(!copy_layout(write, false)); // ordered submission must reject the same write
+    }
+
+    #[test]
+    fn copy_gate_rejects_unknown_writes_and_wrong_queue() {
+        assert!(!copy_layout(None, false));
+        for layout in [
+            d3d12::D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            d3d12::D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+            d3d12::D3D12_BARRIER_LAYOUT_COPY_DEST,
+        ] {
+            assert!(!copy_layout(Some(layout.0 as u32), false));
+        }
+        assert!(copy_layout(
+            Some(crate::barriers::LAYOUT_GENERIC_READ),
+            true
+        ));
+        let direct = Some(d3d12::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32);
+        assert!(copy_layout(direct, false));
+        assert!(!copy_layout(direct, true));
+    }
+    #[test]
+    fn snapshot_uses_full_first_mip_and_identical_depth_format() {
+        let mut d = d3d12::D3D12_RESOURCE_DESC {
+            Dimension: d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2560,
+            Height: 1440,
+            Format: dxgi::DXGI_FORMAT_R32_TYPELESS,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert!(snapshot_desc(d, [1, 1, 1], true).is_ok());
+        d.MipLevels = 12;
+        let dest = snapshot_desc(d, [12, 1, 1], true).unwrap();
+        assert_eq!((dest.Width, dest.Height, dest.MipLevels), (2560, 1440, 1));
+        assert_eq!(dest.Format, d.Format);
+        assert!(snapshot_desc(d, [12, 1, 2], true).is_err());
+        d.Format = dxgi::DXGI_FORMAT_R32G8X24_TYPELESS;
+        d.Flags = d3d12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let dest = snapshot_desc(d, [12, 1, 2], true).unwrap();
+        assert_eq!(
+            (dest.Format, dest.Flags, dest.MipLevels),
+            (d.Format, d.Flags, 1)
+        );
+        assert!(snapshot_desc(d, [12, 1, 2], false).is_err());
+        assert!(snapshot_desc(d, [12, 1, 1], true).is_err());
+        d.Format = dxgi::DXGI_FORMAT_R16G16_FLOAT;
+        d.Flags = d3d12::D3D12_RESOURCE_FLAG_NONE;
+        assert!(snapshot_desc(d, [12, 1, 1], false).is_ok());
+        d.MipLevels = 1;
+        d.DepthOrArraySize = 2;
+        assert!(snapshot_desc(d, [1, 2, 1], false).is_err());
+        d.DepthOrArraySize = 1;
+        d.SampleDesc.Count = 4;
+        assert!(snapshot_desc(d, [1, 1, 1], false).is_err());
+    }
+}
+
+pub(crate) fn capturing_xess() -> bool {
+    xess::requested() && provider_usable(FgProvider::Xess)
 }
 
 /// Captures depth, motion vectors, and camera state immediately after an upscaler dispatch.
 pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff) {
-    if extra_frames() == 0u32 {
+    let use_xess = capturing_xess();
+    let fg_provider = if use_xess {
+        Some(FgProvider::Xess)
+    } else if extra_frames() != 0
+        && let Some(p @ (FgProvider::Dlss | FgProvider::Fsr)) = active_provider()
+    {
+        Some(p)
+    } else {
+        None
+    };
+    if fg_provider.is_none() && !crate::dlssnr::wants_guides() {
         return;
     }
     let _zone = pegasus_tracy::zone!("pegasus FG copy inputs");
-    let (Some(dep_res), Some(mv_res)) = (
-        crate::resource::host_resource(pkt.depth),
-        crate::resource::host_resource(pkt.vectors),
-    ) else {
+    let depth = crate::resource::host_copy(pkt.depth);
+    let motion = crate::resource::host_copy(pkt.vectors);
+    let (Some(dep), Some(mv)) = (&depth, &motion) else {
+        if use_xess {
+            xess::summary::discarded();
+        }
+        static FIRST: Once = Once::new();
+        FIRST.call_once(|| {
+            tracing::warn!(
+                depth = depth.is_some(),
+                motion = motion.is_some(),
+                "FG snapshot skipped: unmapped input"
+            )
+        });
         return;
     };
-    let Some(surfaces) = acquire_input_surfaces(dep_res, mv_res) else {
+    let Some((dep_desc, contract)) = snapshot_source(cmd_list, dep, Some(pkt), use_xess) else {
+        return;
+    };
+    let Some((mv_desc, _)) = snapshot_source(cmd_list, mv, None, use_xess) else {
+        return;
+    };
+    let Some(surfaces) = acquire_input_surfaces([dep_desc, mv_desc], use_xess) else {
+        if use_xess {
+            xess::summary::discarded();
+        }
+        static FIRST: Once = Once::new();
+        FIRST.call_once(|| {
+            tracing::warn!(use_xess, depth = ?dep.extent(), motion = ?mv.extent(),
+            "FG snapshot skipped: no free or allocatable pair")
+        });
         return;
     };
 
+    let (dep_res, mv_res) = (&dep.texture, &mv.texture);
+    if contract && let Some(provider) = fg_provider {
+        cmd_list.verify_fg_depth(dep, provider);
+    }
     const STATE_COPY_SRC: u32 = 0x800;
-    crate::list::uses(cmd_list, pkt.depth, STATE_COPY_SRC);
-    crate::list::uses(cmd_list, pkt.vectors, STATE_COPY_SRC);
+    cmd_list.uses(pkt.depth, dep, STATE_COPY_SRC);
+    cmd_list.uses(pkt.vectors, mv, STATE_COPY_SRC);
 
     let raw_cmd = cmd_list.d3d_list();
     // SAFETY: open command list; guest inputs are readable for copy and our snapshots rest in `STATE_INPUT_IDLE`.
@@ -519,7 +1024,21 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
             ),
         ]);
-        if let Some(cl12) = crate::agility12::CommandList12::from_list(raw_cmd) {
+        if dep.extent() != [1; 3] || mv.extent() != [1; 3] {
+            // Only subresource zero was validated. No box, conversion or
+            // stencil copy. Both ends name the entire same-format mip.
+            let first = |tex: &d3d12::ID3D12Resource| d3d12::D3D12_TEXTURE_COPY_LOCATION {
+                // Borrowed for the call, the location does not release it.
+                pResource: std::mem::transmute_copy(tex),
+                Type: d3d12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            for (dst, src) in [(&surfaces.depth, dep_res), (&surfaces.vectors, mv_res)] {
+                raw_cmd.CopyTextureRegion(&first(dst), 0, 0, 0, &first(src), None);
+            }
+        } else if let Some(cl12) = crate::agility12::CommandList12::from_list(raw_cmd) {
             cl12.copy_resources(
                 &[surfaces.depth.as_raw(), surfaces.vectors.as_raw()],
                 &[dep_res.as_raw(), mv_res.as_raw()],
@@ -543,6 +1062,9 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
     }
     cmd_list.hold(Box::new(Arc::clone(&surfaces)));
     STAT_COPIED_IN.fetch_add(1, Ordering::Relaxed);
+    if use_xess {
+        xess::summary::copied();
+    }
 
     let record = FrameInputs {
         surfaces,
@@ -561,21 +1083,45 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
         mv_jittered: pkt.vectors_jittered,
         mv_at_output: pkt.vectors_at_output,
         cam_snapshot: CAMERA_READER.get().and_then(|cb| cb()),
+        output_dims: pkt.upscale,
+        xess: use_xess,
+        producer: crate::queues::MAIN,
+        submit_id: None,
     };
 
     let list_key = title_list as usize;
     let mut pend = lock_unpoison(&PENDING_BY_LIST);
-    pend.retain(|(k, _)| *k != list_key);
+    pend.retain(|(k, input)| {
+        if *k == list_key && input.xess {
+            xess::summary::discarded();
+        }
+        *k != list_key
+    });
     if pend.len() >= 8 {
-        pend.remove(0);
+        if pend.remove(0).1.xess {
+            xess::summary::discarded();
+        }
         STAT_ORPHAN_LISTS.fetch_add(1, Ordering::Relaxed);
     }
     pend.push((list_key, record));
     HAS_PENDING_INPUTS.store(true, Ordering::Relaxed);
 }
 
+/// A reset can discard a recording before it ever reaches a queue.
+pub(crate) fn forget_recording(list: This) {
+    if REQ_GEN.load(Ordering::Relaxed) == XESS && HAS_PENDING_INPUTS.load(Ordering::Acquire) {
+        let mut pending = lock_unpoison(&PENDING_BY_LIST);
+        let before = pending.len();
+        pending.retain(|(key, input)| !input.xess || *key != list as usize);
+        if pending.len() < before {
+            xess::summary::discarded();
+        }
+        HAS_PENDING_INPUTS.store(!pending.is_empty(), Ordering::Release);
+    }
+}
+
 /// Promotes captured upscaler inputs to the active-present slot when their command lists submit.
-pub(crate) fn submitted(guest_lists: &[This]) {
+pub(crate) fn submitted(guest_lists: &[This], producer: usize) {
     if !HAS_PENDING_INPUTS.load(Ordering::Relaxed) {
         return;
     }
@@ -584,9 +1130,16 @@ pub(crate) fn submitted(guest_lists: &[This]) {
         let key = gl as usize;
         if let Some(pos) = pend.iter().position(|(k, _)| *k == key) {
             let (_, mut item) = pend.remove(pos);
+            if item.xess {
+                item.producer = producer;
+                item.submit_id = xess::latency::rendering();
+            }
             let mut ready = lock_unpoison(&READY_INPUTS);
+            if item.xess {
+                xess::summary::submitted(ready.is_some());
+            }
             item.reset_hist |= ready.as_ref().is_some_and(|prev| prev.reset_hist);
-            *ready = Some(item);
+            *ready = Some(Arc::new(item));
         }
     }
     HAS_PENDING_INPUTS.store(!pend.is_empty(), Ordering::Relaxed);
@@ -843,6 +1396,7 @@ struct PacerSession {
     need_reset: bool,
     last_raw_step: Duration,
     consecutive_fails: u32,
+    bypass_streak: BypassStreakTracker,
     gen_anchor: Option<(u64, Instant)>,
 }
 
@@ -881,8 +1435,29 @@ impl PacerSession {
             need_reset: true,
             last_raw_step: Duration::from_micros(33_333),
             consecutive_fails: 0,
+            bypass_streak: BypassStreakTracker::default(),
             gen_anchor: None,
         })
+    }
+
+    fn record_bypass_streak(
+        &mut self,
+        has_inputs: bool,
+        reason: BypassReason,
+        provider: FgProvider,
+        gen_cnt: u32,
+    ) {
+        if gen_cnt > 0
+            && let Some((streak, label)) = self.bypass_streak.note_bypass(has_inputs, reason)
+        {
+            tracing::warn!(
+                provider = provider.label(),
+                extra_frames = gen_cnt,
+                consecutive_bypassed = streak,
+                reason = label,
+                "pegasus FG bypassed continuously while 3D upscaler inputs were present (logged once)"
+            );
+        }
     }
 
     fn execute(
@@ -977,6 +1552,7 @@ impl PacerSession {
 
         let direct_copy = [surfs.color_sig.0, surfs.color_sig.1] == win_dims
             && !crate::planes::exposure_active()
+            && crate::planes::world_copy_ok()
             && crate::planes::aspect_viewport(win_dims).is_none();
 
         let mut overlay_hold = None;
@@ -1133,6 +1709,7 @@ fn build_fg_feature(cmd: &d3d12::ID3D12GraphicsCommandList, key: FeatureKey) -> 
         host.log_video_memory("before FG feature create");
     }
     let backend = match key.provider_kind {
+        FgProvider::Xess => None, // exclusive proxy, never a legacy pacer feature
         FgProvider::Dlss => {
             build_ngx_fg(cmd, key.color_sig, key.render_dims).map(ActiveBackend::DlssG)
         }
@@ -1393,6 +1970,14 @@ fn format_eval_failure(rc: u32) -> String {
 /// Overlay plane passed alongside the main presented color texture.
 pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, dxgi::DXGI_FORMAT);
 
+pub(crate) fn ordered_depth_failure(provider: FgProvider, reason: String) {
+    if provider == FgProvider::Xess {
+        xess::fail(reason);
+    } else {
+        disable_provider(provider, reason);
+    }
+}
+
 fn disable_provider(provider_kind: FgProvider, reason: String) {
     if DISABLED_WHY[provider_kind.slot()]
         .set(reason.clone())
@@ -1487,10 +2072,13 @@ pub(crate) fn present(
     win_dims: [u32; 2],
     swap_fmt: dxgi::DXGI_FORMAT,
     force_plain: bool,
+    (provider_kind, req_n): (FgProvider, u32),
+    world_override: Option<&d3d12::ID3D12Resource>,
+    hudless_tex: Option<d3d12::ID3D12Resource>,
 ) -> bool {
-    // Always consume HUD-less snapshot on every Present so stale copies never leak across frames.
-    let hudless_tex = crate::hudless::presented(&shown_tex.texture);
-    let (provider_kind, req_n) = resolve_target();
+    if provider_kind == FgProvider::Xess {
+        return false;
+    }
     if req_n == 0 && extra_frames() == 0 {
         return false;
     }
@@ -1526,7 +2114,8 @@ pub(crate) fn present(
         sess.smoothed_interval = (sess.smoothed_interval + bounded) / 2;
     }
 
-    let inputs_opt = lock_unpoison(&READY_INPUTS).take();
+    let inputs_opt = lock_unpoison(&READY_INPUTS).take().filter(|i| !i.xess);
+    let has_inputs = inputs_opt.is_some();
     let bypass = |s: &mut PacerSession, stat: &atomic::AtomicU64| {
         stat.fetch_add(1, Ordering::Relaxed);
         s.need_reset = true;
@@ -1535,9 +2124,16 @@ pub(crate) fn present(
     };
 
     if force_plain || movie_gate_active() {
+        let reason = if force_plain {
+            BypassReason::ForcePlain
+        } else {
+            BypassReason::MovieGate
+        };
+        sess.record_bypass_streak(has_inputs, reason, provider_kind, gen_cnt);
         return bypass(sess, &STAT_BYPASSED);
     }
     let Some(inputs) = inputs_opt else {
+        sess.bypass_streak.note_non_3d();
         return bypass(sess, &STAT_NO_INPUT);
     };
     let Some(cam) = inputs
@@ -1549,6 +2145,7 @@ pub(crate) fn present(
         if !WARNED_CAM.swap(true, Ordering::Relaxed) {
             tracing::warn!(camera = ?inputs.cam_snapshot, planes = ?inputs.clip_planes, fov = inputs.fov_rad, "pegasus FG: camera mismatch");
         }
+        sess.record_bypass_streak(true, BypassReason::NoCam, provider_kind, gen_cnt);
         return bypass(sess, &STAT_NO_CAM);
     };
     static LOGGED_FIRST_INPUTS: atomic::AtomicBool = atomic::AtomicBool::new(false);
@@ -1572,6 +2169,7 @@ pub(crate) fn present(
         );
     }
 
+    let pq_world = crate::planes::world_is_pq();
     let fail_counter = &STAT_FAILS[provider_kind.slot()];
     let color_sig = (color_dims[0], color_dims[1], swap_fmt.0);
     let feat_key = FeatureKey {
@@ -1584,12 +2182,14 @@ pub(crate) fn present(
                 inputs.mv_jittered,
                 inputs.mv_at_output,
                 swap_fmt,
+                pq_world,
             )
         } else {
             0
         },
     };
     if sess.rejected_key == Some(feat_key) {
+        sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
         return bypass(sess, fail_counter);
     }
 
@@ -1622,20 +2222,26 @@ pub(crate) fn present(
         }
         // SAFETY: open command list, live title & FG surfaces with matching resource states.
         unsafe {
-            let (mut pre_b, mut post_b) =
-                crate::barriers::bracket(shown_tex, crate::barriers::ACCESS_COPY_SOURCE);
+            let (mut pre_b, mut post_b) = if world_override.is_none() {
+                crate::barriers::bracket(shown_tex, crate::barriers::ACCESS_COPY_SOURCE)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             for ov in overlays {
                 let (a, b) = crate::barriers::bracket(ov.0, crate::barriers::ACCESS_COPY_SOURCE);
                 pre_b.extend(a);
                 post_b.extend(b);
             }
-            crate::barriers::record_textures(cmd, &pre_b);
+            if !pre_b.is_empty() {
+                crate::barriers::record_textures(cmd, &pre_b);
+            }
             cmd.ResourceBarrier(&[host::transition(
                 &surfs.native_copy,
                 STATE_PICTURE_IDLE,
                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            cmd.CopyResource(&surfs.native_copy, &shown_tex.texture);
+            let world_src = world_override.unwrap_or(&shown_tex.texture);
+            cmd.CopyResource(&surfs.native_copy, world_src);
             for ((dst_ov, _), src_ov) in surfs.overlay_planes.iter().zip(overlays) {
                 cmd.ResourceBarrier(&[host::transition(
                     dst_ov,
@@ -1649,7 +2255,9 @@ pub(crate) fn present(
                     STATE_OVERLAY_IDLE,
                 )]);
             }
-            crate::barriers::record_textures(cmd, &post_b);
+            if !post_b.is_empty() {
+                crate::barriers::record_textures(cmd, &post_b);
+            }
             cmd.ResourceBarrier(&[host::transition(
                 &surfs.native_copy,
                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1719,6 +2327,7 @@ pub(crate) fn present(
                             output: &surfs.synth_frames[0],
                             size: color_dims,
                             format: swap_fmt,
+                            pq_color: pq_world,
                             render: inputs.render_dims,
                             jitter: inputs.jitter_px,
                             vectors_scale: inputs.mv_scale,
@@ -1770,6 +2379,7 @@ pub(crate) fn present(
         Arc::clone(&inputs.surfaces),
         active_feat.clone(),
         effective_hudless.clone(),
+        world_override.cloned(),
     )));
     match newly_built {
         Some(Some(feat)) => {
@@ -1786,11 +2396,13 @@ pub(crate) fn present(
             provider_kind,
             String::from("command list submission failed"),
         );
+        sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
         return bypass(sess, fail_counter);
     }
 
     if active_feat.is_none() || eval_err.is_some() {
         fail_counter.fetch_add(1, Ordering::Relaxed);
+        sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
         if let Some(err_str) = eval_err {
             static WARNED_EVAL: [atomic::AtomicBool; 2] = [
                 atomic::AtomicBool::new(false),
@@ -1814,6 +2426,7 @@ pub(crate) fn present(
     }
 
     sess.consecutive_fails = 0;
+    sess.bypass_streak.note_generated();
     sess.need_reset = false;
     sess.prev_cam = Some(cam);
     STAT_RESETS.fetch_add(u64::from(reset_hist), Ordering::Relaxed);
@@ -1931,16 +2544,61 @@ fn pacer_thread_main() {
 }
 
 /// Emits periodic frame-generation telemetry (`feature = "diagnostics"`).
+/// Computes interval deltas against previous monotonic counter snapshots so
+/// `STAT_*` remain strictly cumulative for `F10` `state.json`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frame_count: f64) {
-    static PREV_TICK: Mutex<Option<Instant>> = Mutex::new(None);
-    let secs = lock_unpoison(&PREV_TICK)
+    #[derive(Default)]
+    struct ReportPrev {
+        tick: Option<Instant>,
+        gen_frames: [u64; 2],
+        presents: u64,
+        native_frames: u64,
+        copied_in: u64,
+        no_input: u64,
+        no_cam: u64,
+        bypassed: u64,
+        fails: [u64; 2],
+        resets: u64,
+        late_kept: u64,
+        dropped_gen: u64,
+        orphans: u64,
+    }
+    static PREV: Mutex<ReportPrev> = Mutex::new(ReportPrev {
+        tick: None,
+        gen_frames: [0; 2],
+        presents: 0,
+        native_frames: 0,
+        copied_in: 0,
+        no_input: 0,
+        no_cam: 0,
+        bypassed: 0,
+        fails: [0; 2],
+        resets: 0,
+        late_kept: 0,
+        dropped_gen: 0,
+        orphans: 0,
+    });
+    let mut prev = lock_unpoison(&PREV);
+    let secs = prev
+        .tick
         .replace(Instant::now())
         .map_or(0.0, |t| t.elapsed().as_secs_f64());
     if extra_frames() == 0 && STAT_NATIVE_FRAMES.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let drain = |a: &atomic::AtomicU64| a.swap(0, Ordering::Relaxed) as f64;
+    let delta = |a: &atomic::AtomicU64, slot: &mut u64| -> f64 {
+        let cur = a.load(Ordering::Relaxed);
+        let d = cur.saturating_sub(*slot);
+        *slot = cur;
+        d as f64
+    };
+    let delta_u64 = |a: &atomic::AtomicU64, slot: &mut u64| -> u64 {
+        let cur = a.load(Ordering::Relaxed);
+        let d = cur.saturating_sub(*slot);
+        *slot = cur;
+        d
+    };
     let per_sec = |v: f64| if secs > 0.0 { v / secs } else { 0.0 };
     let denom = frame_count.max(1.0);
     let dlss_i = FgProvider::Dlss.slot();
@@ -1949,22 +2607,36 @@ pub(crate) fn report(frame_count: f64) {
         (Some(g), n) if n != 0 => format!("{} {}x", g.label(), n + 1),
         _ => String::from("off"),
     };
+    let dlss_gen = delta(&STAT_GEN[dlss_i], &mut prev.gen_frames[dlss_i]);
+    let fsr_gen = delta(&STAT_GEN[fsr_i], &mut prev.gen_frames[fsr_i]);
+    let presents = delta(&STAT_PRESENTS, &mut prev.presents);
+    let native = delta(&STAT_NATIVE_FRAMES, &mut prev.native_frames);
+    let copied = delta(&STAT_COPIED_IN, &mut prev.copied_in);
+    let no_input = delta(&STAT_NO_INPUT, &mut prev.no_input);
+    let no_cam = delta(&STAT_NO_CAM, &mut prev.no_cam);
+    let bypassed = delta(&STAT_BYPASSED, &mut prev.bypassed);
+    let dlss_fail = delta(&STAT_FAILS[dlss_i], &mut prev.fails[dlss_i]);
+    let fsr_fail = delta(&STAT_FAILS[fsr_i], &mut prev.fails[fsr_i]);
+    let resets = delta(&STAT_RESETS, &mut prev.resets);
+    let late = delta(&STAT_LATE_KEPT, &mut prev.late_kept);
+    let dropped = delta(&STAT_DROPPED_GEN, &mut prev.dropped_gen);
+    let orphans = delta_u64(&STAT_ORPHAN_LISTS, &mut prev.orphans);
     tracing::debug!(
         mode = %mode_str,
-        dlss_gen_fps = format_args!("{:.1}", per_sec(drain(&STAT_GEN[dlss_i]))),
-        fsr_gen_fps = format_args!("{:.1}", per_sec(drain(&STAT_GEN[fsr_i]))),
-        present_fps = format_args!("{:.1}", per_sec(drain(&STAT_PRESENTS))),
-        native_fps = format_args!("{:.1}", per_sec(drain(&STAT_NATIVE_FRAMES))),
-        copies_pf = format_args!("{:.2}", drain(&STAT_COPIED_IN) / denom),
-        no_input_pf = format_args!("{:.2}", drain(&STAT_NO_INPUT) / denom),
-        no_cam_pf = format_args!("{:.2}", drain(&STAT_NO_CAM) / denom),
-        bypassed_pf = format_args!("{:.2}", drain(&STAT_BYPASSED) / denom),
-        dlss_fail_pf = format_args!("{:.2}", drain(&STAT_FAILS[dlss_i]) / denom),
-        fsr_fail_pf = format_args!("{:.2}", drain(&STAT_FAILS[fsr_i]) / denom),
-        resets_pf = format_args!("{:.2}", drain(&STAT_RESETS) / denom),
-        late_pf = format_args!("{:.2}", drain(&STAT_LATE_KEPT) / denom),
-        dropped_pf = format_args!("{:.2}", drain(&STAT_DROPPED_GEN) / denom),
-        orphans = STAT_ORPHAN_LISTS.swap(0, Ordering::Relaxed),
+        dlss_gen_fps = format_args!("{:.1}", per_sec(dlss_gen)),
+        fsr_gen_fps = format_args!("{:.1}", per_sec(fsr_gen)),
+        present_fps = format_args!("{:.1}", per_sec(presents)),
+        native_fps = format_args!("{:.1}", per_sec(native)),
+        copies_pf = format_args!("{:.2}", copied / denom),
+        no_input_pf = format_args!("{:.2}", no_input / denom),
+        no_cam_pf = format_args!("{:.2}", no_cam / denom),
+        bypassed_pf = format_args!("{:.2}", bypassed / denom),
+        dlss_fail_pf = format_args!("{:.2}", dlss_fail / denom),
+        fsr_fail_pf = format_args!("{:.2}", fsr_fail / denom),
+        resets_pf = format_args!("{:.2}", resets / denom),
+        late_pf = format_args!("{:.2}", late / denom),
+        dropped_pf = format_args!("{:.2}", dropped / denom),
+        orphans,
         dlss_feats = STAT_FEATURES_BUILT[dlss_i].load(Ordering::Relaxed),
         fsr_feats = STAT_FEATURES_BUILT[fsr_i].load(Ordering::Relaxed),
         input_pairs = STAT_INPUT_PAIRS.load(Ordering::Relaxed),
@@ -1972,10 +2644,15 @@ pub(crate) fn report(frame_count: f64) {
     );
 }
 
+/// Legacy Bink2 movie gate: **opt-in** (`PEGASUS_MOVIE_GATE=1|on|true`), defaulting to
+/// `false`. Open-world GTA VI continuously plays in-world Bink2 TVs/billboards (~4/f),
+/// which previously latched `LAST_VIDEO_MS` and permanently suppressed Multi-FG to 1x.
+/// Genuine fullscreen pre-rendered FMVs do not run the 3D upscaler, so `READY_INPUTS`
+/// (`STAT_NO_INPUT`) natively suspends FG without false positives.
 fn movie_gate_enabled_from(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|val| {
+    raw.is_some_and(|val| {
         let t = val.trim();
-        t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false")
+        t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true")
     })
 }
 
@@ -1984,7 +2661,7 @@ fn movie_gate_active() -> bool {
     let on = *GATE_ON.get_or_init(|| {
         let raw = pegasus_core::env::var("PEGASUS_MOVIE_GATE").ok();
         let enabled = movie_gate_enabled_from(raw.as_deref());
-        tracing::info!(enabled, "pegasus FG: Bink2 fullscreen movie gate");
+        tracing::info!(enabled, "pegasus FG: Bink2 fullscreen movie gate (opt-in)");
         enabled
     });
     on && crate::texevents::bink_written_within(500)
@@ -2010,13 +2687,46 @@ fn failed_fg_eval_includes_ngx_result_name() {
 
 #[cfg(test)]
 mod movie_gate_tests {
+    use super::{BypassReason, BypassStreakTracker, CONSECUTIVE_BYPASS_WARN_THRESHOLD};
+
     #[test]
-    fn movie_gate_defaults_on_and_disables_cleanly() {
-        assert!(super::movie_gate_enabled_from(None));
-        assert!(super::movie_gate_enabled_from(Some("1")));
+    fn movie_gate_defaults_off_and_supports_explicit_opt_in() {
+        // Default off so in-world Bink2 TVs/billboards never suppress 3D Multi-FG.
+        assert!(!super::movie_gate_enabled_from(None));
+        assert!(!super::movie_gate_enabled_from(Some("")));
         assert!(!super::movie_gate_enabled_from(Some("0")));
         assert!(!super::movie_gate_enabled_from(Some(" off ")));
         assert!(!super::movie_gate_enabled_from(Some("FALSE")));
+        // Explicit opt-in legacy override remains available.
+        assert!(super::movie_gate_enabled_from(Some("1")));
+        assert!(super::movie_gate_enabled_from(Some(" on ")));
+        assert!(super::movie_gate_enabled_from(Some("TRUE")));
+    }
+
+    #[test]
+    fn bypass_streak_warns_once_at_120_3d_frames_and_resets_on_non_3d_or_gen() {
+        let mut tracker = BypassStreakTracker::default();
+        // 119 bypassed 3D frames do not warn yet.
+        for _ in 0..(CONSECUTIVE_BYPASS_WARN_THRESHOLD - 1) {
+            assert_eq!(tracker.note_bypass(true, BypassReason::MovieGate), None);
+        }
+        // A generated frame resets the streak.
+        tracker.note_generated();
+        for _ in 0..(CONSECUTIVE_BYPASS_WARN_THRESHOLD - 1) {
+            assert_eq!(tracker.note_bypass(true, BypassReason::NoCam), None);
+        }
+        // A non-3D frame (e.g. fullscreen FMV with `inputs_opt.is_none()`) resets the streak.
+        assert_eq!(tracker.note_bypass(false, BypassReason::ForcePlain), None);
+        for _ in 0..(CONSECUTIVE_BYPASS_WARN_THRESHOLD - 1) {
+            assert_eq!(tracker.note_bypass(true, BypassReason::ForcePlain), None);
+        }
+        // 120th consecutive 3D bypass fires once with exact reason.
+        assert_eq!(
+            tracker.note_bypass(true, BypassReason::ForcePlain),
+            Some((120, "force_plain"))
+        );
+        // Subsequent bypasses do not spam warnings.
+        assert_eq!(tracker.note_bypass(true, BypassReason::EvalFail), None);
     }
 
     #[test]

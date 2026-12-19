@@ -26,10 +26,15 @@ pub(crate) fn commit_status() -> Option<CommitStatus> {
     let page = perf.PageSize as u64;
     let committed = (perf.CommitTotal as u64).saturating_mul(page);
     let limit = (perf.CommitLimit as u64).saturating_mul(page);
+    let real_total_phys = raw_memory_status()
+        .map_or((perf.PhysicalTotal as u64).saturating_mul(page), |s| {
+            s.ullTotalPhys
+        });
+    let (committed, sim_limit) = pegasus_core::sim::clamp_commit(committed, limit, real_total_phys);
     Some(CommitStatus {
         committed,
-        limit,
-        spare: limit.saturating_sub(committed),
+        limit: sim_limit,
+        spare: sim_limit.saturating_sub(committed),
     })
 }
 
@@ -43,7 +48,7 @@ pub(crate) fn total_physical_ram() -> Option<u64> {
     memory_status().map(|s| s.ullTotalPhys)
 }
 
-fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+fn raw_memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a plain structure the call fills in; all zero is a valid value.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -51,6 +56,21 @@ fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMO
     // SAFETY: `status` is sized for the call and lives through it.
     let filled = unsafe { GlobalMemoryStatusEx(&mut status) };
     (filled != 0).then_some(status)
+}
+
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    let mut status = raw_memory_status()?;
+    let real_total = status.ullTotalPhys;
+    let (sim_total, sim_avail) =
+        pegasus_core::sim::clamp_physical_ram(real_total, status.ullAvailPhys);
+    status.ullTotalPhys = sim_total;
+    status.ullAvailPhys = sim_avail;
+    status.ullAvailPageFile = pegasus_core::sim::clamp_avail_pagefile(
+        status.ullAvailPageFile,
+        status.ullTotalPageFile,
+        real_total,
+    );
+    Some(status)
 }
 
 /// How long, in milliseconds, a cache in system memory (the loose shadows)

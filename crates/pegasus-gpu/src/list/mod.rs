@@ -236,6 +236,14 @@ impl TitleList {
     }
 }
 
+impl Drop for TitleList {
+    fn drop(&mut self) {
+        if self.host.as_ref().is_some_and(HostList::has_pending_blas) {
+            crate::rt::discard_pending_blas(std::ptr::from_ref(self) as usize);
+        }
+    }
+}
+
 /// Whether lists of the title's type `list_type` are submitted to the
 /// compute host queue.
 fn compute_queue(list_type: u32) -> bool {
@@ -253,14 +261,61 @@ pub(super) fn host_list_raw<'a>(this: This) -> Option<&'a HostList> {
     unsafe { TitleList::at(this) }.host.as_ref()
 }
 
+/// Lock-free check for whether title command list `this` currently has queued
+/// Phase 3D RT BLAS super-batch work pending (`crate::rt::superbatch`).
+#[inline]
+pub(crate) fn has_pending_blas(this: This) -> bool {
+    if !is_our_list(this) {
+        return false;
+    }
+    // SAFETY: verified to be one of our `TitleList` instances.
+    unsafe { TitleList::at(this) }
+        .host
+        .as_ref()
+        .is_some_and(HostList::has_pending_blas)
+}
+
+/// Sets the lock-free pending-BLAS flag on title list `this`'s `HostList`.
+/// Returns `true` iff `this` is one of our lists with an active host list.
+#[inline]
+pub(crate) fn set_pending_blas(this: This, pending: bool) -> bool {
+    if !is_our_list(this) {
+        return false;
+    }
+    // SAFETY: verified to be one of our `TitleList` instances.
+    let Some(hl) = unsafe { TitleList::at(this) }.host.as_ref() else {
+        return false;
+    };
+    hl.set_pending_blas(pending);
+    true
+}
+
+/// Fast-path flush of any pending Phase 3D RT BLAS super-batch on `this`.
+/// Must be called with `TitleList::draw` NOT locked.
+#[inline]
+pub(super) fn flush_pending_blas_if_any(this: This, reason: crate::rt::SuperBatchFlushReason) {
+    if host_list_raw(this).is_some_and(HostList::has_pending_blas) {
+        crate::rt::flush_pending_blas(this as usize, reason);
+    }
+}
+
 /// The host list behind a title list, if there is a host GPU.
-/// Auto-flushes any pending coalesced `ExecuteIndirect` batch via a 1-ns lock-free
-/// atomic check so barriers, copies, clears, queries, and foreign recorders never
-/// reorder ahead of buffered indirect draws.
+/// Auto-flushes any pending Phase 3D RT BLAS super-batch and any pending
+/// coalesced `ExecuteIndirect` batch via 1-ns lock-free atomic checks so
+/// barriers, copies, clears, queries, and foreign recorders never reorder
+/// ahead of buffered work.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a HostList> {
+    host_list_for(this, crate::rt::SuperBatchFlushReason::CopyOrOther)
+}
+
+pub(super) fn host_list_for<'a>(
+    this: This,
+    blas_reason: crate::rt::SuperBatchFlushReason,
+) -> Option<&'a HostList> {
     if this.is_null() {
         return None;
     }
+    flush_pending_blas_if_any(this, blas_reason);
     // SAFETY: the title passes one of our lists.
     let list = unsafe { TitleList::at(this) };
     let hl = list.host.as_ref()?;
@@ -272,8 +327,22 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a HostList> {
 }
 
 /// Calls `f` with the host list and the draw state of title list `this`
-/// (nothing without a host GPU).
+/// (nothing without a host GPU), flushing any pending RT BLAS super-batch first
+/// (used by external GPU recorders such as DLSS/FSR/XeSS).
 pub(crate) fn with_state(this: This, f: impl FnOnce(&HostList, &mut DrawState)) {
+    flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::CopyOrOther);
+    with_state_no_blas_flush(this, f);
+}
+
+/// As [`with_state`], attributing any pending RT BLAS super-batch flush to a draw/dispatch.
+pub(super) fn with_state_for_draw(this: This, f: impl FnOnce(&HostList, &mut DrawState)) {
+    flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::DrawOrDispatch);
+    with_state_no_blas_flush(this, f);
+}
+
+/// As [`with_state`], without flushing pending RT BLAS super-batches (for pure state
+/// setters that do not emit GPU work or disturb RT build inputs/outputs).
+pub(super) fn with_state_no_blas_flush(this: This, f: impl FnOnce(&HostList, &mut DrawState)) {
     let Some(host) = host_list_raw(this) else {
         return;
     };
@@ -484,13 +553,14 @@ extern "system" fn list_type(this: This) -> u32 {
 
 extern "system" fn close(this: This) -> HRESULT {
     let _span = pegasus_tracy::zone!("list: close");
+    flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::Close);
     // With the direct feed on, this recording thread's write-combining
     // buffers are drained once per list, before another thread submits it.
     if crate::bar_memory::direct_feed().is_active() {
         crate::bar_memory::flush_wc();
     }
-    with_state(this, |host, draw| {
-        draw.flush_pending_indirect(host);
+    with_state_no_blas_flush(this, |host, draw| {
+        draw.flush_pending_with(host, crate::omnissiah_mega_indirect::FlushReason::ListClose);
         draw.flush_counts();
         host.close();
     });
@@ -511,6 +581,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     pegasus_tracy::title_thread_name(RECORDING_THREAD);
     let _span = pegasus_tracy::zone!("list: reset");
+    if host_list_raw(this).is_some_and(HostList::has_pending_blas) {
+        crate::rt::discard_pending_blas(this as usize);
+    }
     // Submissions are waited for, so every one of this list's has run.
     // SAFETY: one of our lists, which the title neither records nor
     // submits while it resets it.
@@ -518,10 +591,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     unpoisoned(list.blocks.lock()).clear();
     // Parts of a recording that was cut and never submitted go too (a
     // submission takes the parts it runs).
+    crate::dlssfg::forget_recording(this);
     list.split.clear();
     list.submitted.forget();
     unpoisoned(list.scopes.get_mut()).clear();
-    with_state(this, |recording, draw| {
+    with_state_no_blas_flush(this, |recording, draw| {
         recording.reset();
         crate::cardzones::own(recording, crate::cardzones::LIST_OPEN_ZONE);
         draw.reset(pipeline);

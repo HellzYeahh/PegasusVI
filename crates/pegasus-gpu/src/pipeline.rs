@@ -80,6 +80,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     console_code: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
+    baseline: OnceLock<Option<Translated>>,
     masked: OnceLock<Option<Translated>>,
 }
 
@@ -174,6 +175,7 @@ fn shader_hashed(stage: &'static str, raw_bytes: &[u8], full_digest: blake3::Has
                 hash: full_digest.to_hex()[..16].to_owned(),
                 console_code: raw_bytes.to_vec(),
                 translated: OnceLock::new(),
+                baseline: OnceLock::new(),
                 masked: OnceLock::new(),
             })
         })
@@ -222,6 +224,12 @@ fn init_timed_slot(
 }
 
 impl Shader {
+    /// Returns the raw console DXBC container bytes for on-demand variant translation.
+    #[inline]
+    pub(crate) fn console_code(&self) -> &[u8] {
+        &self.console_code
+    }
+
     /// Returns the translated host shader, translating and caching it on first access.
     #[inline(always)]
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -246,7 +254,14 @@ impl Shader {
             None => (&self.hash, &self.console_code),
         };
 
-        let mut outcome = translate_container(effective_container, false);
+        let allow_space2 = twin_match.is_none()
+            && !crate::shader_replace::has_candidate(effective_hash, self.stage)
+            && pegasus_shader::emit::promote_enabled_for_stage(
+                self.stage,
+                &self.hash,
+                effective_hash,
+            );
+        let mut outcome = translate_container(effective_container, false, allow_space2);
         drop(tracy);
 
         let mut standalone_fallback = false;
@@ -393,6 +408,49 @@ impl Shader {
         }
     }
 
+    /// Returns the baseline (`space0`/`space1`-only) translation of this shader.
+    /// Reuses the primary translation directly when it has no promoted `space2` bindings.
+    #[inline]
+    pub(crate) fn translated_baseline(&self) -> Option<&Translated> {
+        if let Some(primary) = self.translated()
+            && primary.host.promoted.is_empty()
+        {
+            return Some(primary);
+        }
+        if let Some(cached) = self.baseline.get() {
+            return cached.as_ref();
+        }
+        self.translate_baseline_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn translate_baseline_cold(&self) -> Option<&Translated> {
+        init_timed_slot(&self.baseline, || {
+            let tracy = pegasus_tracy::zone!(
+                "pipeline::translate_shader_baseline",
+                "{} {}",
+                self.stage,
+                self.hash
+            );
+            let twin_match = resolve_full_rt_twin(&self.hash, self.stage);
+            let (effective_hash, effective_container): (&str, &[u8]) = match &twin_match {
+                Some((twin_h, twin_shader)) => (twin_h, &twin_shader.console_code),
+                None => (&self.hash, &self.console_code),
+            };
+            let mut outcome = translate_container(effective_container, false, false);
+            drop(tracy);
+            if let Ok(tr) = &mut outcome {
+                let replaced_path =
+                    crate::shader_replace::apply(effective_hash, self.stage, &mut tr.host);
+                tr.from_override = replaced_path.is_some();
+                tr.override_variant = classify_override_variant(replaced_path.as_deref());
+                tr.host.promoted.clear();
+            }
+            outcome.ok()
+        })
+    }
+
     /// Returns the quad-sample-masked pixel shader variant, built lazily on first use.
     #[inline(always)]
     pub(crate) fn masked_translated(&self) -> Option<&Translated> {
@@ -411,7 +469,7 @@ impl Shader {
                 return None;
             }
             let tracy = pegasus_tracy::zone!("pipeline::translate_quad_variant", "{}", self.hash);
-            let result = translate_container(&self.console_code, true);
+            let result = translate_container(&self.console_code, true, false);
             drop(tracy);
             match result {
                 Ok(tr) => {
@@ -457,6 +515,48 @@ fn console_early_depth_enabled(container_bytes: &[u8]) -> bool {
     })
 }
 
+/// Wraps an already-translated compute shader in an ephemeral `Arc<Shader>`
+/// preserving its canonical 16-hex `hash` without touching disk caches or
+/// `SHADER_INTERN_TABLE`.
+pub(crate) fn synthetic_compute_shader(hash: &str, translated: Translated) -> Arc<Shader> {
+    let translated_cell = OnceLock::new();
+    let _ = translated_cell.set(Some(translated));
+    Arc::new(Shader {
+        stage: "compute",
+        hash: hash.to_owned(),
+        console_code: Vec::new(),
+        translated: translated_cell,
+        baseline: OnceLock::new(),
+        masked: OnceLock::new(),
+    })
+}
+
+/// Looks up a console shader container by 16-hex short hash: first from the
+/// in-memory `SHADER_INTERN_TABLE`, then optionally from `created-shaders.bin`
+/// on disk (read-only).
+pub(crate) fn lookup_console_container(
+    short_hash: &str,
+    search_disk_store: bool,
+) -> Option<Vec<u8>> {
+    let in_memory = SHADER_INTERN_TABLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|map| {
+            map.values()
+                .find(|entry| entry.hash == short_hash)
+                .map(|entry| entry.console_code.clone())
+        });
+    if in_memory.is_some() {
+        return in_memory;
+    }
+    if search_disk_store {
+        created::listed_container(short_hash)
+    } else {
+        None
+    }
+}
+
 /// Synthesizes a minimal quad-mask pixel stage for depth-only pipelines lacking a pixel shader.
 pub(crate) fn quad_mask_stage(front_stage: &Shader) -> Option<Arc<Shader>> {
     let host_ps = match pegasus_shader::emit::quad_mask_ps(&front_stage.translated()?.host.dxil) {
@@ -488,6 +588,7 @@ pub(crate) fn quad_mask_stage(front_stage: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", front_stage.hash),
         console_code: Vec::new(),
         translated: translated_cell,
+        baseline: OnceLock::new(),
         masked: OnceLock::new(),
     };
     Some(Arc::new(synthesized))
@@ -511,7 +612,11 @@ fn build_standalone_replacement(
     Some(assemble_translated(host, progs))
 }
 
-fn translate_container(container_bytes: &[u8], quad_mask: bool) -> Result<Translated, String> {
+fn translate_container(
+    container_bytes: &[u8],
+    quad_mask: bool,
+    allow_space2: bool,
+) -> Result<Translated, String> {
     crate::descriptor::host::probe_view_limit();
     let parsed = Container::parse(container_bytes).map_err(|err| err.to_string())?;
     let progs = match parsed.part(FourCC::DXIL) {
@@ -520,13 +625,15 @@ fn translate_container(container_bytes: &[u8], quad_mask: bool) -> Result<Transl
     };
     let host = if quad_mask {
         crate::shader_cache::host_shader_quad_masked(container_bytes)?
-    } else {
+    } else if allow_space2 {
         crate::shader_cache::host_shader(container_bytes)?
+    } else {
+        crate::shader_cache::host_shader_baseline(container_bytes)?
     };
     Ok(assemble_translated(host, progs))
 }
 
-fn assemble_translated(host: HostShader, progs: Vec<NativeProgram>) -> Translated {
+pub(crate) fn assemble_translated(host: HostShader, progs: Vec<NativeProgram>) -> Translated {
     let mut writes_buffers = progs.is_empty();
     let mut writes_raw_va = progs.is_empty();
     let mut writes_textures = progs.is_empty();

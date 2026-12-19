@@ -217,6 +217,56 @@ fn pipeline_names(runs: Runs<'_>) -> BTreeSet<String> {
     names
 }
 
+/// Phase 3B opt-in (`PEGASUS_FG_AUTO_ASYNC=1`): checks whether `runs[index]` (an eligible
+/// pure-compute, non-opaque `CmdStream`) has at least one provably disjoint subsequent
+/// graphics/direct list in `runs[index + 1..]` to overlap against on `AsyncRtEngine::queue`,
+/// respects the `<= 2` cross-queue sync wave budget per frame, and records it onto a pooled
+/// compute list slot.
+fn try_offload_auto_async(
+    run: &HostList,
+    runs: Runs<'_>,
+    index: usize,
+) -> Option<(crate::pegasus_async::AsyncRtRecording, usize)> {
+    if !crate::pegasus_async::auto_async_available() || index + 1 >= runs.len() {
+        return None;
+    }
+    let fp = run.auto_async_footprint()?;
+    let mut wait_at = index + 1;
+    let mut overlapped_lists = 0usize;
+    for (k, &next) in runs.iter().enumerate().skip(index + 1) {
+        let next_rep = next.repeat();
+        if std::ptr::eq(next, run)
+            || next.is_compute()
+            || next_rep.waits_first
+            || next_rep.resubmitted
+            || next.closes_at_write()
+            || next.reads_rt()
+            || next.async_rt.has_recording()
+            || next.conflicts_with_async_footprint(&fp)
+        {
+            break;
+        }
+        if !next.given_back() && !next.is_gpu_empty() && !next.is_pure_barrier_only() {
+            overlapped_lists += 1;
+        }
+        wait_at = k + 1;
+    }
+    if overlapped_lists == 0 {
+        return None;
+    }
+    let frame_idx = crate::queue::presented();
+    if !crate::pegasus_async::try_reserve_auto_async_slot(frame_idx) {
+        return None;
+    }
+    match crate::pegasus_async::record_auto_async_stream(run, &fp) {
+        Some(rec) => Some((rec, wait_at)),
+        None => {
+            crate::pegasus_async::refund_auto_async_slot(frame_idx);
+            None
+        }
+    }
+}
+
 impl Host {
     /// Serves [`Host::execute`] and, with `sent_ahead`, the first half of
     /// [`Host::execute_late`]: prepares the lists and sends them to host
@@ -358,12 +408,7 @@ impl Host {
         if let Some(compare) = card.as_ref().and_then(|plan| plan.compare_list.clone()) {
             bundle.lists.push(Some(compare));
         }
-        let sends_later = if ride {
-            self.sends_made.swap(false, Relaxed)
-        } else {
-            self.sends_signal(&mut held, sent_ahead);
-            false
-        };
+        let sends_later = self.sends_signal(&mut held, ride, bundle.ahead.len(), &bundle.rt_events);
         if !sent_ahead && host_queue == COMPUTE {
             let sends = self.sends_at.load(Acquire);
             if sends > 0 {
@@ -577,6 +622,8 @@ impl Host {
             && !crate::pix::capturing()
             && !crate::diag_snapshot::is_recording();
         let coalesce_v2 = coalesce_on && crate::perf_flags::opt_coalesce_v2();
+        let auto_async_on =
+            coalesce_v2 && host_queue == MAIN && pegasus_framegraph::auto_async_enabled();
         struct OpenPending<'a> {
             list: Option<&'a HostList>,
             native_prefix: bool,
@@ -637,6 +684,7 @@ impl Host {
             merged_streams: 0,
         };
         let mut in_submit_rt_reads: Vec<crate::pegasus_async::ResourceRange> = Vec::new();
+        let mut pending_auto_async_wait_at: Option<usize> = None;
         for (index, run) in runs.iter().enumerate() {
             zones::to(Place::Steps);
             if fills_wait {
@@ -646,6 +694,16 @@ impl Host {
             zones::to(Place::Preludes);
             bundle.starts.push(bundle.lists.len());
             let rerun = run.repeat();
+            if pending_auto_async_wait_at.is_some_and(|at| {
+                index >= at || rerun.waits_first || run.closes_at_write() || run.reads_rt()
+            }) {
+                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
+                    pos: bundle.lists.len(),
+                    target: crate::pegasus_async::RtWaitTarget::AllPending,
+                });
+                pending_auto_async_wait_at = None;
+            }
             let async_rec = if !rerun.resubmitted {
                 run.async_rt.take_ready()
             } else {
@@ -775,6 +833,36 @@ impl Host {
                         run.finish_close_discard();
                         crate::pegasus_coalesce::note_folded_barrier_list();
                         crate::hudless::submitted(run.hudless_taken());
+                    } else if auto_async_on
+                        && pending_auto_async_wait_at.is_none()
+                        && run.records_for_title()
+                        && !has_gpu_deferred
+                        && !rerun.resubmitted
+                        && !closes_at_write
+                        && !had_async_rec
+                        && !run.is_compute()
+                        && !run.reads_rt()
+                        && run.hudless_copy() == 0
+                        && run.coalesce.is_stream_capturing()
+                        && run.coalesce.is_deferred_open()
+                        && run.coalesce.is_auto_async_compute_eligible()
+                        && let Some((rec, wait_at)) = try_offload_auto_async(run, runs, index)
+                    {
+                        // Phase 3B opt-in (`PEGASUS_FG_AUTO_ASYNC=1`): offload eligible pure-compute
+                        // wave onto `AsyncRtEngine::queue` (never `Host::queues[COMPUTE]`, keeping
+                        // `signalled[COMPUTE] == 0`) overlapped against disjoint `MAIN` graphics work.
+                        pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                        in_submit_rt_reads.extend_from_slice(&rec.read_ranges);
+                        bundle
+                            .rt_events
+                            .push(crate::pegasus_async::RtEvent::Launch {
+                                pos: bundle.lists.len(),
+                                rec,
+                            });
+                        pending_auto_async_wait_at = Some(wait_at);
+                        run.layouts_submitted();
+                        run.finish_close_discard();
+                        crate::hudless::submitted(run.hudless_taken());
                     } else if coalesce_v2
                         && run.records_for_title()
                         && !rerun.resubmitted
@@ -783,7 +871,7 @@ impl Host {
                         && run.coalesce.is_deferred_open()
                         && let Some(open) = pending_open.list
                         && open.is_compute() == run.is_compute()
-                        && crate::pegasus_coalesce::can_merge_stream(
+                        && crate::pegasus_coalesce::can_merge_stream_effective(
                             pending_open.merged_cmds,
                             run.coalesce.stream_cmd_count(),
                             pending_open.merged_streams,
@@ -862,6 +950,12 @@ impl Host {
             bundle.cuts.placed(bundle.lists.len(), closes_group);
         }
         pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+        if pending_auto_async_wait_at.take().is_some() {
+            bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
+                pos: bundle.lists.len(),
+                target: crate::pegasus_async::RtWaitTarget::AllPending,
+            });
+        }
         paused
     }
 
@@ -881,7 +975,11 @@ impl Host {
         // they go with the small sends.
         if !opt_copy_batch() {
             zones::to(Place::PiecesSend);
-            self.pieces_send(number);
+            self.pieces_send_with_rt(
+                number,
+                if ride { Some(&mut *ahead) } else { None },
+                if ride { Some(&mut *pre_wait_rt) } else { None },
+            );
         }
         // A buffer object some list used while the title still held a
         // write lock on it: its present bytes are uploaded before this
@@ -1202,7 +1300,9 @@ impl Host {
                 &[],
                 bundle.pre_wait_rt.take(),
                 std::mem::take(&mut bundle.rt_events),
-                None,
+                // A launch at zero can precede the first main signal after
+                // behind_copies. RT needs its own already-signalled producer.
+                Some(self.copy_sent.load(Acquire)),
                 &mut held[host_queue],
                 bundle.hazard_waits,
             );

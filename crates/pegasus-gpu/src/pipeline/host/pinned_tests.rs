@@ -275,6 +275,8 @@ fn a_bind_plan_is_laid_out_from_the_program() {
         lds_meetings: [0, 0],
         constant_reads: vec![(2, 4, 64, 1), (5, 0, 8, 0)],
         slot_views: vec![(2, 1), (2, 130), (5, EVERY_ENTRY)],
+        promoted: Vec::new(),
+        writes_resource_heap: false,
     };
     let translated = Translated {
         host,

@@ -277,6 +277,104 @@ fn sanitize_global_and_texture_enforce_compute_legality() {
 }
 
 #[test]
+fn title_alias_endpoints_are_safe_across_lists_in_one_execute() {
+    use super::title::prepare_for_batch;
+
+    // Depth, color and shader-read releases. Test both a native payload
+    // and later replay, where either list may be first or last.
+    for (stage, active_access, active_layout) in [
+        (
+            sync::DEPTH_STENCIL,
+            access::DEPTH_WRITE,
+            layout::DEPTH_WRITE,
+        ),
+        (
+            sync::RENDER_TARGET,
+            access::RENDER_TARGET,
+            layout::RENDER_TARGET,
+        ),
+        (
+            sync::ALL_SHADING | sync::COPY,
+            access::SHADER_RESOURCE | access::COPY_SOURCE,
+            layout::GENERIC_READ,
+        ),
+    ] {
+        let mut release = texture(
+            [stage, sync::NONE],
+            [active_access, access::NO_ACCESS],
+            [active_layout, layout::UNDEFINED],
+        );
+        release.range = [1, 1, 0, 1, 0, 1];
+        let mut acquire = release.reversed();
+        acquire.flags = 1; // DISCARD
+        prepare_for_batch(&mut release);
+        prepare_for_batch(&mut acquire);
+        assert_eq!(
+            [release.sync_before, release.sync_after],
+            [stage, sync::ALL]
+        );
+        assert_eq!(
+            [acquire.sync_before, acquire.sync_after],
+            [sync::ALL, stage]
+        );
+        assert_eq!(release.layout_before, active_layout);
+        assert_eq!(release.layout_after, layout::UNDEFINED);
+        assert_eq!(acquire.layout_before, layout::UNDEFINED);
+        assert_eq!(acquire.layout_after, active_layout);
+        assert_eq!(release.access_after, access::NO_ACCESS);
+        assert_eq!(acquire.access_before, access::NO_ACCESS);
+        assert_eq!(release.access_before, active_access);
+        assert_eq!(acquire.access_after, active_access);
+        assert_eq!(acquire.flags, 1);
+        assert_eq!(release.range, [1, 1, 0, 1, 0, 1]);
+        assert_eq!(acquire.range, release.range);
+        for (prior, following) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut replay = release;
+            replay.sanitize_for_merge(prior, following);
+            assert_eq!([replay.sync_before, replay.sync_after], [stage, sync::ALL]);
+            let mut reuse = acquire;
+            reuse.sanitize_for_merge(prior, following);
+            assert_eq!([reuse.sync_before, reuse.sync_after], [sync::ALL, stage]);
+            assert_eq!(reuse.flags, acquire.flags);
+        }
+    }
+}
+
+#[test]
+fn batch_preparation_follows_compute_translation_and_leaves_split_alone() {
+    use super::title::prepare_for_batch;
+
+    let release = texture(
+        [sync::COMPUTE_SHADING, sync::NONE],
+        [access::UNORDERED_ACCESS, access::NO_ACCESS],
+        [layout::UNORDERED_ACCESS, layout::UNDEFINED],
+    );
+    let mut compute = release.for_compute();
+    assert_eq!(compute.layout_after, layout::COMMON);
+    prepare_for_batch(&mut compute);
+    assert_eq!(compute.sync_after, sync::ALL);
+    assert_eq!(compute.access_after, access::NO_ACCESS);
+    assert_eq!(compute.sync_before, sync::COMPUTE_SHADING);
+    assert_eq!(compute.layout_after, layout::COMMON);
+
+    let mut ordinary = release;
+    ordinary.sync_after = sync::COPY;
+    ordinary.access_after = access::COPY_SOURCE;
+    ordinary.layout_after = layout::COPY_SOURCE;
+    prepare_for_batch(&mut ordinary);
+    assert_eq!(ordinary.sync_after, sync::COPY);
+    assert_eq!(ordinary.access_after, access::COPY_SOURCE);
+
+    let mut split = release;
+    split.sync_before = sync::SPLIT;
+    for mut barrier in [split, split.reversed()] {
+        let original = [barrier.sync_before, barrier.sync_after];
+        prepare_for_batch(&mut barrier);
+        assert_eq!([barrier.sync_before, barrier.sync_after], original);
+    }
+}
+
+#[test]
 fn sync_all_stands_alone() {
     let (_, _, stages) = side(
         layout::SHADER_RESOURCE,
@@ -335,7 +433,10 @@ fn own_wait_copy_barriers_cover_all_stages_for_texture_and_buffer_copies() {
     let behind = OwnWait::BehindCopy.global_for(false);
     assert_eq!(behind.sync_before, sync::COPY);
     assert_eq!(behind.sync_after, sync::ALL);
-    assert_eq!(behind.access_before, access::COPY_SOURCE | access::COPY_DEST);
+    assert_eq!(
+        behind.access_before,
+        access::COPY_SOURCE | access::COPY_DEST
+    );
     assert_eq!(behind.access_after, access::COMMON);
 
     // Whole-buffer barriers span `[0, u64::MAX)` and sanitize cleanly for hardware compute lists.
@@ -350,4 +451,64 @@ fn own_wait_copy_barriers_cover_all_stages_for_texture_and_buffer_copies() {
     assert_eq!(buf.sync_after & GRAPHICS_ONLY_SYNC, 0);
     assert_eq!(buf.offset, 0);
     assert_eq!(buf.size, u64::MAX);
+}
+
+#[test]
+fn scoped_buffer_barriers_widen_indirect_and_dedup_same_resource() {
+    use pegasus_framegraph::hazard::{BufferBarrierDesc, is_valid_buffer_barrier};
+    use windows::core::Interface;
+
+    let res_a = crate::host::fake_resource::stand_in(0x5000);
+    let res_b = crate::host::fake_resource::stand_in(0x6000);
+
+    let indirect_desc = BufferBarrierDesc::new(
+        sync::COMPUTE_SHADING,
+        sync::EXECUTE_INDIRECT,
+        access::UNORDERED_ACCESS,
+        access::INDIRECT_ARGUMENT,
+    );
+    let srv_desc = BufferBarrierDesc::new(
+        sync::COMPUTE_SHADING,
+        sync::COMPUTE_SHADING,
+        access::UNORDERED_ACCESS,
+        access::SHADER_RESOURCE,
+    );
+
+    let mut call = Translation::default();
+    call.buffers = vec![
+        super::BufferBarrier::from_desc(&res_a, indirect_desc),
+        super::BufferBarrier::from_desc(&res_b, srv_desc),
+        super::BufferBarrier::from_desc(&res_a, srv_desc),
+    ];
+    call.buffer_hosts = vec![res_a.clone(), res_b.clone(), res_a.clone()];
+
+    call.widen();
+    assert!(call.orders_indirect);
+    assert_eq!(call.widened, 1);
+    assert_eq!(
+        call.buffers[0].sync_after,
+        sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING
+    );
+    assert_eq!(
+        call.buffers[0].access_after,
+        access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE
+    );
+
+    call.dedup_buffers(false);
+    assert!(call.globals.is_empty());
+    assert_eq!(call.buffers.len(), 2);
+    assert_eq!(call.buffer_hosts.len(), 2);
+    assert_eq!(call.buffers[0].resource_ptr(), res_a.as_raw() as usize);
+    assert_eq!(call.buffers[1].resource_ptr(), res_b.as_raw() as usize);
+    assert!(call.buffers[0].feeds_indirect());
+    assert!(is_valid_buffer_barrier(
+        call.buffers[0].desc(),
+        false,
+        false
+    ));
+    assert!(is_valid_buffer_barrier(
+        call.buffers[1].desc(),
+        false,
+        false
+    ));
 }

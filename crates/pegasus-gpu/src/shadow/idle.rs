@@ -56,10 +56,15 @@ pub(crate) fn let_go_idle() {
             .filter(|&(_, window)| window.idle_window(idle_ms, IDLE_FRAMES))
             .map(|(&key, _)| key)
             .collect();
-        idle_keys
+        let removed: Vec<Arc<Shadow>> = idle_keys
             .iter()
             .filter_map(|key| loose.remove(key))
-            .collect()
+            .collect();
+        if !removed.is_empty() {
+            super::lookup::set_loose_count(loose.len());
+            super::lookup::bump_loose_stamp();
+        }
+        removed
     };
     if !gone.is_empty() {
         let count = gone.len();

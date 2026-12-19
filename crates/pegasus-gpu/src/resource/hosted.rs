@@ -342,7 +342,8 @@ fn make_host_side(this: This, r: &Resource) -> Option<Made> {
         Backing::Address(at) if !r.host.placed() => at as usize,
         _ => 0,
     };
-    let (texture, casts) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), pool_member)?;
+    let (texture, casts, pooled) =
+        host_texture(&r.desc, layout, clear, Some(&r.host.casts), pool_member)?;
     // A better name than `host_texture` gave: which title object it copies,
     // and the name the title gave that, for reports of faults on the card.
     crate::host::name(&texture, || {
@@ -366,7 +367,7 @@ fn make_host_side(this: This, r: &Resource) -> Option<Made> {
             "depth textures: made one that also has unordered access"
         );
     }
-    let copy = HostTexture::of_title(texture, layout, fills(&r.desc), casts);
+    let copy = HostTexture::of_title(texture, layout, fills(&r.desc), pooled, casts);
     HOST_COPIES_MADE.fetch_add(1, Relaxed);
     Some((Arc::new(copy), twin))
 }

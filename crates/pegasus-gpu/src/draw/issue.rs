@@ -216,14 +216,48 @@ impl State {
         if self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
-        self.flush_pending_indirect(list);
+        let hudless_composite = crate::hudless::hudless_wanted()
+            && self.targets.colour.len() == 1
+            && self.targets.depth == 0;
+        let expand = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
+        if !hudless_composite
+            && !expand
+            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+            && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
+        {
+            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectDraw {
+                vtx: vertices,
+                inst: instances,
+                start_vtx: first,
+                start_inst: first_instance,
+            };
+            if self
+                .capture_mega_draw(
+                    list,
+                    host,
+                    crate::omnissiah_mega_indirect::MegaDrawKind::Draw,
+                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
+                    tail,
+                )
+                .is_some()
+            {
+                self.counts.draws += 1;
+                self.tally(list, true);
+                return;
+            }
+        }
+        self.flush_pending_with(
+            list,
+            crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
+        );
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         self.hudless_first(list, vertices == 3 && instances == 1);
         let ready = self.prepare(list, Feed::Vertices);
         // Rectangles are drawn as given by a pipeline whose geometry stage
         // completes them; for any other they are expanded here first.
-        let expand = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
         let ran = ready && (!expand || self.rectangles(list, vertices, first));
         if expand {
             // The expansion bound vertex buffers of its own: the next draw
@@ -269,12 +303,47 @@ impl State {
         if self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
-        self.flush_pending_indirect(list);
-        #[cfg(feature = "diagnostics")]
-        self.trace("indexed", indices, first);
+        let hudless_composite = crate::hudless::hudless_wanted()
+            && self.targets.colour.len() == 1
+            && self.targets.depth == 0;
         // Nothing expands indexed rectangles on the CPU: only a pipeline
         // whose geometry stage completes them can draw them.
         let refused = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
+        if !hudless_composite
+            && !refused
+            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+            && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
+        {
+            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectIndexed {
+                idx: indices,
+                inst: instances,
+                start_idx: first,
+                base_vtx: base,
+                start_inst: first_instance,
+            };
+            if self
+                .capture_mega_draw(
+                    list,
+                    host,
+                    crate::omnissiah_mega_indirect::MegaDrawKind::DrawIndexed,
+                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
+                    tail,
+                )
+                .is_some()
+            {
+                self.counts.draws += 1;
+                self.tally(list, true);
+                return;
+            }
+        }
+        self.flush_pending_with(
+            list,
+            crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
+        );
+        #[cfg(feature = "diagnostics")]
+        self.trace("indexed", indices, first);
         if refused {
             once!("rectangles: an indexed draw of them is left out");
         }
@@ -318,7 +387,6 @@ impl State {
         if list.is_compute_type() || self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
-        self.flush_pending_indirect(list);
         // D3D12 leaves more than 65,535 groups in a dimension undefined:
         // the count is cut to that, with one warning for the run.
         const MOST: u32 = 65_535;
@@ -332,6 +400,34 @@ impl State {
                 )
             });
         }
+        if crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+            && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
+        {
+            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectMesh {
+                x: groups,
+                y: 1,
+                z: 1,
+            };
+            if self
+                .capture_mega_draw(
+                    list,
+                    host,
+                    crate::omnissiah_mega_indirect::MegaDrawKind::DispatchMesh,
+                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
+                    tail,
+                )
+                .is_some()
+            {
+                self.counts.draws += 1;
+                self.tally(list, true);
+                return;
+            }
+        }
+        self.flush_pending_with(
+            list,
+            crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
+        );
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups, 0);
         let mut ran = self.prepare(list, Feed::Mesh);
@@ -540,7 +636,7 @@ impl State {
             );
             return;
         }
-        let Some(host) = crate::pipeline::host_pipeline(this) else {
+        let Some(mut host) = crate::pipeline::host_pipeline(this) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, its pipeline has no host version"
@@ -557,13 +653,31 @@ impl State {
             once!("dispatch: dropped, the bound pipeline is a graphics one");
             return;
         }
-        self.flush_pending_indirect(list);
+        self.flush_pending_with(
+            list,
+            crate::omnissiah_mega_indirect::FlushReason::ComputeDispatch,
+        );
+        let program = host.stages.first().map(|stage| stage.shader.hash.as_str());
+        if pegasus_framegraph::has_hooks()
+            && let Some(hash) = program
+        {
+            match crate::omnissiah_rt_plugins::before_compute_dispatch(self, host, hash) {
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Keep => {}
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Suppress => return,
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
+                    host = alt;
+                }
+            }
+        }
+        if let Some(hash) = program {
+            crate::rr::before_compute(list, self, hash);
+        }
         if !self.bind(list, host, true) {
             counts::not_run();
             return;
         }
-        if let Some(hash) = host.stages.first().map(|stage| stage.shader.hash.as_str()) {
-            crate::rr::note_raytrace_vbuffer(self, hash);
+        if let Some(hash) = program {
+            crate::rr::note_raytrace_vbuffer(self, host, hash);
             if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
                 return;
             }
@@ -627,6 +741,9 @@ impl State {
         {
             Self::recorded(list, &mut watched);
             self.settle(list, watched, None);
+        }
+        if let Some(hash) = program {
+            crate::rr::after_compute(list, self, hash);
         }
         self.counts.dispatches += 1;
         if crate::diag_snapshot::is_recording() {

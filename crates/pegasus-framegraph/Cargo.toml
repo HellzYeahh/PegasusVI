@@ -1,0 +1,15 @@
+[package]
+name = "pegasus-framegraph"
+description = "Omnissiah Frame Graph: scoped enhanced barriers, hazard validation, pass tags, and cold-wire extension hooks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pegasus-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

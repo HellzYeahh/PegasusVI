@@ -109,17 +109,75 @@ pub const fn emergency_evict_limit(budget_bytes: u64) -> u64 {
     budget_bytes.saturating_sub(EMERGENCY_HEADROOM_BYTES)
 }
 
-/// Classifies live VRAM consumption against the dynamic Resident headroom ceilings.
+/// Independent local-VRAM vs host-RAM/commit pressure classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureSplit {
+    /// Local GPU VRAM pressure tier (governs pure-VRAM consumers: OMM, BLAS vault, WDDM priority, TTDB).
+    pub vram: Pressure,
+    /// Host DDR5 / Windows virtual commit pressure tier.
+    pub host: Pressure,
+    /// Combined `max(vram, host)` pressure tier (governs host-backed caches and legacy telemetry).
+    pub combined: Pressure,
+}
+
+/// Classifies live local-VRAM consumption across all GPU tiers (`8–32+ GiB`).
+///
+/// Uses `min(budget / 8, 2.5 GiB)` soft headroom with a `5:4:3` (`soft : downgrade : emergency`)
+/// ratio: exact `2.5 / 2.0 / 1.5 GiB` on `>= 20 GiB` cards (`20/24/32 GiB`), and proportional
+/// `12.5% / 10% / 7.5%` headroom on `8–16 GiB` cards (`1.0 / 0.8 / 0.6 GiB` on 8 GiB,
+/// `1.5 / 1.2 / 0.9 GiB` on 12 GiB, `2.0 / 1.6 / 1.2 GiB` on 16 GiB).
 #[inline]
-pub const fn classify_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pressure {
-    if in_use_bytes > emergency_evict_limit(budget_bytes) {
+pub const fn classify_vram_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pressure {
+    if budget_bytes == 0 {
+        return Pressure::Normal;
+    }
+    let eighth = budget_bytes / 8;
+    let soft_h = if eighth > SOFT_HEADROOM_BYTES {
+        SOFT_HEADROOM_BYTES
+    } else {
+        eighth
+    };
+    let downgrade_h = (soft_h * 4) / 5;
+    let emergency_h = (soft_h * 3) / 5;
+    if in_use_bytes > budget_bytes.saturating_sub(emergency_h) {
         Pressure::EmergencyEvict
-    } else if in_use_bytes > priority_downgrade_limit(budget_bytes) {
+    } else if in_use_bytes > budget_bytes.saturating_sub(downgrade_h) {
         Pressure::PriorityDowngrade
-    } else if in_use_bytes > soft_ceiling(budget_bytes) {
+    } else if in_use_bytes > budget_bytes.saturating_sub(soft_h) {
         Pressure::SoftCapped
     } else {
         Pressure::Normal
+    }
+}
+
+/// Classifies live VRAM consumption against the dynamic Resident headroom ceilings.
+/// Delegates to [`classify_vram_pressure`] (byte-identical on `>= 20 GiB` budgets).
+#[inline]
+pub const fn classify_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pressure {
+    classify_vram_pressure(budget_bytes, in_use_bytes)
+}
+
+/// Evaluates independent local-VRAM and host-RAM/commit pressure domains simultaneously.
+#[inline]
+pub const fn classify_pressure_split(
+    vram_budget_bytes: u64,
+    vram_in_use_bytes: u64,
+    total_phys_bytes: u64,
+    avail_phys_bytes: Option<u64>,
+    commit_spare_bytes: Option<u64>,
+    prev_host_pressure: Pressure,
+) -> PressureSplit {
+    let vram = classify_vram_pressure(vram_budget_bytes, vram_in_use_bytes);
+    let host = classify_host_pressure(
+        total_phys_bytes,
+        avail_phys_bytes,
+        commit_spare_bytes,
+        prev_host_pressure,
+    );
+    PressureSplit {
+        vram,
+        host,
+        combined: max_pressure(vram, host),
     }
 }
 
@@ -315,7 +373,11 @@ pub const fn kept_mip_ceiling_for(
             } else {
                 RESIDENT_KEPT_24G_RAM_MAX_BYTES
             };
-            if vram_cap < ram_cap { vram_cap } else { ram_cap }
+            if vram_cap < ram_cap {
+                vram_cap
+            } else {
+                ram_cap
+            }
         }
     };
     match pressure {
@@ -367,8 +429,9 @@ static HAS_SAMPLE: AtomicBool = AtomicBool::new(false);
 static ELIGIBLE: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRIORITY_ELEVATED: AtomicBool = AtomicBool::new(false);
+static VRAM_PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
+static HOST_PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
 static PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
-static LAST_HOST_PRESSURE: AtomicU8 = AtomicU8::new(Pressure::Normal as u8);
 
 static LAST_DEDICATED: AtomicU64 = AtomicU64::new(0);
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
@@ -416,7 +479,27 @@ pub fn is_eligible() -> bool {
     ELIGIBLE.load(Ordering::Relaxed)
 }
 
-/// Returns the current live VRAM pressure tier.
+/// Returns the current live local-VRAM pressure tier (independent of host DDR5/commit pressure).
+///
+/// Pure GPU-VRAM consumers (`DXR 1.2 OMM`, `BlasVault`, WDDM VRAM residency priority, GPU VRAM
+/// `TTDB` tiering, local VRAM placements) query this so host DDR5/commit pressure on a high-VRAM
+/// GPU never disables or throttles pure-VRAM subsystems.
+#[inline]
+pub fn vram_pressure() -> Pressure {
+    Pressure::from_u8(VRAM_PRESSURE.load(Ordering::Relaxed))
+}
+
+/// Returns the current live host DDR5 / Windows virtual commit pressure tier.
+#[inline]
+pub fn host_memory_pressure() -> Pressure {
+    Pressure::from_u8(HOST_PRESSURE.load(Ordering::Relaxed))
+}
+
+/// Returns the combined `max(vram_pressure(), host_memory_pressure())` pressure tier.
+///
+/// Host-RAM / WDDM-commit-backed caches (kept-mip cache, host shadow idle windows, CPU upload
+/// staging arenas, detile read-ahead) obey this combined tier so 16–32 GB RAM hosts protect
+/// Windows commit while also shedding cleanly on tight VRAM.
 #[inline]
 pub fn pressure() -> Pressure {
     Pressure::from_u8(PRESSURE.load(Ordering::Relaxed))
@@ -468,6 +551,7 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
             dedicated_bytes,
             budget_bytes,
             in_use_bytes,
+            crate::low_vram::last_shared_in_use(),
             now_active,
         );
     }
@@ -481,21 +565,19 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         LAST_COMMIT_SPARE.store(c.spare, Ordering::Relaxed);
     }
 
-    let vram_pressure = if now_active {
-        classify_pressure(budget_bytes, in_use_bytes)
-    } else {
-        Pressure::Normal
-    };
-    let prev_host_pressure = Pressure::from_u8(LAST_HOST_PRESSURE.load(Ordering::Relaxed));
-    let host_pressure = classify_host_pressure(
+    let prev_vram_pressure = Pressure::from_u8(VRAM_PRESSURE.load(Ordering::Relaxed));
+    let prev_host_pressure = Pressure::from_u8(HOST_PRESSURE.load(Ordering::Relaxed));
+    let split = classify_pressure_split(
+        budget_bytes,
+        in_use_bytes,
         total_phys,
         avail_phys,
         commit.map(|c| c.spare),
         prev_host_pressure,
     );
-    LAST_HOST_PRESSURE.store(host_pressure as u8, Ordering::Relaxed);
-    let now_pressure = max_pressure(vram_pressure, host_pressure);
-    let prev_pressure = Pressure::from_u8(PRESSURE.swap(now_pressure as u8, Ordering::Relaxed));
+    VRAM_PRESSURE.store(split.vram as u8, Ordering::Relaxed);
+    HOST_PRESSURE.store(split.host as u8, Ordering::Relaxed);
+    let prev_pressure = Pressure::from_u8(PRESSURE.swap(split.combined as u8, Ordering::Relaxed));
 
     if now_active != prev_active {
         if now_active {
@@ -505,10 +587,12 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
                 soft_ceiling_mb = soft_ceiling(budget_bytes) >> 20,
                 downgrade_mb = priority_downgrade_limit(budget_bytes) >> 20,
                 emergency_mb = emergency_evict_limit(budget_bytes) >> 20,
+                vram_pressure = split.vram.label(),
+                host_pressure = split.host.label(),
                 kept_mip_cap_mb = kept_mip_ceiling_for(
                     soft_ceiling(budget_bytes),
                     total_phys,
-                    now_pressure,
+                    split.combined,
                     None
                 ) >> 20,
                 commit_soft_floor_mb = commit_soft_floor(total_phys) >> 20,
@@ -523,12 +607,17 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
                 "resident: High-VRAM Resident Mode disengaged"
             );
         }
-    } else if now_pressure != prev_pressure {
+    } else if split.vram != prev_vram_pressure
+        || split.host != prev_host_pressure
+        || split.combined != prev_pressure
+    {
         tracing::info!(
             from = prev_pressure.label(),
-            to = now_pressure.label(),
-            vram_pressure = vram_pressure.label(),
-            host_pressure = host_pressure.label(),
+            to = split.combined.label(),
+            vram_from = prev_vram_pressure.label(),
+            vram_pressure = split.vram.label(),
+            host_from = prev_host_pressure.label(),
+            host_pressure = split.host.label(),
             resident_active = now_active,
             in_use_mb = in_use_bytes >> 20,
             budget_mb = budget_bytes >> 20,
@@ -537,18 +626,19 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
             commit_limit_mb = commit.map_or(0, |c| c.limit >> 20),
             commit_spare_mb = commit.map_or(0, |c| c.spare >> 20),
             free_ram_mb = avail_phys.map_or(0, |b| b >> 20),
-            "resident: unified VRAM/commit pressure transition"
+            "resident: VRAM/host pressure transition"
         );
     }
 
-    // Hysteresis on WDDM residency priority elevation:
-    // - Elevate when active & Normal across BOTH VRAM and host commit/RAM headroom.
-    // - Downgrade back to NORMAL when inactive OR `now_pressure >= PriorityDowngrade`.
+    // Hysteresis on WDDM VRAM residency priority elevation:
+    // - Elevate when Resident Mode is active and local VRAM headroom is `Normal`.
+    // - Downgrade back to NORMAL when inactive OR `split.vram >= PriorityDowngrade`.
     // - Hold previous state across `SoftCapped` to avoid thrashing around the boundary.
+    // Driven purely by local VRAM pressure so host DDR5/commit pressure never downgrades VRAM heaps.
     let was_elevated = PRIORITY_ELEVATED.load(Ordering::Relaxed);
-    let want_elevated = if !now_active || now_pressure >= Pressure::PriorityDowngrade {
+    let want_elevated = if !now_active || split.vram >= Pressure::PriorityDowngrade {
         false
-    } else if now_pressure == Pressure::Normal {
+    } else if split.vram == Pressure::Normal {
         true
     } else {
         was_elevated
@@ -559,28 +649,28 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         crate::texheap::sync_residency_priority(want_elevated);
     }
 
-    // Immediately release excess empty 128 MiB CardMemory spare heaps and trim BLAS vault / OMM
-    // caches on deactivation OR any upward unified VRAM/commit pressure transition (note: kept
-    // mips are trimmed directly inside `mips::stock::Stock::look()` to preserve lock ordering).
+    // Immediately trim pure-VRAM BLAS vault / OMM caches ONLY on deactivation or upward local
+    // VRAM pressure transitions (host DDR5/commit pressure never evicts pure-VRAM OMM/vault).
+    // Kept mips are trimmed directly inside `mips::stock::Stock::look()` using combined pressure.
     if (!now_active && prev_active)
-        || (now_pressure >= Pressure::SoftCapped && prev_pressure < now_pressure)
+        || (split.vram >= Pressure::SoftCapped && prev_vram_pressure < split.vram)
     {
         crate::rt::trim_vault();
         crate::rt::trim_omm();
     }
     if (!now_active && prev_active)
-        || (now_pressure >= Pressure::PriorityDowngrade
-            && prev_pressure < Pressure::PriorityDowngrade)
+        || (split.vram >= Pressure::PriorityDowngrade
+            && prev_vram_pressure < Pressure::PriorityDowngrade)
     {
         crate::heaps::trim_card_spares(1);
     }
 }
 
 /// Whether write-only staging/geometry upload buffers should use ReBAR `GPU_UPLOAD` VRAM.
-/// Strictly requires active Resident Mode, `Normal` pressure, and `cardmem::may_place(bytes)`.
+/// Strictly requires active Resident Mode, `Normal` local VRAM pressure, and `cardmem::may_place(bytes)`.
 #[inline]
 pub(crate) fn use_bar_upload(bytes: u64) -> bool {
-    is_active() && pressure() == Pressure::Normal && crate::cardmem::may_place(bytes)
+    is_active() && vram_pressure() == Pressure::Normal && crate::cardmem::may_place(bytes)
 }
 
 /// Records a write-only `GPU_UPLOAD` BAR staging/upload allocation for telemetry.
@@ -593,7 +683,7 @@ pub(crate) fn note_bar_upload(bytes: u64) {
 /// Empty spare `128 MiB` `CardMemory` heaps retained by `crate::heaps`.
 #[inline]
 pub(crate) fn card_spare_heaps() -> usize {
-    if is_active() && pressure() == Pressure::Normal {
+    if is_active() && vram_pressure() == Pressure::Normal {
         4
     } else {
         1
@@ -606,7 +696,7 @@ pub(crate) fn sparse_idle_us() -> u64 {
     if !is_active() {
         return 2 * 1_000_000;
     }
-    match pressure() {
+    match vram_pressure() {
         Pressure::Normal => 30 * 1_000_000,
         Pressure::SoftCapped | Pressure::PriorityDowngrade => 5 * 1_000_000,
         Pressure::EmergencyEvict => 500_000,
@@ -619,7 +709,7 @@ pub(crate) fn sparse_idle_us() -> u64 {
 /// `Card::cpu_side`.
 #[inline]
 pub(crate) fn shadow_card_least() -> u64 {
-    if is_active() && pressure() == Pressure::Normal {
+    if is_active() && vram_pressure() == Pressure::Normal {
         256 << 10
     } else {
         1 << 20
@@ -629,7 +719,7 @@ pub(crate) fn shadow_card_least() -> u64 {
 /// Total VRAM budget for title buffer card sides (`crate::shadow::card`).
 #[inline]
 pub(crate) fn shadow_card_most() -> u64 {
-    if is_active() && pressure() == Pressure::Normal {
+    if is_active() && vram_pressure() == Pressure::Normal {
         4 * GIB
     } else {
         GIB
@@ -639,7 +729,7 @@ pub(crate) fn shadow_card_most() -> u64 {
 /// Total VRAM budget for ReBAR `GPU_UPLOAD` loose windows (`crate::shadow::card`).
 #[inline]
 pub(crate) fn shadow_window_mapped_most() -> u64 {
-    if is_active() && pressure() == Pressure::Normal {
+    if is_active() && vram_pressure() == Pressure::Normal {
         8 * GIB
     } else {
         4 * GIB
@@ -664,7 +754,7 @@ pub(crate) fn shadow_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// Headroom allowance for `16 MiB` GPU-owned shadow slabs (`crate::ownedslab`).
 #[inline]
 pub(crate) fn owned_slab_headroom() -> u64 {
-    if is_active() && pressure() == Pressure::Normal {
+    if is_active() && vram_pressure() == Pressure::Normal {
         256 * MIB
     } else {
         64 * MIB
@@ -725,7 +815,7 @@ pub(crate) fn hud_status() -> Option<(String, bool)> {
     }
     let budget = LAST_BUDGET.load(Ordering::Relaxed);
     let ceiling_gib = soft_ceiling(budget) as f64 / (GIB as f64);
-    let p = pressure();
+    let p = vram_pressure();
     if p >= Pressure::PriorityDowngrade {
         Some((format!("BACK-OFF ({ceiling_gib:.1}G CAP)"), true))
     } else {
@@ -768,7 +858,7 @@ pub fn status_text() -> String {
     }
 
     let budget_gb = format!("{:.1}", budget as f64 / (GIB as f64));
-    match pressure() {
+    match vram_pressure() {
         Pressure::Normal | Pressure::SoftCapped => {
             let ceil_gb = format!("{:.1}", soft_ceiling(budget) as f64 / (GIB as f64));
             pegasus_core::i18n::format("status.high_vram_resident_active", &[&budget_gb, &ceil_gb])
@@ -816,10 +906,15 @@ pub(crate) fn per_second_report() {
     let avail_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20);
     let game_ram_mb = crate::host::resident_private_bytes() >> 20;
     let commit = crate::host::commit_status();
-    let commit_used_mb = commit.map_or(LAST_COMMIT_USED.load(Ordering::Relaxed), |c| c.committed) >> 20;
-    let commit_limit_mb = commit.map_or(LAST_COMMIT_LIMIT.load(Ordering::Relaxed), |c| c.limit) >> 20;
-    let commit_spare_mb = commit.map_or(LAST_COMMIT_SPARE.load(Ordering::Relaxed), |c| c.spare) >> 20;
-    let host_pressure = Pressure::from_u8(LAST_HOST_PRESSURE.load(Ordering::Relaxed)).label();
+    let commit_used_mb =
+        commit.map_or(LAST_COMMIT_USED.load(Ordering::Relaxed), |c| c.committed) >> 20;
+    let commit_limit_mb =
+        commit.map_or(LAST_COMMIT_LIMIT.load(Ordering::Relaxed), |c| c.limit) >> 20;
+    let commit_spare_mb =
+        commit.map_or(LAST_COMMIT_SPARE.load(Ordering::Relaxed), |c| c.spare) >> 20;
+    let vram_p = vram_pressure().label();
+    let host_p = host_memory_pressure().label();
+    let combined_p = pressure().label();
     let stock = crate::mips::stock_telemetry();
     let tex_reclaimed = crate::mips::returned_bytes();
     let uma = crate::uma_reclaim::stats();
@@ -830,7 +925,7 @@ pub(crate) fn per_second_report() {
     let bar_mb = BAR_UPLOAD_BYTES.load(Ordering::Relaxed) >> 20;
     let [_, _, _, active_heaps, released_heaps] = crate::heaps::heap_counts();
     let mode = if is_active() {
-        pressure().label()
+        vram_p
     } else if is_requested() {
         "refused"
     } else {
@@ -839,7 +934,9 @@ pub(crate) fn per_second_report() {
 
     tracing::info!(
         mode,
-        host_pressure,
+        vram_pressure = vram_p,
+        host_pressure = host_p,
+        pressure = combined_p,
         vram_mb = local[1] >> 20,
         vram_budget_mb = local[0] >> 20,
         shared_mb = shared[1] >> 20,
@@ -1116,6 +1213,123 @@ mod tests {
         assert_eq!(
             kept_mip_ceiling_for(soft32, 24 * GIB, Pressure::Normal, None),
             4 * GIB
+        );
+    }
+
+    #[test]
+    fn vram_and_host_pressure_domains_are_independent_for_high_vram_and_low_vram_gpus() {
+        // Case 1 (RTX 5090 32 GB VRAM + 32 GB DDR5 host under host-RAM/commit pressure):
+        // 12 GiB used / 30 GiB VRAM budget is completely healthy (`Normal`), while 4.0 GiB free
+        // DDR5 on 32 GiB RAM trips host `PriorityDowngrade`.
+        let split_hi_vram = classify_pressure_split(
+            30 * GIB,
+            12 * GIB,
+            32 * GIB,
+            Some(4 * GIB),
+            Some(5 * GIB),
+            Pressure::Normal,
+        );
+        assert_eq!(split_hi_vram.vram, Pressure::Normal);
+        assert_eq!(split_hi_vram.host, Pressure::PriorityDowngrade);
+        assert_eq!(split_hi_vram.combined, Pressure::PriorityDowngrade);
+
+        // Pure GPU-VRAM consumers (`DXR 1.2 OMM`, `BlasVault`) obey ONLY `vram_pressure` -> stay ON!
+        let omm = crate::rt::omm::omm_policy_for(
+            12,
+            0x69,
+            true,
+            32 * GIB,
+            false,
+            split_hi_vram.vram,
+            true,
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(omm.omm_enabled);
+        assert!(omm.allow_new_omm_bakes);
+        assert_eq!(omm.budget_bytes, 512 * MIB);
+        let (vault_blas, vault_pos) =
+            crate::rt::vault::vault_caps_for(32 * GIB, 30 * GIB, true, false, split_hi_vram.vram);
+        assert!(vault_blas >= 2048 * MIB && vault_pos == 512 * MIB);
+
+        // Host-RAM / commit-backed kept-mip cache obeys combined pressure -> still sheds safely!
+        assert_eq!(
+            kept_mip_ceiling_for(
+                soft_ceiling(30 * GIB),
+                32 * GIB,
+                split_hi_vram.combined,
+                None
+            ),
+            512 * MIB
+        );
+
+        // Case 2 (8 GB GPU tight on VRAM, plentiful 32 GB host RAM):
+        // 7.3 GiB used / 8.0 GiB budget crosses 90% downgrade limit (`7.2 GiB`) -> `PriorityDowngrade`.
+        let split_lo_vram = classify_pressure_split(
+            8 * GIB,
+            73 * GIB / 10,
+            32 * GIB,
+            Some(16 * GIB),
+            Some(20 * GIB),
+            Pressure::Normal,
+        );
+        assert_eq!(split_lo_vram.vram, Pressure::PriorityDowngrade);
+        assert_eq!(split_lo_vram.host, Pressure::Normal);
+        assert_eq!(split_lo_vram.combined, Pressure::PriorityDowngrade);
+
+        // BOTH pure-VRAM caches (OMM, BlasVault) AND host-backed caches shed cleanly!
+        let omm_tight = crate::rt::omm::omm_policy_for(
+            12,
+            0x69,
+            true,
+            16 * GIB,
+            false,
+            split_lo_vram.vram,
+            true,
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(!omm_tight.omm_enabled);
+        assert!(!omm_tight.allow_new_omm_bakes);
+        assert_eq!(omm_tight.budget_bytes, 0);
+        assert_eq!(
+            crate::rt::vault::vault_caps_for(16 * GIB, 16 * GIB, false, false, split_lo_vram.vram),
+            (0, 0)
+        );
+        assert_eq!(
+            kept_mip_ceiling_for(
+                soft_ceiling(24 * GIB),
+                32 * GIB,
+                split_lo_vram.combined,
+                None
+            ),
+            512 * MIB
+        );
+
+        // Case 3: Zero budget (pre-probe) is always Normal; 8/12/16 GiB proportional thresholds.
+        assert_eq!(classify_vram_pressure(0, 10 * GIB), Pressure::Normal);
+        assert_eq!(classify_vram_pressure(8 * GIB, 7 * GIB), Pressure::Normal);
+        assert_eq!(
+            classify_vram_pressure(8 * GIB, 7 * GIB + 1),
+            Pressure::SoftCapped
+        );
+        let emerg_8g = 8 * GIB - (3 * GIB) / 5;
+        assert_eq!(
+            classify_vram_pressure(8 * GIB, emerg_8g),
+            Pressure::PriorityDowngrade
+        );
+        assert_eq!(
+            classify_vram_pressure(8 * GIB, emerg_8g + 1),
+            Pressure::EmergencyEvict
+        );
+        assert_eq!(classify_vram_pressure(16 * GIB, 14 * GIB), Pressure::Normal);
+        assert_eq!(
+            classify_vram_pressure(16 * GIB, 14 * GIB + 1),
+            Pressure::SoftCapped
         );
     }
 }

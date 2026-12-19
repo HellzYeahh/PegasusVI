@@ -171,6 +171,35 @@ enum RrBypassKind {
     LdsMask,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LdsBypassPlan {
+    /// Source (`s1+8`) and destination (`s1+16`) alias the exact same texture:
+    /// skipping the denoiser dispatch preserves the raw mask in-place with zero copy.
+    InPlaceSkip,
+    /// Distinct source and destination textures: copy raw mask using `src_layout`.
+    Copy { src_layout: u32 },
+}
+
+fn plan_lds_bypass(
+    same_resource: bool,
+    src_is_uav: bool,
+    dims_and_fmt_match: bool,
+) -> Option<LdsBypassPlan> {
+    if same_resource {
+        return Some(LdsBypassPlan::InPlaceSkip);
+    }
+    if !dims_and_fmt_match {
+        return None;
+    }
+    Some(LdsBypassPlan::Copy {
+        src_layout: if src_is_uav {
+            LAYOUT_UNORDERED_ACCESS
+        } else {
+            LAYOUT_GENERIC_READ
+        },
+    })
+}
+
 fn rr_bypass_kind(rr_active: bool, flag_enabled: bool, shader_hash: &str) -> Option<RrBypassKind> {
     if !rr_active || !flag_enabled {
         return None;
@@ -676,31 +705,38 @@ pub(crate) fn bypass_denoise_for_rr(
             true
         }
         RrBypassKind::LdsMask => {
-            let Some((src, src_desc)) = bound_texture_2d(state, 32, false) else {
+            // `CS_DenoiseShadowMaskLDS*` binds `Uav s1+8` (`+32` bytes) as its input mask
+            // (often aliasing `Uav s1+16` at `+64` bytes in-place); accept SRV fallback too.
+            let Some((src, src_desc, src_is_uav)) = bound_texture_2d(state, 32, true)
+                .map(|(t, d)| (t, d, true))
+                .or_else(|| bound_texture_2d(state, 32, false).map(|(t, d)| (t, d, false)))
+            else {
                 return false;
             };
             let Some((dst, dst_desc)) = bound_texture_2d(state, 64, true) else {
                 return false;
             };
-            if !Arc::ptr_eq(&src, &dst) {
-                if src_desc.Format != dst_desc.Format
-                    || src_desc.Width != dst_desc.Width
-                    || src_desc.Height != dst_desc.Height
-                {
-                    return false;
-                }
+            let in_place = Arc::ptr_eq(&src, &dst);
+            let dims_and_fmt_match = src_desc.Format == dst_desc.Format
+                && src_desc.Width == dst_desc.Width
+                && src_desc.Height == dst_desc.Height;
+            let Some(plan) = plan_lds_bypass(in_place, src_is_uav, dims_and_fmt_match) else {
+                return false;
+            };
+            if let LdsBypassPlan::Copy { src_layout } = plan {
                 copy_texture(
                     cmd,
                     &dst.texture,
                     LAYOUT_UNORDERED_ACCESS,
                     &src.texture,
-                    LAYOUT_GENERIC_READ,
+                    src_layout,
                 );
             }
             if RR_BYPASS_LDS.fetch_add(1, Relaxed) == 0 {
                 tracing::info!(
                     shader = shader_hash,
-                    in_place = Arc::ptr_eq(&src, &dst),
+                    in_place,
+                    src_is_uav,
                     width = dst_desc.Width,
                     height = dst_desc.Height,
                     "rr bypass: bypassed redundant RAGE LDS shadow-mask denoiser"
@@ -939,5 +975,31 @@ mod tests {
         // Never bypass tracers or GI screen-probe resolve shaders.
         assert_eq!(rr_bypass_kind(true, true, "34fb51b8a0312e82"), None);
         assert_eq!(rr_bypass_kind(true, true, "96ccb14ef981fd85"), None);
+    }
+
+    #[test]
+    fn lds_bypass_plan_handles_in_place_uav_and_out_of_place_layouts() {
+        use super::{LdsBypassPlan, plan_lds_bypass};
+        // In-place UAV (`Uav s1+8 == Uav s1+16` on `0ea6fac38d096770`) skips with zero copy.
+        assert_eq!(
+            plan_lds_bypass(true, true, true),
+            Some(LdsBypassPlan::InPlaceSkip)
+        );
+        // Out-of-place UAV uses `LAYOUT_UNORDERED_ACCESS` as copy source resting layout.
+        assert_eq!(
+            plan_lds_bypass(false, true, true),
+            Some(LdsBypassPlan::Copy {
+                src_layout: super::LAYOUT_UNORDERED_ACCESS,
+            })
+        );
+        // Out-of-place SRV uses `LAYOUT_GENERIC_READ`.
+        assert_eq!(
+            plan_lds_bypass(false, false, true),
+            Some(LdsBypassPlan::Copy {
+                src_layout: super::LAYOUT_GENERIC_READ,
+            })
+        );
+        // Out-of-place dimension/format mismatch refuses bypass cleanly.
+        assert_eq!(plan_lds_bypass(false, true, false), None);
     }
 }

@@ -91,6 +91,16 @@ impl HostList {
     }
 
     #[inline]
+    pub(crate) fn has_pending_blas(&self) -> bool {
+        self.has_pending_blas.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_blas(&self, pending: bool) {
+        self.has_pending_blas.store(pending, Ordering::Release);
+    }
+
+    #[inline]
     pub(crate) fn indirect_fence_epoch(&self) -> u64 {
         self.indirect_fence_epoch.load(Ordering::Relaxed)
     }
@@ -350,6 +360,13 @@ impl HostList {
         crate::query::reset(self);
         self.card_zones.reset();
         seize(&self.named).clear();
+        {
+            let mut held = seize(&self.barrier_buffers);
+            held.clear();
+            self.barrier_held_lately
+                .iter()
+                .for_each(|hint| hint.store(0, Ordering::Relaxed));
+        }
         seize(&self.entries).clear();
         seize(&self.away).clear();
         for flag in [&self.any_moved, &self.has_barrier, &self.recorded_into] {
@@ -357,6 +374,7 @@ impl HostList {
         }
         self.coalesce.clear_recording();
         self.has_pending_indirect.store(false, Ordering::Relaxed);
+        self.has_pending_blas.store(false, Ordering::Relaxed);
         self.indirect_fence_epoch.fetch_add(1, Ordering::Relaxed);
         self.async_rt.clear();
         seize(&self.twins).clear();

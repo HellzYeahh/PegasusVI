@@ -75,6 +75,61 @@ pub(crate) mod access {
     pub(crate) const NO_ACCESS: u32 = bits(d3d::D3D12_BARRIER_ACCESS_NO_ACCESS);
 }
 
+// Compile-time parity check between `pegasus-framegraph::hazard` bit constants and
+// the `windows` crate's D3D12 Enhanced Barrier enums.
+const _FRAMEGRAPH_BITS: () = {
+    use pegasus_framegraph::hazard::{access as fg_a, sync as fg_s};
+    assert!(sync::NONE == fg_s::NONE);
+    assert!(sync::ALL == fg_s::ALL);
+    assert!(sync::DRAW == fg_s::DRAW);
+    assert!(sync::INDEX_INPUT == fg_s::INDEX_INPUT);
+    assert!(sync::VERTEX_SHADING == fg_s::VERTEX_SHADING);
+    assert!(sync::PIXEL_SHADING == fg_s::PIXEL_SHADING);
+    assert!(sync::DEPTH_STENCIL == fg_s::DEPTH_STENCIL);
+    assert!(sync::RENDER_TARGET == fg_s::RENDER_TARGET);
+    assert!(sync::COMPUTE_SHADING == fg_s::COMPUTE_SHADING);
+    assert!(sync::RAYTRACING == fg_s::RAYTRACING);
+    assert!(sync::COPY == fg_s::COPY);
+    assert!(sync::RESOLVE == fg_s::RESOLVE);
+    assert!(sync::EXECUTE_INDIRECT == fg_s::EXECUTE_INDIRECT);
+    assert!(sync::ALL_SHADING == fg_s::ALL_SHADING);
+    assert!(sync::NON_PIXEL_SHADING == fg_s::NON_PIXEL_SHADING);
+    assert!(sync::RTAS_POSTBUILD == fg_s::RTAS_POSTBUILD);
+    assert!(sync::CLEAR_UAV == fg_s::CLEAR_UAV);
+    assert!(sync::RTAS_BUILD == fg_s::RTAS_BUILD);
+    assert!(sync::RTAS_COPY == fg_s::RTAS_COPY);
+    assert!(sync::SPLIT == fg_s::SPLIT);
+    assert!(d3d::D3D12_BARRIER_SYNC_VIDEO_DECODE.0 as u32 == fg_s::VIDEO_DECODE);
+    assert!(d3d::D3D12_BARRIER_SYNC_VIDEO_PROCESS.0 as u32 == fg_s::VIDEO_PROCESS);
+    assert!(d3d::D3D12_BARRIER_SYNC_VIDEO_ENCODE.0 as u32 == fg_s::VIDEO_ENCODE);
+
+    assert!(access::COMMON == fg_a::COMMON);
+    assert!(access::VERTEX_BUFFER == fg_a::VERTEX_BUFFER);
+    assert!(access::CONSTANT_BUFFER == fg_a::CONSTANT_BUFFER);
+    assert!(access::INDEX_BUFFER == fg_a::INDEX_BUFFER);
+    assert!(access::RENDER_TARGET == fg_a::RENDER_TARGET);
+    assert!(access::UNORDERED_ACCESS == fg_a::UNORDERED_ACCESS);
+    assert!(access::DEPTH_WRITE == fg_a::DEPTH_WRITE);
+    assert!(access::DEPTH_READ == fg_a::DEPTH_READ);
+    assert!(access::SHADER_RESOURCE == fg_a::SHADER_RESOURCE);
+    assert!(d3d::D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32 == fg_a::STREAM_OUTPUT);
+    assert!(access::INDIRECT_ARGUMENT == fg_a::INDIRECT_ARGUMENT);
+    assert!(access::COPY_DEST == fg_a::COPY_DEST);
+    assert!(access::COPY_SOURCE == fg_a::COPY_SOURCE);
+    assert!(access::RESOLVE_DEST == fg_a::RESOLVE_DEST);
+    assert!(access::RESOLVE_SOURCE == fg_a::RESOLVE_SOURCE);
+    assert!(access::RTAS_READ == fg_a::RTAS_READ);
+    assert!(access::RTAS_WRITE == fg_a::RTAS_WRITE);
+    assert!(access::SHADING_RATE == fg_a::SHADING_RATE);
+    assert!(d3d::D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ.0 as u32 == fg_a::VIDEO_DECODE_READ);
+    assert!(d3d::D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE.0 as u32 == fg_a::VIDEO_DECODE_WRITE);
+    assert!(d3d::D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ.0 as u32 == fg_a::VIDEO_PROCESS_READ);
+    assert!(d3d::D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE.0 as u32 == fg_a::VIDEO_PROCESS_WRITE);
+    assert!(d3d::D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ.0 as u32 == fg_a::VIDEO_ENCODE_READ);
+    assert!(d3d::D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE.0 as u32 == fg_a::VIDEO_ENCODE_WRITE);
+    assert!(access::NO_ACCESS == fg_a::NO_ACCESS);
+};
+
 /// `D3D12_BARRIER_LAYOUT` values, and the console's displayed layout.
 pub(crate) mod layout {
     use super::d3d;
@@ -378,6 +433,30 @@ pub(super) fn holds(host: u32, wanted: u32) -> bool {
         _ => 0,
     };
     in_set(set, host)
+}
+
+impl super::GlobalBarrier {
+    /// Can this already translated global stand for an adjacent one in the same
+    /// recording? Restrict both to ordinary waits valid on direct and compute
+    /// lists. In particular FULL can be a pipeline sync or an unknown fallback.
+    /// NONE, SPLIT, COMMON, NO_ACCESS and unrecognized bits must survive intact.
+    pub(crate) fn covers_adjacent(&self, other: &Self) -> bool {
+        fn covers(stage: u32, outer: u32, inner: u32) -> bool {
+            let allowed = match stage {
+                sync::COMPUTE_SHADING => access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
+                sync::COPY => access::COPY_SOURCE | access::COPY_DEST,
+                sync::EXECUTE_INDIRECT => access::INDIRECT_ARGUMENT,
+                _ => return false,
+            };
+            // A nonempty subset of a known mask is itself known and nonempty.
+            inner != access::COMMON && outer & !allowed == 0 && inner & !outer == 0
+        }
+
+        self.sync_before == other.sync_before
+            && self.sync_after == other.sync_after
+            && covers(self.sync_before, self.access_before, other.access_before)
+            && covers(self.sync_after, self.access_after, other.access_after)
+    }
 }
 
 // What a compute queue knows.

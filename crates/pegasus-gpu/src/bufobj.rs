@@ -927,7 +927,7 @@ pub(crate) fn lock_closing(locked: &BufferObject) -> bool {
     // record leaves the depth at zero and is counted as unseen.
     let matched = locked
         .active_write_locks
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
             depth.checked_sub(1)
         })
         .is_ok();

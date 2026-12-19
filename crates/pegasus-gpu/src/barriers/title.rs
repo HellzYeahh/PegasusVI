@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
 use super::tables::{access, layout, sync};
-use super::{FULL, GlobalBarrier, TextureBarrier};
+use super::{BufferBarrier, FULL, GlobalBarrier, TextureBarrier};
 use crate::host::HostList;
 use crate::resource::{HostTexture, Twin};
 
@@ -141,6 +143,10 @@ pub(super) struct TwinCopy {
 pub(crate) struct Translation {
     /// The global barriers, in the title's order.
     pub(super) globals: Vec<GlobalBarrier>,
+    /// Scoped whole-buffer barriers emitted for resolved title buffer entries,
+    /// paired 1:1 with owned host COM references in `buffer_hosts`.
+    pub(super) buffers: Vec<BufferBarrier>,
+    pub(super) buffer_hosts: Vec<ID3D12Resource>,
     /// Entries left out: with SyncBefore NONE, and with SyncAfter NONE
     /// (SyncBefore not).
     pub(super) skipped: [u32; 2],
@@ -168,11 +174,23 @@ pub(crate) struct Translation {
     pub(super) whole_named: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     pub(super) range_named: Vec<usize>,
+    /// Phase 3C: `true` while every emitted entry in this call came strictly from
+    /// valid title `BufferEntry`s whose host backing buffers resolved completely
+    /// into `buffer_global_targets` (zero textures, twin copies, scoped buffer
+    /// emissions, broken/unknown groups, or `FULL` fallbacks).
+    pub(super) pure_buffer_global: bool,
+    pub(super) buffer_global_targets: Vec<crate::shadow::BarrierTargetId>,
 }
 
+/// Maximum distinct resolved buffer targets carried on one Phase 3C pure-buffer
+/// global barrier before failing closed to an untagged hard wall.
+const MAX_BUFFER_GLOBAL_TARGETS: usize = 16;
+
 impl Translation {
-    fn reset(&mut self) {
+    fn reset(&mut self, track_buffer_global_ids: bool) {
         self.globals.clear();
+        self.buffers.clear();
+        self.buffer_hosts.clear();
         self.skipped = [0, 0];
         self.orders_indirect = false;
         self.widened = 0;
@@ -182,6 +200,8 @@ impl Translation {
         self.tells.clear();
         self.twin_copies.clear();
         self.refused = 0;
+        self.pure_buffer_global = track_buffer_global_ids;
+        self.buffer_global_targets.clear();
         #[cfg(feature = "diagnostics")]
         {
             self.whole_named.clear();
@@ -189,9 +209,42 @@ impl Translation {
         }
     }
 
+    fn record_buffer_global_target(&mut self, target: crate::shadow::BarrierTargetId) {
+        if !self.pure_buffer_global || target.res_id == 0 {
+            self.pure_buffer_global = false;
+            return;
+        }
+        let cur_len = self.buffer_global_targets.len();
+        for existing in &mut self.buffer_global_targets {
+            if existing.res_id == target.res_id {
+                if existing.size == 0 || target.size == 0 {
+                    existing.offset = 0;
+                    existing.size = 0;
+                    return;
+                }
+                if existing.offset == target.offset && existing.size == target.size {
+                    return;
+                }
+                // Keep distinct sub-ranges inside a shared heap (e.g. `heapfeed`) while room
+                // remains; otherwise widen conservatively to the whole resource.
+                if cur_len >= MAX_BUFFER_GLOBAL_TARGETS {
+                    existing.offset = 0;
+                    existing.size = 0;
+                    return;
+                }
+            }
+        }
+        if cur_len >= MAX_BUFFER_GLOBAL_TARGETS {
+            self.pure_buffer_global = false;
+            return;
+        }
+        self.buffer_global_targets.push(target);
+    }
+
     /// A global barrier made by the layer (for a group it cannot read):
     /// kept as it is.
     fn push(&mut self, global: GlobalBarrier, compute: bool) {
+        self.pure_buffer_global = false;
         let global = if compute {
             global.for_compute()
         } else {
@@ -205,6 +258,7 @@ impl Translation {
     /// value outside the title's mappings orders everything; one that
     /// waits for nothing, or that nothing waits for, is left out.
     fn entry(&mut self, global: GlobalBarrier, compute: bool) {
+        self.pure_buffer_global = false;
         let global = if global.is_titles() {
             global
         } else {
@@ -227,10 +281,105 @@ impl Translation {
         }
     }
 
+    /// One title buffer entry: attempts exact scoped `D3D12_BUFFER_BARRIER`
+    /// extinction when `PEGASUS_FG_SCOPED_BARRIERS` is enabled and the backing
+    /// host `ID3D12Resource` set is provably complete and D3D12-legal; fails
+    /// closed to [`GlobalBarrier`] otherwise.
+    fn buffer_entry(&mut self, entry: &BufferEntry, compute: bool) {
+        let raw_global = entry.global();
+        let is_title_values = raw_global.is_titles();
+        let checked = if is_title_values {
+            raw_global
+        } else {
+            #[cfg(feature = "diagnostics")]
+            super::diag::tallies::add(super::diag::tallies::UNKNOWN_VALUES, 1);
+            FULL
+        };
+        let effective = if compute {
+            checked.for_compute()
+        } else {
+            checked
+        };
+        if effective.sync_before == sync::NONE {
+            self.skipped[0] += 1;
+            return;
+        }
+        if effective.sync_after == sync::NONE {
+            self.skipped[1] += 1;
+            return;
+        }
+
+        if is_title_values && pegasus_framegraph::scoped_barriers_enabled() {
+            let raw_desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                entry.stages[0],
+                entry.stages[1],
+                entry.accesses[0],
+                entry.accesses[1],
+            );
+            if let Some(sanitized) =
+                pegasus_framegraph::hazard::sanitize_buffer_barrier(raw_desc, compute, false)
+            {
+                let resolved =
+                    crate::shadow::resolve_barrier_buffers(entry.object, entry.offset, entry.bytes);
+                let host_buffers = match resolved {
+                    crate::shadow::BarrierResolution::Shadow(res) => {
+                        pegasus_framegraph::record_resolve_shadow();
+                        Some(res)
+                    }
+                    crate::shadow::BarrierResolution::HeapFeed(res) => {
+                        pegasus_framegraph::record_resolve_heapfeed();
+                        Some(res)
+                    }
+                    crate::shadow::BarrierResolution::Pieces(res) => {
+                        pegasus_framegraph::record_resolve_pieces();
+                        Some(res)
+                    }
+                    crate::shadow::BarrierResolution::Miss => {
+                        pegasus_framegraph::record_resolve_miss();
+                        None
+                    }
+                };
+                if let Some(resources) = host_buffers {
+                    self.pure_buffer_global = false;
+                    let count = resources.len() as u64;
+                    for res in resources.into_iter_owned() {
+                        let barrier = BufferBarrier::from_desc(&res, sanitized);
+                        self.orders_indirect |= barrier.feeds_indirect();
+                        self.buffers.push(barrier);
+                        self.buffer_hosts.push(res);
+                    }
+                    pegasus_framegraph::record_scoped_buffer_emit(count);
+                    return;
+                }
+            } else {
+                pegasus_framegraph::record_resolve_miss();
+            }
+        }
+
+        if self.pure_buffer_global {
+            if !is_title_values {
+                self.pure_buffer_global = false;
+            } else if let Some(ids) =
+                crate::shadow::resolve_barrier_res_ids(entry.object, entry.offset, entry.bytes)
+            {
+                for &id in ids.as_slice() {
+                    self.record_buffer_global_target(id);
+                }
+            } else {
+                self.pure_buffer_global = false;
+            }
+        }
+
+        pegasus_framegraph::record_global_kept(1);
+        self.orders_indirect |= effective.feeds_indirect();
+        self.globals.push(effective);
+    }
+
     /// A texture entry as a barrier on the texture's host texture (made
     /// now if there is none yet), with what it tells the list and the
     /// texture's twin.
     fn texture(&mut self, entry: &TextureEntry, compute: bool) {
+        self.pure_buffer_global = false;
         let object = entry.object as crate::object::This;
         let found = if object.is_null() {
             None
@@ -320,6 +469,80 @@ impl Translation {
                 self.widened += 1;
             }
         }
+        for buffer in &mut self.buffers {
+            let was = buffer.desc();
+            let mut next = was;
+            if next.sync_after & sync::EXECUTE_INDIRECT != 0 {
+                next.sync_after |= sync::COMPUTE_SHADING;
+            }
+            if next.access_after & access::INDIRECT_ARGUMENT != 0 {
+                next.access_after |= access::SHADER_RESOURCE;
+            }
+            if next != was {
+                buffer.set_desc(next);
+                self.orders_indirect |= buffer.feeds_indirect();
+                self.widened += 1;
+            }
+        }
+    }
+
+    /// Deduplicates and merges scoped buffer barriers targeting the same host
+    /// `ID3D12Resource` within one `Barrier()` call, enforcing D3D12 Debug Layer
+    /// rule `#1334` (at most one `D3D12_BUFFER_BARRIER` per `pResource` per call).
+    pub(super) fn dedup_buffers(&mut self, compute: bool) {
+        if self.buffers.len() < 2 {
+            return;
+        }
+        let mut out_len = 0usize;
+        let mut coalesced = 0u64;
+        for i in 0..self.buffers.len() {
+            let next = self.buffers[i];
+            let next_ptr = next.resource_ptr();
+            if let Some(pos) = self.buffers[..out_len]
+                .iter()
+                .position(|prev| prev.resource_ptr() == next_ptr)
+            {
+                let mut merged_desc = self.buffers[pos].desc();
+                if pegasus_framegraph::hazard::merge_same_resource_barrier(
+                    &mut merged_desc,
+                    next.desc(),
+                    compute,
+                    false,
+                ) {
+                    self.buffers[pos].set_desc(merged_desc);
+                    self.orders_indirect |= self.buffers[pos].feeds_indirect();
+                    coalesced += 1;
+                } else {
+                    let prev_global = self.buffers[pos].as_global();
+                    let next_global = next.as_global();
+                    self.push(prev_global, compute);
+                    self.push(next_global, compute);
+                    out_len -= 1;
+                    if pos < out_len {
+                        self.buffers[pos] = self.buffers[out_len];
+                        if self.buffer_hosts.len() > out_len {
+                            self.buffer_hosts.swap(pos, out_len);
+                        }
+                    }
+                    pegasus_framegraph::record_global_kept(2);
+                }
+            } else {
+                if out_len != i {
+                    self.buffers[out_len] = next;
+                    if self.buffer_hosts.len() > i {
+                        self.buffer_hosts.swap(out_len, i);
+                    }
+                }
+                out_len += 1;
+            }
+        }
+        self.buffers.truncate(out_len);
+        if self.buffer_hosts.len() > out_len {
+            self.buffer_hosts.truncate(out_len);
+        }
+        if coalesced > 0 {
+            pegasus_framegraph::record_buf_barriers_coalesced(coalesced);
+        }
     }
 
     /// A global whose access pair D3D12 refuses in a global barrier
@@ -373,8 +596,19 @@ impl Translation {
 /// an entry outside the title's mappings, each order everything ([`FULL`],
 /// counted). `compute`: the list is a hardware compute list, whose
 /// barriers name only what its queue knows.
+#[cfg(test)]
 pub(super) fn read(count: u32, at: *const u8, into: &mut Translation, compute: bool) {
-    into.reset();
+    read_with(count, at, into, compute, false);
+}
+
+fn read_with(
+    count: u32,
+    at: *const u8,
+    into: &mut Translation,
+    compute: bool,
+    track_buffer_global_ids: bool,
+) {
+    into.reset(track_buffer_global_ids);
     #[cfg(feature = "diagnostics")]
     use super::diag::tallies;
     let Some(call_groups) = groups(count, at) else {
@@ -395,7 +629,7 @@ pub(super) fn read(count: u32, at: *const u8, into: &mut Translation, compute: b
                 for buffer in entries {
                     #[cfg(feature = "diagnostics")]
                     tally.buffer(buffer);
-                    into.entry(buffer.global(), compute);
+                    into.buffer_entry(buffer, compute);
                 }
             }
             Entries::Textures(entries) => {
@@ -432,6 +666,21 @@ pub(super) fn read(count: u32, at: *const u8, into: &mut Translation, compute: b
     }
 }
 
+/// A title list can have neighbors in one ExecuteCommandLists call even
+/// when it is closed natively. NONE promises an endpoint of that entire
+/// scope (#1417), which recording cannot guarantee. Use the same per-texture
+/// sync as merged replay for NO_ACCESS endpoints only. Leave split barriers,
+/// layouts, discard flags, subresources and actual access masks untouched.
+pub(super) fn prepare_for_batch(barrier: &mut TextureBarrier) {
+    if (barrier.sync_before | barrier.sync_after) & sync::SPLIT != 0 {
+        return;
+    }
+    barrier.sanitize_for_merge(
+        barrier.access_before == access::NO_ACCESS,
+        barrier.access_after == access::NO_ACCESS,
+    );
+}
+
 /// Title call `(count, at)` on `list`: read, its execute-indirect orders
 /// widened for the clamp, its globals fitted (and coalesced when asked),
 /// then recorded as one `Barrier` call of the globals and the texture
@@ -443,16 +692,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
         static SCRATCH: std::cell::RefCell<Translation> = Default::default();
     }
     let compute = list.is_compute_type();
+    let track_buffer_global_ids = !pegasus_framegraph::scoped_barriers_enabled()
+        && pegasus_framegraph::dag_wave_pack_enabled()
+        && list.coalesce.is_stream_capturing();
     SCRATCH.with_borrow_mut(|call| {
-        read(count, at, call, compute);
+        read_with(count, at, call, compute, track_buffer_global_ids);
         call.widen();
+        call.dedup_buffers(compute);
         call.fit_globals();
         if crate::perf_flags::opt_barrier_diet() {
             call.coalesce();
         }
         #[cfg(feature = "diagnostics")]
         super::diag::title_call(list, count, at, call);
-        for (barrier, &(place, writes)) in call.textures.iter().zip(&call.tells) {
+        for (barrier, &(place, writes)) in call.textures.iter_mut().zip(&call.tells) {
+            // Before the native, stream and folded paths copy this payload.
+            prepare_for_batch(barrier);
             list.stated(
                 &call.hosts[place],
                 barrier.range,
@@ -466,24 +721,52 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
         for copy in call.twin_copies.iter().filter(|c| !c.entering) {
             list.twin_out(&call.hosts[copy.host], &copy.twin, copy.range);
         }
-        if !call.globals.is_empty() || !call.textures.is_empty() {
-            if !call.globals.is_empty() {
+        if !call.globals.is_empty() || !call.buffers.is_empty() || !call.textures.is_empty() {
+            if !call.globals.is_empty() || !call.buffers.is_empty() {
                 list.barrier_recorded();
+            }
+            for res in &call.buffer_hosts {
+                list.keep_barrier_buffer(res);
             }
             if list.records_for_title()
                 && call.twin_copies.is_empty()
                 && crate::perf_flags::opt_coalesce_lists()
                 && !crate::pix::capturing()
             {
-                list.capture_coalesce_barriers(&call.globals, &call.textures);
+                list.capture_coalesce_barriers_all(
+                    &call.globals,
+                    &call.buffer_hosts,
+                    &call.buffers,
+                    &call.textures,
+                );
             }
+            let bg_targets: &[crate::shadow::BarrierTargetId] = if call.pure_buffer_global
+                && call.globals.len() == 1
+                && call.buffers.is_empty()
+                && call.textures.is_empty()
+                && call.twin_copies.is_empty()
+                && !call.buffer_global_targets.is_empty()
+            {
+                &call.buffer_global_targets
+            } else {
+                &[]
+            };
             #[cfg(feature = "diagnostics")]
             crate::passes::by(super::diag::tallies::SITE_TITLE);
-            if !list
-                .coalesce
-                .push_enhanced_barrier(list, &call.globals, &call.textures)
-            {
-                super::record(list.d3d_list_v7(), &call.globals, &call.textures);
+            if !list.coalesce.push_enhanced_barrier_tagged(
+                list,
+                &call.globals,
+                &call.buffer_hosts,
+                &call.buffers,
+                &call.textures,
+                bg_targets,
+            ) {
+                super::record_all(
+                    list.d3d_list_v7(),
+                    &call.globals,
+                    &call.buffers,
+                    &call.textures,
+                );
             }
             #[cfg(feature = "diagnostics")]
             super::diag::recorded(list, super::diag::tallies::SITE_TITLE);
@@ -491,10 +774,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
         for copy in call.twin_copies.iter().filter(|c| c.entering) {
             list.twin_in(&call.hosts[copy.host], &copy.twin, copy.range);
         }
-        // The list holds the host textures from here (`HostList::stated`).
+        // The list holds the host textures (`HostList::stated`) and buffer hosts
+        // (`HostList::keep_barrier_buffer`) from here.
+        call.buffers.clear();
+        call.buffer_hosts.clear();
         call.textures.clear();
         call.hosts.clear();
         call.twin_copies.clear();
+        call.buffer_global_targets.clear();
         call.orders_indirect
     })
 }

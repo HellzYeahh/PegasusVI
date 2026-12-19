@@ -9,6 +9,7 @@
 //! are ignored once it moves.
 
 use std::collections::btree_map;
+use std::sync::atomic::AtomicBool;
 use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::bufobj::{BufferObject, LockClose};
@@ -24,6 +25,11 @@ const HOLDER_SCAN: usize = 64;
 /// How many buffers starting below a range's end are tried when looking for
 /// the ones that share a byte with it.
 const OVERLAP_SCAN: usize = 256;
+
+/// Length threshold above which a registered buffer is also indexed in
+/// [`Ledger::wide_slots`] so overlap completeness scans never miss a large
+/// enclosing buffer regardless of table density.
+const WIDE_SLOT_BYTES: u64 = 4 << 20;
 
 /// What became of a registration, as far as its copy goes.
 enum Class {
@@ -125,13 +131,87 @@ impl Sighting {
 /// The registered buffers by (start address, registering resource).
 pub(super) struct Ledger {
     slots: BTreeMap<(u64, usize), Registration>,
+    /// Secondary index of every registration with `end - start > WIDE_SLOT_BYTES`
+    /// (`(start, resource) -> end`), kept in exact lockstep with `slots`.
+    wide_slots: BTreeMap<(u64, usize), u64>,
 }
 
 impl Ledger {
     const fn new() -> Ledger {
         Ledger {
             slots: BTreeMap::new(),
+            wide_slots: BTreeMap::new(),
         }
+    }
+
+    fn insert_slot(&mut self, key: (u64, usize), reg: Registration) -> Option<Registration> {
+        let len = reg.end.saturating_sub(key.0);
+        if len > WIDE_SLOT_BYTES {
+            self.wide_slots.insert(key, reg.end);
+        } else {
+            self.wide_slots.remove(&key);
+        }
+        self.slots.insert(key, reg)
+    }
+
+    fn remove_slot(&mut self, key: &(u64, usize)) -> Option<Registration> {
+        self.wide_slots.remove(key);
+        self.slots.remove(key)
+    }
+
+    /// Visits every registration in `self.slots` overlapping `[lo, hi)`
+    /// (`slot_start < hi && slot.end > lo`), returning `true` iff every
+    /// overlapping entry was visited without exceeding scan caps and every
+    /// `visit` call returned `true`.
+    fn visit_overlapping(
+        &self,
+        lo: u64,
+        hi: u64,
+        max_below: usize,
+        max_inside: usize,
+        mut visit: impl FnMut((u64, usize), &Registration) -> bool,
+    ) -> bool {
+        if lo >= hi {
+            return true;
+        }
+        // 1. All wide slots (> WIDE_SLOT_BYTES) starting strictly below `lo`.
+        for (&key, &end) in self.wide_slots.range(..(lo, 0)) {
+            if end > lo {
+                let Some(slot) = self.slots.get(&key) else {
+                    return false;
+                };
+                if !visit(key, slot) {
+                    return false;
+                }
+            }
+        }
+        // 2. Non-wide slots starting in `[lo - WIDE_SLOT_BYTES, lo)`.
+        let scan_lo = lo.saturating_sub(WIDE_SLOT_BYTES);
+        let mut below_seen = 0usize;
+        for (&key, slot) in self.slots.range((scan_lo, 0)..(lo, 0)).rev() {
+            below_seen += 1;
+            if below_seen > max_below {
+                return false;
+            }
+            if slot.end > lo
+                && slot.end.saturating_sub(key.0) <= WIDE_SLOT_BYTES
+                && !visit(key, slot)
+            {
+                return false;
+            }
+        }
+        // 3. All slots starting in `[lo, hi)`.
+        let mut inside_seen = 0usize;
+        for (&key, slot) in self.slots.range((lo, 0)..(hi, 0)) {
+            inside_seen += 1;
+            if inside_seen > max_inside {
+                return false;
+            }
+            if slot.end > lo && !visit(key, slot) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn slot(&self, key: (u64, usize)) -> Option<&Registration> {
@@ -215,7 +295,7 @@ impl Ledger {
             .collect();
         picked
             .iter()
-            .filter_map(|key| self.slots.remove(key))
+            .filter_map(|key| self.remove_slot(key))
             .collect()
     }
 }
@@ -224,6 +304,21 @@ static TABLE: RwLock<Ledger> = RwLock::new(Ledger::new());
 
 /// Write sections the table has had since the start ([`buffers_mut`]).
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic epoch bumped whenever any state read by [`resolve_barrier_buffers`]
+/// changes (`TABLE`, `BUFFERS`, `LOOSE`, `BLOCK_TABLE`, `heapfeed::BOUNDS`, or
+/// fed-heap typed-view aliases). Enables lock-free per-thread resolution caching.
+static BARRIER_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn bump_barrier_epoch() {
+    BARRIER_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn barrier_epoch() -> u64 {
+    BARRIER_EPOCH.load(Ordering::Acquire)
+}
 
 /// The table's change count as of now.
 pub(super) fn stamp() -> u64 {
@@ -240,6 +335,7 @@ pub(super) fn buffers() -> RwLockReadGuard<'static, Ledger> {
 pub(super) fn buffers_mut() -> RwLockWriteGuard<'static, Ledger> {
     let table = TABLE.write().unwrap_or_else(PoisonError::into_inner);
     CHANGES.fetch_add(1, Ordering::Release);
+    bump_barrier_epoch();
     table
 }
 
@@ -317,7 +413,7 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, how: RegisteredAs) {
                 .filter(|key| object || key.1 != resource)
                 .collect();
             for key in doomed {
-                let removed = table.slots.remove(&key);
+                let removed = table.remove_slot(&key);
                 if let Some(slot) = &removed {
                     crate::descriptor::stage::changed(key.0, slot.end);
                 }
@@ -338,7 +434,7 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, how: RegisteredAs) {
         // Re-registering the same key: the old range, if longer, changes
         // hands too. Told under the lock, like every change, so no lookup
         // pairs the new table with the old count.
-        let reach = match table.slots.insert((start, resource), fresh) {
+        let reach = match table.insert_slot((start, resource), fresh) {
             Some(previous) => end.max(previous.end),
             None => end,
         };
@@ -462,7 +558,7 @@ pub(crate) fn let_go_taken(at: u64) -> bool {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut table = buffers_mut();
     // Whatever else covers the range answers for it from now on.
-    if let Some(slot) = table.slots.remove(&(start, resource)) {
+    if let Some(slot) = table.remove_slot(&(start, resource)) {
         crate::descriptor::stage::changed(start, slot.end);
     }
 }
@@ -799,4 +895,934 @@ pub(crate) fn padded_report(frame_count: f64) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn window_made_in_heaps() {
     trims::count_window();
+}
+
+// ---- Exact Scoped Buffer-Barrier Resolution ---------------------------------
+
+/// Maximum distinct host `ID3D12Resource`s emitted for one title buffer barrier
+/// in `shadow::TABLE` or `pieces` before failing closed to a `GlobalBarrier`.
+const MAX_SCOPED_SHADOW_RESOURCES: usize = 2;
+
+/// Maximum distinct host `ID3D12Resource`s emitted for the fed graphics heap
+/// (`FED_COPY.buffer` + up to 3 `Shadow::on_element` typed-view alias buffers).
+const MAX_SCOPED_FED_RESOURCES: usize = 4;
+
+/// Fixed-capacity stack container for resolved barrier host resources
+/// (avoids per-barrier heap allocation on the hot recording path).
+#[derive(Clone, Default)]
+pub(crate) struct ResolvedBuffers {
+    slots: [Option<ID3D12Resource>; MAX_SCOPED_FED_RESOURCES],
+    len: usize,
+}
+
+impl ResolvedBuffers {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        for slot in &mut self.slots[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn push_unique(&mut self, res: &ID3D12Resource, max_resources: usize) -> bool {
+        let raw = windows::core::Interface::as_raw(res);
+        for existing in self.slots[..self.len].iter().flatten() {
+            if windows::core::Interface::as_raw(existing) == raw {
+                return true;
+            }
+        }
+        let limit = max_resources.min(MAX_SCOPED_FED_RESOURCES);
+        if self.len >= limit {
+            return false;
+        }
+        self.slots[self.len] = Some(res.clone());
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn into_iter_owned(self) -> impl Iterator<Item = ID3D12Resource> {
+        self.slots.into_iter().take(self.len).flatten()
+    }
+}
+
+/// Outcome of resolving a title `D3D12_BUFFER_BARRIER` `(object, offset, bytes)`
+/// to the complete set of host `ID3D12Resource`s backing that guest span.
+pub(crate) enum BarrierResolution {
+    /// Complete host resource set from `shadow::TABLE` (non-`pool_placed`).
+    Shadow(ResolvedBuffers),
+    /// Complete host resource set from the fed graphics heap (`FED_COPY` + aliases).
+    HeapFeed(ResolvedBuffers),
+    /// Complete host resource set from `pieces` reserved/committed slots.
+    Pieces(ResolvedBuffers),
+    /// Unresolved, unmaterialized, aliasing, RTAS, or cap-exceeded -> fail closed
+    /// to `GlobalBarrier`.
+    Miss,
+}
+
+const BARRIER_CACHE_SLOTS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedKind {
+    Empty,
+    Shadow,
+    HeapFeed,
+    Miss,
+}
+
+struct CachedBarrierSlot {
+    object: usize,
+    offset: u64,
+    bytes: u64,
+    kind: CachedKind,
+    resources: ResolvedBuffers,
+}
+
+impl Default for CachedBarrierSlot {
+    fn default() -> Self {
+        Self {
+            object: 0,
+            offset: 0,
+            bytes: 0,
+            kind: CachedKind::Empty,
+            resources: ResolvedBuffers::default(),
+        }
+    }
+}
+
+struct ThreadBarrierCache {
+    epoch: u64,
+    slots: Box<[CachedBarrierSlot]>,
+    occupied: Vec<u8>,
+}
+
+impl ThreadBarrierCache {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(BARRIER_CACHE_SLOTS);
+        slots.resize_with(BARRIER_CACHE_SLOTS, CachedBarrierSlot::default);
+        Self {
+            epoch: 0,
+            slots: slots.into_boxed_slice(),
+            occupied: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, now: u64) {
+        if self.epoch != now {
+            for idx in self.occupied.drain(..) {
+                let slot = &mut self.slots[idx as usize];
+                slot.kind = CachedKind::Empty;
+                slot.resources.clear();
+            }
+            self.epoch = now;
+        }
+    }
+}
+
+#[inline]
+fn barrier_cache_index(object: usize, offset: u64, bytes: u64) -> usize {
+    let mut h = (object as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ offset.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ bytes.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 30;
+    (h as usize) & (BARRIER_CACHE_SLOTS - 1)
+}
+
+thread_local! {
+    static BARRIER_CACHE: std::cell::RefCell<ThreadBarrierCache> =
+        std::cell::RefCell::new(ThreadBarrierCache::new());
+}
+
+/// Lock-free seqlock cache for [`fed_heap_is_exclusive`], keyed by
+/// `(table::stamp(), lookup::loose_stamp())`.
+static FED_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+static FED_CACHE_TABLE: AtomicU64 = AtomicU64::new(0);
+static FED_CACHE_LOOSE: AtomicU64 = AtomicU64::new(0);
+static FED_CACHE_VALUE: AtomicBool = AtomicBool::new(false);
+static FED_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Proves whether `fed_copy` (plus its own `grid.placed_by_line` aliases) is
+/// the sole host backing for every byte in `[fed_copy.start, fed_copy.start + fed_copy.len)`:
+/// - zero overlapping windows in `LOOSE`, and
+/// - every overlapping slot in `TABLE` either shares `Arc::ptr_eq(copy, fed_copy)`
+///   or is an unmaterialized `Class::Plain` sub-buffer wholly inside the fed heap
+///   that `lookup::decide` is guaranteed to bind to `fed_copy`.
+fn fed_heap_is_exclusive(fed_copy: &Arc<Shadow>) -> bool {
+    let t_now = stamp();
+    let l_now = super::lookup::loose_stamp();
+    let s1 = FED_CACHE_SEQ.load(Ordering::Acquire);
+    if s1 != 0 && (s1 & 1) == 0 {
+        let ct = FED_CACHE_TABLE.load(Ordering::Relaxed);
+        let cl = FED_CACHE_LOOSE.load(Ordering::Relaxed);
+        let val = FED_CACHE_VALUE.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = FED_CACHE_SEQ.load(Ordering::Acquire);
+        if s1 == s2 && ct == t_now && cl == l_now {
+            return val;
+        }
+    }
+
+    let _recompute = FED_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let t0 = stamp();
+    let l0 = super::lookup::loose_stamp();
+    if FED_CACHE_SEQ.load(Ordering::Relaxed) != 0
+        && FED_CACHE_TABLE.load(Ordering::Relaxed) == t0
+        && FED_CACHE_LOOSE.load(Ordering::Relaxed) == l0
+    {
+        return FED_CACHE_VALUE.load(Ordering::Relaxed);
+    }
+
+    let fed_lo = fed_copy.start;
+    let Some(fed_hi) = fed_lo.checked_add(fed_copy.len) else {
+        return false;
+    };
+    let exclusive = if super::lookup::any_loose_overlap(fed_lo, fed_hi) {
+        false
+    } else {
+        let table = buffers();
+        table.visit_overlapping(fed_lo, fed_hi, 256, 4096, |key, slot| {
+            if let Some(copy) = &slot.copy {
+                Arc::ptr_eq(copy, fed_copy)
+            } else {
+                let bytes = slot.end.saturating_sub(key.0);
+                matches!(slot.role, Class::Plain)
+                    && key.0 >= fed_lo
+                    && slot.end <= fed_hi
+                    && !crate::regions::owned(key.0 as usize, bytes as usize)
+                    && crate::regions::in_graphics_heap(key.0 as usize, slot.end as usize)
+                    && crate::heapfeed::on()
+            }
+        })
+    };
+
+    // Only publish if neither `TABLE` nor `LOOSE` moved during the check.
+    let t1 = stamp();
+    let l1 = super::lookup::loose_stamp();
+    if t0 == t1 && l0 == l1 {
+        let cur = FED_CACHE_SEQ.load(Ordering::Relaxed);
+        FED_CACHE_SEQ.store(cur.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        FED_CACHE_TABLE.store(t1, Ordering::Relaxed);
+        FED_CACHE_LOOSE.store(l1, Ordering::Relaxed);
+        FED_CACHE_VALUE.store(exclusive, Ordering::Relaxed);
+        FED_CACHE_SEQ.store(cur.wrapping_add(2), Ordering::Release);
+        exclusive
+    } else {
+        false
+    }
+}
+
+/// Resolves a title `D3D12_BUFFER_BARRIER` `(object, offset, bytes)` to the
+/// provably complete set of host `ID3D12Resource`s backing `[va + offset, va + offset + len)`.
+///
+/// Uses a lock-free per-thread epoch-stamped direct-mapped cache (`BARRIER_EPOCH`)
+/// so steady-state title buffer barriers resolve with zero global locks or heap
+/// allocations, while invalidating immediately on any table/buffer/loose/RT change.
+/// Never dereferences `object` as a raw pointer and fails closed to
+/// [`BarrierResolution::Miss`] whenever completeness cannot be proven.
+pub(crate) fn resolve_barrier_buffers(object: usize, offset: u64, bytes: u64) -> BarrierResolution {
+    if object == 0 {
+        return BarrierResolution::Miss;
+    }
+    let epoch_before = barrier_epoch();
+    let idx = barrier_cache_index(object, offset, bytes);
+    let cached = BARRIER_CACHE.with_borrow_mut(|cache| {
+        cache.sync_epoch(epoch_before);
+        let slot = &cache.slots[idx];
+        if slot.kind != CachedKind::Empty
+            && slot.object == object
+            && slot.offset == offset
+            && slot.bytes == bytes
+        {
+            return Some(match slot.kind {
+                CachedKind::Shadow => BarrierResolution::Shadow(slot.resources.clone()),
+                CachedKind::HeapFeed => BarrierResolution::HeapFeed(slot.resources.clone()),
+                CachedKind::Miss => BarrierResolution::Miss,
+                CachedKind::Empty => unreachable!(),
+            });
+        }
+        None
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+
+    let (result, cacheable) = resolve_barrier_buffers_uncached(object, offset, bytes);
+    if cacheable && barrier_epoch() == epoch_before {
+        BARRIER_CACHE.with_borrow_mut(|cache| {
+            cache.sync_epoch(epoch_before);
+            let slot = &mut cache.slots[idx];
+            if slot.kind == CachedKind::Empty {
+                cache.occupied.push(idx as u8);
+            }
+            slot.object = object;
+            slot.offset = offset;
+            slot.bytes = bytes;
+            match &result {
+                BarrierResolution::Shadow(res) => {
+                    slot.kind = CachedKind::Shadow;
+                    slot.resources = res.clone();
+                }
+                BarrierResolution::HeapFeed(res) => {
+                    slot.kind = CachedKind::HeapFeed;
+                    slot.resources = res.clone();
+                }
+                BarrierResolution::Miss => {
+                    slot.kind = CachedKind::Miss;
+                    slot.resources.clear();
+                }
+                BarrierResolution::Pieces(_) => {
+                    slot.kind = CachedKind::Empty;
+                    slot.resources.clear();
+                }
+            }
+        });
+    }
+    result
+}
+
+fn resolve_barrier_buffers_uncached(
+    object: usize,
+    offset: u64,
+    bytes: u64,
+) -> (BarrierResolution, bool) {
+    let Some((base_va, total_bytes)) = crate::resource::buffer_span_safe(object) else {
+        return (BarrierResolution::Miss, true);
+    };
+    if total_bytes == 0 || offset >= total_bytes {
+        return (BarrierResolution::Miss, true);
+    }
+    let remaining = total_bytes - offset;
+    let span_len = if bytes == u64::MAX { remaining } else { bytes };
+    if span_len == 0 || span_len > remaining {
+        return (BarrierResolution::Miss, true);
+    }
+    let Some(lo) = base_va.checked_add(offset) else {
+        return (BarrierResolution::Miss, true);
+    };
+    let Some(hi) = lo.checked_add(span_len) else {
+        return (BarrierResolution::Miss, true);
+    };
+    if lo >= hi || super::in_null_page(lo) {
+        return (BarrierResolution::Miss, true);
+    }
+
+    // 1. Reject any overlap with host RT acceleration-structure blocks.
+    if crate::rt::overlaps_rt_block(lo, hi) {
+        return (BarrierResolution::Miss, true);
+    }
+
+    // 2. Pieces occupy a disjoint address reservation (never cached in `BARRIER_CACHE`).
+    if crate::pieces::overlaps(lo, hi) {
+        let Some(vec_res) = crate::pieces::barrier_resources(lo, hi, MAX_SCOPED_SHADOW_RESOURCES)
+        else {
+            return (BarrierResolution::Miss, false);
+        };
+        let mut out = ResolvedBuffers::default();
+        for res in &vec_res {
+            if !out.push_unique(res, MAX_SCOPED_SHADOW_RESOURCES) {
+                return (BarrierResolution::Miss, false);
+            }
+        }
+        return if out.is_empty() {
+            (BarrierResolution::Miss, false)
+        } else {
+            (BarrierResolution::Pieces(out), false)
+        };
+    }
+
+    // 3. Fed graphics heap (`BAR` GPU_UPLOAD or copy-queue fallback).
+    if let Some(fed_copy) = crate::heapfeed::copy_holding(lo, span_len) {
+        if fed_heap_is_exclusive(fed_copy) {
+            let mut out = ResolvedBuffers::default();
+            if fed_copy.collect_barrier_resources(&mut out, MAX_SCOPED_FED_RESOURCES) {
+                return (BarrierResolution::HeapFeed(out), true);
+            }
+        }
+        return (BarrierResolution::Miss, true);
+    }
+    if crate::heapfeed::overlaps(lo, hi) {
+        return (BarrierResolution::Miss, true);
+    }
+
+    // 4. Plain / `wcheap` / `bufobj` / `ownedslab` / carded copies in `shadow::TABLE`.
+    // Lock order: `LOOSE` checked and released before `TABLE.read()`, then `loose_stamp()`
+    // re-verified after `TABLE.read()` drops so the check is strictly serializable.
+    let loose_before = super::lookup::loose_stamp();
+    if super::lookup::any_loose_overlap(lo, hi) {
+        return (BarrierResolution::Miss, true);
+    }
+
+    let mut out = ResolvedBuffers::default();
+    let complete = {
+        let table = buffers();
+        let Some(primary) = table.slot((base_va, object)) else {
+            return (BarrierResolution::Miss, true);
+        };
+        if primary.end < hi {
+            return (BarrierResolution::Miss, true);
+        }
+        let Some(primary_copy) = &primary.copy else {
+            return (BarrierResolution::Miss, true);
+        };
+        if primary_copy.pool_placed || primary_copy.heap_fed || primary_copy.grid.is_some() {
+            return (BarrierResolution::Miss, true);
+        }
+        if !out.push_unique(&primary_copy.buffer, MAX_SCOPED_SHADOW_RESOURCES) {
+            return (BarrierResolution::Miss, true);
+        }
+        table.visit_overlapping(lo, hi, 64, 16, |_key, slot| {
+            let Some(copy) = &slot.copy else {
+                return false;
+            };
+            if copy.pool_placed || copy.heap_fed || copy.grid.is_some() {
+                return false;
+            }
+            out.push_unique(&copy.buffer, MAX_SCOPED_SHADOW_RESOURCES)
+        })
+    };
+
+    if complete && !out.is_empty() && super::lookup::loose_stamp() == loose_before {
+        (BarrierResolution::Shadow(out), true)
+    } else {
+        (BarrierResolution::Miss, true)
+    }
+}
+
+/// One canonical backing host resource identity (with optional sub-range inside
+/// a shared heap buffer such as `heapfeed`) returned by [`resolve_barrier_res_ids`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BarrierTargetId {
+    pub(crate) res_id: u64,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+/// Fixed-capacity stack container for zero-COM-refcount barrier target IDs
+/// resolved for Phase 3C DAG wave packing on NVIDIA (`PEGASUS_FG_SCOPED_BARRIERS=0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedBarrierIds {
+    slots: [BarrierTargetId; MAX_SCOPED_FED_RESOURCES],
+    len: u8,
+}
+
+impl ResolvedBarrierIds {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[BarrierTargetId] {
+        &self.slots[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push_unique(&mut self, id: BarrierTargetId, max_resources: usize) -> bool {
+        if id.res_id == 0 {
+            return false;
+        }
+        for existing in &mut self.slots[..usize::from(self.len)] {
+            if existing.res_id == id.res_id {
+                if existing.size == 0 || id.size == 0 {
+                    existing.offset = 0;
+                    existing.size = 0;
+                    return true;
+                }
+                if existing.offset == id.offset && existing.size == id.size {
+                    return true;
+                }
+                // Merge disjoint/overlapping spans on the same resource into their bounding span.
+                let lo = existing.offset.min(id.offset);
+                let hi = existing
+                    .offset
+                    .saturating_add(existing.size)
+                    .max(id.offset.saturating_add(id.size));
+                existing.offset = lo;
+                existing.size = hi.saturating_sub(lo);
+                return true;
+            }
+        }
+        let limit = max_resources.min(MAX_SCOPED_FED_RESOURCES);
+        if usize::from(self.len) >= limit {
+            return false;
+        }
+        self.slots[usize::from(self.len)] = id;
+        self.len += 1;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedIdKind {
+    Empty,
+    Hit,
+    Miss,
+}
+
+#[derive(Clone, Copy)]
+struct CachedBarrierIdSlot {
+    object: usize,
+    offset: u64,
+    bytes: u64,
+    kind: CachedIdKind,
+    ids: ResolvedBarrierIds,
+}
+
+impl Default for CachedBarrierIdSlot {
+    fn default() -> Self {
+        Self {
+            object: 0,
+            offset: 0,
+            bytes: 0,
+            kind: CachedIdKind::Empty,
+            ids: ResolvedBarrierIds::default(),
+        }
+    }
+}
+
+struct ThreadBarrierIdCache {
+    epoch: u64,
+    slots: Box<[CachedBarrierIdSlot]>,
+    occupied: Vec<u8>,
+}
+
+impl ThreadBarrierIdCache {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(BARRIER_CACHE_SLOTS);
+        slots.resize_with(BARRIER_CACHE_SLOTS, CachedBarrierIdSlot::default);
+        Self {
+            epoch: 0,
+            slots: slots.into_boxed_slice(),
+            occupied: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, now: u64) {
+        if self.epoch != now {
+            for idx in self.occupied.drain(..) {
+                self.slots[idx as usize].kind = CachedIdKind::Empty;
+            }
+            self.epoch = now;
+        }
+    }
+}
+
+thread_local! {
+    static BARRIER_ID_CACHE: std::cell::RefCell<ThreadBarrierIdCache> =
+        std::cell::RefCell::new(ThreadBarrierIdCache::new());
+}
+
+/// Zero-COM-refcount, zero-allocation Phase 3C resolver mapping a title
+/// `D3D12_BUFFER_BARRIER` `(object, offset, bytes)` to the provably complete
+/// set of canonical host resource IDs `(res_id, offset, size)` backing that
+/// guest VA span.
+///
+/// Uses the exact same alias-soundness invariants and `BARRIER_EPOCH`
+/// invalidation as [`resolve_barrier_buffers`] without cloning COM pointers or
+/// emitting `D3D12_BUFFER_BARRIER`s:
+/// - `heapfeed`: maps every buffer wholly inside the exclusive fed graphics heap
+///   to canonical `FED_COPY.buffer.as_raw()` (plus exact sub-range `(lo - start, len)`
+///   when smaller than the whole heap, or `(0, 0)` for whole-heap barriers).
+/// - `shadow::TABLE`: enumerates EVERY overlapping registration (`visit_overlapping`)
+///   and fails closed (`None`) on any `pool_placed`, unmaterialized, `LOOSE`-overlapping,
+///   RTAS-overlapping, or scan-cap-exceeded span.
+/// - `pieces`: resolves each backing slot's host `ID3D12Resource` raw pointer (uncached).
+pub(crate) fn resolve_barrier_res_ids(
+    object: usize,
+    offset: u64,
+    bytes: u64,
+) -> Option<ResolvedBarrierIds> {
+    if object == 0 {
+        return None;
+    }
+    let epoch_before = barrier_epoch();
+    let idx = barrier_cache_index(object, offset, bytes);
+    let cached = BARRIER_ID_CACHE.with_borrow_mut(|cache| {
+        cache.sync_epoch(epoch_before);
+        let slot = &cache.slots[idx];
+        if slot.kind != CachedIdKind::Empty
+            && slot.object == object
+            && slot.offset == offset
+            && slot.bytes == bytes
+        {
+            return Some(match slot.kind {
+                CachedIdKind::Hit => Some(slot.ids),
+                CachedIdKind::Miss => None,
+                CachedIdKind::Empty => unreachable!(),
+            });
+        }
+        None
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+
+    let (result, cacheable) = resolve_barrier_res_ids_uncached(object, offset, bytes);
+    if cacheable && barrier_epoch() == epoch_before {
+        BARRIER_ID_CACHE.with_borrow_mut(|cache| {
+            cache.sync_epoch(epoch_before);
+            let slot = &mut cache.slots[idx];
+            if slot.kind == CachedIdKind::Empty {
+                cache.occupied.push(idx as u8);
+            }
+            slot.object = object;
+            slot.offset = offset;
+            slot.bytes = bytes;
+            match result {
+                Some(ids) => {
+                    slot.kind = CachedIdKind::Hit;
+                    slot.ids = ids;
+                }
+                None => {
+                    slot.kind = CachedIdKind::Miss;
+                    slot.ids = ResolvedBarrierIds::default();
+                }
+            }
+        });
+    }
+    result
+}
+
+fn resolve_barrier_res_ids_uncached(
+    object: usize,
+    offset: u64,
+    bytes: u64,
+) -> (Option<ResolvedBarrierIds>, bool) {
+    let Some((base_va, total_bytes)) = crate::resource::buffer_span_safe(object) else {
+        return (None, true);
+    };
+    if total_bytes == 0 || offset >= total_bytes {
+        return (None, true);
+    }
+    let remaining = total_bytes - offset;
+    let span_len = if bytes == u64::MAX { remaining } else { bytes };
+    if span_len == 0 || span_len > remaining {
+        return (None, true);
+    }
+    let Some(lo) = base_va.checked_add(offset) else {
+        return (None, true);
+    };
+    let Some(hi) = lo.checked_add(span_len) else {
+        return (None, true);
+    };
+    if lo >= hi || super::in_null_page(lo) {
+        return (None, true);
+    }
+
+    // 1. Reject any overlap with host RT acceleration-structure blocks.
+    if crate::rt::overlaps_rt_block(lo, hi) {
+        return (None, true);
+    }
+
+    // 2. Pieces occupy a disjoint address reservation (never cached in `BARRIER_ID_CACHE`).
+    if crate::pieces::overlaps(lo, hi) {
+        let Some(vec_res) = crate::pieces::barrier_resources(lo, hi, MAX_SCOPED_SHADOW_RESOURCES)
+        else {
+            return (None, false);
+        };
+        let mut out = ResolvedBarrierIds::default();
+        for res in &vec_res {
+            let id = windows::core::Interface::as_raw(res) as u64;
+            if !out.push_unique(
+                BarrierTargetId {
+                    res_id: id,
+                    offset: 0,
+                    size: 0,
+                },
+                MAX_SCOPED_SHADOW_RESOURCES,
+            ) {
+                return (None, false);
+            }
+        }
+        return if out.is_empty() {
+            (None, false)
+        } else {
+            (Some(out), false)
+        };
+    }
+
+    // 3. Fed graphics heap: every buffer inside the exclusive fed heap maps to canonical
+    //    `FED_COPY.buffer.as_raw()` (including typed-view grid aliases), with exact sub-range
+    //    `(lo - fed_copy.start, span_len)` when strictly smaller than the whole heap.
+    if let Some(fed_copy) = crate::heapfeed::copy_holding(lo, span_len) {
+        if fed_heap_is_exclusive(fed_copy) {
+            let fed_id = windows::core::Interface::as_raw(&fed_copy.buffer) as u64;
+            let (range_off, range_len) = if lo == fed_copy.start && span_len >= fed_copy.len {
+                (0, 0)
+            } else {
+                (lo - fed_copy.start, span_len)
+            };
+            let mut out = ResolvedBarrierIds::default();
+            if out.push_unique(
+                BarrierTargetId {
+                    res_id: fed_id,
+                    offset: range_off,
+                    size: range_len,
+                },
+                1,
+            ) {
+                return (Some(out), true);
+            }
+        }
+        return (None, true);
+    }
+    if crate::heapfeed::overlaps(lo, hi) {
+        return (None, true);
+    }
+
+    // 4. Plain / `wcheap` / `bufobj` / `ownedslab` / carded copies in `shadow::TABLE`.
+    let loose_before = super::lookup::loose_stamp();
+    if super::lookup::any_loose_overlap(lo, hi) {
+        return (None, true);
+    }
+
+    let mut out = ResolvedBarrierIds::default();
+    let complete = {
+        let table = buffers();
+        let Some(primary) = table.slot((base_va, object)) else {
+            return (None, true);
+        };
+        if primary.end < hi {
+            return (None, true);
+        }
+        let Some(primary_copy) = &primary.copy else {
+            return (None, true);
+        };
+        if primary_copy.pool_placed || primary_copy.heap_fed || primary_copy.grid.is_some() {
+            return (None, true);
+        }
+        let primary_id = windows::core::Interface::as_raw(&primary_copy.buffer) as u64;
+        if !out.push_unique(
+            BarrierTargetId {
+                res_id: primary_id,
+                offset: 0,
+                size: 0,
+            },
+            MAX_SCOPED_SHADOW_RESOURCES,
+        ) {
+            return (None, true);
+        }
+        table.visit_overlapping(lo, hi, 64, 16, |_key, slot| {
+            let Some(copy) = &slot.copy else {
+                return false;
+            };
+            if copy.pool_placed || copy.heap_fed || copy.grid.is_some() {
+                return false;
+            }
+            let id = windows::core::Interface::as_raw(&copy.buffer) as u64;
+            out.push_unique(
+                BarrierTargetId {
+                    res_id: id,
+                    offset: 0,
+                    size: 0,
+                },
+                MAX_SCOPED_SHADOW_RESOURCES,
+            )
+        })
+    };
+
+    if complete && !out.is_empty() && super::lookup::loose_stamp() == loose_before {
+        (Some(out), true)
+    } else {
+        (None, true)
+    }
+}
+
+#[cfg(test)]
+mod wide_slot_tests {
+    use super::*;
+
+    fn plain_reg(end: u64) -> Registration {
+        Registration {
+            end,
+            copy: None,
+            role: Class::Plain,
+        }
+    }
+
+    #[test]
+    fn wide_slots_index_finds_enclosing_mega_buffer_across_many_small_slots() {
+        let mut ledger = Ledger::new();
+        // Enclosing 128 MiB buffer starting at 0x1_0000_0000.
+        let big_start = 0x1_0000_0000u64;
+        let big_end = big_start + (128 << 20);
+        ledger.insert_slot((big_start, 1), plain_reg(big_end));
+        assert_eq!(ledger.wide_slots.len(), 1);
+
+        // Insert 200 small 4 KiB buffers well below our query point (> 4 MiB away),
+        // which would have exhausted `OVERLAP_SCAN` or `max_below` without `wide_slots`.
+        for i in 0..200u64 {
+            let s = big_start + 0x10_0000 + i * 0x1000;
+            ledger.insert_slot((s, 100 + i as usize), plain_reg(s + 0x1000));
+        }
+        assert_eq!(ledger.wide_slots.len(), 1);
+
+        // Query a 64 KiB span at +64 MiB inside the big buffer.
+        let query_lo = big_start + (64 << 20);
+        let query_hi = query_lo + 0x1_0000;
+        let mut seen = Vec::new();
+        let ok = ledger.visit_overlapping(query_lo, query_hi, 16, 16, |key, _| {
+            seen.push(key);
+            true
+        });
+        assert!(ok);
+        assert_eq!(seen, vec![(big_start, 1)]);
+
+        // Removing the big buffer cleans `wide_slots` cleanly.
+        assert!(ledger.remove_slot(&(big_start, 1)).is_some());
+        assert!(ledger.wide_slots.is_empty());
+        let mut seen_after = Vec::new();
+        assert!(
+            ledger.visit_overlapping(query_lo, query_hi, 16, 16, |key, _| {
+                seen_after.push(key);
+                true
+            })
+        );
+        assert!(seen_after.is_empty());
+    }
+
+    #[test]
+    fn visit_overlapping_fails_closed_when_scan_cap_exceeded() {
+        let mut ledger = Ledger::new();
+        let base = 0x2_0000_0000u64;
+        for i in 0..20u64 {
+            let s = base + i * 0x1000;
+            ledger.insert_slot((s, i as usize + 1), plain_reg(s + 0x1000));
+        }
+        // `max_inside = 8` must fail closed when 20 slots start in `[lo, hi)`.
+        let ok = ledger.visit_overlapping(base, base + 20 * 0x1000, 16, 8, |_, _| true);
+        assert!(!ok);
+    }
+
+    #[test]
+    fn resolved_buffers_dedups_and_enforces_cap() {
+        let a = crate::host::fake_resource::stand_in(0x10_0000);
+        let b = crate::host::fake_resource::stand_in(0x20_0000);
+        let c = crate::host::fake_resource::stand_in(0x30_0000);
+        let mut out = ResolvedBuffers::default();
+        assert!(out.push_unique(&a, 2));
+        assert!(out.push_unique(&a, 2)); // duplicate ignored without growing len
+        assert_eq!(out.len(), 1);
+        assert!(out.push_unique(&b, 2));
+        assert_eq!(out.len(), 2);
+        assert!(!out.push_unique(&c, 2)); // cap enforced
+        assert_eq!(out.len(), 2);
+        let owned: Vec<_> = out.into_iter_owned().collect();
+        assert_eq!(owned.len(), 2);
+    }
+
+    #[test]
+    fn thread_barrier_cache_clears_occupied_slots_on_epoch_advance() {
+        let mut cache = ThreadBarrierCache::new();
+        cache.sync_epoch(10);
+        let idx = barrier_cache_index(0x1234, 0, u64::MAX);
+        cache.slots[idx].object = 0x1234;
+        cache.slots[idx].offset = 0;
+        cache.slots[idx].bytes = u64::MAX;
+        cache.slots[idx].kind = CachedKind::Miss;
+        cache.occupied.push(idx as u8);
+        assert_eq!(cache.occupied.len(), 1);
+        cache.sync_epoch(11);
+        assert!(cache.occupied.is_empty());
+        assert_eq!(cache.slots[idx].kind, CachedKind::Empty);
+    }
+
+    #[test]
+    fn resolved_barrier_ids_dedups_aliases_merges_subranges_and_enforces_cap() {
+        let mut out = ResolvedBarrierIds::default();
+        assert!(out.push_unique(
+            BarrierTargetId {
+                res_id: 0xFED0,
+                offset: 0x1000,
+                size: 0x1000,
+            },
+            2,
+        ));
+        // Second title buffer in same host heap merges into bounding range under same canonical ID.
+        assert!(out.push_unique(
+            BarrierTargetId {
+                res_id: 0xFED0,
+                offset: 0x3000,
+                size: 0x1000,
+            },
+            2,
+        ));
+        assert_eq!(out.as_slice().len(), 1);
+        assert_eq!(
+            out.as_slice()[0],
+            BarrierTargetId {
+                res_id: 0xFED0,
+                offset: 0x1000,
+                size: 0x3000,
+            }
+        );
+        // Whole-resource entry (`size == 0`) widens conservatively to `(0, 0)`.
+        assert!(out.push_unique(
+            BarrierTargetId {
+                res_id: 0xFED0,
+                offset: 0,
+                size: 0,
+            },
+            2,
+        ));
+        assert_eq!(out.as_slice()[0].size, 0);
+        // Distinct host resource takes slot 2; slot 3 fails closed against cap=2.
+        assert!(out.push_unique(
+            BarrierTargetId {
+                res_id: 0xBEEF,
+                offset: 0,
+                size: 0,
+            },
+            2,
+        ));
+        assert!(!out.push_unique(
+            BarrierTargetId {
+                res_id: 0xCAFE,
+                offset: 0,
+                size: 0,
+            },
+            2,
+        ));
+        // Zero resource ID always fails closed.
+        assert!(!out.push_unique(
+            BarrierTargetId {
+                res_id: 0,
+                offset: 0,
+                size: 0,
+            },
+            4,
+        ));
+    }
+
+    #[test]
+    fn thread_barrier_id_cache_invalidates_on_epoch_advance() {
+        let mut cache = ThreadBarrierIdCache::new();
+        cache.sync_epoch(42);
+        let idx = barrier_cache_index(0x5678, 0, u64::MAX);
+        cache.slots[idx].object = 0x5678;
+        cache.slots[idx].offset = 0;
+        cache.slots[idx].bytes = u64::MAX;
+        cache.slots[idx].kind = CachedIdKind::Miss;
+        cache.occupied.push(idx as u8);
+        assert_eq!(cache.occupied.len(), 1);
+        cache.sync_epoch(43);
+        assert!(cache.occupied.is_empty());
+        assert_eq!(cache.slots[idx].kind, CachedIdKind::Empty);
+    }
 }

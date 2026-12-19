@@ -14,9 +14,7 @@ use crate::hardware::HardwareProfile;
 use crate::health::{self, HealthAction, HealthReport};
 use crate::runtime::{LauncherConfig, settings_ini_path};
 use crate::saves_mods::{self, ModItem, SaveSlotSummary};
-use crate::settings_io::{
-    self, ConsoleProfile, FrameGenPreset, HudMode, QuickSettings, UpscalerPreset,
-};
+use crate::settings_io::{self, ConsoleProfile, FrameGenPreset, HudMode, Provider, QuickSettings};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::updater::{self, ReleaseInfo, RollbackSnapshot};
 
@@ -113,10 +111,11 @@ pub enum ActionId {
     OpenRuntimeFolder,
     OpenSettingsIni,
     SetConsoleProfile(ConsoleProfile),
-    SetUpscaler(UpscalerPreset),
+    SetUpscaler(Provider),
+    SetScale(&'static str),
+    SetGenerator(Provider),
     SetFrameGen(FrameGenPreset),
     ToggleHighVramResident,
-    ToggleFullRt,
     SetHudMode(HudMode),
     ToggleSkipIntro,
     ToggleD3d12Debug,

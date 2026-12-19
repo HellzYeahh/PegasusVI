@@ -1,14 +1,9 @@
 //! The buffer bytes the host sends ahead of a submission.
 //!
-//! Most go up on the copy queue, which neither host queue is ordered
-//! against: pieces' bytes (`crate::pieces`), the bytes of buffer objects
-//! and taken buffers queued_pieces for their copies (`shadow::owned_sends`)
-//! and the fed graphics heap's (`crate::heapfeed`). Every host submission
-//! from this one on goes behind them (`Host::behind_copies`). A readback
-//! object's bytes instead go up on the graphics queue, behind every compute
-//! flight the card may still run, since the layer copies it back behind
-//! its writers and nothing the title does orders a CPU write into it
-//! against that.
+//! Shared geometry uploads follow their mappings on MAIN. Dedicated pieces,
+//! buffer objects, taken buffers and the fed heap use COPY. Readback objects
+//! keep their own graphics path. Every list keeps its inputs and destinations
+//! alive through the submission.
 //!
 //! On the copy queue the copies go in the order their bytes were taken.
 //! `copy_stream::choose_runs` cuts them into runs whose copies write disjoint
@@ -23,8 +18,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
     D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12CommandList,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_DEST, ID3D12CommandList, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface as _;
 
@@ -36,9 +32,9 @@ use super::{
     retire_for_reaper,
 };
 use crate::agility12::CommandList12;
-use crate::queues::{MAIN, SEND_READ_BACK_COPIES};
+use crate::queues::{MAIN, SEND_COPIES, SEND_READ_BACK_COPIES};
 use crate::shadow::{self, QueuedUpload, Shadow};
-use crate::{cardzones, heapfeed, pieces, sparse};
+use crate::{cardzones, heapfeed, pieces};
 
 /// `copy` lent out without touching its references.
 fn lend(copy: &UploadCopy) -> UploadCopyRef<'_> {
@@ -50,6 +46,17 @@ fn lend(copy: &UploadCopy) -> UploadCopyRef<'_> {
         dest_at: copy.dest_at,
         bytes: copy.bytes,
     }
+}
+
+fn facts(copy: &UploadCopyRef<'_>) -> CopyFacts {
+    (
+        copy.dest.as_raw() as usize,
+        copy.source.as_raw() as usize,
+        copy.dest_at,
+        copy.offset,
+        copy.bytes,
+        copy.class as usize,
+    )
 }
 
 /// What an owned send's bytes count as: a buffer object's, or a taken
@@ -139,7 +146,7 @@ impl<F: Fn(usize) -> CopyFacts + Copy> CopyRuns<'_, '_, F> {
         run: usize,
         list: &ID3D12GraphicsCommandList,
         fast: Option<&CommandList12>,
-        tally: &mut Tally,
+        mut recorded: impl FnMut(usize, u64),
     ) {
         let copies = self.copies;
         match fast {
@@ -148,7 +155,7 @@ impl<F: Fn(usize) -> CopyFacts + Copy> CopyRuns<'_, '_, F> {
                     .record_run(run, self.describe, self.batched, |index, len| {
                         let copy = &copies[index];
                         batch.push(copy.dest, copy.dest_at, copy.source, copy.offset, len);
-                        tally.add(copy.class, len);
+                        recorded(index, len);
                     });
                 // SAFETY: the list is open; a run's destination ranges are
                 // disjoint (`copy_stream::choose_runs`); the caller keeps every
@@ -171,7 +178,7 @@ impl<F: Fn(usize) -> CopyFacts + Copy> CopyRuns<'_, '_, F> {
                             len,
                         )
                     };
-                    tally.add(copy.class, len);
+                    recorded(index, len);
                 }),
         }
     }
@@ -206,7 +213,10 @@ impl Host {
                     // SAFETY: an open list; the barrier names no resource.
                     unsafe { barriers.Barrier(&[one_global]) };
                 }
-                plan.record(run, list, fast.as_ref(), &mut tally);
+                let copies = plan.copies;
+                plan.record(run, list, fast.as_ref(), |i, len| {
+                    tally.add(copies[i].class, len)
+                });
             }
             drop(fast);
             crate::bar_memory::flush_wc();
@@ -262,18 +272,7 @@ impl Host {
             crate::pegasus_async::copy_wait_for_writes(&self.copy_queue, &dests);
         }
         let batched = crate::perf_flags::opt_copy_batch();
-        let shape = |index: usize| {
-            let copy = &lent[index];
-            let (to, from) = (copy.dest.as_raw() as usize, copy.source.as_raw() as usize);
-            (
-                to,
-                from,
-                copy.dest_at,
-                copy.offset,
-                copy.bytes,
-                copy.class as usize,
-            )
-        };
+        let shape = |index: usize| facts(&lent[index]);
         let runs = copy_stream::choose_runs(lent.len(), shape, || copy_runs(lent));
         let run_count = runs.run_count();
         if run_count == 0 {
@@ -313,21 +312,85 @@ impl Host {
         }
     }
 
-    /// First of everything ahead of submission `submission`: the bytes queued
-    /// for pieces (`crate::pieces`) go up on the copy queue, the way the
-    /// title's pager uses a copy queue of its own that nothing orders
-    /// against its other queues. A piece's memory is a chunk
-    /// of a reserved buffer mapped on the graphics queue (`crate::sparse`):
-    /// the mappings taken so far go out first, and the copy queue waits
-    /// for them (`Host::copies_wait_for_tiles`).
+    /// Take a batch once. Only dedicated buffers can leave here for COPY.
+    /// Every shared store uses MAIN for its entire lifetime, including
+    /// committed fallback and uploads with no tile changes.
+    fn route_pieces(
+        &self,
+        submission: u64,
+        batch: pieces::Uploads,
+        mut ahead: Ahead<'_>,
+        pre_wait_rt: Option<&mut Option<u64>>,
+    ) -> Vec<UploadCopy> {
+        let pieces::Uploads { shared, dedicated } = batch;
+        if shared.is_empty() && dedicated.is_empty() {
+            return dedicated;
+        }
+        crate::sparse::send(self);
+        if !dedicated.is_empty() {
+            self.copies_wait_for_tiles();
+        }
+        if shared.is_empty() {
+            return dedicated;
+        }
+
+        self.graphics_send(SEND_COPIES, |_| false);
+        let lent: Vec<_> = shared.iter().map(lend).collect();
+        if crate::pegasus_async::is_active() {
+            let mut targets = Vec::new();
+            for item in &lent {
+                let key = item.dest.as_raw() as usize;
+                if !targets.contains(&key) {
+                    targets.push(key);
+                }
+            }
+            if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&targets) {
+                if ahead.is_some()
+                    && let Some(slot) = pre_wait_rt
+                {
+                    *slot = Some(slot.map_or(hazard, |old| old.max(hazard)));
+                } else {
+                    crate::pegasus_submit::drain();
+                    crate::pegasus_async::direct_wait(&self.queues[MAIN], MAIN, hazard);
+                }
+            }
+        }
+        let small = self.send_list(
+            ahead.is_some(),
+            "layer: shared geometry uploads",
+            "no host list for shared geometry",
+        );
+        record_shared(&small.1, &lent);
+        drop(lent);
+        if self.send_off(&small.1, &mut ahead, "shared geometry upload failed") {
+            self.card_sent(MAIN);
+        }
+        keep_small(submission, small, Vec::new());
+        pieces::sent(&shared);
+        let bytes = shared.iter().fold(0usize, |sum, piece| {
+            sum.saturating_add(piece.bytes as usize)
+        });
+        retire_for_reaper(bytes, shared);
+        dedicated
+    }
+
+    #[cfg(test)]
     pub(super) fn pieces_send(&self, submission: u64) {
+        self.pieces_send_with_rt(submission, None, None);
+    }
+
+    /// Without batching, only dedicated uploads need their own copy list.
+    pub(super) fn pieces_send_with_rt(
+        &self,
+        submission: u64,
+        ahead: Ahead<'_>,
+        pre_wait_rt: Option<&mut Option<u64>>,
+    ) {
         let _span = pegasus_tracy::zone!("pieces_send");
-        let queued_pieces = pieces::take();
+        let queued_pieces = self.route_pieces(submission, pieces::take(), ahead, pre_wait_rt);
         if queued_pieces.is_empty() {
             return;
         }
-        sparse::send(self);
-        self.copies_wait_for_tiles();
         self.copy_send(submission, &queued_pieces);
         pieces::sent(&queued_pieces);
         // Kept until this submission has finished, whose queue runs behind
@@ -345,7 +408,7 @@ impl Host {
     }
 
     /// Ahead of submission `submission`'s lists, and of the card's other copies
-    /// (`Host::card_before`), with copy batching on: pieces, the owned
+    /// (`Host::card_before`), with copy batching on: dedicated pieces, the owned
     /// sends that are not readback objects' and the fed heap's queued
     /// copies, in one [`Host::copy_send_refs`] with no reference counting
     /// per copy and one retirement; then the readback objects' bytes on
@@ -369,7 +432,12 @@ impl Host {
         mut pre_wait_rt: Option<&mut Option<u64>>,
     ) {
         let _span = pegasus_tracy::zone!("small_and_heap_send");
-        let chunks = pieces::take();
+        let chunks = self.route_pieces(
+            submission,
+            pieces::take(),
+            gathered.as_deref_mut(),
+            pre_wait_rt.as_deref_mut(),
+        );
         let waiting_sends = if shadow::owned_uploads_pending() {
             shadow::owned_sends(submission)
         } else {
@@ -384,10 +452,6 @@ impl Host {
         let heap_len = fed.as_ref().map_or(0, |(queued, ..)| queued.len());
         let pending_copies = chunks.len() + bound.len() + heap_len;
         if pending_copies != 0 {
-            if !chunks.is_empty() {
-                sparse::send(self);
-                self.copies_wait_for_tiles();
-            }
             let mut lent: Vec<UploadCopyRef<'_>> = Vec::with_capacity(pending_copies);
             lent.extend(chunks.iter().map(lend));
             lent.extend(bound.iter().map(lend_send));
@@ -578,6 +642,117 @@ impl Host {
             copies.push(item.shadow);
         }
         keep_small(submission, small, copies);
+    }
+}
+
+/// Reuse the copy planner and Agility batching. Each run is disjoint.
+/// Return only its written buffers to COMMON before another run or the
+/// title's lists, which may be part of the same ExecuteCommandLists.
+fn record_shared(list: &ID3D12GraphicsCommandList, lent: &[UploadCopyRef<'_>]) {
+    let shape = |index: usize| facts(&lent[index]);
+    let mut plan = CopyRuns {
+        copies: lent,
+        cuts: copy_stream::choose_runs(lent.len(), shape, || copy_runs(lent)),
+        describe: shape,
+        batched: crate::perf_flags::opt_copy_batch(),
+    };
+    let fast = CommandList12::from_list(list);
+    let mut targets = Vec::new();
+    let mut barriers = Vec::new();
+    for run in 0..plan.cuts.run_count() {
+        plan.record(run, list, fast.as_ref(), |i, _| {
+            let dest = lent[i].dest;
+            let raw = dest.as_raw();
+            if !targets.contains(&raw) {
+                targets.push(raw);
+                barriers.push(super::transition(
+                    dest,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+        });
+        if !barriers.is_empty() {
+            // SAFETY: the copies promoted these buffers from COMMON to
+            // COPY_DEST. The submission holds every borrowed resource.
+            unsafe { list.ResourceBarrier(&barriers) };
+            barriers.clear();
+            targets.clear();
+        }
+    }
+    crate::bar_memory::flush_wc();
+}
+
+#[test]
+#[ignore = "run alone with PEGASUS_D3D12_DEBUG=1 and tiled resources tier 2"]
+fn shared_uploads_ride_main_with_overlaps_and_no_remap() {
+    use crate::hostmem::HostPool;
+    use crate::sparse::{Purpose, Reserved};
+
+    let host = super::host().expect("D3D12 host");
+    assert!(host.messages.is_some());
+    let mut held = host.submitted.lock().unwrap();
+    const TILE: u64 = 65536;
+    let store = Reserved::make(TILE, TILE, D3D12_RESOURCE_STATE_COMMON, Purpose::Geometry)
+        .expect("reserved geometry");
+    let _span = store.span(0, TILE).unwrap();
+    let dst = store.buffer();
+    let own = host.uav_buffer(HostPool::Geometry, 4096).unwrap();
+    let (src, data) = host.upload_buffer(HostPool::Upload, 4096).unwrap();
+    let out = host.read_back_buffer(HostPool::ReadBack, 384).unwrap();
+    // SAFETY: both regions are within the live mapped upload.
+    unsafe {
+        data.add(128).write_bytes(0x31, 256);
+        data.add(1024).write_bytes(0x72, 256);
+    }
+    let upload = |dest: &ID3D12Resource, offset, dest_at| UploadCopy {
+        class: SendKind::Pieces,
+        source: src.clone(),
+        offset,
+        dest: dest.clone(),
+        dest_at,
+        bytes: 256,
+    };
+    let count = COPY_COUNTS[COPY_LIST_COUNT].load(Relaxed);
+    // Repeat with no new mapping, then read in the very same MAIN call.
+    for (first, last, a, b) in [(128, 1024, 0x31, 0x72), (1024, 128, 0x72, 0x31)] {
+        let mut ahead = Vec::new();
+        let batch = pieces::Uploads {
+            shared: vec![upload(dst, first, 512), upload(dst, last, 640)],
+            dedicated: vec![upload(&own, 128, 0)],
+        };
+        let left = host.route_pieces(u64::MAX, batch, Some(&mut ahead), None);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].dest.as_raw(), own.as_raw());
+        assert_eq!(ahead.len(), 1);
+        assert_eq!(COPY_COUNTS[COPY_LIST_COUNT].load(Relaxed), count);
+        let read = host.small_list().unwrap();
+        // SAFETY: the source span, destination, upload and lists are held
+        // until the fence following both lists has completed.
+        unsafe {
+            read.1.CopyBufferRegion(&out, 0, dst, 512, 384);
+            read.1.Close().unwrap();
+        }
+        read.0.list_closed();
+        ahead.push(Some(read.1.cast().unwrap()));
+        let fence = host.send_lists(&mut held, MAIN, &ahead).unwrap();
+        let started = std::time::Instant::now();
+        // SAFETY: the fence belongs to MAIN and Map follows completion.
+        let bytes = unsafe {
+            while host.fences[MAIN].GetCompletedValue() < fence {
+                assert!(started.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut ptr = std::ptr::null_mut();
+            out.Map(0, None, Some(&mut ptr)).unwrap();
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 384).to_vec();
+            out.Unmap(0, None);
+            bytes
+        };
+        assert_eq!(&bytes[..128], &[a; 128]);
+        assert_eq!(&bytes[128..], &[b; 256]);
+        assert_eq!(host.log_messages(), None);
     }
 }
 

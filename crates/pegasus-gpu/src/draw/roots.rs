@@ -190,6 +190,86 @@ impl State {
         self.bump_state_epoch();
     }
 
+    /// Title `IASetVertexBuffers` with active `HostList`: flushes buffered IA
+    /// `MegaIndirect` batches on actual VB change while leaving pure Mesh Shader
+    /// batches undisturbed.
+    pub(crate) fn set_vertex_buffers_on(
+        &mut self,
+        list: &crate::host::HostList,
+        start: u32,
+        views: &[VertexView],
+    ) {
+        if self.mega_collector.has_ia_draws() {
+            let changed =
+                self.vertex
+                    .iter()
+                    .skip(start as usize)
+                    .zip(views)
+                    .any(|(place, view)| {
+                        place.address != view.address
+                            || place.size != view.size
+                            || place.stride != view.stride
+                    });
+            if changed {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::InputBuffer,
+                );
+            }
+        }
+        self.set_vertex_buffers(start, views);
+    }
+
+    /// Title `IASetVertexBuffers(null)` with active `HostList`.
+    pub(crate) fn clear_vertex_buffers_on(
+        &mut self,
+        list: &crate::host::HostList,
+        start: u32,
+        count: u32,
+    ) {
+        if self.mega_collector.has_ia_draws() {
+            let slots = self.vertex.len();
+            let first = (start as usize).min(slots);
+            let end = first.saturating_add(count as usize).min(slots);
+            let changed = self.vertex[first..end]
+                .iter()
+                .any(|slot| slot.address != 0 || slot.size != 0 || slot.stride != 0);
+            if changed {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::InputBuffer,
+                );
+            }
+        }
+        self.clear_vertex_buffers(start, count);
+    }
+
+    /// Title `IASetIndexBuffer` with active `HostList`: flushes buffered IA
+    /// `MegaIndirect` batches on actual IB change while leaving pure Mesh Shader
+    /// batches undisturbed.
+    pub(crate) fn set_index_buffer_on(
+        &mut self,
+        list: &crate::host::HostList,
+        view: Option<&IndexView>,
+    ) {
+        if self.mega_collector.has_ia_draws() {
+            let next = match view {
+                Some(set) => *set,
+                None => IndexView::default(),
+            };
+            if self.index.address != next.address
+                || self.index.size != next.size
+                || self.index.format != next.format
+            {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::InputBuffer,
+                );
+            }
+        }
+        self.set_index_buffer(view);
+    }
+
     /// The heap address of the descriptor table the title bound to compute
     /// parameter `slot`, if a table is what it bound there.
     pub(crate) fn compute_table(&self, slot: usize) -> Option<u64> {
@@ -197,6 +277,35 @@ impl State {
             return Some(*handle);
         }
         None
+    }
+
+    /// Returns the compute root constant at parameter `slot` word `dword`,
+    /// or `None` if `slot` does not hold root constants.
+    pub(crate) fn compute_constant(&self, slot: usize, dword: usize) -> Option<u32> {
+        if let Some(Root::Constants(words)) = self.compute.get(slot) {
+            return Some(words.get(dword).copied().unwrap_or(0));
+        }
+        None
+    }
+
+    /// Reads the translated compute shader's user-data word at `index` (e.g. `u6`)
+    /// from `pipeline`'s `user_data` metadata, returning `None` if not present.
+    pub(crate) fn compute_user_data_word(
+        &self,
+        pipeline: &crate::pipeline::host::HostPipeline,
+        index: u32,
+    ) -> Option<u32> {
+        let stage = pipeline.stages.first()?;
+        let entry = stage
+            .translated()
+            .host
+            .user_data
+            .iter()
+            .find(|u| u.index == index)?;
+        match entry.root {
+            Kind::Other(kind) => Some(self.host_word(true, kind, entry.slot, entry.dword, None)),
+            root => Some(self.user_value(true, entry.slot, root, entry.dword)),
+        }
     }
 
     /// The heap address of the descriptor table the title bound to graphics

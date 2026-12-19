@@ -360,7 +360,7 @@ fn submit(this: This, device: &host::Host, batch: &[This]) {
     // Frame generation for the next present goes by the upscaler dispatch in
     // this submission, whether its list ran now or waits in the line: the
     // present sends everything still waiting before it shows the frame.
-    crate::dlssfg::submitted(batch);
+    crate::dlssfg::submitted(batch, crate::queues::for_kind(ours.kind));
     if !behind.is_empty() {
         let parts = crate::list::detach_parts(behind);
         static PARTED: AtomicU64 = AtomicU64::new(0);

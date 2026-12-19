@@ -975,7 +975,7 @@ fn installed_ram_gib() -> Option<u64> {
     };
     // SAFETY: `dwLength` equals `size_of::<MEMORYSTATUSEX>()` per Win32 API contract.
     let ok = unsafe { GlobalMemoryStatusEx(&mut info) } != 0;
-    ok.then_some(info.ullTotalPhys >> 30)
+    ok.then(|| pegasus_core::sim::clamp_physical_ram(info.ullTotalPhys, info.ullAvailPhys).0 >> 30)
 }
 
 #[cfg(not(windows))]

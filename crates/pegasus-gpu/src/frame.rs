@@ -265,11 +265,14 @@ impl HighResTimer {
     }
 
     fn wait_relative(&self, dur: Duration) -> bool {
-        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, SetWaitableTimer, WaitForSingleObject,
+        };
         let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
         let due_time = -ticks_100ns;
         // SAFETY: `self.handle` is a live owned waitable timer handle and `due_time` is valid.
-        let armed = unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null(), 0) };
+        let armed =
+            unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null(), 0) };
         if armed == 0 {
             return false;
         }
@@ -321,9 +324,7 @@ pub(crate) fn sleep_until_precise(deadline: Instant) {
                     break;
                 }
                 let sleep_chunk = remaining - spin_tail;
-                let waited = timer
-                    .as_ref()
-                    .is_some_and(|t| t.wait_relative(sleep_chunk));
+                let waited = timer.as_ref().is_some_and(|t| t.wait_relative(sleep_chunk));
                 if !waited {
                     std::thread::sleep(sleep_chunk);
                 }
@@ -442,7 +443,8 @@ pub(crate) extern "system" fn wait(
     let _zone_guard = crate::submitzones::enter(crate::submitzones::SubmitScope::FrameWait);
 
     let is_origin = event_kind == EVENT_ORIGIN;
-    let uncapped = is_uncapped();
+    // XeLL applies the configured cap before simulation. Never wait twice.
+    let uncapped = is_uncapped() || crate::dlssfg::xess::latency::active();
     let now_instant = Instant::now();
     let now_ns = monotonic_now_ns();
     let timeout_dur = Duration::from_millis(u64::from(timeout_ms));

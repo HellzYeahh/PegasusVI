@@ -6,7 +6,7 @@
 //! rest goes in a last call followed by the submission's own signal. What
 //! is put in one call is never split, and calls are never merged here.
 
-use std::sync::atomic::Ordering::Release;
+use std::sync::atomic::{AtomicU64, Ordering::Release};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12Fence, ID3D12GraphicsCommandList,
@@ -20,6 +20,30 @@ use crate::queues::{self as q, COMPUTE, MAIN};
 
 /// Lists as `ExecuteCommandLists` takes them.
 type Lists = [Option<ID3D12CommandList>];
+
+/// hand_on can already have published a later packet under the submit
+/// lock. Finishing an older packet must not lower the first compute
+/// submission's dependency, even before that submission drains the FIFO.
+fn publish_packet(signalled: &AtomicU64, sends: &AtomicU64, value: u64, deferred_sends: bool) {
+    signalled.fetch_max(value, Release);
+    if deferred_sends {
+        sends.fetch_max(value, Release);
+    }
+}
+
+#[test]
+fn late_fifo_completion_cannot_hide_newer_main_uploads() {
+    use std::sync::atomic::Ordering::Acquire;
+
+    let main = AtomicU64::new(12);
+    let sends = AtomicU64::new(11);
+    publish_packet(&main, &sends, 10, true);
+    assert_eq!((main.load(Acquire), sends.load(Acquire)), (12, 11));
+    publish_packet(&main, &sends, 13, false);
+    assert_eq!((main.load(Acquire), sends.load(Acquire)), (13, 11));
+    publish_packet(&main, &sends, 14, true);
+    assert_eq!((main.load(Acquire), sends.load(Acquire)), (14, 14));
+}
 
 impl Host {
     /// One `ExecuteCommandLists` call of `lists` on host queue `on`,
@@ -161,6 +185,10 @@ impl Host {
                         if !range.is_empty() {
                             // Feed bounded chunks onto the GPU as soon as their deferred
                             // micro-streams finish closing so later closes overlap with GPU work.
+                            // Under Phase 3 (`PEGASUS_FG_PARALLEL_REPLAY=1`), `finish_before` fans
+                            // out `>= 2` disjoint `DeferredClose` items across `2..=4` persistent
+                            // replay workers and joins before `ExecuteCommandLists` (preserving
+                            // exact `0..N` command-list order).
                             for chunk in crate::pegasus_coalesce::exec_chunks(
                                 range,
                                 crate::pegasus_coalesce::MAX_EXEC_CHUNK_LISTS,
@@ -204,10 +232,12 @@ impl Host {
                 "async submission failed on host queue {on} ({e})"
             ));
         }
-        self.signalled[on].store(packet.final_fence, Release);
-        if packet.deferred_sends {
-            self.sends_at.store(packet.final_fence, Release);
-        }
+        publish_packet(
+            &self.signalled[on],
+            &self.sends_at,
+            packet.final_fence,
+            packet.deferred_sends,
+        );
         self.card_sent(on);
         if self.messages.is_some() {
             self.log_messages();
@@ -235,6 +265,12 @@ impl Host {
         }
         self.card_sent(MAIN);
         Ok(())
+    }
+
+    /// Returns the graphics queue GPU timestamp clock frequency in ticks/second (`0` if unavailable).
+    pub(crate) fn main_timestamp_frequency(&self) -> u64 {
+        // SAFETY: live graphics queue.
+        unsafe { self.queues[MAIN].GetTimestampFrequency() }.unwrap_or(0)
     }
 
     /// Lists of ours were just put on host queue `on`: the card clock's

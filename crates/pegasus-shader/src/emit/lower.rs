@@ -30,6 +30,9 @@ mod halves;
 /// Software BVH node intersection helper (`image_bvh_intersect_ray`).
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Dynamic mesh shader `setMeshOutputCounts` & double-emit elimination analysis.
+#[path = "lower/mesh_dynamic.rs"]
+mod mesh_dynamic;
 /// Byte permutation (`v_perm_b32`) and dynamic VGPR indexing (`v_movrels_b32`) lowering.
 #[path = "lower/perm.rs"]
 mod perm;
@@ -114,6 +117,11 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// Required host wave size, when wave-sensitive ops are lowered.
     pub wave_size: Option<u32>,
+    /// Compiler 3.0 promoted `space2` bindings emitted in DXIL/PSV0.
+    pub promoted: Vec<super::promote::PromotedBinding>,
+    /// True iff any UAV handle (`props.0 & 0x1000 != 0`) targeted a non-Table/non-Descriptor
+    /// source (e.g. `RootType::ResourceHeap` dynamic heap index).
+    pub writes_resource_heap: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -280,7 +288,7 @@ pub(super) struct ReaderIndex {
     /// Mapping from SSA value to every instruction site reading it.
     pub(super) insts: ValueSiteMap,
     /// Mapping from descriptor load site to descriptor consumer sites.
-    taken: SiteSetMap,
+    pub(super) taken: SiteSetMap,
     /// Resource descriptors drawing leaves from a scalar load: `(consumer_site, first_dword)`.
     pub(super) loaded_uses: SiteUseListMap,
     /// Scalar loads whose output dwords feed at least one sampler descriptor.
@@ -953,6 +961,12 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh: statically proven dynamic `setMeshOutputCounts` lowering plan (if eligible).
+    dyn_mesh: Option<mesh_dynamic::DynamicMeshPlan>,
+    /// Mesh: runtime clamped `(num_vertices, num_primitives)` emitted by [`Self::emit_dynamic_mesh_counts`].
+    dyn_mesh_counts: Option<(V, V)>,
+    /// Mesh: guards against duplicate dynamic count emission.
+    dyn_mesh_emitted: bool,
     /// Emit group barriers around split-wave LDS accesses except where elided by `lds_left`.
     split_lds: bool,
     /// Split-wave LDS convergence metadata: `(whole_block_flags, per_block_meetings)`.
@@ -1087,6 +1101,13 @@ struct Lower<'a> {
     mode16: Option<u8>, // active FP16 round mode
     /// Active hardware DXR `RayQuery` handles indexed by site ordinal.
     ray_queries: OpenQueryMap,
+    /// Pre-analyzed `space2` direct promotion plan (empty on baseline/quad-masked stages).
+    promote_plan: super::promote::PromotionPlan,
+    /// Promoted `space2` bindings whose handles were emitted into DXIL.
+    promoted_emitted: HashMap<(u8, u32), super::promote::PromotedBinding>,
+    /// True when any UAV handle (`props.0 & 0x1000 != 0`) originated outside statically
+    /// enumerated `RootType::Table` / `RootType::Descriptor` (e.g. `RootType::ResourceHeap`).
+    writes_resource_heap: bool,
 }
 
 /// Computes the 2-bit GFX10 `MODE[3:2]` FP16/FP64 rounding mode after `insn`
@@ -3568,6 +3589,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut dyn_mesh = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -3611,6 +3633,22 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
+            if super::ms_dynamic_counts()
+                && let Some(all_lanes) = invariant
+                    .whole_blocks
+                    .get_or_init(|| all_lane_blocks(x.st))
+                    .as_deref()
+            {
+                dyn_mesh = mesh_dynamic::analyze(
+                    p,
+                    x.io,
+                    &invariant.params,
+                    &invariant.exports,
+                    &bad,
+                    all_lanes,
+                    ms,
+                );
+            }
         }
         let is_local_mode = LOCAL_WAVES.get();
         let own_bits_info = match &exchange {
@@ -3636,6 +3674,17 @@ impl<'a> Lower<'a> {
         let blk_len = p.blocks.len();
         let reordered_dag = ReorderedDag::new(&x.st.bools);
         let active_hash_rules = super::by_hash::current();
+        let promote_plan = if QUAD_MASK.get() {
+            super::promote::PromotionPlan::default()
+        } else {
+            super::promote::analyze_promotions(
+                x,
+                &invariant.scalar,
+                &HashSet::new(),
+                &invariant.readers,
+                s.ordered_views,
+            )
+        };
         Self {
             s,
             x,
@@ -3707,6 +3756,9 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            dyn_mesh,
+            dyn_mesh_counts: None,
+            dyn_mesh_emitted: false,
             half_outputs: &invariant.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -3756,6 +3808,9 @@ impl<'a> Lower<'a> {
             fp16_modes: &invariant.fp16_modes,
             mode16: Some(0u8),
             ray_queries: HashMap::default(),
+            promote_plan,
+            promoted_emitted: HashMap::default(),
+            writes_resource_heap: false,
         }
     }
 
@@ -4443,6 +4498,17 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        // If a single-block dynamic emission point lands strictly inside a whole-wave
+        // section that `Lower::run` skips in one step, fall back cleanly to static prologue.
+        if let Some(mesh_dynamic::EmitPoint::BeforeInst { block, inst_idx }) =
+            self.dyn_mesh.as_ref().map(|plan| plan.emit_at)
+            && self.sections.get(&block).is_some_and(|secs| {
+                secs.iter()
+                    .any(|(&start, sec)| start < inst_idx && inst_idx < sec.end)
+            })
+        {
+            self.dyn_mesh = None;
+        }
         self.inputs()?;
         if QUAD_MASK.get() && self.s.pixel {
             let pos_sig = self
@@ -4512,6 +4578,17 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.fp16_modes[b];
             while i < p.blocks[b].insts.len() {
+                if self.dyn_mesh.as_ref().is_some_and(|plan| {
+                    plan.emit_at
+                        == mesh_dynamic::EmitPoint::BeforeInst {
+                            block: b,
+                            inst_idx: i,
+                        }
+                }) {
+                    self.flush_load_span();
+                    self.emit_dynamic_mesh_counts()
+                        .map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                }
                 self.inst(b, i)?;
                 self.mode16 = f16_round_mode_step(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -4526,6 +4603,14 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.flush_load_span();
+            if self
+                .dyn_mesh
+                .as_ref()
+                .is_some_and(|plan| plan.emit_at == mesh_dynamic::EmitPoint::BlockEnd(b))
+            {
+                self.emit_dynamic_mesh_counts()
+                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self
                 .lds_meet
@@ -4564,7 +4649,6 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -4575,10 +4659,9 @@ impl<'a> Lower<'a> {
             .typed_buffer_accesses()
             .map(|(op_name, props, mask)| (String::from(op_name), props, mask))
             .collect();
-        let dxil_bytes = {
+        let (dxil_bytes, root_srvs) = {
             let _tracy_write = pegasus_tracy::zone!("shader: write DXIL");
-            let encoded = self.s.finish();
-            encoded
+            self.s.finish_with_root_srvs()
         };
         let half_access_count = self.half_accesses;
         let lds_sync_counts = self.lds_counts;
@@ -4587,6 +4670,9 @@ impl<'a> Lower<'a> {
             .into_iter()
             .map(|((slot, dword), (fixed_end, dyn_cnt))| (slot, dword, fixed_end, dyn_cnt))
             .collect();
+        let mut promoted: Vec<super::promote::PromotedBinding> =
+            self.promoted_emitted.into_values().collect();
+        promoted.sort_by_key(|b| (b.kind, b.register));
         Ok(Lowered {
             dxil: dxil_bytes,
             wave_size,
@@ -4601,6 +4687,8 @@ impl<'a> Lower<'a> {
             half_accesses: half_access_count,
             lds_meetings: lds_sync_counts,
             constant_reads: table_constant_spans,
+            promoted,
+            writes_resource_heap: self.writes_resource_heap,
             #[cfg(all(test, windows))]
             typed_buffer_accesses: typed_buf_ops,
         })
@@ -7165,14 +7253,27 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
-        let e = self.s.entry;
+        // Always materialize `flat` in the entry block so it dominates every mesh export.
+        let _ = self.mesh_thread();
+        if self.dyn_mesh.is_some() {
+            return Ok(());
+        }
+        self.emit_static_mesh_counts(mesh);
+        Ok(())
+    }
+
+    /// Emits fixed-maximum `setMeshOutputCounts(max_v, max_p)` plus the multi-pass
+    /// pre-cull `emitIndices(i, 0, 0, 0)` loop in `self.cur`.
+    fn emit_static_mesh_counts(&mut self, mesh: super::shader::Mesh) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let c = self.cur;
         let void = self.s.t.void;
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
         self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -7198,6 +7299,123 @@ impl<'a> Lower<'a> {
                 void,
                 169,
                 &[index, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+        }
+    }
+
+    /// Resolves a dynamic mesh count source to an `i32` DXIL value, returning `None`
+    /// only on unexpected `Val::Missing` (which triggers a safe static fallback).
+    fn resolve_mesh_count(&mut self, src: mesh_dynamic::CountSource) -> Option<V> {
+        match src {
+            mesh_dynamic::CountSource::Const(k) => Some(self.s.m.i32(k)),
+            mesh_dynamic::CountSource::Value(v) => match self.get(v).ok()? {
+                Val::I32(x) => Some(x),
+                Val::Bit(x) => Some(self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32)),
+                Val::Missing(_) => None,
+            },
+            mesh_dynamic::CountSource::Packed { m0, shift } => {
+                let raw = match self.get(m0).ok()? {
+                    Val::I32(x) => x,
+                    Val::Bit(x) => self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32),
+                    Val::Missing(_) => return None,
+                };
+                let c = self.cur;
+                let shifted = if shift != 0 {
+                    let sh = self.s.m.i32(shift);
+                    self.s.m.bin(c, Bin::LShr, raw, sh)
+                } else {
+                    raw
+                };
+                let mask = self.s.m.i32(0xFFF);
+                Some(self.s.m.bin(c, Bin::And, shifted, mask))
+            }
+        }
+    }
+
+    /// Emits dynamic `setMeshOutputCounts(clamped_v, clamped_p)` at the proven uniform
+    /// point and optionally a single dynamic pre-cull pass when total coverage is unproven.
+    fn emit_dynamic_mesh_counts(&mut self) -> Result<(), Why> {
+        if self.dyn_mesh_emitted {
+            return Ok(());
+        }
+        self.dyn_mesh_emitted = true;
+        let Some(mesh) = self.s.mesh else {
+            return Ok(());
+        };
+        let Some((verts_src, prims_src, pre_cull)) = self
+            .dyn_mesh
+            .as_ref()
+            .map(|plan| (plan.verts, plan.prims, plan.pre_cull))
+        else {
+            return Ok(());
+        };
+        let (Some(raw_v), Some(raw_p)) = (
+            self.resolve_mesh_count(verts_src),
+            self.resolve_mesh_count(prims_src),
+        ) else {
+            // Defense-in-depth: never fail a mesh shader whose dynamic count lowered to Missing.
+            self.dyn_mesh = None;
+            self.dyn_mesh_counts = None;
+            self.emit_static_mesh_counts(mesh);
+            return Ok(());
+        };
+
+        let threads = self.s.threads.expect("mesh")[0];
+        let max_v = mesh.max_vertices.min(threads);
+        let max_p = mesh.max_primitives.min(threads);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let z = self.s.m.i32(0);
+
+        let clamped_v = match verts_src {
+            mesh_dynamic::CountSource::Const(kv) => self.s.m.i32(kv.min(max_v)),
+            _ => {
+                let lim_v = self.s.m.i32(max_v);
+                self.s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_v, lim_v])
+            }
+        };
+        let clamped_p = match (verts_src, prims_src) {
+            (mesh_dynamic::CountSource::Const(kv), mesh_dynamic::CountSource::Const(kp)) => self
+                .s
+                .m
+                .i32(if kv.min(max_v) == 0 { 0 } else { kp.min(max_p) }),
+            _ => {
+                let lim_p = self.s.m.i32(max_p);
+                let p_min = match prims_src {
+                    mesh_dynamic::CountSource::Const(kp) => self.s.m.i32(kp.min(max_p)),
+                    _ => self
+                        .s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_p, lim_p]),
+                };
+                let v_is_zero = self.s.m.cmp(c, pred::EQ, clamped_v, z);
+                self.s.m.select(c, v_is_zero, z, p_min)
+            }
+        };
+
+        self.s.op(
+            c,
+            "setMeshOutputCounts",
+            Attr::NoUnwind,
+            void,
+            168,
+            &[clamped_v, clamped_p],
+        );
+        self.dyn_mesh_counts = Some((clamped_v, clamped_p));
+
+        if pre_cull == mesh_dynamic::PreCullMode::DynamicOnce {
+            let flat = self.mesh_thread();
+            let in_p = self.s.m.cmp(self.cur, pred::IULT, flat, clamped_p);
+            let at = self.begin_guarded(Some(in_p));
+            self.s.op(
+                self.cur,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[flat, z, z, z],
             );
             self.end_guarded(at, &[]);
         }
@@ -9346,6 +9564,69 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if let Some(binding) = self.promoted_cbv_for(src) {
+            let end_byte = constant.map(|start| start.saturating_add(count * 4));
+            self.count_constant_read(src, end_byte);
+            if binding.kind == super::promote::PromotedKind::RawCbvSrv {
+                let h = self.s.promoted_raw_cbv_srv_handle(binding.register);
+                if let Some((slot, dword)) = self.table_place(src) {
+                    self.promoted_emitted
+                        .entry((slot, dword))
+                        .or_insert(binding);
+                }
+                if let Some(base_byte) = constant {
+                    let mut done = 0u32;
+                    while done < count {
+                        let rem = count - done;
+                        let width = if rem >= 4 {
+                            4
+                        } else if rem >= 2 {
+                            2
+                        } else {
+                            1
+                        };
+                        let at = self.s.m.i32(base_byte + done * 4);
+                        let mask = (1u8 << width) - 1;
+                        let loaded = self.raw_load(h, at, mask);
+                        for lane in 0..width {
+                            let f = self.s.m.extract(c, loaded, lane);
+                            let dw = self.as_int(f);
+                            self.write(inst, Reg::S(code + (done + lane) as u8), dw, None);
+                        }
+                        done += width;
+                    }
+                } else {
+                    let mask_dw = self.s.m.i32(!3u32);
+                    let aligned_base = self.s.m.bin(c, Bin::And, addr, mask_dw);
+                    let mut done = 0u32;
+                    while done < count {
+                        let rem = count - done;
+                        let width = if rem >= 4 {
+                            4
+                        } else if rem >= 2 {
+                            2
+                        } else {
+                            1
+                        };
+                        let at = if done == 0 {
+                            aligned_base
+                        } else {
+                            let delta = self.s.m.i32(done * 4);
+                            self.s.m.bin(c, Bin::Add, aligned_base, delta)
+                        };
+                        let mask = (1u8 << width) - 1;
+                        let loaded = self.raw_load(h, at, mask);
+                        for lane in 0..width {
+                            let f = self.s.m.extract(c, loaded, lane);
+                            let dw = self.as_int(f);
+                            self.write(inst, Reg::S(code + (done + lane) as u8), dw, None);
+                        }
+                        done += width;
+                    }
+                }
+                return Ok(());
+            }
+        }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
@@ -10187,6 +10468,31 @@ impl<'a> Lower<'a> {
             .heap_handle(self.cur, resolved_slot, false, true, props))
     }
 
+    /// Records whether a UAV descriptor handle (`props.0 & 0x1000 != 0`) originates
+    /// outside statically enumerated `RootType::Table` / `RootType::Descriptor`
+    /// (such as a dynamic `RootType::ResourceHeap` index).
+    fn note_uav_access(&mut self, src: &Source, props: (u32, u32)) {
+        if (props.0 & 0x1000) == 0 || self.writes_resource_heap {
+            return;
+        }
+        let has_heap_leaf = src.leaves().into_iter().any(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .load_param(load)
+                .is_none_or(|p| !matches!(p.root, RootType::Table | RootType::Descriptor)),
+            Source::Built { address, .. } => self
+                .x
+                .native
+                .layout
+                .get(address.param)
+                .is_none_or(|p| !matches!(p.root, RootType::Table | RootType::Descriptor)),
+            Source::Constant(_) => false,
+            _ => true,
+        });
+        if has_heap_leaf {
+            self.writes_resource_heap = true;
+        }
+    }
+
     /// A handle for the descriptor `src`. The reading site is part of the call so every
     /// descriptor access names where it happens; no case needs it yet.
     fn handle(
@@ -10196,8 +10502,41 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        if !sampler {
+            self.note_uav_access(src, props);
+        }
         match src {
             Source::Loaded { load, first } => {
+                if !sampler
+                    && !self.promote_plan.is_empty()
+                    && !self.x.res.waterfall.loads.contains(load)
+                    && let Some((slot, dword)) = self.table_place(src)
+                    && let Some(binding) = self.promote_plan.get(slot, dword)
+                    && binding.matches_props(props)
+                {
+                    let h = match binding.kind {
+                        super::promote::PromotedKind::Cbv => self
+                            .s
+                            .promoted_cbv_handle(binding.register, binding.cbv_bytes),
+                        super::promote::PromotedKind::RawCbvSrv => {
+                            self.s.promoted_raw_cbv_srv_handle(binding.register)
+                        }
+                        super::promote::PromotedKind::Srv => self.s.promoted_srv_handle(
+                            binding.register,
+                            binding.dxil_shape,
+                            binding.comp_ty,
+                        ),
+                        super::promote::PromotedKind::Uav => self.s.promoted_uav_handle(
+                            binding.register,
+                            binding.dxil_shape,
+                            binding.comp_ty,
+                        ),
+                    };
+                    self.promoted_emitted
+                        .entry((slot, dword))
+                        .or_insert(binding);
+                    return Ok(h);
+                }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
@@ -10519,11 +10858,34 @@ impl<'a> Lower<'a> {
         origins
     }
 
+    /// Returns the promoted `space2` CBV (`Cbv` on compute, `RawCbvSrv` on graphics) binding for `src` when eligible.
+    fn promoted_cbv_for(&self, src: &Source) -> Option<super::promote::PromotedBinding> {
+        if self.promote_plan.is_empty() {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) {
+            return None;
+        }
+        let (slot, dword) = self.table_place(src)?;
+        self.promote_plan.get(slot, dword).filter(|b| {
+            matches!(
+                b.kind,
+                super::promote::PromotedKind::Cbv | super::promote::PromotedKind::RawCbvSrv
+            )
+        })
+    }
+
     /// A constant buffer whose descriptor comes from a descriptor table is read as a raw view:
     /// returns that view's handle and the byte where the buffer starts in it. `None` when no
-    /// leaf of `src` is a table entry (a root CBV or a heap-indexed buffer); an error when only
-    /// some are, since one access cannot read both ways.
+    /// leaf of `src` is a table entry (a root CBV or a heap-indexed buffer) or when promoted
+    /// to a direct `space2` CBV; an error when only some are, since one access cannot read both ways.
     fn table_constant_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        if self.promoted_cbv_for(src).is_some() {
+            return Ok(None);
+        }
         let origins = self.leaf_origins(src);
         if !origins.any_table() {
             return Ok(None);
@@ -15581,7 +15943,7 @@ impl<'a> Lower<'a> {
             );
         }
         if mesh && e.target == Target::Primitive {
-            return self.emit_indices(e, guard);
+            return self.emit_indices((b, i), e, guard);
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -15714,25 +16076,34 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+            let mesh_guard = if let Some((dyn_v, dyn_p)) = self.dyn_mesh_counts {
+                let dyn_lim = if primitive { dyn_p } else { dyn_v };
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dyn_lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
                     None => Some(in_bounds),
                 }
             } else {
-                guard
+                let limit = if let Some(m) = self.s.mesh {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                } else {
+                    0
+                };
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
+                }
             };
             self.begin_guarded(mesh_guard)
         } else {
@@ -15793,11 +16164,23 @@ impl<'a> Lower<'a> {
 
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
-    fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+    fn emit_indices(&mut self, site: Site, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
-        let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let dyn_counts = self.dyn_mesh_counts;
+        let check_mode = dyn_counts.map(|_| {
+            self.dyn_mesh
+                .as_ref()
+                .and_then(|plan| plan.prim_checks.get(&site).copied())
+                .unwrap_or(mesh_dynamic::PrimCheckMode::CheckDynamic)
+        });
+        let guard = if let Some((_, dyn_p)) = dyn_counts {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dyn_p);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -15812,6 +16195,23 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        if check_mode == Some(mesh_dynamic::PrimCheckMode::AlwaysCulled) {
+            let at = self.begin_guarded(guard);
+            let c = self.cur;
+            let z = self.s.m.i32(0);
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[flat, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        let x = self.i32_of(v)?;
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -15819,18 +16219,25 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        // Under dynamic counts, compare against `dyn_v` unless the shader already
+        // bounds-checked all 3 corners against the proven `dyn_v`.
+        let written_v: Option<V> = match (dyn_counts, check_mode) {
+            (Some(_), Some(mesh_dynamic::PrimCheckMode::AlreadyChecked)) => None,
+            (Some((dyn_v, _)), _) => Some(dyn_v),
+            (None, _) => self.s.mesh.map(|m| {
+                self.s.m.i32(
+                    m.max_vertices
+                        .min(self.s.threads.map_or(u32::MAX, |t| t[0])),
+                )
+            }),
+        };
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let bit_off = self.s.m.i32((k as u32) * 10);
             let idx_mask = self.s.m.i32(super::mesh_corner_bits());
             let i = self.s.m.bin(c, Bin::LShr, x, bit_off);
             let i = self.s.m.bin(c, Bin::And, i, idx_mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
+            if let Some(n) = written_v {
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
@@ -16751,7 +17158,8 @@ mod lowering_probe_tests {
     //! records, which is all the module writer produces.
 
     use crate::native::{
-        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+        ComputeIo, HwStage, MeshIo, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
@@ -17700,6 +18108,494 @@ mod lowering_probe_tests {
             &mut dxil,
             "isolated buffer getDimensions DXIL must validate",
         );
+    }
+
+    /// Builds a minimal Wave64 mesh shader (`threads = 64`, `max_vertices = 64`,
+    /// `max_primitives = 64`) with two root constants (`s8` = vertex count, `s9` = prim count).
+    fn mesh_native(code: &Gfx10) -> (NativeProgram, Vec<super::SigElement>) {
+        let layout = vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 8,
+            layout,
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: code.bytes(),
+        };
+        let pos0 = super::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        (native, vec![pos0])
+    }
+
+    fn count_dxil_calls(dxil: &[u8], fn_name: &str) -> usize {
+        let records = bitcode_records(dxil);
+        let in_block = |block: u64, code: u64| {
+            records
+                .iter()
+                .filter(move |r| r.block == Some(block) && r.code == code)
+        };
+        let globals = in_block(MODULE_BLOCK, 7).count() as u64;
+        let function_types: Vec<u64> = in_block(MODULE_BLOCK, 8)
+            .filter_map(|r| r.ops.first().copied())
+            .collect();
+        let Some(fn_id) = in_block(VALUE_SYMTAB_BLOCK, 1)
+            .filter(|r| r.ops.len() > 1 && chars(&r.ops[1..]) == fn_name)
+            .map(|r| r.ops[0])
+            .last()
+        else {
+            return 0;
+        };
+        let Some(&fn_ty) = function_types.get((fn_id - globals) as usize) else {
+            return 0;
+        };
+        in_block(FUNCTION_BLOCK, 34)
+            .filter(|r| r.ops.get(2) == Some(&fn_ty))
+            .count()
+    }
+
+    #[test]
+    fn mesh_dynamic_counts_emits_umin_and_skips_precull_when_proven() {
+        // Wave64 MS: computes flat thread id in v0, packs `m0 = s8 | (s9 << 12)` in lane-0
+        // alloc block, then exports primitives for `v0 < s9` and vertices for `v0 < s8`.
+        let mut code = Gfx10::default();
+        code.vop3(0x365, 0, 0xC1, 0x80, 0) // v_mbcnt_lo_u32_b32 v0, -1, 0
+            .vop3(0x366, 0, 0xC1, VGPR, 0) // v_mbcnt_hi_u32_b32 v0, -1, v0
+            .word(0xBE80_047E) // s_mov_b64 s[0:1], exec
+            .word(0x7DA4_0080) // v_cmpx_eq_u32 exec, 0, v0
+            .word(0xBF88_0004) // s_cbranch_execz +4
+            .sop2(0x1E, 7, 9, 128 + 12) // s_lshl_b32 s7, s9, 12
+            .sop2(0x10, 6, 7, 8) // s_or_b32 s6, s7, s8
+            .s_mov(124, 6) // s_mov_b32 m0, s6
+            .word(0xBF90_0009) // s_sendmsg(GS_ALLOC_REQ)
+            .word(0xBEFE_0400) // s_mov_b64 exec, s[0:1]
+            .word(0xBE80_047E) // s_mov_b64 s[0:1], exec
+            .vopc(0xD4, 9, 0) // v_cmpx_gt_u32 exec, s9, v0
+            .word(0xBF88_0003) // s_cbranch_execz +3
+            .vop1(0x001, 1, u16::from(ZERO)) // v_mov_b32 v1, 0
+            .word(0xF800_0941)
+            .word(0x0000_0001) // exp prim, v1, off, off, off done
+            .word(0xBEFE_0400) // s_mov_b64 exec, s[0:1]
+            .word(0xBE80_047E) // s_mov_b64 s[0:1], exec
+            .vopc(0xD4, 8, 0) // v_cmpx_gt_u32 exec, s8, v0
+            .word(0xBF88_0003) // s_cbranch_execz +3
+            .vop1(0x001, 2, u16::from(ZERO)) // v_mov_b32 v2, 0
+            .word(0xF800_08CF)
+            .word(0x0202_0202) // exp pos0, v2, v2, v2, v2 done
+            .word(0xBEFE_0400) // s_mov_b64 exec, s[0:1]
+            .s_endpgm();
+
+        let (native, outputs) = mesh_native(&code);
+        let mut dxil_dyn =
+            super::super::with_ms_dynamic_counts(true, || lower_native(&native, outputs.clone()));
+        assert_eq!(
+            count_dxil_calls(&dxil_dyn, "dx.op.setMeshOutputCounts"),
+            1,
+            "dynamic mesh path must emit exactly one setMeshOutputCounts"
+        );
+        assert!(
+            count_dxil_calls(&dxil_dyn, "dx.op.binary.i32") >= 2,
+            "dynamic mesh path must clamp both raw_v and raw_p via UMin"
+        );
+        assert_eq!(
+            count_dxil_calls(&dxil_dyn, "dx.op.emitIndices"),
+            1,
+            "proven total primitive coverage must eliminate pre-cull emitIndices loop"
+        );
+        validate_if_possible(&mut dxil_dyn, "dynamic mesh shader DXIL must validate");
+
+        // Kill-switch (`PEGASUS_MS_DYNAMIC_COUNTS=0`) restores fixed-max prologue + pre-cull loop.
+        let mut dxil_static =
+            super::super::with_ms_dynamic_counts(false, || lower_native(&native, outputs));
+        assert_eq!(
+            count_dxil_calls(&dxil_static, "dx.op.setMeshOutputCounts"),
+            1
+        );
+        assert_eq!(
+            count_dxil_calls(&dxil_static, "dx.op.binary.i32"),
+            0,
+            "static fallback must not emit dynamic UMin clamps"
+        );
+        assert_eq!(
+            count_dxil_calls(&dxil_static, "dx.op.emitIndices"),
+            2,
+            "static fallback must keep pre-cull emitIndices plus exp prim"
+        );
+        validate_if_possible(&mut dxil_static, "static mesh fallback DXIL must validate");
+    }
+
+    #[test]
+    fn mesh_dynamic_counts_falls_back_on_nonuniform_or_multiple_allocs() {
+        // Case A: Non-uniform count (`s3` = MergedWaveInfo varies across waves in a group!).
+        let mut non_unif = Gfx10::default();
+        non_unif
+            .vop3(0x365, 0, 0xC1, 0x80, 0)
+            .vop3(0x366, 0, 0xC1, VGPR, 0)
+            .word(0xBE80_047E)
+            .word(0x7DA4_0080)
+            .word(0xBF88_0004)
+            .sop2(0x1E, 7, 9, 128 + 12)
+            .sop2(0x10, 6, 7, 3) // s3 = MergedWaveInfo (NOT threadgroup-uniform!)
+            .s_mov(124, 6)
+            .word(0xBF90_0009)
+            .word(0xBEFE_0400)
+            .vop1(0x001, 1, u16::from(ZERO))
+            .word(0xF800_0941)
+            .word(0x0000_0001)
+            .word(0xF800_08CF)
+            .word(0x0101_0101)
+            .s_endpgm();
+        let (nat_nu, out_nu) = mesh_native(&non_unif);
+        let dxil_nu = super::super::with_ms_dynamic_counts(true, || lower_native(&nat_nu, out_nu));
+        assert_eq!(
+            count_dxil_calls(&dxil_nu, "dx.op.emitIndices"),
+            2,
+            "MergedWaveInfo count must fall back to static pre-cull + exp prim"
+        );
+
+        // Case B: Multiple `s_sendmsg(GS_ALLOC_REQ)` messages -> must fall back conservatively.
+        let mut multi = Gfx10::default();
+        multi
+            .vop3(0x365, 0, 0xC1, 0x80, 0)
+            .vop3(0x366, 0, 0xC1, VGPR, 0)
+            .sop2(0x1E, 7, 9, 128 + 12)
+            .sop2(0x10, 6, 7, 8)
+            .s_mov(124, 6)
+            .word(0xBF90_0009) // alloc #1
+            .word(0xBF90_0009) // alloc #2
+            .vop1(0x001, 1, u16::from(ZERO))
+            .word(0xF800_0941)
+            .word(0x0000_0001)
+            .word(0xF800_08CF)
+            .word(0x0101_0101)
+            .s_endpgm();
+        let (nat_m, out_m) = mesh_native(&multi);
+        let dxil_m = super::super::with_ms_dynamic_counts(true, || lower_native(&nat_m, out_m));
+        assert_eq!(
+            count_dxil_calls(&dxil_m, "dx.op.emitIndices"),
+            2,
+            "multiple GS_ALLOC_REQ messages must fall back to static prologue"
+        );
+        assert_eq!(count_dxil_calls(&dxil_m, "dx.op.binary.i32"), 0);
+    }
+
+    #[test]
+    fn space2_promotes_static_table_cbv_and_honors_baseline_kill_switch() {
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let layout = vec![
+            param(RootType::Table, 1, 0, 0), // UAV table
+            param(RootType::Table, 1, 2, 1), // CBV table
+        ];
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ];
+        let mut code = Gfx10::default();
+        code.s_mov(1, ZERO)
+            .s_mov(3, ZERO)
+            .s_load(0x02, 8, 0) // UAV desc in s[8..12]
+            .s_load(0x02, 12, 2) // CBV desc in s[12..16]
+            .s_buffer_load_dword(16, 12) // static offset 0 CBV load -> s16
+            .vop1(0x001, 0, 16) // v0 = s16
+            .buffer_store_dword(0, 8, 0)
+            .s_endpgm();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: code.bytes(),
+        };
+        let prog = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&prog).expect("structure");
+        let res = resource::track(&prog, &native.layout, native.stage, Some(&st))
+            .expect("resource tracking");
+        let raised_io = io::raise(&prog, &native).expect("io::raise");
+        let parts = super::Parts {
+            native: &native,
+            p: &prog,
+            st: &st,
+            io: &raised_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let mut promoted = super::super::promote::with_promote_override(true, || {
+            super::lower(&parts).expect("lower")
+        });
+        assert_eq!(promoted.promoted.len(), 1);
+        assert_eq!(
+            promoted.promoted[0],
+            super::super::promote::PromotedBinding {
+                table_slot: 1,
+                table_dword: 0,
+                kind: super::super::promote::PromotedKind::Cbv,
+                register: 0,
+                dxil_shape: 13,
+                comp_ty: 16,
+                cbv_bytes: 16,
+            }
+        );
+        assert!(
+            count_dxil_calls(&promoted.dxil, "dx.op.cbufferLoadLegacy.i32") >= 1,
+            "promoted CBV must lower via native cbufferLoadLegacy"
+        );
+        validate_if_possible(&mut promoted.dxil, "promoted space2 CBV DXIL must validate");
+
+        let baseline =
+            super::super::with_baseline_bindings(|| super::lower(&parts).expect("lower"));
+        assert!(
+            baseline.promoted.is_empty(),
+            "with_baseline_bindings must emit zero promoted space2 bindings"
+        );
+    }
+
+    #[test]
+    fn direct_iron_promotes_graphics_table_cbv_as_raw_srv_and_elides_t253() {
+        let layout = vec![RootParam {
+            root: RootType::Table,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+            table_offset_dwords: 0,
+        }];
+        let used = vec![UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut code = Gfx10::default();
+        // Load table CBV descriptor into s[8..12], read dword at offset 0 -> s16, export to mrt0.
+        code.s_mov(1, ZERO)
+            .s_load(0x02, 8, 0)
+            .s_buffer_load_dword(16, 8)
+            .vop1(0x001, 4, 16) // v4 = s16
+            .word(0xF800_180F) // exp mrt0 v4, v4, v4, v4 done vm
+            .word(0x0404_0404)
+            .s_endpgm();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used,
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: code.bytes(),
+        };
+        let target0 = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let prog = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&prog).expect("structure");
+        let res = resource::track(&prog, &native.layout, native.stage, Some(&st))
+            .expect("resource tracking");
+        let raised_io = io::raise(&prog, &native).expect("io::raise");
+        let parts = super::Parts {
+            native: &native,
+            p: &prog,
+            st: &st,
+            io: &raised_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target0],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let mut promoted = super::super::promote::with_promote_override(true, || {
+            super::lower(&parts).expect("lower")
+        });
+        assert_eq!(promoted.promoted.len(), 1);
+        assert_eq!(
+            promoted.promoted[0],
+            super::super::promote::PromotedBinding {
+                table_slot: 0,
+                table_dword: 0,
+                kind: super::super::promote::PromotedKind::RawCbvSrv,
+                register: 0,
+                dxil_shape: 11,
+                comp_ty: 0,
+                cbv_bytes: 16,
+            }
+        );
+        assert!(
+            count_dxil_calls(&promoted.dxil, "dx.op.rawBufferLoad.f32") >= 1,
+            "promoted graphics RawCbvSrv must lower via rawBufferLoad.f32"
+        );
+        assert!(
+            !promoted.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "graphics shader with no raw-bias accesses must elide t253 SLOT_SHIFTS"
+        );
+        assert!(
+            !promoted.root_srvs.contains(&super::super::SLOT_TABLES),
+            "graphics shader whose only table view was promoted must elide t252 SLOT_TABLES"
+        );
+        assert!(!promoted.writes_resource_heap);
+        validate_if_possible(
+            &mut promoted.dxil,
+            "promoted graphics space2 RawCbvSrv DXIL must validate",
+        );
+
+        let baseline =
+            super::super::with_baseline_bindings(|| super::lower(&parts).expect("lower"));
+        assert!(
+            baseline.promoted.is_empty(),
+            "with_baseline_bindings must disable graphics RawCbvSrv promotion"
+        );
+        assert!(
+            baseline.root_srvs.contains(&super::super::SLOT_TABLES),
+            "baseline graphics shader must retain t252 SLOT_TABLES"
+        );
+    }
+
+    #[test]
+    fn shader_finish_elides_dead_slot_shifts_and_keeps_live_slot_shifts() {
+        use super::super::bitcode::{Attr, Term};
+        use super::super::shader::{SLOT_SHIFTS, Shader};
+
+        // Dead `t253` load: optimizer DCE removes the load + handle -> `SLOT_SHIFTS` pruned.
+        let mut dead_sh = Shader::new(false);
+        dead_sh.threads = Some([1, 1, 1]);
+        let blk = dead_sh.entry;
+        let h = dead_sh.root_srv_handle(SLOT_SHIFTS);
+        let zero = dead_sh.m.i32(0);
+        let undef = dead_sh.m.undef(dead_sh.t.i32);
+        let mask = dead_sh.m.i8(1);
+        let align = dead_sh.m.i32(4);
+        let res_ret = dead_sh.t.res_ret;
+        let _dead_load = dead_sh.op(
+            blk,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ret,
+            139,
+            &[h, zero, undef, mask, align],
+        );
+        dead_sh.m.terminate(blk, Term::Ret);
+        let (mut dead_dxil, dead_srvs) = dead_sh.finish_with_root_srvs();
+        assert!(
+            !dead_srvs.contains(&SLOT_SHIFTS),
+            "dead t253 SLOT_SHIFTS must be pruned from root_srvs"
+        );
+        validate_if_possible(&mut dead_dxil, "pruned dead t253 shader must validate");
+
+        // Live `t253` load feeding a UAV store: `SLOT_SHIFTS` MUST be retained.
+        let mut live_sh = Shader::new(false);
+        live_sh.threads = Some([1, 1, 1]);
+        let blk = live_sh.entry;
+        let h_shifts = live_sh.root_srv_handle(SLOT_SHIFTS);
+        let h_uav = live_sh.root_uav_handle(0);
+        let zero = live_sh.m.i32(0);
+        let undef = live_sh.m.undef(live_sh.t.i32);
+        let mask = live_sh.m.i8(1);
+        let align = live_sh.m.i32(4);
+        let res_ret = live_sh.t.res_ret;
+        let loaded = live_sh.op(
+            blk,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ret,
+            139,
+            &[h_shifts, zero, undef, mask, align],
+        );
+        let val_f = live_sh.m.extract(blk, loaded, 0);
+        let undef_f = live_sh.m.undef(live_sh.t.f32);
+        let void_ty = live_sh.t.void;
+        live_sh.op(
+            blk,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            void_ty,
+            140,
+            &[
+                h_uav, zero, undef, val_f, undef_f, undef_f, undef_f, mask, align,
+            ],
+        );
+        live_sh.m.terminate(blk, Term::Ret);
+        let (mut live_dxil, live_srvs) = live_sh.finish_with_root_srvs();
+        assert!(
+            live_srvs.contains(&SLOT_SHIFTS),
+            "live t253 SLOT_SHIFTS must be preserved in root_srvs"
+        );
+        validate_if_possible(&mut live_dxil, "live t253 shader must validate");
     }
 }
 

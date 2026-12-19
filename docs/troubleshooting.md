@@ -8,8 +8,8 @@
   .\bin\pegasus.exe nv-profile --mb 2048
   ```
   *(Use `--mb 1024` on 8 GB GPUs.)*
-- **Global Illumination and Full ray tracing:** `global_illumination_quality = ultra` and `full_rt = on` are the heaviest settings; if the device is removed with them, turn `full_rt` off and lower `global_illumination_quality` to **`high`**.
-- **Smeared reflections, dark trails behind moving edges or square blocks beside glass while the camera moves:** that is `global_illumination_quality = ultra` (the title's filters at a size its console build never selects). Set it to **`high`**; Full ray tracing can stay on.
+- **Global Illumination:** `global_illumination_quality = ultra` is the heaviest setting; if the device is removed with it, lower `global_illumination_quality` to **`high`**.
+- **Smeared reflections, dark trails behind moving edges or square blocks beside glass while the camera moves:** that is `global_illumination_quality = ultra` (the title's filters at a size its console build never selects). Set it to **`high`**.
 - **8–12 GB VRAM GPUs:** Switch to `series-s` in `options.ini` (or `PEGASUS_CONSOLE=series-s`) and lower `texture_detail` to `1 level down` in the `F1` menu (`Graphics` tab).
 
 ### `exit -1073740791` (Out of VRAM or Wrong GPU Selected)

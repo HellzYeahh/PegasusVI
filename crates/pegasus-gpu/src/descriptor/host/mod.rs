@@ -54,7 +54,7 @@ pub(super) use bufview::{NotFed, fed_bytes, write_shift};
 pub(crate) use bufview::{
     ShiftTable, buffer_copy, buffer_copy_and_watch, buffer_copy_by, buffer_range,
 };
-pub(crate) use classify::is_texture_view;
+pub(crate) use classify::{PromotedTextureCheck, classify_promoted_texture, is_texture_view};
 pub(crate) use layout::{PORTABLE_VIEWS, UNCAPPED_VIEWS, near_heaps, probe_view_limit, title_end};
 pub(super) use make::make;
 pub(super) use nulls::null_for;

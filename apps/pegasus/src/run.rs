@@ -7,14 +7,15 @@ use std::thread::ThreadId;
 
 use anyhow::{Context, Result};
 use pegasus_game::prompts::{PromptPreference, Style};
+use pegasus_hle::console::Console;
 use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 use pegasus_hle::{HleResolver, HostPolicy};
 use pegasus_loader::{BindReport, LoadedImage, UnimplementedPolicy, WithTitleDlls};
 
 use crate::title_mem::{TitleImage, unpoison_mutex};
 use crate::{
-    Console, Unimplemented, heap_feed_bridge, mip_bridge, stream_buffers, tex_readback,
-    title_hooks, worker_scaling,
+    Console as CliConsole, Unimplemented, heap_feed_bridge, mip_bridge, stream_buffers,
+    tex_readback, title_hooks, worker_scaling,
 };
 
 #[cfg(feature = "pgo-gen")]
@@ -28,7 +29,7 @@ pub struct LaunchOptions<'a> {
     pub unimplemented: Unimplemented,
     pub strict: bool,
     pub execute: bool,
-    pub console: Option<Console>,
+    pub console: Option<CliConsole>,
     pub stream_budget_mb: Option<u64>,
     pub card_budget_mb: Option<u64>,
     pub title_args: &'a [String],
@@ -75,10 +76,7 @@ fn env_console_override() -> Option<Console> {
     if let Ok(val) = pegasus_core::env::var("PEGASUS_CONSOLE_PROFILE")
         .or_else(|_| pegasus_core::env::var("PEGASUS_CONSOLE"))
     {
-        return Some(match val.trim().to_ascii_lowercase().as_str() {
-            "1" | "s" | "series-s" | "series s" | "seriess" | "xbox series s" => Console::SeriesS,
-            _ => Console::SeriesX,
-        });
+        return Some(Console::from_profile_id(&val).unwrap_or_default());
     }
     if let Ok(val) = pegasus_core::env::var("PEGASUS_SERIES_S") {
         let lower = val.trim().to_ascii_lowercase();
@@ -92,20 +90,12 @@ fn env_console_override() -> Option<Console> {
     None
 }
 
-fn select_console_profile(cli_choice: Option<Console>, settings_file: &Path) -> Console {
-    if let Some(explicit) = cli_choice {
-        return explicit;
-    }
-    if let Some(from_env) = env_console_override() {
-        return from_env;
-    }
-    if let Some(saved) = pegasus_hle::settings::console_profile_from_file(settings_file) {
-        return match saved {
-            pegasus_hle::console::Console::SeriesS => Console::SeriesS,
-            pegasus_hle::console::Console::SeriesX => Console::SeriesX,
-        };
-    }
-    Console::SeriesX
+fn select_console_profile(cli_choice: Option<CliConsole>, settings_file: &Path) -> Console {
+    cli_choice
+        .map(Console::from)
+        .or_else(env_console_override)
+        .or_else(|| pegasus_hle::settings::console_profile_from_file(settings_file))
+        .unwrap_or_default()
 }
 
 /// Resolves initial HUD button-prompt iconography at startup without letting
@@ -222,14 +212,8 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
         pegasus_hle::settings::local_exposure_disabled(&settings_path),
     )
     .map_err(anyhow::Error::msg)?;
-    if pegasus_hle::settings::fix_full_rt(&settings_path) {
-        println!("full rt        on (settings full_rt or PEGASUS_FULL_RT)");
-    }
     pegasus_hle::runtime::set_title(title_meta);
-    pegasus_hle::console::set(match console {
-        Console::SeriesX => pegasus_hle::console::Console::SeriesX,
-        Console::SeriesS => pegasus_hle::console::Console::SeriesS,
-    });
+    pegasus_hle::console::set(console);
     println!("console        {}", pegasus_hle::console::current().name());
     pegasus_hle::cardmem::ask(opts.card_budget_mb.map(|mb| mb.wrapping_shl(20)));
 
@@ -298,14 +282,22 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
 
     let title_img = TitleImage::new(mapped.base());
     let image_base = title_img.base();
-    if let Some(custom_res) = pegasus_hle::settings::requested_resolution() {
+    let output = pegasus_hle::settings::requested_resolution();
+    if let Some(custom_res) = output {
         title_hooks::ui_pool_for_resolution(
             &build_hash,
             title_img,
             matches!(console, Console::SeriesS),
             custom_res,
-        );
+        )?;
+        title_hooks::hud_safeframe(&build_hash, title_img, custom_res)?;
     }
+    title_hooks::gameplay_view(
+        &build_hash,
+        title_img,
+        output,
+        pegasus_hle::settings::gameplay_view_width_percent(),
+    )?;
 
     pegasus_loader::report_crashes();
     pegasus_loader::log_crashes_to(temp_dir.with_file_name("crashes.log"));
@@ -339,10 +331,22 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     title_hooks::global_tables(&build_hash, title_img);
     title_hooks::descriptor_tables(&build_hash, title_img);
     title_hooks::wcheap_final(&build_hash, title_img);
+    // Also unwind a partial startup. On normal exit the title has joined
+    // before this guard, and the host and window still exist.
+    struct UpscalerGuard;
+    impl Drop for UpscalerGuard {
+        fn drop(&mut self) {
+            pegasus_hle::dlssnr::shutdown();
+            pegasus_hle::dlssfg::shutdown_xess();
+            pegasus_hle::dlss::shutdown_xess();
+        }
+    }
+    let _upscalers = UpscalerGuard;
     hook_upscaler_stack(&build_hash, &mapped, title_img)?;
     title_hooks::view_pool_free(&build_hash, title_img);
     title_hooks::stream_band_choice(&build_hash, title_img);
-    title_hooks::settings(&build_hash, title_img);
+    title_hooks::settings(&build_hash, title_img)?;
+    title_hooks::timecycle(&build_hash, title_img);
     pegasus_hle::settings::refresh_menu();
     title_hooks::rain_height_range(&build_hash, title_img);
     // SAFETY: Mapped title image is live and no title threads are running yet.
@@ -539,8 +543,22 @@ fn hook_upscaler_stack(build_hash: &str, mapped: &LoadedImage, img: TitleImage) 
             }
         }
     }
+    // Probe independently of NGX/FFX so an XeSS-only machine can use the
+    // same title imports and the same camera and FG probes below.
+    if let Some(result) = hle_dlss::probe_xess_at_startup() {
+        match result {
+            Ok(summary) => {
+                println!("upscaler       XeSS SR: {summary}");
+                any_backend_ready = true;
+            }
+            Err(why) => {
+                println!("upscaler       XeSS SR unavailable: {why}");
+                hle_dlss::missing(hle_dlss::XESS, &why);
+            }
+        }
+    }
     if !any_backend_ready {
-        report_disabled("neither DLSS nor FSR runtime is available");
+        report_disabled("no supported upscaler runtime available");
         return Ok(());
     }
 
@@ -553,6 +571,7 @@ fn hook_upscaler_stack(build_hash: &str, mapped: &LoadedImage, img: TitleImage) 
         for summary in pegasus_hle::dlssfg::probe_providers() {
             println!("dlss           {summary}");
         }
+        println!("dlss           {}", pegasus_hle::dlssnr::startup_summary());
     }
     Ok(())
 }

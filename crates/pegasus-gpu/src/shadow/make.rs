@@ -109,9 +109,7 @@ impl Shadow {
         let bytes = len.next_multiple_of(LINE);
         let (buffer, pool_placed, place) = Self::in_pool_heap(start, bytes, window)
             .map(|pooled| (pooled, true, None))
-            .or_else(|| {
-                Self::in_slab(bytes).map(|(slabbed, place)| (slabbed, false, Some(place)))
-            })
+            .or_else(|| Self::in_slab(bytes).map(|(slabbed, place)| (slabbed, false, Some(place))))
             .or_else(|| Some((host()?.title_buffer_of_ours(bytes, None)?, false, None)))?;
         let label = || format!("title memory {start:#x}+{len:#x}, the GPU's");
         crate::host::name(&buffer, label);
@@ -269,6 +267,33 @@ impl Shadow {
             heap_mb
         );
         placed.push((shift, fresh.clone()));
+        super::bump_barrier_epoch();
         Some((fresh, into - from, width))
+    }
+
+    /// Appends `self.buffer` plus every placed typed-view alias buffer in
+    /// `self.grid` (for the fed graphics heap) to `out`, deduplicated by COM
+    /// pointer identity. Returns `false` (fail-closed) if the total exceeds
+    /// `max_resources`.
+    pub(crate) fn collect_barrier_resources(
+        &self,
+        out: &mut super::table::ResolvedBuffers,
+        max_resources: usize,
+    ) -> bool {
+        if !out.push_unique(&self.buffer, max_resources) {
+            return false;
+        }
+        if let Some(grid) = &self.grid {
+            let placed = grid
+                .placed_by_line
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_, alias) in placed.iter() {
+                if !out.push_unique(alias, max_resources) {
+                    return false;
+                }
+            }
+        }
+        !out.is_empty()
     }
 }

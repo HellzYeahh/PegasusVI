@@ -267,6 +267,8 @@ pub(super) struct Meter {
     ring_last_draws: u64,
     ring_last_dropped: u64,
     ring_last_gpu_ms: f32,
+    /// Previous 1 Hz cumulative Omnissiah Frame Graph counters for live F2 HUD rates.
+    prev_fg_counters: [u64; 4],
     /// The window's own caption, read once, that the frame rate is appended to.
     own_caption: Option<Vec<u16>>,
     plots: ProfilerPlots,
@@ -283,6 +285,7 @@ struct Second {
 impl Meter {
     pub(super) fn start() -> Self {
         let started = Instant::now();
+        let prev_fg_counters = Self::read_fg_cumulative();
         Meter {
             window_start: started,
             window_frames: 0,
@@ -295,9 +298,26 @@ impl Meter {
             ring_last_draws: crate::draw::drawn(),
             ring_last_dropped: crate::draw::drops_so_far(),
             ring_last_gpu_ms: f32::NAN,
+            prev_fg_counters,
             own_caption: None,
             plots: ProfilerPlots::new(),
         }
+    }
+
+    fn read_fg_cumulative() -> [u64; 4] {
+        if !pegasus_framegraph::framegraph_enabled() {
+            return [0; 4];
+        }
+        let fg = pegasus_framegraph::snapshot_cumulative();
+        let mega = crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot();
+        let rt = crate::rt::superbatch_telemetry_snapshot();
+        [
+            fg.dag_waves_packed,
+            fg.parallel_replay_lists,
+            mega.mega_draws_collapsed
+                .saturating_sub(mega.mega_batches_out),
+            rt.blases_fused,
+        ]
     }
 
     /// Logs the spread of the times between the title's presents since the last such line, each
@@ -450,6 +470,17 @@ impl Meter {
             f32::NAN
         };
         crate::overlay::perf::second(active_gpu_ms, back_mb, second.draws_per_frame, dropped);
+        if pegasus_framegraph::framegraph_enabled() {
+            let now = Self::read_fg_cumulative();
+            let d = frame_count.max(1.0);
+            crate::overlay::perf::second_framegraph(
+                now[0].saturating_sub(self.prev_fg_counters[0]) as f64 / d,
+                now[1].saturating_sub(self.prev_fg_counters[1]) as f64 / d,
+                now[2].saturating_sub(self.prev_fg_counters[2]) as f64 / d,
+                now[3].saturating_sub(self.prev_fg_counters[3]) as f64 / d,
+            );
+            self.prev_fg_counters = now;
+        }
         hostmem::per_second();
         crate::resident::per_second_report();
         crate::heapfeed::line(frame_count);
@@ -575,7 +606,10 @@ impl Meter {
         crate::queues::hw_compute_line(report_frames);
         crate::agility12::report_line(frame_count);
         crate::pegasus_coalesce::report_line(report_frames);
+        crate::barriers::report_framegraph_line(report_frames);
         crate::draw::indirect_coalesce_report(report_frames);
+        crate::omnissiah_mega_indirect::report_framegraph_phase4_line(report_frames);
+        crate::rt::report_superbatch_line(report_frames);
         crate::pegasus_submit::report_line(report_frames);
         crate::pegasus_async::report_line(report_frames);
         crate::csm_stagger::report_line();

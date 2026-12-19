@@ -13,7 +13,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use windows::core::{IUnknown, Interface};
 
-#[cfg(feature = "diagnostics")]
 use super::list_notes::locked;
 use super::steps::Deferred;
 use super::{HELD_LATELY, HostList};
@@ -167,6 +166,23 @@ impl HostList {
         keep_once(&mut self.deferred(), object);
     }
 
+    /// Holds host buffer `buffer` alive for scoped `D3D12_BUFFER_BARRIER`s
+    /// until the list resets, deduplicated by raw pointer and kept separate
+    /// from `Deferred::objects` so pure-barrier lists stay foldable.
+    pub(crate) fn keep_barrier_buffer(
+        &self,
+        buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) {
+        let key = buffer.as_raw() as usize;
+        let place = &self.barrier_held_lately[(key >> 6) % HELD_LATELY];
+        if place.load(Relaxed) == key {
+            return;
+        }
+        let mut held = locked(&self.barrier_buffers);
+        held.entry(key).or_insert_with(|| buffer.clone());
+        place.store(key, Relaxed);
+    }
+
     /// [`HostList::keep`] of two objects (a pipeline and its root
     /// signature) under one lock.
     pub(crate) fn keep_pair(&self, one: &impl Interface, other: &impl Interface) {
@@ -218,4 +234,119 @@ impl HostList {
         let mut work = self.deferred();
         work.textures.insert(key)
     }
+
+    /// Snapshots this list's texture and buffer resource footprint for Phase 3B
+    /// auto-async overlap checking (`PEGASUS_FG_AUTO_ASYNC=1`). Acquires each
+    /// per-list mutex individually (zero nested locks).
+    ///
+    /// Returns `None` if any named texture is a layer-owned texture (`resting_state`)
+    /// or currently sits in a graphics-only / `DIRECT_QUEUE_*` / `UNDEFINED` barrier layout
+    /// that is illegal on a hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue.
+    pub(crate) fn auto_async_footprint(&self) -> Option<AutoAsyncFootprint> {
+        let textures: Vec<(usize, bool)> = {
+            let named = locked(&self.named);
+            let mut out = Vec::with_capacity(named.len());
+            for (&k, u) in named.iter() {
+                if u._copy.resting_state().is_some() {
+                    return None;
+                }
+                let ranges = u._copy.barrier_ranges();
+                if ranges.is_empty()
+                    || !ranges
+                        .iter()
+                        .all(|&(_, layout)| crate::barriers::is_compute_legal_layout(layout))
+                {
+                    return None;
+                }
+                out.push((k, u.write));
+            }
+            out
+        };
+        let mut buffer_ptrs: Vec<usize> = {
+            let held = locked(&self.barrier_buffers);
+            held.keys().copied().collect()
+        };
+        let written_ranges = self.async_rt.written_ranges();
+        let mut has_buffer_writes = !written_ranges.is_empty();
+        for &(res_raw, _, _) in &written_ranges {
+            if res_raw != 0 && !buffer_ptrs.contains(&res_raw) {
+                buffer_ptrs.push(res_raw);
+            }
+        }
+        {
+            let work = self.deferred();
+            for copy in work.copies_held.values() {
+                let raw = copy.buffer.as_raw() as usize;
+                if raw != 0 && !buffer_ptrs.contains(&raw) {
+                    buffer_ptrs.push(raw);
+                }
+            }
+            for step in &work.copies {
+                if let super::steps::Step::GpuWrite(copy, _, _) = step {
+                    has_buffer_writes = true;
+                    let raw = copy.buffer.as_raw() as usize;
+                    if raw != 0 && !buffer_ptrs.contains(&raw) {
+                        buffer_ptrs.push(raw);
+                    }
+                }
+            }
+        }
+        Some(AutoAsyncFootprint {
+            textures,
+            buffer_ptrs,
+            has_buffer_writes,
+        })
+    }
+
+    /// Returns `true` if executing `self` concurrently on `MAIN` alongside an offloaded
+    /// compute wave carrying `fp` on `ASYNC_RT` could introduce a RAW, WAR, or WAW hazard.
+    pub(crate) fn conflicts_with_async_footprint(&self, fp: &AutoAsyncFootprint) -> bool {
+        if !fp.textures.is_empty() {
+            let named = locked(&self.named);
+            for &(tex_key, fp_write) in &fp.textures {
+                if let Some(u) = named.get(&tex_key)
+                    && (fp_write || u.write)
+                {
+                    return true;
+                }
+            }
+        }
+        if !fp.buffer_ptrs.is_empty() {
+            let held = locked(&self.barrier_buffers);
+            if fp.buffer_ptrs.iter().any(|p| held.contains_key(p)) {
+                return true;
+            }
+            drop(held);
+            let written = self.async_rt.written_ranges();
+            if written.iter().any(|(r, _, _)| fp.buffer_ptrs.contains(r)) {
+                return true;
+            }
+            let work = self.deferred();
+            if fp.has_buffer_writes && !work.held_batches.is_empty() {
+                return true;
+            }
+            for copy in work.copies_held.values() {
+                let raw = copy.buffer.as_raw() as usize;
+                if fp.buffer_ptrs.contains(&raw) {
+                    return true;
+                }
+            }
+            for step in &work.copies {
+                if let super::steps::Step::GpuWrite(copy, _, _) = step {
+                    let raw = copy.buffer.as_raw() as usize;
+                    if fp.buffer_ptrs.contains(&raw) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Snapshot of textures and buffers touched by a Phase 3B auto-async compute candidate.
+pub(crate) struct AutoAsyncFootprint {
+    pub(crate) textures: Vec<(usize, bool)>,
+    pub(crate) buffer_ptrs: Vec<usize>,
+    pub(crate) has_buffer_writes: bool,
 }

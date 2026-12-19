@@ -112,7 +112,7 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// Console hardware profile exposed to the title (`PEGASUS_CONSOLE` or `series-x`).
+        /// Console profile (default: series-x). The PS5 Pro preset uses Series X hardware.
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// Cap the title's streamed texture/geometry memory pool in MB (lower only).
@@ -155,10 +155,22 @@ pub enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Console {
     SeriesX,
+    #[value(name = "ps5-pro")]
+    Ps5Pro,
     SeriesS,
+}
+
+impl From<Console> for pegasus_hle::console::Console {
+    fn from(value: Console) -> Self {
+        match value {
+            Console::SeriesX => Self::SeriesX,
+            Console::Ps5Pro => Self::Ps5Pro,
+            Console::SeriesS => Self::SeriesS,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -311,17 +323,34 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod cli_tests {
-    use super::Cli;
-    use clap::CommandFactory;
+    use super::{Cli, Command};
+    use clap::{CommandFactory, Parser};
+    use pegasus_hle::console::Console;
+
+    #[test]
+    fn run_accepts_canonical_console_profiles() {
+        for profile in [Console::SeriesX, Console::Ps5Pro, Console::SeriesS] {
+            let cli = Cli::try_parse_from([
+                "pegasus",
+                "run",
+                "test.exe",
+                "--console",
+                profile.profile_id(),
+            ])
+            .unwrap();
+            let Command::Run { console, .. } = cli.command else {
+                panic!("expected run");
+            };
+            assert_eq!(console.map(Console::from), Some(profile));
+        }
+        assert!(Cli::try_parse_from(["pegasus", "run", "test.exe", "--console", "ps5"]).is_err());
+    }
 
     #[test]
     fn cli_metadata_uses_dynamic_core_version_without_hardcoded_about_version() {
         let cmd = Cli::command();
         assert_eq!(cmd.get_version(), Some(pegasus_core::VERSION));
-        let about = cmd
-            .get_about()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
         assert!(
             !about.contains("v2.6.1"),
             "CLI about string must not hardcode an outdated version: {about}"

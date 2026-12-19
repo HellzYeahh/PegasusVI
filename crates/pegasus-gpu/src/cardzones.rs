@@ -1214,6 +1214,7 @@ pub(crate) fn emit_card_times_report() {
     );
 
     crate::framewaits::report(denom);
+    crate::host::report_present_breakdown(denom);
     crate::tablefill::report(denom);
     crate::descriptor::stage::carry_ways::report(denom);
 

@@ -99,6 +99,7 @@ mod lower;
 mod made;
 mod own_bits;
 mod pegasus_lower;
+pub mod promote;
 mod rect;
 mod sampler;
 mod shader;
@@ -119,6 +120,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use lower::{
     host_float_bits, host_native_16bit, host_uses_wave32, set_host_max_wave, set_host_native_16bit,
     set_host_nvidia,
+};
+pub use promote::{
+    MAX_PROMOTED_CBV_BYTES, MAX_PROMOTED_CBVS, MAX_PROMOTED_GFX_RAW_CBVS, MAX_PROMOTED_ROOT_VIEWS,
+    MAX_PROMOTED_VIEWS, PROMOTED_SPACE, PromoteScope, PromotedBinding, PromotedKind,
+    parse_promote_policy, promote_enabled_for_hash, promote_enabled_for_stage,
+    root_signature_dwords, with_baseline_bindings,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -179,6 +186,55 @@ pub fn loop_report() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: OnceLock<u32> = OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("PEGASUS_SHADER_OPT").ok().as_deref()))
+}
+
+/// Enables the Compiler 3.0 VGPR occupancy diet passes (pressure-budgeted handle
+/// hoisting, sink-to-use rematerialization, early single-lane raw load shrinking,
+/// `t253` shift sinking/wrap elision, and UNORM/SNORM + inductive loop-Phi intervals).
+/// Enabled by default; set `PEGASUS_OPT_VGPR_DIET=0` to disable for A/B comparison.
+#[inline]
+pub fn vgpr_diet() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::env_var("PEGASUS_OPT_VGPR_DIET")
+            .ok()
+            .is_none_or(|val| val.trim() != "0")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static MS_DYNAMIC_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Enables dynamic `setMeshOutputCounts` & double-emit elimination for mesh shaders
+/// whose `MSG_GS_ALLOC_REQ` provides provably threadgroup-uniform counts dominating
+/// all exports. Enabled by default; set `PEGASUS_MS_DYNAMIC_COUNTS=0` to disable.
+#[inline]
+pub fn ms_dynamic_counts() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = MS_DYNAMIC_OVERRIDE.with(Cell::get) {
+        return forced;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::env_var("PEGASUS_MS_DYNAMIC_COUNTS")
+            .ok()
+            .is_none_or(|val| val.trim() != "0")
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_ms_dynamic_counts<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MS_DYNAMIC_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = MS_DYNAMIC_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    let _reset = Reset(prev);
+    f()
 }
 
 fn parse_u32_setting(raw: Option<&str>) -> Option<u32> {
@@ -248,6 +304,13 @@ pub struct HostShader {
     /// remain a concrete view-heap slot rather than an inline [`BYTES_IN_HEAP`]
     /// offset ([`EVERY_ENTRY`] marks the entire table).
     pub slot_views: Vec<(u8, u32)>, // (root_slot, entry_or_EVERY_ENTRY)
+    /// Compiler 3.0 direct `space2` promoted CBVs and texture SRVs/UAVs reflected
+    /// from DXIL/PSV0, sorted by `(kind, register)`.
+    pub promoted: Vec<PromotedBinding>,
+    /// True iff any UAV handle (`props.0 & 0x1000 != 0`) originated outside
+    /// statically enumerated `RootType::Table` / `RootType::Descriptor` (e.g.
+    /// `RootType::ResourceHeap` dynamic heap index).
+    pub writes_resource_heap: bool,
 }
 
 /// Wildcard entry index inside [`HostShader::slot_views`] denoting all entries
@@ -302,10 +365,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_ir(&dxbc, &native, &ir_prog)
 }
 
+/// Translates the vertex, pixel, compute or mesh program of a console
+/// shader container with `space2` promotion forced OFF (pure `space0`/`space1`
+/// baseline interface for fallback, twins, and HLSL replacements).
+pub fn translate_baseline(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_baseline_bindings(|| translate(container))
+}
+
 /// Translates a pixel shader with an entry quad-sample-mask discard prologue
 /// reading [`USER_QUAD_MASK`]. Non-pixel stages translate normally.
 pub fn translate_quad_masked(bytes: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::with_quad_mask(|| translate(bytes))
+    with_baseline_bindings(|| lower::with_quad_mask(|| translate(bytes)))
 }
 
 /// Synthesizes a minimal depth/stencil-only pixel shader that reads `SV_Position`
@@ -364,6 +434,8 @@ pub fn quad_mask_ps(upstream_dxbc: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::with_capacity(0),
         slot_views: Vec::with_capacity(0),
         lds_meetings: [0, 0],
+        promoted: Vec::new(),
+        writes_resource_heap: false,
     })
 }
 
@@ -1086,6 +1158,8 @@ fn emit_program(
         lds_meetings: lowered.lds_meetings,
         constant_reads: lowered.constant_reads,
         slot_views: lowered.slot_views,
+        promoted: lowered.promoted,
+        writes_resource_heap: lowered.writes_resource_heap,
     };
     Ok((shader, wave_size))
 }

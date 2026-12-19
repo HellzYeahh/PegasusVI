@@ -5,6 +5,7 @@ pub mod mip_catalog;
 pub mod prompts;
 pub mod rage_hooks;
 pub mod sgd5;
+pub mod timecycle;
 pub mod title_settings;
 pub mod worker_scaling;
 

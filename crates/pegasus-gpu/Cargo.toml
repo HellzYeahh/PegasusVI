@@ -12,6 +12,7 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 pegasus-core.workspace = true
+pegasus-framegraph.workspace = true
 pegasus-tracy.workspace = true
 anyhow.workspace = true
 pegasus-formats.workspace = true

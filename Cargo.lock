@@ -322,6 +322,14 @@ name = "pegasus-formats"
 version = "0.1.0"
 
 [[package]]
+name = "pegasus-framegraph"
+version = "0.1.0"
+dependencies = [
+ "pegasus-core",
+ "tracing",
+]
+
+[[package]]
 name = "pegasus-game"
 version = "0.1.0"
 dependencies = [
@@ -344,6 +352,7 @@ dependencies = [
  "cc",
  "pegasus-core",
  "pegasus-formats",
+ "pegasus-framegraph",
  "pegasus-pipeline",
  "pegasus-shader",
  "pegasus-tracy",

@@ -155,3 +155,172 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
         _ => false,
     }
 }
+
+/// Returns true when host DXGI format `fmt` is an integer (`UINT`/`SINT`) or
+/// integer-stencil format incompatible with `<4 x float>` promoted texture views.
+fn is_integer_texture_format(fmt: u32) -> bool {
+    const INTEGER: [u32; 23] = [
+        3, 4, 7, 8, 12, 14, 17, 18, 22, 25, 30, 32, 36, 38, 42, 43, 47, 50, 52, 57, 59, 62, 64,
+    ];
+    INTEGER.contains(&fmt)
+}
+
+/// Maps a D3D12 SRV/UAV texture dimension value to the DXIL non-MSAA texture
+/// shape (`1, 2, 4, 5, 6, 7`), returning `None` for buffers, MSAA, CubeArray,
+/// RTAS, or unsupported dimensions.
+fn d3d_dim_to_dxil_shape(dim: u32, is_uav: bool) -> Option<u32> {
+    match (dim, is_uav) {
+        (2, _) => Some(1),     // TEXTURE1D
+        (3, _) => Some(6),     // TEXTURE1DARRAY
+        (4, _) => Some(2),     // TEXTURE2D
+        (5, _) => Some(7),     // TEXTURE2DARRAY
+        (8, _) => Some(4),     // TEXTURE3D
+        (9, false) => Some(5), // TEXTURECUBE (SRV only)
+        _ => None,
+    }
+}
+
+/// Classification result for a promoted `space2` texture view slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromotedTextureCheck {
+    /// Concrete non-MSAA, non-integer texture view matching `(is_uav, dxil_shape)`.
+    Compatible,
+    /// Explicit null or released resource object -> substitute a typed D3D12 null descriptor.
+    Null,
+    /// Incompatible resource class, MSAA, UAV flag mismatch, shape mismatch, or integer format.
+    Incompatible,
+}
+
+/// Validates that `view` is a concrete, non-MSAA, non-integer texture view
+/// matching a promoted `space2` binding's `(is_uav, dxil_shape)` contract,
+/// doing a single `host_resource` lookup for object-backed views.
+pub(crate) fn classify_promoted_texture(
+    view: &View,
+    is_uav: bool,
+    dxil_shape: u32,
+) -> PromotedTextureCheck {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    if view.views_buffer() || crate::descriptor::structure_address(view).is_some() {
+        return PromotedTextureCheck::Incompatible;
+    }
+    let check_object = |object: usize,
+                        explicit_words: Option<&[u32; 10]>|
+     -> PromotedTextureCheck {
+        if object == 0 {
+            return PromotedTextureCheck::Null;
+        }
+        if object_is_buffer(object) {
+            return PromotedTextureCheck::Incompatible;
+        }
+        let Some(res) = crate::resource::host_resource(object as crate::object::This) else {
+            return PromotedTextureCheck::Null;
+        };
+        // SAFETY: live D3D12 host resource.
+        let desc = unsafe { res.GetDesc() };
+        if desc.SampleDesc.Count > 1 {
+            return PromotedTextureCheck::Incompatible;
+        }
+        if is_uav
+            && ((desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0
+                || (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0)
+        {
+            return PromotedTextureCheck::Incompatible;
+        }
+        if let Some(words) = explicit_words {
+            if d3d_dim_to_dxil_shape(words[1], is_uav) != Some(dxil_shape) {
+                return PromotedTextureCheck::Incompatible;
+            }
+            let fmt = if words[0] == 0 {
+                desc.Format.0 as u32
+            } else {
+                crate::resource::pc_format(words[0])
+            };
+            if is_integer_texture_format(fmt) {
+                PromotedTextureCheck::Incompatible
+            } else {
+                PromotedTextureCheck::Compatible
+            }
+        } else {
+            let inferred_shape = match desc.Dimension {
+                D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                    if desc.DepthOrArraySize > 1 {
+                        6
+                    } else {
+                        1
+                    }
+                }
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                    if desc.DepthOrArraySize > 1 {
+                        7
+                    } else {
+                        2
+                    }
+                }
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D => 4,
+                _ => return PromotedTextureCheck::Incompatible,
+            };
+            if inferred_shape == dxil_shape && !is_integer_texture_format(desc.Format.0 as u32) {
+                PromotedTextureCheck::Compatible
+            } else {
+                PromotedTextureCheck::Incompatible
+            }
+        }
+    };
+    match (view, is_uav) {
+        (View::Shader(object, words), false) => check_object(*object, words.as_ref()),
+        (View::Unordered(object, _, words), true) => check_object(*object, words.as_ref()),
+        (View::Placed(false, resource, words), false) => {
+            if resource[0] == BUFFER {
+                return PromotedTextureCheck::Incompatible;
+            }
+            let Some(rdesc) = crate::resource::placed_host_desc(resource) else {
+                return PromotedTextureCheck::Incompatible;
+            };
+            if rdesc.SampleDesc.Count > 1 {
+                return PromotedTextureCheck::Incompatible;
+            }
+            if d3d_dim_to_dxil_shape(words[1], false) != Some(dxil_shape) {
+                return PromotedTextureCheck::Incompatible;
+            }
+            let fmt = if words[0] == 0 {
+                rdesc.Format.0 as u32
+            } else {
+                crate::resource::pc_format(words[0])
+            };
+            if is_integer_texture_format(fmt) {
+                PromotedTextureCheck::Incompatible
+            } else {
+                PromotedTextureCheck::Compatible
+            }
+        }
+        (View::Placed(true, resource, words), true) => {
+            if resource[0] == BUFFER {
+                return PromotedTextureCheck::Incompatible;
+            }
+            let Some(rdesc) = crate::resource::placed_host_desc(resource) else {
+                return PromotedTextureCheck::Incompatible;
+            };
+            if rdesc.SampleDesc.Count > 1
+                || (rdesc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0
+                || (rdesc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+            {
+                return PromotedTextureCheck::Incompatible;
+            }
+            if d3d_dim_to_dxil_shape(words[1], true) != Some(dxil_shape) {
+                return PromotedTextureCheck::Incompatible;
+            }
+            let fmt = if words[0] == 0 {
+                rdesc.Format.0 as u32
+            } else {
+                crate::resource::pc_format(words[0])
+            };
+            if is_integer_texture_format(fmt) {
+                PromotedTextureCheck::Incompatible
+            } else {
+                PromotedTextureCheck::Compatible
+            }
+        }
+        _ => PromotedTextureCheck::Incompatible,
+    }
+}

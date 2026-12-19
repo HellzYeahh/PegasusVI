@@ -907,7 +907,7 @@ impl CacheLookup<'_> {
         }
         let reserved = rt
             .pending_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 let next = cur.checked_add(len)?;
                 (next <= MAX_PENDING_BYTES).then_some(next)
             });

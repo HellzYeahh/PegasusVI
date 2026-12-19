@@ -402,7 +402,10 @@ pub(crate) fn record_nis_sharpen(
     output_ptr: *mut c_void,
     is_hdr: bool,
 ) {
-    LAST_DLSS_FRAME.store(crate::frame::frame_index().max(1), Ordering::Relaxed);
+    let active_xess = crate::dlss::active_backend() == crate::dlss::XESS;
+    if !active_xess {
+        LAST_DLSS_FRAME.store(crate::frame::frame_index().max(1), Ordering::Relaxed);
+    }
     LAST_WAS_HDR.store(is_hdr, Ordering::Relaxed);
 
     let amt = amount();
@@ -482,9 +485,16 @@ pub(crate) fn record_nis_sharpen(
         bar::ACCESS_COPY_DEST,
     );
 
-    crate::cardzones::own(cmd_list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(
+        cmd_list,
+        if active_xess {
+            "layer: NIS sharpening of XeSS output"
+        } else {
+            "layer: NIS sharpening of DLSS's picture"
+        },
+    );
     #[cfg(feature = "diagnostics")]
-    cmd_list.note_op(|| String::from("pegasus NIS sharpen pass on DLSS output"));
+    cmd_list.note_op(|| String::from("pegasus NIS sharpen pass on upscaled output"));
 
     let raw_list = cmd_list.d3d_list();
     // SAFETY: open command list, live output/scratch textures, static NIS heap/PSO/root signature.
@@ -539,6 +549,7 @@ pub fn status_text() -> String {
         }
         crate::dlss::DLSS => pegasus_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => pegasus_core::i18n::text("status.sharpen_fsr").to_owned(),
+        crate::dlss::XESS => pegasus_core::i18n::text("status.sharpen_xess").to_owned(),
         _ => pegasus_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
 }

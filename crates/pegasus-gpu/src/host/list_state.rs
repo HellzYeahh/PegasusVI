@@ -71,6 +71,13 @@ pub(crate) struct HostList {
     /// (`QueueReach`). Holding the copies keeps every named texture alive until
     /// the reset, even when the title releases the resource first.
     pub(super) named: Mutex<FastMap<usize, TextureUse>>,
+    /// Host `ID3D12Resource`s kept alive strictly for scoped `D3D12_BUFFER_BARRIER`
+    /// records until the list resets, without polluting `Deferred::objects` (so
+    /// pure-barrier lists remain foldable under Coalesce 1.0/2.0).
+    pub(super) barrier_buffers: Mutex<FastMap<usize, ID3D12Resource>>,
+    /// Direct-mapped lock-free cache of raw resource pointers already inserted
+    /// into [`HostList::barrier_buffers`] since the last reset (0 = empty).
+    pub(super) barrier_held_lately: [AtomicUsize; HELD_LATELY],
     /// In recorded order, the layouts the title's barriers in the list
     /// leave textures in: host copy, subresource range, host layout; given
     /// to the textures at the submission (`HostList::layouts_submitted`).
@@ -187,6 +194,9 @@ pub(crate) struct HostList {
     /// Lock-free indicator that `TitleList::draw` currently holds an un-flushed
     /// coalesced `ExecuteIndirect` batch on this host list (`PEGASUS_OPT_INDIRECT_COALESCE`).
     pub(crate) has_pending_indirect: AtomicBool,
+    /// Lock-free indicator that `crate::rt::superbatch` holds un-flushed bottom-level RT
+    /// BLAS builds queued for this title command list (`PEGASUS_FG_RT_SUPERBATCH`).
+    pub(crate) has_pending_blas: AtomicBool,
     /// Monotonic counter bumped whenever a non-draw command (`host_list` / barrier / copy /
     /// clear / query / RT hook) executes on this list, invalidating speculative `LastIndirectMeta`.
     pub(crate) indirect_fence_epoch: AtomicU64,

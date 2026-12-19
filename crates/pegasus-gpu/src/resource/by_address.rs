@@ -4,8 +4,9 @@
 //! texture leaves every table, under the table's lock, before it is freed:
 //! whoever looks at a texture through a table does so under that lock.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use super::*;
 
@@ -16,6 +17,14 @@ type Keys = BTreeSet<usize>;
 /// texture by its key after the fact ([`host_copy_stated`]) and the memory
 /// line.
 static TEXTURES: Mutex<Keys> = Mutex::new(BTreeSet::new());
+
+/// Fast-reject count of live title buffer `Resource` objects in [`BUFFERS`].
+static BUFFER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Every live title buffer `Resource` object, keyed by object pointer (`usize`),
+/// storing `(guest_va, total_bytes)`. Allows barrier resolution to look up a
+/// buffer's address span without dereferencing arbitrary title pointers.
+static BUFFERS: RwLock<Option<HashMap<usize, (u64, u64)>>> = RwLock::new(None);
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
@@ -52,6 +61,39 @@ pub(super) fn enter_texture(r: &Resource) {
         locked(&TARGETS_AT).insert(start, r.key());
         answer_changed(start);
     }
+}
+
+/// Title buffer `r` was made: record its `(guest_va, bytes)` span for safe
+/// non-dereferencing lookup by barrier translation.
+pub(super) fn enter_buffer(r: &Resource) {
+    let mut guard = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(r.key(), (r.data() as u64, r.desc.width));
+    BUFFER_COUNT.store(map.len(), Ordering::Release);
+    crate::shadow::bump_barrier_epoch();
+}
+
+/// Title buffer `key` is being freed: remove it from [`BUFFERS`].
+pub(super) fn leave_buffer(key: usize) {
+    let mut guard = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        if map.remove(&key).is_some() {
+            BUFFER_COUNT.store(map.len(), Ordering::Release);
+            crate::shadow::bump_barrier_epoch();
+        }
+    }
+}
+
+/// Safe non-dereferencing lookup of a live title buffer's `(guest_va, total_bytes)`
+/// by its opaque COM pointer key (`object: usize`). Returns `None` if `object`
+/// is zero, unknown, a texture, or already released.
+#[inline]
+pub(crate) fn buffer_span_safe(object: usize) -> Option<(u64, u64)> {
+    if object == 0 || BUFFER_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let guard = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.get(&object).copied()
 }
 
 /// The title created texture object `object` at `address` itself.

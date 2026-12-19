@@ -199,6 +199,7 @@ impl Bounds {
     fn publish(&self, lo: u64, hi: u64) {
         self.lo.store(lo, std::sync::atomic::Ordering::Release);
         self.hi.store(hi, std::sync::atomic::Ordering::Release);
+        crate::shadow::bump_barrier_epoch();
     }
 
     /// `[lo, hi)`, once published.
@@ -241,6 +242,18 @@ pub(crate) fn holds(address: u64, bytes: u64) -> bool {
         .is_some_and(|(lo, hi)| address >= lo && address.saturating_add(bytes) <= hi)
 }
 
+/// Whether `[lo, hi)` shares any byte with the fed heap's title address range.
+/// Two atomic loads, no lock.
+#[inline]
+pub(crate) fn overlaps(lo: u64, hi: u64) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    BOUNDS
+        .get()
+        .is_some_and(|(fed_lo, fed_hi)| lo < fed_hi && hi > fed_lo)
+}
+
 /// The fed copy, borrowed for the run, when title memory
 /// `[address, address + bytes)` lies inside the fed heap.
 pub(crate) fn copy_holding(address: u64, bytes: u64) -> Option<&'static Arc<Shadow>> {
@@ -264,6 +277,42 @@ pub(crate) fn card_copy() -> Option<(ID3D12Resource, u64, u64)> {
     let (lo, hi) = BOUNDS.get()?;
     let copy = FED_COPY.get()?;
     Some((copy.buffer.clone(), lo, hi - lo))
+}
+
+/// Lock-free, zero-COM-refcount identity of the fed graphics-heap card buffer:
+/// `(FED_COPY.buffer.as_raw() as u64, title_lo, title_bytes)`.
+#[inline]
+pub(crate) fn fed_buffer_id() -> Option<(u64, u64, u64)> {
+    let (lo, hi) = BOUNDS.get()?;
+    let copy = FED_COPY.get()?;
+    let id = windows::core::Interface::as_raw(&copy.buffer) as u64;
+    (id != 0).then_some((id, lo, hi.saturating_sub(lo)))
+}
+
+/// Result of checking whether a DAG wave barrier `res_id` targets the fed
+/// graphics heap (whose typed-view grid aliases must also be synchronized on
+/// adapters emitting scoped `D3D12_BUFFER_BARRIER`s).
+pub(crate) enum FedWaveExpansion {
+    NotFed,
+    Exact(crate::shadow::ResolvedBuffers),
+    FallbackGlobal,
+}
+
+/// Expands a scoped wave barrier targeting `FED_COPY.buffer` to include every
+/// placed `grid.placed_by_line` typed-view alias resource in `FED_COPY`.
+pub(crate) fn expand_fed_wave_barrier(res_id: u64) -> FedWaveExpansion {
+    let Some(copy) = FED_COPY.get() else {
+        return FedWaveExpansion::NotFed;
+    };
+    if windows::core::Interface::as_raw(&copy.buffer) as u64 != res_id {
+        return FedWaveExpansion::NotFed;
+    }
+    let mut out = crate::shadow::ResolvedBuffers::default();
+    if copy.collect_barrier_resources(&mut out, 4) {
+        FedWaveExpansion::Exact(out)
+    } else {
+        FedWaveExpansion::FallbackGlobal
+    }
 }
 
 /// The layer wrote title memory `[address, address + bytes)` itself, on the

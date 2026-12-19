@@ -9,7 +9,7 @@ use std::sync::{Mutex, Once};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-use super::{TitleList, host_list, with_state};
+use super::{TitleList, host_list_for, with_state_for_draw, with_state_no_blas_flush};
 use crate::draw::{IndexView, VertexView};
 use crate::framewaits;
 use crate::object::This;
@@ -32,23 +32,23 @@ pub(super) extern "system" fn ignored(_: This) {}
 pub(super) extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _span = pegasus_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, draw| draw.set_pipeline(pipeline));
+    with_state_no_blas_flush(this, |_, draw| draw.set_pipeline(pipeline));
 }
 
 pub(super) extern "system" fn topology(this: This, value: u32) {
-    with_state(this, |host, draw| draw.set_topology(host, value));
+    with_state_no_blas_flush(this, |host, draw| draw.set_topology(host, value));
 }
 
 /// Through the draw state, which keeps them for the host list that goes
 /// on after a cut (`State::replay`).
 pub(super) extern "system" fn viewports(this: This, count: u32, first: *const D3D12_VIEWPORT) {
-    with_state(this, |host, draw| {
+    with_state_no_blas_flush(this, |host, draw| {
         draw.set_viewports(host, passed(first, count))
     });
 }
 
 pub(super) extern "system" fn scissors(this: This, count: u32, first: *const RECT) {
-    with_state(this, |host, draw| {
+    with_state_no_blas_flush(this, |host, draw| {
         draw.set_scissors(host, passed(first, count))
     });
 }
@@ -56,29 +56,31 @@ pub(super) extern "system" fn scissors(this: This, count: u32, first: *const REC
 pub(super) extern "system" fn blend_factor(this: This, rgba: *const [f32; 4]) {
     // SAFETY: the title passes four floats or null.
     let rgba = unsafe { rgba.as_ref() };
-    with_state(this, |host, draw| draw.set_blend_factor(host, rgba));
+    with_state_no_blas_flush(this, |host, draw| draw.set_blend_factor(host, rgba));
 }
 
 pub(super) extern "system" fn stencil_ref(this: This, value: u32) {
-    with_state(this, |host, draw| draw.set_stencil_ref(host, value));
+    with_state_no_blas_flush(this, |host, draw| draw.set_stencil_ref(host, value));
 }
 
 pub(super) extern "system" fn depth_bounds(this: This, near: f32, far: f32) {
-    with_state(this, |host, draw| draw.set_depth_bounds(host, near, far));
+    with_state_no_blas_flush(this, |host, draw| draw.set_depth_bounds(host, near, far));
 }
 
 pub(super) extern "system" fn quad_mask(this: This, bits: u64) {
-    with_state(this, |_, draw| draw.set_quad_mask(bits));
+    with_state_no_blas_flush(this, |_, draw| draw.set_quad_mask(bits));
 }
 
 pub(super) extern "system" fn heaps(this: This, count: u32, first: *const This) {
-    with_state(this, |_, draw| draw.set_heaps(passed(first, count)));
+    with_state_no_blas_flush(this, |host, draw| {
+        draw.set_heaps_on(host, passed(first, count))
+    });
 }
 
 /// A descriptor table: compute or graphics.
 fn table(this: This, compute: bool, slot: u32, handle: u64) {
     let _span = pegasus_tracy::zone_fine!("list: table");
-    with_state(this, |_, draw| draw.set_table(compute, slot, handle));
+    with_state_no_blas_flush(this, |_, draw| draw.set_table(compute, slot, handle));
 }
 
 pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
@@ -90,17 +92,17 @@ pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64)
 }
 
 pub(super) extern "system" fn compute_constant(this: This, slot: u32, word: u32, at: u32) {
-    with_state(this, |_, draw| draw.set_constants(true, slot, &[word], at));
+    with_state_no_blas_flush(this, |_, draw| draw.set_constants(true, slot, &[word], at));
 }
 
 pub(super) extern "system" fn graphics_constant(this: This, slot: u32, word: u32, at: u32) {
-    with_state(this, |_, draw| draw.set_constants(false, slot, &[word], at));
+    with_state_no_blas_flush(this, |_, draw| draw.set_constants(false, slot, &[word], at));
 }
 
 /// Several root constants: compute or graphics.
 fn constants(this: This, compute: bool, slot: u32, words: &[u32], at: u32) {
     let _span = pegasus_tracy::zone_fine!("list: constants");
-    with_state(this, |_, draw| draw.set_constants(compute, slot, words, at));
+    with_state_no_blas_flush(this, |_, draw| draw.set_constants(compute, slot, words, at));
 }
 
 pub(super) extern "system" fn compute_constants(
@@ -128,7 +130,7 @@ fn root_cbv(this: This, compute: bool, slot: u32, gpu_address: u64) {
     let _span = pegasus_tracy::zone_fine!("list: root view");
     #[cfg(feature = "diagnostics")]
     crate::writers::view(compute, slot, gpu_address, false);
-    with_state(this, |_, draw| draw.set_view(compute, slot, gpu_address, 0));
+    with_state_no_blas_flush(this, |_, draw| draw.set_view(compute, slot, gpu_address, 0));
 }
 
 pub(super) extern "system" fn compute_cbv(this: This, slot: u32, gpu_address: u64) {
@@ -155,7 +157,7 @@ fn root_view(this: This, compute: bool, uav: bool, slot: u32, gpu_address: u64) 
         crate::writers::view(compute, slot, gpu_address, unsized_bind);
     }
     let len = stored.unwrap_or(0);
-    with_state(this, |_, draw| {
+    with_state_no_blas_flush(this, |_, draw| {
         draw.set_view(compute, slot, gpu_address, len)
     });
 }
@@ -180,7 +182,7 @@ pub(super) extern "system" fn index_buffer(this: This, desc: *const IndexView) {
     let _span = pegasus_tracy::zone_fine!("list: index buffer");
     // SAFETY: the title passes a view or null.
     let desc = unsafe { desc.as_ref() };
-    with_state(this, |_, draw| draw.set_index_buffer(desc));
+    with_state_no_blas_flush(this, |host, draw| draw.set_index_buffer_on(host, desc));
 }
 
 pub(super) extern "system" fn vertex_buffers(
@@ -190,9 +192,9 @@ pub(super) extern "system" fn vertex_buffers(
     first: *const VertexView,
 ) {
     let _span = pegasus_tracy::zone_fine!("list: vertex buffers");
-    with_state(this, |_, draw| match first.is_null() {
-        true => draw.clear_vertex_buffers(start, count),
-        false => draw.set_vertex_buffers(start, passed(first, count)),
+    with_state_no_blas_flush(this, |host, draw| match first.is_null() {
+        true => draw.clear_vertex_buffers_on(host, start, count),
+        false => draw.set_vertex_buffers_on(host, start, passed(first, count)),
     });
 }
 
@@ -237,7 +239,7 @@ pub(super) extern "system" fn targets(
     };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-    with_state(this, |host, draw| draw.set_targets(host, chosen, depth));
+    with_state_no_blas_flush(this, |host, draw| draw.set_targets(host, chosen, depth));
 }
 
 pub(super) extern "system" fn draw(
@@ -249,7 +251,7 @@ pub(super) extern "system" fn draw(
 ) {
     let _span = pegasus_tracy::zone_fine!("list: draw");
     note_draw();
-    with_state(this, |host, draw| {
+    with_state_for_draw(this, |host, draw| {
         draw.draw(host, vertices, instances, first_vertex, first_instance)
     });
 }
@@ -264,7 +266,7 @@ pub(super) extern "system" fn draw_indexed(
 ) {
     let _span = pegasus_tracy::zone_fine!("list: draw");
     note_draw();
-    with_state(this, |host, draw| {
+    with_state_for_draw(this, |host, draw| {
         draw.draw_indexed(
             host,
             indices,
@@ -284,7 +286,7 @@ pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
 /// A dispatch of `groups`; with `threads` they count threads, not groups.
 fn run_groups(this: This, [x, y, z]: [u32; 3], threads: bool) {
     note_dispatch();
-    with_state(this, |host, draw| draw.dispatch(host, x, y, z, threads));
+    with_state_for_draw(this, |host, draw| draw.dispatch(host, x, y, z, threads));
 }
 
 /// `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` among `DispatchX`'s
@@ -322,7 +324,7 @@ pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) 
             )
         });
     }
-    with_state(this, |host, draw| draw.dispatch_mesh(host, x));
+    with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, x));
 }
 
 /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -339,7 +341,7 @@ pub(super) extern "system" fn dispatch_mesh_x(
     let _span = pegasus_tracy::zone_fine!("list: mesh dispatch");
     note_draw();
     if indirect_args == 0 {
-        with_state(this, |host, draw| draw.dispatch_mesh(host, x));
+        with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, x));
         return;
     }
     static TOLD: Once = Once::new();
@@ -386,7 +388,7 @@ pub(super) extern "system" fn execute_indirect(
                 SINGLE_PASS_DISPATCH => DISPATCH,
                 other => other,
             };
-            with_state(this, |host, draw| {
+            with_state_for_draw(this, |host, draw| {
                 executed =
                     draw.execute_indirect(host, (argument, stride, max_count), args_at, count_at);
                 if argument != DISPATCH {
@@ -463,7 +465,7 @@ pub(super) extern "system" fn sync_wait(
         let list = unsafe { TitleList::at(this) };
         list.submitted.syncs.fetch_add(1, Relaxed);
     }
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list_for(this, crate::rt::SuperBatchFlushReason::Barrier) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(
             host,
@@ -512,7 +514,7 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u32, alignment: 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(block);
-    with_state(this, |_, draw| draw.upload_block(start as u64, size));
+    with_state_no_blas_flush(this, |_, draw| draw.upload_block(start as u64, size));
     start
 }
 

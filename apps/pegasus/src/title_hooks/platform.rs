@@ -91,38 +91,74 @@ pub fn audio_mix_unlock(build_hash: &str, img: TitleImage) {
 
 // === Custom Resolution UI Memory Pool Sizing ===
 
-/// Computes the 2 MiB-aligned UI memory pool size covering two legacy 4K
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128/tile)
-/// render targets so the title's `+0x247AF2D` slack assert holds.
-pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let tiled_surface_bytes = |sw: u32, sh: u32| -> u64 {
-        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
+/// Two 64 KiB-tiled RGBA8 surfaces per pair. The extra 4K pair at +5EB25B1
+/// exists only with separate UI enabled (settings +638). +247AF25 requires
+/// less than 2 MiB slack, so round once after summing the live pairs.
+fn ui_pool_bytes_for(w: u32, h: u32) -> Option<u32> {
+    let tiles = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128));
+    let extra = if pegasus_game::settings::is_extended_output_size(w, h) {
+        0
+    } else if w > 0 && u64::from(w) * 9 == u64::from(h) * 16 {
+        tiles(3840, 2160)
+    } else {
+        return None;
     };
-    let required = tiled_surface_bytes(3840, 2160) * 2 + tiled_surface_bytes(w, h) * 2;
-    required.next_multiple_of(2 << 20) as u32
+    let required = (tiles(w, h) + extra).checked_mul(2 * 65_536)?;
+    u32::try_from(required.checked_next_multiple_of(2 << 20)?).ok()
+}
+
+/// +1E0FB75 populates the startup descriptor from settings +654/+658.
+/// +5C46EB0 can select a different size from the five 16:9 modes built by
+/// +5A38910. Keep the selected refresh numerator/denominator (upper 64 bits)
+/// while retaining the requested pixels for aspect, window and UI allocation.
+fn preserve_startup_extent(img: TitleImage) -> anyhow::Result<()> {
+    const ENTRY: &[u8] = &[
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58,
+    ];
+    const POOL_ENTRY: &[u8] = &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB0, 0, 0, 0,
+    ];
+    const MODE: &[u8] = &[0xC5, 0xF8, 0x11, 0x86, 0x14, 0x01, 0, 0]; // vmovups [rsi+114h], xmm0
+    const RATE: &[u8] = &[0xC5, 0xF8, 0x17, 0x86, 0x1C, 0x01, 0, 0]; // vmovhps [rsi+11Ch], xmm0
+    // SAFETY: Caller checked the retail image hash. The title has not started.
+    unsafe {
+        anyhow::ensure!(
+            img.code_slice(0x01E0_FB30, ENTRY.len()) == ENTRY
+                && img.code_slice(0x01E0_FD2C, 4) == [0xC5, 0xF8, 0x10, 0x00],
+            "unexpected startup display descriptor builder"
+        );
+        anyhow::ensure!(
+            img.code_slice(0x0247_AD10, POOL_ENTRY.len()) == POOL_ENTRY,
+            "unexpected UI pool initializer"
+        );
+        img.install_patch(0x01E0_FD30, MODE, RATE)
+    }
 }
 
 /// Patches the Series X (`+0x247AD4A`) or Series S (`+0x247AD45`) UI pool size
-/// immediate in the retail build when running at a non-stock output resolution.
+/// immediate and preserves native startup dimensions for extended outputs.
 pub fn ui_pool_for_resolution(
     build_hash: &str,
     img: TitleImage,
     series_s: bool,
     (w, h): (u32, u32),
-) {
+) -> anyhow::Result<()> {
     const RETAIL_BUILD_HASH: &str =
         "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const RVA_SERIES_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000
     const RVA_SERIES_S: usize = 0x0247_AD45; // mov eax, 0x05200000
 
+    let extended = pegasus_game::settings::is_extended_output_size(w, h);
     if build_hash != RETAIL_BUILD_HASH {
-        return;
+        anyhow::ensure!(!extended, "unsupported title build for {w}x{h} output");
+        return Ok(());
     }
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
+        return Ok(());
     }
 
-    let pool_bytes = ui_pool_bytes_for(w, h);
+    let pool_bytes = ui_pool_bytes_for(w, h)
+        .ok_or_else(|| anyhow::anyhow!("unsupported UI pool size for {w}x{h} output"))?;
     let le = pool_bytes.to_le_bytes();
     let (rva, stock_op, patched_op) = if series_s {
         (
@@ -137,6 +173,9 @@ pub fn ui_pool_for_resolution(
             [0xB9, le[0], le[1], le[2], le[3]],
         )
     };
+    if extended {
+        preserve_startup_extent(img)?;
+    }
     // SAFETY: Verified retail build hash and exact 5-byte `mov` instruction.
     let res = unsafe { img.install_patch(rva, &stock_op, &patched_op) };
     match res {
@@ -152,10 +191,12 @@ pub fn ui_pool_for_resolution(
                 pool_bytes >> 20
             );
         }
+        Err(err) if extended => return Err(err.context("native output UI pool patch failed")),
         Err(err) => {
             tracing::warn!("title_hooks: UI pool patch failed at title+{rva:#x}: {err}");
         }
     }
+    Ok(())
 }
 
 // === Settings Manager & Uncapped Frame-Timer Guard ===
@@ -206,10 +247,14 @@ extern "system" fn hook_settings_target_fps() -> f32 {
 }
 
 /// Detours the title's settings apply/update hooks and uncapped target-FPS guard.
-pub fn settings(build_hash: &str, img: TitleImage) {
+pub fn settings(build_hash: &str, img: TitleImage) -> anyhow::Result<()> {
+    // A native single-pair pool requires the matching startup settings write.
+    let required = pegasus_hle::settings::requested_resolution()
+        .is_some_and(|(w, h)| pegasus_game::settings::is_extended_output_size(w, h));
     let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.settings.as_ref()) else {
+        anyhow::ensure!(!required, "native output requires the settings apply hook");
         tracing::warn!("title_hooks: no settings manager hooks for this build");
-        return;
+        return Ok(());
     };
     let apply_fn = &cfg.apply;
     // SAFETY: Exact build hash mapped in `img`; no title threads running yet.
@@ -220,11 +265,14 @@ pub fn settings(build_hash: &str, img: TitleImage) {
             &SETTINGS_APPLY_ORIG,
         )
     } {
+        if required {
+            anyhow::bail!("native output settings apply detour failed: {err}");
+        }
         tracing::warn!(
             "title_hooks: frame_settings_mgr_apply detour failed at title+{:#x}: {err}",
             apply_fn.rva
         );
-        return;
+        return Ok(());
     }
     tracing::debug!(
         "title_hooks: detoured frame_settings_mgr_apply at title+{:#x}",
@@ -326,6 +374,7 @@ pub fn settings(build_hash: &str, img: TitleImage) {
         None
     };
     pegasus_hle::settings::set_sharpen_mirror(sharpen_mirror_addr);
+    Ok(())
 }
 
 // === Pass 4 Zen 4 AVX-512 Sphere Culling Accelerator ===
@@ -499,11 +548,32 @@ mod tests {
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000);
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000);
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000);
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000);
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000);
+        assert_eq!(ui_pool_bytes_for(1920, 1080), Some(0x0520_0000));
+        assert_eq!(ui_pool_bytes_for(2560, 1440), Some(0x05E0_0000));
+        assert_eq!(ui_pool_bytes_for(3840, 2160), Some(0x0800_0000));
+        assert_eq!(ui_pool_bytes_for(1664, 936), Some(0x04E0_0000));
+        assert_eq!(ui_pool_bytes_for(1280, 720), Some(0x0480_0000));
+    }
+
+    #[test]
+    fn native_ui_pool_has_one_tiled_pair_with_less_than_two_mib_slack() {
+        for (w, h, mib) in [
+            (1920, 1200, 20),
+            (2560, 1600, 34),
+            (3840, 2400, 72),
+            (2560, 1080, 24),
+            (3440, 1440, 42),
+            (3840, 1600, 50),
+            (5120, 1440, 60),
+        ] {
+            let bytes = ui_pool_bytes_for(w, h).unwrap();
+            let used = w.next_multiple_of(128) * h.next_multiple_of(128) * 4 * 2;
+            assert_eq!(bytes, mib << 20);
+            assert!((used..used + (2 << 20)).contains(&bytes));
+        }
+        assert_eq!(ui_pool_bytes_for(0, 0), None);
+        assert_eq!(ui_pool_bytes_for(3200, 2000), None);
+        assert_eq!(ui_pool_bytes_for(65536, 36864), None);
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

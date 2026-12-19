@@ -718,6 +718,47 @@ pub(super) const WINDOW: u64 = 0x40_0000;
 /// The windows alive, by (start, length).
 pub(super) static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// Monotonic change stamp bumped on every insert/eviction in [`LOOSE`].
+static LOOSE_STAMP: AtomicU64 = AtomicU64::new(0);
+
+/// Current number of live windows in [`LOOSE`] (enables lock-free fast-reject when 0).
+static LOOSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Largest window length ever inserted into [`LOOSE`] (`0` when empty since start).
+static LOOSE_MAX_LEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn loose_stamp() -> u64 {
+    LOOSE_STAMP.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn bump_loose_stamp() {
+    LOOSE_STAMP.fetch_add(1, Ordering::Release);
+    super::table::bump_barrier_epoch();
+}
+
+#[inline]
+pub(super) fn set_loose_count(count: usize) {
+    LOOSE_COUNT.store(count, Ordering::Release);
+}
+
+/// Exact overlap check against all live windows in [`LOOSE`] for `[start, end)`.
+/// Lock-free fast-reject when zero loose windows are alive.
+pub(super) fn any_loose_overlap(start: u64, end: u64) -> bool {
+    if start >= end || LOOSE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let max_len = LOOSE_MAX_LEN.load(Ordering::Acquire);
+    if max_len == 0 {
+        return false;
+    }
+    let lowest = start.saturating_sub(max_len);
+    loose_guard()
+        .range((lowest, 0)..(end, 0))
+        .any(|((at, len), _)| at.saturating_add(*len) > start)
+}
+
 fn loose_guard() -> std::sync::MutexGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
     LOOSE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -768,6 +809,9 @@ fn loose(from: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let made_window = Arc::new(new_window(from, end, key)?);
     note_ask(&made_window);
     alive.insert(key, Arc::clone(&made_window));
+    LOOSE_MAX_LEN.fetch_max(key.1, Ordering::Release);
+    set_loose_count(alive.len());
+    bump_loose_stamp();
     crate::descriptor::stage::changed(key.0, key.0 + key.1);
     Some(made_window)
 }

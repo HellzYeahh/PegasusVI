@@ -23,6 +23,8 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where Compiler 3.0 promoted Tier-1 CBVs and Tier-2 compact texture views are bound.
+pub const PROMOTED_SPACE: u32 = super::promote::PROMOTED_SPACE;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -178,6 +180,8 @@ pub(crate) mod flags {
     pub const EARLY_DEPTH: u64 = 0x0008;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    pub const USE_64_UAVS: u64 = 1 << 15;
+    pub const UAVS_AT_EVERY_STAGE: u64 = 1 << 16;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     /// Native 16-bit types (`half` / `i16`): sets both `LowPrecisionPresent` (bit 5) and `UseNativeLowPrecision` (bit 23).
@@ -278,6 +282,14 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Promoted Tier-1 CBVs in [`PROMOTED_SPACE`]: `(register, size_bytes, handle)`.
+    pub promoted_cbvs: Vec<(u32, u32, V)>,
+    /// Promoted graphics Direct Iron raw-buffer CBV SRVs in [`PROMOTED_SPACE`]: `(register, handle)`.
+    pub promoted_raw_srvs: Vec<(u32, V)>,
+    /// Promoted Tier-2 texture SRVs in [`PROMOTED_SPACE`]: `(register, dxil_shape, comp_ty, handle)`.
+    pub promoted_srvs: Vec<(u32, u32, u32, V)>,
+    /// Promoted Tier-2 texture UAVs in [`PROMOTED_SPACE`]: `(register, dxil_shape, comp_ty, handle)`.
+    pub promoted_uavs: Vec<(u32, u32, u32, V)>,
     pub flags: u64,
     /// When set, every UAV heap handle emitted gets the ROV annotation bit.
     pub(crate) ordered_views: bool,
@@ -341,6 +353,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.opt_vgpr_diet_off = !super::vgpr_diet();
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -381,6 +394,10 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_raw_srvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_uavs: Vec::new(),
             flags: 0,
             ordered_views: false, // enabled per shader via by_hash
             threads: None,
@@ -619,6 +636,101 @@ impl Shader {
         h
     }
 
+    /// Promoted Tier-1 CBV handle (`b<reg>`, [`PROMOTED_SPACE`]) in the entry block.
+    pub fn promoted_cbv_handle(&mut self, reg: u32, size_bytes: u32) -> V {
+        if let Some(&(_, _, h)) = self.promoted_cbvs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(PROMOTED_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let sz = size_bytes.clamp(16, 65536).next_multiple_of(16);
+        let h = self.annotate(block, h, 13, sz);
+        self.promoted_cbvs.push((reg, sz, h));
+        h
+    }
+
+    /// Promoted graphics Direct Iron raw-buffer CBV SRV handle (`t<reg>`, [`PROMOTED_SPACE`])
+    /// in the entry block (`ByteAddressBuffer`, shape `11`, `PSVResType = 4`).
+    pub fn promoted_raw_cbv_srv_handle(&mut self, reg: u32) -> V {
+        if let Some(&(_, h)) = self.promoted_raw_srvs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(PROMOTED_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.promoted_raw_srvs.push((reg, h));
+        h
+    }
+
+    /// Promoted Tier-2 texture SRV handle (`t<reg>`, [`PROMOTED_SPACE`]) in the entry block.
+    pub fn promoted_srv_handle(&mut self, reg: u32, dxil_shape: u32, comp_ty: u32) -> V {
+        if let Some(&(_, _, _, h)) = self.promoted_srvs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(PROMOTED_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, dxil_shape, comp_ty);
+        self.promoted_srvs.push((reg, dxil_shape, comp_ty, h));
+        h
+    }
+
+    /// Promoted Tier-2 texture UAV handle (`u<reg>`, [`PROMOTED_SPACE`]) in the entry block.
+    pub fn promoted_uav_handle(&mut self, reg: u32, dxil_shape: u32, comp_ty: u32) -> V {
+        if let Some(&(_, _, _, h)) = self.promoted_uavs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(PROMOTED_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, dxil_shape | 0x1000, comp_ty);
+        self.promoted_uavs.push((reg, dxil_shape, comp_ty, h));
+        h
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -821,7 +933,14 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_root_srvs().0
+    }
+
+    /// The finished DXIL container together with the exact post-optimization
+    /// live `root_srvs` slot list (pruning dead `SLOT_SHIFTS`/`SLOT_TABLES`/
+    /// `SLOT_STRIDES` entries eliminated during bitcode optimization).
+    pub fn finish_with_root_srvs(mut self) -> (Vec<u8>, Vec<u8>) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -845,6 +964,33 @@ impl Shader {
                 }
             }
         }
+        // Per-shader `t253` (`SLOT_SHIFTS`), `t252` (`SLOT_TABLES`), and `t255`
+        // (`SLOT_STRIDES`) elision: only declare host-synthesized root SRVs that
+        // still have at least one live `createHandleFromBinding` in reached blocks.
+        if self
+            .root_srvs
+            .iter()
+            .any(|&(slot, _)| slot == SLOT_SHIFTS || slot == SLOT_TABLES || slot == SLOT_STRIDES)
+        {
+            let live_srvs = self.m.live_root_srv_slots();
+            self.root_srvs.retain(|&(slot, _)| {
+                if slot == SLOT_SHIFTS || slot == SLOT_TABLES || slot == SLOT_STRIDES {
+                    live_srvs[usize::from(slot)]
+                } else {
+                    true
+                }
+            });
+            // Keep `RAW_BUFFERS` flag strictly aligned with remaining raw/structured usage
+            // (`dxil.dll` rejects `Flags declared=16, actual=0` if the last raw SRV was pruned).
+            if self.root_srvs.is_empty()
+                && self.root_uavs.is_empty()
+                && self.promoted_raw_srvs.is_empty()
+                && !self.m.usage().raw_buffers
+            {
+                self.flags &= !flags::RAW_BUFFERS;
+            }
+        }
+        let final_root_srvs: Vec<u8> = self.root_srvs.iter().map(|r| r.0).collect();
         #[cfg(test)]
         LAST_OP_STATS.with(|cell| {
             if let Some(entry) = cell.borrow_mut().as_mut() {
@@ -862,6 +1008,10 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.promoted_cbvs.is_empty()
+            || !self.promoted_raw_srvs.is_empty()
+            || !self.promoted_srvs.is_empty()
+            || !self.promoted_uavs.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -889,109 +1039,257 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
-            let blob = self.m.array(16384, self.t.i32);
-            let ty = self.m.named_struct("RootCbv", vec![blob]);
-            let p = self.m.ptr(ty);
-            let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
-                let ops = vec![
-                    Some(i32c(&mut self, cbv_list.len() as u32)),
-                    Some(self.m.md_value(u)),
-                    Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                    Some(i32c(&mut self, u32::from(slot))),
-                    Some(i32c(&mut self, 1)),
-                    Some(i32c(&mut self, 65536)),
-                    None,
-                ];
-                cbv_list.push(Some(self.m.md_node(ops)));
-                bindings.push(Binding {
-                    kind: 2,
-                    space: ROOT_CBV_SPACE,
-                    register: u32::from(slot),
-                    dxil_kind: 13,
-                });
-            }
-            if !cbv_list.is_empty() {
-                cbvs = Some(self.m.md_node(cbv_list));
-            }
-            let mut srvs = None;
-            if !self.root_srvs.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+            if !self.root_cbvs.is_empty() || !self.promoted_cbvs.is_empty() {
+                let blob = self.m.array(16384, self.t.i32);
+                let ty = self.m.named_struct("RootCbv", vec![blob]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
-                let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    // Emit RTAS shape (16) + element-type i32 tag for ray-query TLAS slots.
-                    let (srv_var, srv_shape, srv_props) = if super::sites::is_rtas_slot(slot) {
-                        let rtas_struct = self.m.named_struct(
-                            "struct.RaytracingAccelerationStructure",
-                            vec![self.t.i32],
-                        );
-                        let rtas_ptr = self.m.ptr(rtas_struct);
-                        let tag_key = i32c(&mut self, 0);
-                        let tag_val = i32c(&mut self, 4);
-                        let elem_tag = self.m.md_node(vec![Some(tag_key), Some(tag_val)]);
-                        (self.m.undef(rtas_ptr), 16u32, Some(elem_tag))
-                    } else {
-                        (u, 11u32, None)
-                    };
+                for (slot, _) in self.root_cbvs.clone() {
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(srv_var)),
-                        Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
-                        Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, srv_shape)),
-                        Some(i32c(&mut self, 0)),
-                        srv_props,
-                    ];
-                    list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding {
-                        kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
-                        dxil_kind: srv_shape,
-                    });
-                }
-                srvs = Some(self.m.md_node(list));
-            }
-            let mut uavs = None;
-            if !self.root_uavs.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
-                let no = self.m.bool(false);
-                let no = self.m.md_value(no);
-                let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
-                    // Id, variable, name, space, lower bound, range size,
-                    // shape (11: raw buffer), globally coherent, counter,
-                    // rasterizer ordered, no extra properties.
-                    let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, cbv_list.len() as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(no),
-                        Some(no),
-                        Some(no),
+                        Some(i32c(&mut self, 65536)),
                         None,
+                    ];
+                    cbv_list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 2,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 13,
+                    });
+                }
+                let mut promoted_cbvs = self.promoted_cbvs.clone();
+                promoted_cbvs.sort_by_key(|&(reg, _, _)| reg);
+                for (reg, size_bytes, _) in promoted_cbvs {
+                    let dwords = (size_bytes / 4).max(4);
+                    let arr = self.m.array(dwords, self.t.i32);
+                    let pty = self.m.named_struct(&format!("PromotedCbv{reg}"), vec![arr]);
+                    let pp = self.m.ptr(pty);
+                    let pu = self.m.undef(pp);
+                    let ops = vec![
+                        Some(i32c(&mut self, cbv_list.len() as u32)),
+                        Some(self.m.md_value(pu)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_SPACE)),
+                        Some(i32c(&mut self, reg)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, size_bytes)),
+                        None,
+                    ];
+                    cbv_list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 2,
+                        space: PROMOTED_SPACE,
+                        register: reg,
+                        dxil_kind: 13,
+                    });
+                }
+            }
+            if !cbv_list.is_empty() {
+                cbvs = Some(self.m.md_node(cbv_list));
+            }
+            let mut srvs = None;
+            if !self.root_srvs.is_empty()
+                || !self.promoted_raw_srvs.is_empty()
+                || !self.promoted_srvs.is_empty()
+            {
+                let mut list = Vec::new();
+                if !self.root_srvs.is_empty() || !self.promoted_raw_srvs.is_empty() {
+                    let ty = self
+                        .m
+                        .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    for (slot, _) in self.root_srvs.clone() {
+                        // Emit RTAS shape (16) + element-type i32 tag for ray-query TLAS slots.
+                        let (srv_var, srv_shape, srv_props) = if super::sites::is_rtas_slot(slot) {
+                            let rtas_struct = self.m.named_struct(
+                                "struct.RaytracingAccelerationStructure",
+                                vec![self.t.i32],
+                            );
+                            let rtas_ptr = self.m.ptr(rtas_struct);
+                            let tag_key = i32c(&mut self, 0);
+                            let tag_val = i32c(&mut self, 4);
+                            let elem_tag = self.m.md_node(vec![Some(tag_key), Some(tag_val)]);
+                            (self.m.undef(rtas_ptr), 16u32, Some(elem_tag))
+                        } else {
+                            (u, 11u32, None)
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, list.len() as u32)),
+                            Some(self.m.md_value(srv_var)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, srv_shape)),
+                            Some(i32c(&mut self, 0)),
+                            srv_props,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 4,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: srv_shape,
+                        });
+                    }
+                    let mut promoted_raw_srvs = self.promoted_raw_srvs.clone();
+                    promoted_raw_srvs.sort_by_key(|&(reg, _)| reg);
+                    for (reg, _) in promoted_raw_srvs {
+                        let ops = vec![
+                            Some(i32c(&mut self, list.len() as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, PROMOTED_SPACE)),
+                            Some(i32c(&mut self, reg)),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 11)), // shape 11 = RawBuffer
+                            Some(i32c(&mut self, 0)),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 4, // PSVResType::SRVRaw
+                            space: PROMOTED_SPACE,
+                            register: reg,
+                            dxil_kind: 11,
+                        });
+                    }
+                }
+                let mut promoted_srvs = self.promoted_srvs.clone();
+                promoted_srvs.sort_by_key(|&(reg, _, _, _)| reg);
+                for (reg, shape, comp_ty, _) in promoted_srvs {
+                    let elem_code = comp_ty & 0xFF;
+                    let elem_ty = match elem_code {
+                        4 | 5 => self.t.i32,
+                        _ => self.t.f32,
+                    };
+                    let vec4 = self.m.vector(4, elem_ty);
+                    let shape_name = match shape {
+                        1 => "Texture1D",
+                        2 => "Texture2D",
+                        4 => "Texture3D",
+                        5 => "TextureCube",
+                        6 => "Texture1DArray",
+                        7 => "Texture2DArray",
+                        _ => "Texture2D",
+                    };
+                    let tex_struct = self
+                        .m
+                        .named_struct(&format!("class.{shape_name}.{elem_code}"), vec![vec4]);
+                    let tex_ptr = self.m.ptr(tex_struct);
+                    let tex_var = self.m.undef(tex_ptr);
+                    let tag_key = i32c(&mut self, 0);
+                    let tag_val = i32c(&mut self, elem_code);
+                    let elem_tag = self.m.md_node(vec![Some(tag_key), Some(tag_val)]);
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(tex_var)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_SPACE)),
+                        Some(i32c(&mut self, reg)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, shape)),
+                        Some(i32c(&mut self, 0)),
+                        Some(elem_tag),
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
-                        dxil_kind: 11,
+                        kind: 3, // PSVResType::SRVTyped
+                        space: PROMOTED_SPACE,
+                        register: reg,
+                        dxil_kind: shape,
+                    });
+                }
+                srvs = Some(self.m.md_node(list));
+            }
+            let mut uavs = None;
+            if !self.root_uavs.is_empty() || !self.promoted_uavs.is_empty() {
+                let no = self.m.bool(false);
+                let no = self.m.md_value(no);
+                let mut list = Vec::new();
+                if !self.root_uavs.is_empty() {
+                    let ty = self
+                        .m
+                        .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    for (slot, _) in self.root_uavs.clone() {
+                        // Id, variable, name, space, lower bound, range size,
+                        // shape (11: raw buffer), globally coherent, counter,
+                        // rasterizer ordered, no extra properties.
+                        let ops = vec![
+                            Some(i32c(&mut self, list.len() as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 11)),
+                            Some(no),
+                            Some(no),
+                            Some(no),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 7,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: 11,
+                        });
+                    }
+                }
+                let mut promoted_uavs = self.promoted_uavs.clone();
+                promoted_uavs.sort_by_key(|&(reg, _, _, _)| reg);
+                for (reg, shape, comp_ty, _) in promoted_uavs {
+                    let elem_code = comp_ty & 0xFF;
+                    let elem_ty = match elem_code {
+                        4 | 5 => self.t.i32,
+                        _ => self.t.f32,
+                    };
+                    let vec4 = self.m.vector(4, elem_ty);
+                    let shape_name = match shape {
+                        1 => "RWTexture1D",
+                        2 => "RWTexture2D",
+                        4 => "RWTexture3D",
+                        6 => "RWTexture1DArray",
+                        7 => "RWTexture2DArray",
+                        _ => "RWTexture2D",
+                    };
+                    let tex_struct = self
+                        .m
+                        .named_struct(&format!("class.{shape_name}.{elem_code}"), vec![vec4]);
+                    let tex_ptr = self.m.ptr(tex_struct);
+                    let tex_var = self.m.undef(tex_ptr);
+                    let tag_key = i32c(&mut self, 0);
+                    let tag_val = i32c(&mut self, elem_code);
+                    let elem_tag = self.m.md_node(vec![Some(tag_key), Some(tag_val)]);
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(tex_var)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_SPACE)),
+                        Some(i32c(&mut self, reg)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, shape)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        Some(elem_tag),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 6, // PSVResType::UAVTyped
+                        space: PROMOTED_SPACE,
+                        register: reg,
+                        dxil_kind: shape,
                     });
                 }
                 uavs = Some(self.m.md_node(list));
@@ -1026,11 +1324,11 @@ impl Shader {
                 samplers = Some(self.m.md_node(list));
             }
             resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
-            // PSV0 lists them as the module does: CBVs, samplers, SRVs, UAVs.
+            // PSV0 lists them in class order: CBVs (2), samplers (1), SRVs (3/4), UAVs (6/7/8/9).
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6 | 7 | 8 | 9 => 3,
                 _ => 2,
             });
         }
@@ -1088,6 +1386,16 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        // DXIL validator CollectShaderFlags UAV rules:
+        // - >8 declared UAVs sets USE_64_UAVS (bit 15 -> SFI0 0x8).
+        // - Any declared UAV in VS/GS (non-PS/CS/MS) sets UAVS_AT_EVERY_STAGE (bit 16 -> SFI0 0x4).
+        let total_uavs = self.root_uavs.len() + self.promoted_uavs.len();
+        if total_uavs > 8 {
+            self.flags |= flags::USE_64_UAVS;
+        }
+        if total_uavs > 0 && !self.pixel && self.threads.is_none() && self.mesh.is_none() {
+            self.flags |= flags::UAVS_AT_EVERY_STAGE;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
@@ -1181,6 +1489,12 @@ impl Shader {
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
+        if self.flags & flags::UAVS_AT_EVERY_STAGE != 0 {
+            features |= 0x4;
+        }
+        if self.flags & flags::USE_64_UAVS != 0 {
+            features |= 0x8;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
@@ -1245,7 +1559,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), final_root_srvs)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

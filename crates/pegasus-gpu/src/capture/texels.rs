@@ -157,9 +157,17 @@ pub(crate) fn picture(
     pitch: usize,
     rows: &[u8],
 ) -> Option<Picture> {
+    let layout = layout(format)?;
+    let bpp = match layout {
+        Layout::Numbers(size, _) => size,
+        Layout::RgbaBytes | Layout::BgraBytes => 4,
+    };
+    if !super::rows_fit(across, down, bpp, pitch, rows.len()) {
+        return None;
+    }
     let texel_at = |x: usize, y: usize, size: usize| &rows[y * pitch + x * size..][..size];
-    let mut rgba = Vec::with_capacity(across * down * 4);
-    let (size, read) = match layout(format)? {
+    let mut rgba = Vec::with_capacity(across.checked_mul(down)?.checked_mul(4)?);
+    let (size, read) = match layout {
         Layout::Numbers(size, read) => (size, read),
         eight_bit => {
             let swap = matches!(eight_bit, Layout::BgraBytes);

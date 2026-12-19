@@ -189,8 +189,8 @@ pub(super) fn note_reused_refit(count: u64) {
 pub(crate) struct OmmPolicy {
     /// True when hardware `OPACITY_MICROMAP_ARRAY` + `OMM_TRIANGLES` baking is enabled.
     pub(crate) omm_enabled: bool,
-    /// True when new GPU OMM array bakes are allowed (paused cleanly under `SoftCapped`+ VRAM or
-    /// Windows commit pressure so existing OMMs stay resident without eviction thrash).
+    /// True when new GPU OMM array bakes are allowed (paused cleanly under `SoftCapped`+ local
+    /// VRAM pressure so existing OMMs stay resident without eviction thrash).
     pub(crate) allow_new_omm_bakes: bool,
     /// True when Tier-0 `FORCE_OPAQUE` classification & promotion is enabled (DXR 1.1+!).
     pub(crate) force_opaque_enabled: bool,
@@ -278,7 +278,7 @@ pub(crate) fn active_policy() -> OmmPolicy {
         is_nvidia,
         dedicated,
         crate::low_vram::is_active(),
-        crate::resident::pressure(),
+        crate::resident::vram_pressure(),
         crate::perf_flags::opt_rt_omm(),
         crate::perf_flags::rt_omm_explicit(),
         crate::perf_flags::opt_rt_force_opaque(),
@@ -1309,12 +1309,15 @@ pub(super) struct OmmBundle {
     pub(super) cached_update_scratch: u64,
 }
 
-/// Persistent 16 MiB lock-free bump-ring UAV buffer for OMM BLAS build/refit scratch.
-/// Eliminates ~900 per-second `CreatePlacedResource` calls on steady-state `0x2b` OMM refits.
+/// Persistent lock-free bump-ring UAV buffer for OMM and super-batched RT BLAS scratch.
+/// Eliminates per-frame `CreatePlacedResource` calls on steady-state `0x2b` OMM refits and
+/// fused BLAS super-batches across GPUs (`32 MiB` ring / `16 MiB` max slice on `>= 16 GiB`
+/// VRAM GPUs; `16 MiB` ring / `8 MiB` max slice on `< 16 GiB` GPUs).
 pub(super) struct ScratchRing {
     pub(super) resource: ID3D12Resource,
     pub(super) gpu: u64,
     pub(super) size: u64,
+    pub(super) max_single_alloc: u64,
     cursor: AtomicU64,
 }
 
@@ -1323,33 +1326,47 @@ unsafe impl Send for ScratchRing {}
 unsafe impl Sync for ScratchRing {}
 
 impl ScratchRing {
-    const RING_BYTES: u64 = 16 * MIB;
-    const MAX_SINGLE_ALLOC: u64 = 4 * MIB;
+    const HIGH_VRAM_THRESHOLD: u64 = 16 * 1024 * MIB;
+    const RING_BYTES_HIGH: u64 = 32 * MIB;
+    const MAX_ALLOC_HIGH: u64 = 16 * MIB;
+    const RING_BYTES_STD: u64 = 16 * MIB;
+    const MAX_ALLOC_STD: u64 = 8 * MIB;
 
-    pub(super) fn new() -> Option<Self> {
+    /// Returns `(ring_bytes, max_single_alloc)` scaled cleanly to dedicated adapter VRAM.
+    pub(super) const fn sizing_for_vram(dedicated_vram_bytes: u64) -> (u64, u64) {
+        if dedicated_vram_bytes >= Self::HIGH_VRAM_THRESHOLD {
+            (Self::RING_BYTES_HIGH, Self::MAX_ALLOC_HIGH)
+        } else {
+            (Self::RING_BYTES_STD, Self::MAX_ALLOC_STD)
+        }
+    }
+
+    pub(super) fn new_for_vram(dedicated_vram_bytes: u64) -> Option<Self> {
+        let (ring_bytes, max_single_alloc) = Self::sizing_for_vram(dedicated_vram_bytes);
         let resource = buffer(
-            Self::RING_BYTES,
+            ring_bytes,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "ray tracing OMM scratch ring",
+            "ray tracing scratch ring",
         )?;
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { resource.GetGPUVirtualAddress() };
         crate::host::name(&resource, || {
-            "host ray tracing: OMM scratch ring (16 MiB)".into()
+            format!("host ray tracing: scratch ring ({} MiB)", ring_bytes >> 20)
         });
         Some(Self {
             resource,
             gpu,
-            size: Self::RING_BYTES,
+            size: ring_bytes,
+            max_single_alloc,
             cursor: AtomicU64::new(0),
         })
     }
 
     /// Sub-allocates a 256-byte aligned slice of `bytes` from the ring without locking or creating
-    /// any D3D12 resource. Returns `None` if `bytes > MAX_SINGLE_ALLOC` (caller falls back).
+    /// any D3D12 resource. Returns `None` if `bytes > max_single_alloc` (caller falls back).
     pub(super) fn alloc(&self, bytes: u64) -> Option<u64> {
         let need = bytes.max(256).next_multiple_of(256);
-        if need > Self::MAX_SINGLE_ALLOC {
+        if need > self.max_single_alloc {
             return None;
         }
         loop {
@@ -1460,9 +1477,9 @@ impl<T> LruOmmCache<T> {
     }
 
     fn is_in_cooldown(&self, key: &OmmCacheKey, now_frame: u64) -> bool {
-        self.cooldown
-            .get(key)
-            .is_some_and(|&evicted_at| now_frame.saturating_sub(evicted_at) < EVICTION_COOLDOWN_FRAMES)
+        self.cooldown.get(key).is_some_and(|&evicted_at| {
+            now_frame.saturating_sub(evicted_at) < EVICTION_COOLDOWN_FRAMES
+        })
     }
 
     fn note_cooldown(&mut self, key: OmmCacheKey, now_frame: u64) {
@@ -1591,7 +1608,10 @@ fn lookup_or_query_omm_prebuild(
 ) -> (u64, u64) {
     {
         let guard = OMM_PREBUILD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&cached) = guard.as_ref().and_then(|m| m.get(&(tri_count, subdiv_level))) {
+        if let Some(&cached) = guard
+            .as_ref()
+            .and_then(|m| m.get(&(tri_count, subdiv_level)))
+        {
             return cached;
         }
     }
@@ -1680,7 +1700,7 @@ pub(super) fn cache_put(key: OmmCacheKey, entry: Arc<OmmEntry>, budget_bytes: u6
     }
 }
 
-/// Trims cached OMM entries immediately on VRAM/commit pressure transitions (`resident::apply_state`).
+/// Trims cached OMM entries immediately on local VRAM pressure transitions (`resident::apply_state`).
 pub(crate) fn trim_to_pressure() {
     let budget = active_policy().budget_bytes;
     let now_frame = crate::frame::frame_index();
@@ -2870,7 +2890,10 @@ mod tests {
     #[test]
     fn frame_omm_budget_caps_bakes_tris_and_upgrades_per_frame() {
         let mut b = FrameOmmBudget::default();
-        assert_eq!(b.remaining_static_upgrades(1), MAX_STATIC_UPGRADES_PER_FRAME as usize);
+        assert_eq!(
+            b.remaining_static_upgrades(1),
+            MAX_STATIC_UPGRADES_PER_FRAME as usize
+        );
         b.consume_static_upgrade(1);
         b.consume_static_upgrade(1);
         assert_eq!(b.remaining_static_upgrades(1), 0);
@@ -2889,7 +2912,10 @@ mod tests {
         assert!(!b.try_take_bake(1, 1)); // hit MAX_OMM_BAKES_PER_FRAME
 
         // Advancing to frame 2 resets all per-frame budgets cleanly.
-        assert_eq!(b.remaining_static_upgrades(2), MAX_STATIC_UPGRADES_PER_FRAME as usize);
+        assert_eq!(
+            b.remaining_static_upgrades(2),
+            MAX_STATIC_UPGRADES_PER_FRAME as usize
+        );
         assert!(b.can_take_dynamic_upgrade(2));
         assert!(b.try_take_bake(2, 50_000)); // single large mesh allowed as 1st bake
         assert!(!b.try_take_bake(2, 100)); // 2nd bake blocked by tri budget

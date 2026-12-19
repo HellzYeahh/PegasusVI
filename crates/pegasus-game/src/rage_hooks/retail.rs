@@ -5,6 +5,7 @@
 
 use super::gameplay::{
     AudioMixUnlockSpec, RainHeightSpec, SettingsMgrSpec, SharpenMirrorSpec, SpeechDiagSpec,
+    TimecycleHookSpec,
 };
 use super::memory::{
     BufferPiecesCalls, BufferPiecesGlobals, BufferPiecesSpec, MemoryCapacitiesSpec,
@@ -708,4 +709,28 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         0x054C_03E0,
         &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48],
     )),
+    timecycle: Some(TimecycleHookSpec {
+        // `TC_ApplyAllModifiers` (`0x140494CA0`, `extern "system" fn()`):
+        // `push rsi; sub rsp, 0x20` (5 bytes, zero RIP-relative operands).
+        apply_modifiers: fn_detour(0x0049_4CA0, PRO_RSI_SUB20),
+        // `TC_CopyUpdateToRender` (`0x140229B00`):
+        // `sub rsp, 0x28; lea rcx, [0x14AB4A400]; lea rdx, [0x14AB48D40]; mov r8d, 0x16C0`
+        copy_verify_rva: 0x0022_9B00,
+        copy_verify_bytes: &[
+            0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x0D, 0xF5, 0x08, 0x92, 0x0A, 0x48, 0x8D, 0x15,
+            0x2E, 0xF2, 0x91, 0x0A, 0x41, 0xB8, 0xC0, 0x16, 0x00, 0x00,
+        ],
+        update_frame_rva: 0x0AB4_8D40,
+        render_frame_rva: 0x0AB4_A400,
+        frame_bytes: crate::timecycle::TIMECYCLE_FRAME_BYTES,
+        var_info_table_rva: 0x065D_9A20,
+        var_count: crate::timecycle::TIMECYCLE_VAR_COUNT,
+        refl_rough_cap_rva: 0x06B4_DF60,
+        // `vmovsd xmm0, qword ptr [rip + 0x035BF87D]` -> `0x146B4DF60`
+        refl_rough_load_verify_rva: 0x0358_E6DB,
+        refl_rough_load_verify_bytes: &[0xC5, 0xFB, 0x10, 0x05, 0x7D, 0xF8, 0x5B, 0x03],
+        // `vmovaps xmmword ptr [rip + 0x04C608B4], xmm0` -> `0x146B4DF60`
+        refl_rough_store_verify_rva: 0x01EE_D6A4,
+        refl_rough_store_verify_bytes: &[0xC5, 0xF8, 0x29, 0x05, 0xB4, 0x08, 0xC6, 0x04],
+    }),
 };

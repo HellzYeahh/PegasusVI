@@ -52,6 +52,13 @@ unsafe impl Send for BarUavHeap {}
 
 /// Probes whether `device` exposes ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD`.
 pub(crate) fn probe_gpu_upload_heap(device: &ID3D12Device) -> bool {
+    if pegasus_core::sim::no_rebar() {
+        tracing::info!(
+            target: "anvilsim",
+            "AnvilSim: forcing GPUUploadHeapSupported=false (ReBAR disabled)"
+        );
+        return false;
+    }
     let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: valid struct pointer and exact byte size for D3D12_OPTIONS16.
     let probe = unsafe {

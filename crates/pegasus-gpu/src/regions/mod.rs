@@ -447,6 +447,7 @@ pub(crate) fn window_over_taken(
 /// buffer since the start. Kept for the diagnostics report (`crate::copystat`);
 /// nothing counts into it now that no path makes such an ask.
 #[cfg(feature = "diagnostics")]
+#[expect(dead_code)]
 pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// A read of title memory `[addr, addr + size)` made at `reader` met a taken

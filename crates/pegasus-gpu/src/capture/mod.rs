@@ -144,25 +144,82 @@ pub(crate) fn wanted(frame_idx: u64) -> bool {
     frame_idx.is_power_of_two() || listed(frame_idx) || pre_world_sample || in_world_sample
 }
 
+/// How a readback's 4-byte texels become sRGB8 PNG pixels.
+pub(crate) enum PngTexels {
+    Rgba8,
+    Bgra8,
+    /// `R10G10B10A2_UNORM`: requantized, or tone-mapped from BT.2020 PQ to SDR sRGB
+    /// when the picture was presented in HDR10 (never a washed-out grey PQ PNG).
+    Rgb10(crate::hdr_color::Rgb10ToSrgb8),
+}
+
+impl PngTexels {
+    /// The texel layout of a back-buffer readback in `format`; `pq` when the picture is
+    /// HDR10. `None` for formats screenshots do not read.
+    pub(crate) fn for_format(format: dxgi::DXGI_FORMAT, pq: bool) -> Option<Self> {
+        match format {
+            dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | dxgi::DXGI_FORMAT_R8G8B8A8_UNORM
+            | dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Self::Rgba8),
+            dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM
+            | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(Self::Bgra8),
+            dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS | dxgi::DXGI_FORMAT_R10G10B10A2_UNORM => {
+                Some(Self::Rgb10(crate::hdr_color::Rgb10ToSrgb8::new(
+                    pq,
+                    crate::hdr::paper_white(),
+                    crate::hdr::peak_nits(),
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    /// One 4-byte texel as sRGB8.
+    #[inline]
+    pub(crate) fn pixel(&self, px: &[u8]) -> [u8; 3] {
+        match self {
+            Self::Rgba8 => [px[0], px[1], px[2]],
+            Self::Bgra8 => [px[2], px[1], px[0]],
+            Self::Rgb10(convert) => {
+                convert.convert(u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
+            }
+        }
+    }
+}
+
 /// Spawns an asynchronous screenshot write for `frame_idx`.
 pub(crate) fn save(
     frame_idx: u64,
     width: u32,
     height: u32,
     row_pitch: usize,
-    is_bgra: bool,
+    layout: &PngTexels,
     pixels: &[u8],
 ) {
-    write_capture_png(
+    write_capture_png_as(
         &format!("frame-{frame_idx}"),
         width,
         height,
         row_pitch,
-        is_bgra,
+        layout,
         pixels,
     );
 }
 
+/// Only the visible texels are required on the last row.
+pub(crate) fn rows_fit(width: usize, height: usize, bpp: usize, pitch: usize, len: usize) -> bool {
+    let Some(active) = width.checked_mul(bpp) else {
+        return false;
+    };
+    active != 0
+        && active <= pitch
+        && active <= len
+        && height != 0
+        && height - 1 <= (len - active) / pitch
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn write_capture_png(
     stem: &str,
     width: u32,
@@ -171,9 +228,28 @@ fn write_capture_png(
     is_bgra: bool,
     pixels: &[u8],
 ) {
+    let layout = if is_bgra {
+        PngTexels::Bgra8
+    } else {
+        PngTexels::Rgba8
+    };
+    write_capture_png_as(stem, width, height, row_pitch, &layout, pixels);
+}
+
+fn write_capture_png_as(
+    stem: &str,
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    layout: &PngTexels,
+    pixels: &[u8],
+) {
     let Some(dir) = capture_dir() else {
         return;
     };
+    if !rows_fit(width as usize, height as usize, 4, row_pitch, pixels.len()) {
+        return;
+    }
     static NATIVE: OnceLock<bool> = OnceLock::new();
     let native = *NATIVE
         .get_or_init(|| pegasus_core::env::var("PEGASUS_CAPTURE_NATIVE").is_ok_and(|v| v == "1"));
@@ -188,12 +264,8 @@ fn write_capture_png(
         let row_slice = &pixels[src_y * row_pitch..];
         for dst_x in 0..out_w as usize {
             let src_x = (dst_x * step as usize).min(width.saturating_sub(1) as usize);
-            let px = &row_slice[src_x * 4..src_x * 4 + 3];
-            if is_bgra {
-                scanlines.extend_from_slice(&[px[2], px[1], px[0]]);
-            } else {
-                scanlines.extend_from_slice(px);
-            }
+            let px = &row_slice[src_x * 4..src_x * 4 + 4];
+            scanlines.extend_from_slice(&layout.pixel(px));
         }
     }
 
@@ -256,6 +328,32 @@ fn ieee_crc32(input: &[u8]) -> u32 {
     !rem
 }
 
+/// D3D12 may omit trailing padding from the last row's copy requirement.
+/// F10, PNG and raw dumps all map full rows, including that last stride.
+fn readback_bytes(
+    fp: &d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    row_bytes: u64,
+    required: u64,
+) -> Option<u64> {
+    let info = fp.Footprint;
+    let pitch = u64::from(info.RowPitch);
+    // These readers handle one uncompressed 2D plane at offset zero.
+    if fp.Offset != 0
+        || info.Depth != 1
+        || info.Width == 0
+        || rows == 0
+        || rows != info.Height
+        || row_bytes == 0
+        || row_bytes > pitch
+    {
+        return None;
+    }
+    let padded = pitch * u64::from(rows);
+    let size = required.max(padded);
+    (required >= padded - pitch + row_bytes && size <= isize::MAX as u64).then_some(size)
+}
+
 /// Copies subresource 0 of `texture` into a freshly allocated D3D12 readback buffer.
 pub(crate) fn read_back(
     device: &d3d12::ID3D12Device,
@@ -278,7 +376,7 @@ fn read_back_subresource(
     d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 )> {
     let mut footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut byte_size = 0u64;
+    let (mut rows, mut row_bytes, mut required) = (0u32, 0u64, 0u64);
     // SAFETY: `texture` is a live COM resource; `GetCopyableFootprints` writes valid out-params.
     unsafe {
         let tex_desc = texture.GetDesc();
@@ -288,11 +386,12 @@ fn read_back_subresource(
             1,
             0,
             Some(&mut footprint),
-            None,
-            None,
-            Some(&mut byte_size),
+            Some(&mut rows),
+            Some(&mut row_bytes),
+            Some(&mut required),
         );
     }
+    let byte_size = readback_bytes(&footprint, rows, row_bytes, required)?;
     let heap_props = d3d12::D3D12_HEAP_PROPERTIES {
         Type: d3d12::D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
@@ -352,21 +451,17 @@ pub(crate) fn save_read_back(
     footprint: &d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let fp = footprint.Footprint;
-    let is_bgra = match fp.Format {
-        dxgi::DXGI_FORMAT_R8G8B8A8_UNORM | dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        dxgi::DXGI_FORMAT_B8G8R8A8_UNORM | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
-        unsupported => {
-            tracing::warn!(
-                format = unsupported.0,
-                "pegasus capture skipped unsupported readback format"
-            );
-            return;
-        }
+    let Some(layout) = PngTexels::for_format(fp.Format, crate::planes::back_buffer_is_pq()) else {
+        tracing::warn!(
+            format = fp.Format.0,
+            "pegasus capture skipped unsupported readback format"
+        );
+        return;
     };
     let mut mapped = std::ptr::null_mut();
     // SAFETY: GPU copy has retired prior to calling `save_read_back`.
     unsafe {
-        if readback.Map(0, None, Some(&mut mapped)).is_err() {
+        if readback.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
             return;
         }
         let byte_len = (fp.RowPitch as usize).saturating_mul(fp.Height as usize);
@@ -376,7 +471,7 @@ pub(crate) fn save_read_back(
             fp.Width,
             fp.Height,
             fp.RowPitch as usize,
-            is_bgra,
+            &layout,
             slice,
         );
         readback.Unmap(0, None);
@@ -684,7 +779,7 @@ mod diag {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: synchronous `host.execute` completed; map spans valid footprint rows.
         unsafe {
-            if buf.Map(0, None, Some(&mut ptr)).is_err() {
+            if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
                 return;
             }
             let pitch = info.RowPitch as usize;
@@ -819,7 +914,7 @@ mod diag {
         // SAFETY: readback completed prior to call; the mapping spans the
         // footprint's rows of one byte a texel, the last without padding.
         unsafe {
-            if buf.Map(0, None, Some(&mut ptr)).is_err() {
+            if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
                 return;
             }
             let raw = std::slice::from_raw_parts(ptr.cast::<u8>(), pitch * (h - 1) + w);
@@ -1549,6 +1644,36 @@ mod tests {
     use super::encode_rgb8_png;
 
     #[test]
+    fn pixel_rows_reject_invalid_pitch_and_truncation() {
+        use super::rows_fit;
+        assert!(rows_fit(3440, 2, 4, 13824, 27584));
+        assert!(!rows_fit(3440, 2, 4, 13824, 27583));
+        assert!(!rows_fit(3440, 2, 4, 13759, 27584));
+        assert!(!rows_fit(1, 1, 4, 0, 4));
+        assert!(!rows_fit(1, 0, 4, 4, 4));
+        assert!(!rows_fit(usize::MAX, 1, 4, 4, 4));
+    }
+
+    #[test]
+    fn readback_keeps_the_full_last_pitch_for_sdr_and_hdr() {
+        use super::{d3d12, readback_bytes};
+        let mut fp = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        fp.Footprint.Width = 3440;
+        fp.Footprint.Height = 1440;
+        fp.Footprint.Depth = 1;
+        for (bytes, pitch) in [(13_760, 13_824), (27_520, 27_648)] {
+            fp.Footprint.RowPitch = pitch;
+            let full = u64::from(pitch) * 1440;
+            let required = full - u64::from(pitch) + bytes;
+            assert_eq!(readback_bytes(&fp, 1440, bytes, required), Some(full));
+            assert_eq!(readback_bytes(&fp, 1440, bytes, full), Some(full));
+            assert_eq!(readback_bytes(&fp, 1440, bytes, required - 1), None);
+            assert_eq!(readback_bytes(&fp, 1440, bytes, u64::MAX), None);
+            assert_eq!(readback_bytes(&fp, 360, bytes, full), None);
+        }
+    }
+
+    #[test]
     fn png_encoder_emits_valid_signature_and_chunks() {
         let scanlines = [0u8, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255];
         let png = encode_rgb8_png(2, 2, &scanlines);
@@ -1667,5 +1792,29 @@ mod tests {
             "grid 8x6 of each draw's first target; 2 draws read, 3 not for want of slots\n\
              12 0x5000 2:00000000>11223344 47:00000000>000000ff\n"
         );
+    }
+
+    #[test]
+    fn png_texels_tone_maps_unorm_and_typeless_rgb10_pq() {
+        use super::PngTexels;
+        use crate::hdr_color::{pack_rgb10, pq_encode_nits};
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+
+        let white_pq = (pq_encode_nits(200.0) * 1023.0).round() as u16;
+        let texel = pack_rgb10([white_pq; 3]).to_le_bytes();
+        for fmt in [
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        ] {
+            let pq = PngTexels::for_format(fmt, true).expect("pq layout");
+            let rgb = pq.pixel(&texel);
+            assert!(rgb.iter().all(|&c| c >= 235), "{fmt:?}: {rgb:?}");
+
+            let sdr = PngTexels::for_format(fmt, false).expect("sdr layout");
+            let raw = sdr.pixel(&texel);
+            assert!(raw.iter().all(|&c| c < 165), "{fmt:?} raw: {raw:?}");
+        }
+        assert!(PngTexels::for_format(dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS, false).is_some());
+        assert!(PngTexels::for_format(dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS, false).is_some());
     }
 }

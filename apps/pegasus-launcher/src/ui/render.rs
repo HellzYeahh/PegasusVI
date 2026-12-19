@@ -3,16 +3,17 @@
 //! Used identically by both the live Win32 `ID2D1HwndRenderTarget` and the zero-popup
 //! `--render-preview` `CreateWicBitmapRenderTarget` PNG exporter.
 
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
     ID2D1SolidColorBrush,
 };
 
 use crate::crash_doctor::DiagnosisSeverity;
-use crate::hardware::VramTier;
-use crate::health::HealthStatus;
+use crate::hardware::{GpuVendor, VramTier};
+use crate::health::{HealthStatus, XessFiles};
 use crate::runtime::format_bytes;
-use crate::settings_io::{ConsoleProfile, FrameGenPreset, HudMode, UpscalerPreset};
+use crate::settings_io::{ConsoleProfile, FrameGenPreset, HudMode, Provider, SCALE_PRESETS};
 use crate::shaders::CacheFreshness;
 use crate::theme;
 use crate::ui::widgets::{DrawCtx, TextStyles, rect, rect_wh};
@@ -29,6 +30,34 @@ pub fn draw_launcher(
     brush: &ID2D1SolidColorBrush,
     logo: Option<&ID2D1Bitmap>,
     state: &LauncherState,
+    width: f32,
+    height: f32,
+    hits: &mut Vec<HitBox>,
+) -> f32 {
+    // The preview has no window state to cache a numeric selector.
+    draw_launcher_with_generator(
+        factory,
+        rt,
+        text,
+        brush,
+        logo,
+        state,
+        generator_request(state),
+        width,
+        height,
+        hits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_launcher_with_generator(
+    factory: &ID2D1Factory,
+    rt: &ID2D1RenderTarget,
+    text: &TextStyles,
+    brush: &ID2D1SolidColorBrush,
+    logo: Option<&ID2D1Bitmap>,
+    state: &LauncherState,
+    generator: Provider,
     width: f32,
     height: f32,
     hits: &mut Vec<HitBox>,
@@ -72,7 +101,14 @@ pub fn draw_launcher(
     }
 
     let content_bottom = match state.active_tab {
-        Tab::Play => draw_play_tab(&mut ctx, state, content_x, content_top, content_w),
+        Tab::Play => draw_play_tab(
+            &mut ctx,
+            state,
+            generator,
+            content_x,
+            content_top,
+            content_w,
+        ),
         Tab::Health => draw_health_tab(&mut ctx, state, content_x, content_top, content_w),
         Tab::Shaders => draw_shaders_tab(&mut ctx, state, content_x, content_top, content_w),
         Tab::ModsSaves => draw_mods_saves_tab(&mut ctx, state, content_x, content_top, content_w),
@@ -387,7 +423,213 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
 // =================================================================================================
 // TAB 1: PLAY & QUICK CONFIGURATION
 // =================================================================================================
-fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f32, w: f32) -> f32 {
+fn console_profile_layout(card: D2D_RECT_F, y: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let width = (card.right - card.left - 230.0).clamp(228.0, 276.0);
+    let selector = rect_wh(card.right - 20.0 - width, y + 2.0, width, 32.0);
+    let label = rect(card.left + 20.0, y, selector.left - 12.0, y + 20.0);
+    (label, selector)
+}
+
+fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, bool); 3] {
+    ConsoleProfile::ALL.map(|p| (p.label(), ActionId::SetConsoleProfile(p), p == selected))
+}
+
+const QUICK_HEIGHT: f32 = 470.0;
+const PROVIDER_HEIGHT: f32 = 100.0;
+const PRESET_LABEL_WIDTH: f32 = 70.0;
+type Segment = (&'static str, ActionId, bool);
+
+fn provider_items(selected: Provider, generator: bool, files: XessFiles) -> Vec<Segment> {
+    let include_xess = if generator {
+        files.fg_files()
+    } else {
+        files.sr
+    };
+    [
+        Provider::Auto,
+        Provider::Dlss,
+        Provider::Fsr,
+        Provider::Xess,
+        Provider::Off,
+    ]
+    .into_iter()
+    .filter(|&p| (p != Provider::Xess || include_xess) && (p != Provider::Off || !generator))
+    .map(|p| {
+        let action = if generator {
+            ActionId::SetGenerator(p)
+        } else {
+            ActionId::SetUpscaler(p)
+        };
+        (p.label(), action, selected == p)
+    })
+    .collect()
+}
+
+// The launcher's shared token parser classifies numeric IDs as Custom.
+// Disambiguate ID 3 for rate controls without replacing the user's INI token.
+fn ini_requests_xess_fg(src: &str) -> bool {
+    crate::settings_io::LosslessIni::parse(src)
+        .get("frame_generator")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xess") || v.parse::<f64>() == Ok(3.0))
+}
+
+pub(super) fn stored_xess_fg(ini: &std::path::Path) -> bool {
+    std::fs::read_to_string(ini).is_ok_and(|src| ini_requests_xess_fg(&src))
+}
+
+pub(super) fn generator_request(state: &LauncherState) -> Provider {
+    let selected = state.quick_settings.frame_generator;
+    if selected == Provider::Custom
+        && stored_xess_fg(&crate::runtime::settings_ini_path(&state.runtime_root))
+    {
+        Provider::Xess
+    } else {
+        selected
+    }
+}
+
+// This is a ceiling for requests, never a capability probe. The runner
+// checks the actual adapter and the SDK can report a lower limit.
+pub(super) fn fg_rates(
+    generator: Provider,
+    vendor: GpuVendor,
+    files: XessFiles,
+) -> &'static [FrameGenPreset] {
+    use FrameGenPreset::{Off, X2, X3, X4};
+    match generator {
+        Provider::Xess if !files.fg_files() => &[Off],
+        Provider::Xess if vendor == GpuVendor::Intel => &[Off, X2, X3, X4],
+        Provider::Xess => &[Off, X2],
+        _ => &FrameGenPreset::ALL,
+    }
+}
+
+fn fg_rate_items(rates: &[FrameGenPreset], saved: FrameGenPreset) -> Vec<Segment> {
+    rates
+        .iter()
+        .map(|&rate| (rate.label(), ActionId::SetFrameGen(rate), rate == saved))
+        .collect()
+}
+
+// Provider and scale/multiplier are independent settings. Keep space for the file hint
+// even if the saved request is currently absent from the selectable providers.
+fn draw_provider_rows(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    generator_request: Provider,
+    x: f32,
+    y: f32,
+    w: f32,
+) {
+    let qs = &state.quick_settings;
+    let files = state.health.xess;
+    let rates = fg_rates(generator_request, state.hardware.gpu_vendor, files);
+    let sr_hint = if files.sr {
+        "XeSS SR file found"
+    } else {
+        "XeSS SR needs libxess.dll"
+    };
+    for (generator, title, selected, hint, missing) in [
+        (false, "Upscaler", qs.upscaler, sr_hint, !files.sr),
+        (
+            true,
+            "Frame generator",
+            generator_request,
+            files.fg_hint(),
+            !files.fg_files(),
+        ),
+    ] {
+        let top = if generator { y + PROVIDER_HEIGHT } else { y };
+        let unavailable = selected == Provider::Xess && missing;
+        ctx.draw_text(
+            title,
+            rect_wh(x, top, 120.0, 20.0),
+            &ctx.text.body_semi,
+            theme::TEXT_PRIMARY,
+        );
+        let note = match selected {
+            Provider::Xess if generator && !missing => format!(
+                "Saved {} · up to {} · runtime sets limit",
+                qs.frame_gen.label(),
+                rates.last().unwrap().label()
+            ),
+            Provider::Xess => format!("Saved · {hint}"),
+            Provider::Custom => "Custom value saved in settings.ini".to_owned(),
+            _ => hint.to_owned(),
+        };
+        ctx.draw_text(
+            &note,
+            rect_wh(x + 120.0, top, w - 120.0, 20.0),
+            &ctx.text.body_right,
+            if unavailable || (generator && !rates.contains(&qs.frame_gen)) {
+                theme::AMBER
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        ctx.draw_segmented(
+            rect_wh(x, top + 20.0, w, 32.0),
+            &provider_items(selected, generator, files),
+        );
+
+        let preset_y = top + 58.0;
+        ctx.draw_text(
+            if generator { "FG rate" } else { "Quality" },
+            rect_wh(x, preset_y, PRESET_LABEL_WIDTH, 32.0),
+            &ctx.text.caption,
+            theme::TEXT_SECONDARY,
+        );
+        let presets = rect_wh(
+            x + PRESET_LABEL_WIDTH,
+            preset_y,
+            w - PRESET_LABEL_WIDTH,
+            32.0,
+        );
+        if generator && unavailable {
+            // Still allow turning off an unavailable saved request.
+            ctx.draw_segmented(
+                rect_wh(presets.left, preset_y, 64.0, 32.0),
+                &fg_rate_items(rates, qs.frame_gen),
+            );
+            ctx.draw_text(
+                &format!("Saved {} · XeSS FG needs both files", qs.frame_gen.label()),
+                rect(
+                    presets.left + 76.0,
+                    preset_y,
+                    presets.right,
+                    preset_y + 32.0,
+                ),
+                &ctx.text.caption,
+                theme::AMBER,
+            );
+        } else if generator {
+            ctx.draw_segmented(presets, &fg_rate_items(rates, qs.frame_gen));
+        } else {
+            let modes = SCALE_PRESETS.map(|(token, name)| {
+                let label = if token == "native" && selected == Provider::Dlss {
+                    "DLAA"
+                } else {
+                    name
+                };
+                (
+                    label,
+                    ActionId::SetScale(token),
+                    qs.upscaler_mode == Some(token),
+                )
+            });
+            ctx.draw_segmented(presets, &modes);
+        }
+    }
+}
+
+fn draw_play_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    generator_request: Provider,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
     // Hero Launch Card
     let hero_h = 122.0;
     let hero_r = rect_wh(x, y, w, hero_h);
@@ -459,11 +701,18 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
         can_launch,
         true,
     );
+    let qs = &state.quick_settings;
     let summary_sub = format!(
-        "{} · {} · FG {}",
-        state.quick_settings.console_profile.label(),
-        state.quick_settings.upscaler.short_label(),
-        state.quick_settings.frame_gen.label()
+        "{} · {} · FG {} {}{}",
+        qs.console_profile.label(),
+        qs.upscaler.label(),
+        generator_request.label(),
+        qs.frame_gen.label(),
+        if generator_request == Provider::Xess {
+            " saved"
+        } else {
+            ""
+        },
     );
     ctx.draw_text(
         &summary_sub,
@@ -481,7 +730,7 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
     let right_x = x + left_col_w + col_gap;
 
     // LEFT COLUMN: Pre-Launch Quick Settings (losslessly synced to settings.ini)
-    let qs_h = 468.0;
+    let qs_h = QUICK_HEIGHT;
     let qs_r = rect_wh(x, y, left_col_w, qs_h);
     ctx.draw_card(qs_r, false);
 
@@ -503,33 +752,25 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
     let ctrl_w = (left_col_w - 40.0).max(200.0);
 
     // 1. Console Profile
+    let profile = state.quick_settings.console_profile;
+    let (label, selector) = console_profile_layout(qs_r, ry);
     ctx.draw_text(
-        "Console Hardware Profile",
-        rect_wh(qs_r.left + 20.0, ry, 240.0, 20.0),
+        "Console Profile",
+        label,
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
-        "Title memory pools & base preset",
-        rect_wh(qs_r.left + 20.0, ry + 18.0, 240.0, 16.0),
+        if profile == ConsoleProfile::Ps5Pro {
+            "Pro uses Series X memory"
+        } else {
+            "Memory & graphics preset"
+        },
+        rect(label.left, ry + 18.0, label.right, ry + 34.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
-    ctx.draw_segmented(
-        rect_wh(qs_r.right - 220.0, ry + 2.0, 200.0, 32.0),
-        &[
-            (
-                "Series X",
-                ActionId::SetConsoleProfile(ConsoleProfile::SeriesX),
-                state.quick_settings.console_profile == ConsoleProfile::SeriesX,
-            ),
-            (
-                "Series S",
-                ActionId::SetConsoleProfile(ConsoleProfile::SeriesS),
-                state.quick_settings.console_profile == ConsoleProfile::SeriesS,
-            ),
-        ],
-    );
+    ctx.draw_segmented(selector, &console_profile_items(profile));
     ry += 54.0;
     ctx.line(
         qs_r.left + 20.0,
@@ -541,47 +782,8 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
     );
     ry += 14.0;
 
-    // 2. Upscaler Preset
-    ctx.draw_text(
-        "Upscaler Backend & Mode",
-        rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ry += 24.0;
-    let up_items: Vec<(&str, ActionId, bool)> = UpscalerPreset::ALL
-        .iter()
-        .map(|&p| {
-            (
-                p.short_label(),
-                ActionId::SetUpscaler(p),
-                state.quick_settings.upscaler == p,
-            )
-        })
-        .collect();
-    ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &up_items);
-    ry += 46.0;
-
-    // 3. Frame Generation Multiplier (Off / 2x..6x)
-    ctx.draw_text(
-        "DLSS Multi-Frame Generation",
-        rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ry += 24.0;
-    let fg_items: Vec<(&str, ActionId, bool)> = FrameGenPreset::ALL
-        .iter()
-        .map(|&p| {
-            (
-                p.label(),
-                ActionId::SetFrameGen(p),
-                state.quick_settings.frame_gen == p,
-            )
-        })
-        .collect();
-    ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &fg_items);
-    ry += 46.0;
+    draw_provider_rows(ctx, state, generator_request, qs_r.left + 20.0, ry, ctrl_w);
+    ry += 2.0 * PROVIDER_HEIGHT;
     ctx.line(
         qs_r.left + 20.0,
         ry,
@@ -627,28 +829,6 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
         resident_allowed,
     );
     ry += 50.0;
-
-    // 5. Full Ray Tracing
-    ctx.draw_text(
-        "Full Ray Tracing (RT Overdrive)",
-        rect_wh(qs_r.left + 20.0, ry, ctrl_w - 86.0, 20.0),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ctx.draw_text(
-        "Uncapped ray-traced shadows, reflections & GI (applies on next launch)",
-        rect_wh(qs_r.left + 20.0, ry + 19.0, ctrl_w - 86.0, 16.0),
-        &ctx.text.caption,
-        theme::TEXT_MUTED,
-    );
-    ctx.draw_toggle(
-        qs_r.right - 68.0,
-        ry + 17.0,
-        state.quick_settings.full_rt,
-        ActionId::ToggleFullRt,
-        true,
-    );
-    ry += 50.0;
     ctx.line(
         qs_r.left + 20.0,
         ry,
@@ -659,7 +839,7 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
     );
     ry += 14.0;
 
-    // 6. F2 Performance HUD Mode
+    // 5. F2 Performance HUD Mode
     ctx.draw_text(
         "F2 Performance Telemetry HUD",
         rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
@@ -867,9 +1047,9 @@ fn draw_play_tab(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, mut y: f3
     );
 
     ctx.draw_text(
-        "All graphics dials remain editable live in-game via F1.",
-        rect_wh(opt_r.left + 18.0, opt_r.bottom - 30.0, row_w, 18.0),
-        &ctx.text.caption,
+        "Choose the upscaler and frame generator separately. PC Health checks XeSS files only. Check F1 in game for runtime status.",
+        rect_wh(opt_r.left + 18.0, opt_r.bottom - 76.0, row_w, 60.0),
+        &ctx.text.caption_wrap,
         theme::TEXT_MUTED,
     );
 
@@ -949,7 +1129,38 @@ fn draw_health_tab(
 
     y += sum_h + 12.0;
 
-    // 7 Structured Check Cards (sized so all 7 fit cleanly without scrolling at 1280x800)
+    // Keep the inventory separate from the seven scored checks.
+    let files = state.health.xess;
+    ctx.draw_card(rect_wh(x, y, w, 46.0), false);
+    ctx.draw_text(
+        "Optional XeSS files",
+        rect_wh(x + 16.0, y, 156.0, 46.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let column = (w - 180.0) / 3.0;
+    for (index, (name, found)) in [
+        ("libxess.dll", files.sr),
+        ("libxess_fg.dll", files.fg),
+        ("libxell.dll", files.xell),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let status = if found { "found" } else { "missing" };
+        ctx.draw_text(
+            &format!("{name} · {status}"),
+            rect_wh(x + 172.0 + index as f32 * column, y, column, 46.0),
+            &ctx.text.caption,
+            if found {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+    }
+    y += 54.0;
+
     for item in &state.health.items {
         let card_h = 66.0;
         let cr = rect_wh(x, y, w, card_h);
@@ -2143,4 +2354,149 @@ fn format_thousands(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_guard_recognizes_the_last_explicit_xess_generator_only() {
+        assert!(ini_requests_xess_fg("frame_generator = 3 ; keep\n"));
+        assert!(ini_requests_xess_fg(
+            "frame_generator = dlss\nFRAME_GENERATOR = XeSs"
+        ));
+        assert!(!ini_requests_xess_fg(
+            "frame_generator = 3\nframe_generator = auto"
+        ));
+        assert!(!ini_requests_xess_fg(
+            "upscaler = xess\nframe_generator = future"
+        ));
+        assert!(!ini_requests_xess_fg("frame_generator = 3.00001"));
+    }
+
+    #[test]
+    fn xess_rate_buttons_are_requests_limited_by_files_and_adapter_hint() {
+        use FrameGenPreset::{Off, X2, X3, X4, X6};
+        let files = XessFiles {
+            sr: false,
+            fg: true,
+            xell: true,
+        };
+        for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Other(0)] {
+            let rates = fg_rates(Provider::Xess, vendor, files);
+            assert_eq!(rates, &[Off, X2]);
+            let items = fg_rate_items(rates, X3);
+            assert!(items.iter().all(|item| !item.2));
+            assert_eq!(items[1].1, ActionId::SetFrameGen(X2));
+        }
+        let intel = fg_rates(Provider::Xess, GpuVendor::Intel, files);
+        assert_eq!(intel, &[Off, X2, X3, X4]);
+        assert!(fg_rate_items(intel, X4)[3].2);
+        assert!(fg_rate_items(intel, X6).iter().all(|item| !item.2));
+        let missing = XessFiles {
+            xell: false,
+            ..files
+        };
+        assert_eq!(fg_rates(Provider::Xess, GpuVendor::Intel, missing), &[Off]);
+        for generator in [
+            Provider::Auto,
+            Provider::Dlss,
+            Provider::Fsr,
+            Provider::Custom,
+        ] {
+            let rates = fg_rates(generator, GpuVendor::Nvidia, missing);
+            assert_eq!(rates, &FrameGenPreset::ALL);
+            assert!(fg_rate_items(rates, X6)[5].2);
+        }
+    }
+
+    #[test]
+    fn provider_rows_offer_only_requests_with_matching_xess_files() {
+        for mask in 0u8..8 {
+            let files = XessFiles {
+                sr: mask & 1 != 0,
+                fg: mask & 2 != 0,
+                xell: mask & 4 != 0,
+            };
+            for (generator, expected, action) in [
+                (false, files.sr, ActionId::SetUpscaler(Provider::Xess)),
+                (
+                    true,
+                    files.fg && files.xell,
+                    ActionId::SetGenerator(Provider::Xess),
+                ),
+            ] {
+                let items = provider_items(Provider::Xess, generator, files);
+                assert_eq!(items.iter().any(|item| item.1 == action), expected);
+                assert_eq!(
+                    items.iter().filter(|item| item.2).count(),
+                    usize::from(expected)
+                );
+                assert_eq!(items.iter().any(|item| item.0 == "Off"), !generator);
+                assert!(
+                    items
+                        .iter()
+                        .take(3)
+                        .map(|item| item.0)
+                        .eq(["Auto", "DLSS", "FSR"])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn display_rows_fit_at_minimum_width_and_health_fits_default_viewport() {
+        let available = theme::MIN_WIDTH as f32 - theme::SIDEBAR_W - 2.0 * theme::CONTENT_PAD;
+        let width = ((available - 18.0) * 0.59).round() - 40.0;
+        let inner = width - PRESET_LABEL_WIDTH - 6.0;
+        assert!(inner / SCALE_PRESETS.len() as f32 >= 56.0);
+        assert!(inner / FrameGenPreset::ALL.len() as f32 >= 56.0);
+        assert!(116.0 + 2.0 * PROVIDER_HEIGHT + 134.0 <= QUICK_HEIGHT);
+        let viewport = theme::DEFAULT_HEIGHT - theme::TOPBAR_H - theme::TOAST_H;
+        assert!(36.0 + 122.0 + 18.0 + QUICK_HEIGHT <= viewport);
+        assert!(36.0 + 88.0 + 54.0 + 7.0 * 74.0 <= viewport);
+    }
+
+    #[test]
+    fn console_pills_match_labels_actions_and_selection() {
+        use ConsoleProfile::*;
+        let expected = [
+            ("Series X", SeriesX),
+            ("PS5 Pro", Ps5Pro),
+            ("Series S", SeriesS),
+        ];
+        for selected in [SeriesX, Ps5Pro, SeriesS] {
+            let items = console_profile_items(selected);
+            for ((label, action, active), (name, profile)) in items.into_iter().zip(expected) {
+                assert_eq!(label, name);
+                assert_eq!(action, ActionId::SetConsoleProfile(profile));
+                assert_eq!(active, profile == selected);
+            }
+        }
+    }
+
+    #[test]
+    fn console_profile_fits_three_pills_at_supported_widths() {
+        let x = theme::SIDEBAR_W + theme::CONTENT_PAD;
+        for (window, label_w, pill_w) in [
+            (theme::MIN_WIDTH as f32, 177.0, 74.0),
+            (theme::DEFAULT_WIDTH, 247.0, 90.0),
+            (1920.0, 624.0, 90.0),
+        ] {
+            let content = window - theme::SIDEBAR_W - 2.0 * theme::CONTENT_PAD;
+            let card = rect_wh(x, 100.0, ((content - 18.0) * 0.59).round(), QUICK_HEIGHT);
+            let y = card.top + 48.0;
+            let (label, selector) = console_profile_layout(card, y);
+            assert_eq!(label.left, card.left + 20.0);
+            assert_eq!(label.right - label.left, label_w);
+            assert_eq!(selector.left - label.right, 12.0);
+            assert_eq!(card.right - selector.right, 20.0);
+            assert_eq!(selector.top, y + 2.0);
+            assert!(selector.bottom < y + 54.0);
+            // draw_segmented insets both sides by 3 DIPs before splitting the hit areas.
+            let count = ConsoleProfile::ALL.len() as f32;
+            assert_eq!((selector.right - selector.left - 6.0) / count, pill_w);
+        }
+    }
 }

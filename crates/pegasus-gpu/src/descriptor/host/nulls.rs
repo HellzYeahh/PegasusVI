@@ -311,3 +311,149 @@ pub(super) fn null_sampler(slot: D3D12_CPU_DESCRIPTOR_HANDLE) {
     // SAFETY: a slot of one of our sampler heaps.
     unsafe { host.device.CreateSampler(&point, slot) };
 }
+
+/// Writes a D3D12-valid typed null descriptor at `slot` matching a promoted
+/// `space2` binding's `(kind, dxil_shape)` contract so unbound/freed conditional
+/// slots read zeros (or discard writes) without triggering a baseline PSO fallback.
+pub(super) fn null_promoted(
+    kind: pegasus_shader::emit::PromotedKind,
+    dxil_shape: u32,
+    slot: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let Some(host) = host() else { return };
+    match kind {
+        pegasus_shader::emit::PromotedKind::Cbv => {
+            let empty = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: `slot` is an owned dynamic slot in this heap.
+            unsafe { host.device.CreateConstantBufferView(Some(&empty), slot) };
+            crate::shows::wrote(slot, None, "null promoted cbv");
+        }
+        pegasus_shader::emit::PromotedKind::RawCbvSrv => {
+            // RawCbvSrv is Root-Only (never placed in a PromotedTable), but keep a valid
+            // R32_TYPELESS raw buffer null SRV for strict exhaustiveness.
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: `slot` is an owned dynamic slot and `desc` defines a valid null raw SRV.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), slot)
+            };
+            crate::shows::wrote(slot, None, "null promoted raw cbv srv");
+        }
+        pegasus_shader::emit::PromotedKind::Srv => {
+            let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                ..Default::default()
+            };
+            match dxil_shape {
+                1 => {
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                    desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    };
+                }
+                4 => {
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    };
+                }
+                5 => {
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                    desc.Anonymous.TextureCube = D3D12_TEXCUBE_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    };
+                }
+                6 => {
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+                    desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    };
+                }
+                7 => {
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    };
+                }
+                _ => {
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    };
+                }
+            }
+            // SAFETY: `slot` is an owned dynamic slot and `desc` defines a valid null SRV.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), slot)
+            };
+            crate::shows::wrote(slot, None, "null promoted srv");
+        }
+        pegasus_shader::emit::PromotedKind::Uav => {
+            let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                ..Default::default()
+            };
+            match dxil_shape {
+                1 => {
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                }
+                4 => {
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    desc.Anonymous.Texture3D = D3D12_TEX3D_UAV {
+                        WSize: u32::MAX,
+                        ..Default::default()
+                    };
+                }
+                6 => {
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                    desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
+                        ArraySize: 1,
+                        ..Default::default()
+                    };
+                }
+                7 => {
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+                        ArraySize: 1,
+                        ..Default::default()
+                    };
+                }
+                _ => {
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                }
+            }
+            // SAFETY: `slot` is an owned dynamic slot and `desc` defines a valid null UAV.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    slot,
+                )
+            };
+            crate::shows::wrote(slot, None, "null promoted uav");
+        }
+    }
+}

@@ -212,7 +212,7 @@ fn pc_total_phys_ram() -> u64 {
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: sized structure.
     if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-        m.ullTotalPhys
+        pegasus_core::sim::clamp_physical_ram(m.ullTotalPhys, m.ullAvailPhys).0
     } else {
         0
     }
@@ -307,7 +307,10 @@ fn resolve_gpu() -> Option<(String, u64)> {
         .position(|&c| c == 0)
         .unwrap_or(adapter_desc.Description.len());
     let name = String::from_utf16_lossy(&adapter_desc.Description[..n]);
-    Some((short_gpu(&name), adapter_desc.DedicatedVideoMemory as u64))
+    Some((
+        short_gpu(&name),
+        pegasus_core::sim::clamp_vram_dedicated(adapter_desc.DedicatedVideoMemory as u64),
+    ))
 }
 
 #[cfg(test)]

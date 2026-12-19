@@ -61,9 +61,15 @@ use crate::barriers::{self, BufferBarrier, GlobalBarrier, TextureBarrier};
 /// Keeps `pegasus-submit` replay latency bounded while collapsing consecutive tiny lists.
 pub(crate) const MAX_MERGED_CMDS: usize = 1024;
 
+/// Expanded merged-stream command cap when Phase 3 `PEGASUS_FG_DAG` is active.
+pub(crate) const MAX_MERGED_CMDS_DAG: usize = 2048;
+
 /// Maximum consecutive micro-stream title lists merged onto a single host command list
 /// (including the opening stream). Prevents 20+ list replay bursts from delaying GPU kick-off.
 pub(crate) const MAX_MERGED_STREAMS: usize = 8;
+
+/// Expanded consecutive micro-stream cap when Phase 3 `PEGASUS_FG_DAG` is active.
+pub(crate) const MAX_MERGED_STREAMS_DAG: usize = 16;
 
 /// Maximum host command lists submitted per incremental `ExecuteCommandLists` chunk on
 /// `pegasus-submit`. Lets the GPU start executing early lists while later `DeferredClose`
@@ -80,6 +86,22 @@ pub(crate) const fn can_merge_stream(
 ) -> bool {
     current_streams < MAX_MERGED_STREAMS
         && current_cmds.saturating_add(incoming_cmds) <= MAX_MERGED_CMDS
+}
+
+/// Runtime-aware stream-merge gate: uses expanded DAG caps when `PEGASUS_FG_DAG` is active
+/// and falls back to baseline [`can_merge_stream`] when `PEGASUS_FG_DAG=0`.
+#[inline]
+pub(crate) fn can_merge_stream_effective(
+    current_cmds: usize,
+    incoming_cmds: usize,
+    current_streams: usize,
+) -> bool {
+    if pegasus_framegraph::dag_enabled() {
+        current_streams < MAX_MERGED_STREAMS_DAG
+            && current_cmds.saturating_add(incoming_cmds) <= MAX_MERGED_CMDS_DAG
+    } else {
+        can_merge_stream(current_cmds, incoming_cmds, current_streams)
+    }
 }
 
 /// Splits a `MainExec` list range into ordered, non-overlapping sub-ranges of at most
@@ -119,6 +141,19 @@ pub(crate) struct RtvSpec {
 pub(crate) struct DsvSpec {
     pub(crate) res_idx: u32,
     pub(crate) desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
+}
+
+/// Captured per-dispatch Phase 3/3C metadata and exact resource-access slice inside [`CmdStream`].
+#[derive(Clone, Copy)]
+struct DispatchMeta {
+    cmd_idx: u32,
+    tag: pegasus_framegraph::tags::FgPassTag,
+    opaque_write: bool,
+    has_writes: bool,
+    reads_opaque: bool,
+    accesses_complete: bool,
+    access_start: u32,
+    access_len: u16,
 }
 
 /// Captured scoped whole-buffer enhanced barrier referencing an interned resource in `CmdStream`.
@@ -236,6 +271,7 @@ pub(crate) enum StreamCmd {
         z: u32,
     },
     ExecuteIndirect {
+        is_graphics: bool,
         sig_idx: u32,
         max_count: u32,
         arg_res_idx: u32,
@@ -246,8 +282,12 @@ pub(crate) enum StreamCmd {
     EnhancedBarrier {
         g_first: u32,
         g_count: u32,
+        b_first: u32,
+        b_count: u32,
         t_first: u32,
         t_count: u32,
+        bg_first: u32,
+        bg_count: u16,
     },
     EnhancedBufferBarrier {
         b_first: u32,
@@ -288,6 +328,10 @@ pub(crate) struct CmdStream {
     buffer_barriers: Vec<StreamBufferBarrier>,
     textures: Vec<TextureBarrier>,
     zones: Vec<ZoneMarkCmd>,
+    /// Phase 3C: flat reusable arena of exact per-dispatch resource accesses captured at bind time.
+    fg_accesses: Vec<pegasus_framegraph::dag::FgResAccess>,
+    /// Phase 3C: flat reusable arena of resolved buffer targets backing pure-buffer global barriers.
+    bg_targets: Vec<crate::shadow::BarrierTargetId>,
     /// True once any GPU work command (draw/dispatch/indirect/copy/clear/barrier) is pushed.
     has_gpu_work: bool,
     /// True once any graphics-pipeline command (draw/mesh/target/fixed-fn/clear) is pushed.
@@ -295,6 +339,24 @@ pub(crate) struct CmdStream {
     /// True if `OMSetRenderTargets` appeared before the first draw/mesh command.
     sets_targets_before_draw: bool,
     seen_draw: bool,
+    /// Phase 3/3C active semantic tag, opacity flags, and bound access slice from `draw/bind.rs`.
+    fg_tag: pegasus_framegraph::tags::FgPassTag,
+    fg_dag_opaque_write: bool,
+    fg_has_writes: bool,
+    fg_reads_opaque: bool,
+    fg_accesses_complete: bool,
+    fg_bound_access_start: u32,
+    fg_bound_access_len: u16,
+    /// True if any bound pipeline in this stream can write arbitrary memory (`SLOT_MEMORY` / `SLOT_STRIDES`).
+    has_hard_opaque_write: bool,
+    /// True if this stream recorded at least one direct compute `Dispatch`.
+    has_dispatch: bool,
+    /// True if this stream recorded any `ExecuteIndirect`.
+    has_indirect: bool,
+    /// True if this stream recorded any `CopyResource`.
+    has_copy_resource: bool,
+    /// Per-dispatch metadata & access slice snapshot for DAG compilation.
+    dispatch_meta: Vec<DispatchMeta>,
 }
 
 // SAFETY: All COM interfaces stored in `CmdStream` are free-threaded D3D12 objects, and
@@ -320,10 +382,24 @@ impl CmdStream {
         self.buffer_barriers.clear();
         self.textures.clear();
         self.zones.clear();
+        self.fg_accesses.clear();
+        self.bg_targets.clear();
         self.has_gpu_work = false;
         self.has_graphics = false;
         self.sets_targets_before_draw = false;
         self.seen_draw = false;
+        self.fg_tag = pegasus_framegraph::tags::FgPassTag::Unknown;
+        self.fg_dag_opaque_write = false;
+        self.fg_has_writes = false;
+        self.fg_reads_opaque = false;
+        self.fg_accesses_complete = false;
+        self.fg_bound_access_start = 0;
+        self.fg_bound_access_len = 0;
+        self.has_hard_opaque_write = false;
+        self.has_dispatch = false;
+        self.has_indirect = false;
+        self.has_copy_resource = false;
+        self.dispatch_meta.clear();
     }
 
     #[inline]
@@ -368,12 +444,14 @@ impl CmdStream {
     #[inline]
     fn intern_resource(&mut self, res: &ID3D12Resource) -> u32 {
         let raw = res.as_raw();
-        if let Some(last) = self.resources.last()
-            && last.as_raw() == raw
-        {
-            return (self.resources.len() - 1) as u32;
+        let len = self.resources.len();
+        let start = len.saturating_sub(16);
+        for idx in (start..len).rev() {
+            if self.resources[idx].as_raw() == raw {
+                return idx as u32;
+            }
         }
-        let idx = self.resources.len() as u32;
+        let idx = len as u32;
         self.resources.push(res.clone());
         idx
     }
@@ -383,9 +461,241 @@ impl CmdStream {
         self.cmds.len()
     }
 
+    /// Only adjacent, standalone globals in this recording can share a wait.
+    /// A global covers aliases too. Never infer independence from resource pointers,
+    /// carry a wait through a command (including a marker), or consult replay state
+    /// shared by multiple lists. Native recording materializes and ends this stream.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn push_barrier(&mut self, globals: &[GlobalBarrier], textures: &[TextureBarrier], diet: bool) {
+        self.push_barrier_all(globals, &[], &[], textures, diet, false);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn push_barrier_all(
+        &mut self,
+        globals: &[GlobalBarrier],
+        buffer_hosts: &[ID3D12Resource],
+        buffers: &[BufferBarrier],
+        textures: &[TextureBarrier],
+        diet: bool,
+        compute: bool,
+    ) {
+        self.push_barrier_all_tagged(globals, buffer_hosts, buffers, textures, &[], diet, compute);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_barrier_all_tagged(
+        &mut self,
+        globals: &[GlobalBarrier],
+        buffer_hosts: &[ID3D12Resource],
+        buffers: &[BufferBarrier],
+        textures: &[TextureBarrier],
+        bg_targets: &[crate::shadow::BarrierTargetId],
+        diet: bool,
+        compute: bool,
+    ) {
+        if diet
+            && buffers.is_empty()
+            && textures.is_empty()
+            && let [next] = globals
+            && let Some(StreamCmd::EnhancedBarrier {
+                g_first,
+                g_count: 1,
+                b_count: 0,
+                t_count: 0,
+                bg_first,
+                bg_count,
+                ..
+            }) = self.cmds.last().copied()
+        {
+            let prev = &mut self.globals[g_first as usize];
+            // Retain one original scope verbatim. Even identical waits must
+            // pass the queue and marker checks before dropping a command.
+            let prev_covers = prev.covers_adjacent(next);
+            let next_covers = !prev_covers && next.covers_adjacent(prev);
+            if prev_covers || next_covers {
+                if next_covers {
+                    *prev = *next;
+                }
+                // Soundness: if EITHER coalesced global barrier is untagged (covers arbitrary
+                // resources), the merged barrier MUST become untagged (`bg_count = 0`). If BOTH
+                // are tagged pure-buffer globals, union their target resource sets!
+                if bg_count == 0 || bg_targets.is_empty() {
+                    if let Some(StreamCmd::EnhancedBarrier { bg_count: bc, .. }) =
+                        self.cmds.last_mut()
+                    {
+                        *bc = 0;
+                    }
+                    return;
+                }
+                let prev_end = bg_first as usize + usize::from(bg_count);
+                if prev_end == self.bg_targets.len() {
+                    let mut combined = usize::from(bg_count);
+                    let mut overflowed = false;
+                    for &t in bg_targets {
+                        let dup = self.bg_targets[bg_first as usize..self.bg_targets.len()]
+                            .iter()
+                            .any(|e| *e == t);
+                        if dup {
+                            continue;
+                        }
+                        if combined >= 32 {
+                            overflowed = true;
+                            break;
+                        }
+                        self.bg_targets.push(t);
+                        combined += 1;
+                    }
+                    if let Some(StreamCmd::EnhancedBarrier { bg_count: bc, .. }) =
+                        self.cmds.last_mut()
+                    {
+                        *bc = if overflowed { 0 } else { combined as u16 };
+                    }
+                } else if let Some(StreamCmd::EnhancedBarrier { bg_count: bc, .. }) =
+                    self.cmds.last_mut()
+                {
+                    *bc = 0;
+                }
+                return;
+            }
+        }
+        if diet
+            && globals.is_empty()
+            && textures.is_empty()
+            && !buffers.is_empty()
+            && let Some(StreamCmd::EnhancedBarrier {
+                g_count: 0,
+                b_first,
+                b_count,
+                t_count: 0,
+                ..
+            }) = self.cmds.last().copied()
+            && (b_first + b_count) as usize == self.buffer_barriers.len()
+        {
+            let prev_start = b_first as usize;
+            let prev_end = self.buffer_barriers.len();
+            // Verify every duplicate-resource pair can merge cleanly before mutating,
+            // preserving `#1334` without ever leaving a partially fused command.
+            let mut can_fuse = true;
+            for (res, b) in buffer_hosts.iter().zip(buffers) {
+                let raw = res.as_raw();
+                if let Some(prev_b) = self.buffer_barriers[prev_start..prev_end]
+                    .iter()
+                    .find(|pb| self.resources[pb.res_idx as usize].as_raw() == raw)
+                {
+                    let mut probe = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                        prev_b.sync_before,
+                        prev_b.sync_after,
+                        prev_b.access_before,
+                        prev_b.access_after,
+                    );
+                    if !pegasus_framegraph::hazard::merge_same_resource_barrier(
+                        &mut probe,
+                        b.desc(),
+                        compute,
+                        false,
+                    ) {
+                        can_fuse = false;
+                        break;
+                    }
+                }
+            }
+            if can_fuse {
+                let mut coalesced = 0u64;
+                for (res, b) in buffer_hosts.iter().zip(buffers) {
+                    let raw = res.as_raw();
+                    if let Some(pos) = self.buffer_barriers[prev_start..]
+                        .iter()
+                        .position(|pb| self.resources[pb.res_idx as usize].as_raw() == raw)
+                    {
+                        let pb = &mut self.buffer_barriers[prev_start + pos];
+                        let mut merged = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                            pb.sync_before,
+                            pb.sync_after,
+                            pb.access_before,
+                            pb.access_after,
+                        );
+                        let ok = pegasus_framegraph::hazard::merge_same_resource_barrier(
+                            &mut merged,
+                            b.desc(),
+                            compute,
+                            false,
+                        );
+                        debug_assert!(ok);
+                        pb.sync_before = merged.sync_before;
+                        pb.sync_after = merged.sync_after;
+                        pb.access_before = merged.access_before;
+                        pb.access_after = merged.access_after;
+                        coalesced += 1;
+                    } else {
+                        let res_idx = self.intern_resource(res);
+                        self.buffer_barriers.push(StreamBufferBarrier {
+                            res_idx,
+                            sync_before: b.sync_before,
+                            sync_after: b.sync_after,
+                            access_before: b.access_before,
+                            access_after: b.access_after,
+                        });
+                    }
+                }
+                if let Some(StreamCmd::EnhancedBarrier { b_count, .. }) = self.cmds.last_mut() {
+                    *b_count = (self.buffer_barriers.len() - prev_start) as u32;
+                }
+                if coalesced > 0 {
+                    pegasus_framegraph::record_buf_barriers_coalesced(coalesced);
+                }
+                return;
+            }
+        }
+        let g_first = self.globals.len() as u32;
+        self.globals.extend_from_slice(globals);
+        let b_first = self.buffer_barriers.len() as u32;
+        for (res, b) in buffer_hosts.iter().zip(buffers) {
+            let res_idx = self.intern_resource(res);
+            self.buffer_barriers.push(StreamBufferBarrier {
+                res_idx,
+                sync_before: b.sync_before,
+                sync_after: b.sync_after,
+                access_before: b.access_before,
+                access_after: b.access_after,
+            });
+        }
+        let b_count = self.buffer_barriers.len() as u32 - b_first;
+        let t_first = self.textures.len() as u32;
+        self.textures.extend_from_slice(textures);
+        let (bg_first, bg_count) = if globals.len() == 1
+            && b_count == 0
+            && textures.is_empty()
+            && !bg_targets.is_empty()
+            && bg_targets.len() <= u16::MAX as usize
+        {
+            let first = self.bg_targets.len() as u32;
+            self.bg_targets.extend_from_slice(bg_targets);
+            (first, bg_targets.len() as u16)
+        } else {
+            (0, 0)
+        };
+        self.cmds.push(StreamCmd::EnhancedBarrier {
+            g_first,
+            g_count: globals.len() as u32,
+            b_first,
+            b_count,
+            t_first,
+            t_count: textures.len() as u32,
+            bg_first,
+            bg_count,
+        });
+    }
+
     /// Replays all captured commands onto `target` while updating `tracker` to elide
     /// redundant descriptor-heap, root-signature, and pipeline-state bindings across
     /// merged streams.
+    ///
+    /// When Phase 3 `PEGASUS_FG_DAG` is active, compiles buffered segments through the
+    /// thread-local O(N) `FgGraph` DAG compiler (barrier pruning, duplicate-clear pruning,
+    /// in-order barrier-free SM wave packing, wave-boundary barrier batching, and
+    /// cross-list Render-Pass continuity fusion). Setting `PEGASUS_FG_DAG=0` bypasses
+    /// directly to the Phase 1 linear replay loop at zero cost.
     pub(crate) fn replay_onto(
         &self,
         target: &crate::host::HostList,
@@ -407,12 +717,1215 @@ impl CmdStream {
             tracker.reset_om_boundary(cmd, cmd_v7, !self.sets_targets_before_draw);
         }
 
-        let mut mesh_iface: Option<ID3D12GraphicsCommandList6> = None;
-        let mut rtv_scratch: [D3D12_CPU_DESCRIPTOR_HANDLE; 8] =
-            [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
-        let mut tex_barrier_scratch: Vec<TextureBarrier> = Vec::new();
-        let mut buf_barrier_scratch: Vec<BufferBarrier> = Vec::new();
+        let mut scratch = ReplayScratch::default();
         let sanitize_barriers = has_prior_work || has_following_work;
+
+        if pegasus_framegraph::dag_enabled() {
+            self.replay_onto_dag(
+                target,
+                cmd,
+                cmd_v7,
+                compute_type,
+                tracker,
+                &mut scratch,
+                is_merged_segment,
+                has_prior_work,
+                has_following_work,
+                sanitize_barriers,
+            );
+            return;
+        }
+
+        for &op in &self.cmds {
+            self.replay_single_cmd(
+                op,
+                target,
+                cmd,
+                cmd_v7,
+                tracker,
+                &mut scratch,
+                is_merged_segment,
+                has_prior_work,
+                has_following_work,
+                sanitize_barriers,
+                false,
+            );
+        }
+    }
+
+    /// Populates `graph` from all captured commands, per-dispatch exact resource accesses,
+    /// indirect argument-buffer reads, and tagged pure-buffer global barriers in `self`.
+    fn build_dag_into(&self, graph: &mut pegasus_framegraph::dag::FgGraph) {
+        use pegasus_framegraph::dag::{FgNodeKind, FgResAccess};
+        use pegasus_framegraph::hazard::{access as fg_a, sync as fg_s};
+        use pegasus_framegraph::tags::FgPassTag;
+
+        thread_local! {
+            static ACCESS_SCRATCH: std::cell::RefCell<Vec<FgResAccess>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        let mut dispatch_cursor = 0usize;
+        let mut lookup_dispatch_meta = |cmd_idx: u32| -> DispatchMeta {
+            while dispatch_cursor < self.dispatch_meta.len()
+                && self.dispatch_meta[dispatch_cursor].cmd_idx < cmd_idx
+            {
+                dispatch_cursor += 1;
+            }
+            if dispatch_cursor < self.dispatch_meta.len()
+                && self.dispatch_meta[dispatch_cursor].cmd_idx == cmd_idx
+            {
+                let meta = self.dispatch_meta[dispatch_cursor];
+                dispatch_cursor += 1;
+                meta
+            } else {
+                // Fail closed when no bind metadata was captured for this dispatch.
+                DispatchMeta {
+                    cmd_idx,
+                    tag: FgPassTag::Unknown,
+                    opaque_write: true,
+                    has_writes: true,
+                    reads_opaque: true,
+                    accesses_complete: false,
+                    access_start: 0,
+                    access_len: 0,
+                }
+            }
+        };
+
+        graph.clear();
+
+        for (idx, &op) in self.cmds.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            match op {
+                // Pure CPU-side state setters and timestamp marks are replayed in exact
+                // monotonic program order via `state_cursor` ahead of each surviving node.
+                StreamCmd::SetDescriptorHeaps { .. }
+                | StreamCmd::SetRootSignature { .. }
+                | StreamCmd::SetPipelineState(_)
+                | StreamCmd::SetRootAddress { .. }
+                | StreamCmd::SetRootConstants { .. }
+                | StreamCmd::SetRootConstant { .. }
+                | StreamCmd::IASetPrimitiveTopology(_)
+                | StreamCmd::IASetVertexBuffers { .. }
+                | StreamCmd::IASetIndexBuffer(_)
+                | StreamCmd::RSSetViewports { .. }
+                | StreamCmd::RSSetScissorRects { .. }
+                | StreamCmd::OMSetBlendFactor(_)
+                | StreamCmd::OMSetStencilRef(_)
+                | StreamCmd::OMSetDepthBounds { .. }
+                | StreamCmd::OMSetRenderTargets { .. }
+                | StreamCmd::CardZoneMark { .. } => {}
+
+                // Graphics draws stay strictly sequential (Phase 4 handles draw bucketing).
+                StreamCmd::DrawInstanced { .. }
+                | StreamCmd::DrawIndexedInstanced { .. }
+                | StreamCmd::DispatchMesh { .. } => {
+                    graph.push_node(
+                        FgNodeKind::GraphicsPass,
+                        FgPassTag::Unknown,
+                        false,
+                        false,
+                        idx_u32,
+                        1,
+                        &[],
+                    );
+                }
+
+                // Compute dispatch: wall on `OpaqueWriteFence` / untracked writes;
+                // carries exact captured SRV/UAV/CBV accesses when Phase 3C resolved them.
+                StreamCmd::Dispatch { .. } => {
+                    let meta = lookup_dispatch_meta(idx_u32);
+                    let kind = if meta.opaque_write {
+                        FgNodeKind::OpaqueWriteFence
+                    } else {
+                        FgNodeKind::Dispatch
+                    };
+                    let start = meta.access_start as usize;
+                    let end = start + usize::from(meta.access_len);
+                    let accesses = if meta.access_len > 0 && end <= self.fg_accesses.len() {
+                        &self.fg_accesses[start..end]
+                    } else {
+                        &[]
+                    };
+                    graph.push_node_classified(
+                        kind,
+                        meta.tag,
+                        meta.opaque_write,
+                        meta.has_writes,
+                        meta.reads_opaque,
+                        meta.accesses_complete,
+                        idx_u32,
+                        1,
+                        accesses,
+                    );
+                }
+
+                // Indirect draw/dispatch: graphics stays `GraphicsPass`; compute injects
+                // whole-resource `INDIRECT_ARGUMENT` reads on `arg_buf` (and `count_buf`) so
+                // an `IndirectDispatch` NEVER packs into its argument-buffer producer's wave.
+                StreamCmd::ExecuteIndirect {
+                    is_graphics,
+                    arg_res_idx,
+                    count_res_idx,
+                    ..
+                } => {
+                    if is_graphics {
+                        graph.push_node(
+                            FgNodeKind::GraphicsPass,
+                            FgPassTag::Unknown,
+                            false,
+                            false,
+                            idx_u32,
+                            1,
+                            &[],
+                        );
+                    } else {
+                        let meta = lookup_dispatch_meta(idx_u32);
+                        let arg_id = self
+                            .resources
+                            .get(arg_res_idx as usize)
+                            .map_or(0, |r| r.as_raw() as u64);
+                        let count_id = if count_res_idx == u32::MAX {
+                            0
+                        } else {
+                            self.resources
+                                .get(count_res_idx as usize)
+                                .map_or(0, |r| r.as_raw() as u64)
+                        };
+                        let missing_arg =
+                            arg_id == 0 || (count_res_idx != u32::MAX && count_id == 0);
+                        if meta.opaque_write || missing_arg {
+                            graph.push_node_tracked(
+                                FgNodeKind::OpaqueWriteFence,
+                                meta.tag,
+                                true,
+                                true,
+                                false,
+                                idx_u32,
+                                1,
+                                &[],
+                            );
+                        } else {
+                            ACCESS_SCRATCH.with_borrow_mut(|bufs| {
+                                bufs.clear();
+                                let start = meta.access_start as usize;
+                                let end = start + usize::from(meta.access_len);
+                                if meta.access_len > 0 && end <= self.fg_accesses.len() {
+                                    bufs.extend_from_slice(&self.fg_accesses[start..end]);
+                                }
+                                bufs.push(FgResAccess::buffer(
+                                    arg_id,
+                                    false,
+                                    fg_s::EXECUTE_INDIRECT | fg_s::COMPUTE_SHADING,
+                                    fg_a::INDIRECT_ARGUMENT | fg_a::SHADER_RESOURCE,
+                                ));
+                                if count_id != 0 {
+                                    bufs.push(FgResAccess::buffer(
+                                        count_id,
+                                        false,
+                                        fg_s::EXECUTE_INDIRECT | fg_s::COMPUTE_SHADING,
+                                        fg_a::INDIRECT_ARGUMENT | fg_a::SHADER_RESOURCE,
+                                    ));
+                                }
+                                graph.push_node_classified(
+                                    FgNodeKind::IndirectDispatch,
+                                    meta.tag,
+                                    false,
+                                    meta.has_writes,
+                                    meta.reads_opaque,
+                                    meta.accesses_complete,
+                                    idx_u32,
+                                    1,
+                                    bufs,
+                                );
+                            });
+                        }
+                    }
+                }
+
+                // Buffer copies carry exact physical `(src, dst)` resource pointers & byte spans.
+                StreamCmd::CopyBufferRegion {
+                    dst_idx,
+                    dst_off,
+                    src_idx,
+                    src_off,
+                    bytes,
+                } => {
+                    let dst_id = self.resources[dst_idx as usize].as_raw() as u64;
+                    let src_id = self.resources[src_idx as usize].as_raw() as u64;
+                    if dst_id == 0 || src_id == 0 {
+                        graph.push_node_tracked(
+                            FgNodeKind::OpaqueWriteFence,
+                            FgPassTag::Unknown,
+                            true,
+                            true,
+                            false,
+                            idx_u32,
+                            1,
+                            &[],
+                        );
+                    } else {
+                        let accesses = [
+                            FgResAccess::buffer_range(
+                                src_id,
+                                src_off,
+                                bytes,
+                                false,
+                                fg_s::COPY,
+                                fg_a::COPY_SOURCE,
+                            ),
+                            FgResAccess::buffer_range(
+                                dst_id,
+                                dst_off,
+                                bytes,
+                                true,
+                                fg_s::COPY,
+                                fg_a::COPY_DEST,
+                            ),
+                        ];
+                        graph.push_node_tracked(
+                            FgNodeKind::Copy,
+                            FgPassTag::Unknown,
+                            false,
+                            false,
+                            true,
+                            idx_u32,
+                            1,
+                            &accesses,
+                        );
+                    }
+                }
+
+                // Whole-resource copies may involve texture aliases or layout transitions; keep
+                // `accesses_complete = false` so barriers are never absorbed across `CopyResource`.
+                StreamCmd::CopyResource { dst_idx, src_idx } => {
+                    let dst_id = self.resources[dst_idx as usize].as_raw() as u64;
+                    let src_id = self.resources[src_idx as usize].as_raw() as u64;
+                    let accesses = [
+                        FgResAccess::buffer(src_id, false, fg_s::COPY, fg_a::COPY_SOURCE),
+                        FgResAccess::buffer(dst_id, true, fg_s::COPY, fg_a::COPY_DEST),
+                    ];
+                    graph.push_node_tracked(
+                        FgNodeKind::Copy,
+                        FgPassTag::Unknown,
+                        false,
+                        false,
+                        false,
+                        idx_u32,
+                        1,
+                        &accesses,
+                    );
+                }
+
+                // Whole-target clears carry a deterministic fingerprint for Pass 1 dedup;
+                // partial-rect clears pass `0` and are never elided.
+                StreamCmd::ClearRenderTargetView {
+                    rtv_idx,
+                    color,
+                    has_rects,
+                    ..
+                } => {
+                    let spec = &self.rtvs[rtv_idx as usize];
+                    let res_id = if spec.res_idx != u32::MAX {
+                        self.resources[spec.res_idx as usize].as_raw() as u64
+                    } else {
+                        0
+                    };
+                    let fp = if has_rects || res_id == 0 {
+                        0
+                    } else {
+                        clear_rtv_fingerprint(res_id, spec.desc.as_ref(), color)
+                    };
+                    graph.push_clear(
+                        FgPassTag::Unknown,
+                        res_id,
+                        fp,
+                        fg_s::RENDER_TARGET,
+                        fg_a::RENDER_TARGET,
+                        idx_u32,
+                        1,
+                    );
+                }
+                StreamCmd::ClearDepthStencilView {
+                    dsv_idx,
+                    flags,
+                    depth,
+                    stencil,
+                    has_rects,
+                    ..
+                } => {
+                    let spec = &self.dsvs[dsv_idx as usize];
+                    let res_id = if spec.res_idx != u32::MAX {
+                        self.resources[spec.res_idx as usize].as_raw() as u64
+                    } else {
+                        0
+                    };
+                    let fp = if has_rects || res_id == 0 {
+                        0
+                    } else {
+                        clear_dsv_fingerprint(res_id, spec.desc.as_ref(), flags, depth, stencil)
+                    };
+                    graph.push_clear(
+                        FgPassTag::Unknown,
+                        res_id,
+                        fp,
+                        fg_s::DEPTH_STENCIL,
+                        fg_a::DEPTH_WRITE,
+                        idx_u32,
+                        1,
+                    );
+                }
+
+                // Enhanced barriers: any texture barrier or heterogeneous multi-barrier stays
+                // a hard wall so exact texture ranges/layouts replay verbatim; homogeneous
+                // scoped buffer barriers and tagged pure-buffer globals participate in Pass 1/2
+                // pruning & SM wave packing.
+                StreamCmd::EnhancedBarrier {
+                    g_first,
+                    g_count,
+                    b_first,
+                    b_count,
+                    t_first,
+                    t_count,
+                    bg_first,
+                    bg_count,
+                } => {
+                    let gs = &self.globals[g_first as usize..g_first as usize + g_count as usize];
+                    let bs = &self.buffer_barriers
+                        [b_first as usize..b_first as usize + b_count as usize];
+                    let ts = &self.textures[t_first as usize..t_first as usize + t_count as usize];
+                    if !ts.is_empty() || (!gs.is_empty() && !bs.is_empty()) || gs.len() > 1 {
+                        graph.push_barrier(
+                            !gs.is_empty(),
+                            fg_s::ALL,
+                            fg_s::ALL,
+                            fg_a::COMMON,
+                            fg_a::COMMON,
+                            true,
+                            idx_u32,
+                            1,
+                            &[],
+                        );
+                    } else if let [g] = gs {
+                        let ([sb, sa], [ab, aa]) = g.parts();
+                        let bg_end = bg_first as usize + usize::from(bg_count);
+                        if bg_count > 0 && bg_end <= self.bg_targets.len() {
+                            ACCESS_SCRATCH.with_borrow_mut(|bufs| {
+                                bufs.clear();
+                                for &t in &self.bg_targets[bg_first as usize..bg_end] {
+                                    bufs.push(FgResAccess::buffer_range(
+                                        t.res_id, t.offset, t.size, false, sa, aa,
+                                    ));
+                                }
+                                graph.push_buffer_global_barrier(sb, sa, ab, aa, idx_u32, 1, bufs);
+                            });
+                        } else {
+                            graph.push_barrier(true, sb, sa, ab, aa, false, idx_u32, 1, &[]);
+                        }
+                    } else if !bs.is_empty() {
+                        let first = bs[0];
+                        let homogeneous = bs.iter().all(|b| {
+                            b.sync_before == first.sync_before
+                                && b.sync_after == first.sync_after
+                                && b.access_before == first.access_before
+                                && b.access_after == first.access_after
+                        });
+                        if homogeneous {
+                            ACCESS_SCRATCH.with_borrow_mut(|bufs| {
+                                bufs.clear();
+                                for b in bs {
+                                    let id = self.resources[b.res_idx as usize].as_raw() as u64;
+                                    bufs.push(FgResAccess::buffer(
+                                        id,
+                                        false,
+                                        b.sync_after,
+                                        b.access_after,
+                                    ));
+                                }
+                                graph.push_barrier(
+                                    false,
+                                    first.sync_before,
+                                    first.sync_after,
+                                    first.access_before,
+                                    first.access_after,
+                                    false,
+                                    idx_u32,
+                                    1,
+                                    bufs,
+                                );
+                            });
+                        } else {
+                            graph.push_barrier(
+                                false,
+                                fg_s::ALL,
+                                fg_s::ALL,
+                                fg_a::COMMON,
+                                fg_a::COMMON,
+                                true,
+                                idx_u32,
+                                1,
+                                &[],
+                            );
+                        }
+                    }
+                }
+                StreamCmd::EnhancedBufferBarrier { b_first, b_count } => {
+                    let bs = &self.buffer_barriers
+                        [b_first as usize..b_first as usize + b_count as usize];
+                    if !bs.is_empty() {
+                        let first = bs[0];
+                        let homogeneous = bs.iter().all(|b| {
+                            b.sync_before == first.sync_before
+                                && b.sync_after == first.sync_after
+                                && b.access_before == first.access_before
+                                && b.access_after == first.access_after
+                        });
+                        if homogeneous {
+                            ACCESS_SCRATCH.with_borrow_mut(|bufs| {
+                                bufs.clear();
+                                for b in bs {
+                                    let id = self.resources[b.res_idx as usize].as_raw() as u64;
+                                    bufs.push(FgResAccess::buffer(
+                                        id,
+                                        false,
+                                        b.sync_after,
+                                        b.access_after,
+                                    ));
+                                }
+                                graph.push_barrier(
+                                    false,
+                                    first.sync_before,
+                                    first.sync_after,
+                                    first.access_before,
+                                    first.access_after,
+                                    false,
+                                    idx_u32,
+                                    1,
+                                    bufs,
+                                );
+                            });
+                        } else {
+                            graph.push_barrier(
+                                false,
+                                fg_s::ALL,
+                                fg_s::ALL,
+                                fg_a::COMMON,
+                                fg_a::COMMON,
+                                true,
+                                idx_u32,
+                                1,
+                                &[],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_onto_dag(
+        &self,
+        target: &crate::host::HostList,
+        cmd: &ID3D12GraphicsCommandList,
+        cmd_v7: &ID3D12GraphicsCommandList7,
+        compute_type: bool,
+        tracker: &mut ReplayTracker,
+        scratch: &mut ReplayScratch,
+        is_merged_segment: bool,
+        has_prior_work: bool,
+        has_following_work: bool,
+        sanitize_barriers: bool,
+    ) {
+        use pegasus_framegraph::dag::{FgGraph, FgPlanOp};
+
+        thread_local! {
+            static REPLAY_DAG: std::cell::RefCell<FgGraph> =
+                std::cell::RefCell::new(FgGraph::new());
+        }
+
+        REPLAY_DAG.with_borrow_mut(|graph| {
+            self.build_dag_into(graph);
+
+            let wave_pack = pegasus_framegraph::dag_wave_pack_enabled();
+            let prefer_global = !pegasus_framegraph::scoped_barriers_enabled();
+            let plan = graph.compile_in_order_wave_pack(compute_type, wave_pack, prefer_global);
+            let stats = plan.stats;
+            if stats.nodes_compiled > 0 {
+                pegasus_framegraph::record_dag_compile(
+                    u64::from(stats.nodes_compiled),
+                    u64::from(stats.waves_packed),
+                    u64::from(stats.barriers_pruned + stats.clears_pruned),
+                    u64::from(stats.opaque_fences),
+                );
+            }
+            if stats.compute_nodes_tracked > 0 || stats.buffer_globals_pruned > 0 {
+                pegasus_framegraph::record_dag_wave_pack(
+                    u64::from(stats.compute_nodes_tracked),
+                    u64::from(stats.buffer_globals_pruned),
+                );
+            }
+
+            // `compile_in_order` guarantees surviving nodes appear in strictly increasing
+            // `payload_start` order, so a single monotonic `state_cursor` replays every
+            // preceding state-setting / `CardZoneMark` command in exact original order while
+            // skipping pruned or wave-fused DAG work/barrier commands.
+            let nodes = plan.nodes;
+            let mut state_cursor = 0usize;
+            for op in plan.ops {
+                match op {
+                    FgPlanOp::Node(node_idx) => {
+                        let cmd_idx = nodes[*node_idx as usize].payload_start as usize;
+                        while state_cursor < cmd_idx {
+                            let cmd_op = self.cmds[state_cursor];
+                            state_cursor += 1;
+                            if is_dag_node_cmd(cmd_op) {
+                                continue;
+                            }
+                            self.replay_single_cmd(
+                                cmd_op,
+                                target,
+                                cmd,
+                                cmd_v7,
+                                tracker,
+                                scratch,
+                                is_merged_segment,
+                                has_prior_work,
+                                has_following_work,
+                                sanitize_barriers,
+                                true,
+                            );
+                        }
+                        self.replay_single_cmd(
+                            self.cmds[cmd_idx],
+                            target,
+                            cmd,
+                            cmd_v7,
+                            tracker,
+                            scratch,
+                            is_merged_segment,
+                            has_prior_work,
+                            has_following_work,
+                            sanitize_barriers,
+                            true,
+                        );
+                        if state_cursor <= cmd_idx {
+                            state_cursor = cmd_idx + 1;
+                        }
+                    }
+                    FgPlanOp::WaveBarrier { start, len } => {
+                        let slice =
+                            &plan.barriers[*start as usize..(*start as usize + *len as usize)];
+                        self.emit_wave_barriers(
+                            target,
+                            cmd_v7,
+                            compute_type,
+                            tracker,
+                            scratch,
+                            slice,
+                        );
+                    }
+                    FgPlanOp::CustomDispatch(_) => {
+                        // Cold-wire hook dispatch placeholder (future Direct RT / ReSTIR passes).
+                    }
+                }
+            }
+
+            // Replay any trailing non-DAG state-setting or `CardZoneMark` commands after the
+            // final surviving node so cross-segment D3D12 bindings remain intact for merged followers.
+            while state_cursor < self.cmds.len() {
+                let cmd_op = self.cmds[state_cursor];
+                state_cursor += 1;
+                if is_dag_node_cmd(cmd_op) {
+                    continue;
+                }
+                self.replay_single_cmd(
+                    cmd_op,
+                    target,
+                    cmd,
+                    cmd_v7,
+                    tracker,
+                    scratch,
+                    is_merged_segment,
+                    has_prior_work,
+                    has_following_work,
+                    sanitize_barriers,
+                    true,
+                );
+            }
+        });
+    }
+
+    fn emit_wave_barriers(
+        &self,
+        target: &crate::host::HostList,
+        cmd_v7: &ID3D12GraphicsCommandList7,
+        compute_type: bool,
+        tracker: &mut ReplayTracker,
+        scratch: &mut ReplayScratch,
+        barriers_in: &[pegasus_framegraph::dag::FgEmittedBarrier],
+    ) {
+        if barriers_in.is_empty() {
+            return;
+        }
+        tracker.invalidate_targets();
+        scratch.wave_globals.clear();
+        scratch.buf_barriers.clear();
+        let scoped = pegasus_framegraph::scoped_barriers_enabled();
+        fn push_global(
+            scratch: &mut ReplayScratch,
+            compute_type: bool,
+            b: &pegasus_framegraph::dag::FgEmittedBarrier,
+        ) {
+            let raw = GlobalBarrier::from_parts(
+                [b.sync_before, b.sync_after],
+                [b.access_before, b.access_after],
+            );
+            scratch
+                .wave_globals
+                .push(if compute_type { raw.for_compute() } else { raw });
+        }
+        fn push_buf(
+            target: &crate::host::HostList,
+            scratch: &mut ReplayScratch,
+            compute_type: bool,
+            res: &ID3D12Resource,
+            b: &pegasus_framegraph::dag::FgEmittedBarrier,
+        ) {
+            let raw_ptr = res.as_raw() as usize;
+            let candidate = BufferBarrier::whole(
+                res,
+                [b.sync_before, b.sync_after],
+                [b.access_before, b.access_after],
+                compute_type,
+            );
+            if let Some(prev) = scratch
+                .buf_barriers
+                .iter_mut()
+                .find(|e| e.resource_ptr() == raw_ptr)
+            {
+                let mut merged = prev.desc();
+                if pegasus_framegraph::hazard::merge_same_resource_barrier(
+                    &mut merged,
+                    candidate.desc(),
+                    compute_type,
+                    false,
+                ) {
+                    prev.set_desc(merged);
+                } else {
+                    scratch.wave_globals.push(candidate.as_global());
+                }
+            } else {
+                target.keep_barrier_buffer(res);
+                scratch.buf_barriers.push(candidate);
+            }
+        }
+        for b in barriers_in {
+            if b.res_id == 0 || !scoped {
+                push_global(scratch, compute_type, b);
+            } else {
+                match crate::heapfeed::expand_fed_wave_barrier(b.res_id) {
+                    crate::heapfeed::FedWaveExpansion::Exact(resolved) => {
+                        for res in resolved.into_iter_owned() {
+                            push_buf(target, scratch, compute_type, &res, b);
+                        }
+                    }
+                    crate::heapfeed::FedWaveExpansion::FallbackGlobal => {
+                        push_global(scratch, compute_type, b);
+                    }
+                    crate::heapfeed::FedWaveExpansion::NotFed => {
+                        if let Some(res) = self
+                            .resources
+                            .iter()
+                            .find(|r| r.as_raw() as u64 == b.res_id)
+                        {
+                            push_buf(target, scratch, compute_type, res, b);
+                        } else {
+                            push_global(scratch, compute_type, b);
+                        }
+                    }
+                }
+            }
+        }
+        coalesce_globals(&mut scratch.wave_globals, compute_type);
+        barriers::record_all_raw(cmd_v7, &scratch.wave_globals, &scratch.buf_barriers, &[]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_single_cmd(
+        &self,
+        op: StreamCmd,
+        target: &crate::host::HostList,
+        cmd: &ID3D12GraphicsCommandList,
+        cmd_v7: &ID3D12GraphicsCommandList7,
+        tracker: &mut ReplayTracker,
+        scratch: &mut ReplayScratch,
+        is_merged_segment: bool,
+        has_prior_work: bool,
+        has_following_work: bool,
+        sanitize_barriers: bool,
+        dag_elisions: bool,
+    ) {
+        match op {
+            StreamCmd::SetDescriptorHeaps { first, count } => {
+                let slice = &self.heaps[first as usize..first as usize + usize::from(count)];
+                let mut raw_pair = [0usize; 2];
+                for (i, h) in slice.iter().enumerate().take(2) {
+                    raw_pair[i] = h.as_raw() as usize;
+                }
+                if tracker.try_elide_heaps(count, raw_pair) {
+                    STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let mut opt_heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+                for (i, h) in slice.iter().enumerate().take(2) {
+                    opt_heaps[i] = Some(h.clone());
+                }
+                // SAFETY: `cmd` is open and heaps are refcounted in `self.heaps`.
+                unsafe { cmd.SetDescriptorHeaps(&opt_heaps[..usize::from(count)]) };
+            }
+            StreamCmd::SetRootSignature { compute, idx } => {
+                let root = &self.roots[idx as usize];
+                let raw = root.as_raw() as usize;
+                if tracker.try_elide_root(compute, raw) {
+                    STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: `cmd` is open and `root` is alive in `self.roots`.
+                unsafe {
+                    if compute {
+                        cmd.SetComputeRootSignature(root);
+                    } else {
+                        cmd.SetGraphicsRootSignature(root);
+                    }
+                }
+            }
+            StreamCmd::SetPipelineState(idx) => {
+                let pso = &self.psos[idx as usize];
+                let raw = pso.as_raw() as usize;
+                if tracker.try_elide_pso(raw) {
+                    STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: `cmd` is open and `pso` is alive in `self.psos`.
+                unsafe { cmd.SetPipelineState(pso) };
+            }
+            StreamCmd::SetRootAddress {
+                compute,
+                kind,
+                param,
+                value,
+            } => {
+                let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
+                // SAFETY: `cmd` is open with the active root signature matching `param`.
+                unsafe {
+                    if compute {
+                        match kind {
+                            ROOT_ARG_SRV => cmd.SetComputeRootShaderResourceView(param, value),
+                            ROOT_ARG_CBV => cmd.SetComputeRootConstantBufferView(param, value),
+                            ROOT_ARG_UAV => cmd.SetComputeRootUnorderedAccessView(param, value),
+                            _ => cmd.SetComputeRootDescriptorTable(param, table),
+                        }
+                    } else {
+                        match kind {
+                            ROOT_ARG_SRV => cmd.SetGraphicsRootShaderResourceView(param, value),
+                            ROOT_ARG_CBV => cmd.SetGraphicsRootConstantBufferView(param, value),
+                            ROOT_ARG_UAV => cmd.SetGraphicsRootUnorderedAccessView(param, value),
+                            _ => cmd.SetGraphicsRootDescriptorTable(param, table),
+                        }
+                    }
+                }
+            }
+            StreamCmd::SetRootConstants {
+                compute,
+                param,
+                first_word,
+                start,
+                count,
+            } => {
+                let words = &self.dwords[start as usize..start as usize + count as usize];
+                // SAFETY: `cmd` is open and `words` matches the active root constant range.
+                unsafe {
+                    if compute {
+                        cmd.SetComputeRoot32BitConstants(
+                            param,
+                            count,
+                            words.as_ptr().cast(),
+                            first_word,
+                        );
+                    } else {
+                        cmd.SetGraphicsRoot32BitConstants(
+                            param,
+                            count,
+                            words.as_ptr().cast(),
+                            first_word,
+                        );
+                    }
+                }
+            }
+            StreamCmd::SetRootConstant {
+                compute,
+                param,
+                value,
+                offset,
+            } => {
+                // SAFETY: `cmd` is open with matching root signature.
+                unsafe {
+                    if compute {
+                        cmd.SetComputeRoot32BitConstant(param, value, offset);
+                    } else {
+                        cmd.SetGraphicsRoot32BitConstant(param, value, offset);
+                    }
+                }
+            }
+            StreamCmd::IASetPrimitiveTopology(topo) => {
+                if dag_elisions && tracker.try_elide_topology(topo) {
+                    STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: `cmd` is an open graphics list.
+                unsafe { cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topo)) };
+            }
+            StreamCmd::IASetVertexBuffers {
+                start_slot,
+                first,
+                count,
+            } => {
+                let views = &self.vbvs[first as usize..first as usize + count as usize];
+                // SAFETY: `cmd` is open and GPU VAs cover live host buffers.
+                unsafe { cmd.IASetVertexBuffers(start_slot, Some(views)) };
+            }
+            StreamCmd::IASetIndexBuffer(view) => {
+                // SAFETY: `cmd` is open and GPU VA covers a live host buffer.
+                unsafe { cmd.IASetIndexBuffer(view.as_ref().map(std::ptr::from_ref)) };
+            }
+            StreamCmd::RSSetViewports { first, count } => {
+                let slice = &self.viewports[first as usize..first as usize + count as usize];
+                // SAFETY: `cmd` is open.
+                unsafe { cmd.RSSetViewports(slice) };
+            }
+            StreamCmd::RSSetScissorRects { first, count } => {
+                let slice = &self.rects[first as usize..first as usize + count as usize];
+                // SAFETY: `cmd` is open.
+                unsafe { cmd.RSSetScissorRects(slice) };
+            }
+            StreamCmd::OMSetBlendFactor(factor) => {
+                const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
+                let effective = factor.unwrap_or(DEFAULT_BLEND);
+                tracker.dirty_blend = effective != DEFAULT_BLEND;
+                // SAFETY: `cmd` is open; always pass a non-null 4-float slice because
+                // NVIDIA's D3D12 driver dereferences `pBlendFactor` without a null check.
+                unsafe { cmd.OMSetBlendFactor(Some(&effective)) };
+            }
+            StreamCmd::OMSetStencilRef(reference) => {
+                tracker.dirty_stencil = reference != 0;
+                // SAFETY: `cmd` is open.
+                unsafe { cmd.OMSetStencilRef(reference) };
+            }
+            StreamCmd::OMSetDepthBounds { low, high } => {
+                tracker.dirty_depth_bounds = low != 0.0 || high != 1.0;
+                if crate::host::host().is_some_and(crate::host::Host::depth_bounds) {
+                    // SAFETY: `cmd_v7` is open and device supports depth bounds test.
+                    unsafe { cmd_v7.OMSetDepthBounds(low, high) };
+                }
+            }
+            StreamCmd::OMSetRenderTargets {
+                first_rtv,
+                rtv_count,
+                dsv_idx,
+            } => {
+                let n = usize::from(rtv_count).min(scratch.rtv_handles.len());
+                if dag_elisions {
+                    let mut key = BoundTargets {
+                        rtv_count: n as u8,
+                        ..BoundTargets::default()
+                    };
+                    for slot in 0..n {
+                        let spec = &self.rtvs[first_rtv as usize + slot];
+                        key.rtv_res[slot] = if spec.res_idx != u32::MAX {
+                            self.resources[spec.res_idx as usize].as_raw() as usize
+                        } else {
+                            0
+                        };
+                        key.rtv_desc[slot] =
+                            spec.desc.as_ref().map(crate::descriptor::host::view_words);
+                    }
+                    if dsv_idx != u32::MAX {
+                        let spec = &self.dsvs[dsv_idx as usize];
+                        key.dsv_res = self.resources[spec.res_idx as usize].as_raw() as usize;
+                        key.dsv_desc = spec.desc.as_ref().map(crate::descriptor::host::view_words);
+                    }
+                    if tracker.try_elide_targets(&key) {
+                        STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+                let Some(gpu) = crate::host::host() else {
+                    return;
+                };
+                for slot in 0..n {
+                    let spec = &self.rtvs[first_rtv as usize + slot];
+                    let res =
+                        (spec.res_idx != u32::MAX).then(|| &self.resources[spec.res_idx as usize]);
+                    scratch.rtv_handles[slot] = gpu.rtv(slot as u32, res, spec.desc.as_ref());
+                }
+                let dsv_handle = (dsv_idx != u32::MAX).then(|| {
+                    let spec = &self.dsvs[dsv_idx as usize];
+                    gpu.dsv(&self.resources[spec.res_idx as usize], spec.desc.as_ref())
+                });
+                let first_ptr = (n > 0).then_some(scratch.rtv_handles.as_ptr());
+                // SAFETY: descriptors just materialized on this thread's TLS target heap.
+                unsafe {
+                    cmd.OMSetRenderTargets(
+                        n as u32,
+                        first_ptr,
+                        false,
+                        dsv_handle.as_ref().map(std::ptr::from_ref),
+                    );
+                }
+            }
+            StreamCmd::ClearRenderTargetView {
+                rtv_idx,
+                color,
+                first_rect,
+                rect_count,
+                has_rects,
+            } => {
+                tracker.invalidate_targets();
+                let Some(gpu) = crate::host::host() else {
+                    return;
+                };
+                let spec = &self.rtvs[rtv_idx as usize];
+                let res = &self.resources[spec.res_idx as usize];
+                let target_view = gpu.rtv(0, Some(res), spec.desc.as_ref());
+                let rects = has_rects.then(|| {
+                    &self.rects[first_rect as usize..first_rect as usize + rect_count as usize]
+                });
+                // SAFETY: `cmd` is open and `target_view` was materialized on this thread.
+                unsafe { cmd.ClearRenderTargetView(target_view, &color, rects) };
+            }
+            StreamCmd::ClearDepthStencilView {
+                dsv_idx,
+                flags,
+                depth,
+                stencil,
+                first_rect,
+                rect_count,
+                has_rects,
+            } => {
+                tracker.invalidate_targets();
+                let Some(gpu) = crate::host::host() else {
+                    return;
+                };
+                let spec = &self.dsvs[dsv_idx as usize];
+                let res = &self.resources[spec.res_idx as usize];
+                let target_view = gpu.dsv(res, spec.desc.as_ref());
+                let rects = has_rects.then(|| {
+                    &self.rects[first_rect as usize..first_rect as usize + rect_count as usize]
+                });
+                // SAFETY: `cmd` is open and `target_view` was materialized on this thread.
+                unsafe {
+                    cmd.ClearDepthStencilView(
+                        target_view,
+                        D3D12_CLEAR_FLAGS(flags),
+                        depth,
+                        stencil,
+                        rects,
+                    );
+                }
+            }
+            StreamCmd::DrawInstanced {
+                vtx,
+                inst,
+                start_vtx,
+                start_inst,
+            } => {
+                // SAFETY: `cmd` is open with draw state bound.
+                unsafe { cmd.DrawInstanced(vtx, inst, start_vtx, start_inst) };
+            }
+            StreamCmd::DrawIndexedInstanced {
+                idx,
+                inst,
+                start_idx,
+                base_vtx,
+                start_inst,
+            } => {
+                // SAFETY: `cmd` is open with draw state bound.
+                unsafe { cmd.DrawIndexedInstanced(idx, inst, start_idx, base_vtx, start_inst) };
+            }
+            StreamCmd::Dispatch { x, y, z } => {
+                // SAFETY: `cmd` is open with compute state bound.
+                unsafe { cmd.Dispatch(x, y, z) };
+            }
+            StreamCmd::DispatchMesh { x, y, z } => {
+                let mesh_list = scratch
+                    .mesh_iface
+                    .get_or_insert_with(|| cmd.cast::<ID3D12GraphicsCommandList6>().unwrap());
+                // SAFETY: `mesh_list` is open with mesh pipeline bound.
+                unsafe { mesh_list.DispatchMesh(x, y, z) };
+            }
+            StreamCmd::ExecuteIndirect {
+                is_graphics: _,
+                sig_idx,
+                max_count,
+                arg_res_idx,
+                arg_off,
+                count_res_idx,
+                count_off,
+            } => {
+                let sig = &self.sigs[sig_idx as usize];
+                let arg_buf = &self.resources[arg_res_idx as usize];
+                let cnt_buf =
+                    (count_res_idx != u32::MAX).then(|| &self.resources[count_res_idx as usize]);
+                // SAFETY: `cmd` is open and all COM objects are refcounted in `self`.
+                unsafe {
+                    cmd.ExecuteIndirect(sig, max_count, arg_buf, arg_off, cnt_buf, count_off);
+                }
+            }
+            StreamCmd::EnhancedBarrier {
+                g_first,
+                g_count,
+                b_first,
+                b_count,
+                t_first,
+                t_count,
+                bg_first: _,
+                bg_count: _,
+            } => {
+                tracker.invalidate_targets();
+                let gs = &self.globals[g_first as usize..g_first as usize + g_count as usize];
+                let bs =
+                    &self.buffer_barriers[b_first as usize..b_first as usize + b_count as usize];
+                let ts = &self.textures[t_first as usize..t_first as usize + t_count as usize];
+                let compute_type = target.is_compute_type();
+                scratch.buf_barriers.clear();
+                for b in bs {
+                    let res = &self.resources[b.res_idx as usize];
+                    target.keep_barrier_buffer(res);
+                    scratch.buf_barriers.push(BufferBarrier::whole(
+                        res,
+                        [b.sync_before, b.sync_after],
+                        [b.access_before, b.access_after],
+                        compute_type,
+                    ));
+                }
+                if sanitize_barriers && !ts.is_empty() {
+                    scratch.tex_barriers.clear();
+                    scratch.tex_barriers.extend_from_slice(ts);
+                    for tb in &mut scratch.tex_barriers {
+                        tb.sanitize_for_merge(has_prior_work, has_following_work);
+                    }
+                    barriers::record_all_raw(
+                        cmd_v7,
+                        gs,
+                        &scratch.buf_barriers,
+                        &scratch.tex_barriers,
+                    );
+                } else {
+                    barriers::record_all_raw(cmd_v7, gs, &scratch.buf_barriers, ts);
+                }
+            }
+            StreamCmd::EnhancedBufferBarrier { b_first, b_count } => {
+                tracker.invalidate_targets();
+                let compute_type = target.is_compute_type();
+                let bs =
+                    &self.buffer_barriers[b_first as usize..b_first as usize + b_count as usize];
+                scratch.buf_barriers.clear();
+                for b in bs {
+                    let res = &self.resources[b.res_idx as usize];
+                    target.keep_barrier_buffer(res);
+                    scratch.buf_barriers.push(BufferBarrier::whole(
+                        res,
+                        [b.sync_before, b.sync_after],
+                        [b.access_before, b.access_after],
+                        compute_type,
+                    ));
+                }
+                barriers::record_buffers_raw(cmd_v7, &scratch.buf_barriers);
+            }
+            StreamCmd::CopyBufferRegion {
+                dst_idx,
+                dst_off,
+                src_idx,
+                src_off,
+                bytes,
+            } => {
+                let dst = &self.resources[dst_idx as usize];
+                let src = &self.resources[src_idx as usize];
+                // SAFETY: `cmd` is open and both buffers are refcounted in `self`.
+                unsafe { cmd.CopyBufferRegion(dst, dst_off, src, src_off, bytes) };
+            }
+            StreamCmd::CopyResource { dst_idx, src_idx } => {
+                tracker.invalidate_targets();
+                let dst = &self.resources[dst_idx as usize];
+                let src = &self.resources[src_idx as usize];
+                // SAFETY: `cmd` is open and both resources are refcounted in `self`.
+                unsafe { cmd.CopyResource(dst, src) };
+            }
+            StreamCmd::CardZoneMark { idx } => {
+                let z = &self.zones[idx as usize];
+                // Suppress redundant leading `list start` marks from merged streams so
+                // `CARD_TIMES=1` reflects the true submitted command-list count.
+                if is_merged_segment && z.is_list_open {
+                    return;
+                }
+                crate::cardzones::record_mark_raw(
+                    cmd,
+                    &target.card_zones,
+                    z.combined_key,
+                    z.outer_scope,
+                    z.label.clone(),
+                );
+            }
+        }
+    }
+
+    /// Returns `true` iff this captured stream is a pure compute-only, non-opaque command
+    /// sequence with strictly compute-queue-legal barriers (Phase 3B `PEGASUS_FG_AUTO_ASYNC`).
+    pub(crate) fn is_auto_async_compute_eligible(&self) -> bool {
+        if self.cmds.is_empty()
+            || self.has_graphics
+            || !self.has_dispatch
+            || self.has_indirect
+            || self.has_copy_resource
+            || self.has_hard_opaque_write
+        {
+            return false;
+        }
+        for tb in &self.textures {
+            if !tb.is_compute_queue_legal() {
+                return false;
+            }
+        }
+        for bb in &self.buffer_barriers {
+            let desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                bb.sync_before,
+                bb.sync_after,
+                bb.access_before,
+                bb.access_after,
+            );
+            if pegasus_framegraph::hazard::sanitize_buffer_barrier(desc, true, false).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Replays a verified pure-compute [`CmdStream`] onto a dedicated `ASYNC_RT`
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` slot, sanitizing all barriers for compute-queue
+    /// legality and returning `(dispatch_calls, touched_resources)`.
+    pub(crate) fn replay_onto_compute_slot(
+        &self,
+        cmd: &ID3D12GraphicsCommandList,
+        cmd_v7: &ID3D12GraphicsCommandList7,
+        zones: &crate::cardzones::ListZones,
+    ) -> (u32, Vec<usize>) {
+        let mut tracker = ReplayTracker::fresh_empty();
+        let mut cmp_globals: Vec<GlobalBarrier> = Vec::new();
+        let mut cmp_buffers: Vec<BufferBarrier> = Vec::new();
+        let mut cmp_textures: Vec<TextureBarrier> = Vec::new();
+        let mut calls = 0u32;
 
         for &op in &self.cmds {
             match op {
@@ -423,316 +1936,79 @@ impl CmdStream {
                         raw_pair[i] = h.as_raw() as usize;
                     }
                     if tracker.try_elide_heaps(count, raw_pair) {
-                        STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let mut opt_heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
                     for (i, h) in slice.iter().enumerate().take(2) {
                         opt_heaps[i] = Some(h.clone());
                     }
-                    // SAFETY: `cmd` is open and heaps are refcounted in `self.heaps`.
+                    // SAFETY: `cmd` is open and heaps are kept alive by `SentAhead::lists`.
                     unsafe { cmd.SetDescriptorHeaps(&opt_heaps[..usize::from(count)]) };
                 }
-                StreamCmd::SetRootSignature { compute, idx } => {
+                StreamCmd::SetRootSignature { compute: true, idx } => {
                     let root = &self.roots[idx as usize];
-                    let raw = root.as_raw() as usize;
-                    if tracker.try_elide_root(compute, raw) {
-                        STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    if tracker.try_elide_root(true, root.as_raw() as usize) {
                         continue;
                     }
-                    // SAFETY: `cmd` is open and `root` is alive in `self.roots`.
-                    unsafe {
-                        if compute {
-                            cmd.SetComputeRootSignature(root);
-                        } else {
-                            cmd.SetGraphicsRootSignature(root);
-                        }
-                    }
+                    // SAFETY: open compute command list and live root signature.
+                    unsafe { cmd.SetComputeRootSignature(root) };
                 }
                 StreamCmd::SetPipelineState(idx) => {
                     let pso = &self.psos[idx as usize];
-                    let raw = pso.as_raw() as usize;
-                    if tracker.try_elide_pso(raw) {
-                        STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    if tracker.try_elide_pso(pso.as_raw() as usize) {
                         continue;
                     }
-                    // SAFETY: `cmd` is open and `pso` is alive in `self.psos`.
+                    // SAFETY: open compute command list and live compute PSO.
                     unsafe { cmd.SetPipelineState(pso) };
                 }
                 StreamCmd::SetRootAddress {
-                    compute,
+                    compute: true,
                     kind,
                     param,
                     value,
                 } => {
                     let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
-                    // SAFETY: `cmd` is open with the active root signature matching `param`.
+                    // SAFETY: open compute command list with active compute root signature.
                     unsafe {
-                        if compute {
-                            match kind {
-                                ROOT_ARG_SRV => cmd.SetComputeRootShaderResourceView(param, value),
-                                ROOT_ARG_CBV => cmd.SetComputeRootConstantBufferView(param, value),
-                                ROOT_ARG_UAV => cmd.SetComputeRootUnorderedAccessView(param, value),
-                                _ => cmd.SetComputeRootDescriptorTable(param, table),
-                            }
-                        } else {
-                            match kind {
-                                ROOT_ARG_SRV => cmd.SetGraphicsRootShaderResourceView(param, value),
-                                ROOT_ARG_CBV => cmd.SetGraphicsRootConstantBufferView(param, value),
-                                ROOT_ARG_UAV => {
-                                    cmd.SetGraphicsRootUnorderedAccessView(param, value)
-                                }
-                                _ => cmd.SetGraphicsRootDescriptorTable(param, table),
-                            }
+                        match kind {
+                            ROOT_ARG_SRV => cmd.SetComputeRootShaderResourceView(param, value),
+                            ROOT_ARG_CBV => cmd.SetComputeRootConstantBufferView(param, value),
+                            ROOT_ARG_UAV => cmd.SetComputeRootUnorderedAccessView(param, value),
+                            _ => cmd.SetComputeRootDescriptorTable(param, table),
                         }
                     }
                 }
                 StreamCmd::SetRootConstants {
-                    compute,
+                    compute: true,
                     param,
                     first_word,
                     start,
                     count,
                 } => {
                     let words = &self.dwords[start as usize..start as usize + count as usize];
-                    // SAFETY: `cmd` is open and `words` matches the active root constant range.
+                    // SAFETY: open compute command list.
                     unsafe {
-                        if compute {
-                            cmd.SetComputeRoot32BitConstants(
-                                param,
-                                count,
-                                words.as_ptr().cast(),
-                                first_word,
-                            );
-                        } else {
-                            cmd.SetGraphicsRoot32BitConstants(
-                                param,
-                                count,
-                                words.as_ptr().cast(),
-                                first_word,
-                            );
-                        }
+                        cmd.SetComputeRoot32BitConstants(
+                            param,
+                            count,
+                            words.as_ptr().cast(),
+                            first_word,
+                        );
                     }
                 }
                 StreamCmd::SetRootConstant {
-                    compute,
+                    compute: true,
                     param,
                     value,
                     offset,
                 } => {
-                    // SAFETY: `cmd` is open with matching root signature.
-                    unsafe {
-                        if compute {
-                            cmd.SetComputeRoot32BitConstant(param, value, offset);
-                        } else {
-                            cmd.SetGraphicsRoot32BitConstant(param, value, offset);
-                        }
-                    }
-                }
-                StreamCmd::IASetPrimitiveTopology(topo) => {
-                    // SAFETY: `cmd` is an open graphics list.
-                    unsafe { cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topo)) };
-                }
-                StreamCmd::IASetVertexBuffers {
-                    start_slot,
-                    first,
-                    count,
-                } => {
-                    let views = &self.vbvs[first as usize..first as usize + count as usize];
-                    // SAFETY: `cmd` is open and GPU VAs cover live host buffers.
-                    unsafe { cmd.IASetVertexBuffers(start_slot, Some(views)) };
-                }
-                StreamCmd::IASetIndexBuffer(view) => {
-                    // SAFETY: `cmd` is open and GPU VA covers a live host buffer.
-                    unsafe { cmd.IASetIndexBuffer(view.as_ref().map(std::ptr::from_ref)) };
-                }
-                StreamCmd::RSSetViewports { first, count } => {
-                    let slice = &self.viewports[first as usize..first as usize + count as usize];
-                    // SAFETY: `cmd` is open.
-                    unsafe { cmd.RSSetViewports(slice) };
-                }
-                StreamCmd::RSSetScissorRects { first, count } => {
-                    let slice = &self.rects[first as usize..first as usize + count as usize];
-                    // SAFETY: `cmd` is open.
-                    unsafe { cmd.RSSetScissorRects(slice) };
-                }
-                StreamCmd::OMSetBlendFactor(factor) => {
-                    const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
-                    let effective = factor.unwrap_or(DEFAULT_BLEND);
-                    tracker.dirty_blend = effective != DEFAULT_BLEND;
-                    // SAFETY: `cmd` is open; always pass a non-null 4-float slice because
-                    // NVIDIA's D3D12 driver dereferences `pBlendFactor` without a null check.
-                    unsafe { cmd.OMSetBlendFactor(Some(&effective)) };
-                }
-                StreamCmd::OMSetStencilRef(reference) => {
-                    tracker.dirty_stencil = reference != 0;
-                    // SAFETY: `cmd` is open.
-                    unsafe { cmd.OMSetStencilRef(reference) };
-                }
-                StreamCmd::OMSetDepthBounds { low, high } => {
-                    tracker.dirty_depth_bounds = low != 0.0 || high != 1.0;
-                    if crate::host::host().is_some_and(crate::host::Host::depth_bounds) {
-                        // SAFETY: `cmd_v7` is open and device supports depth bounds test.
-                        unsafe { cmd_v7.OMSetDepthBounds(low, high) };
-                    }
-                }
-                StreamCmd::OMSetRenderTargets {
-                    first_rtv,
-                    rtv_count,
-                    dsv_idx,
-                } => {
-                    let Some(gpu) = crate::host::host() else {
-                        continue;
-                    };
-                    let n = usize::from(rtv_count).min(rtv_scratch.len());
-                    for slot in 0..n {
-                        let spec = &self.rtvs[first_rtv as usize + slot];
-                        let res = (spec.res_idx != u32::MAX)
-                            .then(|| &self.resources[spec.res_idx as usize]);
-                        rtv_scratch[slot] = gpu.rtv(slot as u32, res, spec.desc.as_ref());
-                    }
-                    let dsv_handle = (dsv_idx != u32::MAX).then(|| {
-                        let spec = &self.dsvs[dsv_idx as usize];
-                        gpu.dsv(&self.resources[spec.res_idx as usize], spec.desc.as_ref())
-                    });
-                    let first_ptr = (n > 0).then_some(rtv_scratch.as_ptr());
-                    // SAFETY: descriptors just materialized on this thread's TLS target heap.
-                    unsafe {
-                        cmd.OMSetRenderTargets(
-                            n as u32,
-                            first_ptr,
-                            false,
-                            dsv_handle.as_ref().map(std::ptr::from_ref),
-                        );
-                    }
-                }
-                StreamCmd::ClearRenderTargetView {
-                    rtv_idx,
-                    color,
-                    first_rect,
-                    rect_count,
-                    has_rects,
-                } => {
-                    let Some(gpu) = crate::host::host() else {
-                        continue;
-                    };
-                    let spec = &self.rtvs[rtv_idx as usize];
-                    let res = &self.resources[spec.res_idx as usize];
-                    let target_view = gpu.rtv(0, Some(res), spec.desc.as_ref());
-                    let rects = has_rects.then(|| {
-                        &self.rects[first_rect as usize..first_rect as usize + rect_count as usize]
-                    });
-                    // SAFETY: `cmd` is open and `target_view` was materialized on this thread.
-                    unsafe { cmd.ClearRenderTargetView(target_view, &color, rects) };
-                }
-                StreamCmd::ClearDepthStencilView {
-                    dsv_idx,
-                    flags,
-                    depth,
-                    stencil,
-                    first_rect,
-                    rect_count,
-                    has_rects,
-                } => {
-                    let Some(gpu) = crate::host::host() else {
-                        continue;
-                    };
-                    let spec = &self.dsvs[dsv_idx as usize];
-                    let res = &self.resources[spec.res_idx as usize];
-                    let target_view = gpu.dsv(res, spec.desc.as_ref());
-                    let rects = has_rects.then(|| {
-                        &self.rects[first_rect as usize..first_rect as usize + rect_count as usize]
-                    });
-                    // SAFETY: `cmd` is open and `target_view` was materialized on this thread.
-                    unsafe {
-                        cmd.ClearDepthStencilView(
-                            target_view,
-                            D3D12_CLEAR_FLAGS(flags),
-                            depth,
-                            stencil,
-                            rects,
-                        );
-                    }
-                }
-                StreamCmd::DrawInstanced {
-                    vtx,
-                    inst,
-                    start_vtx,
-                    start_inst,
-                } => {
-                    // SAFETY: `cmd` is open with draw state bound.
-                    unsafe { cmd.DrawInstanced(vtx, inst, start_vtx, start_inst) };
-                }
-                StreamCmd::DrawIndexedInstanced {
-                    idx,
-                    inst,
-                    start_idx,
-                    base_vtx,
-                    start_inst,
-                } => {
-                    // SAFETY: `cmd` is open with draw state bound.
-                    unsafe { cmd.DrawIndexedInstanced(idx, inst, start_idx, base_vtx, start_inst) };
+                    // SAFETY: open compute command list.
+                    unsafe { cmd.SetComputeRoot32BitConstant(param, value, offset) };
                 }
                 StreamCmd::Dispatch { x, y, z } => {
-                    // SAFETY: `cmd` is open with compute state bound.
+                    calls = calls.saturating_add(1);
+                    // SAFETY: open compute command list with compute PSO/roots bound.
                     unsafe { cmd.Dispatch(x, y, z) };
-                }
-                StreamCmd::DispatchMesh { x, y, z } => {
-                    let mesh_list = mesh_iface
-                        .get_or_insert_with(|| cmd.cast::<ID3D12GraphicsCommandList6>().unwrap());
-                    // SAFETY: `mesh_list` is open with mesh pipeline bound.
-                    unsafe { mesh_list.DispatchMesh(x, y, z) };
-                }
-                StreamCmd::ExecuteIndirect {
-                    sig_idx,
-                    max_count,
-                    arg_res_idx,
-                    arg_off,
-                    count_res_idx,
-                    count_off,
-                } => {
-                    let sig = &self.sigs[sig_idx as usize];
-                    let arg_buf = &self.resources[arg_res_idx as usize];
-                    let cnt_buf = (count_res_idx != u32::MAX)
-                        .then(|| &self.resources[count_res_idx as usize]);
-                    // SAFETY: `cmd` is open and all COM objects are refcounted in `self`.
-                    unsafe {
-                        cmd.ExecuteIndirect(sig, max_count, arg_buf, arg_off, cnt_buf, count_off);
-                    }
-                }
-                StreamCmd::EnhancedBarrier {
-                    g_first,
-                    g_count,
-                    t_first,
-                    t_count,
-                } => {
-                    let gs = &self.globals[g_first as usize..g_first as usize + g_count as usize];
-                    let ts = &self.textures[t_first as usize..t_first as usize + t_count as usize];
-                    if sanitize_barriers && !ts.is_empty() {
-                        tex_barrier_scratch.clear();
-                        tex_barrier_scratch.extend_from_slice(ts);
-                        for tb in &mut tex_barrier_scratch {
-                            tb.sanitize_for_merge(has_prior_work, has_following_work);
-                        }
-                        barriers::record_raw(cmd_v7, gs, &tex_barrier_scratch);
-                    } else {
-                        barriers::record_raw(cmd_v7, gs, ts);
-                    }
-                }
-                StreamCmd::EnhancedBufferBarrier { b_first, b_count } => {
-                    let bs = &self.buffer_barriers
-                        [b_first as usize..b_first as usize + b_count as usize];
-                    buf_barrier_scratch.clear();
-                    for b in bs {
-                        let res = &self.resources[b.res_idx as usize];
-                        buf_barrier_scratch.push(BufferBarrier::whole(
-                            res,
-                            [b.sync_before, b.sync_after],
-                            [b.access_before, b.access_after],
-                            false,
-                        ));
-                    }
-                    barriers::record_buffers_raw(cmd_v7, &buf_barrier_scratch);
                 }
                 StreamCmd::CopyBufferRegion {
                     dst_idx,
@@ -743,33 +2019,174 @@ impl CmdStream {
                 } => {
                     let dst = &self.resources[dst_idx as usize];
                     let src = &self.resources[src_idx as usize];
-                    // SAFETY: `cmd` is open and both buffers are refcounted in `self`.
+                    // SAFETY: open compute command list (`CopyBufferRegion` is compute-legal).
                     unsafe { cmd.CopyBufferRegion(dst, dst_off, src, src_off, bytes) };
                 }
-                StreamCmd::CopyResource { dst_idx, src_idx } => {
-                    let dst = &self.resources[dst_idx as usize];
-                    let src = &self.resources[src_idx as usize];
-                    // SAFETY: `cmd` is open and both resources are refcounted in `self`.
-                    unsafe { cmd.CopyResource(dst, src) };
+                StreamCmd::EnhancedBarrier {
+                    g_first,
+                    g_count,
+                    b_first,
+                    b_count,
+                    t_first,
+                    t_count,
+                    bg_first: _,
+                    bg_count: _,
+                } => {
+                    let gs = &self.globals[g_first as usize..g_first as usize + g_count as usize];
+                    let bs = &self.buffer_barriers
+                        [b_first as usize..b_first as usize + b_count as usize];
+                    let ts = &self.textures[t_first as usize..t_first as usize + t_count as usize];
+                    cmp_globals.clear();
+                    for &g in gs {
+                        cmp_globals.push(g.for_compute());
+                    }
+                    cmp_buffers.clear();
+                    for b in bs {
+                        let res = &self.resources[b.res_idx as usize];
+                        cmp_buffers.push(BufferBarrier::whole(
+                            res,
+                            [b.sync_before, b.sync_after],
+                            [b.access_before, b.access_after],
+                            true,
+                        ));
+                    }
+                    cmp_textures.clear();
+                    for &tb in ts {
+                        cmp_textures.push(tb.for_compute());
+                    }
+                    barriers::record_all_raw(cmd_v7, &cmp_globals, &cmp_buffers, &cmp_textures);
+                }
+                StreamCmd::EnhancedBufferBarrier { b_first, b_count } => {
+                    let bs = &self.buffer_barriers
+                        [b_first as usize..b_first as usize + b_count as usize];
+                    cmp_buffers.clear();
+                    for b in bs {
+                        let res = &self.resources[b.res_idx as usize];
+                        cmp_buffers.push(BufferBarrier::whole(
+                            res,
+                            [b.sync_before, b.sync_after],
+                            [b.access_before, b.access_after],
+                            true,
+                        ));
+                    }
+                    barriers::record_buffers_raw(cmd_v7, &cmp_buffers);
                 }
                 StreamCmd::CardZoneMark { idx } => {
                     let z = &self.zones[idx as usize];
-                    // Suppress redundant leading `list start` marks from merged streams so
-                    // `CARD_TIMES=1` reflects the true submitted command-list count.
-                    if is_merged_segment && z.is_list_open {
-                        continue;
-                    }
                     crate::cardzones::record_mark_raw(
                         cmd,
-                        &target.card_zones,
+                        zones,
                         z.combined_key,
                         z.outer_scope,
                         z.label.clone(),
                     );
                 }
+                // Graphics-only commands cannot exist in an eligible pure-compute stream.
+                _ => {}
             }
         }
+
+        let mut touched: Vec<usize> = Vec::with_capacity(self.resources.len());
+        for res in &self.resources {
+            let p = res.as_raw() as usize;
+            if p != 0 && !touched.contains(&p) {
+                touched.push(p);
+            }
+        }
+        (calls, touched)
     }
+}
+
+#[inline]
+const fn is_dag_node_cmd(op: StreamCmd) -> bool {
+    matches!(
+        op,
+        StreamCmd::DrawInstanced { .. }
+            | StreamCmd::DrawIndexedInstanced { .. }
+            | StreamCmd::Dispatch { .. }
+            | StreamCmd::DispatchMesh { .. }
+            | StreamCmd::ExecuteIndirect { .. }
+            | StreamCmd::CopyBufferRegion { .. }
+            | StreamCmd::CopyResource { .. }
+            | StreamCmd::ClearRenderTargetView { .. }
+            | StreamCmd::ClearDepthStencilView { .. }
+            | StreamCmd::EnhancedBarrier { .. }
+            | StreamCmd::EnhancedBufferBarrier { .. }
+    )
+}
+
+fn clear_rtv_fingerprint(
+    res_ptr: u64,
+    desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    color: [f32; 4],
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(1);
+    mix(res_ptr);
+    if let Some(d) = desc {
+        mix(1);
+        for w in crate::descriptor::host::view_words(d) {
+            mix(u64::from(w));
+        }
+    } else {
+        mix(0);
+    }
+    for c in color {
+        mix(u64::from(c.to_bits()));
+    }
+    h | 1
+}
+
+fn clear_dsv_fingerprint(
+    res_ptr: u64,
+    desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    flags: i32,
+    depth: f32,
+    stencil: u8,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(2);
+    mix(res_ptr);
+    if let Some(d) = desc {
+        mix(1);
+        for w in crate::descriptor::host::view_words(d) {
+            mix(u64::from(w));
+        }
+    } else {
+        mix(0);
+    }
+    mix(u64::from(flags as u32));
+    mix(u64::from(depth.to_bits()));
+    mix(u64::from(stencil));
+    h | 1
+}
+
+#[derive(Default)]
+struct ReplayScratch {
+    mesh_iface: Option<ID3D12GraphicsCommandList6>,
+    rtv_handles: [D3D12_CPU_DESCRIPTOR_HANDLE; 8],
+    tex_barriers: Vec<TextureBarrier>,
+    buf_barriers: Vec<BufferBarrier>,
+    wave_globals: Vec<GlobalBarrier>,
+}
+
+/// Fingerprint of bound OM render-target + depth-stencil views for cross-list
+/// Render-Pass continuity fusion.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct BoundTargets {
+    rtv_count: u8,
+    rtv_res: [usize; 8],
+    rtv_desc: [Option<[u32; 10]>; 8],
+    dsv_res: usize,
+    dsv_desc: Option<[u32; 10]>,
 }
 
 /// Cross-segment D3D12 state tracker used while replaying merged [`CmdStream`] segments
@@ -780,6 +2197,8 @@ pub(crate) struct ReplayTracker {
     gfx_root: usize,
     cmp_root: usize,
     pso: usize,
+    topology: Option<i32>,
+    bound_targets: Option<BoundTargets>,
     dirty_blend: bool,
     dirty_stencil: bool,
     dirty_depth_bounds: bool,
@@ -794,6 +2213,8 @@ impl ReplayTracker {
             gfx_root: 0,
             cmp_root: 0,
             pso: 0,
+            topology: None,
+            bound_targets: None,
             dirty_blend: false,
             dirty_stencil: false,
             dirty_depth_bounds: false,
@@ -809,6 +2230,8 @@ impl ReplayTracker {
             gfx_root: 0,
             cmp_root: 0,
             pso: 0,
+            topology: None,
+            bound_targets: None,
             dirty_blend: true,
             dirty_stencil: true,
             dirty_depth_bounds: true,
@@ -851,6 +2274,29 @@ impl ReplayTracker {
         false
     }
 
+    #[inline]
+    fn try_elide_topology(&mut self, topo: i32) -> bool {
+        if self.topology == Some(topo) {
+            return true;
+        }
+        self.topology = Some(topo);
+        false
+    }
+
+    #[inline]
+    fn try_elide_targets(&mut self, next: &BoundTargets) -> bool {
+        if self.bound_targets.as_ref() == Some(next) {
+            return true;
+        }
+        self.bound_targets = Some(next.clone());
+        false
+    }
+
+    #[inline]
+    fn invalidate_targets(&mut self) {
+        self.bound_targets = None;
+    }
+
     fn reset_om_boundary(
         &mut self,
         cmd: &ID3D12GraphicsCommandList,
@@ -877,11 +2323,21 @@ impl ReplayTracker {
             self.dirty_depth_bounds = false;
         }
         if clear_targets {
+            self.bound_targets = None;
             // SAFETY: unbinds stale render targets when the merged graphics stream draws
             // without setting new render targets first.
             unsafe { cmd.OMSetRenderTargets(0, None, false, None) };
         }
     }
+}
+
+/// Owned scoped `D3D12_BUFFER_BARRIER` entry carried across Coalesce 1.0
+/// `PendingBarriers` and `BarrierBatch` so its COM resource stays alive until
+/// materialized onto the target `HostList`.
+#[derive(Clone)]
+struct OwnedBufferBarrier {
+    resource: ID3D12Resource,
+    desc: pegasus_framegraph::hazard::BufferBarrierDesc,
 }
 
 /// Buffered enhanced-barrier payload shadow-captured from pure `barriers::title_groups`
@@ -894,6 +2350,7 @@ impl ReplayTracker {
 #[derive(Default)]
 struct PendingBarriers {
     globals: Vec<GlobalBarrier>,
+    buffers: Vec<OwnedBufferBarrier>,
     textures: Vec<TextureBarrier>,
 }
 
@@ -1004,6 +2461,24 @@ impl ListCoalesce {
             target.card_zones.reset_last_key();
             let mut tracker = ReplayTracker::fresh_empty();
             s.replay_onto(target, &mut tracker, false, false, false);
+            // Preserve every COM interface recorded onto `target` by `replay_onto` before
+            // clearing `s`: unlike `replay_captured_onto` (whose stream stays alive until
+            // GPU retirement), `materialize_into` clears `s` while `target` is still open.
+            for sig in &s.sigs {
+                target.keep(sig);
+            }
+            for res in &s.resources {
+                target.keep(res);
+            }
+            for pso in &s.psos {
+                target.keep(pso);
+            }
+            for root in &s.roots {
+                target.keep(root);
+            }
+            for heap in &s.heaps {
+                target.keep(heap);
+            }
             s.clear();
             self.stream_len.store(0, Ordering::Relaxed);
             self.stream_has_gpu_work.store(false, Ordering::Relaxed);
@@ -1399,6 +2874,63 @@ impl ListCoalesce {
         })
     }
 
+    /// Records Phase 3/3C `OpaqueWriteFence`, semantic tag, and exact bound resource-access
+    /// hints for the active pipeline bound in `draw/bind.rs`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_fg_bind_with_accesses(
+        &self,
+        tag: pegasus_framegraph::tags::FgPassTag,
+        hard_opaque_write: bool,
+        dag_opaque_write: bool,
+        has_writes: bool,
+        reads_opaque: bool,
+        accesses_complete: bool,
+        accesses: &[pegasus_framegraph::dag::FgResAccess],
+    ) {
+        if !self.stream_capturing.load(Ordering::Acquire) {
+            return;
+        }
+        let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.fg_tag = tag;
+        s.fg_dag_opaque_write = dag_opaque_write;
+        s.fg_has_writes = has_writes || dag_opaque_write;
+        s.fg_reads_opaque = reads_opaque;
+        s.fg_accesses_complete = accesses_complete && !dag_opaque_write && !reads_opaque;
+        if !dag_opaque_write && !accesses.is_empty() && accesses.len() <= u16::MAX as usize {
+            s.fg_bound_access_start = s.fg_accesses.len() as u32;
+            s.fg_bound_access_len = accesses.len() as u16;
+            s.fg_accesses.extend_from_slice(accesses);
+        } else {
+            s.fg_bound_access_start = 0;
+            s.fg_bound_access_len = 0;
+        }
+        if hard_opaque_write {
+            s.has_hard_opaque_write = true;
+        }
+    }
+
+    /// Returns `true` iff this list's captured stream is a pure-compute, non-opaque,
+    /// compute-queue-legal command sequence eligible for Phase 3B auto-async offload.
+    pub(crate) fn is_auto_async_compute_eligible(&self) -> bool {
+        if !self.stream_capturing.load(Ordering::Acquire) {
+            return false;
+        }
+        let s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.is_auto_async_compute_eligible()
+    }
+
+    /// Replays this list's captured pure-compute stream onto an `ASYNC_RT` compute slot.
+    pub(crate) fn replay_onto_compute_slot(
+        &self,
+        cmd: &ID3D12GraphicsCommandList,
+        cmd_v7: &ID3D12GraphicsCommandList7,
+        zones: &crate::cardzones::ListZones,
+    ) -> (u32, Vec<usize>) {
+        let s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.replay_onto_compute_slot(cmd, cmd_v7, zones)
+    }
+
     pub(crate) fn push_dispatch(
         &self,
         target: &crate::host::HostList,
@@ -1407,6 +2939,20 @@ impl ListCoalesce {
         z: u32,
     ) -> bool {
         self.with_stream_or_materialize(target, true, false, |s| {
+            let cmd_idx = s.cmds.len() as u32;
+            s.has_dispatch = true;
+            if pegasus_framegraph::dag_enabled() {
+                s.dispatch_meta.push(DispatchMeta {
+                    cmd_idx,
+                    tag: s.fg_tag,
+                    opaque_write: s.fg_dag_opaque_write,
+                    has_writes: s.fg_has_writes,
+                    reads_opaque: s.fg_reads_opaque,
+                    accesses_complete: s.fg_accesses_complete,
+                    access_start: s.fg_bound_access_start,
+                    access_len: s.fg_bound_access_len,
+                });
+            }
             s.cmds.push(StreamCmd::Dispatch { x, y, z });
         })
     }
@@ -1437,8 +2983,21 @@ impl ListCoalesce {
         count_off: u64,
     ) -> bool {
         self.with_stream_or_materialize(target, true, is_graphics, |s| {
+            let cmd_idx = s.cmds.len() as u32;
+            s.has_indirect = true;
             if is_graphics {
                 s.seen_draw = true;
+            } else if pegasus_framegraph::dag_enabled() {
+                s.dispatch_meta.push(DispatchMeta {
+                    cmd_idx,
+                    tag: s.fg_tag,
+                    opaque_write: s.fg_dag_opaque_write,
+                    has_writes: s.fg_has_writes,
+                    reads_opaque: s.fg_reads_opaque,
+                    accesses_complete: s.fg_accesses_complete,
+                    access_start: s.fg_bound_access_start,
+                    access_len: s.fg_bound_access_len,
+                });
             }
             let sig_idx = s.intern_sig(sig);
             let arg_res_idx = s.intern_resource(arg_buf);
@@ -1447,6 +3006,7 @@ impl ListCoalesce {
                 None => u32::MAX,
             };
             s.cmds.push(StreamCmd::ExecuteIndirect {
+                is_graphics,
                 sig_idx,
                 max_count,
                 arg_res_idx,
@@ -1463,20 +3023,32 @@ impl ListCoalesce {
         globals: &[GlobalBarrier],
         textures: &[TextureBarrier],
     ) -> bool {
-        if globals.is_empty() && textures.is_empty() {
+        self.push_enhanced_barrier_tagged(target, globals, &[], &[], textures, &[])
+    }
+
+    pub(crate) fn push_enhanced_barrier_tagged(
+        &self,
+        target: &crate::host::HostList,
+        globals: &[GlobalBarrier],
+        buffer_hosts: &[ID3D12Resource],
+        buffers: &[BufferBarrier],
+        textures: &[TextureBarrier],
+        bg_targets: &[crate::shadow::BarrierTargetId],
+    ) -> bool {
+        if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
             return self.is_stream_capturing();
         }
+        let compute = target.is_compute_type();
         self.with_stream_or_materialize(target, true, false, |s| {
-            let g_first = s.globals.len() as u32;
-            s.globals.extend_from_slice(globals);
-            let t_first = s.textures.len() as u32;
-            s.textures.extend_from_slice(textures);
-            s.cmds.push(StreamCmd::EnhancedBarrier {
-                g_first,
-                g_count: globals.len() as u32,
-                t_first,
-                t_count: textures.len() as u32,
-            });
+            s.push_barrier_all_tagged(
+                globals,
+                buffer_hosts,
+                buffers,
+                textures,
+                bg_targets,
+                crate::perf_flags::opt_barrier_diet(),
+                compute,
+            );
         })
     }
 
@@ -1536,6 +3108,7 @@ impl ListCoalesce {
         src: &ID3D12Resource,
     ) -> bool {
         self.with_stream_or_materialize(target, true, false, |s| {
+            s.has_copy_resource = true;
             let dst_idx = s.intern_resource(dst);
             let src_idx = s.intern_resource(src);
             s.cmds.push(StreamCmd::CopyResource { dst_idx, src_idx });
@@ -1589,8 +3162,21 @@ impl ListCoalesce {
 
     /// Shadow-captures a `barriers::title_groups` batch while the list is still a
     /// `BARRIER_ONLY` candidate.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn capture_barriers(&self, globals: &[GlobalBarrier], textures: &[TextureBarrier]) {
-        if globals.is_empty() && textures.is_empty() {
+        self.capture_barriers_all(globals, &[], &[], textures);
+    }
+
+    /// Shadow-captures a `barriers::title_groups` batch including owned scoped
+    /// `D3D12_BUFFER_BARRIER`s while the list is still a `BARRIER_ONLY` candidate.
+    pub(crate) fn capture_barriers_all(
+        &self,
+        globals: &[GlobalBarrier],
+        buffer_hosts: &[ID3D12Resource],
+        buffers: &[BufferBarrier],
+        textures: &[TextureBarrier],
+    ) {
+        if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
             return;
         }
         if self.non_pure_barrier.load(Ordering::Relaxed) {
@@ -1599,12 +3185,19 @@ impl ListCoalesce {
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if !p.textures.is_empty() && has_texture_overlap(&p.textures, textures) {
             p.globals.clear();
+            p.buffers.clear();
             p.textures.clear();
             self.has_pending.store(false, Ordering::Release);
             self.non_pure_barrier.store(true, Ordering::Relaxed);
             return;
         }
         p.globals.extend_from_slice(globals);
+        for (res, b) in buffer_hosts.iter().zip(buffers) {
+            p.buffers.push(OwnedBufferBarrier {
+                resource: res.clone(),
+                desc: b.desc(),
+            });
+        }
         p.textures.extend_from_slice(textures);
         self.has_pending.store(true, Ordering::Release);
     }
@@ -1614,6 +3207,7 @@ impl ListCoalesce {
         if self.has_pending.swap(false, Ordering::AcqRel) {
             let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             p.globals.clear();
+            p.buffers.clear();
             p.textures.clear();
         }
     }
@@ -1646,6 +3240,7 @@ impl ListCoalesce {
             segments.push(ReplaySegment::Barriers(flushed));
         }
         accum.globals.extend_from_slice(&p.globals);
+        accum.buffers.extend(p.buffers.iter().cloned());
         accum.textures.extend_from_slice(&p.textures);
     }
 }
@@ -1654,6 +3249,7 @@ impl ListCoalesce {
 #[derive(Default)]
 pub(crate) struct BarrierBatch {
     globals: Vec<GlobalBarrier>,
+    buffers: Vec<OwnedBufferBarrier>,
     textures: Vec<TextureBarrier>,
 }
 
@@ -1752,12 +3348,8 @@ impl DeferredClose {
             let has_following_work = (idx + 1 < seg_count) || has_tail;
             match seg {
                 ReplaySegment::Barriers(batch) => {
-                    batch.flush_merged(
-                        hl.raw_d3d_list_v7(),
-                        compute,
-                        has_prior_work,
-                        has_following_work,
-                    );
+                    tracker.invalidate_targets();
+                    batch.flush_merged(hl, compute, has_prior_work, has_following_work);
                 }
                 ReplaySegment::Stream { source, merged } => {
                     // SAFETY: `source` lives inside `SentAhead::lists` until GPU fence landing.
@@ -1775,9 +3367,74 @@ impl DeferredClose {
         }
         if has_tail {
             self.tail_barriers
-                .flush_merged(hl.raw_d3d_list_v7(), compute, has_prior_work, false);
+                .flush_merged(hl, compute, has_prior_work, false);
         }
         hl.finish_close();
+    }
+
+    #[inline]
+    fn estimated_cmd_count(&self) -> usize {
+        let mut total = self.tail_barriers.entry_count();
+        for seg in &self.segments {
+            match seg {
+                ReplaySegment::Barriers(b) => total += b.entry_count(),
+                ReplaySegment::Stream { source, .. } => {
+                    // SAFETY: `source` lives inside `SentAhead::lists` until GPU fence landing.
+                    let src = unsafe { &**source };
+                    total += src.coalesce.stream_cmd_count();
+                }
+            }
+        }
+        total
+    }
+
+    /// Defense-in-depth disjointness proof before fanning out `batch` across worker threads:
+    /// verifies no two items share a target `HostList`, and no item's target `HostList` is
+    /// simultaneously a stream donor of another item in `batch`.
+    fn all_disjoint_targets(batch: &[Self]) -> bool {
+        for i in 0..batch.len() {
+            let target_i = batch[i].list;
+            for j in (i + 1)..batch.len() {
+                if std::ptr::eq(target_i, batch[j].list) {
+                    return false;
+                }
+            }
+            for (j, other) in batch.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                for seg in &other.segments {
+                    if let ReplaySegment::Stream { source, .. } = seg
+                        && std::ptr::eq(target_i, *source)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Finalizes `batch`, fanning out across the persistent Phase 3 replay worker pool
+    /// whenever `batch` contains `>= 2` disjoint items meeting the parallel threshold.
+    fn finish_slice(batch: &mut [Self]) {
+        if batch.is_empty() {
+            return;
+        }
+        if batch.len() >= 2 && pegasus_framegraph::parallel_replay_enabled() {
+            let total_cmds: usize = batch.iter().map(Self::estimated_cmd_count).sum();
+            if crate::omnissiah_parallel::should_fan_out(batch.len(), total_cmds)
+                && Self::all_disjoint_targets(batch)
+            {
+                crate::omnissiah_parallel::run_deferred_batch(batch, |item| {
+                    item.finish_in_place();
+                });
+                return;
+            }
+        }
+        for item in batch {
+            item.finish_in_place();
+        }
     }
 
     #[inline]
@@ -1786,30 +3443,28 @@ impl DeferredClose {
     }
 
     #[inline]
-    pub(crate) fn finish_all(items: Vec<Self>) {
-        for item in items {
-            item.finish();
-        }
+    pub(crate) fn finish_all(mut items: Vec<Self>) {
+        Self::finish_slice(&mut items);
     }
 
     /// Finalizes every sorted deferred close starting at `*cursor` whose `list_index < end_exclusive`,
     /// advancing `*cursor` past the finished prefix so each incremental `ExecuteCommandLists` chunk
-    /// only closes the command lists it is about to submit.
+    /// only closes the command lists it is about to submit (in parallel when eligible).
     #[inline]
     pub(crate) fn finish_before(items: &mut [Self], cursor: &mut usize, end_exclusive: usize) {
+        let start = *cursor;
         while *cursor < items.len() && items[*cursor].list_index < end_exclusive {
-            items[*cursor].finish_in_place();
             *cursor += 1;
         }
+        Self::finish_slice(&mut items[start..*cursor]);
     }
 
     /// Finalizes any remaining deferred closes from `*cursor` to the end of `items`.
     #[inline]
     pub(crate) fn finish_remaining(items: &mut [Self], cursor: &mut usize) {
-        while *cursor < items.len() {
-            items[*cursor].finish_in_place();
-            *cursor += 1;
-        }
+        let start = *cursor;
+        *cursor = items.len();
+        Self::finish_slice(&mut items[start..]);
     }
 }
 
@@ -1822,14 +3477,21 @@ impl Drop for DeferredClose {
 impl BarrierBatch {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.globals.is_empty() && self.textures.is_empty()
+        self.globals.is_empty() && self.buffers.is_empty() && self.textures.is_empty()
     }
 
-    /// Coalesces accumulated global barriers and emits a single `ID3D12GraphicsCommandList7::Barrier`
-    /// call onto `target`, promoting `SYNC_NONE` texture barriers when folded into a merged list.
+    #[inline]
+    fn entry_count(&self) -> usize {
+        self.globals.len() + self.buffers.len() + self.textures.len()
+    }
+
+    /// Coalesces accumulated global and scoped buffer barriers and emits a single
+    /// `ID3D12GraphicsCommandList7::Barrier` call onto `target_list`, keeping every
+    /// buffer resource alive on `target_list` and promoting `SYNC_NONE` texture
+    /// barriers when folded into a merged list.
     pub(crate) fn flush_merged(
         &mut self,
-        target: &ID3D12GraphicsCommandList7,
+        target_list: &crate::host::HostList,
         compute: bool,
         has_prior_work: bool,
         has_following_work: bool,
@@ -1842,18 +3504,93 @@ impl BarrierBatch {
                 tb.sanitize_for_merge(has_prior_work, has_following_work);
             }
         }
+        // Always deduplicate/merge same-resource buffer barriers to uphold `#1334`.
+        coalesce_owned_buffers(&mut self.buffers, &mut self.globals, compute);
         if crate::perf_flags::opt_barrier_diet() {
             coalesce_globals(&mut self.globals, compute);
         }
-        barriers::record_raw(target, &self.globals, &self.textures);
+        thread_local! {
+            static RAW_BUFFERS: std::cell::RefCell<Vec<BufferBarrier>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        RAW_BUFFERS.with_borrow_mut(|raw_buffers| {
+            raw_buffers.clear();
+            for entry in &self.buffers {
+                target_list.keep_barrier_buffer(&entry.resource);
+                raw_buffers.push(BufferBarrier::from_desc(&entry.resource, entry.desc));
+            }
+            barriers::record_all_raw(
+                target_list.raw_d3d_list_v7(),
+                &self.globals,
+                raw_buffers,
+                &self.textures,
+            );
+            raw_buffers.clear();
+        });
         STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
         self.globals.clear();
+        self.buffers.clear();
         self.textures.clear();
     }
 
     pub(crate) fn clear(&mut self) {
         self.globals.clear();
+        self.buffers.clear();
         self.textures.clear();
+    }
+}
+
+/// Deduplicates and merges owned scoped buffer barriers targeting the same
+/// `ID3D12Resource` across folded barrier-only lists, enforcing D3D12 Debug
+/// Layer rule `#1334`. Conflicting non-mergeable entries fail closed to `globals`.
+fn coalesce_owned_buffers(
+    buffers: &mut Vec<OwnedBufferBarrier>,
+    globals: &mut Vec<GlobalBarrier>,
+    compute: bool,
+) {
+    if buffers.len() < 2 {
+        return;
+    }
+    let mut out_len = 0usize;
+    let mut coalesced = 0u64;
+    for i in 0..buffers.len() {
+        let next_ptr = buffers[i].resource.as_raw() as usize;
+        let next_desc = buffers[i].desc;
+        if let Some(pos) = buffers[..out_len]
+            .iter()
+            .position(|prev| prev.resource.as_raw() as usize == next_ptr)
+        {
+            let mut merged = buffers[pos].desc;
+            if pegasus_framegraph::hazard::merge_same_resource_barrier(
+                &mut merged,
+                next_desc,
+                compute,
+                false,
+            ) {
+                buffers[pos].desc = merged;
+                coalesced += 1;
+            } else {
+                let g1 =
+                    BufferBarrier::from_desc(&buffers[pos].resource, buffers[pos].desc).as_global();
+                let g2 = BufferBarrier::from_desc(&buffers[i].resource, next_desc).as_global();
+                globals.push(if compute { g1.for_compute() } else { g1 });
+                globals.push(if compute { g2.for_compute() } else { g2 });
+                out_len -= 1;
+                if pos < out_len {
+                    buffers.swap(pos, out_len);
+                }
+                pegasus_framegraph::record_global_kept(2);
+            }
+        } else {
+            if out_len != i {
+                buffers.swap(out_len, i);
+            }
+            out_len += 1;
+        }
+    }
+    buffers.truncate(out_len);
+    if coalesced > 0 {
+        pegasus_framegraph::record_buf_barriers_coalesced(coalesced);
     }
 }
 
@@ -2004,10 +3741,148 @@ mod tests {
         test_texture_barrier,
     };
 
-    const SYNC_ALL: u32 = 0x1;
-    const SYNC_COPY: u32 = 0x800;
-    const SYNC_COMPUTE: u32 = 0x200;
-    const ACCESS_COMMON: u32 = 0x0;
+    use windows::Win32::Graphics::Direct3D12 as d3d;
+
+    const SYNC_ALL: u32 = d3d::D3D12_BARRIER_SYNC_ALL.0 as u32;
+    const SYNC_COPY: u32 = d3d::D3D12_BARRIER_SYNC_COPY.0 as u32;
+    const SYNC_COMPUTE: u32 = d3d::D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    const ACCESS_COMMON: u32 = d3d::D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+
+    fn compute_uav(after: u32) -> GlobalBarrier {
+        test_global_barrier([SYNC_COMPUTE; 2], [ACCESS_UNORDERED_ACCESS, after])
+    }
+
+    #[test]
+    fn adjacent_globals_keep_only_an_existing_covering_scope() {
+        let uav = compute_uav(ACCESS_UNORDERED_ACCESS);
+        let srv = compute_uav(ACCESS_SHADER_RESOURCE);
+        let both = compute_uav(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE);
+        let copy = test_global_barrier(
+            [SYNC_COPY, SYNC_COMPUTE],
+            [barriers::ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        );
+        for (first, second, keep) in [
+            (uav, uav, uav),
+            (both, srv, both),
+            (srv, both, both),
+            (uav.for_compute(), both.for_compute(), both.for_compute()),
+        ] {
+            let mut stream = CmdStream::default();
+            stream.push_barrier(&[first], &[], true);
+            stream.push_barrier(&[second], &[], true);
+            assert_eq!(stream.len(), 1);
+            assert_eq!(stream.globals, [keep]);
+        }
+        for (second, diet) in [(uav, false), (srv, true), (copy, true)] {
+            let mut stream = CmdStream::default();
+            stream.push_barrier(&[uav], &[], true);
+            stream.push_barrier(&[second], &[], diet);
+            assert_eq!(stream.len(), 2);
+            assert_eq!(stream.globals, [uav, second]);
+        }
+    }
+
+    #[test]
+    fn opaque_and_queue_specific_waits_are_never_elided_even_next_to_full() {
+        let split = d3d::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+        let none = d3d::D3D12_BARRIER_SYNC_NONE.0 as u32;
+        let no_access = d3d::D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+        let pixel = d3d::D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+        let uav = ACCESS_UNORDERED_ACCESS;
+        let ordinary = compute_uav(uav);
+        for special in [
+            barriers::FULL,
+            barriers::FULL.for_compute(),
+            test_global_barrier([split, SYNC_COMPUTE], [uav; 2]),
+            test_global_barrier([SYNC_COMPUTE, split], [uav; 2]),
+            test_global_barrier([none, SYNC_COMPUTE], [no_access, uav]),
+            test_global_barrier([SYNC_COMPUTE, none], [uav, no_access]),
+            test_global_barrier([SYNC_COMPUTE; 2], [no_access, uav]),
+            test_global_barrier([SYNC_COMPUTE; 2], [uav, no_access | uav]),
+            compute_uav(ACCESS_COMMON),
+            test_global_barrier([pixel; 2], [uav; 2]),
+            test_global_barrier([SYNC_COPY; 2], [uav; 2]),
+            test_global_barrier([u32::MAX; 2], [uav; 2]),
+        ] {
+            for other in [special, ordinary, barriers::FULL] {
+                for pair in [[special, other], [other, special]] {
+                    let mut stream = CmdStream::default();
+                    for wait in pair {
+                        stream.push_barrier(&[wait], &[], true);
+                    }
+                    assert_eq!(stream.len(), 2);
+                    assert_eq!(stream.globals, pair);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intervening_commands_and_alias_transitions_keep_both_waits() {
+        let uav = compute_uav(ACCESS_UNORDERED_ACCESS);
+        for cmd in [
+            StreamCmd::Dispatch { x: 1, y: 1, z: 1 },
+            StreamCmd::CopyResource {
+                dst_idx: 0,
+                src_idx: 1,
+            },
+            StreamCmd::EnhancedBufferBarrier {
+                b_first: 0,
+                b_count: 1,
+            },
+            StreamCmd::CardZoneMark { idx: 0 },
+        ] {
+            let mut stream = CmdStream::default();
+            stream.push_barrier(&[uav], &[], true);
+            stream.cmds.push(cmd);
+            stream.push_barrier(&[uav], &[], true);
+            assert_eq!(stream.len(), 3);
+            assert_eq!(stream.globals, [uav, uav]);
+        }
+
+        // Distinct pointers may alias. Texture batches (including discard)
+        // are opaque even when their accompanying globals are identical.
+        let a = test_texture_barrier(0x1000 as *mut core::ffi::c_void, WHOLE);
+        let b = test_texture_barrier(0x2000 as *mut core::ffi::c_void, WHOLE);
+        let mut stream = CmdStream::default();
+        stream.push_barrier(&[uav], &[], true);
+        stream.push_barrier(&[uav], &[a], true);
+        stream.push_barrier(&[uav], &[b], true);
+        stream.push_barrier(&[uav], &[], true);
+        assert_eq!(stream.len(), 4);
+        assert_eq!(stream.textures.len(), 2);
+        assert_eq!(stream.globals, [uav; 4]);
+
+        let mut batch = CmdStream::default();
+        batch.push_barrier(&[uav], &[], true);
+        batch.push_barrier(&[uav, uav], &[], true);
+        batch.push_barrier(&[uav], &[], true);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.globals, [uav; 4]);
+    }
+
+    #[test]
+    fn global_waits_do_not_carry_between_queues_lists_or_recordings() {
+        let uav = compute_uav(ACCESS_UNORDERED_ACCESS);
+        let direct = ListCoalesce::new(false);
+        let compute = ListCoalesce::new(false);
+        for (list, wait) in [(&direct, uav), (&compute, uav.for_compute())] {
+            list.mark_opened(true);
+            let mut stream = list.stream.lock().unwrap();
+            stream.push_barrier(&[wait], &[], true);
+            assert_eq!(stream.len(), 1);
+            assert_eq!(stream.globals, [wait]);
+        }
+
+        direct.clear_recording();
+        direct.mark_opened(true);
+        let mut recycled = direct.stream.lock().unwrap();
+        assert_eq!(recycled.len(), 0);
+        recycled.push_barrier(&[uav], &[], true);
+        assert_eq!(recycled.len(), 1);
+        assert_eq!(recycled.globals, [uav]);
+        assert_eq!(compute.stream.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn coalesce_globals_dedups_merges_and_collapses_full() {
@@ -2158,5 +4033,397 @@ mod tests {
         assert_eq!(exec_chunks(3..12, 4), vec![3..7, 7..11, 11..12]);
         // Zero chunk size clamps to 1 rather than looping infinitely.
         assert_eq!(exec_chunks(4..7, 0), vec![4..5, 5..6, 6..7]);
+    }
+
+    #[test]
+    fn scoped_buffer_barriers_capture_fold_and_dedup_same_resource() {
+        use pegasus_framegraph::hazard::{BufferBarrierDesc, access as fg_a, sync as fg_s};
+
+        let res_a = crate::host::fake_resource::stand_in(0x10_0000);
+        let res_b = crate::host::fake_resource::stand_in(0x20_0000);
+        let d1 = BufferBarrierDesc::new(
+            fg_s::COMPUTE_SHADING,
+            fg_s::COMPUTE_SHADING,
+            fg_a::UNORDERED_ACCESS,
+            fg_a::SHADER_RESOURCE,
+        );
+        let d2 = BufferBarrierDesc::new(
+            fg_s::COPY,
+            fg_s::EXECUTE_INDIRECT,
+            fg_a::COPY_DEST,
+            fg_a::INDIRECT_ARGUMENT,
+        );
+
+        let b_a1 = BufferBarrier::from_desc(&res_a, d1);
+        let b_a2 = BufferBarrier::from_desc(&res_a, d2);
+        let b_b = BufferBarrier::from_desc(&res_b, d1);
+
+        // Coalesce 2.0 CmdStream stores buffer barriers alongside globals/textures in one op,
+        // and fuses adjacent pure-buffer barriers on the same stream while merging same-resource pairs.
+        let mut stream = CmdStream::default();
+        stream.push_barrier_all(
+            &[],
+            &[res_a.clone(), res_b.clone()],
+            &[b_a1, b_b],
+            &[],
+            true,
+            false,
+        );
+        stream.push_barrier_all(&[], &[res_a.clone()], &[b_a2], &[], true, false);
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream.buffer_barriers.len(), 2);
+        assert_eq!(
+            stream.buffer_barriers[0].sync_before,
+            fg_s::COMPUTE_SHADING | fg_s::COPY
+        );
+        assert_eq!(
+            stream.buffer_barriers[0].sync_after,
+            fg_s::COMPUTE_SHADING | fg_s::EXECUTE_INDIRECT
+        );
+
+        // Coalesce 1.0 capture + fold keeps owned resources and merges duplicates on `res_a`.
+        let c1 = ListCoalesce::new(false);
+        let c2 = ListCoalesce::new(false);
+        c1.capture_barriers_all(&[], &[res_a.clone()], &[b_a1], &[]);
+        c2.capture_barriers_all(&[], &[res_a.clone(), res_b.clone()], &[b_a2, b_b], &[]);
+        assert!(c1.has_pending_barriers());
+        assert!(c2.has_pending_barriers());
+
+        let mut accum = BarrierBatch::default();
+        let mut segments = Vec::new();
+        c1.fold_into_segments(&mut accum, &mut segments);
+        c2.fold_into_segments(&mut accum, &mut segments);
+        assert!(segments.is_empty());
+        assert_eq!(accum.buffers.len(), 3);
+
+        coalesce_owned_buffers(&mut accum.buffers, &mut accum.globals, false);
+        assert!(accum.globals.is_empty());
+        assert_eq!(accum.buffers.len(), 2);
+        assert_eq!(accum.buffers[0].resource.as_raw(), res_a.as_raw());
+        assert_eq!(
+            accum.buffers[0].desc.sync_before,
+            fg_s::COMPUTE_SHADING | fg_s::COPY
+        );
+        assert_eq!(
+            accum.buffers[0].desc.sync_after,
+            fg_s::COMPUTE_SHADING | fg_s::EXECUTE_INDIRECT
+        );
+        assert_eq!(
+            accum.buffers[0].desc.access_before,
+            fg_a::UNORDERED_ACCESS | fg_a::COPY_DEST
+        );
+        assert_eq!(
+            accum.buffers[0].desc.access_after,
+            fg_a::SHADER_RESOURCE | fg_a::INDIRECT_ARGUMENT
+        );
+        assert_eq!(accum.buffers[1].resource.as_raw(), res_b.as_raw());
+    }
+
+    #[test]
+    fn replay_tracker_render_pass_continuity_elides_identical_targets_and_topology() {
+        let mut tr = ReplayTracker::fresh_empty();
+        assert!(!tr.try_elide_topology(4));
+        assert!(tr.try_elide_topology(4));
+        assert!(!tr.try_elide_topology(3));
+
+        let t1 = BoundTargets {
+            rtv_count: 2,
+            rtv_res: [0x1000, 0x2000, 0, 0, 0, 0, 0, 0],
+            rtv_desc: [None; 8],
+            dsv_res: 0x3000,
+            dsv_desc: None,
+        };
+        let t2 = BoundTargets {
+            rtv_count: 1,
+            rtv_res: [0x1000, 0, 0, 0, 0, 0, 0, 0],
+            rtv_desc: [None; 8],
+            dsv_res: 0x3000,
+            dsv_desc: None,
+        };
+        assert!(!tr.try_elide_targets(&t1));
+        assert!(tr.try_elide_targets(&t1));
+        // Intervening barrier invalidates Render-Pass continuity.
+        tr.invalidate_targets();
+        assert!(!tr.try_elide_targets(&t1));
+        assert!(tr.try_elide_targets(&t1));
+        // Different target set re-emits and becomes the new active target set.
+        assert!(!tr.try_elide_targets(&t2));
+        assert!(tr.try_elide_targets(&t2));
+    }
+
+    #[test]
+    fn dag_merge_caps_expand_cleanly_while_preserving_baseline_pins() {
+        assert_eq!(MAX_MERGED_CMDS_DAG, 2048);
+        assert_eq!(MAX_MERGED_STREAMS_DAG, 16);
+        // With default-ON DAG, streams between 1025 and 2048 cmds merge cleanly.
+        if pegasus_framegraph::dag_enabled() {
+            assert!(can_merge_stream_effective(1024, 1024, 1));
+            assert!(!can_merge_stream_effective(1024, 1025, 1));
+            assert!(can_merge_stream_effective(10, 10, 15));
+            assert!(!can_merge_stream_effective(10, 10, 16));
+        } else {
+            assert!(!can_merge_stream_effective(1024, 1, 1));
+            assert!(!can_merge_stream_effective(10, 10, 8));
+        }
+    }
+
+    #[test]
+    fn deferred_close_disjoint_target_check_rejects_overlap_and_donor_aliasing() {
+        let a = 0x1000usize as *const crate::host::HostList;
+        let b = 0x2000usize as *const crate::host::HostList;
+        let c = 0x3000usize as *const crate::host::HostList;
+        let make = |list, segs| DeferredClose {
+            list,
+            list_index: 0,
+            native_prefix: false,
+            segments: segs,
+            tail_barriers: BarrierBatch::default(),
+            finished: true, // prevent Drop from dereferencing synthetic pointers
+        };
+
+        let disjoint = [
+            make(
+                a,
+                vec![ReplaySegment::Stream {
+                    source: c,
+                    merged: false,
+                }],
+            ),
+            make(b, Vec::new()),
+        ];
+        assert!(DeferredClose::all_disjoint_targets(&disjoint));
+
+        // Duplicate target HostList must fail disjointness proof.
+        let dup_target = [make(a, Vec::new()), make(a, Vec::new())];
+        assert!(!DeferredClose::all_disjoint_targets(&dup_target));
+
+        // One item's target appearing as another item's donor must fail disjointness proof.
+        let cross_donor = [
+            make(
+                a,
+                vec![ReplaySegment::Stream {
+                    source: b,
+                    merged: true,
+                }],
+            ),
+            make(b, Vec::new()),
+        ];
+        assert!(!DeferredClose::all_disjoint_targets(&cross_donor));
+    }
+
+    #[test]
+    fn phase3c_cmd_stream_wave_packs_disjoint_dispatches_and_guards_indirect_arg_buffer() {
+        use pegasus_framegraph::dag::{FgGraph, FgPlanOp, FgResAccess};
+        use pegasus_framegraph::hazard::{access as fg_a, sync as fg_s};
+        use pegasus_framegraph::tags::FgPassTag;
+
+        let buf_a = crate::host::fake_resource::stand_in(0x1000);
+        let buf_b = crate::host::fake_resource::stand_in(0x2000);
+        let arg_buf = crate::host::fake_resource::stand_in(0x4000);
+        let id_a = buf_a.as_raw() as u64;
+        let id_b = buf_b.as_raw() as u64;
+        let id_arg = arg_buf.as_raw() as u64;
+        let cs = fg_s::COMPUTE_SHADING;
+        let uav = fg_a::UNORDERED_ACCESS;
+        let srv = fg_a::SHADER_RESOURCE;
+
+        // 1. Two independent compute dispatches separated by pure-buffer global barriers
+        //    pack into ONE barrier-free SM wave in CmdStream -> FgGraph!
+        let mut s = CmdStream::default();
+        let a_start = s.fg_accesses.len() as u32;
+        s.fg_accesses.push(FgResAccess::buffer(id_a, true, cs, uav));
+        s.dispatch_meta.push(DispatchMeta {
+            cmd_idx: 0,
+            tag: FgPassTag::ShadowTileRt,
+            opaque_write: false,
+            has_writes: true,
+            reads_opaque: false,
+            accesses_complete: true,
+            access_start: a_start,
+            access_len: 1,
+        });
+        s.cmds.push(StreamCmd::Dispatch { x: 8, y: 8, z: 1 });
+
+        let g_uav_srv = crate::barriers::test_global_barrier([cs, cs], [uav, srv]);
+        s.push_barrier_all_tagged(
+            &[g_uav_srv],
+            &[],
+            &[],
+            &[],
+            &[crate::shadow::BarrierTargetId {
+                res_id: id_a,
+                offset: 0,
+                size: 0,
+            }],
+            true,
+            false,
+        );
+
+        let b_start = s.fg_accesses.len() as u32;
+        s.fg_accesses.push(FgResAccess::buffer(id_b, true, cs, uav));
+        s.dispatch_meta.push(DispatchMeta {
+            cmd_idx: s.cmds.len() as u32,
+            tag: FgPassTag::GiScreenProbeResolve,
+            opaque_write: false,
+            has_writes: true,
+            reads_opaque: false,
+            accesses_complete: true,
+            access_start: b_start,
+            access_len: 1,
+        });
+        s.cmds.push(StreamCmd::Dispatch { x: 8, y: 8, z: 1 });
+
+        s.push_barrier_all_tagged(
+            &[g_uav_srv],
+            &[],
+            &[],
+            &[],
+            &[crate::shadow::BarrierTargetId {
+                res_id: id_b,
+                offset: 0,
+                size: 0,
+            }],
+            true,
+            false,
+        );
+
+        let mut graph = FgGraph::new();
+        s.build_dag_into(&mut graph);
+        let plan = graph.compile_in_order_wave_pack(false, true, true);
+        assert_eq!(plan.stats.waves_packed, 1);
+        assert_eq!(plan.stats.compute_nodes_tracked, 2);
+        assert_eq!(plan.stats.buffer_globals_pruned, 1);
+        assert_eq!(plan.stats.wave_barriers_emitted, 1);
+        assert!(matches!(
+            plan.ops,
+            [
+                FgPlanOp::Node(0),
+                FgPlanOp::Node(2),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 }
+            ]
+        ));
+
+        // 2. Adjacent global coalescing in `push_barrier_all_tagged` unions tagged targets when
+        //    both are pure-buffer globals, and demotes to untagged (`bg_count == 0`) if either
+        //    global is untagged!
+        let mut s2 = CmdStream::default();
+        s2.push_barrier_all_tagged(
+            &[g_uav_srv],
+            &[],
+            &[],
+            &[],
+            &[crate::shadow::BarrierTargetId {
+                res_id: id_a,
+                offset: 0,
+                size: 0,
+            }],
+            true,
+            false,
+        );
+        s2.push_barrier_all_tagged(
+            &[g_uav_srv],
+            &[],
+            &[],
+            &[],
+            &[crate::shadow::BarrierTargetId {
+                res_id: id_b,
+                offset: 0,
+                size: 0,
+            }],
+            true,
+            false,
+        );
+        assert_eq!(s2.cmds.len(), 1);
+        match s2.cmds[0] {
+            StreamCmd::EnhancedBarrier {
+                bg_first, bg_count, ..
+            } => {
+                assert_eq!(bg_count, 2);
+                let targets = &s2.bg_targets[bg_first as usize..bg_first as usize + 2];
+                assert_eq!(targets[0].res_id, id_a);
+                assert_eq!(targets[1].res_id, id_b);
+            }
+            _ => panic!("expected EnhancedBarrier"),
+        }
+        // Coalescing an untagged global onto the tagged barrier MUST demote `bg_count` to 0!
+        s2.push_barrier_all_tagged(&[g_uav_srv], &[], &[], &[], &[], true, false);
+        assert_eq!(s2.cmds.len(), 1);
+        match s2.cmds[0] {
+            StreamCmd::EnhancedBarrier { bg_count, .. } => assert_eq!(bg_count, 0),
+            _ => panic!("expected EnhancedBarrier"),
+        }
+
+        // 3. Compute `ExecuteIndirect` reading `arg_buf` written by Dispatch 0 MUST split into
+        //    Wave 1 (never packs with writer of `arg_buf`!).
+        let mut s3 = CmdStream::default();
+        let arg_res_idx = s3.intern_resource(&arg_buf);
+        let w_start = s3.fg_accesses.len() as u32;
+        s3.fg_accesses
+            .push(FgResAccess::buffer(id_arg, true, cs, uav));
+        s3.dispatch_meta.push(DispatchMeta {
+            cmd_idx: 0,
+            tag: FgPassTag::Unknown,
+            opaque_write: false,
+            has_writes: true,
+            reads_opaque: false,
+            accesses_complete: true,
+            access_start: w_start,
+            access_len: 1,
+        });
+        s3.cmds.push(StreamCmd::Dispatch { x: 1, y: 1, z: 1 });
+
+        let g_ind = crate::barriers::test_global_barrier(
+            [cs, fg_s::EXECUTE_INDIRECT | cs],
+            [uav, fg_a::INDIRECT_ARGUMENT | srv],
+        );
+        s3.push_barrier_all_tagged(
+            &[g_ind],
+            &[],
+            &[],
+            &[],
+            &[crate::shadow::BarrierTargetId {
+                res_id: id_arg,
+                offset: 0,
+                size: 0,
+            }],
+            true,
+            false,
+        );
+
+        let ind_start = s3.fg_accesses.len() as u32;
+        s3.fg_accesses
+            .push(FgResAccess::buffer(id_a, true, cs, uav));
+        s3.dispatch_meta.push(DispatchMeta {
+            cmd_idx: s3.cmds.len() as u32,
+            tag: FgPassTag::Unknown,
+            opaque_write: false,
+            has_writes: true,
+            reads_opaque: false,
+            accesses_complete: true,
+            access_start: ind_start,
+            access_len: 1,
+        });
+        s3.cmds.push(StreamCmd::ExecuteIndirect {
+            is_graphics: false,
+            sig_idx: 0,
+            max_count: 1,
+            arg_res_idx,
+            arg_off: 0,
+            count_res_idx: u32::MAX,
+            count_off: 0,
+        });
+
+        s3.build_dag_into(&mut graph);
+        let plan3 = graph.compile_in_order_wave_pack(false, true, true);
+        assert_eq!(plan3.stats.waves_packed, 2);
+        assert_eq!(plan3.stats.wave_barriers_emitted, 1);
+        assert!(matches!(
+            plan3.ops,
+            [
+                FgPlanOp::Node(0),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(2)
+            ]
+        ));
     }
 }

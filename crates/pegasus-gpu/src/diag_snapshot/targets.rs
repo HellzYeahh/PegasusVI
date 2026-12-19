@@ -17,11 +17,17 @@ use crate::capture::{encode_rgb8_png, read_back, texels};
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
+/// Shared GPU pass zone label for `F10` forensic snapshot readbacks so readback
+/// bandwidth is attributed separately from RR guide unpack and upscaler dispatch.
+pub(crate) const ZONE_DIAG_READBACK: &str = "layer: diag_snapshot readback";
+
 /// Preview decoding mode tailored to the semantics of each intermediate target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewKind {
     /// Standard color target (8-bit sRGB/UNORM or float HDR tone-mapped via cube-root).
     Color,
+    /// Linear `[0, 1]` FP16 albedo guide (`R16G16B16A16_FLOAT`) encoded to sRGB without auto-stretch.
+    LinearAlbedo,
     /// Depth buffer (hyperbolic / inverted-Z) normalized with percentile + log contrast.
     Depth,
     /// Linear 0..255 local shadow mask (`R8_UINT`).
@@ -286,8 +292,8 @@ pub(crate) fn capture_rr_guides(
         }
     }
     let items: [(&'static str, PreviewKind, Option<&ID3D12Resource>); 4] = [
-        ("diffuse_albedo", PreviewKind::Color, Some(diffuse)),
-        ("specular_albedo", PreviewKind::Color, Some(specular)),
+        ("diffuse_albedo", PreviewKind::LinearAlbedo, Some(diffuse)),
+        ("specular_albedo", PreviewKind::LinearAlbedo, Some(specular)),
         (
             "normals_roughness",
             PreviewKind::NormalsRoughness,
@@ -552,8 +558,17 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
     (captured, skipped)
 }
 
-/// Decodes raw target bytes into a lossless RGB8 PNG preview (downscaled only if
-/// extremely tall like 2048x8192 CSM atlas -> capped cleanly to preserve clarity & speed).
+/// Keep native scene dimensions through 5120x1440. Large shadow atlases
+/// still use a half-size preview.
+fn preview_step(name: &str, w: usize, h: usize) -> usize {
+    if h > 4096 || w > 5120 || (w > 4096 && matches!(name, "shadow_atlas" | "local_shadow_mask")) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Decodes raw target bytes into an RGB8 PNG preview.
 pub(crate) fn encode_target_preview_png(target: &CapturedTargetBytes) -> Option<Vec<u8>> {
     let w = target.width as usize;
     let h = target.height as usize;
@@ -561,8 +576,7 @@ pub(crate) fn encode_target_preview_png(target: &CapturedTargetBytes) -> Option<
         return None;
     }
 
-    // Cap giant shadow atlases (e.g. 2048x8192) by integer stride so PNG write stays crisp & fast.
-    let step = if h > 4096 || w > 4096 { 2usize } else { 1usize };
+    let step = preview_step(target.name, w, h);
     let out_w = (w / step).max(1);
     let out_h = (h / step).max(1);
 
@@ -591,6 +605,16 @@ pub(crate) fn encode_target_preview_png(target: &CapturedTargetBytes) -> Option<
             out_h,
         )?,
         PreviewKind::HitDistance => decode_hit_distance_scanlines(
+            target.format_id as u32,
+            w,
+            h,
+            target.row_pitch,
+            &target.bytes,
+            step,
+            out_w,
+            out_h,
+        )?,
+        PreviewKind::LinearAlbedo => decode_linear_albedo_scanlines(
             target.format_id as u32,
             w,
             h,
@@ -771,6 +795,58 @@ fn decode_depth_scanlines(
     Some(scanlines)
 }
 
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let v = linear.clamp(0.0, 1.0);
+    let srgb = if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_linear_albedo_scanlines(
+    format: u32,
+    src_w: usize,
+    src_h: usize,
+    pitch: usize,
+    rows: &[u8],
+    step: usize,
+    out_w: usize,
+    out_h: usize,
+) -> Option<Vec<u8>> {
+    if !matches!(format, 9 | 10) {
+        let pic = texels::picture(format, src_w, src_h, pitch, rows)?;
+        return Some(rgba_to_rgb_scanlines(
+            &pic.rgba, src_w, src_h, step, out_w, out_h,
+        ));
+    }
+    let mut scanlines = Vec::with_capacity((out_w * 3 + 1) * out_h);
+    for dy in 0..out_h {
+        scanlines.push(0u8);
+        let sy = (dy * step).min(src_h - 1);
+        let row = &rows[sy * pitch..];
+        for dx in 0..out_w {
+            let sx = (dx * step).min(src_w - 1);
+            let p = sx * 8;
+            let rgb = [
+                texels::half_float(u16::from_le_bytes([row[p], row[p + 1]])),
+                texels::half_float(u16::from_le_bytes([row[p + 2], row[p + 3]])),
+                texels::half_float(u16::from_le_bytes([row[p + 4], row[p + 5]])),
+            ];
+            if rgb.iter().any(|c| c.is_nan()) {
+                scanlines.extend_from_slice(&[255, 0, 255]);
+            } else if rgb.iter().any(|c| c.is_infinite()) {
+                scanlines.extend_from_slice(&[0, 255, 255]);
+            } else {
+                scanlines.extend_from_slice(&rgb.map(linear_to_srgb_u8));
+            }
+        }
+    }
+    Some(scanlines)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_normals_scanlines(
     format: u32,
@@ -907,6 +983,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn widescreen_scene_previews_keep_their_pixel_dimensions() {
+        assert_eq!(preview_step("depth", 5120, 1440), 1);
+        assert_eq!(preview_step("shadow_atlas", 2048, 8192), 2);
+        assert_eq!(preview_step("local_shadow_mask", 5120, 4096), 2);
+    }
+
+    #[test]
     fn depth_preview_normalizes_hyperbolic_values_to_valid_png() {
         let mut bytes = Vec::new();
         for y in 0..8u32 {
@@ -955,5 +1038,39 @@ mod tests {
         };
         let png = encode_target_preview_png(&target).expect("normals png encoded");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn linear_albedo_fp16_preview_applies_srgb_gamma_without_auto_stretch() {
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        // Linear 0.21404 maps to ~0.50 sRGB (~127..128) and dark linear 0.01 maps to ~26.
+        assert!((126..=129).contains(&linear_to_srgb_u8(0.214_04)));
+        assert!((24..=27).contains(&linear_to_srgb_u8(0.01)));
+
+        // 2x2 R16G16B16A16_FLOAT with dark albedo (0.01, 0.214, 0.5, 1.0)
+        let f16_dark = 0x211Eu16; // ~0.01
+        let f16_mid = 0x32DAu16; // ~0.214
+        let f16_half = 0x3800u16; // 0.5
+        let f16_one = 0x3C00u16; // 1.0
+        let mut bytes = Vec::new();
+        for _ in 0..4 {
+            for h in [f16_dark, f16_mid, f16_half, f16_one] {
+                bytes.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        let target = CapturedTargetBytes {
+            name: "diffuse_albedo",
+            preview: PreviewKind::LinearAlbedo,
+            format_id: 10,
+            format_name: "R16G16B16A16_FLOAT".to_owned(),
+            width: 2,
+            height: 2,
+            row_pitch: 16,
+            bytes,
+        };
+        let png = encode_target_preview_png(&target).expect("linear albedo png encoded");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() > 64);
     }
 }

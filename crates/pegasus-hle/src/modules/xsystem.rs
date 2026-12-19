@@ -100,15 +100,19 @@ fn text(s: &str) -> [u8; 64] {
     out
 }
 
-/// A struct this large comes back through the caller's buffer, whose
-/// address is also the return value.
-extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
-    let info = AnalyticsInfo {
+fn analytics_for(console: pegasus_gpu::console::Console) -> AnalyticsInfo {
+    AnalyticsInfo {
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
-        form: text(pegasus_gpu::console::current().name()),
-    };
+        form: text(console.analytics_form()),
+    }
+}
+
+/// A struct this large comes back through the caller's buffer, whose
+/// address is also the return value.
+extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    let info = analytics_for(pegasus_gpu::console::current());
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
     out
@@ -162,7 +166,7 @@ mod device_type {
     /// What the title's code maps to each model's device type.
     pub(super) fn console_mode(console: Console) -> u32 {
         match console {
-            Console::SeriesX => 0x64,
+            Console::SeriesX | Console::Ps5Pro => 0x64,
             Console::SeriesS => 0x60,
         }
     }
@@ -284,3 +288,20 @@ mod device_type {
     }
 }
 pub(crate) use device_type::module;
+
+#[cfg(test)]
+mod tests {
+    use pegasus_gpu::console::Console;
+
+    use super::{analytics_for, device_type, text};
+
+    #[test]
+    fn console_mode_and_analytics_report_xbox_hardware() {
+        for profile in [Console::SeriesX, Console::Ps5Pro] {
+            assert_eq!(device_type::console_mode(profile), 0x64);
+            assert_eq!(analytics_for(profile).form, text("Xbox Series X"));
+        }
+        assert_eq!(device_type::console_mode(Console::SeriesS), 0x60);
+        assert_eq!(analytics_for(Console::SeriesS).form, text("Xbox Series S"));
+    }
+}

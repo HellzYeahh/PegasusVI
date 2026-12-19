@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::host_list;
+use super::{host_list, host_list_for, host_list_raw};
 use crate::askwhy::Ask;
 use crate::askwhy::Who::{CopyDest, CopySource};
 use crate::barriers::OwnWait;
@@ -145,7 +145,22 @@ fn for_host(host: &HostList, b: &Barrier) -> Option<Barrier> {
 /// "actions" (none).
 pub(super) extern "system" fn barrier(this: This, count: u32, given: *const Barrier) -> u32 {
     let _span = pegasus_tracy::zone_fine!("list: barrier");
-    let Some(host) = host_list(this) else {
+    if count > 0
+        && !given.is_null()
+        && host_list_raw(this).is_some_and(HostList::has_pending_blas)
+        && crate::rt::try_absorb_scratch_barrier_legacy(this as usize, count, given.cast())
+    {
+        return 0;
+    }
+    if count > 0
+        && !given.is_null()
+        && crate::pegasus_async::is_active()
+        && let Some(hl) = host_list_raw(this)
+        && crate::rt::try_absorb_async_rt_scratch_barrier_legacy(hl, count, given.cast())
+    {
+        return 0;
+    }
+    let Some(host) = host_list_for(this, crate::rt::SuperBatchFlushReason::Barrier) else {
         return 0;
     };
     if given.is_null() {
@@ -195,9 +210,20 @@ pub(super) extern "system" fn barrier_groups(this: This, count: u32, groups: *co
     if count == 0 {
         return;
     }
+    if host_list_raw(this).is_some_and(HostList::has_pending_blas)
+        && crate::rt::try_absorb_scratch_barrier_groups(this as usize, count, groups)
+    {
+        return;
+    }
+    if crate::pegasus_async::is_active()
+        && let Some(hl) = host_list_raw(this)
+        && crate::rt::try_absorb_async_rt_scratch_barrier_groups(hl, count, groups)
+    {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list_for(this, crate::rt::SuperBatchFlushReason::Barrier) {
         let _ordered = crate::barriers::title_groups(host, count, groups);
         #[cfg(feature = "diagnostics")]
         if _ordered {

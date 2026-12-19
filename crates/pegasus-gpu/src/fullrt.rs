@@ -1,35 +1,8 @@
-//! Full RT: an opt-in mode (`full_rt` in the settings file, `PEGASUS_FULL_RT`)
-//! that removes the cost-saving shortcuts of the title's console ray tracing.
-//!
-//! The title's reflections, shadows and GI are hybrid techniques that mix a
-//! traced path with screen-space data, shadow maps, sub-pixel ray rates and a
-//! per-frame ray budget. Full RT swaps the cheap half for the traced half
-//! wherever the title already ships a traced path and the result is better.
-//!
-//! The mode is made of independent features ([`Feature`]), selectable with
-//! `PEGASUS_FULL_RT_PARTS` (comma list); without a selection the default set
-//! ([`Feature::DEFAULT`]) is used:
-//!
-//! | name          | default | effect |
-//! |---------------|---------|--------|
-//! | `reflections` | no      | ray pre-pass programs run their non-SSR twin ([`NON_SSR_TWINS`]) |
-//! | `shadows`     | yes     | our `shaders/replace/full-rt/` builds: every traced sun-shadow tile at the densest rate |
-//! | `dials`       | yes     | the title's RT quality settings forced to their top values ([`DIALS`]) |
-//! | `budget`      | yes     | translator rule: the reflection ray budget drops no ray |
-//! | `local`       | yes     | translator rule: every traced local light shadow at one ray per pixel |
-//!
-//! `reflections` is opt-in only: the SSR march answers rays the RT structures
-//! cannot (far shore reflections on water vanish without it).
-//! `global_illumination_quality` is deliberately absent from [`DIALS`]: at
-//! its top value the GI trace runs at output size, which the title's temporal
-//! filters were never tuned for (trails behind every moving edge).
-//!
-//! The decision is latched once ([`on`]) before the title starts, since
-//! programs are translated and pipelines built from boot on. When off, the
-//! only cost is a flag check at translation and settings time.
+//! Full RT (retired): kept as an always-off stub so `PEGMAN02` pipeline manifest
+//! identity bytes remain unchanged (`0` production shader rebuilds) while stale
+//! `full_rt = on` / `PEGASUS_FULL_RT=1` configs auto-heal silently to off.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One selectable part of Full RT, stored as a bit in a [`Features`] mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +61,7 @@ impl Feature {
 
     /// The `pegasus_shader` Full RT rule bit this feature turns on, if it is a translator rule
     /// (`emit/by_hash/code_full_rt.rs`).
+    #[cfg(test)]
     const fn translator_rule(self) -> u32 {
         match self {
             Feature::Budget => 1,
@@ -129,59 +103,22 @@ fn has(f: Feature) -> bool {
     features() & f.bit() != 0
 }
 
-/// The user's latest request (settings file / menu / env); may differ from the latched state.
-static REQUESTED: AtomicBool = AtomicBool::new(false);
-/// The state latched for this run at the first [`on`] query.
-static LATCHED: OnceLock<bool> = OnceLock::new();
-/// Programs that took a Full RT variant this run (menu counter).
-static VARIANTS_USED: AtomicU64 = AtomicU64::new(0);
+/// Retired no-op: Full RT is permanently disabled so stale configs auto-heal safely.
+pub fn ask(_on: bool) {}
 
-/// Records the request for Full RT. Has no effect on the current run once [`on`] was queried.
-pub fn ask(on: bool) {
-    REQUESTED.store(on, Ordering::Relaxed);
-}
-
-/// Whether Full RT is active this run (latched at the first call).
+/// Full RT is retired and always returns `false`.
 pub fn on() -> bool {
-    *LATCHED.get_or_init(|| {
-        let enable = REQUESTED.load(Ordering::Relaxed);
-        if enable {
-            activate_translator_rules();
-        }
-        enable
-    })
+    false
 }
 
-/// Hands the selected translator rules to `pegasus_shader`. Runs before any program is
-/// translated (the latch happens during boot settings load).
-fn activate_translator_rules() {
-    let selected = features();
-    let rule_bits = Feature::EVERY
-        .into_iter()
-        .filter(|f| selected & f.bit() != 0)
-        .fold(0u32, |bits, f| bits | f.translator_rule());
-    pegasus_shader::emit::set_full_rt(rule_bits);
-    let names: Vec<&str> = Feature::EVERY
-        .into_iter()
-        .filter(|f| selected & f.bit() != 0)
-        .map(Feature::token)
-        .collect();
-    tracing::info!(
-        twins = NON_SSR_TWINS.len(),
-        dials = DIALS.len(),
-        parts = %names.join(","),
-        "Full RT enabled for this session"
-    );
-}
-
-/// The current request, which takes effect at the next start.
+/// Full RT is retired and always returns `false`.
 pub fn asked() -> bool {
-    REQUESTED.load(Ordering::Relaxed)
+    false
 }
 
-/// Title settings forced while the `dials` feature is active: a key of
-/// `pegasus_game::settings::SETTINGS` and its forced value.
-pub const DIALS: &[(&str, f64)] = &[
+/// Historical RT quality dial list (unused while Full RT is retired; kept for regression tests).
+#[cfg(test)]
+const DIALS: &[(&str, f64)] = &[
     ("rt_directional_shadows", 1.0),
     ("rt_local_shadows", 1.0),
     ("rt_dynamic_shadows", 1.0),
@@ -190,72 +127,51 @@ pub const DIALS: &[(&str, f64)] = &[
     ("bvh_quality", 3.0),
 ];
 
-/// Compute programs remapped by the `reflections` feature (16-hex BLAKE3 prefixes as logged):
-/// the `CS_RayPrePass_*_SSR` variant to its pure-traced sibling with the same root layout.
-/// The sun-shadow trace rate variants are NOT twins (tile storage depends on the list rate);
-/// those are handled by the `shadows` replacements instead.
+/// Historical SSR-less pre-pass twins (unused while Full RT is retired).
+#[cfg(test)]
 const NON_SSR_TWINS: &[(&str, &str)] = &[
     ("7168dd781ca7efb9", "fd8393c7f4e0e3da"), // opaque surfaces
     ("edb8e66237fc38e6", "d2b169b82f67ec5b"), // alpha-tested surfaces
     ("11276d0c8bbe180a", "049459e0c78e0d50"), // water
 ];
 
-/// Whether the forced RT quality settings apply this run.
+/// Whether the forced RT quality settings apply this run (always `false`).
 pub fn dials() -> bool {
-    on() && has(Feature::Dials)
+    false
 }
 
 /// The Full RT state that shapes translated or replaced shaders, for the pipeline warm
 /// manifest identity: `[latched, reflections, shadows, dials, budget, local]`.
+/// Preserves the exact default-off byte vector `[0, 0, 1, 1, 1, 1]` so existing
+/// `PEGMAN02` warm manifests remain valid with zero shader rebuilds.
 pub(crate) type IdentityBytes = [u8; 1 + Feature::EVERY.len()];
 
 /// See [`IdentityBytes`].
 pub(crate) fn identity_bytes() -> IdentityBytes {
     let mut id = [0u8; 6];
-    id[0] = on() as u8;
+    id[0] = 0;
     for f in Feature::EVERY {
         id[1 + f as usize] = has(f) as u8;
     }
     id
 }
 
-/// The sibling program to translate in place of compute program `hash`, when the
-/// `reflections` feature is active.
-pub(crate) fn twin(hash: &str, stage: &str) -> Option<&'static str> {
-    let wanted = stage == "compute" && on() && has(Feature::Reflections);
-    if !wanted {
-        return None;
-    }
-    NON_SSR_TWINS
-        .iter()
-        .find_map(|&(src, dst)| (src == hash).then_some(dst))
+/// Full RT is retired; compute programs never remap to SSR-less twins.
+pub(crate) fn twin(_hash: &str, _stage: &str) -> Option<&'static str> {
+    None
 }
 
-/// Whether `shader_replace` should pick a replacement's `full-rt/` build.
+/// Full RT is retired; `shader_replace` never picks `full-rt/` variants.
 pub(crate) fn replacements() -> bool {
-    on() && has(Feature::Shadows)
+    false
 }
 
-/// Counts one program that took a Full RT variant.
-pub(crate) fn twinned() {
-    VARIANTS_USED.fetch_add(1, Ordering::Relaxed);
-}
+/// Retired no-op counter.
+pub(crate) fn twinned() {}
 
-/// The settings-menu status line (empty when Full RT is neither on nor requested).
+/// Retired status line (always empty).
 pub fn status_text() -> String {
-    menu_line(on(), asked(), VARIANTS_USED.load(Ordering::Relaxed))
-}
-
-fn menu_line(active: bool, requested: bool, used: u64) -> String {
-    if active && requested {
-        pegasus_core::i18n::format("status.full_rt_on", &[&used.to_string()])
-    } else if active {
-        pegasus_core::i18n::text("status.full_rt_off_next").to_owned()
-    } else if requested {
-        pegasus_core::i18n::text("status.full_rt_on_next").to_owned()
-    } else {
-        String::new()
-    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -350,5 +266,17 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), DIALS.len());
+    }
+
+    #[test]
+    fn full_rt_is_permanently_disabled_and_preserves_manifest_identity() {
+        ask(true);
+        assert!(!on());
+        assert!(!asked());
+        assert!(!dials());
+        assert!(!replacements());
+        assert_eq!(twin("7168dd781ca7efb9", "compute"), None);
+        assert!(status_text().is_empty());
+        assert_eq!(identity_bytes()[0], 0);
     }
 }

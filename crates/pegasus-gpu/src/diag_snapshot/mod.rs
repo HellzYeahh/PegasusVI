@@ -22,7 +22,7 @@ pub(crate) mod targets;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,8 +110,103 @@ impl FrametimeRing {
 
 static FRAMETIME_RING: Mutex<FrametimeRing> = Mutex::new(FrametimeRing::new());
 
-/// Records one presented frame sample into the always-on 300-frame rolling ring buffer.
-/// Zero heap allocation.
+/// Lock-free 64-frame rolling draw-count ring capacity (power of two).
+pub(crate) const DRAW_RING_CAP: usize = 64;
+
+/// Lock-free 64-frame rolling draw-count ring recorded once per frame present
+/// for `pacing_signature.draw_sawtooth_sd`.
+struct LockFreeDrawRing {
+    slots: [AtomicU32; DRAW_RING_CAP],
+    count: AtomicU64,
+}
+
+impl LockFreeDrawRing {
+    const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU32::new(0) }; DRAW_RING_CAP],
+            count: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record(&self, draws: u32) {
+        let idx = self.count.fetch_add(1, Ordering::Relaxed);
+        self.slots[(idx as usize) & (DRAW_RING_CAP - 1)].store(draws, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> Vec<u32> {
+        let total = self.count.load(Ordering::Relaxed);
+        let len = (total as usize).min(DRAW_RING_CAP);
+        let mut out = Vec::with_capacity(len);
+        for slot in self.slots.iter().take(len) {
+            out.push(slot.load(Ordering::Relaxed));
+        }
+        out
+    }
+}
+
+static DRAW_RING: LockFreeDrawRing = LockFreeDrawRing::new();
+
+/// Computes `1% low FPS / median FPS * 100.0` from positive finite frame deltas (ms).
+/// Returns `0.0` when no positive finite samples exist.
+pub(crate) fn compute_low1_pct_of_median_dts(dts_ms: &[f32]) -> f64 {
+    let mut valid: Vec<f64> = dts_ms
+        .iter()
+        .copied()
+        .filter(|dt| dt.is_finite() && *dt > 0.0)
+        .map(f64::from)
+        .collect();
+    if valid.is_empty() {
+        return 0.0;
+    }
+    valid.sort_by(f64::total_cmp);
+    let n = valid.len();
+    let median_ms = if n % 2 == 1 {
+        valid[n / 2]
+    } else {
+        (valid[n / 2 - 1] + valid[n / 2]) * 0.5
+    };
+    let tail_count = ((n as f64 * 0.01).ceil() as usize).clamp(1, n);
+    let low1_ms = valid[n - tail_count..].iter().sum::<f64>() / tail_count as f64;
+    if low1_ms <= 0.0 || !low1_ms.is_finite() {
+        return 0.0;
+    }
+    let median_fps = 1000.0 / median_ms;
+    let low1_fps = 1000.0 / low1_ms;
+    (low1_fps / median_fps) * 100.0
+}
+
+/// Computes `1% low FPS / median FPS * 100.0` from rolling [`FrameSample`] entries.
+pub(crate) fn compute_low1_pct_of_median(samples: &[FrameSample]) -> f64 {
+    let dts: Vec<f32> = samples.iter().map(|s| s.dt_ms).collect();
+    compute_low1_pct_of_median_dts(&dts)
+}
+
+/// Computes the population standard deviation of per-frame draw counts (`0.0` when empty).
+pub(crate) fn compute_draw_sawtooth_sd(draws: &[u32]) -> f64 {
+    if draws.is_empty() {
+        return 0.0;
+    }
+    let n = draws.len() as f64;
+    let mean = draws.iter().map(|&d| f64::from(d)).sum::<f64>() / n;
+    let variance = draws
+        .iter()
+        .map(|&d| {
+            let diff = f64::from(d) - mean;
+            diff * diff
+        })
+        .sum::<f64>()
+        / n;
+    variance.sqrt()
+}
+
+/// Population standard deviation of the lock-free 64-frame rolling draw-count ring.
+pub(crate) fn snapshot_draw_sawtooth_sd() -> f64 {
+    compute_draw_sawtooth_sd(&DRAW_RING.snapshot())
+}
+
+/// Records one presented frame sample into the always-on 300-frame rolling ring buffer
+/// and the lock-free 64-frame draw-count ring. Zero heap allocation.
 pub(crate) fn record_frame_sample(
     frame_idx: u64,
     dt_ms: f32,
@@ -119,6 +214,7 @@ pub(crate) fn record_frame_sample(
     dropped: u32,
     active_gpu_ms: f32,
 ) {
+    DRAW_RING.record(draws);
     let mut ring = FRAMETIME_RING.lock().unwrap_or_else(|p| p.into_inner());
     ring.push(FrameSample {
         frame_idx,
@@ -129,7 +225,7 @@ pub(crate) fn record_frame_sample(
     });
 }
 
-fn snapshot_frametimes() -> Vec<FrameSample> {
+pub(crate) fn snapshot_frametimes() -> Vec<FrameSample> {
     FRAMETIME_RING
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -240,13 +336,15 @@ pub(crate) fn poll_scheduled_trigger() {
 }
 
 /// Resolves the root directory where `diag_<YYYYMMDD_HHMMSS>_f<frame>/` bundles are saved:
-/// uses `PEGASUS_CAPTURE` if set, otherwise `<exe_dir>/../captures/`.
+/// uses `PEGASUS_DIAG_SNAPSHOT_DIR` if set, else `PEGASUS_CAPTURE`, else `<exe_dir>/../captures/`.
 pub(crate) fn resolve_captures_root() -> PathBuf {
-    if let Some(dir) = pegasus_core::env::var_os("PEGASUS_CAPTURE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return dir;
+    for env_key in ["PEGASUS_DIAG_SNAPSHOT_DIR", "PEGASUS_CAPTURE"] {
+        if let Some(dir) = pegasus_core::env::var_os(env_key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return dir;
+        }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
@@ -351,6 +449,8 @@ struct NativeBackbufferFrame {
     row_pitch: usize,
     format: dxgi::DXGI_FORMAT,
     bytes: Vec<u8>,
+    /// `(paper white, peak)` in nits when the picture was presented as HDR10 PQ.
+    hdr: Option<(f32, f32)>,
 }
 
 /// Complete owned payload written by the background `pegasus-diag-writer` thread.
@@ -414,6 +514,8 @@ pub(crate) fn finalize_present(
                 row_pitch: pitch,
                 format: info.Format,
                 bytes,
+                hdr: crate::planes::back_buffer_is_pq()
+                    .then(|| (crate::hdr::paper_white(), crate::hdr::peak_nits())),
             })
         }
     });
@@ -507,20 +609,60 @@ fn writer_loop(q: Arc<WriterQueue>) {
     }
 }
 
+/// Tone-maps an HDR10 PQ `R10G10B10A2` back buffer into SDR sRGB PNG scanlines.
+fn pq_scanlines(frame: &NativeBackbufferFrame, paper_white: f32, peak: f32) -> Vec<u8> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let convert = crate::hdr_color::Rgb10ToSrgb8::new(true, paper_white, peak);
+    let mut scanlines = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        scanlines.push(0u8);
+        let row = &frame.bytes[y * frame.row_pitch..];
+        for x in 0..w {
+            let px = &row[x * 4..x * 4 + 4];
+            let texel = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            scanlines.extend_from_slice(&convert.convert(texel));
+        }
+    }
+    scanlines
+}
+
 fn encode_native_backbuffer_png(frame: &NativeBackbufferFrame) -> Option<Vec<u8>> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     if w == 0 || h == 0 {
         return None;
     }
+    if matches!(
+        frame.format,
+        dxgi::DXGI_FORMAT_R10G10B10A2_UNORM | dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS
+    ) && let Some((paper_white, peak)) = frame.hdr
+    {
+        if !crate::capture::rows_fit(w, h, 4, frame.row_pitch, frame.bytes.len()) {
+            return None;
+        }
+        let scanlines = pq_scanlines(frame, paper_white, peak);
+        return Some(crate::capture::encode_rgb8_png(
+            frame.width,
+            frame.height,
+            &scanlines,
+        ));
+    }
     match frame.format {
-        dxgi::DXGI_FORMAT_R8G8B8A8_UNORM
+        dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | dxgi::DXGI_FORMAT_R8G8B8A8_UNORM
         | dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS
         | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM
         | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+            if !crate::capture::rows_fit(w, h, 4, frame.row_pitch, frame.bytes.len()) {
+                return None;
+            }
             let is_bgra = matches!(
                 frame.format,
-                dxgi::DXGI_FORMAT_B8G8R8A8_UNORM | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS
+                    | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM
+                    | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
             );
             let mut scanlines = Vec::with_capacity((w * 3 + 1) * h);
             for y in 0..h {
@@ -725,6 +867,36 @@ mod tests {
     }
 
     #[test]
+    fn native_png_honors_padded_ultrawide_rows_and_the_last_pixel() {
+        let (width, pitch) = (3440usize, 13_824usize);
+        let mut bytes = vec![0; pitch + width * 4];
+        bytes[width * 4..pitch].fill(0xff);
+        bytes[pitch..pitch + 4].copy_from_slice(&[3, 2, 1, 255]);
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&[6, 5, 4, 255]);
+        let mut frame = NativeBackbufferFrame {
+            width: width as u32,
+            height: 2,
+            row_pitch: pitch,
+            format: dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+            bytes,
+            hdr: None,
+        };
+        let stride = 1 + width * 3;
+        let mut expected = vec![0; stride * 2];
+        expected[stride + 1..stride + 4].copy_from_slice(&[1, 2, 3]);
+        expected[stride * 2 - 3..].copy_from_slice(&[4, 5, 6]);
+        assert_eq!(
+            encode_native_backbuffer_png(&frame),
+            Some(crate::capture::encode_rgb8_png(3440, 2, &expected))
+        );
+        frame.bytes.pop();
+        assert!(encode_native_backbuffer_png(&frame).is_none());
+        frame.format = dxgi::DXGI_FORMAT_R10G10B10A2_UNORM;
+        assert!(encode_native_backbuffer_png(&frame).is_none());
+    }
+
+    #[test]
     fn backbuffer_png_encoder_handles_bgra_and_r10g10b10a2() {
         let bgra = NativeBackbufferFrame {
             width: 4,
@@ -732,6 +904,7 @@ mod tests {
             row_pitch: 16,
             format: dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
             bytes: vec![0x40; 32],
+            hdr: None,
         };
         let png = encode_native_backbuffer_png(&bgra).expect("bgra png");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -742,8 +915,86 @@ mod tests {
             row_pitch: 16,
             format: dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
             bytes: vec![0xFF; 32],
+            hdr: None,
         };
         let png_hdr = encode_native_backbuffer_png(&hdr10).expect("hdr10 png");
         assert!(png_hdr.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn hdr10_backbuffer_png_is_tone_mapped_not_washed_out() {
+        use crate::hdr_color::{pack_rgb10, pq_encode_nits};
+        let (paper_white, peak) = (200.0f32, 1000.0f32);
+        let code = |nits: f32| (pq_encode_nits(nits) * 1023.0).round() as u16;
+        let texels = [
+            pack_rgb10([code(paper_white); 3]),
+            pack_rgb10([0; 3]),
+            pack_rgb10([code(peak); 3]),
+            pack_rgb10([code(0.18 * paper_white); 3]),
+        ];
+        let frame = NativeBackbufferFrame {
+            width: 4,
+            height: 1,
+            row_pitch: 16,
+            format: dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            bytes: texels.iter().flat_map(|t| t.to_le_bytes()).collect(),
+            hdr: Some((paper_white, peak)),
+        };
+        let lines = pq_scanlines(&frame, paper_white, peak);
+        assert_eq!(lines.len(), 1 + 4 * 3);
+        let px = |i: usize| &lines[1 + i * 3..1 + i * 3 + 3];
+        // A raw PQ read would show paper white as ~148/255 grey.
+        assert!(px(0).iter().all(|&c| c >= 235), "paper white {:?}", px(0));
+        assert_eq!(px(1), &[0, 0, 0]);
+        assert_eq!(px(2), &[255, 255, 255]);
+        // 18% grey lands on sRGB ~118, not the PQ code's ~95.
+        assert!(
+            px(3).iter().all(|&c| (112..=124).contains(&c)),
+            "mid grey {:?}",
+            px(3)
+        );
+        let png = encode_native_backbuffer_png(&frame).expect("pq png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // Single-plane source readback may report R10G10B10A2_TYPELESS; must encode identically.
+        let typeless = NativeBackbufferFrame {
+            format: dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            ..frame
+        };
+        let png_typeless = encode_native_backbuffer_png(&typeless).expect("typeless pq png");
+        assert_eq!(png_typeless, png);
+    }
+
+    #[test]
+    fn pacing_signature_low1_pct_of_median_and_draw_sawtooth_sd_math() {
+        // Empty / invalid inputs yield 0.0 cleanly.
+        assert_eq!(compute_low1_pct_of_median_dts(&[]), 0.0);
+        assert_eq!(compute_low1_pct_of_median_dts(&[0.0, f32::NAN, -5.0]), 0.0);
+        assert_eq!(compute_draw_sawtooth_sd(&[]), 0.0);
+
+        // Uniform 16.0 ms frames -> 1% low == median -> 100.0%.
+        let steady = vec![16.0f32; 100];
+        assert!((compute_low1_pct_of_median_dts(&steady) - 100.0).abs() < 1e-6);
+
+        // 99 frames at 16.0 ms + 1 worst frame at 32.0 ms -> 1% low FPS is half median -> 50.0%.
+        let mut with_spike = vec![16.0f32; 99];
+        with_spike.push(32.0);
+        assert!((compute_low1_pct_of_median_dts(&with_spike) - 50.0).abs() < 1e-6);
+
+        // Draw sawtooth population SD: constant -> 0.0, alternating 8000 / 9000 -> 500.0.
+        let ring = LockFreeDrawRing::new();
+        assert!(ring.snapshot().is_empty());
+        for _ in 0..64 {
+            ring.record(8_400);
+        }
+        assert_eq!(ring.snapshot().len(), DRAW_RING_CAP);
+        assert_eq!(compute_draw_sawtooth_sd(&ring.snapshot()), 0.0);
+
+        // Overwrite full 64-slot ring with alternating sawtooth (8000, 9000) across wraparound.
+        for i in 0..96u32 {
+            ring.record(if i % 2 == 0 { 8_000 } else { 9_000 });
+        }
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), DRAW_RING_CAP);
+        assert!((compute_draw_sawtooth_sd(&snap) - 500.0).abs() < 1e-6);
     }
 }

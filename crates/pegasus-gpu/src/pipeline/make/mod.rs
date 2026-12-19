@@ -664,6 +664,7 @@ mod test_support {
             hash: String::from(name),
             console_code: vec![0u8; bytes],
             translated: OnceLock::new(),
+            baseline: OnceLock::new(),
             masked: OnceLock::default(),
         };
         Arc::new(Pending::new(vec![Arc::new(shader)], None))

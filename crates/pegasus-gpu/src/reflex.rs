@@ -16,6 +16,7 @@ use std::sync::atomic::{self, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::dlssfg::xess::latency as xell;
 use windows::core::Interface;
 use windows_sys::Win32::System::LibraryLoader as loader;
 
@@ -88,6 +89,8 @@ pub enum ReflexMode {
 
 const UNAPPLIED_MODE: u8 = u8::MAX;
 
+static APPLY_LOCK: Mutex<()> = Mutex::new(());
+static XELL_RESERVED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static NVAPI_CELL: OnceLock<Result<NvapiReflex, String>> = OnceLock::new();
 static REQUESTED_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(ReflexMode::On as u8);
 static APPLIED_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(UNAPPLIED_MODE);
@@ -171,9 +174,48 @@ pub fn request_mode(mode: ReflexMode) {
     REQUESTED_MODE.store(mode as u8, Ordering::Relaxed);
 }
 
+/// Serialize handoff with driver mode changes. Keep the user's request for
+/// restoration by the first pipeline event after the XeLL context is gone.
+pub(crate) fn reserve_xell() -> Result<(), String> {
+    let _guard = APPLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if XELL_RESERVED.load(Ordering::Acquire) {
+        return Err("previous XeLL session still in use".into());
+    }
+    if let Some(Ok(nv)) = NVAPI_CELL.get()
+        && DRIVER_ACCEPTED.load(Ordering::Relaxed)
+    {
+        let mut off = NvSleepModeParamsV1 {
+            version: nvapi_struct_ver::<NvSleepModeParamsV1>(),
+            enable_low_latency: 0,
+            enable_boost: 0,
+            min_interval_us: 0,
+            enable_markers: 0,
+            enable_min_queue: 0,
+            pad: [0; 30],
+        };
+        // SAFETY: same driver and device as the accepted mode.
+        let rc = unsafe { (nv.set_sleep_mode)(nv.device_raw as *mut c_void, &mut off) };
+        if rc != 0 {
+            return Err(format!("cannot disable Reflex ({rc})"));
+        }
+    }
+    XELL_RESERVED.store(true, Ordering::Release);
+    TICK_SLEEP_ENABLED.store(false, Ordering::Release);
+    DRIVER_ACCEPTED.store(false, Ordering::Relaxed);
+    APPLIED_MODE.store(UNAPPLIED_MODE, Ordering::Relaxed);
+    reset_marker_pipeline();
+    Ok(())
+}
+
+pub(crate) fn release_xell() {
+    XELL_RESERVED.store(false, Ordering::Release);
+}
+
 /// Formats localized Reflex runtime status for the settings overlay.
 pub fn status_text() -> String {
-    // settings menu Reflex badge
+    if XELL_RESERVED.load(Ordering::Acquire) {
+        return pegasus_core::i18n::format("status.not_there", &[&"XeLL"]);
+    }
     let want = REQUESTED_MODE.load(Ordering::Relaxed);
     if APPLIED_MODE.load(Ordering::Relaxed) != want {
         return pegasus_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -191,6 +233,9 @@ pub fn status_text() -> String {
 }
 
 fn active_sleep_api() -> Option<&'static NvapiReflex> {
+    if XELL_RESERVED.load(Ordering::Acquire) {
+        return None;
+    }
     let want = REQUESTED_MODE.load(Ordering::Relaxed);
     let fg_now = FG_ACTIVE.load(Ordering::Acquire);
     if APPLIED_MODE.load(Ordering::Relaxed) != want
@@ -207,8 +252,10 @@ fn active_sleep_api() -> Option<&'static NvapiReflex> {
 
 #[cold] // infrequent mode transition
 fn apply_mode_change(want: u8, fg_now: bool) {
-    static APPLY_LOCK: Mutex<()> = Mutex::new(());
     let _guard = APPLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if XELL_RESERVED.load(Ordering::Acquire) {
+        return;
+    }
     if APPLIED_MODE.load(Ordering::Relaxed) == want
         && APPLIED_FG_ACTIVE.load(Ordering::Relaxed) == fg_now
     {
@@ -397,7 +444,10 @@ fn emit_marker(nv: &NvapiReflex, frame_id: u64, kind: LatencyMarker) {
 /// Invoked at the start of a RAGE update tick: performs `NvAPI_D3D_Sleep` (only when
 /// low-latency sleep is enabled) and marks `SIMULATION_START`.
 pub fn sim_tick_begin() {
-    // update tick entry
+    if xell::active() {
+        xell::sim_begin();
+        return;
+    }
     let Some(nv) = active_sleep_api() else { return };
     {
         let _zone = pegasus_tracy::zone!("pegasus reflex sleep");
@@ -418,7 +468,10 @@ pub fn sim_tick_begin() {
 
 /// Invoked when a RAGE update tick completes: marks `SIMULATION_END`.
 pub fn sim_tick_end() {
-    // update tick exit
+    if xell::active() {
+        xell::sim_end();
+        return;
+    }
     let fid = ACTIVE_TICK_FRAME.swap(0, Ordering::Relaxed);
     if fid != 0
         && let Some(nv) = active_sleep_api()
@@ -429,7 +482,10 @@ pub fn sim_tick_end() {
 
 /// Invoked when the update thread flips frame heaps to hand a frame to the render thread.
 pub fn render_submitted() {
-    // update -> render handoff
+    if xell::active() {
+        xell::flip();
+        return;
+    }
     let fid = ACTIVE_TICK_FRAME.load(Ordering::Relaxed);
     if fid != 0
         && LAST_FLIPPED_FRAME.swap(fid, Ordering::Relaxed) != fid
@@ -441,6 +497,10 @@ pub fn render_submitted() {
 
 /// Invoked when the render thread posts a frame token to the submit thread.
 pub fn frame_posted(existing_token: u64) {
+    if xell::active() {
+        xell::post(existing_token);
+        return;
+    }
     let built = STAGED_BUILT_FRAME.swap(0, Ordering::Relaxed);
     if existing_token != 0 {
         if built != 0 {
@@ -468,6 +528,10 @@ pub fn frame_posted(existing_token: u64) {
 pub(crate) use on_submit_start as submit_begin;
 
 pub(crate) fn on_submit_start() {
+    if xell::active() {
+        xell::submit();
+        return;
+    }
     let Some(nv) = active_sleep_api() else { return };
     let fid = {
         let mut q = lock_queue();

@@ -421,6 +421,7 @@ pub(crate) fn dispatch(
             patched.rcas_sharpness = sharp;
 
             if crate::diag_snapshot::is_recording() {
+                crate::cardzones::own(cmd_list, crate::diag_snapshot::targets::ZONE_DIAG_READBACK);
                 crate::diag_snapshot::targets::capture_upscaler_inputs(
                     cmd_list,
                     host_surfaces[0],
@@ -440,6 +441,32 @@ pub(crate) fn dispatch(
             }
             None
         };
+
+        let fg_packet = crate::dlssfg::FgHandoff {
+            depth: guest_ptrs[1],
+            depth_read: &|| {
+                host_surfaces[1].and_then(|depth| {
+                    crate::dlssfg::DepthRead::capture(src.surfaces[1], Some(depth.as_raw()))
+                })
+            },
+            vectors: guest_ptrs[2],
+            render: src.render_dims,
+            upscale: src.output_dims,
+            vectors_scale: src.mv_scale,
+            jitter: src.jitter_px,
+            reset: src.reset_history != 0,
+            planes: src.clip_planes,
+            fov: src.fov_y_rad,
+            depth_inverted: (create_flags & FLAG_DEPTH_INVERTED) != 0,
+            vectors_jittered: (create_flags & FLAG_MV_JITTERED) != 0,
+            vectors_at_output: (create_flags & FLAG_MV_DISPLAY_RES) != 0,
+        };
+        // Capture XeSS-FG before restoring a title UAV or depth-write
+        // layout. Preserve the existing handoff order for other generators.
+        let early = dispatch_rc == Some(ffx::OK) && crate::dlssfg::capturing_xess();
+        if early {
+            crate::dlssfg::dispatched(cmd_list, title_list, &fg_packet);
+        }
 
         for &(idx, before, during) in &bracketed {
             crate::barriers::title_transition(
@@ -461,22 +488,9 @@ pub(crate) fn dispatch(
         }
         STAT_DISPATCHED.fetch_add(1, Ordering::Relaxed);
         status_out = ffx::OK;
-
-        let fg_packet = crate::dlssfg::FgHandoff {
-            depth: guest_ptrs[1],
-            vectors: guest_ptrs[2],
-            render: src.render_dims,
-            upscale: src.output_dims,
-            vectors_scale: src.mv_scale,
-            jitter: src.jitter_px,
-            reset: src.reset_history != 0,
-            planes: src.clip_planes,
-            fov: src.fov_y_rad,
-            depth_inverted: (create_flags & FLAG_DEPTH_INVERTED) != 0,
-            vectors_jittered: (create_flags & FLAG_MV_JITTERED) != 0,
-            vectors_at_output: (create_flags & FLAG_MV_DISPLAY_RES) != 0,
-        };
-        crate::dlssfg::dispatched(cmd_list, title_list, &fg_packet);
+        if !early {
+            crate::dlssfg::dispatched(cmd_list, title_list, &fg_packet);
+        }
     });
 
     if !visited_list {

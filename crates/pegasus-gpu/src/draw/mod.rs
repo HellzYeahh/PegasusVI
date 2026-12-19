@@ -63,6 +63,7 @@ pub(crate) use bake::BAKED_PIXEL_HASHES;
 pub(crate) use counts::{dispatched, drawn, drops_so_far, take_dropped};
 #[cfg(feature = "diagnostics")]
 pub(crate) use counts::{input_report, take_frame, window_report};
+pub(crate) use tables::{IRON_BIND_IDENTITY, report_space2_raw_srv_line};
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use quad::{quad_variant_made, quad_variant_translated};
@@ -149,6 +150,8 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     on_list: HeldArgs,
     host_heaps: [usize; 2],
+    /// Stencil reference last emitted onto the host list (`None` until emitted).
+    host_stencil: Option<u32>,
     /// For [`State::heap_buffers`] (first) and [`State::view_shifts`]
     /// (second): the host list id, the bound heaps and the table's GPU
     /// address they last asked the list about. Asking again for the same
@@ -177,6 +180,17 @@ pub(crate) struct State {
     /// copy, even if the address would find another one by then
     /// (`shadow.rs` `tails`).
     root_uav_slots: FastMap<(usize, u64, u64), RootSlot>,
+    /// Cached Tier-2 promoted `space2` compact descriptor tables built in this list,
+    /// keyed by `(title_heap_ptr, plan_sig_hash, raw_words_fingerprint_128)`.
+    promoted_tables: FastMap<(usize, u64, u128), bind::CachedPromotedTable>,
+    /// Per-list promoted `space2` CBV / `RawCbvSrv` resolution cache keyed by
+    /// `(title_addr, size, min_bytes, is_raw_srv)` -> `(gpu_va, size_bytes)` (backing
+    /// resources held once in `self.alive`), invalidated whenever `promoted_cbv_epoch` changes.
+    promoted_cbvs: FastMap<(u64, u32, u32, bool), (u64, u32)>,
+    /// `(list_id, refresh_epoch_0, refresh_epoch_1, cuts)` governing `promoted_cbvs`.
+    promoted_cbv_epoch: (u64, u64, u64, u64),
+    /// Cumulative dynamic descriptor slots allocated for promoted compact tables in this list.
+    promoted_slots_used: u32,
     /// The view tables the title bound and their lists ([`tables::Tables`]).
     tables: tables::Tables,
     /// The list ran and its dynamic slots were given back.
@@ -214,6 +228,8 @@ pub(crate) struct State {
     /// or deferred flushes while consecutive same-state runs activate bind elision and
     /// Fast-path A/B coalescing immediately on call #2+.
     last_indirect: Option<indirect_exec::LastIndirectMeta>,
+    /// Phase 4 Omnissiah Frame Graph multi-argument `MegaIndirect` draw collapser.
+    mega_collector: crate::omnissiah_mega_indirect::MegaDrawCollector,
 }
 
 /// The conditions an input buffer recording holds under, besides no new set
@@ -250,6 +266,10 @@ struct BindScratch {
     placed: Vec<tables::Placed>,
     table_picks: Vec<u32>,
     viewed: Vec<(u32, ResourceType)>,
+    /// [`State::bind_promoted`]: staged dynamic runs & pending compact table inserts on miss.
+    promoted_runs: Vec<(usize, u32, u32)>,
+    promoted_inserts: Vec<((usize, u64, u128), bind::CachedPromotedTable)>,
+    promoted_resolved: Vec<bind::ResolvedCompactEntry>,
 }
 
 impl BindScratch {
@@ -264,6 +284,9 @@ impl BindScratch {
             placed,
             table_picks,
             viewed,
+            promoted_runs,
+            promoted_inserts,
+            promoted_resolved,
         } = self;
         user_words.clear_keeping_room();
         table_dwords.clear_keeping_room();
@@ -273,6 +296,9 @@ impl BindScratch {
         placed.clear_keeping_room();
         table_picks.clear_keeping_room();
         viewed.clear_keeping_room();
+        promoted_runs.clear_keeping_room();
+        promoted_inserts.clear_keeping_room();
+        promoted_resolved.clear_keeping_room();
     }
 }
 
@@ -318,11 +344,16 @@ impl State {
             host_roots: signatures_set,
             on_list: _,
             host_heaps: heaps_set,
+            host_stencil,
             asked_tables,
             dynamic: borrowed_slots,
             alive,
             staged_hold,
             root_uav_slots: root_uavs,
+            promoted_tables,
+            promoted_cbvs,
+            promoted_cbv_epoch,
+            promoted_slots_used,
             tables,
             tables_gone: slots_returned,
             handed_uploads,
@@ -338,12 +369,14 @@ impl State {
             state_epoch,
             pending_indirect,
             last_indirect,
+            mega_collector,
         } = self;
         *kept_list_id = 0;
         kept_pipelines.clear();
         *state_epoch = state_epoch.wrapping_add(1);
         *pending_indirect = None;
         *last_indirect = None;
+        mega_collector.clear();
         unsent_counts.flush();
         for &(title_heap, from, slots) in borrowed_slots.iter() {
             crate::descriptor::release_dynamic(title_heap, from, slots);
@@ -362,11 +395,16 @@ impl State {
         *pso_set = 0;
         *signatures_set = [0; 2];
         *heaps_set = [0; 2];
+        *host_stencil = None;
         *asked_tables = Default::default();
         borrowed_slots.clear_keeping_room();
         alive.clear_keeping_room();
         staged_hold.finish();
         root_uavs.clear_keeping_room();
+        promoted_tables.clear_keeping_room();
+        promoted_cbvs.clear_keeping_room();
+        *promoted_cbv_epoch = (0, 0, 0, 0);
+        *promoted_slots_used = 0;
         // (Lists keep bounded room: a reset forgets what they hold.)
         tables.forget();
         *slots_returned = false;
@@ -406,6 +444,29 @@ impl State {
             self.asked_tables = [(0, [0; 2], 0); 2];
             self.bump_state_epoch();
         }
+    }
+
+    /// Title `SetDescriptorHeaps` with active `HostList` so any buffered Phase 4
+    /// `MegaIndirect` batches flush strictly before descriptor heaps change.
+    pub(crate) fn set_heaps_on(&mut self, list: &HostList, heaps: &[This]) {
+        if !self.mega_collector.is_empty() || self.pending_indirect.is_some() {
+            let mut next = [0usize; 2];
+            for &h in heaps {
+                if !h.is_null() {
+                    let samplers = crate::descriptor::heap(h).samplers();
+                    next[usize::from(samplers)] = h as usize;
+                }
+            }
+            if next != self.heaps {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::HeapChange,
+                );
+            } else if !self.mega_collector.is_empty() {
+                crate::omnissiah_mega_indirect::note_noop_flush_elided();
+            }
+        }
+        self.set_heaps(heaps);
     }
 
     /// The layer recorded work of its own into the host list under its own
@@ -462,9 +523,15 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_stencil = None;
         self.vertex_key = None;
         self.index_key = None;
         self.targets_again(fresh);
         self.fixed.resend(fresh);
+        self.host_stencil = if fresh.is_compute_type() {
+            None
+        } else {
+            self.fixed.stencil()
+        };
     }
 }

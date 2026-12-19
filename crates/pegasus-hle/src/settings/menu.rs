@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use pegasus_game::prompts::PromptPreference;
 use pegasus_game::settings::{Choice, Kind, Page, Setting, Target, When};
+use pegasus_gpu::dlssfg::{self, FgProvider};
 use pegasus_gpu::overlay::menu_ui::{MAX_DROPDOWN_VISIBLE, VISIBLE_ROWS};
 use pegasus_gpu::overlay::{
     self, BadgeKind, ControlKind, DropdownPopupView, MenuHit, MenuRowView, MenuView, compute_layout,
@@ -215,8 +216,67 @@ fn step_post_close_guard(
     (false, timed_out)
 }
 
+// Snapshot on open so drawing, navigation and hit testing all see the same
+// choices. Presence permits a request. Only the GPU providers assess usability.
+#[derive(Default, Clone, Copy)]
+struct XessFiles {
+    sr: bool,
+    fg: bool,
+    xell: bool,
+}
+
+impl XessFiles {
+    fn detect() -> Self {
+        let Ok(exe) = std::env::current_exe() else {
+            return Self::default();
+        };
+        Self::beside(&exe)
+    }
+
+    fn beside(exe: &std::path::Path) -> Self {
+        let Some(bin) = exe.parent().filter(|p| p.is_absolute()) else {
+            return Self::default();
+        };
+        let dir = bin.join("xess");
+        let regular = |path: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return None;
+                }
+            }
+            Some(meta.file_type())
+        };
+        if !regular(&dir).is_some_and(|kind| kind.is_dir()) {
+            return Self::default();
+        }
+        let present = |name: &str| regular(&dir.join(name)).is_some_and(|kind| kind.is_file());
+        Self {
+            sr: present("libxess.dll"),
+            fg: present("libxess_fg.dll"),
+            xell: present("libxell.dll"),
+        }
+    }
+
+    fn missing(self, target: Target) -> Option<&'static str> {
+        match target {
+            Target::Upscaler if !self.sr => Some("xess/libxess.dll"),
+            Target::FrameGenerator if !self.fg && !self.xell => {
+                Some("xess/libxess_fg.dll + xess/libxell.dll")
+            }
+            Target::FrameGenerator if !self.fg => Some("xess/libxess_fg.dll"),
+            Target::FrameGenerator if !self.xell => Some("xess/libxell.dll"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MenuState {
+    xess: XessFiles,
     // interactive F1 settings menu state
     pub(super) visible: bool,
     tab: usize,
@@ -229,6 +289,7 @@ pub(super) struct MenuState {
     restart_hovered: bool,
     footer_close_hovered: bool,
     restart_needed: bool,
+    profile_edited: bool,
     dragging_scrollbar: bool,
     dropdown: Option<OpenDropdown>,
     rebind: Option<RebindState>,
@@ -296,9 +357,12 @@ fn is_toggle_setting(def: &Setting) -> bool {
             }
             | Target::FrameGenerationEnabled
             | Target::RayReconstruction
-            | Target::FullRt
+            | Target::DlssNr
             | Target::DisableLocalExposure
+            | Target::Hdr10
             | Target::HighVramResident
+            | Target::FgRtWater
+            | Target::FgRtLights
     )
 }
 
@@ -310,32 +374,103 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
         Target::FrameGenerationEnabled
         | Target::RayReconstruction
-        | Target::FullRt
+        | Target::DlssNr
         | Target::DisableLocalExposure
-        | Target::HighVramResident => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
+        | Target::Hdr10
+        | Target::HighVramResident
+        | Target::FgRtWater
+        | Target::FgRtLights => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
         _ => match opt.saved {
             Some(i) => opt.spec.choices[i].value != 0.0,
-            None => opt.baseline.is_some_and(|v| v != 0.0),
+            None => opt.default_value().is_some_and(|v| v != 0.0),
         },
     }
 }
 
-fn selected_dropdown_index(opt: &SettingSlot) -> usize {
+// An unsaved CLI profile is visible until F1 chooses the next boot profile,
+// including an intentional reset to Default. Leave the INI pick untouched.
+fn visible_pick(opt: &SettingSlot, menu: &MenuState) -> ChoicePick {
+    if opt.spec.target == Target::ConsoleProfile && opt.saved.is_none() && !menu.profile_edited {
+        return opt
+            .active
+            .filter(|&idx| Some(opt.spec.choices[idx].text) != opt.spec.target.layer_default());
+    }
+    opt.saved
+}
+
+fn selected_dropdown_index(opt: &SettingSlot, menu: &MenuState) -> usize {
     if let Some((_, v)) = opt.env_override {
         return pick_to_dropdown_idx(opt.choice_for_value(v));
     }
     match opt.spec.target {
         Target::PerfOverlay => usize::from(pegasus_gpu::overlay::perf::is_shown()) + 1,
         Target::OverlayStyle => pegasus_gpu::overlay::perf::style() as usize + 1,
-        _ => pick_to_dropdown_idx(opt.saved),
+        _ => pick_to_dropdown_idx(visible_pick(opt, menu)),
     }
 }
 
-fn dropdown_items(opt: &SettingSlot) -> Vec<String> {
-    let mut items = Vec::with_capacity(opt.spec.choices.len() + 1);
+fn restart_needed(rt: &SettingsRuntime) -> bool {
+    rt.menu.restart_needed || rt.slots.iter().any(SettingSlot::pending_upscaler)
+}
+
+// The SDK cap and catalog values count additional frames. Only a matching
+// XeSS offer can raise the pre-probe limit of one extra frame (2x total).
+fn xess_extra_limit(offer: Option<(FgProvider, u32)>) -> usize {
+    match offer {
+        Some((FgProvider::Xess, extra)) => extra.clamp(1, 3) as usize,
+        _ => 1,
+    }
+}
+
+fn xess_fg_limit(rt: &SettingsRuntime) -> Option<usize> {
+    rt.slots
+        .iter()
+        .any(|s| s.spec.target == Target::FrameGenerator && s.requests_xess())
+        .then(|| xess_extra_limit(dlssfg::provider_on_offer().ok()))
+}
+
+// Both filters remove only a suffix. Indices still match the full persisted
+// catalog, including when an older request exceeds the current cap.
+fn visible_choices(
+    opt: &SettingSlot,
+    menu: &MenuState,
+    fg_limit: Option<usize>,
+) -> &'static [Choice] {
+    let choices = opt.spec.choices;
+    if opt.spec.target == Target::FrameGeneration
+        && let Some(limit) = fg_limit
+    {
+        return &choices[..limit.min(choices.len())];
+    }
+    if let Some((last, legacy)) = choices.split_last()
+        && last.text == "xess"
+        && menu.xess.missing(opt.spec.target).is_some()
+    {
+        return legacy;
+    }
+    choices
+}
+
+fn quality_label(opt: &SettingSlot, xess_sr: bool, text: String) -> String {
+    // The catalog shares the native scale choice with DLSS in all languages.
+    if xess_sr && opt.spec.target == Target::UpscalerScale && text.contains("DLAA") {
+        text.replace("DLAA", "AA")
+    } else {
+        text
+    }
+}
+
+fn dropdown_items(
+    opt: &SettingSlot,
+    menu: &MenuState,
+    xess_sr: bool,
+    fg_limit: Option<usize>,
+) -> Vec<String> {
+    let count = visible_choices(opt, menu, fg_limit).len();
+    let mut items = Vec::with_capacity(count + 1);
     items.push(opt.display_text(None));
-    for i in 0..opt.spec.choices.len() {
-        items.push(opt.display_text(Some(i)));
+    for i in 0..count {
+        items.push(quality_label(opt, xess_sr, opt.display_text(Some(i))));
     }
     items
 }
@@ -704,6 +839,7 @@ fn clear_rebind(s: &mut SettingsRuntime, control_idx: usize) {
 }
 
 fn open_menu(rt: &mut SettingsRuntime) {
+    rt.menu.xess = XessFiles::detect();
     rt.menu.visible = true;
     rt.menu.close_guard = None;
     rt.menu.rebind = None;
@@ -753,6 +889,7 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
     if mode.is_empty() || mode == "0" || mode == "false" || mode == "off" {
         return;
     }
+    rt.menu.xess = XessFiles::detect();
     rt.menu.visible = true;
     rt.menu.tab = 0;
     MENU_OPEN.store(true, Ordering::Release);
@@ -1076,7 +1213,15 @@ fn scroll_from_track_y(s: &mut SettingsRuntime, track_h: i32, rel_y: i32) -> boo
 
 fn dropdown_item_count(rt: &SettingsRuntime, dd_target: DropdownTarget) -> usize {
     match dd_target {
-        DropdownTarget::Setting(opt_idx) => rt.slots[opt_idx].spec.choices.len() + 1,
+        DropdownTarget::Setting(opt_idx) => {
+            let opt = &rt.slots[opt_idx];
+            let limit = if opt.spec.target == Target::FrameGeneration {
+                xess_fg_limit(rt)
+            } else {
+                None
+            };
+            visible_choices(opt, &rt.menu, limit).len() + 1
+        }
         DropdownTarget::Control(row) => control_dropdown_items(row).len(),
     }
 }
@@ -1299,8 +1444,10 @@ fn activate_option(s: &mut SettingsRuntime, opt_idx: usize, row_slot: usize) {
         commit_setting_change(s, opt_idx, Some(next_choice));
         return;
     }
-    let sel = selected_dropdown_index(&s.slots[opt_idx]);
-    let total = s.slots[opt_idx].spec.choices.len() + 1;
+    let sel = selected_dropdown_index(&s.slots[opt_idx], &s.menu);
+    let total = dropdown_item_count(s, DropdownTarget::Setting(opt_idx));
+    // A hidden request has no checkmark. Focus Default for explicit recovery.
+    let sel = if sel < total { sel } else { 0 };
     let max_scroll = total.saturating_sub(MAX_DROPDOWN_VISIBLE);
     let scroll_offset = sel.saturating_sub(MAX_DROPDOWN_VISIBLE / 2).min(max_scroll);
     s.menu.dropdown = Some(OpenDropdown {
@@ -1461,14 +1608,36 @@ fn handle_menu_actions(rt: &mut SettingsRuntime, action_bits: u32) -> bool {
 }
 
 fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: ChoicePick) {
+    // Reject stale mouse or keyboard indices before discarding an override.
+    if new_pick.is_some_and(|i| i >= dropdown_item_count(rt, DropdownTarget::Setting(slot_idx)) - 1)
+    {
+        return;
+    }
     let slot = &mut rt.slots[slot_idx];
-    let cleared_env = slot.env_override.take().is_some();
+    let previous_env = slot.env_override.take();
     let live_override = matches!(slot.spec.target, Target::PerfOverlay | Target::OverlayStyle);
-    if !cleared_env && slot.saved == new_pick && !live_override {
+    if previous_env.is_none()
+        && slot.saved == new_pick
+        && !live_override
+        && visible_pick(slot, &rt.menu) == new_pick
+    {
         return;
     }
     let prev_label = slot.log_label(slot.saved);
     let spec = slot.spec;
+    if spec.target == Target::ConsoleProfile {
+        rt.menu.profile_edited = true;
+    }
+    // Keep the prior request and its override if saving fails, before offering restart.
+    let prior_selection = matches!(
+        spec.target,
+        Target::Upscaler
+            | Target::FrameGenerator
+            | Target::OutputSize { .. }
+            | Target::GameplayViewWidth
+            | Target::HudSafeframe
+    )
+    .then(|| (slot.saved, rt.doc.clone()));
     slot.saved = new_pick;
     let ini_val = match new_pick {
         Some(idx) => spec.choices[idx].text,
@@ -1498,7 +1667,16 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
 
     let write_outcome = match write_ini_atomic(&rt.path, &rt.doc.to_ini_string()) {
         Ok(()) => format!("saved {}", rt.path.display()),
-        Err(err) => format!("save failed {} ({err})", rt.path.display()),
+        Err(err) => {
+            if let Some((prior_pick, doc)) = prior_selection {
+                rt.doc = doc;
+                rt.slots[slot_idx].saved = prior_pick;
+                rt.slots[slot_idx].env_override = previous_env;
+                rt.menu.status_note = Some(format!("settings.ini — {err}"));
+                return;
+            }
+            format!("save failed {} ({err})", rt.path.display())
+        }
     };
     let sharpen_live = rt.sharpen_mirror_addr.is_some();
     let slot = &mut rt.slots[slot_idx];
@@ -1535,10 +1713,19 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
             }
         }
         When::Start(why) => {
-            rt.menu.restart_needed = true;
-            rt.menu.status_note =
-                Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
-            format!("pending restart ({why})")
+            if spec.target == Target::Upscaler && !slot.pending_upscaler() {
+                rt.menu.status_note = None;
+                String::from("kept current upscaler request")
+            } else {
+                // Derive SR restart state from its picks so reverting it cancels
+                // only this pending change and preserves other restart reasons.
+                if spec.target != Target::Upscaler {
+                    rt.menu.restart_needed = true;
+                }
+                rt.menu.status_note =
+                    Some(pegasus_core::i18n::text("menu.note.saved_restart").to_owned());
+                format!("pending restart ({why})")
+            }
         }
     };
     let next_label = rt.slots[slot_idx].log_label(new_pick);
@@ -1558,7 +1745,10 @@ fn setting_about(def: &Setting) -> &str {
     pegasus_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-fn live_display_text(opt: &SettingSlot) -> String {
+fn live_display_text(opt: &SettingSlot, menu: &MenuState) -> String {
+    if opt.requests_xess() && menu.xess.missing(opt.spec.target).is_some() {
+        return format!("{} (!)", pegasus_core::i18n::text("menu.choice.xess"));
+    }
     if let Some((_, v)) = opt.env_override {
         return opt.display_number(v);
     }
@@ -1579,7 +1769,7 @@ fn live_display_text(opt: &SettingSlot) -> String {
                 super::display_choice(Target::OverlayStyle, live.as_str())
             }
         }
-        _ => opt.display_text(opt.saved),
+        _ => opt.display_text(visible_pick(opt, menu)),
     }
 }
 
@@ -1734,7 +1924,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         status = Some(note.clone());
         status_amber = s.menu.rebind.is_some()
             || *note == pegasus_core::i18n::text("controls.note.hooks_restart")
-            || (s.menu.restart_needed && *note == saved_restart_note);
+            || (restart_needed(s) && *note == saved_restart_note);
     }
 
     let footer_hint = if s.menu.rebind.is_some() {
@@ -1769,7 +1959,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         reset_hovered: s.menu.reset_hovered,
         restart_hovered: s.menu.restart_hovered,
         footer_close_hovered: s.menu.footer_close_hovered,
-        restart_needed: s.menu.restart_needed,
+        restart_needed: restart_needed(s),
     }
 }
 
@@ -1780,6 +1970,11 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         return build_controls_view(s, tabs);
     }
 
+    let fg_limit = xess_fg_limit(s);
+    let xess_sr = s
+        .slots
+        .iter()
+        .any(|slot| slot.spec.target == Target::Upscaler && slot.requests_xess());
     let list = on_tab(s, tab);
     let total_rows = list.len();
     let top = s.menu.top[tab].min(total_rows.saturating_sub(VISIBLE_ROWS));
@@ -1805,8 +2000,24 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
             let label = super::display_choice(opt.spec.target, if on { "on" } else { "off" });
             ControlKind::Toggle { on, label }
         } else {
+            let mut value = quality_label(opt, xess_sr, live_display_text(opt, &s.menu));
+            if opt.spec.target == Target::FrameGeneration
+                && let Some(limit) = fg_limit
+            {
+                let selected = selected_dropdown_index(opt, &s.menu);
+                if selected != 0 {
+                    // Keep the request visible. Provider status and F2 report actual output.
+                    let source = if opt.env_override.is_some() {
+                        "ENV"
+                    } else {
+                        "INI"
+                    };
+                    let warning = if selected > limit { " !" } else { "" };
+                    value = format!("{value} ({source}{warning})");
+                }
+            }
             ControlKind::Dropdown {
-                value: live_display_text(opt),
+                value,
                 open: dd_open,
             }
         };
@@ -1826,8 +2037,8 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
             let opt = &s.slots[opt_idx];
             Some(DropdownPopupView {
                 row_slot: dd.row_slot,
-                items: dropdown_items(opt),
-                selected_index: selected_dropdown_index(opt),
+                items: dropdown_items(opt, &s.menu, xess_sr, fg_limit),
+                selected_index: selected_dropdown_index(opt, &s.menu),
                 highlighted_index: dd.highlighted,
                 scroll_offset: dd.scroll_offset,
             })
@@ -1843,17 +2054,49 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         .or_else(|| list.get(cursor).copied());
     let inspected = inspected_idx.map(|i| &s.slots[i]);
 
-    let footer_description =
-        inspected.map_or_else(String::new, |o| setting_about(o.spec).to_owned());
+    let footer_description = inspected.map_or_else(String::new, |o| {
+        if o.spec.target == Target::FrameGeneration && fg_limit.is_some() {
+            let rates = visible_choices(o, &s.menu, fg_limit)
+                .iter()
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+                .join(" / ");
+            format!("XeSS FG · {rates}")
+        } else {
+            quality_label(o, xess_sr, setting_about(o.spec).to_owned())
+        }
+    });
     let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart").to_owned();
     let (footer_effect, footer_effect_is_live, mut status, mut status_amber) = match inspected {
         Some(slot) => {
             let eff_when = slot.effective_when(s.live_hooks, s.sharpen_mirror_addr.is_some());
             let is_live = matches!(eff_when, When::Now | When::Reset);
             let mut amber = false;
-            let st = if !is_live && (slot.saved != slot.active || s.menu.restart_needed) {
+            // Startup always sets an active console, even for an untouched default INI.
+            let pending = match slot.spec.target {
+                Target::ConsoleProfile => s.menu.profile_edited,
+                Target::Upscaler => slot.pending_upscaler(),
+                _ => slot.saved != slot.active || s.menu.restart_needed,
+            };
+            let st = if !is_live && pending {
                 amber = true;
                 saved_restart_note.clone()
+            } else if matches!(
+                slot.spec.target,
+                Target::FrameGenerator | Target::FrameGeneration
+            ) && fg_limit.is_some()
+                && let Some(toggle) = s
+                    .slots
+                    .iter()
+                    .find(|o| o.spec.target == Target::FrameGenerationEnabled)
+                && !toggle_is_on(toggle)
+            {
+                // With generation off, the provider may never have been probed.
+                format!(
+                    "{} — {}",
+                    setting_label(toggle.spec),
+                    super::display_choice(toggle.spec.target, "off")
+                )
             } else {
                 super::status_of(slot.spec)
             };
@@ -1867,9 +2110,33 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         None => (String::new(), true, None, false),
     };
 
-    if let Some(note) = &s.menu.status_note {
+    // Keep the selector usable so the output and HUD can be queued in either order.
+    if inspected.is_some_and(|slot| slot.spec.target == Target::HudSafeframe)
+        && !s.extended_output_selected(restart_needed(s))
+        && s.menu
+            .status_note
+            .as_ref()
+            .is_none_or(|note| *note == saved_restart_note)
+    {
+        status = Some(pegasus_core::i18n::text("status.hud_needs_output").to_owned());
+        status_amber = true;
+    } else if let Some(note) = &s.menu.status_note {
         status = Some(note.clone());
-        status_amber = s.menu.restart_needed && *note == saved_restart_note;
+        status_amber =
+            (restart_needed(s) && *note == saved_restart_note) || note.starts_with("settings.ini");
+    } else if let Some(slot) = inspected.filter(|slot| slot.requests_xess())
+        && let Some(missing) = s.menu.xess.missing(slot.spec.target)
+    {
+        let provider = if slot.spec.target == Target::FrameGenerator {
+            "XeSS FG"
+        } else {
+            "XeSS"
+        };
+        status = Some(pegasus_core::i18n::format(
+            "status.upscaler_missing",
+            &[&provider, &missing],
+        ));
+        status_amber = true;
     } else if s.mgr_hooks.is_none() && inspected.is_some_and(|o| o.spec.target.writes_title_block())
     {
         status = Some(pegasus_core::i18n::text("menu.status.no_hooks").to_owned());
@@ -1881,8 +2148,6 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
     } else {
         pegasus_core::i18n::text("menu.hints.browse").to_owned()
     };
-
-    let _unused: Option<&Choice> = None;
 
     MenuView {
         title: "PegasusVI".to_owned(),
@@ -1908,7 +2173,7 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         reset_hovered: s.menu.reset_hovered,
         restart_hovered: s.menu.restart_hovered,
         footer_close_hovered: s.menu.footer_close_hovered,
-        restart_needed: s.menu.restart_needed,
+        restart_needed: restart_needed(s),
     }
 }
 
@@ -1928,14 +2193,7 @@ mod tests {
             doc: file::IniDoc::from_str(""),
             slots: pegasus_game::settings::SETTINGS
                 .iter()
-                .map(|def| SettingSlot {
-                    spec: def,
-                    saved: None,
-                    active: None,
-                    pending_edit: None,
-                    baseline: None,
-                    env_override: None,
-                })
+                .map(|def| SettingSlot::new_empty(def, None))
                 .collect(),
             menu: MenuState {
                 visible: true,
@@ -1947,6 +2205,367 @@ mod tests {
             sharpen_mirror_addr: None,
             first_apply_seen: true,
         }
+    }
+
+    #[test]
+    fn hud_can_queue_before_output_and_view_changes_wait_for_restart() {
+        use super::super::{TEST_STATE_SERIAL, gameplay_view_width_percent, hud_safeframe};
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let index = |key: &str| s.slots.iter().position(|o| o.spec.key == key).unwrap();
+        let output = index("resolution");
+        let width = index("gameplay_view_width");
+        let hud = index("hud_safeframe");
+        let display = on_tab(&s, 0);
+        s.menu.cursor[0] = display.iter().position(|&idx| idx == hud).unwrap();
+        s.menu.top[0] = display.len().saturating_sub(VISIBLE_ROWS);
+        s.slots[output].active = Some(1); // 2560x1440
+        s.slots[hud].active = Some(2); // Dormant full-width preference.
+        commit_setting_change(&mut s, hud, Some(1));
+        let hint = pegasus_core::i18n::text("status.hud_needs_output");
+        let view = build_view(&s);
+        assert_eq!(view.footer_status.as_deref(), Some(hint));
+        assert!(!view.footer_effect_is_live);
+        assert_eq!(s.slots[hud].saved, Some(1));
+        commit_setting_change(&mut s, output, Some(9)); // 3440x1440
+        assert_ne!(build_view(&s).footer_status.as_deref(), Some(hint));
+        commit_setting_change(&mut s, width, Some(2));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        std::fs::remove_file(&s.path).unwrap();
+        assert!(saved.contains("hud_safeframe = centered"));
+        assert!(saved.contains("gameplay_view_width = 110"));
+        assert!(s.menu.restart_needed);
+
+        let previous = lock_runtime().replace(s);
+        let before = (gameplay_view_width_percent(), hud_safeframe());
+        {
+            let mut guard = lock_runtime();
+            let rt = guard.as_mut().unwrap();
+            for idx in [output, width, hud] {
+                let slot = &mut rt.slots[idx];
+                slot.active = slot.saved;
+            }
+        }
+        let after = (gameplay_view_width_percent(), hud_safeframe());
+        *lock_runtime() = previous;
+        assert_eq!(before, (100, 0));
+        assert_eq!(after, (110, 1));
+    }
+
+    #[test]
+    fn output_dropdown_scrolls_and_saves_only_the_next_start_size() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "resolution")
+            .unwrap();
+        let original = "[display]\n; keep\nresolution = 1920x1080\nrender_resolution = 1280x720\n";
+        s.doc = file::IniDoc::from_str(original);
+        let running = pegasus_game::settings::pack_size(2560, 1440);
+        s.slots[idx].saved = Some(2);
+        s.slots[idx].active = Some(1);
+        s.slots[idx].env_override = Some(("2560x1440".into(), running));
+
+        let path = s.path.clone();
+        s.path = path.join("missing.ini");
+        commit_setting_change(&mut s, idx, Some(11));
+        assert_eq!(s.slots[idx].saved, Some(2));
+        assert!(s.slots[idx].env_override.is_some());
+        assert_eq!(s.doc.to_ini_string(), original);
+        assert!(!s.menu.restart_needed);
+
+        s.path = path;
+        activate_option(&mut s, idx, 0);
+        // From the active override, wrap past Default to the last preset.
+        for _ in 0..3 {
+            handle_menu_actions(&mut s, UP);
+        }
+        let dd = s.menu.dropdown.unwrap();
+        let items = dropdown_items(&s.slots[idx], &s.menu, false, None);
+        assert_eq!(items[dd.highlighted], "5120x1440");
+        assert_eq!(dd.scroll_offset + MAX_DROPDOWN_VISIBLE, items.len());
+        handle_menu_actions(&mut s, CONFIRM);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        std::fs::remove_file(&s.path).unwrap();
+        assert_eq!(saved, original.replace("1920x1080", "5120x1440"));
+        assert_eq!(s.slots[idx].saved, Some(11));
+        assert_eq!(s.slots[idx].effective_value(), Some(running));
+        assert!(s.slots[idx].pending_edit.is_none());
+        assert!(s.menu.restart_needed);
+    }
+
+    #[test]
+    fn xess_rates_only_expand_for_a_matching_extra_frame_cap() {
+        let s = test_state();
+        let rate = s
+            .slots
+            .iter()
+            .find(|o| o.spec.target == Target::FrameGeneration)
+            .unwrap();
+        for (offer, count) in [
+            (None, 1),
+            (Some((FgProvider::Dlss, 5)), 1),
+            (Some((FgProvider::Fsr, 3)), 1),
+            (Some((FgProvider::Xess, 0)), 1),
+            (Some((FgProvider::Xess, 1)), 1),
+            (Some((FgProvider::Xess, 2)), 2),
+            (Some((FgProvider::Xess, 3)), 3),
+            (Some((FgProvider::Xess, u32::MAX)), 3),
+        ] {
+            let limit = xess_extra_limit(offer);
+            assert_eq!(limit, count);
+            let choices = visible_choices(rate, &s.menu, Some(limit));
+            assert!(
+                choices
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| c.value == (i + 1) as f64)
+            );
+            let items = dropdown_items(rate, &s.menu, false, Some(limit));
+            assert_eq!(&items[1..], &["2x", "3x", "4x"][..count]);
+        }
+        assert_eq!(dropdown_items(rate, &s.menu, false, None).len(), 6);
+    }
+
+    #[test]
+    fn xess_rate_filter_preserves_ini_and_override_until_an_explicit_edit() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        s.doc = file::IniDoc::from_str(
+            "[display]\nframe_generator = dlss\nframe_generation_enabled = on\nframe_generation = 6x\n",
+        );
+        let index = |target| {
+            s.slots
+                .iter()
+                .position(|o| o.spec.target == target)
+                .unwrap()
+        };
+        let generator = index(Target::FrameGenerator);
+        let master = index(Target::FrameGenerationEnabled);
+        let rate = index(Target::FrameGeneration);
+        s.slots[generator].saved = Some(0);
+        s.slots[generator].env_override = Some(("xess".into(), 3.0));
+        s.slots[master].saved = Some(1);
+        s.slots[master].active = Some(1);
+        s.slots[rate].saved = Some(4);
+        s.slots[rate].active = Some(4);
+        let row = on_tab(&s, 0).iter().position(|&i| i == rate).unwrap();
+        s.menu.cursor[0] = row;
+        let view = build_view(&s);
+        assert!(
+            matches!(&view.rows[row].control, ControlKind::Dropdown { value, .. } if value == "6x (INI !)")
+        );
+        s.slots[rate].env_override = Some(("5x".into(), 4.0));
+        activate_option(&mut s, rate, row);
+        let view = build_view(&s);
+        assert!(
+            matches!(&view.rows[row].control, ControlKind::Dropdown { value, .. } if value == "5x (ENV !)")
+        );
+        let dd = view.dropdown.unwrap();
+        assert_eq!(dd.items[1], "2x");
+        assert_eq!(
+            dd.items.len(),
+            dropdown_item_count(&s, DropdownTarget::Setting(rate))
+        );
+        assert!(dd.selected_index >= dd.items.len());
+        assert_eq!(dd.highlighted_index, 0);
+        assert!(!view.footer_description.contains("6x"));
+        commit_setting_change(&mut s, rate, Some(4)); // stale 6x hit
+        assert!(!s.path.exists());
+        assert_eq!(s.slots[rate].effective_value(), Some(4.0));
+        handle_menu_actions(&mut s, BACK);
+        activate_option(&mut s, master, row - 1);
+        assert!(!toggle_is_on(&s.slots[master]));
+        let ini = std::fs::read_to_string(&s.path).unwrap();
+        assert!(ini.contains("frame_generation = 6x"));
+        assert!(ini.contains("frame_generator = dlss"));
+        assert_eq!(s.slots[rate].effective_value(), Some(4.0));
+        activate_option(&mut s, rate, row);
+        handle_menu_actions(&mut s, DOWN);
+        handle_menu_actions(&mut s, CONFIRM);
+        assert!(s.slots[rate].env_override.is_none());
+        assert_eq!(s.slots[rate].saved, Some(0));
+        assert!(!toggle_is_on(&s.slots[master]));
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains("frame_generation = 2x")
+        );
+        s.slots[generator].env_override = Some(("fsr".into(), 2.0));
+        assert_eq!(dropdown_item_count(&s, DropdownTarget::Setting(rate)), 6);
+        std::fs::remove_file(&s.path).unwrap();
+    }
+
+    #[test]
+    fn xess_menu_needs_only_the_files_for_the_requested_provider() {
+        let mut s = test_state();
+        assert!(
+            XessFiles::beside(Path::new("runner.exe"))
+                .missing(Target::Upscaler)
+                .is_some()
+        );
+        for bits in 0..8 {
+            s.menu.xess = XessFiles {
+                sr: bits & 1 != 0,
+                fg: bits & 2 != 0,
+                xell: bits & 4 != 0,
+            };
+            for (target, present) in [
+                (Target::Upscaler, bits & 1 != 0),
+                (Target::FrameGenerator, bits & 6 == 6),
+            ] {
+                let idx = s
+                    .slots
+                    .iter()
+                    .position(|o| o.spec.target == target)
+                    .unwrap();
+                let slot = &s.slots[idx];
+                let choices = visible_choices(slot, &s.menu, None);
+                assert_eq!(choices.last().unwrap().text == "xess", present);
+                let count = dropdown_item_count(&s, DropdownTarget::Setting(idx));
+                assert_eq!(count, choices.len() + 1);
+                assert_eq!(count, dropdown_items(slot, &s.menu, false, None).len());
+            }
+        }
+        let quality = s
+            .slots
+            .iter()
+            .find(|o| o.spec.target == Target::UpscalerScale)
+            .unwrap();
+        assert_eq!(
+            quality_label(quality, true, "Native (DLAA)".into()),
+            "Native (AA)"
+        );
+        assert_eq!(
+            quality_label(quality, false, "Native (DLAA)".into()),
+            "Native (DLAA)"
+        );
+    }
+
+    #[test]
+    fn missing_xess_keeps_the_override_and_explicit_recovery_choices() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.target == Target::Upscaler)
+            .unwrap();
+        let xess = s.slots[idx].choice_for_value(3.0).unwrap();
+        let fsr = s.slots[idx].choice_for_value(2.0).unwrap();
+        s.slots[idx].saved = Some(fsr);
+        s.slots[idx].active = Some(xess);
+        s.slots[idx].env_override = Some(("XeSS".into(), 3.0));
+        let row = on_tab(&s, 0).iter().position(|&i| i == idx).unwrap();
+        s.menu.cursor[0] = row;
+        activate_option(&mut s, idx, row);
+        let view = build_view(&s);
+        let dd = view.dropdown.unwrap();
+        assert!(dd.selected_index >= dd.items.len());
+        assert_eq!(dd.highlighted_index, 0);
+        assert!(view.footer_status_amber);
+        assert!(view.footer_status.unwrap().contains("libxess.dll"));
+        assert_eq!(dd.items[fsr + 1], "FSR");
+        commit_setting_change(&mut s, idx, Some(xess));
+        assert!(s.slots[idx].env_override.is_some());
+        assert!(!s.path.exists());
+        // An explicit recovery must survive a failed save without losing the override.
+        s.path = s.path.join("missing.ini");
+        commit_setting_change(&mut s, idx, None);
+        assert_eq!(s.slots[idx].saved, Some(fsr));
+        assert!(s.slots[idx].requests_xess());
+        assert!(!s.menu.restart_needed);
+        assert!(
+            build_view(&s)
+                .footer_status
+                .unwrap()
+                .contains("settings.ini")
+        );
+    }
+
+    #[test]
+    fn xess_sr_restart_is_cancelled_by_restoring_the_running_choice() {
+        let mut s = test_state();
+        let idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.target == Target::Upscaler)
+            .unwrap();
+        s.menu.xess.sr = true;
+        s.menu.cursor[0] = on_tab(&s, 0).iter().position(|&i| i == idx).unwrap();
+        let slot = &mut s.slots[idx];
+        slot.active = slot.choice_for_value(2.0);
+        slot.saved = slot.choice_for_value(3.0);
+        let view = build_view(&s);
+        assert!(view.restart_needed && view.footer_status_amber);
+        assert_eq!(
+            view.footer_status.as_deref(),
+            Some(pegasus_core::i18n::text("menu.note.saved_restart"))
+        );
+        s.slots[idx].saved = s.slots[idx].active;
+        assert!(!build_view(&s).restart_needed);
+        s.menu.restart_needed = true;
+        assert!(build_view(&s).restart_needed);
+    }
+
+    #[test]
+    fn xess_fg_selection_round_trips_without_enabling_generation_or_changing_sr() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        s.doc = file::IniDoc::from_str(
+            "[display]\nupscaler = fsr\nframe_generation_enabled = off\nframe_generator = dlss\n",
+        );
+        let idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.target == Target::FrameGenerator)
+            .unwrap();
+        let xess = s.slots[idx].choice_for_value(3.0).unwrap();
+        s.slots[idx].saved = Some(0);
+        s.slots[idx].active = Some(0);
+        s.menu.xess.fg = true;
+        s.menu.xess.xell = true;
+        activate_option(&mut s, idx, 0);
+        handle_menu_actions(&mut s, UP);
+        handle_menu_actions(&mut s, UP);
+        assert_eq!(s.menu.dropdown.unwrap().highlighted, xess + 1);
+        handle_menu_actions(&mut s, CONFIRM);
+        assert_eq!(s.slots[idx].saved, Some(xess));
+        assert_eq!(s.slots[idx].effective_value(), Some(3.0));
+        s.menu.cursor[0] = on_tab(&s, 0).iter().position(|&i| i == idx).unwrap();
+        let view = build_view(&s);
+        assert!(!view.restart_needed);
+        assert!(
+            view.footer_status
+                .unwrap()
+                .contains(pegasus_core::i18n::text("menu.choice.off"))
+        );
+        let ini = std::fs::read_to_string(&s.path).unwrap();
+        assert!(ini.contains("frame_generator = xess"));
+        assert!(ini.contains("frame_generation_enabled = off"));
+        assert!(ini.contains("upscaler = fsr"));
+        s.menu.xess.xell = false;
+        activate_option(&mut s, idx, 0);
+        assert_eq!(s.menu.dropdown.unwrap().highlighted, 0);
+        handle_menu_actions(&mut s, CONFIRM);
+        assert_eq!(s.slots[idx].saved, None);
+        assert!(!build_view(&s).restart_needed);
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains("frame_generator = default")
+        );
+        std::fs::remove_file(&s.path).unwrap();
     }
 
     #[test]
@@ -2127,6 +2746,39 @@ mod tests {
             Some("Saved — click Save & Restart to apply")
         );
         pegasus_core::i18n::set_language(None);
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn implicit_console_has_no_restart_note_and_cli_profile_yields_to_f1_reset() {
+        let mut s = test_state();
+        s.menu.tab = 2;
+        let idx = on_tab(&s, s.menu.tab)[0];
+        assert_eq!(s.slots[idx].spec.target, Target::ConsoleProfile);
+        s.slots[idx].active = s.slots[idx].choice_for_value(0.0);
+        let view = build_view(&s);
+        assert!(!view.footer_status_amber && !view.restart_needed);
+        assert_eq!(selected_dropdown_index(&s.slots[idx], &s.menu), 0);
+
+        let pro = s.slots[idx].choice_for_value(2.0);
+        s.slots[idx].active = pro;
+        let view = build_view(&s);
+        assert!(!view.footer_status_amber && !view.restart_needed);
+        assert_eq!(
+            live_display_text(&s.slots[idx], &s.menu),
+            s.slots[idx].display_text(pro)
+        );
+        assert_eq!(
+            selected_dropdown_index(&s.slots[idx], &s.menu),
+            pick_to_dropdown_idx(pro)
+        );
+        assert_eq!(s.slots[idx].saved, None);
+        commit_setting_change(&mut s, idx, None);
+        let view = build_view(&s);
+        assert!(view.footer_status_amber && view.restart_needed);
+        assert_eq!(s.slots[idx].active, pro);
+        assert_eq!(s.slots[idx].saved, None);
+        assert_eq!(selected_dropdown_index(&s.slots[idx], &s.menu), 0);
         let _ = std::fs::remove_file(&s.path);
     }
 
@@ -2445,14 +3097,12 @@ mod tests {
 
     #[test]
     fn the_scales_measured_are_the_ones_the_titles_outputs_give() {
-        let outputs = [
-            (3840, 2160),
-            (2560, 1440),
-            (1920, 1080),
-            (1664, 936),
-            (1280, 720),
-        ];
-        for (w, h) in outputs {
+        let output = pegasus_game::settings::SETTINGS
+            .iter()
+            .find(|spec| spec.key == "resolution")
+            .unwrap();
+        for choice in output.choices {
+            let (w, h) = pegasus_game::settings::unpack_size(choice.value);
             let scale = overlay::menu_scale(w, h);
             assert!(menu_scales().any(|s| s == scale), "{w}x{h} gives {scale}");
         }
@@ -2616,18 +3266,18 @@ mod tests {
                 "locale {tag}"
             );
             let beside = overlay::encode_menu_png(&view, 1.0);
-            // The Full ray tracing row while it is on, and a restart row with its change saved:
+            // A long restart reason paired with a long status or saved-restart note:
             // in English too long for one line together at every scale. Whether a locale's
             // pair shares the line or not, nothing of it is cut.
-            let full_rt = format(
+            let profile_reason = format(
                 "menu.effect.start",
-                &[&text("setting.start_reason.full_rt")],
+                &[&text("setting.start_reason.console_profile")],
             );
             for (status, amber) in [
-                (format("status.full_rt_on", &[&3]), false),
+                (text("status.hdr10_unavailable").to_owned(), false),
                 (text("menu.note.saved_restart").to_owned(), true),
             ] {
-                view.footer_effect = full_rt.clone();
+                view.footer_effect = profile_reason.clone();
                 view.footer_status = Some(status);
                 view.footer_status_amber = amber;
                 for scale in menu_scales() {
@@ -2693,15 +3343,19 @@ mod tests {
         let png_graphics = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_graphics.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // Full ray tracing [RESTART] highlighted on the Graphics tab, its text shown.
+        // Console profile [RESTART] highlighted on the Graphics tab, its text shown.
         let list = on_tab(&s, 2);
+        assert!(
+            !list.iter().any(|&i| s.slots[i].spec.key == "full_rt"),
+            "retired full_rt must not appear on the Graphics tab"
+        );
         let pos = list
             .iter()
-            .position(|&i| s.slots[i].spec.key == "full_rt")
-            .expect("full_rt on Graphics tab");
+            .position(|&i| s.slots[i].spec.key == "console_profile")
+            .expect("console_profile on Graphics tab");
         s.menu.cursor[2] = pos;
-        let png_full_rt = overlay::encode_menu_png(&build_view(&s), 1.25);
-        assert!(png_full_rt.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let png_profile = overlay::encode_menu_png(&build_view(&s), 1.25);
+        assert!(png_profile.starts_with(b"\x89PNG\r\n\x1a\n"));
         s.menu.cursor[2] = 0;
 
         // New Tab 4: Controls tab (default top 9, open Profile dropdown, active keybind capture).
@@ -2759,8 +3413,8 @@ mod tests {
                 .expect("write overlay tab png");
             std::fs::write(dir.join("menu_f1_graphics.png"), &png_graphics)
                 .expect("write graphics tab png");
-            std::fs::write(dir.join("menu_f1_graphics_full_rt.png"), &png_full_rt)
-                .expect("write full rt png");
+            std::fs::write(dir.join("menu_f1_graphics_profile.png"), &png_profile)
+                .expect("write profile png");
             std::fs::write(dir.join("menu_f1_controls_top.png"), &png_controls_top)
                 .expect("write controls top png");
             std::fs::write(dir.join("menu_f1_controls_map.png"), &png_controls_map)
@@ -2935,5 +3589,46 @@ mod tests {
             step_post_close_guard(&mut jammed, TOGGLE, 0, &[0x70], base_t + SWALLOW_MAX);
         assert_eq!(expired_step, (false, true));
         assert!(jammed.is_none());
+    }
+
+    #[test]
+    fn timecycle_dials_appear_live_with_console_default_and_reset_cleanly() {
+        use pegasus_game::timecycle::TimecycleDial;
+
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pegasus_core::i18n::set_language(Some("en"));
+        crate::timecycle::reset_all();
+        crate::timecycle::set_hook_state(true, false);
+
+        let mut s = test_state();
+        for dial in TimecycleDial::ALL {
+            let idx = s
+                .slots
+                .iter()
+                .position(|o| o.spec.target == Target::Timecycle(dial))
+                .unwrap_or_else(|| panic!("missing menu slot for {}", dial.key()));
+            let slot = &s.slots[idx];
+            assert_eq!(badge_for(slot, true, true).0, BadgeKind::Live);
+            let items = dropdown_items(slot, &s.menu, false, None);
+            assert_eq!(items[0], "Console Default");
+
+            commit_setting_change(&mut s, idx, Some(0));
+            assert!(crate::timecycle::get_dial(dial).is_some());
+            assert!(!s.menu.restart_needed);
+        }
+
+        // Reset Display, Graphics, and Advanced tabs -> all 8 dials return to Console Default.
+        for tab in [0usize, 2, 3] {
+            s.menu.tab = tab;
+            reset_active_tab(&mut s);
+        }
+        assert!(!crate::timecycle::has_active_overrides());
+        assert!(crate::timecycle::snapshot().is_all_default());
+
+        crate::timecycle::set_hook_state(false, false);
+        pegasus_core::i18n::set_language(None);
+        let _ = std::fs::remove_file(&s.path);
     }
 }

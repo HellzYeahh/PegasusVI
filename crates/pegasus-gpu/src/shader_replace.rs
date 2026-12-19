@@ -1062,6 +1062,103 @@ fn augment_with_rtas_views(
     Ok(augmented)
 }
 
+/// Swaps `shader.dxil` with the pre-built `full-rt/` dual-heap variant for
+/// `(hash_hex, stage_tag)` without mutating global replacement stats or boot-time
+/// `fullrt` state. Used on demand by live Section 4.5 Omnissiah RT plug-ins.
+///
+/// Honors host `1M`/`2M` descriptor-heap limits via [`select_heap_binary`] and
+/// fails closed (`None`) if the catalog is uninitialized, the `full-rt/` variant
+/// is absent, the host `heap-2097152/` sidecar is missing, or PSV0 bindings mismatch.
+pub(crate) fn apply_full_rt_variant(
+    hash_hex: &str,
+    stage_tag: &str,
+    shader: &mut HostShader,
+) -> Option<&'static Path> {
+    let catalog = CATALOG.get()?.as_ref().ok()?;
+    let canonical_stage = STAGE_SPECS.iter().find(|(_, name)| *name == stage_tag)?.1;
+    let digest = ProgramDigest::from_hex(hash_hex)?;
+    let bundle = catalog.get(&(digest, canonical_stage))?;
+    let full_pair = bundle.full_rt_pair.as_ref()?;
+
+    let probed_limit = pegasus_shader::emit::view_heap_limit();
+    let (binary, heap_tag) = match select_heap_binary(full_pair, probed_limit) {
+        Ok(selected) => selected,
+        Err(reason) => {
+            tracing::warn!(
+                hash = hash_hex,
+                stage = stage_tag,
+                file_path = %full_pair.portable_1m.disk_path.display(),
+                probed_limit,
+                reason = %reason,
+                "omnissiah rt plugin: refused full-rt variant for host heap layout; keeping stock"
+            );
+            return None;
+        }
+    };
+
+    let updated = match augment_with_rtas_views(shader, &bundle.rtas_views) {
+        Ok(next_shader) => next_shader,
+        Err(reason) => {
+            tracing::warn!(
+                hash = hash_hex,
+                stage = stage_tag,
+                file_path = %binary.disk_path.display(),
+                reason = %reason,
+                "omnissiah rt plugin: refused full-rt variant due to RTAS view mismatch; keeping stock"
+            );
+            return None;
+        }
+    };
+
+    let bad_binding = binary.psv_bindings.iter().find(|b| {
+        let invalid_range = b.reg_hi < b.reg_lo || b.reg_hi - b.reg_lo >= 256;
+        invalid_range || (b.reg_lo..=b.reg_hi).any(|reg| !binding_is_declared(&updated, b, reg))
+    });
+    if let Some(binding) = bad_binding {
+        tracing::warn!(
+            hash = hash_hex,
+            stage = stage_tag,
+            file_path = %binary.disk_path.display(),
+            undeclared = %binding,
+            declared = %format_host_interface(&updated),
+            "omnissiah rt plugin: refused full-rt variant with undeclared binding; keeping stock"
+        );
+        return None;
+    }
+
+    *shader = updated;
+    shader.dxil = binary.dxil_bytes.clone();
+    shader.half_views.clear();
+    shader.half_accesses = 0;
+    shader.lds_meetings = [0, 0];
+    shader.promoted.clear();
+
+    let table_slots: BTreeSet<(u8, u32)> = shader
+        .user_data
+        .iter()
+        .filter(|entry| entry.root == RootType::Table)
+        .map(|entry| (entry.slot, pegasus_shader::emit::EVERY_ENTRY))
+        .collect();
+    shader.slot_views = table_slots.into_iter().collect();
+
+    tracing::info!(
+        hash = hash_hex,
+        stage = stage_tag,
+        file_path = %binary.disk_path.display(),
+        heap_variant = heap_tag,
+        bytes = binary.dxil_bytes.len(),
+        "omnissiah rt plugin: bound live full-rt dual-heap variant"
+    );
+    Some(binary.disk_path.as_path())
+}
+
+/// Returns true when a validated replacement bundle exists for `(hash_hex, stage_tag)`.
+/// Pure read-only lookup used before translation so replacement targets stay on the
+/// baseline (`space0`/`space1`) ABI.
+pub(crate) fn has_candidate(hash_hex: &str, stage_tag: &str) -> bool {
+    lookup_bundle(hash_hex, stage_tag).is_some()
+}
+
 /// Swaps `shader.dxil` with the validated replacement binary for `(hash_hex, stage_tag)`,
 /// augmenting `shader`'s interface with any declared `.views` RTAS bindings.
 pub fn apply(hash_hex: &str, stage_tag: &str, shader: &mut HostShader) -> Option<&'static Path> {
@@ -1199,6 +1296,7 @@ pub fn apply(hash_hex: &str, stage_tag: &str, shader: &mut HostShader) -> Option
     shader.half_views.clear();
     shader.half_accesses = 0;
     shader.lds_meetings = [0, 0];
+    shader.promoted.clear();
 
     let table_slots: BTreeSet<(u8, u32)> = shader
         .user_data
@@ -1294,6 +1392,8 @@ pub fn without_translation(
         lds_meetings: [0, 0],
         constant_reads: Vec::default(),
         slot_views: Vec::default(),
+        promoted: Vec::new(),
+        writes_resource_heap: false,
     };
 
     for param in &console_prog.layout {

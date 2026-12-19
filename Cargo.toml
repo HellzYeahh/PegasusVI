@@ -16,6 +16,7 @@ pegasus-pe = { path = "crates/pegasus-pe" }
 pegasus-loader = { path = "crates/pegasus-loader" }
 pegasus-hle = { path = "crates/pegasus-hle" }
 pegasus-gpu = { path = "crates/pegasus-gpu" }
+pegasus-framegraph = { path = "crates/pegasus-framegraph" }
 pegasus-shader = { path = "crates/pegasus-shader" }
 pegasus-formats = { path = "crates/pegasus-formats" }
 pegasus-pipeline = { path = "crates/pegasus-pipeline" }

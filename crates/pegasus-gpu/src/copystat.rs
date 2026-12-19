@@ -729,12 +729,18 @@ fn query_memory_snapshot() -> (u64, u64, u64, u64, u64) {
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb);
         GlobalMemoryStatusEx(&mut msx);
     }
+    let (_, avail_phys) = pegasus_core::sim::clamp_physical_ram(msx.ullTotalPhys, msx.ullAvailPhys);
+    let avail_pf = pegasus_core::sim::clamp_avail_pagefile(
+        msx.ullAvailPageFile,
+        msx.ullTotalPageFile,
+        msx.ullTotalPhys,
+    );
     (
         pmc.WorkingSetSize as u64,
         pmc.PagefileUsage as u64,
         u64::from(pmc.PageFaultCount),
-        msx.ullAvailPhys,
-        msx.ullAvailPageFile,
+        avail_phys,
+        avail_pf,
     )
 }
 
@@ -843,6 +849,7 @@ pub(crate) fn log(fallback_frames: f64) {
     crate::dlss::report(denom);
     crate::sharpen::report(denom);
     crate::dlssfg::report(denom);
+    crate::dlssnr::report(denom);
     crate::rt::report(denom);
     crate::loopreport::emit_loop_report();
     crate::query::report(denom);

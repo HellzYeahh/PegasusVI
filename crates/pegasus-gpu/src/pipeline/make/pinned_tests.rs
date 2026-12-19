@@ -14,6 +14,7 @@ fn shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         hash: hash.to_owned(),
         console_code: vec![1, 2, 3],
         translated: OnceLock::new(),
+        baseline: OnceLock::new(),
         masked: OnceLock::default(),
     })
 }

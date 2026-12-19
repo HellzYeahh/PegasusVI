@@ -37,6 +37,7 @@ pub mod rainrange; // rain heightmap snapshot latch
 mod registry;
 pub mod runtime;
 pub mod settings; // host runtime settings & F1 menu
+pub mod timecycle; // live CTimecycle PC visual dials state
 pub mod vehicle;
 
 pub use crate::host::HostPolicy;
@@ -47,9 +48,9 @@ pub use pegasus_gpu::tableslots;
 pub use pegasus_gpu::{
     bvh, cardmem, cardzones, console, copyback,
     descriptor::{translate_as_host, view_slot_freed, view_slot_freeing},
-    diag_snapshot, dlss, dlssfg, ffx, frame, fsr, heapfeed, mips, note_title_wc_allocator, pager,
-    pieces, reflex, resident, rootsize, rt_omm, sharpen, slotfree, static_shader_abi_hex, streamed,
-    tablefill, texevents, wcdemand, wcheap,
+    diag_snapshot, dlss, dlssfg, dlssnr, ffx, frame, fsr, heapfeed, mips, note_title_wc_allocator,
+    pager, pieces, reflex, resident, rootsize, rt_omm, sharpen, slotfree, static_shader_abi_hex,
+    streamed, tablefill, texevents, wcdemand, wcheap,
 };
 
 use pegasus_loader::{ImportResolver, Provenance, Resolution};

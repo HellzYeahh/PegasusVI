@@ -1,11 +1,16 @@
-//! PegasusVI multi-plane presentation compositor.
+//! PegasusVI two-plane presentation compositor.
 //!
-//! Draws one or more guest display planes (scene back buffer plus optional
-//! premultiplied HUD plane) onto the host swap-chain back buffer with optional
-//! HDR10 PQ / SDR-UI-over-HDR color-space mapping, live EV exposure offset,
-//! and aspect-preserving letterbox/pillarbox viewports for ultrawide / 16:10 displays.
+//! Draws the title's display planes (the world plane plus its premultiplied UI
+//! plane) onto the host swap-chain back buffer. Each plane is converted from the
+//! color space the title declared for it in `PresentX`
+//! (`D3D12XBOX_PRESENT_PLANE_PARAMETERS::ColorSpace`, see `queue/present.rs`) into
+//! the swap chain's: a BT.2020 PQ world plane passes through to HDR10, an sRGB UI
+//! plane is placed at the calibrated UI paper white (`hdr::paper_white`) so menus
+//! and the HUD never wash out or glare, and a PQ plane shown on an SDR chain is
+//! tone-mapped back to SDR. Also applies the live EV exposure offset and
+//! aspect-preserving letterbox/pillarbox viewports for ultrawide / 16:10 displays.
 
-use std::sync::atomic::{self, Ordering};
+use std::sync::atomic::{self, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -14,59 +19,147 @@ use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::Win32::Graphics::Dxgi::Common as dxgi;
 use windows::core::s;
 
-const COMPOSITE_HLSL: &str = r#"
-Texture2D<float4> src_plane : register(t0);
-SamplerState linear_clamp : register(s0);
-cbuffer CompositeParams : register(b0) {
-    float exposure_gain;
-    float ui_paper_white;
-    uint  mode_bits;
-};
-struct FullscreenVert {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-FullscreenVert vs_fullscreen(uint vid : SV_VertexID) {
-    FullscreenVert o;
-    o.uv = float2(float(vid & 1u), float(vid >> 1u)) * 2.0;
-    o.pos = float4(o.uv.x * 2.0 - 1.0, 1.0 - o.uv.y * 2.0, 0.0, 1.0);
-    return o;
+/// The compositor's HLSL (also validated offline with DXC `vs_6_6` / `ps_6_6`).
+const COMPOSITE_HLSL: &str = include_str!("planes_composite.hlsl");
+
+/// `mode_bits` flag: the plane is premultiplied and blended over the world plane.
+const FLAG_PREMULTIPLIED: u32 = 16;
+
+/// How a presented plane's pixels are encoded, from its `PresentX` color space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaneSpace {
+    /// Not declared or not one the compositor converts: legacy handling.
+    Unknown,
+    /// sRGB / gamma 2.2 BT.709 (`RGB_*_G22_NONE_P709`).
+    Sdr,
+    /// SMPTE ST 2084 BT.2020 (`RGB_*_G2084_NONE_P2020`).
+    Pq,
 }
-float3 decode_pq_nits(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
-float3 encode_pq_nits(float3 nits) {
-    float3 norm = saturate(nits / 10000.0);
-    float3 p = pow(norm, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
-float4 ps_composite(FullscreenVert v) : SV_Target {
-    float4 rgba = src_plane.Sample(linear_clamp, v.uv);
-    // Bit 1: SDR UI overlay composited onto an HDR10 PQ back buffer.
-    if ((mode_bits & 2u) != 0u) {
-        float3 lin709 = pow(saturate(rgba.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        rgba.rgb = encode_pq_nits(lin2020 * ui_paper_white);
-        return rgba;
-    }
-    if (exposure_gain != 1.0) {
-        if ((mode_bits & 1u) != 0u) {
-            rgba.rgb = encode_pq_nits(decode_pq_nits(rgba.rgb) * exposure_gain);
-        } else {
-            float3 linear_sdr = pow(max(rgba.rgb, 0.0), 2.2) * exposure_gain;
-            rgba.rgb = pow(saturate(linear_sdr), 1.0 / 2.2);
+
+impl PlaneSpace {
+    /// Classifies a raw `DXGI_COLOR_SPACE_TYPE` value.
+    pub(crate) fn from_dxgi(raw: u32) -> Self {
+        let Ok(value) = i32::try_from(raw) else {
+            return Self::Unknown;
+        };
+        match dxgi::DXGI_COLOR_SPACE_TYPE(value) {
+            dxgi::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            | dxgi::DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 => Self::Sdr,
+            dxgi::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            | dxgi::DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 => Self::Pq,
+            _ => Self::Unknown,
         }
     }
-    return rgba;
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Sdr => "sdr",
+            Self::Pq => "pq",
+        }
+    }
 }
-"#;
+
+/// What the compositor's pixel shader does to one plane (`planes_composite.hlsl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompositeMode {
+    SdrPass = 0,
+    PqPass = 1,
+    SdrToPq = 2,
+    PqToSdr = 3,
+}
+
+/// Chooses the conversion for a plane: `hdr_out` is the swap chain presenting HDR10,
+/// `overlay` a premultiplied plane laid over the world plane.
+///
+/// An undeclared world plane keeps the legacy rule (PQ on an HDR10 chain, SDR
+/// otherwise) and an undeclared UI plane on HDR10 is treated as sRGB, as the console
+/// display hardware does; the SDR default path never converts anything.
+pub(crate) const fn composite_mode(
+    hdr_out: bool,
+    overlay: bool,
+    space: PlaneSpace,
+) -> CompositeMode {
+    match (hdr_out, overlay, space) {
+        (true, true, PlaneSpace::Pq) => CompositeMode::PqPass,
+        (true, true, _) => CompositeMode::SdrToPq,
+        (true, false, PlaneSpace::Sdr) => CompositeMode::SdrToPq,
+        (true, false, _) => CompositeMode::PqPass,
+        (false, _, PlaneSpace::Pq) => CompositeMode::PqToSdr,
+        (false, _, _) => CompositeMode::SdrPass,
+    }
+}
+
+const fn mode_bits(mode: CompositeMode, overlay: bool) -> u32 {
+    mode as u32 | if overlay { FLAG_PREMULTIPLIED } else { 0 }
+}
+
+const SPACE_UNDECLARED: u32 = u32::MAX;
+/// The world plane's (`PresentX` plane 0) declared color space, raw.
+static WORLD_SPACE: AtomicU32 = AtomicU32::new(SPACE_UNDECLARED);
+/// The UI plane's (`PresentX` plane 1) declared color space, raw.
+static UI_SPACE: AtomicU32 = AtomicU32::new(SPACE_UNDECLARED);
+
+/// Records the color spaces the title declared for its world and UI planes this present.
+pub(crate) fn note_plane_spaces(world: Option<u32>, ui: Option<u32>) {
+    let world = world.unwrap_or(SPACE_UNDECLARED);
+    let ui = ui.unwrap_or(SPACE_UNDECLARED);
+    let world_was = WORLD_SPACE.swap(world, Ordering::Relaxed);
+    let ui_was = UI_SPACE.swap(ui, Ordering::Relaxed);
+    if world_was != world || ui_was != ui {
+        tracing::info!(
+            subsystem = crate::hdr::HDR_IDENTITY,
+            world = world as i64,
+            ui = ui as i64,
+            world_kind = ?space_of(world),
+            ui_kind = ?space_of(ui),
+            "present: plane color spaces declared by the title"
+        );
+    }
+}
+
+fn space_of(raw: u32) -> PlaneSpace {
+    if raw == SPACE_UNDECLARED {
+        PlaneSpace::Unknown
+    } else {
+        PlaneSpace::from_dxgi(raw)
+    }
+}
+
+fn world_space() -> PlaneSpace {
+    space_of(WORLD_SPACE.load(Ordering::Relaxed))
+}
+
+fn ui_space() -> PlaneSpace {
+    space_of(UI_SPACE.load(Ordering::Relaxed))
+}
+
+/// Whether the world plane needs no color conversion, so it may be copied whole.
+pub(crate) fn world_copy_ok() -> bool {
+    matches!(
+        composite_mode(crate::hdr::hdr_active(), false, world_space()),
+        CompositeMode::SdrPass | CompositeMode::PqPass
+    )
+}
+
+/// Whether the world plane's own pixels are encoded as BT.2020 PQ.
+pub(crate) fn world_is_pq() -> bool {
+    world_is_pq_for(crate::hdr::hdr_active(), world_space())
+}
+
+const fn world_is_pq_for(hdr_out: bool, space: PlaneSpace) -> bool {
+    matches!(space, PlaneSpace::Pq) || (hdr_out && matches!(space, PlaneSpace::Unknown))
+}
+
+/// Telemetry labels `(world_space, ui_space)` for `F10` `state.json`.
+pub(crate) fn plane_space_labels() -> (&'static str, &'static str) {
+    (world_space().label(), ui_space().label())
+}
+
+/// Whether the world plane is BT.2020 PQ in the picture that reaches the back buffer.
+pub(crate) fn back_buffer_is_pq() -> bool {
+    crate::hdr::hdr_active()
+}
 
 static EXPOSURE_EV_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
@@ -102,6 +195,8 @@ pub fn exposure_status() -> String {
 }
 
 const SRV_RING_SLOTS: u32 = 64;
+/// `CompositeParams`: exposure gain, UI paper white, mode bits, peak / paper white.
+const ROOT_CONSTANTS: u32 = 4;
 
 struct Compositor {
     srv_heap: d3d12::ID3D12DescriptorHeap,
@@ -157,7 +252,7 @@ impl Compositor {
                     Constants: d3d12::D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: ROOT_CONSTANTS,
                     },
                 },
                 ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
@@ -306,8 +401,8 @@ fn is_approx_16_9(w: u32, h: u32) -> bool {
     (ratio - sixteen_nine).abs() / sixteen_nine < 0.01
 }
 
-/// Computes an aspect-preserving letterbox/pillarbox viewport inside `buf` for
-/// client area `win` on non-16:9 displays (e.g. 16:10, 21:9, 32:9).
+/// Fit an existing picture only when the client has a different aspect.
+/// A native picture takes the full viewport, including on non-16:9 displays.
 fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
     if buf[0] == 0 || buf[1] == 0 || win[0] < 320 || win[1] < 320 {
         return None;
@@ -335,7 +430,7 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<d3d12::D3D12_VIEW
     })
 }
 
-/// Returns the active aspect-preserving viewport for `buf`, unless `PEGASUS_STRETCH=1` or 16:9.
+/// Returns the viewport for a mismatched client unless `PEGASUS_STRETCH=1`.
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
     static STRETCH_ENABLED: OnceLock<bool> = OnceLock::new();
     if *STRETCH_ENABLED
@@ -366,6 +461,33 @@ pub(crate) fn record_plane_composite(
     plane: &d3d12::ID3D12Resource,
     plane_srv_fmt: dxgi::DXGI_FORMAT,
     blend_alpha: bool,
+) -> bool {
+    record_with_viewport(
+        host,
+        cmd_list,
+        back,
+        dims,
+        target_fmt,
+        plane,
+        plane_srv_fmt,
+        blend_alpha,
+        aspect_viewport(dims),
+    )
+}
+
+/// Keep the same client fit across all planes of one present, including
+/// the copy decision and the F10 readback when the client is resizing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_with_viewport(
+    host: &crate::host::Host,
+    cmd_list: &d3d12::ID3D12GraphicsCommandList,
+    back: &d3d12::ID3D12Resource,
+    dims: [u32; 2],
+    target_fmt: dxgi::DXGI_FORMAT,
+    plane: &d3d12::ID3D12Resource,
+    plane_srv_fmt: dxgi::DXGI_FORMAT,
+    blend_alpha: bool,
+    letterbox_vp: Option<d3d12::D3D12_VIEWPORT>,
 ) -> bool {
     let Some(comp) = acquire_compositor(&host.device) else {
         return false;
@@ -402,13 +524,19 @@ pub(crate) fn record_plane_composite(
         exposure_ev().exp2()
     };
     let paper_white = crate::hdr::paper_white();
-    let mode_bits: u32 = match (hdr_on, blend_alpha) {
-        (true, true) => 2,
-        (true, false) => 1,
-        (false, _) => 0,
+    let space = if blend_alpha {
+        ui_space()
+    } else {
+        world_space()
     };
-    let root_consts = [gain.to_bits(), paper_white.to_bits(), mode_bits];
-    let letterbox_vp = aspect_viewport(dims);
+    let mode = composite_mode(hdr_on, blend_alpha, space);
+    let white_ratio = crate::hdr::peak_nits() / paper_white.max(1.0);
+    let root_consts = [
+        gain.to_bits(),
+        paper_white.to_bits(),
+        mode_bits(mode, blend_alpha),
+        white_ratio.to_bits(),
+    ];
     let viewport = letterbox_vp.unwrap_or(d3d12::D3D12_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
@@ -456,6 +584,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_and_proportionally_fitted_clients_use_the_full_picture() {
+        for dims in [
+            [1920, 1200],
+            [2560, 1600],
+            [3840, 2400],
+            [2560, 1080],
+            [3440, 1440],
+            [3840, 1600],
+            [5120, 1440],
+        ] {
+            assert!(aspect_viewport_for(dims, dims).is_none());
+            assert!(aspect_viewport_for(dims, [dims[0] / 2, dims[1] / 2]).is_none());
+            assert!(aspect_viewport_for(dims, [dims[0], dims[1] - 1]).is_none());
+        }
+    }
+
+    #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
         assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
@@ -484,6 +629,99 @@ mod tests {
             [0, 0],
         ] {
             assert!(aspect_viewport_for([2560, 1440], bogus).is_none());
+        }
+    }
+
+    #[test]
+    fn plane_spaces_classify_dxgi_color_spaces() {
+        assert_eq!(PlaneSpace::from_dxgi(0), PlaneSpace::Sdr); // RGB_FULL_G22_NONE_P709
+        assert_eq!(PlaneSpace::from_dxgi(2), PlaneSpace::Sdr); // RGB_STUDIO_G22_NONE_P709
+        assert_eq!(PlaneSpace::from_dxgi(12), PlaneSpace::Pq); // RGB_FULL_G2084_NONE_P2020
+        assert_eq!(PlaneSpace::from_dxgi(14), PlaneSpace::Pq); // RGB_STUDIO_G2084_NONE_P2020
+        assert_eq!(PlaneSpace::from_dxgi(1), PlaneSpace::Unknown); // scRGB is not converted
+        assert_eq!(PlaneSpace::from_dxgi(u32::MAX), PlaneSpace::Unknown);
+        assert_eq!(space_of(SPACE_UNDECLARED), PlaneSpace::Unknown);
+    }
+
+    #[test]
+    fn composite_mode_keeps_sdr_untouched_and_separates_world_from_ui() {
+        use CompositeMode::*;
+        use PlaneSpace::*;
+        // SDR swap chain (the Series X default): nothing declared SDR is ever converted.
+        for space in [Unknown, Sdr] {
+            assert_eq!(composite_mode(false, false, space), SdrPass);
+            assert_eq!(composite_mode(false, true, space), SdrPass);
+        }
+        // HDR10 chain: PQ world passes through, sRGB UI lands at paper white.
+        assert_eq!(composite_mode(true, false, Pq), PqPass);
+        assert_eq!(composite_mode(true, false, Unknown), PqPass);
+        assert_eq!(composite_mode(true, true, Sdr), SdrToPq);
+        assert_eq!(composite_mode(true, true, Unknown), SdrToPq);
+        // A title UI plane already graded in PQ is not encoded twice.
+        assert_eq!(composite_mode(true, true, Pq), PqPass);
+        // An SDR world plane on HDR10 (boot movies) is placed at paper white too.
+        assert_eq!(composite_mode(true, false, Sdr), SdrToPq);
+        // HDR10 rejected by the chain: the PQ world plane is tone-mapped to SDR.
+        assert_eq!(composite_mode(false, false, Pq), PqToSdr);
+        assert_eq!(composite_mode(false, true, Pq), PqToSdr);
+        assert_eq!(mode_bits(SdrToPq, true), 2 | FLAG_PREMULTIPLIED);
+        assert_eq!(mode_bits(PqPass, false), 1);
+        assert!(!world_is_pq_for(false, Unknown));
+        assert!(!world_is_pq_for(false, Sdr));
+        assert!(world_is_pq_for(false, Pq));
+        assert!(world_is_pq_for(true, Pq));
+        assert!(world_is_pq_for(true, Unknown));
+        assert!(!world_is_pq_for(true, Sdr));
+    }
+
+    #[test]
+    fn composite_hlsl_mirrors_the_rust_color_math() {
+        use crate::hdr_color as color;
+        for (name, value) in [
+            ("MODE_SDR_PASS", CompositeMode::SdrPass as u32),
+            ("MODE_PQ_PASS", CompositeMode::PqPass as u32),
+            ("MODE_SDR_TO_PQ", CompositeMode::SdrToPq as u32),
+            ("MODE_PQ_TO_SDR", CompositeMode::PqToSdr as u32),
+            ("FLAG_PREMULTIPLIED", FLAG_PREMULTIPLIED),
+        ] {
+            assert!(
+                COMPOSITE_HLSL.contains(&format!("#define {name} {value}u")),
+                "{name} = {value} in planes_composite.hlsl"
+            );
+        }
+        let hlsl_number = |name: &str| -> f32 {
+            let at = COMPOSITE_HLSL
+                .find(&format!("static const float {name} = "))
+                .unwrap();
+            let rest = &COMPOSITE_HLSL[at..];
+            let start = rest.find('=').unwrap() + 1;
+            let end = rest.find(';').unwrap();
+            rest[start..end].trim().parse().unwrap()
+        };
+        assert_eq!(hlsl_number("PQ_M1"), color::PQ_M1);
+        assert_eq!(hlsl_number("PQ_M2"), color::PQ_M2);
+        assert_eq!(hlsl_number("PQ_C1"), color::PQ_C1);
+        assert_eq!(hlsl_number("PQ_C2"), color::PQ_C2);
+        assert_eq!(hlsl_number("PQ_C3"), color::PQ_C3);
+        assert_eq!(hlsl_number("PQ_MAX_NITS"), color::PQ_MAX_NITS);
+        assert_eq!(hlsl_number("TONEMAP_KNEE"), color::TONEMAP_KNEE);
+        let matrix = |name: &str| -> Vec<f32> {
+            let at = COMPOSITE_HLSL
+                .find(&format!("float3x3 {name} = {{"))
+                .unwrap();
+            let rest = &COMPOSITE_HLSL[at..];
+            let body = &rest[rest.find('{').unwrap() + 1..rest.find('}').unwrap()];
+            body.split(',').map(|n| n.trim().parse().unwrap()).collect()
+        };
+        for (name, rust) in [
+            ("REC709_TO_BT2020", color::REC709_TO_BT2020),
+            ("BT2020_TO_REC709", color::BT2020_TO_REC709),
+        ] {
+            let hlsl = matrix(name);
+            assert_eq!(hlsl.len(), 9);
+            for (h, r) in hlsl.iter().zip(rust.iter().flatten()) {
+                assert!((h - r).abs() < 1e-6, "{name}: {h} vs {r}");
+            }
         }
     }
 

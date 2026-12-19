@@ -397,7 +397,8 @@ fn card_constant_slot_materializes_cmd_stream_before_copy_and_uses_global_uav() 
 fn end_pix_event_materializes_cmd_stream_before_ending_event() {
     let (list, journal) = mock_host_list();
     list.coalesce.mark_opened(true);
-    list.open_events.store(1, std::sync::atomic::Ordering::Relaxed);
+    list.open_events
+        .store(1, std::sync::atomic::Ordering::Relaxed);
     assert!(list.coalesce.push_dispatch(&list, 2, 1, 1));
 
     list.end_pix_event();

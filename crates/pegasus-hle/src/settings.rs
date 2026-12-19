@@ -6,7 +6,7 @@
 //! Runtime injection lifecycle:
 //! 1. Before boot, [`load`] parses `settings.ini` (creating it with defaults if missing),
 //!    applies any `PEGASUS_*` startup environment overrides, and configures host-side
-//!    subsystems (DLSS/FSR, Frame Generation, Reflex, sharpening, exposure, overlay, i18n).
+//!    subsystems (DLSS/FSR/XeSS, Frame Generation, Reflex, sharpening, exposure, overlay, i18n).
 //! 2. At every `frame_settings_mgr_apply` entry ([`applying`]), active overrides are
 //!    stamped directly into the incoming settings block before the engine commits it,
 //!    recording the title's native baseline values on first apply.
@@ -22,11 +22,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::console::Console;
 use pegasus_game::hooks::SettingsManager as TitleSettingsMgr;
 use pegasus_game::settings::{
     BLOCK_SIZE as SETTINGS_BLOCK_BYTES, Kind as FieldKind, SETTINGS as SETTING_DEFS,
-    Setting as SettingDef, Target as SettingTarget, When as SettingWhen, is_legacy_ignored_key,
-    size as pack_dims, size_of as unpack_dims,
+    Setting as SettingDef, Target as SettingTarget, When as SettingWhen, is_extended_output_size,
+    is_legacy_ignored_key, size as pack_dims, size_of as unpack_dims,
 };
 
 // Menu action bits.
@@ -52,6 +53,10 @@ pub(super) struct SettingSlot {
     pub(super) pending_edit: Option<ChoicePick>,
     /// Native value captured from the title's first settings block apply.
     pub(super) baseline: Option<f64>,
+    /// Profile default, kept separate from native values and user picks.
+    profile_base: Option<f64>,
+    /// Last value stamped into a block that the title may reuse after reload.
+    last_written: Option<f64>,
     /// Startup environment override `(raw_text, numeric_value)` if present.
     pub(super) env_override: Option<(String, f64)>,
 }
@@ -64,6 +69,8 @@ impl SettingSlot {
             active: None,
             pending_edit: None,
             baseline: None,
+            profile_base: None,
+            last_written: None,
             env_override,
         }
     }
@@ -76,6 +83,72 @@ impl SettingSlot {
         self.active.map(|idx| self.spec.choices[idx].value)
     }
 
+    // Keep the F1 request distinct from the running provider across a restart.
+    fn requests_xess(&self) -> bool {
+        let id = match self.spec.target {
+            SettingTarget::Upscaler => pegasus_gpu::dlss::XESS,
+            SettingTarget::FrameGenerator => pegasus_gpu::dlssfg::XESS,
+            _ => return false,
+        };
+        let value = match &self.env_override {
+            Some((_, value)) => Some(*value),
+            None => self.saved.map(|i| self.spec.choices[i].value),
+        };
+        value == Some(f64::from(id))
+    }
+
+    fn pending_upscaler(&self) -> bool {
+        self.spec.target == SettingTarget::Upscaler
+            && self.env_override.is_none()
+            && self.saved != self.active
+    }
+
+    fn default_value(&self) -> Option<f64> {
+        self.profile_base.or(self.baseline)
+    }
+
+    fn override_value(&self, forced: Option<f64>) -> Option<f64> {
+        let value = forced
+            .or_else(|| self.effective_value())
+            .or(self.profile_base)?;
+        // Both stage_value and apply_value must remember exactly what a block
+        // read will return. Integer choices already fit exactly in f64.
+        Some(match self.spec.target {
+            SettingTarget::Field {
+                kind: FieldKind::F32,
+                ..
+            } => f64::from(value as f32),
+            _ => value,
+        })
+    }
+
+    fn inherit_snapshot(&mut self, prior: &Self) {
+        self.baseline = prior.baseline;
+        self.last_written = prior.last_written;
+    }
+
+    /// Snapshot the manager's unedited value even if F1 precedes the first apply.
+    /// The apply hook will receive this staged pick, not the original value.
+    fn stage_value(&mut self, current: f64) -> f64 {
+        let native = *self.baseline.get_or_insert(current);
+        if let Some(value) = self.override_value(None) {
+            self.last_written = Some(value);
+            value
+        } else {
+            native
+        }
+    }
+
+    fn apply_value(&mut self, incoming: f64, forced: Option<f64>) -> Option<f64> {
+        let desired = self.override_value(forced);
+        // Do not capture a previous override as the native default on reload.
+        if self.baseline.is_none() || (desired.is_none() && self.last_written != Some(incoming)) {
+            self.baseline = Some(incoming);
+        }
+        let previous = std::mem::replace(&mut self.last_written, desired);
+        desired.or_else(|| self.baseline.filter(|_| previous == Some(incoming)))
+    }
+
     /// Effective activation timing considering whether live title hooks, verified global
     /// mirrors, and upscalers are wired.
     pub(super) fn effective_when(
@@ -85,6 +158,11 @@ impl SettingSlot {
     ) -> SettingWhen {
         if self.spec.key == "sharpen_intensity" && (!live_hooks || !sharpen_mirror_live) {
             return SettingWhen::Start("the title reads this setting once, at start");
+        }
+        // Only startup can prepare XeSS SR. FG is independent and its
+        // provider handles preparation at present after an explicit enable.
+        if self.pending_upscaler() && self.requests_xess() && !pegasus_gpu::dlss::xess_available() {
+            return SettingWhen::Start("the title rebuilds these resources only on launch");
         }
         match self.spec.when {
             SettingWhen::Now | SettingWhen::Reset
@@ -102,9 +180,7 @@ impl SettingSlot {
                         | SettingTarget::RayReconstruction
                 ) && !pegasus_gpu::dlss::switches_live() =>
             {
-                SettingWhen::Start(
-                    "neither DLSS nor FSR is there, or no hook of the title's frame reset",
-                )
+                SettingWhen::Start("no compatible upscaler or frame reset hook")
             }
             other => other,
         }
@@ -118,6 +194,9 @@ impl SettingSlot {
         if let Some(layer_def) = self.spec.target.layer_default() {
             return format!("default ({layer_def})");
         }
+        if let Some(val) = self.profile_base {
+            return format!("PS5 Pro ({})", self.format_numeric(val));
+        }
         match self.baseline {
             Some(val) => format!("title ({})", self.format_numeric(val)),
             None => String::from("title"),
@@ -130,6 +209,9 @@ impl SettingSlot {
             return display_choice(self.spec.target, self.spec.choices[idx].text);
         }
         if let Some(layer_def) = self.spec.target.layer_default() {
+            if matches!(self.spec.target, SettingTarget::Timecycle(_)) {
+                return pegasus_core::i18n::text("menu.choice.console_default").to_owned();
+            }
             let default_word = pegasus_core::i18n::text("menu.value.default");
             let ours_label = match self.spec.target {
                 SettingTarget::Upscaler | SettingTarget::FrameGenerator => {
@@ -138,6 +220,13 @@ impl SettingSlot {
                 _ => display_choice(self.spec.target, layer_def),
             };
             return format!("{default_word} ({ours_label})");
+        }
+        if let Some(val) = self.profile_base {
+            return format!(
+                "{} ({})",
+                display_choice(SettingTarget::ConsoleProfile, "ps5-pro"),
+                self.display_number(val)
+            );
         }
         let title_word = pegasus_core::i18n::text("menu.value.title");
         match self.baseline {
@@ -223,14 +312,6 @@ fn parse_dimensions(raw: &str) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-fn parse_console_profile(raw: &str) -> Option<f64> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "x" | "series-x" | "series x" | "seriesx" | "xbox series x" => Some(0.0),
-        "1" | "s" | "series-s" | "series s" | "seriess" | "xbox series s" => Some(1.0),
-        _ => None,
-    }
-}
-
 fn parse_bool_word(raw: &str) -> Option<f64> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" => Some(0.0),
@@ -239,17 +320,10 @@ fn parse_bool_word(raw: &str) -> Option<f64> {
     }
 }
 
-/// Checks whether Full RT (`pegasus_gpu::fullrt`) is requested via `PEGASUS_FULL_RT`
-/// or `full_rt` in `settings.ini`. Runs before shader translation starts.
-pub fn full_rt_asked(path: &Path) -> bool {
-    if let Some(flag) = pegasus_core::env::var("PEGASUS_FULL_RT")
-        .ok()
-        .as_deref()
-        .and_then(parse_bool_word)
-    {
-        return flag >= 0.5;
-    }
-    startup_toggle(path, "full_rt")
+/// Retired Full RT query — always returns `false` so stale `full_rt = on` /
+/// `PEGASUS_FULL_RT=1` configs auto-heal safely.
+pub fn full_rt_asked(_path: &Path) -> bool {
+    false
 }
 
 fn startup_toggle(path: &Path, name: &str) -> bool {
@@ -275,20 +349,55 @@ pub fn local_exposure_disabled(path: &Path) -> bool {
     startup_toggle(path, "disable_local_exposure")
 }
 
-/// Locks the Full RT enablement state prior to title startup and returns whether it is active.
-pub fn fix_full_rt(path: &Path) -> bool {
-    pegasus_gpu::fullrt::ask(full_rt_asked(path));
-    pegasus_gpu::fullrt::on()
+/// Retired Full RT startup latch — always returns `false`.
+pub fn fix_full_rt(_path: &Path) -> bool {
+    false
 }
 
-fn full_rt_forced_dial(setting_key: &str) -> Option<f64> {
-    if !pegasus_gpu::fullrt::dials() {
-        return None;
+fn full_rt_forced_dial(_setting_key: &str) -> Option<f64> {
+    None
+}
+
+/// Derive the base from the running console, never the restart-only saved profile.
+fn update_profile_defaults(slots: &mut [SettingSlot], console: Console) {
+    use pegasus_game::settings::{PS5_PRO_BASE_DIALS, PS5_PRO_MOTION_BLUR_SCALE};
+    let blur_override = slots.iter().any(|slot| {
+        matches!(slot.spec.key, "motion_blur" | "motion_blur_scale")
+            && slot.effective_value().is_some()
+    });
+    for slot in slots {
+        slot.profile_base = if console != Console::Ps5Pro {
+            None
+        } else if slot.spec.key == "motion_blur_scale" {
+            (!blur_override).then_some(PS5_PRO_MOTION_BLUR_SCALE)
+        } else {
+            PS5_PRO_BASE_DIALS
+                .iter()
+                .find(|(key, _)| *key == slot.spec.key)
+                .map(|(_, val)| *val)
+        };
     }
-    pegasus_gpu::fullrt::DIALS
-        .iter()
-        .find(|(k, _)| *k == setting_key)
-        .map(|(_, val)| *val)
+}
+
+/// Resolve the entire edit batch first so the result is independent of slot order.
+fn prepare_live_edits(slots: &mut [SettingSlot], console: Console) {
+    let mut blur_changed = false;
+    for slot in slots.iter_mut() {
+        if let Some(pick) = slot.pending_edit {
+            slot.active = pick;
+            blur_changed |= matches!(slot.spec.key, "motion_blur" | "motion_blur_scale");
+        }
+    }
+    if console == Console::Ps5Pro && blur_changed {
+        update_profile_defaults(slots, console);
+        // The manager clones the current block. A toggle alone must also remove
+        // or reinstate the implicit scale, without overriding an explicit scale.
+        if let Some(scale) = slots.iter_mut().find(|s| s.spec.key == "motion_blur_scale")
+            && scale.effective_value().is_none()
+        {
+            scale.pending_edit = Some(None);
+        }
+    }
 }
 
 /// Resolves a textual INI value into a `ChoicePick` (`Some(None)` = explicit `default`,
@@ -439,13 +548,37 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
                 .map(Some);
         }
     }
-    if spec.target == SettingTarget::ConsoleProfile
-        && let Some(profile_val) = parse_console_profile(trimmed)
-    {
+    if spec.target == SettingTarget::ConsoleProfile {
+        let profile_val = Console::from_profile_id(trimmed)?.numeric_value();
         return choices
             .iter()
             .position(|c| (c.value - profile_val).abs() < 1e-4)
             .map(Some);
+    }
+    if let SettingTarget::Timecycle(dial) = spec.target {
+        if trimmed.eq_ignore_ascii_case("console_default")
+            || trimmed.eq_ignore_ascii_case("console default")
+            || trimmed.eq_ignore_ascii_case("console")
+        {
+            return Some(None);
+        }
+        if dial.is_scale_dial() {
+            if trimmed == "0%" {
+                return choices.iter().position(|c| c.value == 0.0).map(Some);
+            }
+            if let Some(pct) = trimmed.strip_suffix('%')
+                && let Ok(num) = pct.trim().parse::<f64>()
+                && num.is_finite()
+            {
+                let ratio = num / 100.0;
+                return choices
+                    .iter()
+                    .position(|c| (c.value - ratio).abs() < 1e-4)
+                    .map(Some);
+            }
+        } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return Some(None);
+        }
     }
     if choices.len() == 2
         && choices[0].text == "off"
@@ -463,10 +596,78 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
     {
         return Some(Some(exact_idx));
     }
+    // Only exact tokens may opt into gameplay or HUD changes, never a near numeric match.
+    match spec.target {
+        SettingTarget::GameplayViewWidth => return None,
+        SettingTarget::HudSafeframe => {
+            let id = match trimmed.to_ascii_lowercase().as_str() {
+                "0" | "autoaspect" => 0.0,
+                "1" | "centered16x9" => 1.0,
+                "2" | "fullwidth" => 2.0,
+                _ => return None,
+            };
+            return choices.iter().position(|c| c.value == id).map(Some);
+        }
+        SettingTarget::DlssNrPreset => {
+            let id = match trimmed.to_ascii_lowercase().as_str() {
+                "0" | "2" | "auto" | "b" | "preset_b" | "fast" => 2.0,
+                "1" | "a" | "preset_a" | "quality" | "heavy" => 1.0,
+                _ => return None,
+            };
+            return choices.iter().position(|c| c.value == id).map(Some);
+        }
+        SettingTarget::DlssNrScale => {
+            if trimmed.eq_ignore_ascii_case("native") {
+                return choices.iter().position(|c| c.value == 1.0).map(Some);
+            }
+            if let Some(pct) = trimmed.strip_suffix('%')
+                && let Ok(v) = pct.trim().parse::<f64>()
+                && v.is_finite()
+                && (50.0..=100.0).contains(&v)
+            {
+                let target = nearest_choice_value(spec, v / 100.0);
+                return choices
+                    .iter()
+                    .position(|c| (c.value - target).abs() < 1e-4)
+                    .map(Some);
+            }
+            if let Ok(v) = trimmed.parse::<f64>()
+                && v.is_finite()
+                && (0.50..=1.00).contains(&v)
+            {
+                let target = nearest_choice_value(spec, v);
+                return choices
+                    .iter()
+                    .position(|c| (c.value - target).abs() < 1e-4)
+                    .map(Some);
+            }
+        }
+        SettingTarget::DlssNrIntensity => {
+            if let Some(pct) = trimmed.strip_suffix('%')
+                && let Ok(v) = pct.trim().parse::<f64>()
+                && v.is_finite()
+                && (1.0..=100.0).contains(&v)
+            {
+                let target = nearest_choice_value(spec, v / 100.0);
+                return choices
+                    .iter()
+                    .position(|c| (c.value - target).abs() < 1e-4)
+                    .map(Some);
+            }
+        }
+        _ => {}
+    }
     let numeric = trimmed.parse::<f64>().ok()?;
     choices
         .iter()
-        .position(|choice| (choice.value - numeric).abs() < 1e-4)
+        .position(|choice| {
+            // Fractional scales can round. Packed output sizes and XeSS IDs must be exact.
+            if choice.text == "xess" || matches!(spec.target, SettingTarget::OutputSize { .. }) {
+                numeric == choice.value
+            } else {
+                (choice.value - numeric).abs() < 1e-4
+            }
+        })
         .map(Some)
 }
 
@@ -476,6 +677,32 @@ fn find_choice_by_text(spec: &SettingDef, needle: &str) -> Option<f64> {
         .iter()
         .find(|choice| choice.text.eq_ignore_ascii_case(needle))
         .map(|choice| choice.value)
+}
+
+/// The catalog value of `spec` closest to `value` (an override between two steps snaps).
+fn nearest_choice_value(spec: &SettingDef, value: f64) -> f64 {
+    spec.choices
+        .iter()
+        .map(|choice| choice.value)
+        .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+        .unwrap_or(value)
+}
+
+// Select by the catalog's provider ID, never its position. In particular, 3 is
+// XeSS for both selectors, and 0 (native) exists only for the upscaler.
+fn provider_override(spec: &SettingDef, raw: &str) -> Option<f64> {
+    let token = raw.trim();
+    if token.len() == 1
+        && let Ok(id) = token.parse::<u8>()
+    {
+        let id = f64::from(id);
+        return spec
+            .choices
+            .iter()
+            .any(|choice| choice.value == id)
+            .then_some(id);
+    }
+    find_choice_by_text(spec, token)
 }
 
 /// Reads and validates a startup `PEGASUS_*` environment override for `spec`.
@@ -555,11 +782,7 @@ fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
                     .map(f64::from)
             }
         }
-        SettingTarget::Upscaler | SettingTarget::FrameGenerator => match trimmed {
-            "0" if spec.target == SettingTarget::Upscaler => Some(0.0),
-            "1" | "2" => str::parse::<f64>(trimmed).ok(),
-            other => find_choice_by_text(spec, other),
-        },
+        SettingTarget::Upscaler | SettingTarget::FrameGenerator => provider_override(spec, trimmed),
         SettingTarget::Sharpening => {
             if trimmed.eq_ignore_ascii_case("off") {
                 Some(0.0)
@@ -581,9 +804,69 @@ fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
         SettingTarget::Reflex => find_choice_by_text(spec, trimmed),
         SettingTarget::FrameGenerationEnabled
         | SettingTarget::RayReconstruction
-        | SettingTarget::FullRt
+        | SettingTarget::DlssNr
         | SettingTarget::DisableLocalExposure
-        | SettingTarget::HighVramResident => parse_bool_word(trimmed),
+        | SettingTarget::Hdr10
+        | SettingTarget::HighVramResident
+        | SettingTarget::FgRtWater
+        | SettingTarget::FgRtLights => parse_bool_word(trimmed),
+        SettingTarget::DlssNrPreset => match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "2" | "auto" | "b" | "preset_b" | "fast" => Some(2.0),
+            "1" | "a" | "preset_a" | "quality" | "heavy" => Some(1.0),
+            _ => None,
+        },
+        SettingTarget::DlssNrScale => {
+            if trimmed.eq_ignore_ascii_case("native") {
+                Some(1.0)
+            } else if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (50.0..=100.0).contains(v))
+                    .map(|v| nearest_choice_value(spec, v / 100.0))
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.50..=1.00).contains(v))
+                    .map(|v| nearest_choice_value(spec, v))
+            }
+        }
+        SettingTarget::DlssNrStyle => match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "natural" => Some(0.0),
+            "1" | "cinematic" | "style1" | "style 1" => Some(1.0),
+            "2" | "vivid" | "style2" | "style 2" => Some(2.0),
+            _ => None,
+        },
+        SettingTarget::DlssNrIntensity => {
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (1.0..=100.0).contains(v))
+                    .map(|v| nearest_choice_value(spec, v / 100.0))
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.01..=1.00).contains(v))
+                    .map(|v| nearest_choice_value(spec, v))
+            }
+        }
+        SettingTarget::HdrPaperWhite => str::parse::<f64>(trimmed)
+            .ok()
+            .filter(|nits| nits.is_finite())
+            .map(|nits| nearest_choice_value(spec, nits.clamp(80.0, 400.0))),
+        SettingTarget::HdrPeakNits => {
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed == "0" {
+                Some(0.0)
+            } else {
+                str::parse::<f64>(trimmed)
+                    .ok()
+                    .filter(|nits| nits.is_finite() && *nits > 0.0)
+                    .map(|nits| nearest_choice_value(spec, nits.clamp(400.0, 4000.0)))
+            }
+        }
         SettingTarget::FrameGeneration => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "off" => Some(0.0),
             "1" | "2" | "2x" => Some(1.0),
@@ -595,12 +878,13 @@ fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
         },
         SettingTarget::ConsoleProfile => {
             if var_name == "PEGASUS_SERIES_S" {
-                parse_bool_word(trimmed).or_else(|| parse_console_profile(trimmed))
+                parse_bool_word(trimmed)
             } else {
-                parse_console_profile(trimmed)
+                Console::from_profile_id(trimmed).map(Console::numeric_value)
             }
         }
         SettingTarget::OutputSize { .. } => find_choice_by_text(spec, trimmed),
+        SettingTarget::GameplayViewWidth | SettingTarget::HudSafeframe => None,
         SettingTarget::TextureDetail => match trimmed {
             "0" | "1" | "2" => str::parse::<f64>(trimmed).ok(),
             other => find_choice_by_text(spec, other),
@@ -620,6 +904,39 @@ fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
             "0" | "1" | "2" => str::parse::<f64>(trimmed).ok(),
             other => find_choice_by_text(spec, other),
         },
+        SettingTarget::Timecycle(dial) => {
+            if trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("console_default")
+                || trimmed.eq_ignore_ascii_case("console")
+                || (!dial.is_scale_dial()
+                    && (trimmed == "0" || trimmed.eq_ignore_ascii_case("off")))
+            {
+                return None;
+            }
+            if dial.is_scale_dial() {
+                let max_scale = dial.max_scale().unwrap_or(2.0);
+                if trimmed.eq_ignore_ascii_case("off") {
+                    Some(0.0)
+                } else if let Some(pct) = trimmed.strip_suffix('%') {
+                    pct.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .map(|n| n / 100.0)
+                        .filter(|v| v.is_finite() && (0.0..=max_scale).contains(v))
+                } else {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=max_scale).contains(v))
+                }
+            } else {
+                match trimmed {
+                    "1" => Some(1.0),
+                    "2" => Some(2.0),
+                    other => find_choice_by_text(spec, other),
+                }
+            }
+        }
     };
 
     match parsed {
@@ -655,14 +972,32 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         SettingTarget::FrameGenerationEnabled
         | SettingTarget::FrameGeneration
         | SettingTarget::DisableLocalExposure
+        | SettingTarget::GameplayViewWidth
+        | SettingTarget::HudSafeframe
         | SettingTarget::ConsoleProfile => {}
         SettingTarget::Upscaler => pegasus_gpu::dlss::request_backend(value.map(|v| v as u32)),
         SettingTarget::UpscalerModel => pegasus_gpu::dlss::ask_model(value.map(|v| v as u32)),
         SettingTarget::RayReconstruction => {
             pegasus_gpu::dlss::ask_ray_reconstruction(value.is_some_and(|v| v >= 0.5));
         }
-        SettingTarget::FullRt => {
-            pegasus_gpu::fullrt::ask(value.is_some_and(|v| v >= 0.5));
+        SettingTarget::DlssNr => {
+            pegasus_gpu::dlssnr::ask_enabled(value.is_some_and(|v| v >= 0.5));
+        }
+        SettingTarget::DlssNrPreset => {
+            pegasus_gpu::dlssnr::ask_preset(value.map(|v| v.round() as u32));
+        }
+        SettingTarget::DlssNrScale => {
+            pegasus_gpu::dlssnr::ask_scale(
+                value.unwrap_or(f64::from(pegasus_gpu::dlssnr::DEFAULT_SCALE)),
+            );
+        }
+        SettingTarget::DlssNrStyle => {
+            pegasus_gpu::dlssnr::ask_style(value.map(|v| v.round() as u32));
+        }
+        SettingTarget::DlssNrIntensity => {
+            pegasus_gpu::dlssnr::ask_intensity(
+                value.unwrap_or(f64::from(pegasus_gpu::dlssnr::DEFAULT_INTENSITY)),
+            );
         }
         SettingTarget::UpscalerScale => pegasus_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         SettingTarget::Sharpening => pegasus_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -676,6 +1011,17 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         SettingTarget::HighVramResident => {
             pegasus_gpu::resident::set_requested(value.is_some_and(|v| v >= 0.5));
         }
+        SettingTarget::FgRtWater => {
+            pegasus_gpu::omnissiah_rt_plugins::set_rt_water(value.is_some_and(|v| v >= 0.5));
+        }
+        SettingTarget::FgRtLights => {
+            pegasus_gpu::omnissiah_rt_plugins::set_rt_lights(value.is_some_and(|v| v >= 0.5));
+        }
+        SettingTarget::Hdr10 => pegasus_gpu::hdr::ask_enabled(value.is_some_and(|v| v >= 0.5)),
+        SettingTarget::HdrPaperWhite => pegasus_gpu::hdr::ask_paper_white(
+            value.unwrap_or(f64::from(pegasus_gpu::hdr::DEFAULT_PAPER_WHITE_NITS)),
+        ),
+        SettingTarget::HdrPeakNits => pegasus_gpu::hdr::ask_peak_nits(value),
         SettingTarget::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -698,6 +1044,9 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
                 };
                 pegasus_gpu::overlay::perf::set_style(s);
             }
+        }
+        SettingTarget::Timecycle(dial) => {
+            crate::timecycle::set_dial(dial, value);
         }
         SettingTarget::Field { .. } | SettingTarget::OutputSize { .. } => {}
     }
@@ -736,6 +1085,7 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
     if target == SettingTarget::ConsoleProfile {
         return match text {
             "series-x" => pegasus_core::i18n::text("menu.choice.series_x").to_owned(),
+            "ps5-pro" => pegasus_core::i18n::text("menu.choice.ps5_pro").to_owned(),
             "series-s" => pegasus_core::i18n::text("menu.choice.series_s").to_owned(),
             _ => text.to_owned(),
         };
@@ -747,6 +1097,7 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
         return "FSR".to_owned();
     }
     let key = match text {
+        "xess" => Some("menu.choice.xess"),
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
         "low" => Some("menu.choice.low"),
@@ -759,6 +1110,11 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
         "quarter" => Some("menu.choice.quarter"),
         "half" => Some("menu.choice.half"),
         "native" => Some("menu.choice.native_dlaa"),
+        "fast" if target == SettingTarget::DlssNrPreset => Some("menu.choice.nr_fast"),
+        "quality" if target == SettingTarget::DlssNrPreset => Some("menu.choice.nr_quality"),
+        "natural" if target == SettingTarget::DlssNrStyle => Some("menu.choice.nr_natural"),
+        "cinematic" if target == SettingTarget::DlssNrStyle => Some("menu.choice.nr_cinematic"),
+        "vivid" if target == SettingTarget::DlssNrStyle => Some("menu.choice.nr_vivid"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
@@ -769,7 +1125,11 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "centered" if target == SettingTarget::HudSafeframe => Some("menu.choice.hud_centered"),
+        "full_width" if target == SettingTarget::HudSafeframe => Some("menu.choice.hud_full_width"),
         "cnn" => Some("menu.choice.cnn"),
+        "console_default" => Some("menu.choice.console_default"),
+        "smooth" => Some("menu.choice.smooth"),
         "transformer" => Some("menu.choice.transformer"),
         _ => None,
     };
@@ -781,17 +1141,6 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
 
 /// Returns the localized status line for `spec` in the `F1` Settings Menu footer.
 pub(super) fn status_of(spec: &SettingDef) -> String {
-    if let Some(forced) = full_rt_forced_dial(spec.key) {
-        let choices = spec.choices;
-        let label = choices
-            .iter()
-            .find(|c| (c.value - forced).abs() < 1e-4)
-            .map_or_else(
-                || forced.to_string(),
-                |c| display_choice(spec.target, c.text),
-            );
-        return pegasus_core::i18n::format("status.full_rt_dial", &[&label]);
-    }
     layer_status(spec.target)
 }
 
@@ -806,12 +1155,24 @@ fn layer_status(dest: SettingTarget) -> String {
         | SettingTarget::UpscalerModel
         | SettingTarget::UpscalerScale => pegasus_gpu::dlss::status_text(),
         SettingTarget::RayReconstruction => pegasus_gpu::dlss::ray_reconstruction_status(),
-        SettingTarget::FullRt => pegasus_gpu::fullrt::status_text(),
+        SettingTarget::DlssNr
+        | SettingTarget::DlssNrPreset
+        | SettingTarget::DlssNrScale
+        | SettingTarget::DlssNrStyle
+        | SettingTarget::DlssNrIntensity => pegasus_gpu::dlssnr::status_text(),
         SettingTarget::Sharpening => pegasus_gpu::sharpen::status_text(),
         SettingTarget::Exposure => pegasus_gpu::planes::exposure_status(),
         SettingTarget::TextureDetail => pegasus_gpu::cardmem::mip_drop_status(),
         SettingTarget::HighVramResident => pegasus_gpu::resident::status_text(),
+        SettingTarget::FgRtWater => pegasus_gpu::omnissiah_rt_plugins::water_status_text(),
+        SettingTarget::FgRtLights => pegasus_gpu::omnissiah_rt_plugins::lights_status_text(),
+        SettingTarget::Timecycle(dial) => crate::timecycle::status_text(dial),
+        SettingTarget::Hdr10 | SettingTarget::HdrPaperWhite | SettingTarget::HdrPeakNits => {
+            pegasus_gpu::hdr::status_text()
+        }
         SettingTarget::ConsoleProfile
+        | SettingTarget::GameplayViewWidth
+        | SettingTarget::HudSafeframe
         | SettingTarget::DisableLocalExposure
         | SettingTarget::Language
         | SettingTarget::PerfOverlay
@@ -831,12 +1192,8 @@ pub fn console_profile_from_file(path: &Path) -> Option<crate::console::Console>
             let trimmed = pair.val.trim();
             if trimmed.eq_ignore_ascii_case("default") {
                 picked = None;
-            } else if let Some(val) = parse_console_profile(trimmed) {
-                picked = Some(if val >= 0.5 {
-                    crate::console::Console::SeriesS
-                } else {
-                    crate::console::Console::SeriesX
-                });
+            } else if let Some(profile) = Console::from_profile_id(trimmed) {
+                picked = Some(profile);
             }
         }
     }
@@ -856,6 +1213,16 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_UPSCALER_MODEL",
     "PEGASUS_UPSCALER_SCALE",
     "PEGASUS_RAY_RECONSTRUCTION",
+    "PEGASUS_DLSS_NR",
+    "PEGASUS_DLSS_NR_PRESET",
+    "PEGASUS_DLSS_NR_SCALE",
+    "PEGASUS_DLSS_NR_STYLE",
+    "PEGASUS_DLSS_NR_INTENSITY",
+    "PEGASUS_DLSS_NR_LOCAL_TONE",
+    "PEGASUS_DLSS_NR_LOCAL_STRUCTURE",
+    "PEGASUS_DLSS_NR_SKIN_STRUCTURE",
+    "PEGASUS_DLSS_NR_AUTO_MASK",
+    "PEGASUS_DLSS_NR_MIN_DRAWS",
     "PEGASUS_FULL_RT",
     "PEGASUS_FRAME_GENERATION",
     "PEGASUS_FRAME_GENERATOR",
@@ -867,8 +1234,13 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_OVERLAY_STYLE",
     "PEGASUS_TEXTURE_DETAIL",
     "PEGASUS_HIGH_VRAM_RESIDENT",
+    "PEGASUS_FG_RT_WATER",
+    "PEGASUS_FG_RT_LIGHTS",
     "PEGASUS_SHARPENING",
     "PEGASUS_EXPOSURE",
+    "PEGASUS_HDR",
+    "PEGASUS_HDR_PAPER_WHITE",
+    "PEGASUS_HDR_MAX_NITS",
     "PEGASUS_REFLEX",
     "PEGASUS_ASYNC_COMPUTE",
     "PEGASUS_DLSS_PRESET",
@@ -886,6 +1258,14 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_LMB_MELEE",
     "PEGASUS_WALK_KEY",
     "PEGASUS_MAP_KEY",
+    "PEGASUS_TC_FILM_GRAIN",
+    "PEGASUS_TC_CHROMATIC_ABERRATION",
+    "PEGASUS_TC_VIGNETTE",
+    "PEGASUS_TC_RT_REFLECTION_ROUGHNESS",
+    "PEGASUS_TC_GI_PROBE_BOUNCE",
+    "PEGASUS_TC_CRYSTAL_WATER",
+    "PEGASUS_TC_SMOOTH_SLOD_FADE",
+    "PEGASUS_TC_RT_BVH_DISTANCE",
 ];
 
 /// Filters CLI arguments for [`save_and_restart`], stripping `--console` / `--lang` flags
@@ -1024,8 +1404,8 @@ pub(super) fn write_ini_atomic(dest: &Path, content: &str) -> std::io::Result<()
     std::fs::rename(&staging, dest)
 }
 
-/// Returns the explicitly requested output resolution `(width, height)` from
-/// `PEGASUS_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// Active startup output from `PEGASUS_RESOLUTION` or `settings.ini`, in pixels.
+/// `None` keeps the title default. Pending F1 edits and render sizes are excluded.
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = lock_runtime();
     let rt = guard.as_ref()?;
@@ -1037,6 +1417,47 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+impl SettingsRuntime {
+    fn startup_choice(&self, target: SettingTarget) -> Option<u32> {
+        let slot = self.slots.iter().find(|slot| slot.spec.target == target)?;
+        Some(slot.spec.choices.get(slot.active?)?.value as u32)
+    }
+
+    // A restart strips environment overrides, so the next run uses the saved output.
+    fn extended_output_selected(&self, next_start: bool) -> bool {
+        self.slots
+            .iter()
+            .find(|slot| matches!(slot.spec.target, SettingTarget::OutputSize { .. }))
+            .and_then(|slot| {
+                let pick = if next_start { slot.saved } else { slot.active };
+                slot.spec.choices.get(pick?)
+            })
+            .is_some_and(|choice| {
+                let (w, h) = unpack_dims(choice.value);
+                is_extended_output_size(w, h)
+            })
+    }
+}
+
+/// Startup gameplay view width as a percentage of the authored width.
+/// Read once during camera setup. Pending F1 picks apply only after a restart.
+pub fn gameplay_view_width_percent() -> u32 {
+    lock_runtime()
+        .as_ref()
+        .and_then(|rt| rt.startup_choice(SettingTarget::GameplayViewWidth))
+        .unwrap_or(100)
+}
+
+/// Startup HUD placement: 0 native, 1 centered 16:9, 2 full width.
+/// Preserve saved preferences on other outputs without activating a layout hook.
+pub fn hud_safeframe() -> u32 {
+    lock_runtime()
+        .as_ref()
+        .filter(|rt| rt.extended_output_selected(false))
+        .and_then(|rt| rt.startup_choice(SettingTarget::HudSafeframe))
+        .unwrap_or(0)
 }
 
 /// Loads `settings.ini` from `ini_path` (creating a commented template if absent),
@@ -1120,14 +1541,23 @@ pub fn load(ini_path: PathBuf) {
                     legacy_fg_implied = Some(true);
                 }
             }
-            None => tracing::warn!(
-                path = %ini_path.display(),
-                line = pair.line_no,
-                key = pair.name,
-                value = pair.val,
-                allowed = %file::describe_choices(slot.spec),
-                "ignoring invalid settings.ini value"
-            ),
+            None => {
+                // An invalid last entry must not leave an earlier view override active.
+                if matches!(
+                    slot.spec.target,
+                    SettingTarget::GameplayViewWidth | SettingTarget::HudSafeframe
+                ) {
+                    slot.saved = None;
+                }
+                tracing::warn!(
+                    path = %ini_path.display(),
+                    line = pair.line_no,
+                    key = pair.name,
+                    value = pair.val,
+                    allowed = %file::describe_choices(slot.spec),
+                    "ignoring invalid settings.ini value"
+                );
+            }
         }
     }
 
@@ -1161,15 +1591,24 @@ pub fn load(ini_path: PathBuf) {
         }
     }
 
+    let console = crate::console::current();
     for slot in &mut slots {
         slot.active = slot
             .env_override
             .as_ref()
             .and_then(|(_, val)| slot.choice_for_value(*val))
             .or(slot.saved);
-        if slot.spec.target == SettingTarget::ConsoleProfile && slot.active.is_none() {
-            let is_series_s = pegasus_gpu::console::current() == crate::console::Console::SeriesS;
-            slot.active = Some(usize::from(is_series_s));
+        if slot.spec.target == SettingTarget::ConsoleProfile {
+            // The launcher's final selection includes CLI precedence.
+            let current = console.numeric_value();
+            slot.active = slot.choice_for_value(current);
+            if slot
+                .env_override
+                .as_ref()
+                .is_some_and(|(_, val)| *val != current)
+            {
+                slot.env_override = None;
+            }
         }
         if slot.spec.key == "frame_rate" {
             let eff = slot.effective_value();
@@ -1188,6 +1627,7 @@ pub fn load(ini_path: PathBuf) {
             apply_layer_target(slot.spec.target, slot.effective_value());
         }
     }
+    update_profile_defaults(&mut slots, console);
     sync_frame_generation(&slots);
 
     let configured_summary: Vec<String> = slots
@@ -1209,7 +1649,7 @@ pub fn load(ini_path: PathBuf) {
         String::from("all options at default")
     } else {
         format!(
-            "{}/{total_slots} active: {}",
+            "{}/{total_slots} configured: {}",
             configured_summary.len(),
             configured_summary.join(", ")
         )
@@ -1256,7 +1696,21 @@ pub fn load(ini_path: PathBuf) {
         first_apply_seen: false,
     };
     menu::maybe_auto_open(&mut runtime);
-    *lock_runtime() = Some(runtime);
+    {
+        let mut guard = lock_runtime();
+        if let Some(old) = guard.as_ref().filter(|old| old.path == runtime.path) {
+            runtime.mgr_hooks = old.mgr_hooks;
+            runtime.live_hooks = old.live_hooks;
+            runtime.sharpen_mirror_addr = old.sharpen_mirror_addr;
+            // Both vectors follow SETTING_DEFS. Only carry native snapshots
+            // and the previous writes, never old picks or queued edits.
+            for (slot, prior) in runtime.slots.iter_mut().zip(&old.slots) {
+                slot.inherit_snapshot(prior);
+            }
+        }
+        PENDING_PUSH.store(false, Ordering::Release);
+        *guard = Some(runtime);
+    }
 
     #[cfg(windows)]
     {
@@ -1273,7 +1727,9 @@ fn capture_hle_diag_state() -> pegasus_gpu::diag_snapshot::HleStateSnapshot {
         rt.slots
             .iter()
             .map(|slot| {
-                let val = if let Some((raw_env, _)) = &slot.env_override {
+                let val = if let Some(forced) = full_rt_forced_dial(slot.spec.key) {
+                    format!("{} (Full RT)", slot.format_numeric(forced))
+                } else if let Some((raw_env, _)) = &slot.env_override {
                     format!("{raw_env} (env)")
                 } else {
                     slot.log_label(slot.active)
@@ -1544,14 +2000,18 @@ unsafe fn write_target_to_block(block_ptr: *mut u8, dest: SettingTarget, val: f6
                 let (w, h) = unpack_dims(val);
                 write_block_field(block_ptr, width_at, FieldKind::U32, f64::from(w));
                 write_block_field(block_ptr, height_at, FieldKind::U32, f64::from(h));
-                // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
-                // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
-                // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
-                if (w, h) != (3840, 2160) {
-                    write_block_field(block_ptr, 0x638, FieldKind::Bool, 1.0);
-                    write_block_field(block_ptr, 0x63C, FieldKind::U32, 3840.0);
-                    write_block_field(block_ptr, 0x640, FieldKind::U32, 2160.0);
-                }
+                // Retail +0x7B4EC1 selects the separate UI extent only when +0x638 is
+                // set. Match the UI pool allocation and keep scene scaling independent.
+                let (separate, ui_w, ui_h) = if is_extended_output_size(w, h) {
+                    (0.0, w, h)
+                } else if (w, h) != (3840, 2160) {
+                    (1.0, 3840, 2160) // Original sub-4K UI layout (issues #7, #14).
+                } else {
+                    return; // Keep the title's stock 4K fields.
+                };
+                write_block_field(block_ptr, 0x638, FieldKind::Bool, separate);
+                write_block_field(block_ptr, 0x63C, FieldKind::U32, f64::from(ui_w));
+                write_block_field(block_ptr, 0x640, FieldKind::U32, f64::from(ui_h));
             }
             _ => {}
         }
@@ -1585,13 +2045,10 @@ pub unsafe fn applying(block_ptr: *mut u8) {
             continue;
         };
         let rt_dial = full_rt_forced_dial(slot.spec.key);
-        let desired = rt_dial.or_else(|| slot.effective_value());
+        let desired = slot.apply_value(orig_val, rt_dial);
         match desired {
-            None => slot.baseline = Some(orig_val),
+            None => continue,
             Some(new_val) => {
-                if is_boot_apply {
-                    slot.baseline = Some(orig_val);
-                }
                 // SAFETY: `block_ptr` is exclusively writable inside the apply hook.
                 unsafe { write_target_to_block(block_ptr, slot.spec.target, new_val) };
                 if slot.spec.key == "sharpen_intensity"
@@ -1601,7 +2058,13 @@ pub unsafe fn applying(block_ptr: *mut u8) {
                     unsafe { write_sharpen_mirror(addr, new_val) };
                 }
                 if is_boot_apply {
-                    let suffix = if rt_dial.is_some() { " [Full RT]" } else { "" };
+                    let suffix = if rt_dial.is_some() {
+                        " [Full RT]"
+                    } else if slot.effective_value().is_none() && slot.profile_base.is_some() {
+                        " [PS5 Pro]"
+                    } else {
+                        ""
+                    };
                     applied_log.push(format!(
                         "{} -> {}{} (was {})",
                         slot.spec.key,
@@ -1758,19 +2221,17 @@ pub unsafe fn asking(mgr_ptr: usize) {
 
     let sharpen_mirror = rt.sharpen_mirror_addr;
     let mut pushed_items = Vec::new();
+    prepare_live_edits(&mut rt.slots, crate::console::current());
     for slot in &mut rt.slots {
-        let Some(new_pick) = slot.pending_edit.take() else {
+        if slot.pending_edit.take().is_none() {
             continue;
-        };
-        slot.active = new_pick;
+        }
         if full_rt_forced_dial(slot.spec.key).is_some() {
             continue;
         }
-        if slot.spec.target.writes_title_block()
-            && let Some(val) = new_pick
-                .map(|idx| slot.spec.choices[idx].value)
-                .or(slot.baseline)
-        {
+        // SAFETY: The aligned staged block holds a complete copy of the manager block.
+        if let Some(current) = unsafe { read_target_from_block(staged_ptr, slot.spec.target) } {
+            let val = slot.stage_value(current);
             // SAFETY: Writing into our 16-byte-aligned staged block buffer.
             unsafe { write_target_to_block(staged_ptr, slot.spec.target, val) };
             if slot.spec.key == "sharpen_intensity"
@@ -1832,7 +2293,352 @@ fn current_thread_label() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SETTING_DEFS, parse_setting_value};
+    use super::{
+        Console, SETTING_DEFS, SettingSlot, parse_setting_value, prepare_live_edits,
+        update_profile_defaults,
+    };
+
+    fn test_slot(key: &str) -> SettingSlot {
+        let spec = SETTING_DEFS.iter().find(|s| s.key == key).unwrap();
+        SettingSlot::new_empty(spec, None)
+    }
+
+    #[test]
+    fn view_and_hud_only_accept_exact_startup_presets() {
+        let width = test_slot("gameplay_view_width").spec;
+        let hud = test_slot("hud_safeframe").spec;
+        for spec in [width, hud] {
+            assert!(matches!(spec.when, super::SettingWhen::Start(_)));
+            assert!(!spec.target.writes_title_block());
+            assert_eq!(spec.env, None);
+            assert_eq!(parse_setting_value(spec, "default"), Some(None));
+            assert_eq!(spec.target.layer_default(), Some(spec.choices[0].text));
+        }
+        for (idx, percent) in [100, 105, 110, 115, 120].into_iter().enumerate() {
+            let pick = parse_setting_value(width, &percent.to_string());
+            assert_eq!(pick, Some(Some(idx)));
+            assert_eq!(width.choices[idx].value, f64::from(percent));
+        }
+        for (idx, tokens) in [
+            ["auto", "0", "AutoAspect"],
+            ["centered", "1", "Centered16x9"],
+            ["full_width", "2", "FullWidth"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(hud.choices[idx].text, tokens[0]);
+            assert_eq!(hud.choices[idx].value, idx as f64);
+            for token in tokens {
+                assert_eq!(parse_setting_value(hud, token), Some(Some(idx)));
+            }
+        }
+        for bad in ["95", "125", "110%", "110.0", "105.00001", "1.2e2", "NaN"] {
+            assert_eq!(parse_setting_value(width, bad), None);
+        }
+        for bad in ["3", "1.00001", "2.0", "full", "on", "NaN"] {
+            assert_eq!(parse_setting_value(hud, bad), None);
+        }
+    }
+
+    #[test]
+    fn output_ini_and_environment_use_the_catalog_independently_of_render_size() {
+        let output = test_slot("resolution");
+        let render = test_slot("render_resolution");
+        let template = super::file::generate_default_ini();
+        assert!(template.lines().any(|line| line == "resolution = default"));
+        assert!(template.contains(&super::file::describe_choices(output.spec)));
+        assert_eq!(parse_setting_value(output.spec, "default"), Some(None));
+        assert_eq!(parse_setting_value(render.spec, "auto"), Some(Some(0)));
+        for (idx, choice) in output.spec.choices.iter().enumerate() {
+            let token = choice.text.to_ascii_uppercase();
+            let id = choice.value.to_string();
+            assert_eq!(parse_setting_value(output.spec, &token), Some(Some(idx)));
+            assert_eq!(parse_setting_value(output.spec, &id), Some(Some(idx)));
+            assert_eq!(
+                super::find_choice_by_text(output.spec, &token),
+                Some(choice.value)
+            );
+            assert_eq!(output.format_numeric(choice.value), choice.text);
+            let (w, h) = super::unpack_dims(choice.value);
+            if pegasus_game::settings::is_extended_output_size(w, h) {
+                assert_eq!(parse_setting_value(render.spec, &token), None);
+            }
+        }
+        for bad in ["auto", "0", "1712x960", "3440x1441", "5120x1440p", "NaN"] {
+            assert_eq!(parse_setting_value(output.spec, bad), None);
+            assert_eq!(super::find_choice_by_text(output.spec, bad), None);
+        }
+        let near = super::pack_dims(3440, 1440) + 0.00001;
+        assert_eq!(parse_setting_value(output.spec, &near.to_string()), None);
+    }
+
+    #[test]
+    fn auto_render_quality_scales_both_output_axes_on_the_existing_tile_grid() {
+        let output = test_slot("resolution");
+        let scale = test_slot("upscaler_mode");
+        let quality = super::find_choice_by_text(scale.spec, "quality").unwrap();
+        for (preset, expected) in [
+            ("1920x1200", (1280, 800)),
+            ("2560x1600", (1712, 1072)),
+            ("3840x2400", (2560, 1600)),
+            ("2560x1080", (1712, 720)),
+            ("3440x1440", (2288, 960)),
+            ("3840x1600", (2560, 1072)),
+            ("5120x1440", (3408, 960)),
+        ] {
+            let packed = super::find_choice_by_text(output.spec, preset).unwrap();
+            let (w, h) = super::unpack_dims(packed);
+            let input = pegasus_gpu::dlss::resolve_render_size(None, quality, w as i32, h as i32);
+            assert_eq!(input, expected, "{preset}");
+        }
+    }
+
+    #[test]
+    fn output_writes_only_the_verified_extent_and_ui_fields() {
+        let mut slot = test_slot("resolution");
+        assert_eq!(slot.apply_value(super::pack_dims(3840, 2160), None), None);
+        for choice in slot.spec.choices {
+            let (w, h) = super::unpack_dims(choice.value);
+            let mut block = [0xA5; super::SETTINGS_BLOCK_BYTES];
+            let mut expected = block;
+            expected[0x654..0x658].copy_from_slice(&w.to_le_bytes());
+            expected[0x658..0x65C].copy_from_slice(&h.to_le_bytes());
+            if (w, h) != (3840, 2160) {
+                let legacy = w * 9 == h * 16;
+                let (ui_w, ui_h) = if legacy { (3840, 2160) } else { (w, h) };
+                expected[0x638] = u8::from(legacy);
+                expected[0x63C..0x640].copy_from_slice(&ui_w.to_le_bytes());
+                expected[0x640..0x644].copy_from_slice(&ui_h.to_le_bytes());
+            }
+            // SAFETY: Local, exclusive, full-size synthetic settings block.
+            unsafe {
+                super::write_target_to_block(block.as_mut_ptr(), slot.spec.target, choice.value);
+            }
+            assert_eq!(block, expected, "{}", choice.text);
+        }
+    }
+
+    #[test]
+    fn provider_ids_and_tokens_match_for_ini_and_startup_overrides() {
+        for (key, env) in [
+            ("upscaler", "PEGASUS_UPSCALER"),
+            ("frame_generator", "PEGASUS_FRAME_GENERATOR"),
+        ] {
+            let mut slot = test_slot(key);
+            let spec = slot.spec;
+            assert_eq!(spec.env, Some(env));
+            assert_eq!(parse_setting_value(spec, "default"), Some(None));
+            assert_eq!(slot.effective_value(), None);
+            for (raw, id) in [
+                ("1", 1.0),
+                ("DLSS", 1.0),
+                ("2", 2.0),
+                ("fsr", 2.0),
+                ("3", 3.0),
+                ("  XeSs  ", 3.0),
+            ] {
+                let pick = parse_setting_value(spec, raw).unwrap().unwrap();
+                assert_eq!(spec.choices[pick].value, id);
+                assert_eq!(super::provider_override(spec, raw), Some(id));
+            }
+            for invalid in ["xell", "xess_fg", "4", "3.00001", "NaN"] {
+                assert_eq!(parse_setting_value(spec, invalid), None);
+                assert_eq!(super::provider_override(spec, invalid), None);
+            }
+            let off = (key == "upscaler").then_some(0.0);
+            assert_eq!(super::provider_override(spec, "0"), off);
+            assert_eq!(super::provider_override(spec, "off"), off);
+
+            slot.saved = parse_setting_value(spec, "xess").unwrap();
+            assert_eq!(slot.pending_upscaler(), key == "upscaler");
+            slot.active = slot.saved;
+            assert!(slot.requests_xess());
+            assert!(!slot.pending_upscaler());
+            slot.env_override = Some(("fsr".to_owned(), 2.0));
+            assert!(!slot.requests_xess());
+            assert_eq!(slot.effective_value(), Some(2.0));
+            assert_eq!(spec.choices[slot.saved.unwrap()].text, "xess");
+        }
+        assert_eq!(
+            parse_setting_value(test_slot("frame_generation").spec, "xess"),
+            None
+        );
+    }
+
+    #[test]
+    fn console_profile_numeric_ids_are_independent_of_menu_order() {
+        let profile = test_slot("console_profile");
+        for (idx, console, token) in [
+            (0, Console::SeriesX, "0"),
+            (1, Console::Ps5Pro, "2"),
+            (2, Console::SeriesS, "1"),
+        ] {
+            assert_eq!(profile.choice_for_value(console.numeric_value()), Some(idx));
+            assert_eq!(profile.spec.choices[idx].text, console.profile_id());
+            assert_eq!(parse_setting_value(profile.spec, token), Some(Some(idx)));
+        }
+        assert_eq!(parse_setting_value(profile.spec, "default"), Some(None));
+        assert_eq!(parse_setting_value(profile.spec, "ps5"), None);
+    }
+
+    #[test]
+    fn ps5_pro_defaults_yield_to_user_and_full_rt_and_restore_on_reset() {
+        let mut slots: Vec<_> = SETTING_DEFS
+            .iter()
+            .map(|s| SettingSlot::new_empty(s, None))
+            .collect();
+        update_profile_defaults(&mut slots, Console::Ps5Pro);
+        assert_eq!(slots.iter().filter(|s| s.profile_base.is_some()).count(), 8);
+        assert!(
+            slots
+                .iter()
+                .all(|s| s.saved.is_none() && s.active.is_none())
+        );
+        let sun = slots
+            .iter_mut()
+            .find(|s| s.spec.key == "directional_shadow_quality")
+            .unwrap();
+        assert_eq!(sun.apply_value(2.0, None), Some(1.0));
+        assert_eq!(sun.log_label(None), "PS5 Pro (1280)");
+        sun.active = parse_setting_value(sun.spec, "ultra").unwrap();
+        assert_eq!(sun.apply_value(3.0, None), Some(3.0));
+        sun.pending_edit = Some(None);
+        prepare_live_edits(&mut slots, Console::Ps5Pro);
+        let sun = slots
+            .iter_mut()
+            .find(|s| s.spec.key == "directional_shadow_quality")
+            .unwrap();
+        assert_eq!(sun.apply_value(3.0, None), Some(1.0));
+        assert_eq!(sun.baseline, Some(2.0));
+
+        let bvh = slots
+            .iter_mut()
+            .find(|s| s.spec.key == "bvh_quality")
+            .unwrap();
+        bvh.active = parse_setting_value(bvh.spec, "extreme").unwrap();
+        assert_eq!(bvh.override_value(None), Some(4.0));
+        bvh.env_override = Some(("low".into(), 0.0));
+        assert_eq!(bvh.override_value(None), Some(0.0));
+        assert_eq!(bvh.override_value(Some(3.0)), Some(3.0));
+        for console in [Console::SeriesX, Console::SeriesS] {
+            update_profile_defaults(&mut slots, console);
+            assert!(slots.iter().all(|s| s.profile_base.is_none()));
+        }
+    }
+
+    #[test]
+    fn series_x_and_s_live_edits_reset_to_original_native_value() {
+        for console in [Console::SeriesX, Console::SeriesS] {
+            for boot_applied in [true, false] {
+                let mut slots = [test_slot("directional_shadow_quality")];
+                update_profile_defaults(&mut slots, console);
+                let mut current = 2.0;
+                if boot_applied {
+                    assert_eq!(slots[0].apply_value(current, None), None);
+                }
+                for (pick, expected) in [("ultra", 3.0), ("low", 1.0), ("default", 2.0)] {
+                    slots[0].pending_edit = parse_setting_value(slots[0].spec, pick);
+                    prepare_live_edits(&mut slots, console);
+                    let staged = slots[0].stage_value(current);
+                    assert_eq!(staged, expected);
+                    current = slots[0].apply_value(staged, None).unwrap_or(staged);
+                    assert_eq!(current, expected);
+                    assert_eq!(slots[0].baseline, Some(2.0));
+                }
+                assert_eq!(slots[0].last_written, None);
+                assert_eq!(slots[0].apply_value(0.0, None), None);
+                assert_eq!(slots[0].baseline, Some(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn ps5_pro_blur_edits_restore_native_scale_then_reinstate_profile() {
+        // Scale first to exercise simultaneous edits independently of catalog order.
+        let mut slots = [test_slot("motion_blur_scale"), test_slot("motion_blur")];
+        update_profile_defaults(&mut slots, Console::Ps5Pro);
+        assert_eq!(slots[0].apply_value(0.75, None), Some(1.5));
+        assert_eq!(slots[1].apply_value(1.0, None), None);
+        for toggle in ["off", "on"] {
+            slots[1].pending_edit = parse_setting_value(slots[1].spec, toggle);
+            prepare_live_edits(&mut slots, Console::Ps5Pro);
+            assert_eq!(slots[0].pending_edit.take(), Some(None));
+            assert_eq!(slots[0].default_value(), Some(0.75));
+            assert_eq!(slots[0].stage_value(1.5), 0.75);
+            assert_eq!(slots[0].apply_value(0.75, None), None);
+            slots[1].pending_edit = Some(None);
+            prepare_live_edits(&mut slots, Console::Ps5Pro);
+            assert_eq!(slots[0].pending_edit.take(), Some(None));
+            assert_eq!(slots[0].default_value(), Some(1.5));
+            assert_eq!(slots[0].stage_value(0.75), 1.5);
+            assert_eq!(slots[0].apply_value(1.5, None), Some(1.5));
+        }
+        slots[0].pending_edit = parse_setting_value(slots[0].spec, "2");
+        slots[1].pending_edit = parse_setting_value(slots[1].spec, "off");
+        prepare_live_edits(&mut slots, Console::Ps5Pro);
+        assert_eq!(slots[0].apply_value(2.0, None), Some(2.0));
+        slots[0].pending_edit = Some(None);
+        prepare_live_edits(&mut slots, Console::Ps5Pro);
+        assert_eq!(slots[0].default_value(), Some(0.75));
+        slots[1].pending_edit = Some(None);
+        prepare_live_edits(&mut slots, Console::Ps5Pro);
+        assert_eq!(slots[0].default_value(), Some(1.5));
+    }
+
+    #[test]
+    fn fractional_sharpen_releases_the_exact_staged_or_applied_f32() {
+        let native = f64::from(0.7_f32);
+        let stamped = f64::from(0.3_f32);
+        assert_ne!(stamped, 0.3_f64);
+        for staged in [false, true] {
+            let mut slot = test_slot("sharpen_intensity");
+            slot.active = parse_setting_value(slot.spec, "0.3").unwrap();
+            let value = if staged {
+                slot.stage_value(native)
+            } else {
+                slot.apply_value(native, None).unwrap()
+            };
+            let mut block = [0_u8; super::SETTINGS_BLOCK_BYTES];
+            // SAFETY: The full-size local block is exclusive and field access is unaligned.
+            let readback = unsafe {
+                super::write_target_to_block(block.as_mut_ptr(), slot.spec.target, value);
+                super::read_target_from_block(block.as_ptr(), slot.spec.target).unwrap()
+            };
+            assert_eq!(readback, stamped);
+            assert_eq!(slot.last_written, Some(readback));
+            let mut fresh = test_slot("sharpen_intensity");
+            fresh.inherit_snapshot(&slot);
+            assert_eq!(fresh.apply_value(readback, None), Some(native));
+            assert_eq!(fresh.apply_value(native, None), None);
+            // A distinct representable value belongs to the title, even one ULP away.
+            let adjacent = f64::from(f32::from_bits(0.3_f32.to_bits() + 1));
+            fresh.inherit_snapshot(&slot);
+            assert_eq!(fresh.apply_value(adjacent, None), None);
+            assert_eq!(fresh.baseline, Some(adjacent));
+            slot.active = None;
+            assert_eq!(slot.stage_value(readback), native);
+            assert_eq!(slot.apply_value(native, None), None);
+        }
+    }
+
+    #[test]
+    fn reload_restores_only_our_previous_write_and_drops_stale_edits() {
+        let mut old = [test_slot("motion_blur_scale")];
+        update_profile_defaults(&mut old, Console::Ps5Pro);
+        assert_eq!(old[0].apply_value(0.75, None), Some(1.5));
+        old[0].pending_edit = Some(Some(0));
+        let mut fresh = [test_slot("motion_blur_scale"), test_slot("motion_blur")];
+        fresh[1].active = parse_setting_value(fresh[1].spec, "off").unwrap();
+        update_profile_defaults(&mut fresh, Console::Ps5Pro);
+        fresh[0].inherit_snapshot(&old[0]);
+        assert_eq!(fresh[0].pending_edit, None);
+        assert_eq!(fresh[0].apply_value(1.5, None), Some(0.75));
+        assert_eq!(fresh[0].apply_value(0.75, None), None);
+        fresh[0].inherit_snapshot(&old[0]);
+        assert_eq!(fresh[0].apply_value(1.0, None), None);
+        assert_eq!(fresh[0].baseline, Some(1.0));
+    }
 
     #[test]
     fn local_exposure_is_stock_unless_explicitly_disabled() {
@@ -1990,6 +2796,23 @@ mod tests {
 
         std::fs::write(&ini, "[graphics]\nconsole_profile = default\n").unwrap();
         assert!(super::console_profile_from_file(&ini).is_none());
+
+        for token in [
+            "ps5-pro",
+            "PS5 Pro",
+            "PlayStation5 Pro",
+            "ps5_pro",
+            "2",
+            "1",
+        ] {
+            std::fs::write(&ini, format!("[graphics]\nconsole_profile = {token}\n")).unwrap();
+            let expected = if token == "1" {
+                Console::SeriesS
+            } else {
+                Console::Ps5Pro
+            };
+            assert_eq!(super::console_profile_from_file(&ini), Some(expected));
+        }
 
         std::fs::write(&ini, "[graphics]\nconsole_profile = series-s\n").unwrap();
         assert_eq!(
@@ -2298,5 +3121,467 @@ mod tests {
             assert!((spec.choices[pick].value - expected).abs() < 1e-6, "{raw}");
         }
         assert_eq!(parse_setting_value(spec, "default"), Some(None));
+    }
+
+    #[test]
+    fn timecycle_dials_round_trip_through_settings_ini_and_restart_strip_list() {
+        use pegasus_game::timecycle::TimecycleDial;
+
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::timecycle::reset_all();
+
+        for dial in TimecycleDial::ALL {
+            assert!(
+                super::RESTART_STRIPPED_ENV_VARS.contains(&dial.env_var()),
+                "missing restart strip entry for {}",
+                dial.env_var()
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("pegasus_tc_ini_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+
+        let sample = "\
+[display]\n\
+tc_film_grain = off\n\
+tc_chromatic_aberration = 25%\n\
+tc_vignette = 0.5\n\
+[graphics]\n\
+tc_rt_reflection_roughness = ultra\n\
+tc_gi_probe_bounce = high\n\
+tc_crystal_water = ultra\n\
+[advanced]\n\
+tc_smooth_slod_fade = smooth\n\
+tc_rt_bvh_distance = high\n";
+        std::fs::write(&ini, sample).unwrap();
+        super::load(ini.clone());
+
+        let snap = crate::timecycle::snapshot();
+        assert_eq!(snap.get(TimecycleDial::FilmGrain), Some(0.0));
+        assert_eq!(snap.get(TimecycleDial::ChromaticAberration), Some(0.25));
+        assert_eq!(snap.get(TimecycleDial::Vignette), Some(0.5));
+        assert_eq!(snap.get(TimecycleDial::RtReflectionRoughness), Some(2.0));
+        assert_eq!(snap.get(TimecycleDial::GiProbeBounce), Some(1.0));
+        assert_eq!(snap.get(TimecycleDial::CrystalWater), Some(2.0));
+        assert_eq!(snap.get(TimecycleDial::SmoothSlodFade), Some(1.0));
+        assert_eq!(snap.get(TimecycleDial::RtBvhDistance), Some(1.0));
+
+        // Resetting back to `default` restores pure Console Default (zero active overrides).
+        let reset_ini = "\
+[display]\n\
+tc_film_grain = default\n\
+tc_chromatic_aberration = console_default\n\
+tc_vignette = default\n\
+[graphics]\n\
+tc_rt_reflection_roughness = default\n\
+tc_gi_probe_bounce = default\n\
+tc_crystal_water = default\n\
+[advanced]\n\
+tc_smooth_slod_fade = default\n\
+tc_rt_bvh_distance = default\n";
+        std::fs::write(&ini, reset_ini).unwrap();
+        super::load(ini.clone());
+        assert!(!crate::timecycle::has_active_overrides());
+        assert!(crate::timecycle::snapshot().is_all_default());
+
+        // Verify friendly alias parsing & invalid value rejection across scale and tiered dials.
+        let grain = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "tc_film_grain")
+            .unwrap();
+        assert_eq!(parse_setting_value(grain, "0%"), Some(Some(0)));
+        assert_eq!(parse_setting_value(grain, "100%"), Some(Some(4)));
+        assert_eq!(parse_setting_value(grain, "2.0"), Some(Some(6)));
+        assert_eq!(parse_setting_value(grain, "console_default"), Some(None));
+        assert_eq!(parse_setting_value(grain, "invalid"), None);
+
+        let slod = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "tc_smooth_slod_fade")
+            .unwrap();
+        assert_eq!(parse_setting_value(slod, "smooth"), Some(Some(0)));
+        assert_eq!(parse_setting_value(slod, "extended"), Some(Some(1)));
+        assert_eq!(parse_setting_value(slod, "0"), Some(None));
+        assert_eq!(parse_setting_value(slod, "off"), Some(None));
+        assert_eq!(parse_setting_value(slod, "ultra"), None);
+
+        *super::lock_runtime() = None;
+        crate::timecycle::reset_all();
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn hdr10_settings_default_off_and_round_trip_in_settings_ini() {
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let find = |key: &str| {
+            SETTING_DEFS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("missing setting {key}"))
+        };
+
+        let hdr = find("hdr_enabled");
+        let pw = find("hdr_paper_white");
+        let peak = find("hdr_peak_nits");
+
+        // Pure SDR Xbox Series X default when untouched.
+        assert_eq!(hdr.target.layer_default(), Some("off"));
+        assert_eq!(pw.target.layer_default(), Some("200"));
+        assert_eq!(peak.target.layer_default(), Some("auto"));
+        assert!(matches!(hdr.when, super::SettingWhen::Start(_)));
+        assert_eq!(pw.when, super::SettingWhen::Now);
+        assert!(matches!(peak.when, super::SettingWhen::Start(_)));
+        assert_eq!(hdr.env, Some("PEGASUS_HDR"));
+        assert_eq!(pw.env, Some("PEGASUS_HDR_PAPER_WHITE"));
+        assert_eq!(peak.env, Some("PEGASUS_HDR_MAX_NITS"));
+        for var in [
+            "PEGASUS_HDR",
+            "PEGASUS_HDR_PAPER_WHITE",
+            "PEGASUS_HDR_MAX_NITS",
+        ] {
+            assert!(
+                super::RESTART_STRIPPED_ENV_VARS.contains(&var),
+                "missing {var}"
+            );
+        }
+
+        // Value parsing covers bool aliases, paper-white steps, and peak Auto/numeric steps.
+        assert_eq!(
+            parse_setting_value(hdr, "on")
+                .flatten()
+                .map(|i| hdr.choices[i].value),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_setting_value(hdr, "off")
+                .flatten()
+                .map(|i| hdr.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_setting_value(pw, "250")
+                .flatten()
+                .map(|i| pw.choices[i].value),
+            Some(250.0)
+        );
+        assert_eq!(
+            parse_setting_value(peak, "auto")
+                .flatten()
+                .map(|i| peak.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_setting_value(peak, "1000")
+                .flatten()
+                .map(|i| peak.choices[i].value),
+            Some(1000.0)
+        );
+
+        // Full settings.ini load & round-trip.
+        let dir = std::env::temp_dir().join(format!("pegasus_hdr10_ini_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+        std::fs::write(
+            &ini,
+            "[display]\nhdr_enabled = on\nhdr_paper_white = 300\nhdr_peak_nits = 1400\n",
+        )
+        .unwrap();
+        super::load(ini.clone());
+        {
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let pick = |key: &str| {
+                let s = rt.slots.iter().find(|s| s.spec.key == key).unwrap();
+                s.saved
+                    .map(|i| (s.spec.choices[i].text, s.spec.choices[i].value))
+            };
+            assert_eq!(pick("hdr_enabled"), Some(("on", 1.0)));
+            assert_eq!(pick("hdr_paper_white"), Some(("300", 300.0)));
+            assert_eq!(pick("hdr_peak_nits"), Some(("1400", 1400.0)));
+            assert!(pegasus_gpu::hdr::hdr_enabled());
+            assert_eq!(pegasus_gpu::hdr::paper_white(), 300.0);
+        }
+
+        // Restore default SDR state so subsequent tests see clean HDR atomics.
+        pegasus_gpu::hdr::ask_enabled(false);
+        pegasus_gpu::hdr::ask_paper_white(f64::from(pegasus_gpu::hdr::DEFAULT_PAPER_WHITE_NITS));
+        pegasus_gpu::hdr::ask_peak_nits(None);
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn retired_full_rt_is_hidden_and_stale_ini_auto_heals_without_locking_rt_dials() {
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        assert!(
+            !SETTING_DEFS.iter().any(|s| s.key == "full_rt"),
+            "full_rt must be absent from SETTING_DEFS and the F1 menu"
+        );
+        assert!(pegasus_game::settings::is_legacy_ignored_key("full_rt"));
+
+        let dir = std::env::temp_dir().join(format!("pegasus_fullrt_heal_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+        std::fs::write(
+            &ini,
+            "[graphics]\n\
+             full_rt = on\n\
+             reflection_quality = low\n\
+             [advanced]\n\
+             rt_directional_shadows = off\n\
+             rt_local_shadows = off\n\
+             rt_dynamic_shadows = off\n\
+             mirror_quality = medium\n\
+             bvh_quality = high\n",
+        )
+        .unwrap();
+
+        assert!(!super::full_rt_asked(&ini));
+        assert!(!super::fix_full_rt(&ini));
+        super::load(ini.clone());
+        assert!(!pegasus_gpu::fullrt::on());
+        assert!(!pegasus_gpu::fullrt::dials());
+
+        {
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            for (key, expected) in [
+                ("rt_directional_shadows", 0.0),
+                ("rt_local_shadows", 0.0),
+                ("rt_dynamic_shadows", 0.0),
+                ("reflection_quality", 0.0),
+                ("mirror_quality", 1.0),
+                ("bvh_quality", 2.0),
+            ] {
+                assert_eq!(super::full_rt_forced_dial(key), None, "{key} unlocked");
+                let slot = rt
+                    .slots
+                    .iter()
+                    .find(|s| s.spec.key == key)
+                    .unwrap_or_else(|| panic!("missing slot {key}"));
+                let saved_val = slot
+                    .saved
+                    .map(|idx| slot.spec.choices[idx].value)
+                    .unwrap_or_else(|| panic!("{key} should retain user choice"));
+                assert_eq!(saved_val, expected, "{key} value");
+                assert_eq!(
+                    slot.override_value(super::full_rt_forced_dial(key)),
+                    Some(expected)
+                );
+            }
+        }
+
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn dlss_nr_settings_default_off_and_round_trip_in_settings_ini() {
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let find = |key: &str| {
+            SETTING_DEFS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("missing setting {key}"))
+        };
+
+        let enabled = find("dlss_nr");
+        let preset = find("dlss_nr_preset");
+        let scale = find("dlss_nr_scale");
+        let style = find("dlss_nr_style");
+        let intensity = find("dlss_nr_intensity");
+
+        // Pure Xbox Series X / PS5 Pro default OFF; all live (ApplyTiming::Now).
+        assert_eq!(enabled.target.layer_default(), Some("off"));
+        assert_eq!(preset.target.layer_default(), Some("fast"));
+        assert_eq!(scale.target.layer_default(), Some("67%"));
+        assert_eq!(style.target.layer_default(), Some("natural"));
+        assert_eq!(intensity.target.layer_default(), Some("100%"));
+        for spec in [enabled, preset, scale, style, intensity] {
+            assert_eq!(spec.when, super::SettingWhen::Now, "{}", spec.key);
+        }
+        for var in [
+            "PEGASUS_DLSS_NR",
+            "PEGASUS_DLSS_NR_PRESET",
+            "PEGASUS_DLSS_NR_SCALE",
+            "PEGASUS_DLSS_NR_STYLE",
+            "PEGASUS_DLSS_NR_INTENSITY",
+            "PEGASUS_DLSS_NR_LOCAL_TONE",
+            "PEGASUS_DLSS_NR_LOCAL_STRUCTURE",
+            "PEGASUS_DLSS_NR_SKIN_STRUCTURE",
+            "PEGASUS_DLSS_NR_AUTO_MASK",
+            "PEGASUS_DLSS_NR_MIN_DRAWS",
+        ] {
+            assert!(
+                super::RESTART_STRIPPED_ENV_VARS.contains(&var),
+                "missing {var} in RESTART_STRIPPED_ENV_VARS"
+            );
+        }
+
+        // Alias parsing for INI hand-edits.
+        assert_eq!(
+            parse_setting_value(preset, "b")
+                .flatten()
+                .map(|i| preset.choices[i].value),
+            Some(2.0)
+        );
+        assert_eq!(
+            parse_setting_value(preset, "a")
+                .flatten()
+                .map(|i| preset.choices[i].value),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_setting_value(scale, "0.67")
+                .flatten()
+                .map(|i| scale.choices[i].text),
+            Some("67%")
+        );
+        assert_eq!(
+            parse_setting_value(scale, "native")
+                .flatten()
+                .map(|i| scale.choices[i].text),
+            Some("100%")
+        );
+        assert_eq!(
+            parse_setting_value(intensity, "75%")
+                .flatten()
+                .map(|i| intensity.choices[i].value),
+            Some(0.75)
+        );
+
+        let dir = std::env::temp_dir().join(format!("pegasus_dlssnr_ini_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+        std::fs::write(
+            &ini,
+            "[display]\n\
+             dlss_nr = on\n\
+             dlss_nr_preset = quality\n\
+             dlss_nr_scale = 75%\n\
+             dlss_nr_style = cinematic\n\
+             dlss_nr_intensity = 50%\n",
+        )
+        .unwrap();
+        super::load(ini.clone());
+        {
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let pick = |key: &str| {
+                let s = rt.slots.iter().find(|s| s.spec.key == key).unwrap();
+                s.saved
+                    .map(|i| (s.spec.choices[i].text, s.spec.choices[i].value))
+            };
+            assert_eq!(pick("dlss_nr"), Some(("on", 1.0)));
+            assert_eq!(pick("dlss_nr_preset"), Some(("quality", 1.0)));
+            assert_eq!(pick("dlss_nr_scale"), Some(("75%", 0.75)));
+            assert_eq!(pick("dlss_nr_style"), Some(("cinematic", 1.0)));
+            assert_eq!(pick("dlss_nr_intensity"), Some(("50%", 0.5)));
+            assert!(pegasus_gpu::dlssnr::is_requested());
+            assert_eq!(
+                pegasus_gpu::dlssnr::preset(),
+                pegasus_gpu::dlssnr::PRESET_QUALITY
+            );
+            assert!((pegasus_gpu::dlssnr::scale() - 0.75).abs() < 1e-6);
+            assert_eq!(
+                pegasus_gpu::dlssnr::style(),
+                pegasus_gpu::dlssnr::STYLE_CINEMATIC
+            );
+            assert!((pegasus_gpu::dlssnr::intensity() - 0.5).abs() < 1e-6);
+        }
+
+        // Restore clean default-OFF DLSSNR atomics so subsequent tests stay isolated.
+        pegasus_gpu::dlssnr::ask_enabled(false);
+        pegasus_gpu::dlssnr::ask_preset(None);
+        pegasus_gpu::dlssnr::ask_scale(f64::from(pegasus_gpu::dlssnr::DEFAULT_SCALE));
+        pegasus_gpu::dlssnr::ask_style(None);
+        pegasus_gpu::dlssnr::ask_intensity(f64::from(pegasus_gpu::dlssnr::DEFAULT_INTENSITY));
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn fg_rt_plugins_settings_round_trip_and_live_toggle() {
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let water_spec = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "fg_rt_water")
+            .expect("fg_rt_water spec");
+        let lights_spec = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "fg_rt_lights")
+            .expect("fg_rt_lights spec");
+        assert_eq!(water_spec.target, super::SettingTarget::FgRtWater);
+        assert_eq!(lights_spec.target, super::SettingTarget::FgRtLights);
+        assert_eq!(water_spec.when, super::SettingWhen::Now);
+        assert_eq!(lights_spec.when, super::SettingWhen::Now);
+        assert_eq!(water_spec.target.layer_default(), Some("off"));
+        assert_eq!(lights_spec.target.layer_default(), Some("off"));
+        assert!(super::RESTART_STRIPPED_ENV_VARS.contains(&"PEGASUS_FG_RT_WATER"));
+        assert!(super::RESTART_STRIPPED_ENV_VARS.contains(&"PEGASUS_FG_RT_LIGHTS"));
+
+        assert_eq!(
+            parse_setting_value(water_spec, "on")
+                .flatten()
+                .map(|i| water_spec.choices[i].value),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_setting_value(lights_spec, "off")
+                .flatten()
+                .map(|i| lights_spec.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(parse_setting_value(water_spec, "default"), Some(None));
+
+        let dir = std::env::temp_dir().join(format!("pegasus_fgrt_ini_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+        std::fs::write(
+            &ini,
+            "[graphics]\n\
+             fg_rt_water = on\n\
+             fg_rt_lights = on\n",
+        )
+        .unwrap();
+        super::load(ini.clone());
+        {
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let pick = |key: &str| {
+                let s = rt.slots.iter().find(|s| s.spec.key == key).unwrap();
+                s.saved
+                    .map(|i| (s.spec.choices[i].text, s.spec.choices[i].value))
+            };
+            assert_eq!(pick("fg_rt_water"), Some(("on", 1.0)));
+            assert_eq!(pick("fg_rt_lights"), Some(("on", 1.0)));
+            assert!(pegasus_gpu::omnissiah_rt_plugins::rt_water_active());
+            assert!(pegasus_gpu::omnissiah_rt_plugins::rt_lights_active());
+        }
+
+        // Live toggle off via apply_layer_target restores zero-hook idle state.
+        super::apply_layer_target(super::SettingTarget::FgRtWater, Some(0.0));
+        super::apply_layer_target(super::SettingTarget::FgRtLights, Some(0.0));
+        assert!(!pegasus_gpu::omnissiah_rt_plugins::rt_water_active());
+        assert!(!pegasus_gpu::omnissiah_rt_plugins::rt_lights_active());
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

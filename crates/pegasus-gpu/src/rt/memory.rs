@@ -221,6 +221,44 @@ static BLOCK_TABLE: Mutex<BlockTable> = Mutex::new(BlockTable {
     by_title: BTreeSet::new(),
 });
 
+/// Fast-reject count and address envelope of live host ray-tracing structure blocks in [`BLOCK_TABLE`].
+static BLOCK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BLOCK_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static BLOCK_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sync_block_envelope(host: &BTreeMap<u64, Block>) {
+    let mut min_addr = u64::MAX;
+    let mut max_end = 0u64;
+    for (&base, block) in host {
+        min_addr = min_addr.min(base);
+        max_end = max_end.max(base.saturating_add(block.width.max(block.len)));
+    }
+    BLOCK_MIN.store(min_addr, std::sync::atomic::Ordering::Release);
+    BLOCK_MAX.store(max_end, std::sync::atomic::Ordering::Release);
+    BLOCK_COUNT.store(host.len(), std::sync::atomic::Ordering::Release);
+    crate::shadow::bump_barrier_epoch();
+}
+
+/// Returns `true` if `[lo, hi)` overlaps any live host ray-tracing structure block.
+#[inline]
+pub(crate) fn overlaps_rt_block(lo: u64, hi: u64) -> bool {
+    if lo >= hi || BLOCK_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let min_addr = BLOCK_MIN.load(std::sync::atomic::Ordering::Acquire);
+    let max_end = BLOCK_MAX.load(std::sync::atomic::Ordering::Acquire);
+    if hi <= min_addr || lo >= max_end {
+        return false;
+    }
+    let all = blocks();
+    for (&base, block) in all.host.range(..hi) {
+        if base.saturating_add(block.width.max(block.len)) > lo {
+            return true;
+        }
+    }
+    false
+}
+
 fn blocks() -> MutexGuard<'static, BlockTable> {
     let guard = BLOCK_TABLE.lock();
     guard.unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -325,7 +363,11 @@ pub(crate) fn block(bytes: u64, original: impl FnOnce(u64) -> u64) -> u64 {
         width,
         under_arena: false,
     };
-    blocks().host.insert(card_address, entry);
+    {
+        let mut all = blocks();
+        all.host.insert(card_address, entry);
+        sync_block_envelope(&all.host);
+    }
     Counted::BlocksMade.note();
     tracing::trace!(
         at = format_args!("{card_address:#x}"),
@@ -358,6 +400,9 @@ pub(crate) fn freed(memory: u64) -> bool {
     let (ours, the_titles) = {
         let mut all = blocks();
         let ours = all.host.remove(&memory);
+        if ours.is_some() {
+            sync_block_envelope(&all.host);
+        }
         let the_titles = ours.is_none() && all.by_title.remove(&memory);
         (ours, the_titles)
     };
@@ -699,12 +744,7 @@ mod tests {
         );
         // Corrupt oversized prebuild sizes above MAX_SLAB_FALLBACK_BYTES are still refused.
         assert_eq!(
-            classify_placement(
-                false,
-                false,
-                Some(258_304),
-                MAX_SLAB_FALLBACK_BYTES + 256
-            ),
+            classify_placement(false, false, Some(258_304), MAX_SLAB_FALLBACK_BYTES + 256),
             PlacementDecision::RefuseTooLarge { given: 258_304 }
         );
         assert_eq!(

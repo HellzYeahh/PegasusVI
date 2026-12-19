@@ -439,7 +439,7 @@ fn return_slice(heap_kind: HeapKind, slot_idx: usize, offset: u64, len: u64, cou
         }
         HeapKind::BarUpload => {
             if crate::resident::is_active()
-                && crate::resident::pressure() == crate::resident::Pressure::Normal
+                && crate::resident::vram_pressure() == crate::resident::Pressure::Normal
             {
                 2
             } else {

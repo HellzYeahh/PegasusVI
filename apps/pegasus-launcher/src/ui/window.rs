@@ -42,14 +42,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{Interface, PCWSTR, w};
 
 use crate::crash_doctor::{self, DoctorAction};
-use crate::hardware::HardwareProfile;
+use crate::hardware::{GpuVendor, HardwareProfile};
 use crate::health::{self, HealthAction};
 use crate::runtime::{self, format_bytes, settings_ini_path};
 use crate::saves_mods::{self, MigrateReport};
-use crate::settings_io;
+use crate::settings_io::{self, FrameGenPreset, Provider, QuickEdit};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::theme;
-use crate::ui::render::draw_launcher;
+use crate::ui::render::{
+    draw_launcher_with_generator, fg_rates, generator_request, stored_xess_fg,
+};
 use crate::ui::widgets::{TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
 use crate::updater::{self, DownloadApplyResult, ReleaseInfo, RollbackSnapshot};
@@ -92,12 +94,29 @@ struct WindowApp {
     logo: Option<ID2D1Bitmap>,
 
     state: LauncherState,
+    // Resolve numeric aliases when settings change, never during WM_PAINT.
+    generator_request: Provider,
     hits: Vec<HitBox>,
 
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     prewarm_cancel: Arc<AtomicBool>,
     update_cancel: Arc<AtomicBool>,
+}
+
+fn fg_rate_warning(
+    generator: Provider,
+    vendor: GpuVendor,
+    files: health::XessFiles,
+    rate: FrameGenPreset,
+) -> Option<&'static str> {
+    if fg_rates(generator, vendor, files).contains(&rate) {
+        None
+    } else if !files.fg_files() {
+        Some(files.fg_hint())
+    } else {
+        Some("Select an offered XeSS FG rate. The runtime sets the final limit.")
+    }
 }
 
 impl WindowApp {
@@ -119,6 +138,7 @@ impl WindowApp {
             rt: None,
             brush: None,
             logo: None,
+            generator_request: generator_request(&state),
             state,
             hits: Vec::with_capacity(64),
             tx,
@@ -209,13 +229,14 @@ impl WindowApp {
         let h = size.height.max(480.0);
 
         unsafe { rt_base.BeginDraw() };
-        let max_scroll = draw_launcher(
+        let max_scroll = draw_launcher_with_generator(
             &self.d2d,
             &rt_base,
             &self.styles,
             &brush,
             self.logo.as_ref(),
             &self.state,
+            self.generator_request,
             w,
             h,
             &mut self.hits,
@@ -283,13 +304,38 @@ impl WindowApp {
         }
     }
 
-    fn persist_quick_settings(&mut self, label: &str) {
+    fn persist_quick_setting(&mut self, edit: QuickEdit, label: &str) {
         let ini = settings_ini_path(&self.state.runtime_root);
-        match settings_io::save_quick_settings(&ini, &self.state.quick_settings) {
-            Ok(()) => self.state.set_toast(
-                ToastTone::Success,
-                format!("Saved {label} to settings.ini (lossless)"),
-            ),
+        // A file could disappear after a scan. Never advertise the previous scan as runtime support.
+        let files = health::XessFiles::inspect(&self.state.runtime_root);
+        self.state.health.xess = files;
+        let blocked = match edit {
+            QuickEdit::Upscaler(Provider::Xess) if !files.sr => Some("XeSS SR needs libxess.dll"),
+            QuickEdit::Generator(Provider::Xess) if !files.fg_files() => Some(files.fg_hint()),
+            QuickEdit::FrameGen(rate) if rate != FrameGenPreset::Off => {
+                // Reject a stale hit if the provider or adapter changed after layout.
+                let shown = self.generator_request;
+                let vendor = self.state.hardware.gpu_vendor;
+                let generator = if shown == Provider::Xess || stored_xess_fg(&ini) {
+                    Provider::Xess
+                } else {
+                    shown
+                };
+                fg_rate_warning(generator, vendor, files, rate)
+            }
+            _ => None,
+        };
+        if let Some(reason) = blocked {
+            self.state.set_toast(ToastTone::Warning, reason);
+            return;
+        }
+        match settings_io::save_quick_setting(&ini, edit) {
+            Ok(current) => {
+                self.state.quick_settings = current;
+                self.generator_request = generator_request(&self.state);
+                self.state
+                    .set_toast(ToastTone::Success, format!("Saved {label} to settings.ini"));
+            }
             Err(e) => self
                 .state
                 .set_toast(ToastTone::Error, format!("Failed saving settings.ini: {e}")),
@@ -373,30 +419,45 @@ impl WindowApp {
                 }
             }
             ActionId::SetConsoleProfile(profile) => {
-                self.state.quick_settings.console_profile = profile;
-                self.persist_quick_settings(profile.label());
+                self.persist_quick_setting(QuickEdit::Console(profile), profile.label());
                 self.invalidate();
             }
-            ActionId::SetUpscaler(preset) => {
-                self.state.quick_settings.upscaler = preset;
-                self.persist_quick_settings(preset.short_label());
+            ActionId::SetUpscaler(provider) => {
+                self.persist_quick_setting(
+                    QuickEdit::Upscaler(provider),
+                    &format!("upscaler {}", provider.label()),
+                );
+                self.invalidate();
+            }
+            ActionId::SetScale(token) => {
+                self.persist_quick_setting(QuickEdit::Scale(token), &format!("scale {token}"));
+                self.invalidate();
+            }
+            ActionId::SetGenerator(provider) => {
+                self.persist_quick_setting(
+                    QuickEdit::Generator(provider),
+                    &format!("frame generator {}", provider.label()),
+                );
                 self.invalidate();
             }
             ActionId::SetFrameGen(fg) => {
-                self.state.quick_settings.frame_gen = fg;
-                self.persist_quick_settings(&format!("Frame Gen {}", fg.label()));
+                self.persist_quick_setting(
+                    QuickEdit::FrameGen(fg),
+                    &format!("Frame Gen {}", fg.label()),
+                );
                 self.invalidate();
             }
             ActionId::ToggleHighVramResident => {
                 if self.state.hardware.vram_tier.allows_high_vram_resident() {
-                    self.state.quick_settings.high_vram_resident =
-                        !self.state.quick_settings.high_vram_resident;
-                    let on = self.state.quick_settings.high_vram_resident;
-                    self.persist_quick_settings(if on {
-                        "High-VRAM Resident ON"
-                    } else {
-                        "High-VRAM Resident OFF"
-                    });
+                    let on = !self.state.quick_settings.high_vram_resident;
+                    self.persist_quick_setting(
+                        QuickEdit::Resident(on),
+                        if on {
+                            "High-VRAM Resident ON"
+                        } else {
+                            "High-VRAM Resident OFF"
+                        },
+                    );
                 } else {
                     self.state.set_toast(
                         ToastTone::Warning,
@@ -405,18 +466,11 @@ impl WindowApp {
                 }
                 self.invalidate();
             }
-            ActionId::ToggleFullRt => {
-                self.state.quick_settings.full_rt = !self.state.quick_settings.full_rt;
-                self.persist_quick_settings(if self.state.quick_settings.full_rt {
-                    "Full RT ON"
-                } else {
-                    "Full RT OFF"
-                });
-                self.invalidate();
-            }
             ActionId::SetHudMode(mode) => {
-                self.state.quick_settings.hud_mode = mode;
-                self.persist_quick_settings(&format!("F2 HUD {}", mode.label()));
+                self.persist_quick_setting(
+                    QuickEdit::Hud(mode),
+                    &format!("F2 HUD {}", mode.label()),
+                );
                 self.invalidate();
             }
             ActionId::ToggleSkipIntro => {
@@ -635,8 +689,10 @@ impl WindowApp {
                     self.invalidate();
                 }
                 DoctorAction::DisableHighVramResident => {
-                    self.state.quick_settings.high_vram_resident = false;
-                    self.persist_quick_settings("High-VRAM Resident OFF");
+                    self.persist_quick_setting(
+                        QuickEdit::Resident(false),
+                        "High-VRAM Resident OFF",
+                    );
                     self.invalidate();
                 }
                 DoctorAction::OpenHealthTab => {
@@ -1113,6 +1169,10 @@ impl WindowApp {
                     self.state.busy_label = None;
                     self.state.hardware = *hw;
                     self.state.health = *health;
+                    self.state.quick_settings = settings_io::load_quick_settings(
+                        &settings_ini_path(&self.state.runtime_root),
+                    );
+                    self.generator_request = generator_request(&self.state);
                     self.state.refresh_dlss_flags();
                     self.state.set_toast(
                         ToastTone::Success,
@@ -1635,4 +1695,36 @@ unsafe extern "system" fn wnd_proc(
     }
 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_xess_rates_cannot_pass_the_save_guard() {
+        use FrameGenPreset::{Off, X2, X3, X4, X5, X6};
+        let files = health::XessFiles {
+            fg: true,
+            xell: true,
+            sr: false,
+        };
+        let guard = |vendor, rate| fg_rate_warning(Provider::Xess, vendor, files, rate);
+        for rate in [Off, X2] {
+            assert!(guard(GpuVendor::Nvidia, rate).is_none());
+        }
+        assert!(guard(GpuVendor::Other(0), X3).is_some());
+        assert!(guard(GpuVendor::Intel, X4).is_none());
+        for rate in [X5, X6] {
+            assert!(guard(GpuVendor::Intel, rate).is_some());
+            assert!(fg_rate_warning(Provider::Dlss, GpuVendor::Intel, files, rate).is_none());
+        }
+        let missing = health::XessFiles { fg: false, ..files };
+        assert!(fg_rate_warning(Provider::Xess, GpuVendor::Intel, missing, Off).is_none());
+        assert!(
+            fg_rate_warning(Provider::Xess, GpuVendor::Intel, missing, X2)
+                .unwrap()
+                .contains("libxess_fg.dll")
+        );
+    }
 }

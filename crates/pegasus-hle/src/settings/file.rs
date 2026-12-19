@@ -191,15 +191,10 @@ fn localize_start_reason(reason: &str) -> &str {
         "the title sets its console memory pools and base rendering profile once, at start" => {
             "setting.start_reason.console_profile"
         }
-        "the title's ray tracing programs and dials are chosen once, at start" => {
-            "setting.start_reason.full_rt"
-        }
         "no hook of the condition of the settings manager's update" => {
             "setting.start_reason.no_update_hook"
         }
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => {
-            "setting.start_reason.no_upscaler_or_reset"
-        }
+        "no compatible upscaler or frame reset hook" => "setting.start_reason.no_upscaler_or_reset",
         "the title reads this setting once, at start" => "setting.start_reason.boot_only",
         "the title rebuilds these resources only on launch" => {
             "setting.start_reason.boot_resources"

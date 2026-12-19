@@ -550,6 +550,8 @@ mod tests {
                 lds_meetings: lowered.lds_meetings,
                 constant_reads: lowered.constant_reads,
                 slot_views: lowered.slot_views,
+                promoted: lowered.promoted,
+                writes_resource_heap: lowered.writes_resource_heap,
             }
         }
 

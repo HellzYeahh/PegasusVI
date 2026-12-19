@@ -118,7 +118,7 @@ fn query_host_total_ram_bytes() -> u64 {
     };
     // SAFETY: `mem.dwLength` initialized to struct size.
     if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
-        mem.ullTotalPhys
+        pegasus_core::sim::clamp_physical_ram(mem.ullTotalPhys, mem.ullAvailPhys).0
     } else {
         0
     }
@@ -993,6 +993,14 @@ impl BackingSection {
             };
             // SAFETY: `perf` is writable and sized by `perf.cb`.
             let has_perf = unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) } != 0;
+            if has_perf && perf.PageSize > 0 {
+                let page = perf.PageSize as u64;
+                let committed = (perf.CommitTotal as u64).saturating_mul(page);
+                let limit = (perf.CommitLimit as u64).saturating_mul(page);
+                let real_phys = (perf.PhysicalTotal as u64).saturating_mul(page);
+                let (_, sim_limit) = pegasus_core::sim::clamp_commit(committed, limit, real_phys);
+                perf.CommitLimit = (sim_limit / page) as usize;
+            }
             let perf_info = has_perf.then_some(&perf);
             let diagnosis = format_commit_limit_diagnostic(byte_len, &os_err, perf_info);
             pegasus_loader::log_crash(&diagnosis);

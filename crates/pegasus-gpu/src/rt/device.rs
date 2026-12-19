@@ -253,11 +253,9 @@ fn set_up() -> Option<Setup> {
     let empty = Placed::of(empty_top_level(host, &device)?);
     let omm_baker = super::omm::OmmBaker::create(&host.device);
     let omm_pol = super::omm::active_policy();
-    let omm_scratch_ring = if omm_baker.is_some() && omm_pol.omm_enabled {
-        super::omm::ScratchRing::new()
-    } else {
-        None
-    };
+    // Always allocate the lock-free scratch ring on Tier 1.1+ devices so both DXR 1.2 OMM
+    // refits and Phase 3D RT BLAS super-batches get disjoint zero-allocation GPU scratch.
+    let omm_scratch_ring = super::omm::ScratchRing::new_for_vram(host.card_memory_bytes());
     tracing::info!(
         omm_baker = omm_baker.is_some(),
         omm_enabled = omm_pol.omm_enabled && omm_baker.is_some(),
@@ -265,6 +263,9 @@ fn set_up() -> Option<Setup> {
         subdiv = omm_pol.subdiv_level,
         budget_mb = omm_pol.budget_bytes >> 20,
         scratch_ring_mb = omm_scratch_ring.as_ref().map_or(0, |r| r.size >> 20),
+        scratch_max_slice_mb = omm_scratch_ring
+            .as_ref()
+            .map_or(0, |r| r.max_single_alloc >> 20),
         "host ray tracing: DXR 1.2 OMM & Tier-0 FORCE_OPAQUE capabilities"
     );
     Some(Setup {

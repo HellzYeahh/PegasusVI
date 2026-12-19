@@ -368,7 +368,7 @@ fn v4() -> &'static ID3D12GraphicsCommandList4_Vtbl {
 /// A replacement method: runs `$note`, then calls the host's method with
 /// the same arguments and returns its result.
 macro_rules! hook {
-    ($name:ident($list:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty, $host:expr, $note:expr) => {
+    ($name:ident($list:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty, $host:expr, $note:expr) => {
         unsafe extern "system" fn $name($list: *mut c_void $(, $arg: $ty)*) -> $ret {
             $note;
             // SAFETY: the same call, forwarded to the method it replaced.
@@ -378,33 +378,95 @@ macro_rules! hook {
 }
 
 hook!(on_close(list) -> HRESULT, v0().Close, closed(list));
-hook!(on_reset(list, allocator: *mut c_void, initial: *mut c_void) -> HRESULT, v0().Reset, reset_state(list));
-hook!(on_draw(list, vertices: u32, instances: u32, first: u32, first_instance: u32) -> (),
-    v0().DrawInstanced, note_draw(list));
-hook!(on_draw_indexed(list, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) -> (),
-    v0().DrawIndexedInstanced, note_draw(list));
-hook!(on_mesh(list, x: u32, y: u32, z: u32) -> (), host_methods().base__.DispatchMesh, note_draw(list));
-hook!(on_dispatch(list, x: u32, y: u32, z: u32) -> (), v0().Dispatch, dispatched(list, (x, y, z)));
-hook!(on_rays(list, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), v4().DispatchRays, end(list, Ending::Rays));
 hook!(
-    on_execute(list, signature: *mut c_void, most: u32, args: *mut c_void, args_at: u64, count: *mut c_void, count_at: u64) -> (),
+    on_reset(list, allocator: *mut c_void, initial: *mut c_void) -> HRESULT,
+    v0().Reset,
+    reset_state(list)
+);
+hook!(
+    on_draw(list, vertices: u32, instances: u32, first: u32, first_instance: u32) -> (),
+    v0().DrawInstanced,
+    note_draw(list)
+);
+hook!(
+    on_draw_indexed(
+        list,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) -> (),
+    v0().DrawIndexedInstanced,
+    note_draw(list)
+);
+hook!(
+    on_mesh(list, x: u32, y: u32, z: u32) -> (),
+    host_methods().base__.DispatchMesh,
+    note_draw(list)
+);
+hook!(
+    on_dispatch(list, x: u32, y: u32, z: u32) -> (),
+    v0().Dispatch,
+    dispatched(list, (x, y, z))
+);
+hook!(
+    on_rays(list, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (),
+    v4().DispatchRays,
+    end(list, Ending::Rays)
+);
+hook!(
+    on_execute(
+        list,
+        signature: *mut c_void,
+        most: u32,
+        args: *mut c_void,
+        args_at: u64,
+        count: *mut c_void,
+        count_at: u64,
+    ) -> (),
     v0().ExecuteIndirect,
     executed(list, signature)
 );
 hook!(
-    on_copy_buffer(list, dst: *mut c_void, dst_at: u64, src: *mut c_void, src_at: u64, size: u64) -> (),
+    on_copy_buffer(
+        list,
+        dst: *mut c_void,
+        dst_at: u64,
+        src: *mut c_void,
+        src_at: u64,
+        size: u64,
+    ) -> (),
     v0().CopyBufferRegion,
     suspend(list, Suspension::BufferCopy)
 );
 hook!(
-    on_copy_texture(list, dst: *const D3D12_TEXTURE_COPY_LOCATION, dx: u32, dy: u32, dz: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, area: *const D3D12_BOX) -> (),
+    on_copy_texture(
+        list,
+        dst: *const D3D12_TEXTURE_COPY_LOCATION,
+        dx: u32,
+        dy: u32,
+        dz: u32,
+        src: *const D3D12_TEXTURE_COPY_LOCATION,
+        area: *const D3D12_BOX,
+    ) -> (),
     v0().CopyTextureRegion,
     suspend(list, Suspension::TextureCopy)
 );
-hook!(on_copy_resource(list, dst: *mut c_void, src: *mut c_void) -> (), v0().CopyResource,
-    end(list, Ending::ResourceCopy));
 hook!(
-    on_resolve(list, dst: *mut c_void, dst_sub: u32, src: *mut c_void, src_sub: u32, format: DXGI_FORMAT) -> (),
+    on_copy_resource(list, dst: *mut c_void, src: *mut c_void) -> (),
+    v0().CopyResource,
+    end(list, Ending::ResourceCopy)
+);
+hook!(
+    on_resolve(
+        list,
+        dst: *mut c_void,
+        dst_sub: u32,
+        src: *mut c_void,
+        src_sub: u32,
+        format: DXGI_FORMAT,
+    ) -> (),
     v0().ResolveSubresource,
     end(list, Ending::Resolve)
 );
@@ -414,51 +476,114 @@ hook!(
     // SAFETY: the call's own entries.
     unsafe { resource_barrier(list, n, entries) }
 );
-hook!(on_barrier(list, n: u32, groups: *const D3D12_BARRIER_GROUP) -> (), host_methods().Barrier,
-    // SAFETY: the call's own groups.
-    unsafe { barrier(list, n, groups) });
 hook!(
-    on_targets(list, n: u32, colours: *const D3D12_CPU_DESCRIPTOR_HANDLE, contiguous: BOOL, depth: *const D3D12_CPU_DESCRIPTOR_HANDLE) -> (),
+    on_barrier(list, n: u32, groups: *const D3D12_BARRIER_GROUP) -> (),
+    host_methods().Barrier,
+    // SAFETY: the call's own groups.
+    unsafe { barrier(list, n, groups) }
+);
+hook!(
+    on_targets(
+        list,
+        n: u32,
+        colours: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        contiguous: BOOL,
+        depth: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> (),
     v0().OMSetRenderTargets,
     // SAFETY: the call's own handles.
     targets_set(list, unsafe { read_targets(n, colours, contiguous, depth) })
 );
 hook!(
-    on_clear_depth(list, view: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, z: f32, s: u8, n: u32, areas: *const RECT) -> (),
+    on_clear_depth(
+        list,
+        view: D3D12_CPU_DESCRIPTOR_HANDLE,
+        flags: D3D12_CLEAR_FLAGS,
+        z: f32,
+        s: u8,
+        n: u32,
+        areas: *const RECT,
+    ) -> (),
     v0().ClearDepthStencilView,
     note_clear(list, view.ptr)
 );
 hook!(
-    on_clear_colour(list, view: D3D12_CPU_DESCRIPTOR_HANDLE, rgba: *const f32, n: u32, areas: *const RECT) -> (),
+    on_clear_colour(
+        list,
+        view: D3D12_CPU_DESCRIPTOR_HANDLE,
+        rgba: *const f32,
+        n: u32,
+        areas: *const RECT,
+    ) -> (),
     v0().ClearRenderTargetView,
     note_clear(list, view.ptr)
 );
 hook!(
-    on_clear_uint(list, gpu: D3D12_GPU_DESCRIPTOR_HANDLE, cpu: D3D12_CPU_DESCRIPTOR_HANDLE, target: *mut c_void, value: *const u32, n: u32, areas: *const RECT) -> (),
+    on_clear_uint(
+        list,
+        gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+        cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+        target: *mut c_void,
+        value: *const u32,
+        n: u32,
+        areas: *const RECT,
+    ) -> (),
     v0().ClearUnorderedAccessViewUint,
     end(list, Ending::UavClear)
 );
 hook!(
-    on_clear_float(list, gpu: D3D12_GPU_DESCRIPTOR_HANDLE, cpu: D3D12_CPU_DESCRIPTOR_HANDLE, target: *mut c_void, value: *const f32, n: u32, areas: *const RECT) -> (),
+    on_clear_float(
+        list,
+        gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+        cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+        target: *mut c_void,
+        value: *const f32,
+        n: u32,
+        areas: *const RECT,
+    ) -> (),
     v0().ClearUnorderedAccessViewFloat,
     end(list, Ending::UavClear)
 );
-hook!(on_begin_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, slot: u32) -> (), v0().BeginQuery,
-    suspend(list, Suspension::QueryBeginEnd));
-hook!(on_end_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, slot: u32) -> (), v0().EndQuery,
-    suspend(list, Suspension::QueryBeginEnd));
 hook!(
-    on_resolve_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, start: u32, n: u32, dst: *mut c_void, dst_at: u64) -> (),
+    on_begin_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, slot: u32) -> (),
+    v0().BeginQuery,
+    suspend(list, Suspension::QueryBeginEnd)
+);
+hook!(
+    on_end_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, slot: u32) -> (),
+    v0().EndQuery,
+    suspend(list, Suspension::QueryBeginEnd)
+);
+hook!(
+    on_resolve_query(
+        list,
+        pool: *mut c_void,
+        kind: D3D12_QUERY_TYPE,
+        start: u32,
+        n: u32,
+        dst: *mut c_void,
+        dst_at: u64,
+    ) -> (),
     v0().ResolveQueryData,
     suspend(list, Suspension::QueryResolve)
 );
 hook!(
-    on_write_immediate(list, n: u32, params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE) -> (),
+    on_write_immediate(
+        list,
+        n: u32,
+        params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+        modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+    ) -> (),
     v2().WriteBufferImmediate,
     suspend(list, Suspension::ImmediateWrite)
 );
 hook!(
-    on_build(list, desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, n: u32, sizes: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) -> (),
+    on_build(
+        list,
+        desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+        n: u32,
+        sizes: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    ) -> (),
     v4().BuildRaytracingAccelerationStructure,
     suspend(list, Suspension::StructureBuild)
 );

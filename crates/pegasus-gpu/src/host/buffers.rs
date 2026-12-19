@@ -189,6 +189,13 @@ impl Host {
     ) -> Option<Mapped> {
         static UPLOAD_HEAPS: OnceLock<bool> = OnceLock::new();
         let upload_heaps = *UPLOAD_HEAPS.get_or_init(|| {
+            if pegasus_core::sim::no_rebar() {
+                tracing::info!(
+                    target: "anvilsim",
+                    "AnvilSim: forcing host mapped_card_buffer GPUUploadHeapSupported=false (ReBAR disabled)"
+                );
+                return false;
+            }
             let mut sixteen = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             ask_feature(&self.device, D3D12_FEATURE_D3D12_OPTIONS16, &mut sixteen)
                 && sixteen.GPUUploadHeapSupported.as_bool()

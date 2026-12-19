@@ -81,7 +81,10 @@ impl HostList {
             return;
         }
         // SAFETY: the list is open and the heap is the list's.
-        unsafe { self.d3d_list().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        unsafe {
+            self.d3d_list()
+                .EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at)
+        };
     }
 
     /// Diagnostics: tells the capture what the next command does and, with
@@ -275,12 +278,26 @@ impl HostList {
     }
 
     /// Shadow-captures a `barriers::title_groups` batch for potential submit-time folding.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn capture_coalesce_barriers(
         &self,
         globals: &[crate::barriers::GlobalBarrier],
         textures: &[crate::barriers::TextureBarrier],
     ) {
         self.coalesce.capture_barriers(globals, textures);
+    }
+
+    /// Shadow-captures a `barriers::title_groups` batch including owned scoped
+    /// `D3D12_BUFFER_BARRIER`s for submit-time Coalesce 1.0 folding.
+    pub(crate) fn capture_coalesce_barriers_all(
+        &self,
+        globals: &[crate::barriers::GlobalBarrier],
+        buffer_hosts: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+        buffers: &[crate::barriers::BufferBarrier],
+        textures: &[crate::barriers::TextureBarrier],
+    ) {
+        self.coalesce
+            .capture_barriers_all(globals, buffer_hosts, buffers, textures);
     }
 
     /// Marks this list as consuming host RT structures, positions pool, or
@@ -435,7 +452,7 @@ impl HostList {
     pub(crate) fn untouched(&self) -> bool {
         // The deferred work is let go before the named textures are looked at.
         let nothing_deferred = holds_nothing(&self.deferred());
-        nothing_deferred && self.names_no_texture()
+        nothing_deferred && self.names_no_texture() && locked(&self.barrier_buffers).is_empty()
     }
 
     /// Whether the submission may leave the list out: besides holding no

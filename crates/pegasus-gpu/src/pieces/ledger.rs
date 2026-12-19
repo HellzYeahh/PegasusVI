@@ -113,9 +113,8 @@ pub(super) struct Ledger {
     pub(super) by_owner: crate::host::FastMap<usize, u64>,
     /// Space given back, with the submission count started at that moment.
     pub(super) waiting: VecDeque<(u64, Waiting)>,
-    /// Copies queued for the next submission, and the upload bytes queued
-    /// or being written.
-    pub(super) queued: Vec<crate::host::UploadCopy>,
+    /// Copies queued for the next submission, and upload bytes queued or being written.
+    pub(super) queued: super::Uploads,
     pub(super) queued_bytes: u64,
     pub(super) staging: Option<super::upload_memory::Shared>,
     pub(super) makings: u64,

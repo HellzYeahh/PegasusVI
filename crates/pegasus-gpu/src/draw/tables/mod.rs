@@ -49,8 +49,14 @@ use readable::readable;
 
 #[cfg(test)]
 pub(super) use constants::entries_in;
+pub(crate) use constants::{IRON_BIND_IDENTITY, report_space2_raw_srv_line};
+pub(in crate::draw) use constants::{
+    PromotedCbvFetch, note_raw_srv_cache_hit, note_raw_srv_fallback, note_raw_srv_zero_null,
+    promoted_cbv_source, promoted_raw_cbv_srv_source, promoted_zero_cbv_va,
+};
 #[cfg(test)]
 pub(super) use readable::lasts_of;
+pub(in crate::draw) use readable::readable as make_readable;
 
 /// Bits of an entry in [`TableList::entries`] above the slot index and the
 /// layout class `crate::tablefill` writes into the low 18 bits.
@@ -635,6 +641,8 @@ impl State {
         }
         self.alive.clear();
         self.root_uav_slots.clear();
+        self.promoted_tables.clear();
+        self.promoted_slots_used = 0;
         self.tables.give_back();
         self.tables_gone = true;
     }

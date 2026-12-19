@@ -167,6 +167,7 @@ mod present_back;
 use present_back::closing_steps;
 mod presenting;
 use presenting::Presenter;
+pub(crate) use presenting::report_present_breakdown;
 mod swap_chain_settings;
 use swap_chain_settings::{
     BUFFERS, MAX_SWAPCHAIN_LATENCY, OVERSIZED_SWAPCHAIN, PRESENT_SIZE, SHOWN_IN, TEARING,
@@ -253,6 +254,7 @@ use card_wait::{flights_of, say_flights, wait_card};
 mod list_card_side;
 mod list_deferred;
 mod list_holds;
+pub(crate) use list_holds::AutoAsyncFootprint;
 mod list_life;
 mod list_notes;
 mod list_scratch;

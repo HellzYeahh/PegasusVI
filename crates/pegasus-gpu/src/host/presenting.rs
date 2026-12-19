@@ -9,7 +9,23 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObjectEx};
 
 use super::*;
+use crate::dlssfg::xess;
 use crate::{cardzones, dlssfg};
+
+/// Only a pre-Present failure may consume the single native fallback.
+/// An outstanding owner forbids any replacement on the same window.
+fn with_native_retry(
+    mut attempt: impl FnMut(&mut bool) -> Option<bool>,
+    blocked: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let mut retry = false;
+    let first = attempt(&mut retry);
+    if first.is_none() && retry && !blocked() {
+        retry = false;
+        return attempt(&mut retry);
+    }
+    first
+}
 
 /// A title texture's host copy.
 type HostTexture = crate::resource::HostTexture;
@@ -95,7 +111,10 @@ fn max_frames_in_flight() -> usize {
 
 /// The swap chain and what presenting into it needs.
 pub(super) struct Presenter {
+    // Field order matters. Release the last proxy reference before destroying
+    // XeSS-FG, which in turn must be destroyed before XeLL and the DLLs.
     swap_chain: IDXGISwapChain3,
+    xess: Option<xess::Session>,
     /// Waitable frame-latency handle returned by `GetFrameLatencyWaitableObject`, when the swap
     /// chain was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
     latency_waitable: Option<HANDLE>,
@@ -134,9 +153,6 @@ impl Drop for Presenter {
 /// What [`SHOWN_IN`] holds while no swap chain shows in a window.
 const NO_WINDOW: usize = 0;
 
-/// A plane laid over the first: its texture, the format it is read in, its width and height.
-type LaidPlane<'a> = (&'a HostTexture, DXGI_FORMAT, u32, u32);
-
 /// Whether an on/off environment switch's text means on.
 fn switch_on(text: &str) -> bool {
     let word = text.trim().to_ascii_lowercase();
@@ -170,22 +186,34 @@ fn exceeds_monitor(width: u32, height: u32, screen: RECT) -> bool {
     width > screen_width || height > screen_height
 }
 
-/// The picture's size: the largest width and height among the first plane (`first`) and the
-/// planes laid over it (`laid`).
-fn picture_size(first: (u32, u32), laid: impl Iterator<Item = (u32, u32)>) -> (u32, u32) {
+/// Keep one ordered plane list for FG and the native path. Only the largest dimensions
+/// are needed after this walk, even when they come from different planes.
+fn picture_planes<T>(
+    first: (u32, u32),
+    over: impl Iterator<Item = (T, (u32, u32))>,
+) -> ((u32, u32), Vec<T>) {
     let mut size = first;
-    for (width, height) in laid {
+    let mut laid = Vec::new();
+    for (plane, (width, height)) in over {
         size.0 = size.0.max(width);
         size.1 = size.1.max(height);
+        laid.push(plane);
     }
-    size
+    (size, laid)
 }
 
 /// For presents sent ahead: how many of the lists' last submissions are still in the air
 /// (after `finished`), and the first list free to use again, if any.
-fn ahead_free(last_sent: impl Iterator<Item = u64> + Clone, finished: u64) -> (u64, Option<usize>) {
-    let in_air = last_sent.clone().filter(|&sent| sent > finished).count() as u64;
-    let free = last_sent.into_iter().position(|sent| sent <= finished);
+fn ahead_free(last_sent: impl Iterator<Item = u64>, finished: u64) -> (u64, Option<usize>) {
+    let mut in_air = 0;
+    let mut free = None;
+    for (index, sent) in last_sent.enumerate() {
+        if sent > finished {
+            in_air += 1;
+        } else if free.is_none() {
+            free = Some(index);
+        }
+    }
     (in_air, free)
 }
 
@@ -202,18 +230,17 @@ fn hitch_lines_on() -> bool {
 
 /// The planes laid over the first, each with the format the window reads it in; a plane in a
 /// format no swap chain shows is left out (said once).
-fn presentable_planes(over: &[std::sync::Arc<HostTexture>]) -> Vec<LaidPlane<'_>> {
+fn presentable_planes(
+    over: &[std::sync::Arc<HostTexture>],
+) -> impl Iterator<Item = (dlssfg::Over<'_>, (u32, u32))> {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut laid = Vec::new();
-    for held_plane in over {
+    over.iter().filter_map(|held_plane| {
         // SAFETY: the plane's texture is alive.
         let plane_desc = unsafe { held_plane.texture.GetDesc() };
         match swap_format(plane_desc.Format) {
-            Some(read_as) => laid.push((
-                &**held_plane,
-                read_as,
-                plane_desc.Width as u32,
-                plane_desc.Height,
+            Some(read_as) => Some((
+                (held_plane.as_ref(), read_as),
+                (plane_desc.Width as u32, plane_desc.Height),
             )),
             None => {
                 if !SAID.swap(true, Ordering::Relaxed) {
@@ -222,10 +249,32 @@ fn presentable_planes(over: &[std::sync::Arc<HostTexture>]) -> Vec<LaidPlane<'_>
                         "present: a plane in this format is left out (said once)"
                     );
                 }
+                None
             }
         }
+    })
+}
+
+/// Per-window present breakdown counters in microseconds (recorded only when `PEGASUS_CARD_TIMES=1`):
+/// `[0] = pegasus_submit::drain, [1] = fence/waitable pace, [2] = execute_own/execute, [3] = DXGI Present`.
+static PRESENT_BREAKDOWN_US: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn report_present_breakdown(denom: f64) {
+    if denom <= 0.0 {
+        return;
     }
-    laid
+    let drain = PRESENT_BREAKDOWN_US[0].swap(0, Ordering::Relaxed) as f64 / (denom * 1000.0);
+    let pace = PRESENT_BREAKDOWN_US[1].swap(0, Ordering::Relaxed) as f64 / (denom * 1000.0);
+    let submit = PRESENT_BREAKDOWN_US[2].swap(0, Ordering::Relaxed) as f64 / (denom * 1000.0);
+    let dxgi = PRESENT_BREAKDOWN_US[3].swap(0, Ordering::Relaxed) as f64 / (denom * 1000.0);
+    if drain == 0.0 && pace == 0.0 && submit == 0.0 && dxgi == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "present breakdown (PEGASUS_CARD_TIMES), per frame over {denom:.0} frames: \
+         drain={drain:.3} ms, pace={pace:.3} ms, submit={submit:.3} ms, dxgi={dxgi:.3} ms"
+    );
 }
 
 /// Where a present's time went, for the hitch line (`PEGASUS_HITCH_LOG`), in microseconds.
@@ -308,6 +357,21 @@ impl Host {
         over: &[std::sync::Arc<HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        // Retry only errors detected before DXGI Present. Each attempt owns
+        // its own locals, so no back-buffer reference crosses retirement.
+        with_native_retry(
+            |retry| self.present_once(shown, over, frame, retry),
+            xess::retirement_blocked,
+        )
+    }
+
+    fn present_once(
+        &self,
+        shown: &HostTexture,
+        over: &[std::sync::Arc<HostTexture>],
+        frame: u64,
+        retry: &mut bool,
+    ) -> Option<bool> {
         let _zone = pegasus_tracy::zone!("present: the copy and Present");
         let source = &shown.texture;
         // SAFETY: the texture is alive.
@@ -319,37 +383,76 @@ impl Host {
             );
             return None;
         };
-        let laid = presentable_planes(over);
         let first_size = (source_desc.Width as u32, source_desc.Height);
-        let (width, height) = picture_size(first_size, laid.iter().map(|&(_, _, w, h)| (w, h)));
+        static SAID_PLANES: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let log_sizes = !over.is_empty() && !SAID_PLANES.load(Ordering::Relaxed);
+        let mut laid_sizes = Vec::new();
+        let planes = presentable_planes(over).inspect(|&(_, size)| {
+            if log_sizes {
+                laid_sizes.push(size);
+            }
+        });
+        let ((width, height), laid) = picture_planes(first_size, planes);
         // The first plane is copied when it has the picture's size and no exposure adjustment
         // or aspect correction applies; otherwise `planes` draws it.
+        let viewport = crate::planes::aspect_viewport([width, height]);
         let copied_whole = first_size == (width, height)
             && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
-        if !laid.is_empty() {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                let picture_size_now = (width, height);
-                let laid_sizes: Vec<(u32, u32)> = laid.iter().map(|&(_, _, w, h)| (w, h)).collect();
-                tracing::debug!(
-                    first = ?first_size,
-                    over = ?laid_sizes,
-                    picture = ?picture_size_now,
-                    frame,
-                    "present: the title presents several planes; the later ones are blended \
-                     over the first"
-                );
-            }
+            && crate::planes::world_copy_ok()
+            && viewport.is_none();
+        if !laid_sizes.is_empty() && !SAID_PLANES.swap(true, Ordering::Relaxed) {
+            let picture_size_now = (width, height);
+            tracing::debug!(
+                first = ?first_size,
+                over = ?laid_sizes,
+                picture = ?picture_size_now,
+                frame,
+                "present: the title presents several planes; the later ones are blended \
+                 over the first"
+            );
         }
 
         let mut held = self
             .presenter
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.drop_swap_chain_of_dead_window(&mut held, frame);
+        self.drop_swap_chain_of_dead_window(&mut held, frame)?;
+        let previous = held.as_ref().and_then(|p| p.xess.as_ref().map(|s| s.key));
+        if held.is_none() && xess::retirement_blocked() {
+            return None;
+        }
+        // Peek upscaler guides non-destructively before `xess::Frame::prepare` or `dlssfg::present`
+        // consumes `READY_INPUTS`; zero overhead when DLSS Neural Rendering is OFF.
+        let nr_guides = crate::dlssnr::is_requested()
+            .then(crate::dlssfg::peek_ready_inputs)
+            .flatten();
+        let mut plan = xess::Frame::prepare(previous, [width, height], format);
+        // Start XeLL on native DXGI. Keep the context alive through the
+        // matched submission that initializes the proxy, including hot entry.
+        let new_latency = previous.is_none()
+            && (plan.key.is_some() || xess::latency::active())
+            && xess::warm_key() != plan.key;
+        if new_latency {
+            let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(reason) = self
+                .xess_idle()
+                .and_then(|()| xess::change_warm(self, plan.key))
+            {
+                xess::fail(reason);
+                plan.key = None;
+            }
+        }
+        plan.choose_chain(previous, new_latency);
+        let mut reuse = None;
+        if previous != plan.key && held.is_some() {
+            // Never hand the existing chain to an SDK that consumes the
+            // application's reference. Retire it before the new owner starts.
+            reuse = held.as_ref().map(|p| p.window);
+            self.retire_presenter(&mut held)?;
+        }
         if held.is_none() {
-            match self.presenter(width, height, format) {
+            match self.presenter(width, height, format, reuse, plan.key) {
                 Ok(made) => {
                     PRESENT_SIZE[0].store(width, Ordering::Relaxed);
                     PRESENT_SIZE[1].store(height, Ordering::Relaxed);
@@ -374,14 +477,16 @@ impl Host {
         let capture_now = crate::capture::wanted(frame);
         let saved_now = capture_now || diag_now;
         let read_now = saved_now || crate::capture::listed(frame);
-        let generation_planes: Vec<crate::dlssfg::Over> = laid
-            .iter()
-            .map(|&(texture, read_as, _, _)| (texture, read_as))
-            .collect();
+        let track_breakdown = cardzones::times();
+        let drain_t0 = track_breakdown.then(Instant::now);
         crate::pegasus_submit::drain();
+        if let Some(t0) = drain_t0 {
+            PRESENT_BREAKDOWN_US[0].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         let max_in_flight = max_frames_in_flight();
         let native_render_fence = self.signalled[crate::queues::MAIN].load(Ordering::Acquire);
-        if dlssfg::extra_frames() > 0 && sending_ahead() && !read_now {
+        let send_ahead = !read_now && sending_ahead();
+        if presenter.xess.is_none() && dlssfg::extra_frames() > 0 && send_ahead {
             // Pace native frame arrival into FG against the previous native frame's GPU completion
             // so CPU bursts never flush/drop generated frames or skew FG's interval smoothing.
             // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
@@ -393,15 +498,31 @@ impl Host {
                 self.wait_for_main_fence(wait_fence, presenter.present_fence_event);
             }
         }
+        // Always consume the one-plane HUD-less snapshot once per Present so stale copies never
+        // leak across frames; both DLSSNR and DLSS-G/FSR-FG share this frame's snapshot cleanly.
+        let hudless_tex = crate::hudless::presented(&shown.texture);
+        let nr_world = crate::dlssnr::evaluate_world(
+            self,
+            shown,
+            &laid,
+            hudless_tex.as_ref(),
+            nr_guides.as_ref(),
+            first_size,
+            format,
+            frame,
+        );
         let generated = crate::dlssfg::present(
             self,
             &presenter.swap_chain,
             shown,
-            &generation_planes,
+            &laid,
             [first_size.0, first_size.1],
             [width, height],
             format,
             read_now,
+            plan.target,
+            nr_world.as_ref().map(|nr| &nr.world_tex),
+            hudless_tex,
         );
         if generated {
             presenter.present_fences.clear();
@@ -413,6 +534,9 @@ impl Host {
             presenter.meter.frame(presenter.window);
             return Some(false);
         }
+        if nr_guides.is_some() {
+            crate::dlssfg::discard_ready_inputs();
+        }
         presenter.fg_render_fences.clear();
 
         let hitch_lines = hitch_lines_on();
@@ -422,8 +546,8 @@ impl Host {
         let micros_since = |start: Option<Instant>| start.map(|at| at.elapsed().as_micros() as u64);
         // SAFETY: our swap chain and lists, and live textures.
         unsafe {
-            if sending_ahead() && !read_now {
-                let pace_started = timed(hitch_lines);
+            if send_ahead && presenter.xess.is_none() && !xess::latency::active() {
+                let pace_started = timed(hitch_lines || track_breakdown);
                 let completed = self.fences[crate::queues::MAIN].GetCompletedValue();
                 if let Some(wait_fence) = presenter
                     .present_fences
@@ -444,18 +568,29 @@ impl Host {
                     WaitForSingleObjectEx(waitable, WAITABLE_OBJECT_TIMEOUT_MS, false);
                 }
                 if let Some(micros) = micros_since(pace_started) {
-                    times.pace = micros;
+                    if hitch_lines {
+                        times.pace = micros;
+                    }
+                    if track_breakdown {
+                        PRESENT_BREAKDOWN_US[1].fetch_add(micros, Ordering::Relaxed);
+                    }
                 }
             }
             let back_index = presenter.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back_buffer) = presenter.swap_chain.GetBuffer::<ID3D12Resource>(back_index)
-            else {
-                return None;
+            let back_buffer = match presenter.swap_chain.GetBuffer::<ID3D12Resource>(back_index) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    if presenter.xess.is_some() {
+                        xess::fail(format!("XeSS-FG GetBuffer({back_index}): {error}"));
+                        *retry = true;
+                    }
+                    return None;
+                }
             };
             // Sent ahead ([`sending_ahead`]) unless the frame is read back right away (saved or listed):
             // then a list of its own, one whose last submission has finished or a new one.
             let mut in_air = 0;
-            let ahead_index = if sending_ahead() && !read_now {
+            let ahead_index = if send_ahead {
                 let finished = FINISHED.load(Ordering::Acquire);
                 let last_sent = presenter.ahead.iter().map(|(_, sent)| *sent);
                 let (air, free) = ahead_free(last_sent, finished);
@@ -475,22 +610,40 @@ impl Host {
             };
             copy.reset();
             let list = &copy.list;
-            // The copy's card time under its own name; it goes with the submission made of it
-            // below (`crate::cardzones::layer`).
-            cardzones::layer(list, false, "layer: the present's copy");
+            // F10 forces synchronous execute. Use adjacent marks on that list, resolved once
+            // by copy.close() and landed by submit. A sent-ahead copy only lands layer records.
+            let mark = |label: &'static str| {
+                if diag_now {
+                    cardzones::own_on(list, &copy.card_zones, label);
+                }
+            };
+            if diag_now {
+                debug_assert!(ahead_index.is_none());
+                mark("layer: present prepare");
+            } else {
+                cardzones::layer(list, false, "layer: the present's copy");
+            }
+            let world_source: &ID3D12Resource =
+                nr_world.as_ref().map_or(source, |nr| &nr.world_tex);
             let first_access = if copied_whole {
                 crate::barriers::ACCESS_COPY_SOURCE
             } else {
                 crate::barriers::ACCESS_SHADER_RESOURCE
             };
-            let (mut into_reads, mut out_of_reads) = crate::barriers::bracket(shown, first_access);
+            let (mut into_reads, mut out_of_reads) = if nr_world.is_none() {
+                crate::barriers::bracket(shown, first_access)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             for &(texture, ..) in &laid {
                 let (into, out_of) =
                     crate::barriers::bracket(texture, crate::barriers::ACCESS_SHADER_RESOURCE);
                 into_reads.extend(into);
                 out_of_reads.extend(out_of);
             }
-            crate::barriers::record_textures(list, &into_reads);
+            if !into_reads.is_empty() {
+                crate::barriers::record_textures(list, &into_reads);
+            }
 
             // The picture: the first plane, then the others over it. When planes are drawn, a
             // saved frame is read from the picture.
@@ -502,25 +655,28 @@ impl Host {
             };
             if copied_whole {
                 move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back_buffer, source);
+                mark("layer: present CopyResource");
+                list.CopyResource(&back_buffer, world_source);
             }
             if planes_drawn {
+                mark("layer: present planes");
                 move_back(&mut back_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let target_size = [width, height];
                 if !copied_whole {
-                    crate::planes::record(
+                    crate::planes::record_with_viewport(
                         self,
                         list,
                         &back_buffer,
                         target_size,
                         format,
-                        source,
+                        world_source,
                         format,
                         false,
+                        viewport,
                     );
                 }
-                for &(texture, read_as, ..) in &laid {
-                    crate::planes::record(
+                for &(texture, read_as) in &laid {
+                    crate::planes::record_with_viewport(
                         self,
                         list,
                         &back_buffer,
@@ -529,11 +685,15 @@ impl Host {
                         &texture.texture,
                         read_as,
                         true,
+                        viewport,
                     );
                 }
             }
             crate::overlay::note_output_size(width, height);
             let panel_shown = crate::overlay::menu_visible();
+            if panel_shown {
+                mark("layer: present overlay");
+            }
             if let Some((from, to)) = closing_steps(back_state, panel_shown).for_panel {
                 debug_assert_eq!(from, back_state);
                 move_back(&mut back_state, to);
@@ -547,25 +707,38 @@ impl Host {
             if let Some(micros) = micros_since(panel_started) {
                 times.panel = micros;
             }
+            let read_backbuffer = planes_drawn || panel.is_some();
             let saved_copy = saved_now
-                .then(|| match planes_drawn || panel.is_some() {
+                .then(|| match read_backbuffer {
                     true => {
+                        mark("layer: present capture back buffer");
                         move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back_buffer)
                     }
-                    false => crate::capture::read_back(&self.device, list, source),
+                    false => {
+                        mark("layer: present capture source");
+                        crate::capture::read_back(&self.device, list, world_source)
+                    }
                 })
                 .flatten();
             #[cfg(feature = "diagnostics")]
+            mark("layer: present diagnostic probes");
+            #[cfg(feature = "diagnostics")]
             let probe = match ahead_index {
                 Some(_) => None,
-                None => crate::capture::probe(&self.device, list, source),
+                None => crate::capture::probe(&self.device, list, world_source),
             };
             // Diagnostics: the pass recorder's flash detector reads rows of the frame.
             #[cfg(feature = "diagnostics")]
-            let flash_rows = crate::passrec::rows(list, source, frame);
-            crate::barriers::record_textures(list, &out_of_reads);
+            let flash_rows = crate::passrec::rows(list, world_source, frame);
+            if diag_now && !out_of_reads.is_empty() {
+                mark("layer: present restore sources");
+            }
+            if !out_of_reads.is_empty() {
+                crate::barriers::record_textures(list, &out_of_reads);
+            }
             let diag_kept = if diag_now {
+                mark("layer: present diagnostic targets");
                 crate::diag_snapshot::record_present_targets(frame, &self.device, list)
             } else {
                 Vec::new()
@@ -573,18 +746,25 @@ impl Host {
             // Readback allocation can fail after moving the back buffer to
             // COPY_SOURCE. Close from the recorded state even on that path.
             if let Some((from, to)) = closing_steps(back_state, false).for_present {
+                mark("layer: present transition to PRESENT");
                 list.ResourceBarrier(&[transition(&back_buffer, from, to)]);
             }
-            cardzones::layer_close(list);
+            if !diag_now {
+                cardzones::layer_close(list);
+            }
             copy.close();
 
-            let submit_started = timed(hitch_lines);
+            let submit_started = timed(hitch_lines || track_breakdown);
             let (sent_as, present_fence) = match ahead_index {
                 Some(index) => {
-                    let read_textures = std::iter::once(std::ptr::from_ref(shown) as usize).chain(
-                        laid.iter()
-                            .map(|&(texture, ..)| std::ptr::from_ref(texture) as usize),
-                    );
+                    let read_textures = nr_world
+                        .is_none()
+                        .then_some(std::ptr::from_ref(shown) as usize)
+                        .into_iter()
+                        .chain(
+                            laid.iter()
+                                .map(|&(texture, ..)| std::ptr::from_ref(texture) as usize),
+                        );
                     let (submission, fence) = self.execute_own(copy, read_textures);
                     presenter.ahead[index].1 = submission;
                     (submission, fence)
@@ -596,7 +776,12 @@ impl Host {
                 }
             };
             if let Some(micros) = micros_since(submit_started) {
-                times.submit = micros;
+                if hitch_lines {
+                    times.submit = micros;
+                }
+                if track_breakdown {
+                    PRESENT_BREAKDOWN_US[2].fetch_add(micros, Ordering::Relaxed);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(flash_rows, sent_as);
@@ -604,7 +789,31 @@ impl Host {
                 // Kept until the list that copies from it has run.
                 retire(panel_resource);
             }
+            if let Some(nr) = nr_world {
+                // Kept until the list that copies or composites from it has run.
+                retire(nr.world_tex);
+            }
             if diag_now {
+                if let Some((buffer, placed)) = &saved_copy {
+                    let fp = placed.Footprint;
+                    tracing::info!(
+                        frame,
+                        first_w = first_size.0,
+                        first_h = first_size.1,
+                        output_w = width,
+                        output_h = height,
+                        over_planes = laid.len(),
+                        aspect_fit = viewport.is_some(),
+                        copied_whole,
+                        read_backbuffer,
+                        read_w = fp.Width,
+                        read_h = fp.Height,
+                        format = fp.Format.0,
+                        pitch_bytes = fp.RowPitch,
+                        buffer_bytes = buffer.GetDesc().Width,
+                        "diag_snapshot: display readback"
+                    );
+                }
                 crate::diag_snapshot::finalize_present(
                     frame,
                     saved_copy.as_ref().map(|(b, fp)| (b, fp)),
@@ -617,12 +826,51 @@ impl Host {
             {
                 let _zone = pegasus_tracy::zone!("present: swap chain Present");
                 let called_at = Instant::now();
-                note_present_result(presenter.swap_chain.Present(0, present_flags()));
+                let chain = &presenter.swap_chain;
+                let present = || chain.Present(0, present_flags());
+                let hr = if let Some(proxy) = presenter.xess.as_mut() {
+                    // The snapshot is private and absent from the guest texture
+                    // hazard ledger. Order a compute producer explicitly after
+                    // queued packets and split lists have reached their queues.
+                    crate::pegasus_submit::drain();
+                    if plan.compute_input() {
+                        let compute =
+                            self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+                        self.order(crate::queues::MAIN, compute, crate::queues::WHY_SHARED);
+                    }
+                    // The F2 HUD is part of the composed image. Only bypass for
+                    // interactive menus, readbacks or unmatched scene geometry.
+                    let bypass = if read_now {
+                        Some(xess::Bypass::Readback)
+                    } else if panel_shown && crate::overlay::live_menu_rect().is_some() {
+                        Some(xess::Bypass::Menu)
+                    } else if first_size != (width, height) || viewport.is_some() {
+                        Some(xess::Bypass::Geometry)
+                    } else {
+                        None
+                    };
+                    let Some(hr) =
+                        proxy.present(&self.queues[crate::queues::MAIN], plan, bypass, present)
+                    else {
+                        *retry = true;
+                        return None;
+                    };
+                    hr
+                } else if xess::latency::active() {
+                    xess::latency::native_present(plan.id, present)
+                } else {
+                    present()
+                };
+                note_present_result(hr);
                 let in_dxgi = called_at.elapsed();
+                let dxgi_us = in_dxgi.as_micros() as u64;
                 if hitch_lines {
-                    times.dxgi = in_dxgi.as_micros() as u64;
+                    times.dxgi = dxgi_us;
                 }
-                if sent_as != 0 {
+                if track_breakdown {
+                    PRESENT_BREAKDOWN_US[3].fetch_add(dxgi_us, Ordering::Relaxed);
+                }
+                if sent_as != 0 && presenter.xess.is_none() {
                     let completed = self.fences[crate::queues::MAIN].GetCompletedValue();
                     presenter
                         .present_fences
@@ -648,16 +896,110 @@ impl Host {
         }
     }
 
+    /// Probe and roll back the temporary XeLL context under the same GPU
+    /// exclusion as live initialization, including a first request from F1.
+    pub(crate) fn probe_xess_fg(&self) -> Result<u32, String> {
+        let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        self.xess_idle()?;
+        xess::probe_idle(self)
+    }
+
+    /// The proxy submits work *after* the normal present-copy fence. At
+    /// ownership changes cover MAIN, async compute and uploads independently.
+    /// Never advance the host's shared publication counters with private work.
+    fn xess_idle(&self) -> Result<(), String> {
+        crate::pegasus_submit::drain();
+        // ASYNC_RT has a separate queue. Join its pending fence to MAIN
+        // before placing the bounded private tail fence below.
+        crate::pegasus_async::direct_wait_pending(
+            &self.queues[crate::queues::MAIN],
+            crate::queues::MAIN,
+        );
+        let deadline = Instant::now() + Duration::from_millis(u64::from(PRESENT_FENCE_WAIT_MS));
+        for queue in self.queues.iter().chain(std::iter::once(&self.copy_queue)) {
+            use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+            // SAFETY: private, monotonic one-shot fence on a live host queue.
+            unsafe {
+                let fence = self
+                    .device
+                    .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                    .map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                loop {
+                    match fence.GetCompletedValue() {
+                        1 => break,
+                        u64::MAX => return Err("XeSS-FG device removed".into()),
+                        _ if Instant::now() >= deadline => {
+                            return Err("XeSS-FG queue drain timed out".into());
+                        }
+                        _ => std::thread::sleep(Duration::from_micros(200)),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_presenter(&self, held: &mut Option<Presenter>) -> Option<()> {
+        settle_now(WHY_SYNC);
+        dlssfg::release_before_resize();
+        crate::dlssnr::release_before_resize();
+        let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(reason) = self.xess_idle() {
+            xess::fail(reason);
+            return None; // leave every reference pinned until a successful drain
+        }
+        let proxy = if let Some(session) = held.as_mut().and_then(|p| p.xess.as_mut()) {
+            if !session.ready_to_retire() {
+                xess::fail("XeLL callbacks still active, deferring proxy retirement".into());
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+        *held = None;
+        if proxy {
+            xess::release();
+            if xess::retirement_blocked() {
+                SHOWN_IN.store(NO_WINDOW, Ordering::Release);
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    pub(crate) fn shutdown_xess_fg(&self) {
+        xess::shutdown();
+        let mut held = self.presenter.lock().unwrap_or_else(|p| p.into_inner());
+        if held.as_ref().is_some_and(|p| p.xess.is_some()) {
+            let _ = self.retire_presenter(&mut held);
+        }
+        if xess::warm_key().is_some() {
+            let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(reason) = self
+                .xess_idle()
+                .and_then(|()| xess::change_warm(self, None))
+            {
+                xess::fail(reason);
+            }
+        }
+    }
+
     /// Forgets the swap chain when its window was destroyed. The window it was made for can go
     /// after it (#1325: the title's first window went at frame 3 and another took its place);
     /// presents to a dead window show nothing and the visible one stayed white, so the next
     /// present makes a swap chain for the current window.
-    fn drop_swap_chain_of_dead_window(&self, held: &mut Option<Presenter>, frame: u64) {
+    fn drop_swap_chain_of_dead_window(
+        &self,
+        held: &mut Option<Presenter>,
+        frame: u64,
+    ) -> Option<()> {
         let Some(old) = held.as_ref() else {
-            return;
+            return Some(());
         };
         if window_alive(old.window) {
-            return;
+            return Some(());
         }
         tracing::warn!(
             hwnd = format_args!("{:p}", old.window.0),
@@ -665,12 +1007,18 @@ impl Host {
             "swap chain: its window is gone; making it again for the title's current window"
         );
         // As before a resize: nothing of ours may still hold a back buffer.
-        settle_now(WHY_SYNC);
-        dlssfg::release_before_resize();
+        if old.xess.is_some() {
+            self.retire_presenter(held)?;
+        } else {
+            settle_now(WHY_SYNC);
+            dlssfg::release_before_resize();
+            crate::dlssnr::release_before_resize();
+        }
         // Until a swap chain is made for another window, the helpers that look for the shown
         // window find none.
         SHOWN_IN.store(NO_WINDOW, Ordering::Release);
         *held = None;
+        Some(())
     }
 
     /// Makes the swap chain's buffers again at another size or format; `false` when that failed.
@@ -685,6 +1033,14 @@ impl Host {
         // Presents sent ahead hold back buffers until they have run.
         settle_now(WHY_SYNC);
         dlssfg::release_before_resize();
+        crate::dlssnr::release_before_resize();
+        if let Some(proxy) = presenter.xess.as_mut() {
+            let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(reason) = self.xess_idle().and_then(|()| proxy.reset()) {
+                xess::fail(reason);
+                return false;
+            }
+        }
         presenter.present_fences.clear();
         presenter.fg_render_fences.clear();
         let chain = &presenter.swap_chain;
@@ -692,6 +1048,9 @@ impl Host {
         // SAFETY: no back buffer is held; every submission has been waited for.
         let remade = unsafe { chain.ResizeBuffers(BUFFERS, width, height, format, flags) };
         if let Err(error) = remade {
+            if presenter.xess.is_some() {
+                xess::fail(format!("XeSS-FG resize: {error}"));
+            }
             tracing::warn!(%error, width, height, "swap chain: could not be resized");
             return false;
         }
@@ -718,8 +1077,10 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        reuse: Option<HWND>,
+        key: Option<xess::Key>,
     ) -> windows::core::Result<Presenter> {
-        let shown_in = match title_window() {
+        let shown_in = match reuse.or_else(title_window) {
             Some(title_made) => title_made,
             None => window(width, height)?,
         };
@@ -765,7 +1126,37 @@ impl Host {
                 Flags: flags.0 as u32,
                 ..Default::default()
             };
-            let (swap_chain, waitable_created) = if !waitable_refused {
+            // Finish fallible host setup before publishing a proxy.
+            let copy = self.new_list()?;
+            copy.close();
+            let proxy = key.and_then(|key| {
+                let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+                self.xess_idle()
+                    .and_then(|()| {
+                        xess::Session::create(
+                            self,
+                            key,
+                            shown_in,
+                            &make_desc(swap_chain_flags_for(tearing, false)),
+                            graphics_queue,
+                            &factory,
+                        )
+                    })
+                    .map_err(xess::fail)
+                    .ok()
+            });
+            // A partial init may already own the native swap chain. No
+            // replacement is legal until Intel has actually released it.
+            if xess::retirement_blocked() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
+            }
+            let mut xess = None;
+            let (swap_chain, waitable_created) = if let Some((chain, session)) = proxy {
+                xess = Some(session);
+                (chain, false)
+            } else if !waitable_refused {
                 let waitable_desc = make_desc(swap_chain_flags_for(tearing, true));
                 match factory.CreateSwapChainForHwnd(
                     graphics_queue,
@@ -854,8 +1245,6 @@ impl Host {
             } else if hidden {
                 tracing::info!("window: hidden mode active (PEGASUS_HIDDEN_WINDOW=1)");
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,
@@ -863,12 +1252,17 @@ impl Host {
                 buffers = BUFFERS,
                 tearing,
                 waitable = latency_waitable.is_some(),
-                max_latency = if waitable_created { MAX_SWAPCHAIN_LATENCY } else { 0 },
+                max_latency = if waitable_created {
+                    MAX_SWAPCHAIN_LATENCY
+                } else {
+                    0
+                },
                 "swap chain: made for a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                xess,
                 latency_waitable,
                 present_fence_event,
                 present_fences: PresentFencePacer::default(),
@@ -927,6 +1321,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_failure_retries_once_and_never_after_present_or_blocked_retirement() {
+        for (first, request, blocked, expected) in [
+            (None, true, false, 2),
+            (None, false, false, 1),
+            (None, true, true, 1),
+            (Some(false), true, false, 1),
+        ] {
+            let mut calls = 0;
+            let result = with_native_retry(
+                |retry| {
+                    calls += 1;
+                    *retry = request;
+                    first
+                },
+                || blocked,
+            );
+            assert_eq!(calls, expected);
+            assert_eq!(result, first);
+        }
+    }
+
+    #[test]
     fn switches_read_one_on_and_true() {
         for on in ["1", "on", "true", " ON ", "True\n"] {
             assert!(switch_on(on), "{on:?}");
@@ -982,10 +1398,26 @@ mod tests {
 
     #[test]
     fn picture_takes_the_largest_plane() {
-        assert_eq!(picture_size((1920, 1080), std::iter::empty()), (1920, 1080));
-        let laid = [(2560, 1080), (1280, 1440)];
-        assert_eq!(picture_size((1920, 1080), laid.into_iter()), (2560, 1440));
-        assert_eq!(picture_size((3840, 2160), laid.into_iter()), (3840, 2160));
+        let (size, empty) = picture_planes::<u32>((1920, 1080), std::iter::empty());
+        assert_eq!(size, (1920, 1080));
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+        let laid = [(0, (2560, 1080)), (1, (1280, 1440))];
+        let size = |first| picture_planes(first, laid.into_iter()).0;
+        assert_eq!(size((1920, 1080)), (2560, 1440));
+        assert_eq!(size((3840, 2160)), (3840, 2160));
+    }
+
+    #[test]
+    fn picture_keeps_plane_order_formats_and_repeated_textures() {
+        let planes = [
+            ((7, 28), (2560, 1080)),
+            ((2, 87), (1280, 1440)),
+            ((7, 29), (640, 480)),
+        ];
+        let (size, laid) = picture_planes((1920, 1080), planes.into_iter());
+        assert_eq!(size, (2560, 1440));
+        assert_eq!(laid, [(7, 28), (2, 87), (7, 29)]);
     }
 
     #[test]
@@ -999,6 +1431,7 @@ mod tests {
         assert_eq!(free(&[11, 12], 10), (2, None));
         // Finished exactly at its value counts as finished.
         assert_eq!(free(&[10], 10), (0, Some(0)));
+        assert_eq!(free(&[15, 10, 12, 9, 14], 10), (3, Some(1)));
     }
 
     #[test]

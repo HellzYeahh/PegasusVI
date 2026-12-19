@@ -60,6 +60,7 @@ impl Asked<'_> {
         if made.is_texture() {
             enter_texture(&made);
         } else {
+            enter_buffer(&made);
             // A buffer at a piece's address (`crate::pieces`) is no title
             // buffer: binds there are the piece's buffer's.
             let start = made.data() as u64;
@@ -120,6 +121,7 @@ impl Drop for Resource {
         crate::descriptor::forget(key);
         crate::copyback::buffers::forget(key);
         if !self.is_texture() {
+            leave_buffer(key);
             crate::shadow::unregister(key, self.data() as u64);
         }
         // The title let go of an object at a loaded handle for the last

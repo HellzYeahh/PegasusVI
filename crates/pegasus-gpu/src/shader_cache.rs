@@ -4,7 +4,7 @@
 //! binary codec source, crate version, descriptor-heap clamps, host wave width, float
 //! precision mode, optimization flags, active `pegasus_shader::SWITCHES`, per-program
 //! override rules, diagnostics divergence bit, and raw console container bytes.
-//! Serialization uses a compact length-checked binary framing (`PSH2`) backed by
+//! Serialization uses a compact length-checked binary framing (`PSH3`) backed by
 //! `pegasus_pipeline::Cache`.
 
 use std::path::PathBuf;
@@ -12,12 +12,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pegasus_pipeline::{Cache, Converter};
-use pegasus_shader::emit::{HostShader, StaticSampler, UserData};
+use pegasus_shader::emit::{HostShader, PromotedBinding, PromotedKind, StaticSampler, UserData};
 use pegasus_shader::resource::RootIndexedView;
 use pegasus_shader::{HwStage, RootType};
 
-const CODEC_MAGIC: [u8; 4] = *b"PSH2";
-const CONVERTER_VERSION: u32 = 2;
+const CODEC_MAGIC: [u8; 4] = *b"PSH4";
+const CONVERTER_VERSION: u32 = 4;
 const KEY_HEADER_BYTES: usize = 32 + 1 + 1 + 32;
 const MAX_PREALLOC_ITEMS: usize = 256;
 
@@ -63,6 +63,14 @@ pub(crate) fn counts() -> (u64, u64) {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     lookup_or_translate(container, "shader.dxil", |raw| {
         pegasus_shader::emit::translate(raw).map_err(|err| err.to_string())
+    })
+}
+
+/// Translates a console shader container on the baseline (`space0`/`space1`) ABI
+/// with `space2` promotion disabled, cached independently from promoted entries.
+pub(crate) fn host_shader_baseline(container: &[u8]) -> Result<HostShader, String> {
+    lookup_or_translate(container, "shader-baseline.dxil", |raw| {
+        pegasus_shader::emit::translate_baseline(raw).map_err(|err| err.to_string())
     })
 }
 
@@ -365,6 +373,18 @@ fn encode_host_shader(shader: &HostShader) -> Vec<u8> {
         w.put_u32(entry_idx);
     }
 
+    w.put_u32(shader.promoted.len() as u32);
+    for binding in &shader.promoted {
+        w.put_u32(u32::from(binding.table_slot));
+        w.put_u32(binding.table_dword);
+        w.put_u32(binding.kind as u32);
+        w.put_u32(binding.register);
+        w.put_u32(binding.dxil_shape);
+        w.put_u32(binding.comp_ty);
+        w.put_u32(binding.cbv_bytes);
+    }
+    w.put_u32(u32::from(shader.writes_resource_heap));
+
     w.finish()
 }
 
@@ -456,6 +476,42 @@ fn decode_host_shader(bytes: &[u8]) -> Option<HostShader> {
         slot_views_out.push((r.read_u8_from_u32()?, r.read_u32()?));
     }
 
+    let promoted_count = r.read_u32()? as usize;
+    let mut promoted_out = Vec::with_capacity(promoted_count.min(MAX_PREALLOC_ITEMS));
+    for _ in 0..promoted_count {
+        let table_slot = r.read_u8_from_u32()?;
+        let table_dword = r.read_u32()?;
+        if table_dword % 8 != 0 {
+            return None;
+        }
+        let kind = match r.read_u32()? {
+            0 => PromotedKind::Cbv,
+            1 => PromotedKind::Srv,
+            2 => PromotedKind::Uav,
+            3 => PromotedKind::RawCbvSrv,
+            _ => return None,
+        };
+        let register = r.read_u32()?;
+        let dxil_shape = r.read_u32()?;
+        let comp_ty = r.read_u32()?;
+        let cbv_bytes = r.read_u32()?;
+        promoted_out.push(PromotedBinding {
+            table_slot,
+            table_dword,
+            kind,
+            register,
+            dxil_shape,
+            comp_ty,
+            cbv_bytes,
+        });
+    }
+
+    let writes_resource_heap = match r.read_u32()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+
     if !r.is_exhausted() {
         return None;
     }
@@ -475,6 +531,8 @@ fn decode_host_shader(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads: const_reads_out,
         slot_views: slot_views_out,
+        promoted: promoted_out,
+        writes_resource_heap,
     })
 }
 
@@ -526,6 +584,36 @@ mod tests {
             lds_meetings: [4, 2],
             constant_reads: vec![(1, 0, 128, 3)],
             slot_views: vec![(2, 19)],
+            promoted: vec![
+                PromotedBinding {
+                    table_slot: 2,
+                    table_dword: 16,
+                    kind: PromotedKind::Cbv,
+                    register: 0,
+                    dxil_shape: 13,
+                    comp_ty: 256,
+                    cbv_bytes: 256,
+                },
+                PromotedBinding {
+                    table_slot: 2,
+                    table_dword: 24,
+                    kind: PromotedKind::Srv,
+                    register: 1,
+                    dxil_shape: 2,
+                    comp_ty: 0x409,
+                    cbv_bytes: 0,
+                },
+                PromotedBinding {
+                    table_slot: 2,
+                    table_dword: 32,
+                    kind: PromotedKind::RawCbvSrv,
+                    register: 0,
+                    dxil_shape: 11,
+                    comp_ty: 0,
+                    cbv_bytes: 128,
+                },
+            ],
+            writes_resource_heap: true,
         }
     }
 
@@ -533,7 +621,7 @@ mod tests {
     fn binary_codec_round_trips_and_rejects_corruption() {
         let original = sample_shader();
         let encoded = encode_host_shader(&original);
-        let decoded = decode_host_shader(&encoded).expect("valid PSH2 blob decodes");
+        let decoded = decode_host_shader(&encoded).expect("valid PSH4 blob decodes");
 
         assert_eq!(decoded.stage, original.stage);
         assert_eq!(decoded.dxil, original.dxil);
@@ -552,6 +640,14 @@ mod tests {
         assert_eq!(decoded.lds_meetings, original.lds_meetings);
         assert_eq!(decoded.constant_reads, original.constant_reads);
         assert_eq!(decoded.slot_views, original.slot_views);
+        assert_eq!(decoded.promoted, original.promoted);
+        assert_eq!(decoded.writes_resource_heap, original.writes_resource_heap);
+
+        // Unaligned table_dword in promoted binding rejected
+        let mut bad_align = original.clone();
+        bad_align.promoted[0].table_dword = 4;
+        let bad_align_bytes = encode_host_shader(&bad_align);
+        assert!(decode_host_shader(&bad_align_bytes).is_none());
 
         // Bad magic rejected
         let mut bad_magic = encoded.clone();

@@ -206,7 +206,9 @@ fn installed_gib() -> Option<u64> {
     status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: the length field names the structure's own size.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    (ok && status.ullTotalPhys != 0).then(|| status.ullTotalPhys >> 30)
+    (ok && status.ullTotalPhys != 0).then(|| {
+        pegasus_core::sim::clamp_physical_ram(status.ullTotalPhys, status.ullAvailPhys).0 >> 30
+    })
 }
 
 /// A thread count asked for by `PEGASUS_PRELOAD_THREADS` (or its older

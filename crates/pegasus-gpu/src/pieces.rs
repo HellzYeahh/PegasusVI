@@ -48,8 +48,8 @@
 //! - **Getting the bytes up.** At the making the system copy is copied into
 //!   upload memory on the making thread (a placed buffer's bytes are final
 //!   by then); a vertex copy's bytes go up again at every fill ([`filled`]).
-//!   The copies run on the copy queue ahead of the next host submission,
-//!   which waits for them (`Host::pieces_send`, [`take`]). Queued upload
+//!   Shared stores upload on the graphics queue with their tile mappings.
+//!   Dedicated stores upload on the copy queue ([`take`]). Queued upload
 //!   bytes are capped ([`QUEUE_CAP`]); a making over the cap waits up to a
 //!   second for a submission to take them. Upload memory is created with no
 //!   lock held and cut under the table's lock (`staging`).
@@ -173,8 +173,7 @@ const LARGE_UNITS: u32 = ((LARGE - PAD) / UNIT) as u32;
 /// Pieces above this size get a buffer of their own.
 const SPLIT: u64 = LARGE / 2;
 /// The mapping step of a large buffer's memory: big enough that pieces made
-/// and ended each frame seldom map or unmap (a mapping runs on the graphics
-/// queue and the copy queue then waits for it: `Host::copies_wait_for_tiles`),
+/// and ended each frame seldom map or unmap on the graphics queue,
 /// small next to a buffer.
 const CHUNK: u64 = 1 << 22;
 /// Upload bytes allowed to queue for a submission before a making waits.
@@ -233,6 +232,51 @@ pub fn not_reserved(bytes: usize) {
 #[inline]
 pub fn holds(address: u64, _bytes: u64) -> bool {
     address.wrapping_sub(BASE.load(Relaxed)) < SIZE.load(Relaxed)
+}
+
+/// Whether `[lo, hi)` shares any byte with the reserved pieces address range.
+#[inline]
+pub(crate) fn overlaps(lo: u64, hi: u64) -> bool {
+    let size = SIZE.load(Relaxed);
+    if size == 0 || lo >= hi {
+        return false;
+    }
+    let base = BASE.load(Relaxed);
+    let end = base.saturating_add(size);
+    lo < end && hi > base
+}
+
+/// Resolves every backing host `ID3D12Resource` covering the pieces span
+/// `[lo, hi)` (up to `max_slots` consecutive piece slots). Returns `None`
+/// (fail-closed) if any byte falls outside the reserved range, spans more than
+/// `max_slots` slots, or hits an unbacked slot.
+pub(crate) fn barrier_resources(
+    lo: u64,
+    hi: u64,
+    max_slots: usize,
+) -> Option<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> {
+    if lo >= hi || !holds(lo, 1) || !holds(hi - 1, 1) {
+        return None;
+    }
+    let first = slot_holding(lo);
+    let last = slot_holding(hi - 1);
+    let span = (last - first) as usize + 1;
+    if span > max_slots {
+        return None;
+    }
+    let mut out: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> =
+        Vec::with_capacity(span);
+    for slot in first..=last {
+        let shadow = slots::shadow_of(slot)?;
+        let raw = windows::core::Interface::as_raw(&shadow.buffer);
+        if !out
+            .iter()
+            .any(|existing| windows::core::Interface::as_raw(existing) == raw)
+        {
+            out.push(shadow.buffer.clone());
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Vtables of the two buffer classes pieces are counted by: a buffer placed
@@ -419,6 +463,47 @@ pub fn ended(object: usize, memory: usize) {
     }
 }
 
+/// Stable order within each store. The allocator stays present even
+/// when full, and on committed fallback where there is no reservation.
+pub(crate) struct Uploads<T = UploadCopy> {
+    pub(crate) shared: Vec<T>,
+    pub(crate) dedicated: Vec<T>,
+}
+
+impl<T> Default for Uploads<T> {
+    fn default() -> Self {
+        Self {
+            shared: Vec::new(),
+            dedicated: Vec::new(),
+        }
+    }
+}
+
+impl<T> Uploads<T> {
+    fn push(&mut self, allocator: Option<&gaps::Gaps>, copy: T) {
+        if allocator.is_some() {
+            self.shared.push(copy);
+        } else {
+            self.dedicated.push(copy);
+        }
+    }
+}
+
+#[test]
+fn mixed_uploads_keep_full_shared_stores_off_the_dedicated_queue() {
+    let mut full = gaps::Gaps::spanning(1);
+    assert_eq!(full.claim(1), Some(0));
+    let mut batch = Uploads::default();
+    batch.push(None, 1);
+    batch.push(Some(&full), 2);
+    batch.push(None, 3);
+    batch.push(Some(&full), 4);
+    let taken = std::mem::take(&mut batch);
+    assert_eq!(taken.shared, [2, 4]);
+    assert_eq!(taken.dedicated, [1, 3]);
+    assert!(batch.shared.is_empty() && batch.dedicated.is_empty());
+}
+
 /// Queues `len` system bytes at `memory` to be copied `at` bytes into the
 /// piece of making `making` at `address`, for the next submission. Nothing
 /// is queued if that piece has ended by the time the bytes are staged.
@@ -455,20 +540,23 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
         && p.making == making
         && let Some(store) = l.stores.get(&p.slot)
     {
-        destination = Some((store.resource.clone(), p.offset));
+        destination = Some((store, p.offset));
     }
-    let Some((resource, piece_offset)) = destination else {
+    let Some((store, piece_offset)) = destination else {
         l.queued_bytes = l.queued_bytes.saturating_sub(bytes);
         return;
     };
-    l.queued.push(UploadCopy {
-        dest: resource,
-        dest_at: piece_offset + at,
-        source: upload,
-        offset: upload_offset,
-        bytes,
-        class: SendKind::Pieces,
-    });
+    l.queued.push(
+        store.gaps.as_ref(),
+        UploadCopy {
+            dest: store.resource.clone(),
+            dest_at: piece_offset + at,
+            source: upload,
+            offset: upload_offset,
+            bytes,
+            class: SendKind::Pieces,
+        },
+    );
     COPIES_QUEUED.store(true, Ordering::Release);
 }
 
@@ -511,16 +599,17 @@ fn unreserve_queue(bytes: u64) {
 }
 
 /// The copies queued for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists). Also frees space whose submissions have finished.
-pub(crate) fn take() -> Vec<UploadCopy> {
+/// ahead of its lists). A queued destination retains its route and COM
+/// reference even if its piece ended while waiting for submission.
+pub(crate) fn take() -> Uploads {
     let idle = !COPIES_QUEUED.load(Ordering::Acquire)
         && SOONEST_WAIT.load(Ordering::Acquire) > submission_marks().1;
     if idle {
-        return Vec::new();
+        return Uploads::default();
     }
     let mut held = ledger();
     let Some(l) = held.as_mut() else {
-        return Vec::new();
+        return Uploads::default();
     };
     let retired = l.reclaim();
     let outgoing = std::mem::take(&mut l.queued);

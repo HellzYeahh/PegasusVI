@@ -208,6 +208,89 @@ impl State {
         true
     }
 
+    /// Resolves host vertex and index buffer views for a Phase 4 `MegaIndirect`
+    /// draw without emitting `IASetVertexBuffers` / `IASetIndexBuffer` onto
+    /// `list` yet (deferred per bucket at flush time so cross-PSO opaque buckets
+    /// with distinct `host.slots` masks never clobber one another's VB slots).
+    ///
+    /// Returns `(vb_views, ib_view, vb_ib_hash)` on success, or `None` if any
+    /// required buffer lacks a host copy (caller falls back to normal draw path).
+    pub(super) fn capture_mega_inputs(
+        &mut self,
+        list: &HostList,
+        layout: u32,
+        indexed: bool,
+    ) -> Option<(
+        Vec<D3D12_VERTEX_BUFFER_VIEW>,
+        Option<D3D12_INDEX_BUFFER_VIEW>,
+        u64,
+    )> {
+        let mut used = 0usize;
+        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        for slot in 0..32 {
+            if layout & (1 << slot) == 0 {
+                continue;
+            }
+            used = slot + 1;
+            let buffer = self.vertex[slot];
+            if buffer.address == 0 || buffer.size == 0 {
+                continue;
+            }
+            let len = u64::from(buffer.size);
+            let copy = self.finds.find(buffer.address, len, Seeker::Vertex)?;
+            copy.refresh(
+                list,
+                buffer.address,
+                len,
+                askwhy::Ask::sized(askwhy::Who::Vertex, len),
+            );
+            views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                StrideInBytes: buffer.stride,
+                SizeInBytes: buffer.size,
+                BufferLocation: copy.gpu(buffer.address),
+            };
+        }
+        let ib_view = if indexed {
+            let buffer = self.index;
+            let len = u64::from(buffer.size);
+            let copy = self.finds.find(buffer.address, len, Seeker::IndexBuffer)?;
+            copy.refresh(
+                list,
+                buffer.address,
+                len,
+                askwhy::Ask::sized(askwhy::Who::Index, len),
+            );
+            Some(D3D12_INDEX_BUFFER_VIEW {
+                Format: DXGI_FORMAT(buffer.format as i32),
+                SizeInBytes: buffer.size,
+                BufferLocation: copy.gpu(buffer.address),
+            })
+        } else {
+            None
+        };
+
+        // Deterministic FNV-1a fingerprint over exact resolved host IA views.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            hash ^= v;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(u64::from(layout));
+        mix(used as u64);
+        for v in &views[..used] {
+            mix(v.BufferLocation);
+            mix((u64::from(v.SizeInBytes) << 32) | u64::from(v.StrideInBytes));
+        }
+        if let Some(ib) = ib_view {
+            mix(1);
+            mix(ib.BufferLocation);
+            mix((u64::from(ib.SizeInBytes) << 32) | u64::from(ib.Format.0 as u32));
+        } else {
+            mix(0);
+        }
+        Some((views[..used].to_vec(), ib_view, hash))
+    }
+
     /// For a program that reads title memory by address ([`crate::memory`]):
     /// its directory, fault notes and view slots, with the pages behind
     /// the list's root views made ready. None without a bound view heap the

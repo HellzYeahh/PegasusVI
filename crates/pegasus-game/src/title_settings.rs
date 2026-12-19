@@ -33,18 +33,26 @@ pub enum SettingTarget {
     Field { at: BlockOffset, kind: FieldKind },
     /// Explicit internal render resolution `(w, h)` (`0` = follow `UpscalerScale`).
     RenderResolution, // layer-owned render resolution override
-    /// Render scale while DLSS or FSR answers the title's upscaler.
+    /// Render scale while DLSS, FSR or XeSS answers the title's upscaler.
     UpscalerScale, // layer-owned upscaler quality preset
     /// NVIDIA Reflex low-latency mode (`pegasus_gpu::reflex`): 0 off, 1 on, 2 boost.
     Reflex, // layer-owned low-latency pacing mode
-    /// Upscaler backend (`pegasus_gpu::dlss`): 0 title's own, 1 DLSS, 2 FSR.
+    /// Upscaler backend (`pegasus_gpu::dlss`): 0 title's own, 1 DLSS, 2 FSR, 3 XeSS.
     Upscaler, // layer-owned upscaler backend selector
     /// DLSS upscaler model preset (`pegasus_gpu::dlss`): 0 Auto, 1 CNN (E), 2 Transformer (M).
     UpscalerModel, // layer-owned DLSS model preset
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution (`pegasus_gpu::dlss`): 0 off, 1 on.
     RayReconstruction, // layer-owned DLSS-RR toggle
-    /// Full ray tracing (`pegasus_gpu::fullrt`): 0 off, 1 on.
-    FullRt, // layer-owned full RT overdrive toggle
+    /// Native NVIDIA DLSS 5 Neural Rendering master toggle (`pegasus_gpu::dlssnr`): 0 off, 1 on.
+    DlssNr,
+    /// DLSS 5 Neural Rendering weight preset (`pegasus_gpu::dlssnr`): 2 Fast (Preset B FP8), 1 Quality (Preset A).
+    DlssNrPreset,
+    /// DLSS 5 Neural Rendering working resolution scale (`pegasus_gpu::dlssnr`): 0.50..=1.00.
+    DlssNrScale,
+    /// DLSS 5 Neural Rendering style grade (`pegasus_gpu::dlssnr`): 0 Natural, 1 Cinematic, 2 Vivid.
+    DlssNrStyle,
+    /// DLSS 5 Neural Rendering output blend intensity (`pegasus_gpu::dlssnr`): 0.25..=1.00.
+    DlssNrIntensity,
     /// Use unit local gain during the LUT composite. Global exposure is unchanged.
     DisableLocalExposure,
     /// Post-upscale sharpening strength (`pegasus_gpu::sharpen`): 0.0 to 1.0.
@@ -55,25 +63,41 @@ pub enum SettingTarget {
     FrameGenerationEnabled, // layer-owned FG master toggle
     /// Generated frames multiplier (`pegasus_gpu::dlssfg`): 1 (2x) to 5 (6x).
     FrameGeneration, // layer-owned FG multiplier
-    /// Frame generator backend (`pegasus_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// Frame generator backend (`pegasus_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 XeSS.
     FrameGenerator, // layer-owned FG backend selector
-    /// Console hardware profile (`pegasus_hle::console`): 0 Series X, 1 Series S.
-    ConsoleProfile, // layer-owned Scarlett SKU profile
+    /// Startup profile. Series X = 0, Series S = 1, PS5 Pro = 2.
+    ConsoleProfile,
     /// Streamed texture mip-drop levels (`pegasus_gpu::cardmem`): 0 to 2.
     TextureDetail, // layer-owned mip-drop bias
     /// High-VRAM Resident Mode (`pegasus_gpu::resident`): 0 off, 1 on (requires >= 20 GiB VRAM).
     HighVramResident, // layer-owned 24 GB+ VRAM residency toggle
+    /// Section 4.5 Pure DXR 1.2 RT Water Reflections plug-in (`pegasus_gpu::omnissiah_rt_plugins`): 0 off, 1 on.
+    FgRtWater,
+    /// Section 4.5 Full-Rate RT Local Lights & Directional RT Shadows plug-in (`pegasus_gpu::omnissiah_rt_plugins`): 0 off, 1 on.
+    FgRtLights,
     /// Display language for PegasusVI UI and advisor (`pegasus_core::i18n`).
     Language, // layer-owned UI locale
     /// Performance HUD visibility (`pegasus_gpu::overlay::perf`): 0 off, 1 on.
     PerfOverlay, // layer-owned F2 HUD toggle
     /// Performance HUD style (`pegasus_gpu::overlay::perf`): 0 simple, 1 medium, 2 extended.
     OverlayStyle, // layer-owned F2 HUD layout style
+    /// HDR10 output (`pegasus_gpu::hdr`): 0 off (SDR, the Series X default), 1 on.
+    Hdr10, // layer-owned HDR10 swap chain + two-plane composition
+    /// UI / HUD paper white over the HDR10 world plane in nits (`pegasus_gpu::hdr`).
+    HdrPaperWhite, // layer-owned live UI plane brightness
+    /// Peak luminance handed to the title's HDR tone mapper (`0` = Auto from EDID).
+    HdrPeakNits, // layer-owned peak override
     /// Two `u32` fields inside the title's settings block: output width and height.
     OutputSize {
         width_at: BlockOffset,
         height_at: BlockOffset,
     },
+    /// Relative gameplay view width in percent, read once by the camera hook installer.
+    GameplayViewWidth,
+    /// HUD placement for extended outputs. Auto leaves the native layout untouched.
+    HudSafeframe,
+    /// Live `CTimecycle` PC visual dial (`pegasus_game::timecycle` + `pegasus_hle::timecycle`).
+    Timecycle(crate::timecycle::TimecycleDial),
 }
 
 /// Public compatibility alias for [`SettingTarget`].
@@ -88,12 +112,21 @@ impl SettingTarget {
             Self::RenderResolution | Self::UpscalerModel | Self::Language => Some("auto"),
             Self::Upscaler | Self::FrameGenerator => Some("DLSS where available, else FSR"),
             Self::RayReconstruction
-            | Self::FullRt
+            | Self::DlssNr
             | Self::DisableLocalExposure
             | Self::Sharpening
             | Self::FrameGenerationEnabled
             | Self::HighVramResident
+            | Self::FgRtWater
+            | Self::FgRtLights
+            | Self::Hdr10
             | Self::PerfOverlay => Some("off"),
+            Self::DlssNrPreset => Some("fast"),
+            Self::DlssNrScale => Some("67%"),
+            Self::DlssNrStyle => Some("natural"),
+            Self::DlssNrIntensity => Some("100%"),
+            Self::HdrPaperWhite => Some("200"),
+            Self::HdrPeakNits => Some("auto"),
             Self::UpscalerScale => Some("performance"),
             Self::Exposure => Some("0.0 EV"),
             Self::Reflex => Some("on"),
@@ -101,6 +134,9 @@ impl SettingTarget {
             Self::ConsoleProfile => Some("series-x"),
             Self::TextureDetail => Some("full"),
             Self::OverlayStyle => Some("extended"),
+            Self::GameplayViewWidth => Some("100"),
+            Self::HudSafeframe => Some("auto"),
+            Self::Timecycle(_) => Some("console_default"),
         }
     }
 
@@ -241,8 +277,8 @@ const BVH_TIER_CHOICES: &[OptionChoice] = &[
 const START_BOOT_ONLY: LabelStr = "the title reads this setting once, at start";
 const START_BOOT_RESOURCES: LabelStr = "the title rebuilds these resources only on launch";
 
-/// Legacy settings keys confirmed to have zero runtime readers in retail `1.0.2.1`.
-/// Hidden from the `F1` menu and silently ignored when loading older `settings.ini` files.
+/// Legacy settings keys retired from the `F1` menu (zero-backing title placebos plus the
+/// retired `full_rt` toggle) and silently ignored when loading older `settings.ini` files.
 pub const LEGACY_IGNORED_KEYS: &[&str] = &[
     "desired_fps",
     "graphics_quality_preset",
@@ -259,6 +295,7 @@ pub const LEGACY_IGNORED_KEYS: &[&str] = &[
     "ssro_sample_count",
     "water_reflection_ssr",
     "map_msaa",
+    "full_rt",
 ];
 
 /// Returns `true` when `key` is a retired zero-backing placebo key kept only for
@@ -268,6 +305,22 @@ pub fn is_legacy_ignored_key(key: &str) -> bool {
         .iter()
         .any(|legacy| legacy.eq_ignore_ascii_case(key))
 }
+
+/// PS5 Pro (0xCAFEBABE) graphics differences from Series X (0xBEEFBABE).
+/// Use the title's enum encodings. The retired rt_lod_light_shadows has no reader.
+pub const PS5_PRO_BASE_DIALS: &[(&str, f64)] = &[
+    ("bvh_quality", 3.0),
+    ("global_illumination_quality", 2.0),
+    ("shadow_alpha_shadow_quality", 2.0), // Full
+    ("rt_directional_shadows", 1.0),      // On
+    ("rt_local_shadows", 1.0),            // On
+    ("directional_shadow_quality", 1.0),  // Low = 1280, raw 0 selects 1536
+    ("local_shadow_quality", 0.0),
+];
+
+/// Only used when both motion blur controls are at default.
+pub const PS5_PRO_MOTION_BLUR_SCALE: f64 = 1.5;
+
 /// Safe world entity LOD distance multipliers (`0.25x..=2.0x`): values above `2.0x` push HD
 /// entity swaps beyond RAGE's fixed streaming bubble, causing parent SLOD bridges/roads to hide
 /// before HD meshes stream in.
@@ -398,7 +451,23 @@ const OUTPUT_RES_CHOICES: &[OptionChoice] = &[
     res_opt("1920x1080", 1920, 1080),
     res_opt("1664x936", 1664, 936),
     res_opt("1280x720", 1280, 720),
+    // Keep the five original output indices stable. These are output sizes only.
+    res_opt("1920x1200", 1920, 1200),
+    res_opt("2560x1600", 2560, 1600),
+    res_opt("3840x2400", 3840, 2400),
+    res_opt("2560x1080", 2560, 1080),
+    res_opt("3440x1440", 3440, 1440),
+    res_opt("3840x1600", 3840, 1600),
+    res_opt("5120x1440", 5120, 1440),
 ];
+
+/// Only explicit non-16:9 output presets qualify for aspect-dependent setup.
+/// Compare both axes directly so an out-of-range height cannot alias a packed size.
+pub fn is_extended_output_size(w: u32, h: u32) -> bool {
+    OUTPUT_RES_CHOICES[5..]
+        .iter()
+        .any(|choice| unpack_size(choice.value) == (w, h))
+}
 
 const UPSCALER_SCALE_CHOICES: &[OptionChoice] = &[
     opt("native", 1.0),
@@ -436,6 +505,58 @@ const EXPOSURE_CHOICES: &[OptionChoice] = &[
     opt("+1.0", 1.0),
     opt("+1.5", 1.5),
     opt("+2.0", 2.0),
+];
+
+/// UI / HUD paper white over the HDR10 world plane, in nits (`pegasus_gpu::hdr`).
+const HDR_PAPER_WHITE_CHOICES: &[OptionChoice] = &[
+    opt("80", 80.0),
+    opt("100", 100.0),
+    opt("120", 120.0),
+    opt("150", 150.0),
+    opt("200", 200.0),
+    opt("250", 250.0),
+    opt("300", 300.0),
+    opt("350", 350.0),
+    opt("400", 400.0),
+];
+
+/// Peak luminance for the title's HDR10 tone mapper, in nits (`auto` reads the EDID).
+const HDR_PEAK_CHOICES: &[OptionChoice] = &[
+    opt("auto", 0.0),
+    opt("400", 400.0),
+    opt("600", 600.0),
+    opt("800", 800.0),
+    opt("1000", 1000.0),
+    opt("1400", 1400.0),
+    opt("2000", 2000.0),
+    opt("4000", 4000.0),
+];
+
+/// DLSS 5 Neural Rendering weight preset choices (Preset B FP8 default, Preset A heavy).
+const DLSS_NR_PRESET_CHOICES: &[OptionChoice] = &[opt("fast", 2.0), opt("quality", 1.0)];
+
+/// DLSS 5 Neural Rendering decoupled working scale choices (`67%` = 2/3 -> 1440p at 4K).
+const DLSS_NR_SCALE_CHOICES: &[OptionChoice] = &[
+    opt("50%", 0.5),
+    opt("67%", 2.0 / 3.0),
+    opt("75%", 0.75),
+    opt("85%", 0.85),
+    opt("100%", 1.0),
+];
+
+/// DLSS 5 Neural Rendering `DLSSNR.Style` choices (`0` = Natural, `1` = Cinematic, `2` = Vivid).
+const DLSS_NR_STYLE_CHOICES: &[OptionChoice] = &[
+    opt("natural", 0.0),
+    opt("cinematic", 1.0),
+    opt("vivid", 2.0),
+];
+
+/// DLSS 5 Neural Rendering blend intensity choices (`100%` skips extra Oklab pass on Natural).
+const DLSS_NR_INTENSITY_CHOICES: &[OptionChoice] = &[
+    opt("25%", 0.25),
+    opt("50%", 0.5),
+    opt("75%", 0.75),
+    opt("100%", 1.0),
 ];
 
 const TITLE_SCALING_CHOICES: &[OptionChoice] = &[
@@ -495,6 +616,26 @@ const LOCALE_CHOICES: &[OptionChoice] = &[
     opt("zh-CN", 5.0),
     opt("zh-TW", 6.0),
 ];
+const TC_FILM_GRAIN_CHOICES: &[OptionChoice] = &[
+    opt("off", 0.0),
+    opt("25%", 0.25),
+    opt("50%", 0.5),
+    opt("75%", 0.75),
+    opt("100%", 1.0),
+    opt("150%", 1.5),
+    opt("200%", 2.0),
+];
+const TC_VIGNETTE_CHOICES: &[OptionChoice] = &[
+    opt("off", 0.0),
+    opt("25%", 0.25),
+    opt("50%", 0.5),
+    opt("75%", 0.75),
+    opt("100%", 1.0),
+    opt("125%", 1.25),
+    opt("150%", 1.5),
+];
+const TC_HIGH_ULTRA_CHOICES: &[OptionChoice] = &[opt("high", 1.0), opt("ultra", 2.0)];
+const TC_SLOD_FADE_CHOICES: &[OptionChoice] = &[opt("smooth", 1.0), opt("extended", 2.0)];
 
 /// Complete catalog of options offered in `settings.ini` and the `F1` Settings Menu.
 pub const SETTINGS: &[OptionSpec] = &[
@@ -505,7 +646,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "render_resolution",
         "Render resolution",
-        "Internal render resolution before upscaling. Auto follows Upscaler quality; fixed sizes apply live via frame reset.",
+        "Internal size before upscaling. Auto uses the output size and upscaler quality.",
         SettingTarget::RenderResolution,
         RENDER_RES_CHOICES,
         ApplyTiming::Reset,
@@ -515,9 +656,14 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "upscaler",
         "Upscaler",
-        "Upscaler backend: NVIDIA DLSS, AMD FSR, or Off (title's built-in upscaler).",
+        "Choose NVIDIA DLSS, AMD FSR, Intel XeSS or Off (the title's built-in upscaler).",
         SettingTarget::Upscaler,
-        &[opt("dlss", 1.0), opt("fsr", 2.0), opt("off", 0.0)],
+        &[
+            opt("dlss", 1.0),
+            opt("fsr", 2.0),
+            opt("off", 0.0),
+            opt("xess", 3.0),
+        ],
         ApplyTiming::Reset,
         Some("PEGASUS_UPSCALER"),
     ),
@@ -535,7 +681,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "upscaler_mode",
         "Upscaler quality",
-        "Internal render resolution ratio while DLSS or FSR is active: Native (DLAA) 1.0, Quality 0.667, Balanced 0.58, Performance 0.50, Ultra Performance 0.333.",
+        "Internal render resolution ratio while DLSS, FSR or XeSS is active. Native (DLAA) 1.0, Quality 0.667, Balanced 0.58, Performance 0.50, Ultra Performance 0.333.",
         SettingTarget::UpscalerScale,
         UPSCALER_SCALE_CHOICES,
         ApplyTiming::Reset,
@@ -555,7 +701,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "frame_generation_enabled",
         "Frame generation",
-        "Enables or disables live AI frame generation between rendered frames (requires DLSS or FSR upscaling).",
+        "Enables or disables live AI frame generation between rendered frames (requires DLSS, FSR or XeSS upscaling).",
         SettingTarget::FrameGenerationEnabled,
         TOGGLE_CHOICES,
         ApplyTiming::Now,
@@ -581,7 +727,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "resolution",
         "Output resolution",
-        "Output size the title presents at: window, back buffers, and output-sized targets.",
+        "Match your screen's aspect ratio. Set Render resolution to Auto.",
         SettingTarget::OutputSize {
             width_at: 0x654,
             height_at: 0x658,
@@ -613,9 +759,9 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "frame_generator",
         "Frame generator",
-        "Backend used for frame generation: NVIDIA DLSS Frame Generation or AMD FSR Frame Generation.",
+        "Choose NVIDIA DLSS, AMD FSR or Intel XeSS for frame generation. XeSS FG requires XeLL.",
         SettingTarget::FrameGenerator,
-        &[opt("dlss", 1.0), opt("fsr", 2.0)],
+        &[opt("dlss", 1.0), opt("fsr", 2.0), opt("xess", 3.0)],
         ApplyTiming::Now,
         Some("PEGASUS_FRAME_GENERATOR"),
     ),
@@ -633,7 +779,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "upscaler_sharpening",
         "Upscaler sharpening",
-        "Post-upscale sharpening strength (FSR RCAS under FSR, NVIDIA Image Scaling under DLSS).",
+        "Post-upscale sharpening strength (FSR RCAS, NVIDIA Image Scaling for DLSS, separate pass for XeSS).",
         SettingTarget::Sharpening,
         SHARPEN_CHOICES,
         ApplyTiming::Now,
@@ -643,7 +789,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "internal_sharpen",
         "Internal sharpening",
-        "Title's native post-process sharpening pass (skipped automatically while DLSS or FSR is active).",
+        "Title's native post-process sharpening pass (skipped automatically while DLSS, FSR or XeSS is active).",
         0x5B0,
         FieldKind::Bool,
         TOGGLE_CHOICES,
@@ -671,11 +817,91 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
         Some("PEGASUS_EXPOSURE"),
     ),
+    make_opt(
+        MenuTab::Display,
+        "hdr_enabled",
+        "HDR10 Output",
+        "Outputs HDR10 ST.2084 with two-plane SDR UI compositing; Off (SDR) is the Xbox Series X default.",
+        SettingTarget::Hdr10,
+        TOGGLE_CHOICES,
+        ApplyTiming::Start(START_BOOT_ONLY),
+        Some("PEGASUS_HDR"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "hdr_paper_white",
+        "UI Paper White",
+        "Sets two-plane UI and HUD paper-white brightness from 80 to 400 nits; 200 nits is the default.",
+        SettingTarget::HdrPaperWhite,
+        HDR_PAPER_WHITE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_HDR_PAPER_WHITE"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "hdr_peak_nits",
+        "Peak Nits",
+        "Sets peak display luminance for HDR10 tonemapping from 400 to 4000 nits, or Auto to read it from EDID.",
+        SettingTarget::HdrPeakNits,
+        HDR_PEAK_CHOICES,
+        ApplyTiming::Start(START_BOOT_ONLY),
+        Some("PEGASUS_HDR_MAX_NITS"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "dlss_nr",
+        "DLSS Neural Rendering",
+        "Native NGX DLSS 5 neural lighting without HUD. Off by default; needs RTX + nvngx_dlssnr.dll.",
+        SettingTarget::DlssNr,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_DLSS_NR"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "dlss_nr_preset",
+        "DLSS NR model preset",
+        "Neural model: Fast uses Preset B FP8 (-23% weights, default); Quality uses heavier Preset A.",
+        SettingTarget::DlssNrPreset,
+        DLSS_NR_PRESET_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_DLSS_NR_PRESET"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "dlss_nr_scale",
+        "DLSS NR working scale",
+        "Neural working resolution before guided upsample. 67% is default; 100% runs native SDR directly.",
+        SettingTarget::DlssNrScale,
+        DLSS_NR_SCALE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_DLSS_NR_SCALE"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "dlss_nr_style",
+        "DLSS NR style",
+        "Neural color grade: Natural (neutral, fastest), Cinematic, or Vivid.",
+        SettingTarget::DlssNrStyle,
+        DLSS_NR_STYLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_DLSS_NR_STYLE"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "dlss_nr_intensity",
+        "DLSS NR intensity",
+        "Neural rendering blend strength from 25% to 100% (100% is default).",
+        SettingTarget::DlssNrIntensity,
+        DLSS_NR_INTENSITY_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_DLSS_NR_INTENSITY"),
+    ),
     block_opt(
         MenuTab::Display,
         "scaling_mode",
         "Render scale (title's)",
-        "The title's native render ratio relative to output size (ignored when DLSS or FSR is active).",
+        "The title's native render ratio relative to output size (ignored when DLSS, FSR or XeSS is active).",
         0x594,
         FieldKind::I32,
         TITLE_SCALING_CHOICES,
@@ -762,6 +988,36 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Reset,
         None,
     ),
+    make_opt(
+        MenuTab::Display,
+        "tc_film_grain",
+        "Film grain",
+        "Live CTimecycle film grain intensity scale (Off removes postfx_noise; default leaves console stock).",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::FilmGrain),
+        TC_FILM_GRAIN_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_FILM_GRAIN"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "tc_chromatic_aberration",
+        "Chromatic aberration",
+        "Live CTimecycle lens color-fringing scale (Off removes chromatic aberration; default leaves console stock).",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::ChromaticAberration),
+        UNIT_PERCENT_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_CHROMATIC_ABERRATION"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "tc_vignette",
+        "Vignette",
+        "Live CTimecycle screen-edge darkening scale (preserves scripted fade-to-black sequences).",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::Vignette),
+        TC_VIGNETTE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_VIGNETTE"),
+    ),
     // =========================================================================
     // Overlay
     // =========================================================================
@@ -802,23 +1058,18 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Graphics,
         "console_profile",
         "Profile Type",
-        "Console hardware profile reported to the title (memory budgets, FidelityFX shader paths, and base preset).",
+        "Choose the startup profile. PS5 Pro applies graphics defaults while retaining Series X hardware and memory budgets.",
         SettingTarget::ConsoleProfile,
-        &[opt("series-x", 0.0), opt("series-s", 1.0)],
+        // Menu order differs from the persisted numbers. Legacy 1 means Series S.
+        &[
+            opt("series-x", 0.0),
+            opt("ps5-pro", 2.0),
+            opt("series-s", 1.0),
+        ],
         ApplyTiming::Start(
             "the title sets its console memory pools and base rendering profile once, at start",
         ),
         Some("PEGASUS_CONSOLE_PROFILE"),
-    ),
-    make_opt(
-        MenuTab::Graphics,
-        "full_rt",
-        "Full ray tracing",
-        "Ray tracing without the console's economies: every reflection ray, densest shadow rays, top dials. Best with DLSS-RR.",
-        SettingTarget::FullRt,
-        TOGGLE_CHOICES,
-        ApplyTiming::Start("the title's ray tracing programs and dials are chosen once, at start"),
-        Some("PEGASUS_FULL_RT"),
     ),
     make_opt(
         MenuTab::Graphics,
@@ -853,6 +1104,26 @@ pub const SETTINGS: &[OptionSpec] = &[
         TOGGLE_CHOICES,
         ApplyTiming::Now,
         Some("PEGASUS_HIGH_VRAM_RESIDENT"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "fg_rt_water",
+        "Pure RT Water Reflections",
+        "Pure DXR 1.2 water reflections without SSR fallback or budget culling. Live toggle (no restart).",
+        SettingTarget::FgRtWater,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_FG_RT_WATER"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "fg_rt_lights",
+        "Full-Rate RT Lights & Shadows",
+        "Full adaptive local RT lights & 1/2 RPP HQ sun shadows. Live (needs RT local shadows On).",
+        SettingTarget::FgRtLights,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_FG_RT_LIGHTS"),
     ),
     gfx_field(
         "global_illumination_quality",
@@ -1042,6 +1313,36 @@ pub const SETTINGS: &[OptionSpec] = &[
         FieldKind::F32,
         LOD_SCALE_CHOICES,
         ApplyTiming::Now,
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "tc_rt_reflection_roughness",
+        "RT reflection roughness",
+        "Extends live RT reflection roughness cutoff (0.55-0.70 High, 0.85-1.00 Ultra) and ray budgets.",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::RtReflectionRoughness),
+        TC_HIGH_ULTRA_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_RT_REFLECTION_ROUGHNESS"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "tc_gi_probe_bounce",
+        "GI probe & bounce",
+        "Raises live GI probe gather/shading budgets, screen-probe ray length, and multi-bounce intensity.",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::GiProbeBounce),
+        TC_HIGH_ULTRA_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_GI_PROBE_BOUNCE"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "tc_crystal_water",
+        "Crystal water",
+        "Blocks cheap-water downgrades (High) and enables the second refraction pass plus caustic boost (Ultra).",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::CrystalWater),
+        TC_HIGH_ULTRA_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_CRYSTAL_WATER"),
     ),
     // =========================================================================
     // Advanced
@@ -1593,6 +1894,57 @@ pub const SETTINGS: &[OptionSpec] = &[
         ],
         ApplyTiming::Now,
     ),
+    // Append to keep prior slot indices stable. F1 and the INI group entries by page.
+    make_opt(
+        MenuTab::Display,
+        "gameplay_view_width",
+        "Gameplay FOV width (%)",
+        "100% is the normal width. Higher values widen the gameplay view. Cutscenes are unchanged.",
+        SettingTarget::GameplayViewWidth,
+        &[
+            opt("100", 100.0),
+            opt("105", 105.0),
+            opt("110", 110.0),
+            opt("115", 115.0),
+            opt("120", 120.0),
+        ],
+        ApplyTiming::Start("the title reads this setting once, at start"),
+        None,
+    ),
+    make_opt(
+        MenuTab::Display,
+        "hud_safeframe",
+        "HUD safe frame",
+        "Minimap and HUD edges on 16:10 or ultrawide outputs. Auto keeps the game's margins.",
+        SettingTarget::HudSafeframe,
+        &[
+            opt("auto", 0.0),
+            opt("centered", 1.0),
+            opt("full_width", 2.0),
+        ],
+        ApplyTiming::Start("the title reads this setting once, at start"),
+        None,
+    ),
+    make_opt(
+        MenuTab::Advanced,
+        "tc_smooth_slod_fade",
+        "Super-LOD fade",
+        "Softens distant Super-LOD transition curves and extends far SLOD1/SLOD2 fade distances.",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::SmoothSlodFade),
+        TC_SLOD_FADE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_SMOOTH_SLOD_FADE"),
+    ),
+    make_opt(
+        MenuTab::Advanced,
+        "tc_rt_bvh_distance",
+        "RT BVH distance",
+        "Extends live ray-tracing BVH reach by reducing angular falloff and raising ped/vehicle BVH radii.",
+        SettingTarget::Timecycle(crate::timecycle::TimecycleDial::RtBvhDistance),
+        TC_HIGH_ULTRA_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TC_RT_BVH_DISTANCE"),
+    ),
 ];
 
 #[cfg(test)]
@@ -1642,10 +1994,67 @@ mod tests {
     }
 
     #[test]
-    fn packed_resolution_round_trips_exact_dimensions() {
-        for &(w, h) in &[(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
-            assert_eq!(unpack_size(pack_size(w, h)), (w, h));
+    fn xess_is_an_explicit_independent_choice_after_the_legacy_providers() {
+        for (key, env, legacy) in [
+            (
+                "upscaler",
+                "PEGASUS_UPSCALER",
+                &[("dlss", 1.0), ("fsr", 2.0), ("off", 0.0)][..],
+            ),
+            (
+                "frame_generator",
+                "PEGASUS_FRAME_GENERATOR",
+                &[("dlss", 1.0), ("fsr", 2.0)][..],
+            ),
+        ] {
+            let setting = find_setting(key);
+            assert_eq!(setting.env, Some(env));
+            assert_eq!(
+                setting.target.layer_default(),
+                Some("DLSS where available, else FSR")
+            );
+            let (last, rest) = setting.choices.split_last().unwrap();
+            assert_eq!(*last, opt("xess", 3.0));
+            assert!(
+                rest.iter()
+                    .map(|c| (c.text, c.value))
+                    .eq(legacy.iter().copied())
+            );
         }
+        assert_eq!(
+            SettingTarget::FrameGenerationEnabled.layer_default(),
+            Some("off")
+        );
+    }
+
+    #[test]
+    fn output_presets_keep_legacy_indices_and_exact_packed_dimensions() {
+        let output = find_setting("resolution");
+        assert_eq!(output.env, Some("PEGASUS_RESOLUTION"));
+        assert!(matches!(output.when, ApplyTiming::Start(_)));
+        let expected = [
+            (3840, 2160),
+            (2560, 1440),
+            (1920, 1080),
+            (1664, 936),
+            (1280, 720),
+            (1920, 1200),
+            (2560, 1600),
+            (3840, 2400),
+            (2560, 1080),
+            (3440, 1440),
+            (3840, 1600),
+            (5120, 1440),
+        ];
+        assert_eq!(output.choices.len(), expected.len());
+        for (choice, (w, h)) in output.choices.iter().zip(expected) {
+            assert_eq!(choice.text, format!("{w}x{h}"));
+            assert_eq!(choice.value, f64::from((w << 16) | h));
+            assert_eq!(unpack_size(choice.value), (w, h));
+            assert_eq!(is_extended_output_size(w, h), w * 9 != h * 16);
+        }
+        assert!(!is_extended_output_size(3200, 2000));
+        assert!(!is_extended_output_size(3439, 65536 + 1440));
     }
 
     fn find_setting(key: &str) -> &'static OptionSpec {
@@ -1653,6 +2062,46 @@ mod tests {
             .iter()
             .find(|s| s.key == key)
             .unwrap_or_else(|| panic!("missing setting {key}"))
+    }
+
+    #[test]
+    fn ps5_pro_dials_match_title_fields_and_choices() {
+        let expected = [
+            ("bvh_quality", 0x4F8, "ultra"),
+            ("global_illumination_quality", 0x4A8, "high"),
+            ("shadow_alpha_shadow_quality", 0x59C, "full"),
+            ("rt_directional_shadows", 0x588, "on"),
+            ("rt_local_shadows", 0x58C, "on"),
+            ("directional_shadow_quality", 0x4A0, "1280"),
+            ("local_shadow_quality", 0x4B8, "low"),
+        ];
+        assert_eq!(PS5_PRO_BASE_DIALS.len(), expected.len());
+        for (key, at, text) in expected {
+            let spec = find_setting(key);
+            assert_eq!(
+                spec.target,
+                SettingTarget::Field {
+                    at,
+                    kind: FieldKind::I32
+                }
+            );
+            let raw = spec.choices.iter().find(|c| c.text == text).unwrap().value;
+            assert!(PS5_PRO_BASE_DIALS.contains(&(key, raw)), "{key}");
+        }
+        let scale = find_setting("motion_blur_scale");
+        assert_eq!(
+            scale.target,
+            SettingTarget::Field {
+                at: 0x574,
+                kind: FieldKind::F32
+            }
+        );
+        assert!(
+            scale
+                .choices
+                .contains(&opt("1.5", PS5_PRO_MOTION_BLUR_SCALE))
+        );
+        assert!(is_legacy_ignored_key("rt_lod_light_shadows"));
     }
 
     #[test]
@@ -1740,12 +2189,13 @@ mod tests {
             assert_eq!(spec.choices.len(), count, "{key}");
         }
 
-        assert_eq!(LEGACY_IGNORED_KEYS.len(), 15);
+        assert_eq!(LEGACY_IGNORED_KEYS.len(), 16);
+        assert!(is_legacy_ignored_key("full_rt"));
         for retired in LEGACY_IGNORED_KEYS {
             assert!(is_legacy_ignored_key(retired));
             assert!(
                 !SETTINGS.iter().any(|s| s.key == *retired),
-                "retired placebo {retired} must not be exposed in SETTINGS"
+                "retired setting {retired} must not be exposed in SETTINGS"
             );
         }
     }
@@ -1755,7 +2205,6 @@ mod tests {
         for start_key in [
             "resolution",
             "console_profile",
-            "full_rt",
             "disable_local_exposure",
             "vrs_enabled",
             "bvh_quality",
@@ -1806,8 +2255,30 @@ mod tests {
             "shadow_grass_shadows",
             "decal_quality",
             "imposter_quality",
+            "tc_film_grain",
+            "tc_chromatic_aberration",
+            "tc_vignette",
+            "tc_rt_reflection_roughness",
+            "tc_gi_probe_bounce",
+            "tc_crystal_water",
+            "tc_smooth_slod_fade",
+            "tc_rt_bvh_distance",
+            "fg_rt_water",
+            "fg_rt_lights",
         ] {
             assert_eq!(find_setting(now_key).when, ApplyTiming::Now, "{now_key}");
+        }
+    }
+
+    #[test]
+    fn all_eight_timecycle_dials_match_enum_keys_env_vars_and_console_defaults() {
+        for dial in crate::timecycle::TimecycleDial::ALL {
+            let spec = find_setting(dial.key());
+            assert_eq!(spec.target, SettingTarget::Timecycle(dial));
+            assert_eq!(spec.target.layer_default(), Some("console_default"));
+            assert!(!spec.target.writes_title_block());
+            assert_eq!(spec.env, Some(dial.env_var()));
+            assert_eq!(spec.when, ApplyTiming::Now);
         }
     }
 }

@@ -15,7 +15,7 @@ pub use crate::mip_catalog::DirectCallSite as CallSite;
 pub use gameplay::{
     AudioMixUnlockSpec as AudioMixUnlock, RainHeightSpec as RainHeightRange,
     SettingsMgrSpec as SettingsManager, SharpenMirrorSpec as SharpenMirror,
-    SpeechDiagSpec as Speech,
+    SpeechDiagSpec as Speech, TimecycleHookSpec as Timecycle,
 };
 pub use memory::{
     BufferPiecesCalls as PiecesCalls, BufferPiecesGlobals as PiecesGlobals,
@@ -124,6 +124,7 @@ pub struct BuildHookCatalog {
     pub speech: Option<gameplay::SpeechDiagSpec>,
     pub audio_mix_unlock: Option<gameplay::AudioMixUnlockSpec>,
     pub sphere_cull: Option<DetourTarget>,
+    pub timecycle: Option<gameplay::TimecycleHookSpec>,
     pub constant_alignments: IndexSlice,
 }
 
@@ -235,6 +236,42 @@ mod tests {
         assert_eq!(
             mirror.verify_rva as i64 + 16 + disp,
             mirror.global_rva as i64
+        );
+
+        let tc = cat.timecycle.expect("timecycle");
+        verify_detour_target(tc.apply_modifiers);
+        assert_eq!(tc.copy_verify_bytes.len(), 24);
+        let dst_disp = i32::from_le_bytes(tc.copy_verify_bytes[7..11].try_into().unwrap()) as i64;
+        let src_disp = i32::from_le_bytes(tc.copy_verify_bytes[14..18].try_into().unwrap()) as i64;
+        let copy_len =
+            u32::from_le_bytes(tc.copy_verify_bytes[20..24].try_into().unwrap()) as usize;
+        assert_eq!(
+            tc.copy_verify_rva as i64 + 11 + dst_disp,
+            tc.render_frame_rva as i64
+        );
+        assert_eq!(
+            tc.copy_verify_rva as i64 + 18 + src_disp,
+            tc.update_frame_rva as i64
+        );
+        assert_eq!(copy_len, tc.frame_bytes);
+        assert_eq!(tc.update_frame_rva + tc.frame_bytes, tc.render_frame_rva);
+        assert_eq!(tc.var_count, crate::timecycle::TIMECYCLE_VAR_COUNT);
+        assert_eq!(tc.frame_bytes, crate::timecycle::TIMECYCLE_FRAME_BYTES);
+
+        assert_eq!(tc.refl_rough_load_verify_bytes.len(), 8);
+        let load_disp =
+            i32::from_le_bytes(tc.refl_rough_load_verify_bytes[4..8].try_into().unwrap()) as i64;
+        assert_eq!(
+            tc.refl_rough_load_verify_rva as i64 + 8 + load_disp,
+            tc.refl_rough_cap_rva as i64
+        );
+
+        assert_eq!(tc.refl_rough_store_verify_bytes.len(), 8);
+        let store_disp =
+            i32::from_le_bytes(tc.refl_rough_store_verify_bytes[4..8].try_into().unwrap()) as i64;
+        assert_eq!(
+            tc.refl_rough_store_verify_rva as i64 + 8 + store_disp,
+            tc.refl_rough_cap_rva as i64
         );
     }
 }

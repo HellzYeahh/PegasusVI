@@ -134,6 +134,12 @@ pub(super) fn give_back<Held>(
 }
 
 impl HostHeap {
+    /// Approximate number of free slots remaining in the dynamic descriptor ring.
+    #[inline]
+    pub(crate) fn dynamic_free(&self) -> u32 {
+        self.ring.free.load(Relaxed)
+    }
+
     /// Takes `n` free dynamic slots in a row (view heaps only) until
     /// [`HostHeap::release`]: the first one's heap index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {

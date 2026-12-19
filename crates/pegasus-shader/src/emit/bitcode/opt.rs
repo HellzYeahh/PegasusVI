@@ -83,6 +83,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A raw, structured, or RTAS buffer handle annotation (`shape == 11 | 12 | 16`).
+    pub raw_buffers: bool,
 }
 
 /// Single slot inside [`ExprTable`]; `inst == u32::MAX` denotes an unoccupied bucket.
@@ -563,7 +565,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
-            self.pegasus_optimise_post_dce(passes);
+            if self.pegasus_optimise_post_dce(passes) {
+                self.drop_dead();
+            }
         }
     }
 
@@ -1163,7 +1167,80 @@ impl Module {
             u32::from(shader::SLOT_SHIFTS),
             u32::from(shader::SLOT_STRIDES),
         ];
-        res_class == 0 && space == shader::ROOT_CBV_SPACE && host_slots.contains(&lower_reg)
+        if res_class == 0 && space == shader::ROOT_CBV_SPACE && host_slots.contains(&lower_reg) {
+            return true;
+        }
+        // Promoted Direct Iron `RawCbvSrv` (`t<reg>, space2`, shape 11) is an immutable
+        // constant buffer and never aliases shader UAV writes.
+        if res_class == 0 && space == shader::PROMOTED_SPACE {
+            let is_raw_shape = ann_args
+                .get(2)
+                .and_then(|&v| match v {
+                    V::Const(cid) => match &self.consts[cid as usize].1 {
+                        Const::Aggregate(fields) => {
+                            fields
+                                .first()
+                                .and_then(|&f0| match self.consts[f0 as usize].1 {
+                                    Const::Int(shape) => Some(shape == 11),
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or(false);
+            return is_raw_shape;
+        }
+        false
+    }
+
+    /// Returns a 256-slot lookup table marking which `ROOT_CBV_SPACE` (`space 1`) SRV
+    /// registers (`t<slot>`) have at least one live `dx.op.createHandleFromBinding`
+    /// instruction in reachable blocks after optimization.
+    pub(crate) fn live_root_srv_slots(&self) -> [bool; 256] {
+        let mut live = [false; 256];
+        let Some(bind_fn) = self
+            .funcs
+            .iter()
+            .position(|decl| decl.name == "dx.op.createHandleFromBinding")
+            .map(|fid| fid as u32)
+        else {
+            return live;
+        };
+        let reached = self.reached();
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &iid in &blk.body {
+                let Op::Call(callee, args) = &self.insts[iid as usize].op else {
+                    continue;
+                };
+                if *callee != bind_fn {
+                    continue;
+                }
+                let Some(&V::Const(res_bind_cid)) = args.get(1) else {
+                    continue;
+                };
+                let Const::Aggregate(elems) = &self.consts[res_bind_cid as usize].1 else {
+                    continue;
+                };
+                let read_u32 = |slot: usize| -> Option<u32> {
+                    let &cid = elems.get(slot)?;
+                    match self.consts[cid as usize].1 {
+                        Const::Int(raw) => Some(raw as u32),
+                        _ => None,
+                    }
+                };
+                if let (Some(lower_reg), Some(space), Some(res_class)) =
+                    (read_u32(0), read_u32(2), read_u32(3))
+                    && res_class == 0
+                    && space == shader::ROOT_CBV_SPACE
+                    && lower_reg < 256
+                {
+                    live[lower_reg as usize] = true;
+                }
+            }
+        }
+        live
     }
 
     /// Runs [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], and [`FIXED`] together in
@@ -1548,6 +1625,14 @@ impl Module {
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
+                if ann_fn_id == Some(*f)
+                    && let Some((kind, _)) = annotation(V::Inst(i))
+                {
+                    let shape = kind & 0xFF;
+                    if shape == 11 || shape == 12 || shape == 16 {
+                        u.raw_buffers = true;
+                    }
+                }
                 match fn_tags[*f as usize] {
                     OpFeatureTag::WaveQuad => u.wave_ops = true,
                     OpFeatureTag::HeapHandle => {

@@ -20,13 +20,35 @@ pub(super) struct Op {
     pub(super) place: Option<(ID3D12Heap, u32)>,
 }
 
+/// Keep classification with the ranges, including NULL ranges. A single
+/// piece in either list makes the entire batch visible to the copy queue.
+struct Changes<T> {
+    ops: Vec<T>,
+    geometry: bool,
+}
+
+impl<T> Changes<T> {
+    fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            geometry: false,
+        }
+    }
+
+    fn push(&mut self, kind: Purpose, op: T) {
+        self.geometry |= kind == Purpose::Geometry;
+        self.ops.push(op);
+    }
+
+    fn batch(&self, maps: &Self) -> Option<bool> {
+        (!self.ops.is_empty() || !maps.ops.is_empty()).then_some(self.geometry || maps.geometry)
+    }
+}
+
 /// What one send gathers under the registry's lock and does after it.
 struct Work {
-    maps: Vec<Op>,
-    unmaps: Vec<Op>,
-    /// Whether a chunk of the pieces' buffers is among those mapped (see the module's "Queue
-    /// work").
-    geometry_mapped: bool,
+    maps: Changes<Op>,
+    unmaps: Changes<Op>,
     /// Pieces whose chunks are being mapped to NULL, and buffers that ended.
     pieces_back: Vec<crate::heaps::TileRun>,
     buffers_gone: Vec<ID3D12Resource>,
@@ -47,9 +69,8 @@ fn to_null(resource: &ID3D12Resource, chunk_bytes: u64, index: u32) -> Op {
 /// since `now - IDLE_US` or before, and every chunk of an ended buffer, mapped to NULL.
 fn gather(now: u64) -> Work {
     let mut gathered = Work {
-        maps: Vec::new(),
-        unmaps: Vec::new(),
-        geometry_mapped: false,
+        maps: Changes::new(),
+        unmaps: Changes::new(),
         pieces_back: Vec::new(),
         buffers_gone: Vec::new(),
     };
@@ -66,15 +87,17 @@ fn gather(now: u64) -> Work {
             continue;
         }
         chunk.sent = true;
-        gathered.geometry_mapped |= buffer.kind == Purpose::Geometry;
         let per_chunk = (buffer.chunk_bytes / TILE) as u32;
         let heap_tile = (chunk.piece.heap_offset() / TILE) as u32;
-        gathered.maps.push(Op {
-            tile: per_chunk * index,
-            tiles: per_chunk,
-            resource: buffer.d3d.clone(),
-            place: Some((chunk.piece.backing_heap().clone(), heap_tile)),
-        });
+        gathered.maps.push(
+            buffer.kind,
+            Op {
+                tile: per_chunk * index,
+                tiles: per_chunk,
+                resource: buffer.d3d.clone(),
+                place: Some((chunk.piece.backing_heap().clone(), heap_tile)),
+            },
+        );
         counts::of(buffer.kind).chunk_mapped();
     }
     let idle_us = if crate::resident::is_active() {
@@ -105,7 +128,7 @@ fn gather(now: u64) -> Work {
         };
         gathered
             .unmaps
-            .push(to_null(&buffer.d3d, buffer.chunk_bytes, index));
+            .push(buffer.kind, to_null(&buffer.d3d, buffer.chunk_bytes, index));
         gathered.pieces_back.push(chunk.piece);
         counts::of(buffer.kind).chunk_unmapped(buffer.chunk_bytes);
     }
@@ -117,7 +140,7 @@ fn gather(now: u64) -> Work {
         for (index, chunk) in buffer.chunks {
             gathered
                 .unmaps
-                .push(to_null(&buffer.d3d, buffer.chunk_bytes, index));
+                .push(buffer.kind, to_null(&buffer.d3d, buffer.chunk_bytes, index));
             gathered.pieces_back.push(chunk.piece);
             class.chunk_unmapped(buffer.chunk_bytes);
         }
@@ -140,14 +163,11 @@ pub(crate) fn send(on: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let mut work = gather(now);
-    if !work.unmaps.is_empty() {
-        on.tiles_send(true, |queue| update(queue, &mut work.unmaps));
-    }
-    if !work.maps.is_empty() {
-        on.tiles_send(false, |queue| update(queue, &mut work.maps));
-    }
-    if work.geometry_mapped {
-        on.tiles_mapped_on_graphics();
+    if let Some(geometry) = work.unmaps.batch(&work.maps) {
+        on.tiles_send(geometry, |queue| {
+            update(queue, &mut work.unmaps.ops);
+            update(queue, &mut work.maps.ops);
+        });
     }
     // The buffers go before their pieces, so no buffer left maps a piece that went back.
     if !work.pieces_back.is_empty() || !work.buffers_gone.is_empty() {
@@ -212,5 +232,29 @@ pub(super) fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Changes, Purpose::*};
+
+    #[test]
+    fn geometry_orders_both_map_and_null_even_in_mixed_batches() {
+        let mut maps = Changes::new();
+        let mut nulls = Changes::new();
+        assert_eq!(nulls.batch(&maps), None);
+        maps.push(Positions, 0);
+        nulls.push(Structures, 1);
+        assert_eq!(nulls.batch(&maps), Some(false));
+
+        let mut pieces = Changes::new();
+        pieces.push(Geometry, 2);
+        let empty = Changes::new();
+        assert_eq!(empty.batch(&pieces), Some(true));
+        assert_eq!(pieces.batch(&empty), Some(true));
+        pieces.push(Structures, 3);
+        assert_eq!(nulls.batch(&pieces), Some(true));
+        assert_eq!(pieces.batch(&maps), Some(true));
     }
 }

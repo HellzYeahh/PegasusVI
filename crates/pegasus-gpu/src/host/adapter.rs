@@ -75,6 +75,13 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, shared)
                 .ok()?;
         }
+        if pegasus_core::sim::sim_vram_bytes().is_some() {
+            let real_dedicated = self
+                .adapter_desc1()
+                .map_or(card.Budget, |desc| desc.DedicatedVideoMemory as u64);
+            card.Budget = pegasus_core::sim::clamp_vram_budget(card.Budget, real_dedicated);
+            card.AvailableForReservation = card.AvailableForReservation.min(card.Budget);
+        }
         Some(groups)
     }
 
@@ -145,8 +152,9 @@ impl Host {
     /// 0 where it cannot be asked. Unlike [`Self::video_memory`]'s budget it
     /// does not move with other processes or `--card-budget`.
     pub(crate) fn card_memory_bytes(&self) -> u64 {
-        self.adapter_desc1()
-            .map_or(0, |desc| desc.DedicatedVideoMemory as u64)
+        self.adapter_desc1().map_or(0, |desc| {
+            pegasus_core::sim::clamp_vram_dedicated(desc.DedicatedVideoMemory as u64)
+        })
     }
 
     /// Whether the host adapter is AMD's.
@@ -166,7 +174,7 @@ impl Host {
         let desc = self.adapter_desc1()?;
         Some((
             description_text(&desc.Description),
-            desc.DedicatedVideoMemory as u64,
+            pegasus_core::sim::clamp_vram_dedicated(desc.DedicatedVideoMemory as u64),
         ))
     }
 

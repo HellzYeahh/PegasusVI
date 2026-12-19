@@ -96,7 +96,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(parent, x, y, width, height, (0, 0));
     let (ex_style, style) =
         adjust_window_styles(parent, ex_style, style, hidden_window_requested());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
@@ -124,9 +124,25 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
     let (ex_style, style) =
         adjust_window_styles(parent, ex_style, style, hidden_window_requested());
+    // Retail imports only the ANSI creation entry (+6793C48). +247853A
+    // passes the output pixels as the *outer* dimensions of
+    // its overlapped window. Fit the client instead, so the compositor gets
+    // the requested aspect even when the window needs a caption and borders.
+    let mut frame = RECT::default();
+    let border = if parent.is_null()
+        && style & wm::WS_OVERLAPPEDWINDOW == wm::WS_OVERLAPPEDWINDOW
+        && pegasus_game::settings::is_extended_output_size(width as u32, height as u32)
+        && crate::settings::requested_resolution() == Some((width as u32, height as u32))
+        // SAFETY: the rectangle is writable and the styles are the actual creation styles.
+        && unsafe { wm::AdjustWindowRectEx(&mut frame, style, i32::from(!menu.is_null()), ex_style) } != 0
+    {
+        (frame.right - frame.left, frame.bottom - frame.top)
+    } else {
+        (0, 0)
+    };
+    let (x, y, width, height) = fit(parent, x, y, width, height, border);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -150,12 +166,19 @@ pub extern "system" fn ShowWindow(hwnd: HWND, cmd_show: i32) -> i32 {
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+fn fit(
+    parent: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    border: (i32, i32),
+) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let fitted = fit_into(&area, width, height);
+    let fitted = fit_into(&area, width, height, border);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
@@ -164,7 +187,7 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
         requested_h = height,
         fitted_w = fitted.0,
         fitted_h = fitted.1,
-        "clamped oversized title window to desktop work area"
+        "fitted title window to desktop work area"
     );
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
@@ -174,18 +197,22 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
 /// (or is `CW_USEDEFAULT`).
-fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
-    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
+fn fit_into(area: &RECT, width: i32, height: i32, border: (i32, i32)) -> (i32, i32) {
+    let aw = area.right - area.left - border.0;
+    let ah = area.bottom - area.top - border.1;
+    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 {
         return (width, height);
+    }
+    if width <= aw && height <= ah {
+        return (width + border.0, height + border.1);
     }
     let scale = f64::min(
         f64::from(aw) / f64::from(width),
         f64::from(ah) / f64::from(height),
     );
     (
-        (f64::from(width) * scale) as i32,
-        (f64::from(height) * scale) as i32,
+        (f64::from(width) * scale) as i32 + border.0,
+        (f64::from(height) * scale) as i32 + border.1,
     )
 }
 
@@ -393,6 +420,31 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_window_keeps_the_client_aspect_and_legacy_sizes() {
+        let area = RECT {
+            left: 100,
+            top: 50,
+            right: 2660,
+            bottom: 1450,
+        };
+        assert_eq!(fit_into(&area, 1920, 1200, (16, 39)), (1936, 1239));
+        assert_eq!(fit_into(&area, 1920, 1080, (0, 0)), (1920, 1080));
+        assert_eq!(fit_into(&area, 0, 0, (0, 0)), (0, 0));
+        for (w, h) in [
+            (2560, 1600),
+            (3840, 2400),
+            (2560, 1080),
+            (3440, 1440),
+            (3840, 1600),
+            (5120, 1440),
+        ] {
+            let (outer_w, outer_h) = fit_into(&area, w, h, (16, 39));
+            assert!(outer_w <= 2560 && outer_h <= 1400);
+            assert!(((outer_w - 16) * h - (outer_h - 39) * w).abs() <= w);
+        }
+    }
 
     #[test]
     fn hidden_window_strips_visible_from_top_level_and_suppresses_show() {

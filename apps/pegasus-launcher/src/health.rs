@@ -60,8 +60,52 @@ pub struct HealthCheckItem {
     pub action: Option<HealthAction>,
 }
 
+/// File inventory only. The runner validates ABI, device support and actual use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XessFiles {
+    pub sr: bool,
+    pub fg: bool,
+    pub xell: bool,
+}
+
+impl XessFiles {
+    pub fn inspect(runtime_root: &Path) -> Self {
+        Self::for_runner(&pegasus_exe_path(runtime_root), Path::is_file)
+    }
+
+    fn for_runner(runner: &Path, exists: impl Fn(&Path) -> bool) -> Self {
+        let Ok(runner) = std::path::absolute(runner) else {
+            return Self::default();
+        };
+        let Some(parent) = runner.parent() else {
+            return Self::default();
+        };
+        let dir = parent.join("xess");
+        Self {
+            sr: exists(&dir.join("libxess.dll")),
+            fg: exists(&dir.join("libxess_fg.dll")),
+            xell: exists(&dir.join("libxell.dll")),
+        }
+    }
+
+    pub fn fg_files(self) -> bool {
+        self.fg && self.xell
+    }
+
+    pub fn fg_hint(self) -> &'static str {
+        match (self.fg, self.xell) {
+            (true, true) => "XeSS FG files found",
+            (true, false) => "XeSS FG needs libxell.dll",
+            (false, true) => "XeSS FG needs libxess_fg.dll",
+            (false, false) => "XeSS FG and XeLL files missing",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HealthReport {
+    // Optional file inventory is excluded from both required and healthy totals.
+    pub xess: XessFiles,
     pub items: Vec<HealthCheckItem>,
     pub ok_count: usize,
     pub warn_count: usize,
@@ -257,7 +301,8 @@ pub fn run_health_checks(
                 status: HealthStatus::Optional,
                 summary: "DLSS SR+FG ready · Ray Reconstruction (nvngx_dlssd.dll) not installed"
                     .to_owned(),
-                detail: "Optional denoiser pack for Full Ray Tracing mode.".to_owned(),
+                detail: "Optional NVIDIA ray-tracing denoiser pack (DLSS Ray Reconstruction)."
+                    .to_owned(),
                 action: Some(HealthAction::InstallDlssRr),
             });
         }
@@ -266,10 +311,10 @@ pub fn run_health_checks(
             title: "NVIDIA DLSS SR+FG & Ray Reconstruction".to_owned(),
             status: HealthStatus::Optional,
             summary: format!(
-                "Optional (NVIDIA RTX only — {} detected; FSR 3 active)",
+                "Optional (NVIDIA RTX only — {} detected)",
                 hw.gpu_vendor.label()
             ),
-            detail: "AMD FidelityFX FSR 3.1 upscaling & frame generation are used automatically."
+            detail: "The runner checks support for the selected upscaler and frame generator."
                 .to_owned(),
             action: None,
         });
@@ -412,9 +457,38 @@ pub fn run_health_checks(
         .count();
 
     HealthReport {
+        xess: XessFiles::inspect(runtime_root),
         items,
         ok_count,
         warn_count,
         missing_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_files_are_independent_and_only_checked_beside_the_runner() {
+        let runner = Path::new(r"C:\runtime\bin\pegasus.exe");
+        for mask in 0u8..8 {
+            let files = XessFiles::for_runner(runner, |file| {
+                assert_eq!(file.parent(), Some(Path::new(r"C:\runtime\bin\xess")));
+                let bit = match file.file_name().unwrap().to_str().unwrap() {
+                    "libxess.dll" => 1,
+                    "libxess_fg.dll" => 2,
+                    "libxell.dll" => 4,
+                    _ => panic!("unexpected XeSS file"),
+                };
+                mask & bit != 0
+            });
+            assert_eq!(files.sr, mask & 1 != 0);
+            assert_eq!(files.fg_files(), mask & 6 == 6);
+            assert_eq!(files.xell, mask & 4 != 0);
+            if files.fg && !files.xell {
+                assert!(files.fg_hint().contains("libxell.dll"));
+            }
+        }
     }
 }

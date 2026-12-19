@@ -189,6 +189,81 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
+        // Compiler 3.0 direct `space2` promoted CBVs and compact SRV/UAV tables.
+        let mut promoted_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+        let mut promoted_tables: Vec<(D3D12_SHADER_VISIBILITY, usize, usize)> = Vec::new();
+        for &(s, vis) in stages {
+            if s.promoted.is_empty() {
+                continue;
+            }
+            let first_range = promoted_ranges.len();
+            let mut table_offset = 0u32;
+            for b in &s.promoted {
+                match b.kind {
+                    super::PromotedKind::Cbv => {
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: b.register,
+                                    RegisterSpace: super::PROMOTED_SPACE,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
+                            },
+                            ShaderVisibility: vis,
+                        });
+                    }
+                    super::PromotedKind::RawCbvSrv => {
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: b.register,
+                                    RegisterSpace: super::PROMOTED_SPACE,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
+                            },
+                            ShaderVisibility: vis,
+                        });
+                    }
+                    super::PromotedKind::Srv | super::PromotedKind::Uav => {
+                        let range_type = match b.kind {
+                            super::PromotedKind::Srv => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                            super::PromotedKind::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                            super::PromotedKind::Cbv | super::PromotedKind::RawCbvSrv => {
+                                D3D12_DESCRIPTOR_RANGE_TYPE_CBV
+                            }
+                        };
+                        promoted_ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                            RangeType: range_type,
+                            NumDescriptors: 1,
+                            BaseShaderRegister: b.register,
+                            RegisterSpace: super::PROMOTED_SPACE,
+                            OffsetInDescriptorsFromTableStart: table_offset,
+                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                        });
+                        table_offset += 1;
+                    }
+                }
+            }
+            let range_count = promoted_ranges.len() - first_range;
+            if range_count > 0 {
+                promoted_tables.push((vis, first_range, range_count));
+            }
+        }
+        for (vis, first_range, range_count) in promoted_tables {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        pDescriptorRanges: promoted_ranges[first_range..].as_ptr(),
+                        NumDescriptorRanges: range_count as u32,
+                    },
+                },
+                ShaderVisibility: vis,
+            });
+        }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
             for (n, d) in s.static_samplers.iter().enumerate() {
@@ -599,5 +674,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0u32; 2],
         constant_reads: Vec::default(),
         slot_views: Vec::default(),
+        promoted: Vec::default(),
+        writes_resource_heap: false,
     }
 }

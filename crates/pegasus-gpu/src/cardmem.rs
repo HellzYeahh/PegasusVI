@@ -65,6 +65,8 @@ pub(crate) struct CardFigures {
     pub(crate) system_budget: u64,
     /// OS/DXGI-reported current local VRAM usage.
     pub(crate) in_use: u64,
+    /// OS/DXGI-reported current non-local shared PC memory usage (WDDM spill).
+    pub(crate) shared_in_use: u64,
 }
 
 const MIN_TARGET_MARGIN: u64 = 256 << 20;
@@ -189,7 +191,7 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
             let dedicated = h.card_memory_bytes();
             let figs = h
                 .video_memory()
-                .map(|[dxgi_budget, dxgi_used, ..]| CardFigures {
+                .map(|[dxgi_budget, dxgi_used, _, shared_used]| CardFigures {
                     budget_bytes: if cli_cap == 0 {
                         dxgi_budget
                     } else {
@@ -197,6 +199,7 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
                     },
                     system_budget: dxgi_budget,
                     in_use: dxgi_used,
+                    shared_in_use: shared_used,
                 });
             (figs, dedicated)
         })
@@ -216,6 +219,7 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
             dedicated_bytes,
             f.budget_bytes,
             f.in_use,
+            f.shared_in_use,
             crate::resident::is_active(),
         );
     }
@@ -268,7 +272,7 @@ pub fn mip_drop() -> u32 {
     let user = STATE.mip_drop_levels.load(Ordering::Relaxed) as u32;
     if crate::low_vram::is_active() {
         user.max(crate::low_vram::auto_mip_drop())
-            .min(MAX_MIP_DROP_LEVELS)
+            .min(crate::low_vram::MAX_AUTO_MIP_DROP)
     } else {
         user
     }
@@ -308,7 +312,7 @@ pub(crate) fn may_place(amount: u64) -> bool {
         return true;
     };
     let placeable_limit = if crate::resident::is_active() {
-        if crate::resident::pressure() != crate::resident::Pressure::Normal {
+        if crate::resident::vram_pressure() != crate::resident::Pressure::Normal {
             return false;
         }
         crate::resident::soft_ceiling(figs.budget_bytes)
@@ -402,7 +406,7 @@ pub(crate) fn line(acct: &HostAccount, kept_mips: u64) -> String {
     };
 
     let resident_tag = if crate::resident::is_active() {
-        crate::resident::pressure().label()
+        crate::resident::vram_pressure().label()
     } else {
         "off"
     };
@@ -436,6 +440,7 @@ mod tests {
             budget_bytes: budget_gib * GIB,
             system_budget: budget_gib * GIB,
             in_use: used_gib * GIB,
+            shared_in_use: 0,
         }
     }
 

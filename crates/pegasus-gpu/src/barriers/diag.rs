@@ -182,9 +182,10 @@ pub(super) fn describe(count: u32, at: *const u8, call: &Translation, recorded: 
         ""
     };
     format!(
-        "title barriers:{entries} -> {} global{extra}, {} dropped (SyncBefore NONE {no_before}, \
+        "title barriers:{entries} -> {} global, {} buffer{extra}, {} dropped (SyncBefore NONE {no_before}, \
          SyncAfter NONE {no_after}){feeds}; {recorded}",
         call.globals.len(),
+        call.buffers.len(),
         no_before + no_after,
     )
 }
@@ -193,18 +194,20 @@ pub(super) fn describe(count: u32, at: *const u8, call: &Translation, recorded: 
 /// each texture, kept for the list ([`BarrierMarks::said`]).
 pub(super) fn title_call(list: &HostList, count: u32, at: *const u8, call: &Translation) {
     list.note_op(|| {
-        let outcome = if call.globals.is_empty() && call.textures.is_empty() {
-            String::from("nothing recorded")
-        } else {
-            let entering = call.twin_copies.iter().filter(|c| c.entering).count();
-            let leaving = call.twin_copies.len() - entering;
-            format!(
-                "one Barrier call of {} global and {} texture barriers ({entering} twins given \
-                 their depth textures, {leaving} depth textures their twins)",
-                call.globals.len(),
-                call.textures.len(),
-            )
-        };
+        let outcome =
+            if call.globals.is_empty() && call.buffers.is_empty() && call.textures.is_empty() {
+                String::from("nothing recorded")
+            } else {
+                let entering = call.twin_copies.iter().filter(|c| c.entering).count();
+                let leaving = call.twin_copies.len() - entering;
+                format!(
+                    "one Barrier call of {} global, {} buffer and {} texture barriers ({entering} twins given \
+                     their depth textures, {leaving} depth textures their twins)",
+                    call.globals.len(),
+                    call.buffers.len(),
+                    call.textures.len(),
+                )
+            };
         describe(count, at, call, &outcome)
     });
     if call.whole_named.is_empty() && call.range_named.is_empty() {
@@ -658,7 +661,8 @@ pub(crate) mod tallies {
 
     /// A title call is read: what it became, counted.
     pub(in super::super) fn call_read(call: &Translation) {
-        let nothing = call.globals.is_empty() && call.textures.is_empty();
+        let nothing =
+            call.globals.is_empty() && call.buffers.is_empty() && call.textures.is_empty();
         for (counter, n) in [
             (PASSED, call.globals.len() as u64),
             (DROPPED_BEFORE, u64::from(call.skipped[0])),

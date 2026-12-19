@@ -169,12 +169,26 @@ static COPYBACK_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 static DRAWS_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 static DROPPED_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 
+/// Latest 1 Hz Omnissiah Frame Graph per-frame metrics packed as `f32` bits (`u32::MAX` = uninit).
+static FG_WAVES_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+static FG_PAR_LISTS_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+static FG_DRAWS_SAVED_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+static FG_RT_FUSED_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+
 /// Publishes the latest 1-second GPU busy, copyback, draw-call, and dropped-draw rates.
 pub(crate) fn second(busy_percent: f64, copyback_mb: f64, draws: f64, dropped: f64) {
     GPU_BUSY_BITS.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPYBACK_BITS.store((copyback_mb as f32).to_bits(), Ordering::Relaxed);
     DRAWS_BITS.store((draws as f32).to_bits(), Ordering::Relaxed);
     DROPPED_BITS.store((dropped as f32).to_bits(), Ordering::Relaxed);
+}
+
+/// Publishes the latest 1-second Omnissiah Frame Graph per-frame telemetry rates.
+pub(crate) fn second_framegraph(waves: f64, par_lists: f64, draws_saved: f64, rt_fused: f64) {
+    FG_WAVES_BITS.store((waves as f32).to_bits(), Ordering::Relaxed);
+    FG_PAR_LISTS_BITS.store((par_lists as f32).to_bits(), Ordering::Relaxed);
+    FG_DRAWS_SAVED_BITS.store((draws_saved as f32).to_bits(), Ordering::Relaxed);
+    FG_RT_FUSED_BITS.store((rt_fused as f32).to_bits(), Ordering::Relaxed);
 }
 
 pub(crate) use telemetry::on_frame as frame;
@@ -186,8 +200,9 @@ mod telemetry {
 
     use super::super::{Card, Line, Piece, PillSegment, RowStyle, Shade};
     use super::{
-        COPYBACK_BITS, DRAWS_BITS, DROPPED_BITS, GPU_BUSY_BITS, Ordering, OverlayStyle,
-        STYLE_REVISION, TOTAL_PRESENTS, VISIBILITY_EPOCH, current_epoch, style,
+        COPYBACK_BITS, DRAWS_BITS, DROPPED_BITS, FG_DRAWS_SAVED_BITS, FG_PAR_LISTS_BITS,
+        FG_RT_FUSED_BITS, FG_WAVES_BITS, GPU_BUSY_BITS, Ordering, OverlayStyle, STYLE_REVISION,
+        TOTAL_PRESENTS, VISIBILITY_EPOCH, current_epoch, style,
     };
     use crate::hostmem;
 
@@ -198,6 +213,11 @@ mod telemetry {
     const FPS_WINDOW_MS: f32 = 1000.0;
     const LOWS_WINDOW_MS: f32 = 60_000.0;
     const LOWS_MIN_FRAMES: usize = 100;
+    /// Frame-gap threshold (ms) treated as an Alt-Tab / OS modal / pause discontinuity
+    /// excluded from the live F2 HUD `1% low` / `LONGEST` rolling window.
+    const FOCUS_GAP_THRESHOLD_MS: f64 = 417.0;
+    /// Number of settle frames skipped after a `> FOCUS_GAP_THRESHOLD_MS` focus-regain spike.
+    const FOCUS_REGAIN_SETTLE_FRAMES: u8 = 3;
     const PRESENT_WINDOW: usize = 5;
     const MIN_POOL_BYTES: u64 = 64 << 20;
     const MAX_POOL_ROWS: usize = 5;
@@ -236,6 +256,11 @@ mod telemetry {
         pub(super) copyback_mb: Option<f32>,
         pub(super) draws: Option<f32>,
         pub(super) dropped: Option<f32>,
+        pub(super) fg_graph_enabled: bool,
+        pub(super) fg_waves: Option<f32>,
+        pub(super) fg_par_lists: Option<f32>,
+        pub(super) fg_draws_saved: Option<f32>,
+        pub(super) fg_rt_fused: Option<f32>,
         pub(super) game_ram_bytes: u64,
         pub(super) vram_used: Option<u64>,
         pub(super) vram_target: Option<u64>,
@@ -268,6 +293,7 @@ mod telemetry {
         recent_ms: VecDeque<f32>,
         window_60s: VecDeque<f32>,
         window_60s_sum: f32,
+        focus_settle_remaining: u8,
         last_redraw: Option<Instant>,
         present_marks: VecDeque<(Instant, u64)>,
         prev_cpu: Option<((u64, u64, u64), Instant)>,
@@ -304,6 +330,7 @@ mod telemetry {
                 recent_ms: VecDeque::with_capacity(HISTORY_CAP + 1),
                 window_60s: VecDeque::with_capacity(256),
                 window_60s_sum: 0.0,
+                focus_settle_remaining: 0,
                 last_redraw: None,
                 present_marks: VecDeque::with_capacity(PRESENT_WINDOW + 1),
                 prev_cpu: Some((sample_cpu_ticks(), now)),
@@ -320,13 +347,12 @@ mod telemetry {
             if col.recent_ms.len() > HISTORY_CAP {
                 col.recent_ms.pop_front();
             }
-            col.window_60s.push_back(dt_ms);
-            col.window_60s_sum += dt_ms;
-            while col.window_60s.len() > 1
-                && (col.window_60s_sum - col.window_60s[0]) >= LOWS_WINDOW_MS
-            {
-                col.window_60s_sum -= col.window_60s.pop_front().unwrap_or(0.0);
-            }
+            push_lows_sample(
+                &mut col.window_60s,
+                &mut col.window_60s_sum,
+                &mut col.focus_settle_remaining,
+                dt_ms,
+            );
         }
         col.prev_tick = now;
 
@@ -348,6 +374,32 @@ mod telemetry {
         let active_style = style();
         let snap = col.capture_snapshot(now);
         super::super::pin_corner_card(build_panel(active_style, &snap));
+    }
+
+    /// Records a single frame delta into the F2 HUD rolling `1% low` / `LONGEST` ring,
+    /// discarding Alt-Tab / OS modal gaps exceeding [`FOCUS_GAP_THRESHOLD_MS`] plus the next
+    /// [`FOCUS_REGAIN_SETTLE_FRAMES`] settle frames without altering raw `frametimes.csv`.
+    /// Returns `true` if the sample was admitted into the rolling window.
+    fn push_lows_sample(
+        window_60s: &mut VecDeque<f32>,
+        window_60s_sum: &mut f32,
+        focus_settle_remaining: &mut u8,
+        dt_ms: f32,
+    ) -> bool {
+        if f64::from(dt_ms) > FOCUS_GAP_THRESHOLD_MS {
+            *focus_settle_remaining = FOCUS_REGAIN_SETTLE_FRAMES;
+            return false;
+        }
+        if *focus_settle_remaining > 0 {
+            *focus_settle_remaining -= 1;
+            return false;
+        }
+        window_60s.push_back(dt_ms);
+        *window_60s_sum += dt_ms;
+        while window_60s.len() > 1 && (*window_60s_sum - window_60s[0]) >= LOWS_WINDOW_MS {
+            *window_60s_sum -= window_60s.pop_front().unwrap_or(0.0);
+        }
+        true
     }
 
     pub(super) fn push_ring(ring: &mut VecDeque<u8>, norm_0_to_1: f64) {
@@ -403,7 +455,14 @@ mod telemetry {
         msx.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: properly sized MEMORYSTATUSEX pointer.
         if unsafe { GlobalMemoryStatusEx(&mut msx) } != 0 {
-            (msx.ullAvailPhys, msx.ullTotalPhys, msx.ullAvailPageFile)
+            let (total, avail) =
+                pegasus_core::sim::clamp_physical_ram(msx.ullTotalPhys, msx.ullAvailPhys);
+            let avail_pf = pegasus_core::sim::clamp_avail_pagefile(
+                msx.ullAvailPageFile,
+                msx.ullTotalPageFile,
+                msx.ullTotalPhys,
+            );
+            (avail, total, avail_pf)
         } else {
             (0, 0, 0)
         }
@@ -430,7 +489,16 @@ mod telemetry {
 
     impl Collector {
         fn capture_snapshot(&mut self, now: Instant) -> TelemetrySnapshot {
-            let fg_each = crate::dlssfg::extra_frames();
+            // Sample together before collecting system stats. Suppress a torn
+            // provider change instead of attributing an old count to XeSS.
+            let provider = crate::dlssfg::active_provider();
+            let extra = crate::dlssfg::extra_frames();
+            let (fg_generator, fg_each) = match provider {
+                Some(p) if extra > 0 && provider == crate::dlssfg::active_provider() => {
+                    (Some(p.label()), extra)
+                }
+                _ => (None, 0),
+            };
             let fg_shown_fps = match (self.present_marks.front(), self.present_marks.back()) {
                 (Some(&(t0, p0)), Some(&(t1, p1))) if fg_each > 0 && t1 > t0 => {
                     let dt = t1.duration_since(t0).as_secs_f64();
@@ -489,6 +557,17 @@ mod telemetry {
             let copyback_mb = load_f32(&COPYBACK_BITS);
             let draws = load_f32(&DRAWS_BITS);
             let dropped = load_f32(&DROPPED_BITS);
+            let fg_graph_enabled = pegasus_framegraph::framegraph_enabled();
+            let (fg_waves, fg_par_lists, fg_draws_saved, fg_rt_fused) = if fg_graph_enabled {
+                (
+                    load_f32(&FG_WAVES_BITS),
+                    load_f32(&FG_PAR_LISTS_BITS),
+                    load_f32(&FG_DRAWS_SAVED_BITS),
+                    load_f32(&FG_RT_FUSED_BITS),
+                )
+            } else {
+                (None, None, None, None)
+            };
 
             let mem_groups = crate::host::host().and_then(|host| host.video_memory_groups());
             let (vram_budget, vram_used, shared_budget, shared_used) = match mem_groups {
@@ -558,7 +637,7 @@ mod telemetry {
             };
             let scene = if rw > 0 && rh > 0 {
                 Some([rw, rh])
-            } else if upscaler != crate::dlss::OWN
+            } else if !matches!(upscaler, crate::dlss::OWN | crate::dlss::XESS)
                 && let Some(out) = output
             {
                 let (sw, sh) = crate::dlss::render_size(out[0] as i32, out[1] as i32);
@@ -570,10 +649,7 @@ mod telemetry {
             let (rt_active, rt_tier) = crate::rt::status_info();
             let [pso_made, pso_loaded, pso_making, pso_waiting] = crate::pipeline::pso_counts();
 
-            let console = match crate::console::current() {
-                crate::console::Console::SeriesX => "SERIES X",
-                crate::console::Console::SeriesS => "SERIES S",
-            };
+            let console = crate::console::current().hud_label();
 
             TelemetrySnapshot {
                 fps,
@@ -590,7 +666,7 @@ mod telemetry {
                 upscaler_scale,
                 fsr_version: crate::fsr::runtime_version(),
                 fg_each,
-                fg_generator: crate::dlssfg::active_provider().map(|g| g.label()),
+                fg_generator,
                 rt_active,
                 rt_tier,
                 rt_vram_bytes,
@@ -598,6 +674,11 @@ mod telemetry {
                 copyback_mb,
                 draws,
                 dropped,
+                fg_graph_enabled,
+                fg_waves,
+                fg_par_lists,
+                fg_draws_saved,
+                fg_rt_fused,
                 game_ram_bytes,
                 vram_used,
                 vram_target,
@@ -775,6 +856,23 @@ mod telemetry {
                 };
                 (text, Shade::Active)
             }
+            crate::dlss::XESS => {
+                // XeSS preset ratios vary by SDK. Display the observed horizontal
+                // scale even for fixed resolutions, never guess a DLSS preset.
+                let text = match (snap.scene, snap.output) {
+                    (Some([sw, sh]), Some([ow, oh])) if sw > 0 && sh > 0 && ow > 0 && oh > 0 => {
+                        if sw == ow && sh == oh {
+                            "XeSS AA".to_owned()
+                        } else if compact {
+                            format!("XeSS {:.0}%", ratio * 100.0)
+                        } else {
+                            format!("XeSS ({ratio:.2}X)")
+                        }
+                    }
+                    _ => "XeSS".to_owned(),
+                };
+                (text, Shade::Active)
+            }
             crate::dlss::FSR => {
                 let text = if compact {
                     format!("FSR {}", upscaler_mode_short(ratio))
@@ -819,6 +917,17 @@ mod telemetry {
         } else {
             ("OFF".to_owned(), Shade::Dim)
         }
+    }
+
+    fn omnissiah_text(snap: &TelemetrySnapshot) -> (String, Shade) {
+        let Some(waves) = snap.fg_waves else {
+            return ("-".to_owned(), Shade::Dim);
+        };
+        let w = waves.round().max(0.0) as u64;
+        let l = snap.fg_par_lists.unwrap_or(0.0).round().max(0.0) as u64;
+        let d = snap.fg_draws_saved.unwrap_or(0.0).round().max(0.0) as u64;
+        let b = snap.fg_rt_fused.unwrap_or(0.0).round().max(0.0) as u64;
+        (format!("{w}W {l}L -{d}D RT {b}B"), Shade::Active)
     }
 
     fn vram_tone(used: u64, budget: u64) -> Shade {
@@ -1285,6 +1394,10 @@ mod telemetry {
             None => ("-".to_owned(), Shade::Dim),
         };
         rows.push(kv_row(cols, "DROPPED", drop_t, drop_c));
+        if snap.fg_graph_enabled {
+            let (fg_t, fg_c) = omnissiah_text(snap);
+            rows.push(kv_row(cols, "OMNISSIAH", fg_t, fg_c));
+        }
 
         rows.push(divider_row());
         rows.push(kv_row(
@@ -1445,6 +1558,11 @@ mod telemetry {
                 copyback_mb: Some(0.0),
                 draws: Some(7412.0),
                 dropped: Some(0.0),
+                fg_graph_enabled: true,
+                fg_waves: Some(33.2),
+                fg_par_lists: Some(25.4),
+                fg_draws_saved: Some(987.1),
+                fg_rt_fused: Some(322.0),
                 game_ram_bytes: gib(15.0),
                 vram_used: Some(gib(11.2)),
                 vram_target: Some(gib(28.3)),
@@ -1500,6 +1618,31 @@ mod telemetry {
                 hist_ram: wave(0.47, 0.03, 2.2),
                 hist_vram: wave(0.37, 0.02, 3.0),
             }
+        }
+
+        #[test]
+        fn xess_hud_uses_measured_scale_and_independent_present_results() {
+            let mut snap = sample_snapshot();
+            snap.upscaler = crate::dlss::XESS;
+            snap.upscaler_scale = 1.0;
+            assert_eq!(upscaler_text(&snap, true).0, "XeSS 67%");
+            assert_eq!(upscaler_text(&snap, false).0, "XeSS (0.67X)");
+            assert_eq!(fg_text(&snap).0, "DLSS 2X");
+
+            snap.scene = snap.output;
+            assert_eq!(upscaler_text(&snap, false).0, "XeSS AA");
+            snap.scene = None;
+            assert_eq!(upscaler_text(&snap, false).0, "XeSS");
+
+            snap.upscaler = crate::dlss::OWN;
+            snap.fg_generator = Some(crate::dlssfg::FgProvider::Xess.label());
+            snap.fg_each = 0;
+            assert_eq!(upscaler_text(&snap, true).0, "OFF");
+            assert_eq!(fg_text(&snap).0, "OFF");
+            snap.upscaler = crate::dlss::FSR;
+            snap.fg_each = 2;
+            assert_eq!(fg_text(&snap).0, "XeSS 3X");
+            assert!(upscaler_text(&snap, false).0.starts_with("FSR"));
         }
 
         #[test]
@@ -1593,6 +1736,113 @@ mod telemetry {
             write_png("hud_simple.png", &simple);
             write_png("hud_medium.png", &medium);
             write_png("hud_extended.png", &extended);
+        }
+
+        #[test]
+        fn omnissiah_hud_row_fits_extended_box_without_truncation() {
+            use crate::overlay::font::{self, FontRole};
+
+            // Disabled: OMNISSIAH row is omitted completely.
+            let mut off_snap = sample_snapshot();
+            off_snap.fg_graph_enabled = false;
+            let off_panel = build_panel(OverlayStyle::Extended, &off_snap);
+            assert!(
+                !off_panel
+                    .rows
+                    .iter()
+                    .flat_map(|r| &r.pieces)
+                    .any(|p| p.text == "OMNISSIAH")
+            );
+
+            // Warmup (enabled, before first 1 Hz publish): shows "-" cleanly.
+            let mut warm_snap = sample_snapshot();
+            warm_snap.fg_waves = None;
+            assert_eq!(omnissiah_text(&warm_snap), ("-".to_owned(), Shade::Dim));
+
+            // Typical and worst-case large 4-digit counters must never overflow or
+            // force truncation of either label or value across all HUD scales.
+            let cases = [
+                (33.0, 25.0, 987.0, 322.0, "33W 25L -987D RT 322B"),
+                (450.0, 99.0, 9999.0, 999.0, "450W 99L -9999D RT 999B"),
+            ];
+            for (waves, lists, saved, fused, expected) in cases {
+                let mut snap = sample_snapshot();
+                snap.fg_waves = Some(waves);
+                snap.fg_par_lists = Some(lists);
+                snap.fg_draws_saved = Some(saved);
+                snap.fg_rt_fused = Some(fused);
+                let (val, tone) = omnissiah_text(&snap);
+                assert_eq!(val, expected);
+                assert_eq!(tone, Shade::Active);
+
+                let panel = build_panel(OverlayStyle::Extended, &snap);
+                let row = panel
+                    .rows
+                    .iter()
+                    .find(|r| r.pieces.first().is_some_and(|p| p.text == "OMNISSIAH"))
+                    .expect("OMNISSIAH row present when framegraph enabled");
+                assert_eq!(row.pieces.len(), 2);
+                let left = &row.pieces[0].text;
+                let right = &row.pieces[1].text;
+
+                for scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+                    let (avail, label_px, value_px) =
+                        crate::overlay::card_row_metrics_px(&panel, scale);
+                    let lw = font::measure_text(FontRole::UiRegular, label_px, left).0;
+                    let rw = font::measure_text(FontRole::MonoSemibold, value_px, right).0;
+                    assert!(
+                        rw <= avail,
+                        "OMNISSIAH value `{right}` ({rw}px) exceeds card inner width ({avail}px) at scale {scale}"
+                    );
+                    assert!(
+                        lw + rw + 10 <= avail,
+                        "OMNISSIAH row `{left}` ({lw}px) + `{right}` ({rw}px) + 10px gap > {avail}px at scale {scale}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn focus_regain_outlier_discard_preserves_real_hitches_and_skips_alt_tab_plus_settle() {
+            let mut ring = VecDeque::new();
+            let mut sum = 0.0f32;
+            let mut settle = 0u8;
+
+            // Normal frames and heavy real hitches up to and including 417.0 ms are preserved.
+            assert!(push_lows_sample(&mut ring, &mut sum, &mut settle, 16.5));
+            assert!(push_lows_sample(&mut ring, &mut sum, &mut settle, 120.0));
+            assert!(push_lows_sample(&mut ring, &mut sum, &mut settle, 417.0));
+            assert_eq!(ring.len(), 3);
+            assert_eq!(settle, 0);
+
+            // Alt-Tab / OS modal gap (> 417.0 ms) is discarded along with the next 3 settle frames.
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 417.1));
+            assert_eq!(settle, FOCUS_REGAIN_SETTLE_FRAMES);
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 85.0));
+            assert_eq!(settle, 2);
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 42.0));
+            assert_eq!(settle, 1);
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 21.0));
+            assert_eq!(settle, 0);
+            assert_eq!(ring.len(), 3);
+
+            // 4th frame after the Alt-Tab gap resumes normal recording.
+            assert!(push_lows_sample(&mut ring, &mut sum, &mut settle, 16.2));
+            assert_eq!(ring.len(), 4);
+            assert_eq!(ring.back().copied(), Some(16.2));
+
+            // A second > 417 ms gap mid-settle resets the settle countdown cleanly to 3.
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 1_500.0));
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 18.0));
+            assert_eq!(settle, 2);
+            assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 900.0));
+            assert_eq!(settle, 3);
+            for _ in 0..3 {
+                assert!(!push_lows_sample(&mut ring, &mut sum, &mut settle, 17.0));
+            }
+            assert!(push_lows_sample(&mut ring, &mut sum, &mut settle, 16.0));
+            assert_eq!(ring.len(), 5);
+            assert!((ring.iter().copied().fold(0.0f32, f32::max) - 417.0).abs() < 1e-3);
         }
     }
 }

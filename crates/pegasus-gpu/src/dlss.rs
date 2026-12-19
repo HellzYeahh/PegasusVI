@@ -1,9 +1,9 @@
 //! PegasusVI upscaler bridge: NVIDIA DLSS Super Resolution, DLSS Ray
-//! Reconstruction (`nvngx_dlssd.dll`), and AMD FSR dispatch router.
+//! Reconstruction (`nvngx_dlssd.dll`), AMD FSR and Intel XeSS-SR.
 //!
 //! Intercepts the title's four `amd_fidelityfx_loader_xbox.dll` entry points
 //! (`create_context`, `destroy_context`, `query`, `dispatch`), routing to
-//! dynamically loaded NGX (`_nvngx.dll`) or AMD FidelityFX (`crate::fsr`),
+//! dynamically loaded NGX, AMD FidelityFX or explicit Intel XeSS-SR,
 //! with live settings switches applied cleanly on the render thread's frame reset.
 
 use std::ffi::{CStr, c_void};
@@ -16,6 +16,27 @@ use windows_sys::Win32::System::LibraryLoader as loader;
 use windows_sys::Win32::System::Registry as reg;
 
 use crate::object::This;
+
+mod xess;
+/// Intel XeSS-SR is explicit only. Its FG selection is independent.
+pub const XESS: u32 = 3;
+
+/// Only startup may load the SDK. Probe an installed SR component for
+/// subsequent F1 switches, without changing either Auto preference.
+pub fn probe_xess_at_startup() -> Option<Result<String, String>> {
+    let explicit = REQ_BACKEND.load(Ordering::Relaxed) == XESS;
+    xess::probe(explicit)
+}
+
+/// Device eligibility is distinct from successful upscaling.
+pub fn xess_available() -> bool {
+    GLOBAL_DISABLED_WHY.get().is_none() && xess::available()
+}
+
+/// Called once title recording has stopped, before host device teardown.
+pub fn shutdown_xess() {
+    xess::shutdown();
+}
 
 /// Returns whether PegasusVI upscaler interception is enabled (on unless `PEGASUS_UPSCALER=off`).
 pub fn upscaler_wanted() -> bool {
@@ -68,7 +89,7 @@ static RR_FAILED_ONCE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static RR_LAST_FRAME: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static RESET_PENDING: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
-static UNAVAILABLE_WHY: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static UNAVAILABLE_WHY: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 static GUEST_RESET_FLAG_ADDR: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 static RENDER_HOOK_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static GLOBAL_DISABLED_WHY: OnceLock<String> = OnceLock::new();
@@ -77,7 +98,9 @@ fn backend_ready(backend_id: u32) -> bool {
     match backend_id {
         DLSS => NGX_STATE.get().is_some(),
         FSR => crate::fsr::runtime_ready(), // FidelityFX SR ready
-        _ => true,
+        XESS => xess_available(),
+        OWN => true,
+        _ => false,
     }
 }
 
@@ -86,6 +109,8 @@ fn backend_label(backend_id: u32) -> &'static str {
         "DLSS"
     } else if backend_id == FSR {
         "FSR"
+    } else if backend_id == XESS {
+        "XeSS"
     } else {
         "Native TAA2"
     }
@@ -111,12 +136,13 @@ fn decode_dims(packed: u32) -> Option<(u32, u32)> {
 }
 
 fn resolve_requested_backend() -> u32 {
-    match REQ_BACKEND.load(Ordering::Relaxed) {
-        BACKEND_AUTO => [DLSS, FSR]
-            .into_iter()
-            .find(|&id| backend_ready(id))
-            .unwrap_or(OWN),
-        id if backend_ready(id) => id,
+    resolve_backend(REQ_BACKEND.load(Ordering::Relaxed), backend_ready)
+}
+
+fn resolve_backend(request: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match request {
+        BACKEND_AUTO => [DLSS, FSR].into_iter().find(|&id| ready(id)).unwrap_or(OWN),
+        id if matches!(id, DLSS | FSR | XESS) && ready(id) => id,
         _ => OWN, // fallback to native TAA2
     }
 }
@@ -146,6 +172,10 @@ fn current_applied() -> UpscalerSelection {
 }
 
 fn commit_applied(sel: UpscalerSelection) {
+    if sel.backend == XESS || APPLIED_BACKEND.load(Ordering::Relaxed) == XESS {
+        xess::reset_history();
+        RR_LAST_FRAME.store(0, Ordering::Relaxed);
+    }
     APPLIED_BACKEND.store(sel.backend, Ordering::Relaxed);
     APPLIED_SCALE_BITS.store(sel.scale_bits, Ordering::Relaxed);
     APPLIED_RENDER_PACKED.store(sel.packed_render_dims, Ordering::Relaxed);
@@ -163,17 +193,17 @@ fn update_reset_dirty() {
     RESET_PENDING.store(changed, Ordering::Release);
 }
 
-/// Requests an upscaler backend (`OWN`, `DLSS`, `FSR`, or `None` for auto-select).
+/// Requests a backend (`OWN`, `DLSS`, `FSR`, `XESS`, or `None` for Auto).
 pub fn request_backend(which: Option<u32>) {
     // settings backend selector
     let resolved = which
-        .filter(|&w| matches!(w, OWN | DLSS | FSR))
+        .filter(|&w| matches!(w, OWN | DLSS | FSR | XESS))
         .unwrap_or(BACKEND_AUTO);
     REQ_BACKEND.store(resolved, Ordering::Relaxed);
     update_reset_dirty();
 }
 
-/// Records why `backend` (`DLSS` or `FSR`) failed initialization for menu display.
+/// Records the first backend failure for menu display.
 pub fn missing(backend: u32, reason: &str) {
     if let Some(cell) = backend
         .checked_sub(1)
@@ -288,10 +318,30 @@ pub fn switches_live() -> bool {
 pub fn status_text() -> String {
     // settings menu upscaler status
     if let Some(why) = GLOBAL_DISABLED_WHY.get() {
+        if REQ_BACKEND.load(Ordering::Relaxed) == XESS {
+            let detail = UNAVAILABLE_WHY[2].get().unwrap_or(why);
+            return pegasus_core::i18n::format(
+                "status.upscaler_missing",
+                &[&backend_label(XESS), &format!("{detail} (Native TAA2)")],
+            );
+        }
         return pegasus_core::i18n::format("status.not_there", &[why]);
     }
     let mut parts: Vec<String> = Vec::new();
     let req = REQ_BACKEND.load(Ordering::Relaxed);
+    if req == XESS && !backend_ready(req) {
+        let why = UNAVAILABLE_WHY[2]
+            .get()
+            .map(String::as_str)
+            .unwrap_or_else(|| pegasus_core::i18n::text("status.not_readied"));
+        parts.push(pegasus_core::i18n::format(
+            "status.upscaler_missing",
+            &[
+                &backend_label(XESS),
+                &format!("{why} ({})", backend_label(active_backend())),
+            ],
+        ));
+    }
     if matches!(req, DLSS | FSR) && !backend_ready(req) {
         let why = UNAVAILABLE_WHY[req as usize - 1]
             .get()
@@ -320,6 +370,14 @@ pub fn status_text() -> String {
         match active {
             DLSS => parts.push(pegasus_core::i18n::text("status.dlss_answers").to_owned()),
             FSR => parts.push(fsr_answers_text()),
+            XESS if xess_available() => {
+                let key = if xess::active() {
+                    "status.xess_answers"
+                } else {
+                    "status.xess_pending"
+                };
+                parts.push(pegasus_core::i18n::text(key).to_owned());
+            }
             _ => {}
         }
     }
@@ -414,13 +472,21 @@ fn inject_rr_failure(_is_eval: bool) -> Option<u32> {
     None
 }
 
-/// Returns the active upscaler backend (`OWN`, `DLSS`, or `FSR`).
-pub(crate) fn active_backend() -> u32 {
-    // active upscaler backend ID
+fn applied_or_requested_backend() -> u32 {
     if APPLIED_READY.load(Ordering::Acquire) {
         APPLIED_BACKEND.load(Ordering::Relaxed)
     } else {
         resolve_requested_backend()
+    }
+}
+
+/// XeSS is reported as active only after successful execution.
+pub(crate) fn active_backend() -> u32 {
+    let backend = applied_or_requested_backend();
+    if backend == XESS {
+        xess::effective_backend()
+    } else {
+        backend
     }
 }
 
@@ -1000,11 +1066,25 @@ pub fn load_ngx() -> Result<String, String> {
     let model_dir = pegasus_core::env::var("PEGASUS_DLSS_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        .filter(|d| !d.trim().is_empty());
+    let mut search_dirs: Vec<String> = Vec::new();
+    if let Some(dir) = model_dir.as_ref() {
+        search_dirs.push(dir.clone());
+    }
+    if let Some(dir) = exe_dir
+        && !search_dirs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&dir))
+    {
+        search_dirs.push(dir);
+    }
     let leaked_paths: &'static [*const u16] = Box::leak(
-        model_dir
-            .as_deref()
+        search_dirs
+            .iter()
             .map(|dir| Box::leak(to_wide_z(dir).into_boxed_slice()).as_ptr())
-            .into_iter()
             .collect(),
     );
     let want_log = pegasus_core::env::var_os("PEGASUS_DLSS_LOG").is_some_and(|v| v == "1");
@@ -1067,6 +1147,11 @@ pub fn load_ngx() -> Result<String, String> {
     let rr_avail = cap_map.get_i32(c"SuperSamplingDenoising.Available");
     let rr_old_drv = cap_map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
     let rr_init_res = cap_map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
+    let nr_avail = cap_map.get_i32(c"DLSSNR.Available");
+    let nr_old_drv = cap_map.get_i32(c"DLSSNR.NeedsUpdatedDriver");
+    let nr_min_maj = cap_map.get_u32(c"DLSSNR.MinDriverVersionMajor");
+    let nr_min_min = cap_map.get_u32(c"DLSSNR.MinDriverVersionMinor");
+    let nr_init_res = cap_map.get_i32(c"DLSSNR.FeatureInitResult");
     // SAFETY: capability parameter map owned by caller until destroyed.
     unsafe { fn_free(caps_ptr) };
 
@@ -1108,9 +1193,11 @@ pub fn load_ngx() -> Result<String, String> {
         env_preset,
         invert_jitter,
     });
+    let nr_summary =
+        crate::dlssnr::record_ngx_caps(nr_avail, nr_old_drv, nr_min_maj, nr_min_min, nr_init_res);
 
     let summary = format!(
-        "NGX core {dll_path}, models {}, preset {}, vtable {}{}; {rr_summary}",
+        "NGX core {dll_path}, models {}, preset {}, vtable {}{}; {rr_summary}; {nr_summary}",
         model_dir.as_deref().unwrap_or("process dir"),
         format_preset(env_preset),
         layout.desc,
@@ -1179,6 +1266,7 @@ struct UpscalerContext {
     features: Mutex<[Option<Arc<DlssFeature>>; 2]>,
     last_rejected: Mutex<Option<([u32; 2], [u32; 2], bool, u32, bool)>>,
     fsr_backend: Option<crate::fsr::Context>,
+    xess_backend: Option<xess::Context>,
 }
 
 static STAT_CREATED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
@@ -1291,6 +1379,7 @@ pub extern "system" fn create_context(
         features: Mutex::new([None, None]),
         last_rejected: Mutex::new(None),
         fsr_backend,
+        xess_backend: (chosen == XESS).then(xess::Context::default),
     };
     tracing::info!(
         backend = backend_label(chosen),
@@ -1325,6 +1414,17 @@ pub extern "system" fn destroy_context(ctx_slot: *mut *mut c_void, _alloc: *cons
     FFX_OK_RC
 }
 
+fn jitter_phases(render_w: u32, display_w: u32, xess: bool) -> i32 {
+    if xess {
+        // Intel specifies a minimum. Keep the quotient exact even for
+        // guest values near an integer boundary, then saturate the ABI.
+        let phases = (8 * u128::from(display_w).pow(2)).div_ceil(u128::from(render_w).pow(2));
+        return phases.min(i32::MAX as u128) as i32;
+    }
+    let ratio = display_w as f32 / render_w as f32;
+    (8.0f32 * ratio * ratio) as i32
+}
+
 fn halton_seq(mut idx: i32, radix: i32) -> f32 {
     let mut weight = 1.0f32;
     let mut accum = 0.0f32;
@@ -1348,20 +1448,19 @@ pub extern "system" fn query(ctx_slot: *mut *mut c_void, desc: *mut u8) -> u32 {
     } else {
         unsafe { ctx_slot.read() }
     };
-    if !raw.is_null() {
-        // SAFETY: live context created by `create_context`.
-        let ctx = unsafe { &*raw.cast::<UpscalerContext>() };
-        if let Some(fsr) = &ctx.fsr_backend
-            && let Some(rc) = crate::fsr::query(fsr, desc)
-        {
-            let stat_slot = match read_desc_kind(desc) {
-                FFX_DESC_QUERY_PHASE_COUNT => 0,
-                FFX_DESC_QUERY_JITTER_OFF => 1,
-                _ => 2,
-            };
-            STAT_QUERIES[stat_slot].fetch_add(1, Ordering::Relaxed);
-            return rc;
-        }
+    // SAFETY: null for a context-free query, otherwise a live context
+    // created by create_context.
+    let context = unsafe { raw.cast::<UpscalerContext>().as_ref() };
+    if let Some(fsr) = context.and_then(|ctx| ctx.fsr_backend.as_ref())
+        && let Some(rc) = crate::fsr::query(fsr, desc)
+    {
+        let stat_slot = match read_desc_kind(desc) {
+            FFX_DESC_QUERY_PHASE_COUNT => 0,
+            FFX_DESC_QUERY_JITTER_OFF => 1,
+            _ => 2,
+        };
+        STAT_QUERIES[stat_slot].fetch_add(1, Ordering::Relaxed);
+        return rc;
     }
 
     let cdesc = desc.cast_const();
@@ -1374,8 +1473,13 @@ pub extern "system" fn query(ctx_slot: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render_w == 0 || out_ptr.is_null() {
                 return FFX_ERR_INVALID_PARAM;
             }
-            let ratio = display_w as f32 / render_w as f32;
-            let phases = (8.0f32 * ratio * ratio) as i32;
+            // A phase query can precede the first Execute or even creation.
+            let use_xess = xess_available()
+                && context.map_or_else(
+                    || applied_or_requested_backend() == XESS,
+                    |ctx| ctx.xess_backend.is_some(),
+                );
+            let phases = jitter_phases(render_w, display_w, use_xess);
             // SAFETY: non-null caller output pointer.
             unsafe { out_ptr.write(phases) };
             FFX_OK_RC
@@ -1536,6 +1640,10 @@ fn create_dlss_feature(
         map.set_i32(c"DLSS.Denoise.Mode", RR_DENOISE_UNIFIED);
         map.set_i32(c"DLSS.Roughness.Mode", RR_ROUGHNESS_PACKED);
         map.set_i32(c"DLSS.Use.HW.Depth", RR_DEPTH_HARDWARE);
+        // Leave `RayReconstruction.Hint.Render.Preset.*` at the DLL default:
+        // shipped `nvngx_dlssd.dll` 310.9.16.0 already defaults to Transformer
+        // `Preset_F` (falling back to `Preset_E` on drivers < 580.00), whereas
+        // forcing `Preset_D` would downgrade it.
     } else {
         const PRESET_HINT_KEYS: [&CStr; 6] = [
             c"DLSS.Hint.Render.Preset.DLAA",
@@ -1620,6 +1728,12 @@ pub(crate) fn input_resource<'a>(
     if guest_res.is_null() {
         return None;
     }
+    resolve_input_alias(cmd_list, guest_res);
+    crate::list::uses(cmd_list, guest_res, STATE_NON_PS_SRV);
+    crate::resource::host_resource(guest_res)
+}
+
+fn resolve_input_alias(cmd_list: &crate::host::HostList, guest_res: This) {
     let was_aliased = crate::resource::alias_of(guest_res)
         .is_some_and(|src| crate::texture::alias(cmd_list, guest_res, src));
     #[cfg(feature = "diagnostics")]
@@ -1631,8 +1745,6 @@ pub(crate) fn input_resource<'a>(
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = was_aliased;
-    crate::list::uses(cmd_list, guest_res, STATE_NON_PS_SRV);
-    crate::resource::host_resource(guest_res)
 }
 
 /// Resolves a guest output texture to its host `ID3D12Resource` in UAV state.
@@ -1685,7 +1797,10 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
         read_field::<f32>(desc, 0x168),
         read_field::<f32>(desc, 0x16C),
     ];
-    if ctx.fsr_backend.is_none() && NGX_STATE.get().is_some_and(|n| n.invert_jitter) {
+    if ctx.fsr_backend.is_none()
+        && ctx.xess_backend.is_none()
+        && NGX_STATE.get().is_some_and(|n| n.invert_jitter)
+    {
         jitter_xy = jitter_xy.map(|v| -v);
     }
     let mv_scale = [
@@ -1702,10 +1817,10 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
     ];
     let delta_ms = read_field::<f32>(desc, 0x190);
     let pre_exp = read_field::<f32>(desc, 0x194);
-    let reset_hist = read_field::<u8>(desc, 0x198) != 0;
+    let mut reset_hist = read_field::<u8>(desc, 0x198) != 0;
     let disp_flags = read_field::<u32>(desc, 0x1AC);
 
-    if disp_flags != 0 && ctx.fsr_backend.is_none() {
+    if disp_flags != 0 && ctx.fsr_backend.is_none() && ctx.xess_backend.is_none() {
         static WARNED_FLAGS: atomic::AtomicBool = atomic::AtomicBool::new(false);
         if !WARNED_FLAGS.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -1743,7 +1858,9 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 pre_exp,
                 reset = reset_hist,
                 has_exposure = !exp_guest.is_null(),
-                backend = if ctx.fsr_backend.is_some() {
+                backend = if ctx.xess_backend.is_some() {
+                    "XeSS"
+                } else if ctx.fsr_backend.is_some() {
                     "FSR"
                 } else {
                     "DLSS"
@@ -1782,6 +1899,35 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
     if let Some(fsr) = &ctx.fsr_backend {
         return crate::fsr::dispatch(fsr, ctx.create_flags, desc, guest_list);
     }
+    if let Some(sr) = &ctx.xess_backend {
+        let packet = crate::dlssfg::FgHandoff {
+            depth: depth_guest,
+            depth_read: &|| crate::dlssfg::DepthRead::capture(read_field(desc, 0x48), None),
+            vectors: mv_guest,
+            render: render_dims,
+            upscale: output_dims,
+            vectors_scale: mv_scale,
+            jitter: jitter_xy,
+            reset: reset_hist,
+            planes: [read_field(desc, 0x19c), read_field(desc, 0x1a0)],
+            fov: read_field(desc, 0x1a4),
+            depth_inverted: ctx.create_flags & FFX_FLAG_INVERTED_DEPTH != 0,
+            vectors_jittered: ctx.create_flags & FFX_FLAG_JITTERED_MV != 0,
+            vectors_at_output: ctx.create_flags & FFX_FLAG_DISPLAY_MV != 0,
+        };
+        if sr.dispatch(ctx, desc, guest_list, packet, pre_exp, disp_flags) {
+            return FFX_OK_RC;
+        }
+        // Late failure: the title has already selected mode 7. Use a
+        // known-ready legacy renderer on this same list before resetting.
+        reset_hist |= xess::effective_backend() != DLSS;
+        if NGX_STATE.get().is_none() {
+            return sr.recover(ctx, desc, guest_list, render_dims, output_dims);
+        }
+        if NGX_STATE.get().is_some_and(|n| n.invert_jitter) {
+            jitter_xy = jitter_xy.map(|v| -v);
+        }
+    }
 
     let Some(ngx) = NGX_STATE.get() else {
         return FFX_ERR_GENERIC;
@@ -1791,9 +1937,21 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
 
     crate::list::with_state(guest_list, |cmd_list, draw_state| {
         visited = true;
+        let recovery_states = if ctx.xess_backend.is_some() {
+            let Ok(states) = xess::Transitions::for_recovery(cmd_list, desc) else {
+                // No safe NGX binding. Continue with FSR or the spatial copy.
+                return;
+            };
+            Some(states)
+        } else {
+            None
+        };
         let bound = (
             input_raw(cmd_list, color_guest),
-            input_raw(cmd_list, depth_guest),
+            match &recovery_states {
+                Some((_, depth)) => Some(depth.as_raw()),
+                None => input_raw(cmd_list, depth_guest),
+            },
             input_raw(cmd_list, mv_guest),
             output_raw(cmd_list, out_guest),
         );
@@ -1830,7 +1988,10 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
         let fov_rad = read_field::<f32>(desc, 0x1A4);
         let inv_depth = (ctx.create_flags & FFX_FLAG_INVERTED_DEPTH) != 0;
 
-        let rr_guides = if sel.use_rr && !RR_FAILED_ONCE.load(Ordering::Relaxed) {
+        let rr_guides = if ctx.xess_backend.is_none()
+            && sel.use_rr
+            && !RR_FAILED_ONCE.load(Ordering::Relaxed)
+        {
             crate::rr::record(
                 cmd_list,
                 draw_state,
@@ -1845,6 +2006,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
         };
 
         if crate::diag_snapshot::is_recording() {
+            crate::cardzones::own(cmd_list, crate::diag_snapshot::targets::ZONE_DIAG_READBACK);
             crate::diag_snapshot::targets::capture_upscaler_inputs(
                 cmd_list,
                 crate::resource::host_resource(color_guest),
@@ -1976,7 +2138,6 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", g.diffuse);
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", g.specular);
                 map.set_resource(c"GBuffer.Normals", g.normals);
-                map.set_resource(c"GBuffer.Roughness", g.roughness);
                 map.set_resource(
                     c"DLSSD.SpecularHitDistance",
                     g.specular_hit_distance.unwrap_or(std::ptr::null_mut()),
@@ -2021,6 +2182,9 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             STAT_EVALUATED.fetch_add(1, Ordering::Relaxed);
             STAT_RESETS.fetch_add(u64::from(reset_hist), Ordering::Relaxed);
             rc_out = FFX_OK_RC;
+            if ctx.xess_backend.is_some() {
+                xess::recovered_with(DLSS);
+            }
             if ran_rr {
                 RR_LAST_FRAME.store(crate::frame::frame_index().max(1), Ordering::Relaxed);
                 crate::rr::show(cmd_list, draw_state, out_ptr, render_dims, output_dims);
@@ -2033,6 +2197,9 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             );
             let fg_pkt = crate::dlssfg::FgHandoff {
                 depth: depth_guest,
+                depth_read: &|| {
+                    crate::dlssfg::DepthRead::capture(read_field(desc, 0x48), Some(dep_ptr))
+                },
                 vectors: mv_guest,
                 render: render_dims,
                 upscale: output_dims,
@@ -2045,7 +2212,9 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 vectors_jittered: (ctx.create_flags & FFX_FLAG_JITTERED_MV) != 0,
                 vectors_at_output: (ctx.create_flags & FFX_FLAG_DISPLAY_MV) != 0,
             };
-            crate::dlssfg::dispatched(cmd_list, guest_list, &fg_pkt);
+            xess::snapshot_before_restore(recovery_states, || {
+                crate::dlssfg::dispatched(cmd_list, guest_list, &fg_pkt);
+            });
         } else if ran_rr {
             if !RR_FAILED_ONCE.swap(true, Ordering::Relaxed) {
                 update_reset_dirty();
@@ -2053,6 +2222,15 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             }
             STAT_FAILED.fetch_add(1, Ordering::Relaxed);
         } else {
+            if ctx.xess_backend.is_some()
+                && let Some(out) = crate::resource::host_resource(out_guest)
+            {
+                // A failed NGX evaluation can leave writes pending on a
+                // target that stays UAV for the next recovery attempt.
+                let barrier =
+                    crate::barriers::uav_texture_barrier(out, [0; 6], cmd_list.is_compute_type());
+                crate::barriers::record_textures(cmd_list.d3d_list(), &[barrier]);
+            }
             log_dlss_error("evaluate_feature", eval_rc);
         }
     });
@@ -2067,13 +2245,18 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             );
         }
     }
+    if rc_out != FFX_OK_RC
+        && let Some(sr) = &ctx.xess_backend
+    {
+        return sr.recover(ctx, desc, guest_list, render_dims, output_dims);
+    }
     rc_out
 }
 
 /// Emits periodic DLSS & FSR upscaler telemetry (`feature = "diagnostics"`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frame_count: f64) {
-    if NGX_STATE.get().is_none() && !crate::fsr::runtime_ready() {
+    if NGX_STATE.get().is_none() && !crate::fsr::runtime_ready() && !xess::available() {
         return;
     }
     let denom = frame_count.max(1.0);
@@ -2248,6 +2431,15 @@ mod preset_parse_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_xess_rounds_fractional_jitter_periods_up() {
+        assert_eq!(jitter_phases(1712, 2560, false), 17);
+        assert_eq!(jitter_phases(1712, 2560, true), 18);
+        assert_eq!(jitter_phases(1280, 2560, true), 32);
+        assert_eq!(jitter_phases(1280, 1280, true), 8);
+        assert_eq!(jitter_phases(1, u32::MAX, true), i32::MAX);
+    }
 
     #[test]
     fn explicit_render_size_snaps_to_16px_grid_and_clamps_to_output() {

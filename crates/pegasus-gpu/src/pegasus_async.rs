@@ -68,6 +68,20 @@ static STAT_CONSUMER_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_HAZARD_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_COPY_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_INLINE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static STAT_AUTO_ASYNC_WAVES: AtomicU64 = AtomicU64::new(0);
+static STAT_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static STAT_SCRATCH_REUSES: AtomicU64 = AtomicU64::new(0);
+static STAT_INST_SNAP_COPIES: AtomicU64 = AtomicU64::new(0);
+static STAT_INST_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAT_INST_SNAP_HITS: AtomicU64 = AtomicU64::new(0);
+static STAT_ASYNC_SCRATCH_BARRIERS_ABSORBED: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum Phase 3B auto-async compute waves per presented frame (keeps cross-queue
+/// fence synchronization strictly `<= 2` fused syncs per frame).
+pub(crate) const MAX_AUTO_ASYNC_WAVES_PER_FRAME: u64 = 2;
+
+/// Per-frame `(frame_idx, reserved_waves)` budget for Phase 3B `PEGASUS_FG_AUTO_ASYNC`.
+static AUTO_ASYNC_FRAME_BUDGET: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
 
 #[inline]
 pub(crate) fn note_split() {
@@ -79,9 +93,28 @@ pub(crate) fn note_inline_fallback() {
     STAT_INLINE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Logs the per-frame async RT compute telemetry line alongside `pegasus_coalesce`.
+#[inline]
+pub(crate) fn note_inst_snap_copy(bytes: u64) {
+    STAT_INST_SNAP_COPIES.fetch_add(1, Ordering::Relaxed);
+    STAT_INST_SNAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_inst_snap_hit() {
+    STAT_INST_SNAP_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_async_scratch_barrier_absorbed() {
+    STAT_ASYNC_SCRATCH_BARRIERS_ABSORBED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Logs the per-frame async RT / Phase 3B auto-async compute telemetry line alongside `pegasus_coalesce`.
 pub(crate) fn report_line(frames: f64) {
-    if !crate::perf_flags::opt_async_rt() && !is_active() {
+    if !crate::perf_flags::opt_async_rt()
+        && !pegasus_framegraph::auto_async_enabled()
+        && !is_active()
+    {
         return;
     }
     let denom = frames.max(1.0);
@@ -96,14 +129,24 @@ pub(crate) fn report_line(frames: f64) {
     let hazard_waits = take(&STAT_HAZARD_WAITS);
     let copy_waits = take(&STAT_COPY_WAITS);
     let fallbacks = take(&STAT_INLINE_FALLBACKS);
-    if batches == 0.0 && calls == 0.0 && fallbacks == 0.0 {
+    let auto_waves = take(&STAT_AUTO_ASYNC_WAVES);
+    let scratch_allocs = take(&STAT_SCRATCH_ALLOCS);
+    let scratch_reuses = take(&STAT_SCRATCH_REUSES);
+    let inst_snaps = take(&STAT_INST_SNAP_COPIES);
+    let inst_snap_kb = take(&STAT_INST_SNAP_BYTES) / 1024.0;
+    let inst_snap_hits = take(&STAT_INST_SNAP_HITS);
+    let scratch_barriers_abs = take(&STAT_ASYNC_SCRATCH_BARRIERS_ABSORBED);
+    if batches == 0.0 && calls == 0.0 && fallbacks == 0.0 && auto_waves == 0.0 {
         return;
     }
     tracing::info!(
         "async RT: {batches:.1} batches/f ({lists:.1} lists/f, {calls:.1} calls/f, \
-         {builds:.1} DXR builds/f), {splits:.1} splits/f, {prod_sigs:.1} prod signals/f, \
-         {cons_waits:.1} cons waits/f ({hazard_waits:.1} hazard, {copy_waits:.1} copy), \
-         {fallbacks:.1} inline fallbacks/f"
+         {builds:.1} DXR builds/f, {auto_waves:.1} auto-async waves/f), {splits:.1} splits/f, \
+         {prod_sigs:.1} prod signals/f, {cons_waits:.1} cons waits/f ({hazard_waits:.1} hazard, \
+         {copy_waits:.1} copy), {fallbacks:.1} inline fallbacks/f, \
+         scratch {scratch_reuses:.1} reuse / {scratch_allocs:.2} alloc/f, \
+         inst snaps {inst_snaps:.1} copy ({inst_snap_kb:.1} KB/f) / {inst_snap_hits:.1} hit/f, \
+         {scratch_barriers_abs:.1} async scratch barriers absorbed/f"
     );
 }
 
@@ -115,6 +158,7 @@ pub(crate) struct ComputeListSlot {
     alloc: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) list4: ID3D12GraphicsCommandList4,
+    pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     pub(crate) zones: ListZones,
 }
 
@@ -130,12 +174,14 @@ impl ComputeListSlot {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None)?;
             let list4: ID3D12GraphicsCommandList4 = list.cast()?;
+            let list7: Option<ID3D12GraphicsCommandList7> = list.cast().ok();
             // Start closed so `open()` uniformly resets both allocator and list.
             list.Close()?;
             Ok(Self {
                 alloc,
                 list,
                 list4,
+                list7,
                 zones: ListZones::default(),
             })
         }
@@ -502,6 +548,12 @@ struct ListAsyncState {
     /// taken on `MAIN` right before splitting to this async-RT list, reused across consecutive
     /// batched TLAS `built()` calls (`16 + 16 + 6`) so only one `CopyBufferRegion` and one split run.
     inst_snapshots: Vec<(usize, u64, u64, u64)>,
+    /// Title VA spans `[lo, hi)` of title scratch buffers bypassed by builds offloaded onto this
+    /// open async-RT compute list (which used private pooled UAV scratch instead).
+    title_scratch_spans: Vec<(u64, u64)>,
+    /// Title VA destination addresses (`target_name`) of acceleration structures built on this
+    /// open async-RT compute list (excluded from scratch-barrier absorption).
+    targets: Vec<u64>,
 }
 
 /// Embedded inside [`crate::host::HostList`] to hold any async-RT commands
@@ -644,6 +696,70 @@ impl ListAsyncRt {
         st.dxr_builds += dxr_builds;
     }
 
+    /// Records title scratch VA spans and acceleration-structure destination addresses for
+    /// builds offloaded onto this open async-RT list so redundant pure-scratch UAV barriers
+    /// between consecutive async RT calls (such as batched TLAS `16 + 16 + 6`) can be safely
+    /// absorbed without polluting the direct command list or forcing extra splits/snapshots.
+    pub(crate) fn record_offloaded_meta(&self, scratch_spans: &[(u64, u64)], targets: &[u64]) {
+        if scratch_spans.is_empty() && targets.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        for &(lo_in, hi_in) in scratch_spans {
+            if lo_in >= hi_in {
+                continue;
+            }
+            let mut lo = lo_in;
+            let mut hi = hi_in;
+            let mut i = 0;
+            while i < st.title_scratch_spans.len() {
+                let (s_lo, s_hi) = st.title_scratch_spans[i];
+                if lo <= s_hi && s_lo <= hi {
+                    lo = lo.min(s_lo);
+                    hi = hi.max(s_hi);
+                    st.title_scratch_spans.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            st.title_scratch_spans.push((lo, hi));
+        }
+        for &t in targets {
+            if t != 0 && !st.targets.contains(&t) {
+                st.targets.push(t);
+            }
+        }
+    }
+
+    /// Returns `true` iff this list has an open async-RT recording and `entry_span` overlaps a
+    /// bypassed title scratch span while remaining completely disjoint from all read geometry
+    /// input spans and built acceleration-structure targets.
+    pub(crate) fn matches_pure_scratch_span(&self, entry_span: (u64, u64)) -> bool {
+        let (e_lo, e_hi) = entry_span;
+        if e_lo >= e_hi || !self.has_recording.load(Ordering::Acquire) {
+            return false;
+        }
+        let st = self.lock();
+        if !st.is_open || st.title_scratch_spans.is_empty() {
+            return false;
+        }
+        let overlaps_scratch = st
+            .title_scratch_spans
+            .iter()
+            .any(|&(s_lo, s_hi)| e_lo < s_hi && s_lo < e_hi);
+        if !overlaps_scratch {
+            return false;
+        }
+        let overlaps_read = st
+            .read_ranges
+            .iter()
+            .any(|&(_, r_lo, r_hi)| e_lo < r_hi as u64 && (r_lo as u64) < e_hi);
+        if overlaps_read {
+            return false;
+        }
+        !st.targets.iter().any(|&t| t >= e_lo && t < e_hi)
+    }
+
     /// Closes an open async-RT compute list on the recording worker thread
     /// (called from `HostList::close_impl`).
     pub(crate) fn close_if_open(&self) {
@@ -687,6 +803,8 @@ impl ListAsyncRt {
         let calls = std::mem::take(&mut st.calls);
         let dxr_builds = std::mem::take(&mut st.dxr_builds);
         st.inst_snapshots.clear();
+        st.title_scratch_spans.clear();
+        st.targets.clear();
         Some(AsyncRtRecording {
             slot,
             scratches,
@@ -712,6 +830,8 @@ impl ListAsyncRt {
             st.read_ranges.clear();
             st.written_ranges.clear();
             st.inst_snapshots.clear();
+            st.title_scratch_spans.clear();
+            st.targets.clear();
             st.calls = 0;
             st.dxr_builds = 0;
             let was_open = std::mem::take(&mut st.is_open);
@@ -829,7 +949,7 @@ unsafe impl Sync for AsyncRtEngine {}
 static ENGINE: OnceLock<Option<AsyncRtEngine>> = OnceLock::new();
 
 fn engine() -> Option<&'static AsyncRtEngine> {
-    if !crate::perf_flags::opt_async_rt() {
+    if !crate::perf_flags::opt_async_rt() && !pegasus_framegraph::auto_async_enabled() {
         return None;
     }
     ENGINE
@@ -854,12 +974,14 @@ fn engine() -> Option<&'static AsyncRtEngine> {
             };
             if made.is_some() {
                 tracing::info!(
-                    "async RT: dedicated hardware D3D12_COMMAND_LIST_TYPE_COMPUTE queue ready \
-                     (PEGASUS_OPT_ASYNC_RT=1)"
+                    async_rt = crate::perf_flags::opt_async_rt(),
+                    auto_async = pegasus_framegraph::auto_async_enabled(),
+                    "async compute engine: dedicated hardware D3D12_COMMAND_LIST_TYPE_COMPUTE \
+                     queue ready (Host::signalled[COMPUTE] untouched)"
                 );
             } else {
                 tracing::warn!(
-                    "async RT: hardware compute queue unavailable; falling back to inline RT builds"
+                    "async compute engine: hardware compute queue unavailable; falling back inline"
                 );
             }
             made
@@ -867,16 +989,112 @@ fn engine() -> Option<&'static AsyncRtEngine> {
         .as_ref()
 }
 
-/// Fast lock-free check whether the async RT engine has been initialized and is active.
+/// Fast lock-free check whether the async compute engine has been initialized and is active.
 #[inline]
 pub(crate) fn is_active() -> bool {
     ENGINE.get().is_some_and(Option::is_some)
 }
 
-/// Initializes (if enabled) and reports whether hardware async RT offload is available.
+/// Initializes (when `PEGASUS_OPT_ASYNC_RT` is enabled, default ON) and reports whether hardware
+/// async RT offload is available for `rt/build.rs`.
 #[inline]
 pub(crate) fn available() -> bool {
-    engine().is_some()
+    crate::perf_flags::opt_async_rt() && engine().is_some()
+}
+
+/// Initializes (if `PEGASUS_FG_AUTO_ASYNC=1`) and reports whether Phase 3B auto-async
+/// compute offload onto `AsyncRtEngine::queue` is available.
+#[inline]
+pub(crate) fn auto_async_available() -> bool {
+    pegasus_framegraph::auto_async_enabled() && engine().is_some()
+}
+
+/// Attempts to reserve one Phase 3B auto-async compute wave slot for `frame_idx`,
+/// enforcing the strict `<= MAX_AUTO_ASYNC_WAVES_PER_FRAME` (`<= 2`) budget.
+pub(crate) fn try_reserve_auto_async_slot(frame_idx: u64) -> bool {
+    let mut guard = AUTO_ASYNC_FRAME_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.0 != frame_idx {
+        *guard = (frame_idx, 0);
+    }
+    if guard.1 >= MAX_AUTO_ASYNC_WAVES_PER_FRAME {
+        return false;
+    }
+    guard.1 += 1;
+    true
+}
+
+/// Refunds a reserved Phase 3B auto-async wave slot when compute list recording falls back inline.
+pub(crate) fn refund_auto_async_slot(frame_idx: u64) {
+    let mut guard = AUTO_ASYNC_FRAME_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.0 == frame_idx && guard.1 > 0 {
+        guard.1 -= 1;
+    }
+}
+
+/// Records an eligible pure-compute `CmdStream` from `source` onto a pooled `ASYNC_RT`
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` slot for Phase 3B overlap against `MAIN` graphics work.
+///
+/// Strictly uses `AsyncRtEngine::queue` + private fence (`Host::signalled[COMPUTE]` stays `0`).
+pub(crate) fn record_auto_async_stream(
+    source: &crate::host::HostList,
+    footprint: &crate::host::AutoAsyncFootprint,
+) -> Option<AsyncRtRecording> {
+    if !auto_async_available() {
+        return None;
+    }
+    let slot = acquire_list()?;
+    if slot.list7.is_none() {
+        recycle_unused_list(slot);
+        return None;
+    }
+    if slot.open().is_err() {
+        recycle_unused_list(slot);
+        return None;
+    }
+    let (calls, touched_resources) = source.coalesce.replay_onto_compute_slot(
+        &slot.list,
+        slot.list7.as_ref().unwrap(),
+        &slot.zones,
+    );
+    if calls == 0 {
+        slot.close_discard();
+        recycle_unused_list(slot);
+        return None;
+    }
+    if slot.close().is_err() {
+        slot.zones.reset();
+        recycle_unused_list(slot);
+        return None;
+    }
+
+    let mut read_resources = touched_resources;
+    let mut read_ranges = source.async_rt.written_ranges();
+    for &p in &footprint.buffer_ptrs {
+        if p != 0 && !read_resources.contains(&p) {
+            read_resources.push(p);
+        }
+    }
+    for &p in &read_resources {
+        if p != 0 && !read_ranges.iter().any(|&(r, _, _)| r == p) {
+            push_merged_range(&mut read_ranges, p, 0, usize::MAX);
+        }
+    }
+
+    STAT_AUTO_ASYNC_WAVES.fetch_add(1, Ordering::Relaxed);
+    pegasus_framegraph::record_async_wave_offloaded(1);
+
+    Some(AsyncRtRecording {
+        slot,
+        scratches: Vec::new(),
+        read_resources,
+        read_ranges,
+        calls,
+        dxr_builds: 0,
+    })
 }
 
 /// Current GPU-completed fence value on `ASYNC_RT` (`u64::MAX` when inactive).
@@ -962,6 +1180,24 @@ fn recycle_unused_scratches(scratches: Vec<ScratchBuf>) {
     }
 }
 
+/// Rounds async-RT UAV scratch allocation sizes up to half-power-of-two buckets
+/// (`64K, 128K, 256K, 384K, 512K, 768K, 1M, 1.5M, 2M, 3M, 4M, 6M, 8M, 12M, 16M, ...`)
+/// so frame-to-frame super-batch scratch jitter achieves ~100% pool reuse with zero
+/// steady-state WDDM `CreateCommittedResource` churn while bounding slack to `<= 33%`.
+#[inline]
+pub(crate) fn quantize_scratch_bytes(bytes: u64) -> u64 {
+    let aligned = bytes.max(MIN_SCRATCH_BYTES).next_multiple_of(256);
+    if aligned <= (256 << 10) {
+        return aligned.next_power_of_two();
+    }
+    let Some(hi) = aligned.checked_next_power_of_two() else {
+        return aligned;
+    };
+    let lo = hi >> 1;
+    let mid = lo + (lo >> 1);
+    if aligned <= mid { mid } else { hi }
+}
+
 /// Allocates a private device-local UAV scratch buffer of at least `bytes`
 /// from the fence-gated scratch pool (or creates a new committed buffer).
 pub(crate) fn alloc_scratch(bytes: u64) -> Option<ScratchBuf> {
@@ -982,9 +1218,11 @@ pub(crate) fn alloc_scratch(bytes: u64) -> Option<ScratchBuf> {
         if let Some(idx) = best {
             let buf = st.free_scratches.swap_remove(idx);
             st.free_scratch_bytes = st.free_scratch_bytes.saturating_sub(buf.bytes);
+            STAT_SCRATCH_REUSES.fetch_add(1, Ordering::Relaxed);
             return Some(buf);
         }
     }
+    let alloc_bytes = quantize_scratch_bytes(need);
     let host = host::host()?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -992,7 +1230,7 @@ pub(crate) fn alloc_scratch(bytes: u64) -> Option<ScratchBuf> {
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: need,
+        Width: alloc_bytes,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -1021,12 +1259,13 @@ pub(crate) fn alloc_scratch(bytes: u64) -> Option<ScratchBuf> {
     let resource = resource?;
     crate::hostmem::committed(crate::hostmem::HostPool::RayTracing, &heap, &resource);
     crate::host::name(&resource, || "pegasus async RT: pooled UAV scratch".into());
+    STAT_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: live D3D12 buffer.
     let gpu = unsafe { resource.GetGPUVirtualAddress() };
     Some(ScratchBuf {
         resource,
         gpu,
-        bytes: need,
+        bytes: alloc_bytes,
     })
 }
 
@@ -1769,5 +2008,76 @@ mod tests {
         assert_eq!(rt.lookup_inst_snapshot(0xbeef, 0x1040, 0x200), None);
         rt.clear();
         assert_eq!(rt.lookup_inst_snapshot(0xdead, 0x1040, 0x200), None);
+    }
+
+    #[test]
+    fn auto_async_frame_budget_caps_waves_per_frame_and_supports_refund_and_rollover() {
+        let f1 = u64::MAX - 11;
+        let f2 = u64::MAX - 10;
+
+        // First two reservations succeed; third in same frame is rejected (<= 2 syncs/frame).
+        assert!(try_reserve_auto_async_slot(f1));
+        assert!(try_reserve_auto_async_slot(f1));
+        assert!(!try_reserve_auto_async_slot(f1));
+
+        // Refunding a fallback slot restores capacity for the same frame.
+        refund_auto_async_slot(f1);
+        assert!(try_reserve_auto_async_slot(f1));
+        assert!(!try_reserve_auto_async_slot(f1));
+
+        // Next frame resets the per-frame budget cleanly.
+        assert!(try_reserve_auto_async_slot(f2));
+        assert!(try_reserve_auto_async_slot(f2));
+        assert!(!try_reserve_auto_async_slot(f2));
+
+        // Refunding a stale frame never alters the current frame's counter.
+        refund_auto_async_slot(f1);
+        assert!(!try_reserve_auto_async_slot(f2));
+    }
+
+    #[test]
+    fn quantize_scratch_bytes_uses_half_pow2_buckets_aligned_to_256() {
+        assert_eq!(quantize_scratch_bytes(0), 64 << 10);
+        assert_eq!(quantize_scratch_bytes(1), 64 << 10);
+        assert_eq!(quantize_scratch_bytes(64 << 10), 64 << 10);
+        assert_eq!(quantize_scratch_bytes((64 << 10) + 1), 128 << 10);
+        assert_eq!(quantize_scratch_bytes(256 << 10), 256 << 10);
+        assert_eq!(quantize_scratch_bytes((256 << 10) + 1), 384 << 10);
+        assert_eq!(quantize_scratch_bytes(384 << 10), 384 << 10);
+        assert_eq!(quantize_scratch_bytes((384 << 10) + 1), 512 << 10);
+        assert_eq!(quantize_scratch_bytes(2 << 20), 2 << 20);
+        assert_eq!(quantize_scratch_bytes(10 << 20), 12 << 20);
+        assert_eq!(quantize_scratch_bytes((12 << 20) + 256), 16 << 20);
+        for sz in [
+            100u64, 300_000, 1_500_000, 9_700_000, 14_300_000, 20_000_000,
+        ] {
+            let q = quantize_scratch_bytes(sz);
+            assert!(q >= sz);
+            assert_eq!(q % 256, 0);
+        }
+    }
+
+    #[test]
+    fn list_async_rt_pure_scratch_span_matches_only_disjoint_title_scratch() {
+        let rt = ListAsyncRt::default();
+        rt.record_offloaded_meta(&[(0x7000_0000, 0x7020_0000)], &[0x9000_1000]);
+        rt.add_read_ranges([(0xdead, 0x8000_0000, 0x8001_0000)]);
+        // Closed / unopened recording never absorbs.
+        assert!(!rt.matches_pure_scratch_span((0x7000_0000, 0x7020_0000)));
+        {
+            let mut st = rt.lock();
+            st.is_open = true;
+            rt.has_recording.store(true, Ordering::Release);
+        }
+        // Pure title scratch sub-range matches.
+        assert!(rt.matches_pure_scratch_span((0x7000_0000, 0x7004_0000)));
+        // Unrelated buffer misses.
+        assert!(!rt.matches_pure_scratch_span((0x6000_0000, 0x6004_0000)));
+        // Span overlapping read geometry VB/IB is rejected.
+        assert!(!rt.matches_pure_scratch_span((0x7000_0000, 0x8002_0000)));
+        // Span overlapping an AS destination target is rejected.
+        assert!(!rt.matches_pure_scratch_span((0x7000_0000, 0x9000_2000)));
+        rt.clear();
+        assert!(!rt.matches_pure_scratch_span((0x7000_0000, 0x7004_0000)));
     }
 }

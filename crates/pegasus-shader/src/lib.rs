@@ -65,11 +65,13 @@ const COMPILER_SOURCES: &[&str] = register_compiler_sources![
     "emit/host.rs",
     "emit/intersect.rs",
     "emit/lower.rs",
+    "emit/lower/mesh_dynamic.rs",
     "emit/lower/perm.rs",
     "emit/made.rs",
     "emit/mod.rs",
     "emit/own_bits.rs",
     "emit/pegasus_lower.rs",
+    "emit/promote.rs",
     "emit/rayquery.rs",
     "emit/rect.rs",
     "emit/sampler.rs",
@@ -99,10 +101,14 @@ pub fn sources() -> &'static [&'static str] {
 /// Environment variables consulted during shader translation and folded into
 /// the persistent translation cache fingerprint.
 pub const SWITCHES: &'static [&'static str] = &[
+    "PEGASUS_BIND_SKIP",
     "PEGASUS_LOOP_REPORT",
     "PEGASUS_MESH_EDGE_FLAGS",
+    "PEGASUS_MS_DYNAMIC_COUNTS",
+    "PEGASUS_OPT_VGPR_DIET",
     "PEGASUS_SHADER_LOOP_LIMIT",
     "PEGASUS_SHADER_OPT",
+    "PEGASUS_SPACE2",
 ];
 
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {

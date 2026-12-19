@@ -73,6 +73,11 @@ views! {
     /// its own heap ([`Shadow::on_element`]).
     has_grids(c) -> bool => c.grid.is_some();
 
+    /// Whether `buffer` is a placed resource inside the shared alias pool heap
+    /// (`crate::poolheap`), where distinct `ID3D12Resource`s may alias the same memory.
+    #[inline]
+    pool_placed(c) -> bool => c.pool_placed;
+
     /// Another distinct `ID3D12Resource` can alias this copy's underlying heap
     /// memory (either another placed buffer in `crate::poolheap` or an offset
     /// grid buffer from [`Shadow::on_element`]). Scoped single-resource barriers
@@ -157,12 +162,6 @@ impl Shadow {
         title_va - self.start
     }
 
-    /// Title start address and byte length of this copy.
-    #[inline]
-    pub(crate) fn bounds(&self) -> (u64, u64) {
-        (self.start, self.len)
-    }
-
     /// Where the host GPU sees title address `title_va`.
     pub(crate) fn gpu(&self, title_va: u64) -> u64 {
         self.offset(title_va) + self.gpu
@@ -208,7 +207,7 @@ impl Shadow {
     pub(crate) fn claim_whole_refresh(&self, frame: u64) -> bool {
         let newer = |claimed: u64| (claimed == u64::MAX || claimed < frame).then_some(frame);
         self.last_whole_frame
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, newer)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, newer)
             .is_ok()
     }
 }

@@ -23,6 +23,7 @@ const FLAG_NO_SWAPCHAIN_NOTIFY: u32 = 1 << 3;
 /// FidelityFX Frame Generation SDK header version (4.0.2).
 const FFX_FG_SDK_VERSION: u32 = (4 << 22) | 2;
 const TRANSFER_FN_SRGB: u32 = 0;
+const TRANSFER_FN_PQ: u32 = 1;
 const TRANSFER_FN_SCRGB: u32 = 2;
 
 #[repr(C)]
@@ -119,12 +120,33 @@ fn is_scrgb_hdr(fmt: dxgi::DXGI_FORMAT) -> bool {
     fmt == dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
+fn is_pq_hdr(fmt: dxgi::DXGI_FORMAT, pq_color: bool) -> bool {
+    pq_color && fmt == dxgi::DXGI_FORMAT_R10G10B10A2_UNORM
+}
+
+/// Resolves `(transfer_fn, min_max_luminance_nits, hdr_color_flag)` for an FSR-FG surface.
+fn transfer_config(
+    fmt: dxgi::DXGI_FORMAT,
+    pq_color: bool,
+    hdr_bounds: Option<[f32; 3]>,
+) -> (u32, [f32; 2], bool) {
+    if is_scrgb_hdr(fmt) {
+        (TRANSFER_FN_SCRGB, [0.0, 80.0], true)
+    } else if is_pq_hdr(fmt, pq_color) {
+        let lum = hdr_bounds.map_or([0.001, 1_000.0], |[min, max, _]| [min, max]);
+        (TRANSFER_FN_PQ, lum, true)
+    } else {
+        (TRANSFER_FN_SRGB, [0.0, 0.0], false)
+    }
+}
+
 /// Encodes FSR frame-generation context creation flags from current upscaler input properties.
 pub(crate) fn flags(
     reversed_z: bool,
     jittered_mv: bool,
     display_res_mv: bool,
     color_fmt: dxgi::DXGI_FORMAT,
+    pq_color: bool,
 ) -> u32 {
     let mut bits = 0u32;
     if reversed_z {
@@ -136,7 +158,7 @@ pub(crate) fn flags(
     if display_res_mv {
         bits |= FLAG_MV_DISPLAY_RES;
     }
-    if is_scrgb_hdr(color_fmt) {
+    if transfer_config(color_fmt, pq_color, None).2 {
         bits |= FLAG_HDR_COLOR;
     }
     bits
@@ -178,6 +200,7 @@ pub(crate) struct FsrFgFrame<'a> {
     pub output: &'a d3d12::ID3D12Resource,          // interpolated output UAV target
     pub size: [u32; 2],                             // output width & height
     pub format: dxgi::DXGI_FORMAT,                  // swap surface DXGI format
+    pub pq_color: bool,                             // BT.2020 PQ HDR10 picture encoding
     pub render: [u32; 2],                           // internal render width & height
     pub jitter: [f32; 2],                           // subpixel camera jitter
     pub vectors_scale: [f32; 2],                    // motion vector pixel scale
@@ -310,7 +333,8 @@ impl FsrFgContext {
 
         let mut output_slots = [ffx::FfxResource::NONE; 4];
         output_slots[0] = ffx::resource(params.output, ffx::STATE_UNORDERED_ACCESS);
-        let scrgb = is_scrgb_hdr(params.format);
+        let (transfer_fn, luminance_nits, _) =
+            transfer_config(params.format, params.pq_color, crate::hdr::display_info());
         let gen_desc = FgDispatchDesc {
             header: ffx::FfxHeader::of_kind(ffx::DISPATCH_FRAMEGENERATION),
             cmd_list: cmd_list.as_raw(),
@@ -318,12 +342,8 @@ impl FsrFgContext {
             outputs: output_slots,
             num_outputs: 1,
             reset: params.reset,
-            transfer_fn: if scrgb {
-                TRANSFER_FN_SCRGB
-            } else {
-                TRANSFER_FN_SRGB
-            },
-            luminance_nits: if scrgb { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer_fn,
+            luminance_nits,
             viewport_rect: rect,
             frame_id,
         };
@@ -333,5 +353,71 @@ impl FsrFgContext {
             return Err(format!("ffxDispatch(FG Generate) failed with code {rc}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_config_selects_srgb_pq_and_scrgb_cleanly() {
+        // Default SDR (8-bit or 10-bit non-PQ) stays SRGB with no HDR flag.
+        assert_eq!(
+            transfer_config(dxgi::DXGI_FORMAT_R8G8B8A8_UNORM, false, None),
+            (TRANSFER_FN_SRGB, [0.0, 0.0], false)
+        );
+        assert_eq!(
+            transfer_config(
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                false,
+                Some([0.001, 1000.0, 500.0])
+            ),
+            (TRANSFER_FN_SRGB, [0.0, 0.0], false)
+        );
+        assert_eq!(
+            flags(
+                true,
+                true,
+                false,
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                false
+            ) & FLAG_HDR_COLOR,
+            0
+        );
+
+        // HDR10 PQ selects TRANSFER_FN_PQ, EDID/fallback luminance bounds, and FLAG_HDR_COLOR.
+        assert_eq!(
+            transfer_config(
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                true,
+                Some([0.0005, 1400.0, 600.0])
+            ),
+            (TRANSFER_FN_PQ, [0.0005, 1400.0], true)
+        );
+        assert_eq!(
+            transfer_config(dxgi::DXGI_FORMAT_R10G10B10A2_UNORM, true, None),
+            (TRANSFER_FN_PQ, [0.001, 1000.0], true)
+        );
+        assert_ne!(
+            flags(true, true, false, dxgi::DXGI_FORMAT_R10G10B10A2_UNORM, true) & FLAG_HDR_COLOR,
+            0
+        );
+
+        // scRGB FP16 keeps TRANSFER_FN_SCRGB with 80-nit reference white and FLAG_HDR_COLOR.
+        assert_eq!(
+            transfer_config(dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT, false, None),
+            (TRANSFER_FN_SCRGB, [0.0, 80.0], true)
+        );
+        assert_ne!(
+            flags(
+                false,
+                false,
+                false,
+                dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT,
+                false
+            ) & FLAG_HDR_COLOR,
+            0
+        );
     }
 }

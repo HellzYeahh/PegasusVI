@@ -15,10 +15,12 @@ use pegasus_tracy as tracy;
 const PLANE_BYTES: usize = 72;
 
 /// One plane of a present as the title fills it (72 bytes, from
-/// `frame_submit_thread_main`): the frame token, the plane's resources, the
-/// part of each shown and where it goes on the screen, and its colour space.
-/// The title shows one resource whole over the whole screen
-/// (`crate::planes`), so only the count and the resources are read.
+/// `frame_submit_thread_main`; `D3D12XBOX_PRESENT_PLANE_PARAMETERS` in the GDK's
+/// `gen9/d3d12_xs.h`): the frame token, the plane's resources, the part of each
+/// shown and where it goes on the screen, and its colour space (a
+/// `DXGI_COLOR_SPACE_TYPE` at 0x28). The title shows one resource whole over the
+/// whole screen (`crate::planes`), so only the count, the resources and the colour
+/// space are read.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
@@ -26,10 +28,11 @@ pub(crate) struct Plane {
     resources: *const This,
     _source_rect: *const u8,
     _screen_rect: *const u8,
-    _color_space: u32,
+    color_space: u32,
     _unread: [u32; 7],
 }
 const _: () = assert!(size_of::<Plane>() == PLANE_BYTES);
+const _: () = assert!(std::mem::offset_of!(Plane, color_space) == 0x28);
 
 impl Plane {
     /// The plane's first resource, if it names any.
@@ -105,6 +108,12 @@ pub(super) extern "system" fn present(
     if planes > 0 {
         // SAFETY: the title passes `planes` plane descriptions.
         let first = unsafe { plane_list.as_ref() };
+        // The world plane's and the UI plane's colour spaces drive the compositor.
+        let ui_space = (planes > 1).then(|| {
+            // SAFETY: the title passes `planes` (> 1) plane descriptions.
+            unsafe { (*plane_list.add(1)).color_space }
+        });
+        crate::planes::note_plane_spaces(first.map(|plane| plane.color_space), ui_space);
         if let Some(main) = first.and_then(Plane::first)
             && let Some((picture, _)) = resource::host_side(main)
             && let Some(device) = crate::host::host()

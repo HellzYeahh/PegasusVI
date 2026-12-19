@@ -16,7 +16,7 @@
 //!    as clean non-fatal warnings with graceful native fallback.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -36,6 +36,12 @@ pub const SURVIVAL_KEPT_MIP_MAX_BYTES: u64 = 64 * MIB;
 const SURVIVAL_KEPT_MIP_MIN_BYTES: u64 = 32 * MIB;
 /// Accelerated idle staging arena release window (`1.5 s` vs `5.0 s` default).
 pub const SURVIVAL_STAGING_IDLE_MS: u64 = 1_500;
+/// WDDM PCIe shared-memory spill entry watermark (`1,152 MiB`) for `< 10 GiB` GPUs.
+pub const SHARED_SPILL_WATERMARK_MIB: u64 = 1_152;
+/// Hysteresis debounce band (`288 MiB`): shared-spill latch clears only below `864 MiB`.
+pub const BUDGET_DEBOUNCE_MIB: u64 = 288;
+/// Maximum automatic mip-drop level when combined with WDDM shared-spill protection.
+pub const MAX_AUTO_MIP_DROP: u32 = 3;
 /// NGX `NVSDK_NGX_Result_FAIL_OutOfGPUMemory`.
 pub const NGX_OUT_OF_GPU_MEMORY: u32 = 0xBAD0_000D;
 /// NVIDIA Streamline `sl::Result::eWarnOutOfVRAM` (`4`).
@@ -101,18 +107,42 @@ pub const fn placeable_limit(budget_bytes: u64) -> u64 {
     (budget_bytes / 10) * 7
 }
 
-/// Tight kept-mip cache ceiling on `< 10 GiB` GPUs: `0` when at/over working ceiling,
-/// otherwise `32..=64 MiB` (still honoring an explicit `PEGASUS_KEPT_MIPS_MB` override).
+/// Pure hysteresis state machine for 8 GB WDDM shared-memory PCIe spill protection.
+///
+/// Engages when `low_vram` is active and DXGI `shared_in_use_bytes` reaches
+/// [`SHARED_SPILL_WATERMARK_MIB`] (`1,152 MiB`), and stays latched until `shared_in_use_bytes`
+/// falls strictly below `SHARED_SPILL_WATERMARK_MIB - BUDGET_DEBOUNCE_MIB` (`864 MiB`).
 #[inline]
-pub const fn kept_mip_ceiling(
+pub const fn evaluate_shared_spill_latch(
+    survival_active: bool,
+    prev_latched: bool,
+    shared_in_use_bytes: u64,
+) -> bool {
+    if !survival_active {
+        return false;
+    }
+    let enter_bytes = SHARED_SPILL_WATERMARK_MIB * MIB;
+    let clear_bytes = (SHARED_SPILL_WATERMARK_MIB - BUDGET_DEBOUNCE_MIB) * MIB;
+    if prev_latched {
+        shared_in_use_bytes >= clear_bytes
+    } else {
+        shared_in_use_bytes >= enter_bytes
+    }
+}
+
+/// Pure kept-mip cache ceiling under `< 10 GiB` survival mode, dropping immediately to `0`
+/// when WDDM PCIe shared-memory spilling is latched (unless an explicit env cap is set).
+#[inline]
+pub const fn kept_mip_ceiling_with_spill(
     budget_bytes: u64,
     in_use_bytes: u64,
     explicit_cap: Option<u64>,
+    shared_spill_latched: bool,
 ) -> u64 {
     if let Some(cap) = explicit_cap {
         return cap;
     }
-    if in_use_bytes >= working_ceiling(budget_bytes) {
+    if shared_spill_latched || in_use_bytes >= working_ceiling(budget_bytes) {
         return 0;
     }
     let slice = budget_bytes / 128;
@@ -123,6 +153,19 @@ pub const fn kept_mip_ceiling(
     } else {
         slice
     }
+}
+
+/// Tight kept-mip cache ceiling on `< 10 GiB` GPUs: `0` when at/over working ceiling
+/// or while WDDM shared-spill protection is latched, otherwise `32..=64 MiB`
+/// (still honoring an explicit `PEGASUS_KEPT_MIPS_MB` override).
+#[inline]
+pub fn kept_mip_ceiling(budget_bytes: u64, in_use_bytes: u64, explicit_cap: Option<u64>) -> u64 {
+    kept_mip_ceiling_with_spill(
+        budget_bytes,
+        in_use_bytes,
+        explicit_cap,
+        is_shared_spill_latched(),
+    )
 }
 
 /// Automatic first-filled mip-drop floor (`0`, `1`, or `2`) under low-VRAM pressure.
@@ -138,6 +181,27 @@ pub const fn auto_mip_drop_floor(budget_bytes: u64, in_use_bytes: u64) -> u32 {
         1
     } else {
         0
+    }
+}
+
+/// Automatic mip-drop floor boosted by `+1` (capped at [`MAX_AUTO_MIP_DROP`] = `3`)
+/// while WDDM shared-spill protection is latched.
+#[inline]
+pub const fn auto_mip_drop_floor_with_spill(
+    budget_bytes: u64,
+    in_use_bytes: u64,
+    shared_spill_latched: bool,
+) -> u32 {
+    let base = auto_mip_drop_floor(budget_bytes, in_use_bytes);
+    if shared_spill_latched {
+        let boosted = base + 1;
+        if boosted > MAX_AUTO_MIP_DROP {
+            MAX_AUTO_MIP_DROP
+        } else {
+            boosted
+        }
+    } else {
+        base
     }
 }
 
@@ -173,6 +237,8 @@ pub const fn is_out_of_vram_result(code: u32) -> bool {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static AUTO_MIP_DROP: AtomicU32 = AtomicU32::new(0);
+static SHARED_SPILL_LATCHED: AtomicBool = AtomicBool::new(false);
+static LAST_SHARED_IN_USE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns whether the 8 GB VRAM Survival Kit is currently active (`false` on `>= 12 GiB` GPUs).
 #[inline]
@@ -180,7 +246,19 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Current automatic mip-drop floor (`0..=2`), always `0` when survival mode is inactive.
+/// Returns whether WDDM shared-memory PCIe spill protection is currently latched.
+#[inline]
+pub fn is_shared_spill_latched() -> bool {
+    is_active() && SHARED_SPILL_LATCHED.load(Ordering::Relaxed)
+}
+
+/// Last DXGI non-local (`shared_in_use`) sample in bytes observed by `cardmem`.
+#[inline]
+pub(crate) fn last_shared_in_use() -> u64 {
+    LAST_SHARED_IN_USE.load(Ordering::Relaxed)
+}
+
+/// Current automatic mip-drop floor (`0..=3`), always `0` when survival mode is inactive.
 #[inline]
 pub fn auto_mip_drop() -> u32 {
     if is_active() {
@@ -195,12 +273,18 @@ pub(crate) fn update_from_sample(
     dedicated_bytes: u64,
     budget_bytes: u64,
     in_use_bytes: u64,
+    shared_in_use_bytes: u64,
     resident_active: bool,
 ) {
+    LAST_SHARED_IN_USE.store(shared_in_use_bytes, Ordering::Relaxed);
     let now_active = evaluate_active(env_policy(), dedicated_bytes, resident_active);
     let prev_active = ACTIVE.swap(now_active, Ordering::Relaxed);
+    let prev_spill = SHARED_SPILL_LATCHED.load(Ordering::Relaxed);
+    let now_spill = evaluate_shared_spill_latch(now_active, prev_spill, shared_in_use_bytes);
+    SHARED_SPILL_LATCHED.store(now_spill, Ordering::Relaxed);
+
     let floor = if now_active {
-        auto_mip_drop_floor(budget_bytes, in_use_bytes)
+        auto_mip_drop_floor_with_spill(budget_bytes, in_use_bytes, now_spill)
     } else {
         0
     };
@@ -214,6 +298,8 @@ pub(crate) fn update_from_sample(
                 ceiling_mb = working_ceiling(budget_bytes) >> 20,
                 kept_mip_max_mb = SURVIVAL_KEPT_MIP_MAX_BYTES >> 20,
                 staging_idle_ms = SURVIVAL_STAGING_IDLE_MS,
+                shared_spill_watermark_mb = SHARED_SPILL_WATERMARK_MIB,
+                budget_debounce_mb = BUDGET_DEBOUNCE_MIB,
                 "low_vram: 8 GB VRAM Survival Kit ENGAGED"
             );
             crate::heaps::trim_card_spares(card_spare_heaps());
@@ -224,11 +310,21 @@ pub(crate) fn update_from_sample(
                 "low_vram: 8 GB VRAM Survival Kit DISENGAGED"
             );
         }
+    } else if now_active && now_spill != prev_spill {
+        tracing::info!(
+            shared_in_use_mb = shared_in_use_bytes >> 20,
+            watermark_mb = SHARED_SPILL_WATERMARK_MIB,
+            clear_mb = SHARED_SPILL_WATERMARK_MIB - BUDGET_DEBOUNCE_MIB,
+            shared_spill_latched = now_spill,
+            auto_mip_drop = floor,
+            "low_vram: WDDM shared-memory spill protection toggled"
+        );
     } else if now_active && floor != prev_floor {
         tracing::info!(
             in_use_mb = in_use_bytes >> 20,
             budget_mb = budget_bytes >> 20,
             ceiling_mb = working_ceiling(budget_bytes) >> 20,
+            shared_spill_latched = now_spill,
             auto_mip_drop = floor,
             "low_vram: automatic mip-drop floor adjusted"
         );
@@ -362,6 +458,58 @@ mod tests {
         assert_eq!(
             for_committed_texture_with_modes(0x0, true, false),
             Some(Rank::Critical)
+        );
+    }
+
+    #[test]
+    fn shared_spill_protection_enforces_hysteresis_mip_boost_and_zero_kept_mips() {
+        assert_eq!(SHARED_SPILL_WATERMARK_MIB, 1_152);
+        assert_eq!(BUDGET_DEBOUNCE_MIB, 288);
+        let clear_mib = SHARED_SPILL_WATERMARK_MIB - BUDGET_DEBOUNCE_MIB;
+        assert_eq!(clear_mib, 864);
+
+        // Inactive survival mode never latches even at high shared memory usage.
+        assert!(!evaluate_shared_spill_latch(false, false, 4_096 * MIB));
+        assert!(!evaluate_shared_spill_latch(false, true, 4_096 * MIB));
+
+        // Entry: strictly below 1,152 MiB does not latch; crossing 1,152 MiB latches.
+        assert!(!evaluate_shared_spill_latch(true, false, 1_151 * MIB));
+        assert!(evaluate_shared_spill_latch(true, false, 1_152 * MIB));
+        assert!(evaluate_shared_spill_latch(true, false, 1_500 * MIB));
+
+        // Hysteresis hold: remains latched anywhere in [864 MiB, 1,152 MiB).
+        assert!(evaluate_shared_spill_latch(true, true, 1_100 * MIB));
+        assert!(evaluate_shared_spill_latch(true, true, 900 * MIB));
+        assert!(evaluate_shared_spill_latch(true, true, 864 * MIB));
+
+        // Recovery: clears strictly below 864 MiB and stays cleared until crossing 1,152 MiB again.
+        assert!(!evaluate_shared_spill_latch(true, true, 863 * MIB));
+        assert!(!evaluate_shared_spill_latch(true, false, 1_000 * MIB));
+
+        // Effect on auto_mip_drop (+1 capped at 3) and kept_mip_ceiling (drops to 0).
+        let budget = 7_372 * MIB;
+        let comfortable = 5_000 * MIB;
+        let over_ceil = working_ceiling(budget) + 64 * MIB;
+        let severe = budget - 256 * MIB;
+
+        assert_eq!(
+            auto_mip_drop_floor_with_spill(budget, comfortable, false),
+            0
+        );
+        assert_eq!(auto_mip_drop_floor_with_spill(budget, comfortable, true), 1);
+        assert_eq!(auto_mip_drop_floor_with_spill(budget, over_ceil, false), 1);
+        assert_eq!(auto_mip_drop_floor_with_spill(budget, over_ceil, true), 2);
+        assert_eq!(auto_mip_drop_floor_with_spill(budget, severe, false), 2);
+        assert_eq!(
+            auto_mip_drop_floor_with_spill(budget, severe, true),
+            MAX_AUTO_MIP_DROP
+        );
+        assert_eq!(MAX_AUTO_MIP_DROP, 3);
+
+        assert!(kept_mip_ceiling_with_spill(budget, comfortable, None, false) > 0);
+        assert_eq!(
+            kept_mip_ceiling_with_spill(budget, comfortable, None, true),
+            0
         );
     }
 }

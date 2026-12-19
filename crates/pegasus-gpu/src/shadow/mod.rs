@@ -103,8 +103,10 @@ pub(crate) use spread::{mark_landing_thread, wide_run};
 #[cfg(any(test, feature = "diagnostics"))]
 use table::buffers;
 pub(crate) use table::{
-    RegisteredAs, let_go_object, let_go_taken, meets_registered, object_written, readback_written,
-    register, register_object, taken_written, unregister, view_extent,
+    BarrierResolution, BarrierTargetId, RegisteredAs, ResolvedBuffers, bump_barrier_epoch,
+    let_go_object, let_go_taken, meets_registered, object_written, readback_written, register,
+    register_object, resolve_barrier_buffers, resolve_barrier_res_ids, taken_written, unregister,
+    view_extent,
 };
 #[cfg(feature = "diagnostics")]
 pub(crate) use table::{extent, padded_report};

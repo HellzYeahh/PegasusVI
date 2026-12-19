@@ -93,6 +93,11 @@ impl Fixed {
         self.scissors.first()
     }
 
+    /// The title's most recently requested stencil reference, or `None` if unset.
+    pub(super) fn stencil(&self) -> Option<u32> {
+        self.stencil
+    }
+
     // Each `note_*` stores the value and answers whether it differs from
     // what the host list already holds (whether the call is needed).
 
@@ -165,52 +170,142 @@ impl Fixed {
     }
 }
 
+/// Action taken on title `OMSetStencilRef` depending on whether the value changed
+/// and whether legacy `pending_indirect` or Phase 4 `mega_collector` has pending draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StencilUpdateAction {
+    /// Identical to cached `fixed.stencil`: no-op (elide flush and D3D12 call).
+    Noop,
+    /// Legacy `pending_indirect` is active: flush it before emitting `OMSetStencilRef`.
+    FlushLegacyThenEmit,
+    /// Phase 4 `mega_collector` has buffered draws: update logical `fixed.stencil` only
+    /// and defer emitting `OMSetStencilRef` until bucket emission / post-flush restore.
+    DeferForMega,
+    /// No pending batch: emit `OMSetStencilRef` immediately onto `list`.
+    EmitNow,
+}
+
+#[inline]
+const fn decide_stencil_update(
+    changed: bool,
+    has_pending_legacy: bool,
+    mega_empty: bool,
+) -> StencilUpdateAction {
+    if !changed {
+        StencilUpdateAction::Noop
+    } else if has_pending_legacy {
+        StencilUpdateAction::FlushLegacyThenEmit
+    } else if !mega_empty {
+        StencilUpdateAction::DeferForMega
+    } else {
+        StencilUpdateAction::EmitNow
+    }
+}
+
 impl super::State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.fixed.note_topology(topology) {
-            self.flush_pending_indirect(list);
+            // Pure mesh-shader buckets ignore Input Assembler primitive topology.
+            if self.mega_collector.has_ia_draws() || self.pending_indirect.is_some() {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::FixedTopology,
+                );
+            }
             self.bump_state_epoch();
             send_topology(list, topology);
+        } else if !self.mega_collector.is_empty() {
+            crate::omnissiah_mega_indirect::note_noop_flush_elided();
         }
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, wanted: &[D3D12_VIEWPORT]) {
         if self.fixed.note_viewports(wanted) {
-            self.flush_pending_indirect(list);
+            self.flush_pending_with(
+                list,
+                crate::omnissiah_mega_indirect::FlushReason::FixedViewport,
+            );
             self.bump_state_epoch();
             viewports(list, wanted);
+        } else if !self.mega_collector.is_empty() {
+            crate::omnissiah_mega_indirect::note_noop_flush_elided();
         }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, wanted: &[RECT]) {
         if self.fixed.note_scissors(wanted) {
-            self.flush_pending_indirect(list);
+            self.flush_pending_with(
+                list,
+                crate::omnissiah_mega_indirect::FlushReason::FixedScissor,
+            );
             self.bump_state_epoch();
             scissors(list, wanted);
+        } else if !self.mega_collector.is_empty() {
+            crate::omnissiah_mega_indirect::note_noop_flush_elided();
         }
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.fixed.note_blend(factor) {
-            self.flush_pending_indirect(list);
+            // Pure unblended opaque draws ignore `OMSetBlendFactor`.
+            if self.mega_collector.has_blended_draws() || self.pending_indirect.is_some() {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::FixedBlend,
+                );
+            }
             self.bump_state_epoch();
             blend_factor(list, factor);
+        } else if !self.mega_collector.is_empty() {
+            crate::omnissiah_mega_indirect::note_noop_flush_elided();
         }
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.fixed.note_stencil(reference) {
-            self.flush_pending_indirect(list);
-            self.bump_state_epoch();
-            stencil_ref(list, reference);
+        let changed = self.fixed.note_stencil(reference);
+        match decide_stencil_update(
+            changed,
+            self.pending_indirect.is_some(),
+            self.mega_collector.is_empty(),
+        ) {
+            StencilUpdateAction::Noop => {
+                if !self.mega_collector.is_empty() {
+                    crate::omnissiah_mega_indirect::note_noop_flush_elided();
+                }
+            }
+            StencilUpdateAction::FlushLegacyThenEmit => {
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::FixedStencil,
+                );
+                self.bump_state_epoch();
+                stencil_ref(list, reference);
+                self.host_stencil = Some(reference);
+            }
+            StencilUpdateAction::DeferForMega => {
+                // Phase 4B: keep buffered draws in one flush — each bucket carries its
+                // exact `stencil_ref` inside `MegaBucketKey`, and `MegaDrawCollector`
+                // restores `self.fixed.stencil()` once at the end of the flush.
+                self.bump_state_epoch();
+            }
+            StencilUpdateAction::EmitNow => {
+                self.bump_state_epoch();
+                stencil_ref(list, reference);
+                self.host_stencil = Some(reference);
+            }
         }
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if self.fixed.note_depth_bounds(min, max) {
-            self.flush_pending_indirect(list);
+            self.flush_pending_with(
+                list,
+                crate::omnissiah_mega_indirect::FlushReason::FixedDepthBounds,
+            );
             self.bump_state_epoch();
             depth_bounds(list, min, max);
+        } else if !self.mega_collector.is_empty() {
+            crate::omnissiah_mega_indirect::note_noop_flush_elided();
         }
     }
 }
@@ -443,6 +538,60 @@ mod tests {
         assert!(f.note_blend(Some(&[-0.0, 0.0, 0.0, 0.0])));
         assert!(f.note_blend(None));
         assert!(f.note_blend(Some(&[-0.0, 0.0, 0.0, 0.0])));
+    }
+
+    #[test]
+    fn stencil_update_defers_for_mega_and_elides_noop_fixed_state_changes() {
+        // Decision matrix for Phase 4B deferred `OMSetStencilRef`.
+        assert_eq!(
+            decide_stencil_update(false, false, false),
+            StencilUpdateAction::Noop
+        );
+        assert_eq!(
+            decide_stencil_update(false, true, false),
+            StencilUpdateAction::Noop
+        );
+        assert_eq!(
+            decide_stencil_update(true, false, true),
+            StencilUpdateAction::EmitNow
+        );
+        assert_eq!(
+            decide_stencil_update(true, false, false),
+            StencilUpdateAction::DeferForMega
+        );
+        assert_eq!(
+            decide_stencil_update(true, true, true),
+            StencilUpdateAction::FlushLegacyThenEmit
+        );
+        assert_eq!(
+            decide_stencil_update(true, true, false),
+            StencilUpdateAction::FlushLegacyThenEmit
+        );
+
+        // Identical stencil_ref, viewport, scissor, topology, blend, and depth bounds
+        // return `false` so no mid-pass MegaIndirect flush occurs.
+        let mut f = Fixed::default();
+        assert_eq!(f.stencil(), None);
+        assert!(f.note_stencil(0x14));
+        assert_eq!(f.stencil(), Some(0x14));
+        assert!(
+            !f.note_stencil(0x14),
+            "identical stencil_ref must elide flush"
+        );
+        assert!(f.note_stencil(0x28));
+        assert_eq!(f.stencil(), Some(0x28));
+
+        let vp = viewport(2560.0, 1440.0);
+        let sc = rect(2560, 1440);
+        assert!(f.note_viewports(&[vp]));
+        assert!(!f.note_viewports(&[vp]), "identical viewport must elide");
+        assert!(f.note_scissors(&[sc]));
+        assert!(!f.note_scissors(&[sc]), "identical scissor must elide");
+        assert!(f.note_depth_bounds(0.0, 1.0));
+        assert!(
+            !f.note_depth_bounds(0.0, 1.0),
+            "identical depth bounds must elide"
+        );
     }
 
     #[test]
