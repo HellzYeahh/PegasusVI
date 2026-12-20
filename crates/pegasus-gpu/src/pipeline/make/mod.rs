@@ -237,6 +237,41 @@ impl Pending {
         true
     }
 
+    pub(super) fn prepare_stages(&self) -> &[Arc<Shader>] {
+        &self.shaders
+    }
+
+    pub(super) fn prepare_exclusion(&self) -> Option<&'static str> {
+        super::skipped_shader(&self.shaders)
+            .map(|_| "PEGASUS_SKIP_PIPELINES")
+            .or_else(|| settings::never_built(&self.shaders))
+    }
+
+    pub(super) fn prepare_kind(&self) -> &'static str {
+        if self.variant_of.is_some() {
+            "quad"
+        } else if self.is_compute() {
+            "compute"
+        } else if self.shaders.iter().any(|s| s.stage == "mesh") {
+            "mesh"
+        } else {
+            "graphics"
+        }
+    }
+
+    /// A standalone replay must describe the actual pipeline, even if the manifest
+    /// names a file. Driver rejection, ephemeral sampler slots and skipped entries
+    /// are never proof of a reusable blob. Drop the COM object after extraction.
+    pub(super) fn prepare_blob(&self) -> Option<String> {
+        // Only submitted from Prepare after prepare_exclusion.
+        super::blobs::take_probed_key();
+        super::samplers::claim_own_run();
+        let built = self.host_pipeline().is_some();
+        let key = super::blobs::take_probed_key();
+        let ephemeral = super::samplers::claim_own_run();
+        key.filter(|_| built && !ephemeral)
+    }
+
     fn host_pipeline(&self) -> Option<HostPipeline> {
         let Some(base) = &self.variant_of else {
             return HostPipeline::build(&self.shaders, self.state.as_deref(), false);
@@ -430,6 +465,10 @@ fn variant_key(base_key: &str) -> String {
     let mut digest = blake3::Hasher::default();
     digest.update(base_key.as_bytes()).update(b" quad mask");
     short_hex(digest)
+}
+
+pub(super) fn prepare_threads() -> (usize, Option<usize>) {
+    (settings::thread_counts().1, settings::compile_stack_bytes())
 }
 
 /// Pipelines queued and not built yet.

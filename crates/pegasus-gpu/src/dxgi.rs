@@ -1,297 +1,448 @@
-//! The DXGI side of the device: one adapter with one output, reached from
-//! the device by interface query. Tables follow the PC interfaces' order
-//! (IUnknown, the object methods, then each interface's methods).
+//! Emulated DXGI hierarchy (`IDXGIDevice` -> `IDXGIAdapter` -> `IDXGIFactory` / `IDXGIOutput`).
+//!
+//! Exposes a single virtual console adapter with one 4K 60/120 Hz display output,
+//! reachable from the D3D12.X device via `QueryInterface` using standard PC COM layouts.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::sync::OnceLock;
+
+use crate::device::parse_com_iid;
 use crate::object::{
     self, ADAPTER, DXGI_DEVICE, E_INVALIDARG, FACTORY, HRESULT, Iid, MORE_DATA, NOT_FOUND, OUTPUT,
-    Object, S_OK, Table, This, guid,
+    Object, S_OK, Table, This,
 };
 
-/// The DXGI device interfaces, base first (as on PC).
+/// `IDXGIDevice`, `IDXGIDevice1`, and `IDXGIDevice2` interface identifiers.
 pub(crate) const DEVICE_IIDS: [Iid; 3] = [
-    guid(
-        0x54ec77fa,
-        0x1377,
-        0x44e6,
-        [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
-    ),
-    guid(
-        0x77db970f,
-        0x6276,
-        0x48ba,
-        [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c],
-    ),
-    guid(
-        0x05008617,
-        0xfbfd,
-        0x4051,
-        [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9],
-    ),
+    parse_com_iid("54ec77fa-1377-44e6-8c32-88fd5f44c84c"),
+    parse_com_iid("77db970f-6276-48ba-ba28-070143b4392c"),
+    parse_com_iid("05008617-fbfd-4051-a790-144884b4f6a9"),
 ];
+
+/// `IDXGIAdapter`, `IDXGIAdapter1`, and `IDXGIAdapter2` interface identifiers.
 const ADAPTER_IIDS: [Iid; 3] = [
-    guid(
-        0x2411e7e1,
-        0x12ac,
-        0x4ccf,
-        [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
-    ),
-    guid(
-        0x29038f61,
-        0x3839,
-        0x4626,
-        [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
-    ),
-    guid(
-        0x0aa1ae0a,
-        0xfa0e,
-        0x4b84,
-        [0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5],
-    ),
+    parse_com_iid("2411e7e1-12ac-4ccf-bd14-9798e8534dc0"),
+    parse_com_iid("29038f61-3839-4626-91fd-086879011a05"),
+    parse_com_iid("0aa1ae0a-fa0e-4b84-8644-e05ff8e5acb5"),
 ];
+
+/// `IDXGIFactory`, `IDXGIFactory1`, and `IDXGIFactory2` interface identifiers.
 const FACTORY_IIDS: [Iid; 3] = [
-    guid(
-        0x7b7166ec,
-        0x21c7,
-        0x44ae,
-        [0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69],
-    ),
-    guid(
-        0x770aae78,
-        0xf26f,
-        0x4dba,
-        [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
-    ),
-    guid(
-        0x50c83a1c,
-        0xe072,
-        0x4c48,
-        [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0],
-    ),
+    parse_com_iid("7b7166ec-21c7-44ae-b21a-c9ae321ae369"),
+    parse_com_iid("770aae78-f26f-4dba-a829-253c83d1b387"),
+    parse_com_iid("50c83a1c-e072-4c48-87b0-3630fa36a6d0"),
 ];
-const OUTPUT_IIDS: [Iid; 1] = [guid(
-    0xae02eedb,
-    0xc735,
-    0x4690,
-    [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
-)];
 
-static DEVICE: Object = Object::new(&DEVICE_FUNCTIONS);
-static ADAPTER_OBJECT: Object = Object::new(&ADAPTER_FUNCTIONS);
-static FACTORY_OBJECT: Object = Object::new(&FACTORY_FUNCTIONS);
-static OUTPUT_OBJECT: Object = Object::new(&OUTPUT_FUNCTIONS);
+/// `IDXGIOutput` interface identifier.
+const OUTPUT_IIDS: [Iid; 1] = [parse_com_iid("ae02eedb-c735-4690-8d52-5a8dc20213aa")];
 
-pub(crate) fn device() -> This {
-    &DEVICE
-}
+const AMD_VENDOR_ID: u32 = 0x1002;
+const VIRTUAL_GPU_NAME: &[u8] = b"PegasusVI Virtual Console GPU";
 
-/// `found` if `iid` is one of `known`.
-fn query(kind: usize, iid: *const Iid, known: &[Iid], found: This, out: *mut This) -> HRESULT {
-    object::answer(kind, iid, object::is(iid, known).then_some(found), out)
-}
-
-/// The DXGI device also answers for the D3D12 device.
-extern "system" fn device_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    if crate::device::is_device(iid) {
-        return object::answer(DXGI_DEVICE, iid, Some(crate::device::device()), out);
+/// Encodes an ASCII constant into a NUL-padded UTF-16 fixed buffer at compile time.
+const fn ascii_to_utf16_array<const N: usize>(ascii: &[u8]) -> [u16; N] {
+    assert!(ascii.len() < N, "UTF-16 label must leave space for NUL");
+    let mut out = [0u16; N];
+    let mut idx = 0;
+    while idx < ascii.len() {
+        out[idx] = ascii[idx] as u16;
+        idx += 1;
     }
-    query(DXGI_DEVICE, iid, &DEVICE_IIDS, this, out)
-}
-extern "system" fn device_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(DXGI_DEVICE, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
-}
-extern "system" fn device_adapter(_: This, out: *mut This) -> HRESULT {
-    object::answer(DXGI_DEVICE, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
+    out
 }
 
-extern "system" fn adapter_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(ADAPTER, iid, &ADAPTER_IIDS, this, out)
-}
-extern "system" fn adapter_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(ADAPTER, iid, &FACTORY_IIDS, &FACTORY_OBJECT, out)
-}
-extern "system" fn adapter_outputs(_: This, index: u32, out: *mut This) -> HRESULT {
-    if index != 0 {
-        return NOT_FOUND;
-    }
-    object::answer(ADAPTER, &OUTPUT_IIDS[0], Some(&OUTPUT_OBJECT), out)
-}
-
+/// Win32 `DXGI_ADAPTER_DESC` binary layout (`0x130` bytes).
 #[repr(C)]
-struct AdapterDescription {
-    name: [u16; 128],
-    vendor: u32,
-    device: u32,
-    subsystem: u32,
+struct DxgiAdapterDesc {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
     revision: u32,
     dedicated_video_memory: usize,
     dedicated_system_memory: usize,
     shared_system_memory: usize,
-    luid: [u32; 2],
+    adapter_luid: [u32; 2],
 }
-const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
-const AMD: u32 = 0x1002;
+const _: () = assert!(size_of::<DxgiAdapterDesc>() == 0x130);
 
-extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
-    if out.is_null() {
+const BASE_ADAPTER_DESC: DxgiAdapterDesc = DxgiAdapterDesc {
+    description: ascii_to_utf16_array::<128>(VIRTUAL_GPU_NAME),
+    vendor_id: AMD_VENDOR_ID,
+    device_id: 0,
+    sub_sys_id: 0,
+    revision: 0,
+    dedicated_video_memory: 0,
+    dedicated_system_memory: 0,
+    shared_system_memory: 0,
+    adapter_luid: [1, 0],
+};
+
+/// Console `DXGI_MODE_DESC` binary layout (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DxgiModeDesc {
+    width: u32,
+    height: u32,
+    refresh_rate: [u32; 2],
+    format: u32,
+    scanline_ordering: u32,
+    scaling: u32,
+    flags: u32,
+}
+
+const _: () = assert!(size_of::<DxgiModeDesc>() == 32);
+
+static DXGI_DEVICE_OBJ: Object = Object::new(&DXGI_DEVICE_VTABLE);
+static DXGI_ADAPTER_OBJ: Object = Object::new(&DXGI_ADAPTER_VTABLE);
+static DXGI_FACTORY_OBJ: Object = Object::new(&DXGI_FACTORY_VTABLE);
+static DXGI_OUTPUT_OBJ: Object = Object::new(&DXGI_OUTPUT_VTABLE);
+
+/// Returns the singleton `IDXGIDevice` COM view paired with [`crate::device::device`].
+pub(crate) fn device() -> This {
+    &raw const DXGI_DEVICE_OBJ
+}
+
+#[inline]
+fn answer_if_known(
+    kind: usize,
+    iid: *const Iid,
+    accepted: &[Iid],
+    target: This,
+    out: *mut This,
+) -> HRESULT {
+    let matched = object::is(iid, accepted).then_some(target);
+    object::answer(kind, iid, matched, out)
+}
+
+#[inline]
+fn answer_single_child(
+    kind: usize,
+    index: u32,
+    child_iid: &Iid,
+    child_obj: This,
+    out: *mut This,
+) -> HRESULT {
+    if index != 0 {
+        return NOT_FOUND;
+    }
+    object::answer(kind, child_iid, Some(child_obj), out)
+}
+
+extern "system" fn dxgi_device_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let resolved = crate::device::device_interface(iid, crate::device::device(), this);
+    object::answer(DXGI_DEVICE, iid, resolved, out)
+}
+
+extern "system" fn dxgi_device_get_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    answer_if_known(
+        DXGI_DEVICE,
+        iid,
+        &ADAPTER_IIDS,
+        &raw const DXGI_ADAPTER_OBJ,
+        out,
+    )
+}
+
+extern "system" fn dxgi_device_get_adapter(_: This, out: *mut This) -> HRESULT {
+    answer_single_child(
+        DXGI_DEVICE,
+        0,
+        &ADAPTER_IIDS[0],
+        &raw const DXGI_ADAPTER_OBJ,
+        out,
+    )
+}
+
+extern "system" fn adapter_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    answer_if_known(ADAPTER, iid, &ADAPTER_IIDS, this, out)
+}
+
+extern "system" fn adapter_get_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    answer_if_known(
+        ADAPTER,
+        iid,
+        &FACTORY_IIDS,
+        &raw const DXGI_FACTORY_OBJ,
+        out,
+    )
+}
+
+extern "system" fn adapter_enum_outputs(_: This, index: u32, out: *mut This) -> HRESULT {
+    answer_single_child(
+        ADAPTER,
+        index,
+        &OUTPUT_IIDS[0],
+        &raw const DXGI_OUTPUT_OBJ,
+        out,
+    )
+}
+
+extern "system" fn adapter_get_desc(_: This, out_desc: *mut DxgiAdapterDesc) -> HRESULT {
+    if out_desc.is_null() {
         return E_INVALIDARG;
     }
-    let mut name = [0; 128];
-    for (slot, unit) in name
-        .iter_mut()
-        .zip("PegasusVI Virtual Console GPU".encode_utf16())
-    {
-        *slot = unit;
-    }
-    // shortcut: memory sizes are the title's split (GPU-optimal, standard),
-    // not measured; revisit once memory is emulated.
-    let (gpu_optimal, standard) = crate::console::current().title_memory();
-    let description = AdapterDescription {
-        name,
-        vendor: AMD,
-        device: 0,
-        subsystem: 0,
-        revision: 0,
-        dedicated_video_memory: gpu_optimal,
-        dedicated_system_memory: 0,
-        shared_system_memory: standard,
-        luid: [1, 0],
+    let (dedicated_video_memory, shared_system_memory) = crate::console::current().title_memory();
+    let populated = DxgiAdapterDesc {
+        dedicated_video_memory,
+        shared_system_memory,
+        ..BASE_ADAPTER_DESC
     };
-    // SAFETY: checked non-null; the title passes room for the description.
-    unsafe { out.write(description) };
+    // SAFETY: Non-null `out_desc` provides writable storage for one `DxgiAdapterDesc`.
+    unsafe { out_desc.write(populated) };
     S_OK
 }
 
 extern "system" fn factory_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(FACTORY, iid, &FACTORY_IIDS, this, out)
+    answer_if_known(FACTORY, iid, &FACTORY_IIDS, this, out)
 }
-extern "system" fn factory_adapters(_: This, index: u32, out: *mut This) -> HRESULT {
-    if index != 0 {
-        return NOT_FOUND;
-    }
-    object::answer(FACTORY, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
+
+extern "system" fn factory_enum_adapters(_: This, index: u32, out: *mut This) -> HRESULT {
+    answer_single_child(
+        FACTORY,
+        index,
+        &ADAPTER_IIDS[0],
+        &raw const DXGI_ADAPTER_OBJ,
+        out,
+    )
 }
 
 extern "system" fn output_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(OUTPUT, iid, &OUTPUT_IIDS, this, out)
-}
-extern "system" fn output_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(OUTPUT, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
+    answer_if_known(OUTPUT, iid, &OUTPUT_IIDS, this, out)
 }
 
-/// IUnknown 3, object 4, device 5 + 2 + 3.
-static DEVICE_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<DXGI_DEVICE, 32>();
-    f[0] = device_query as *const ();
-    f[6] = device_parent as *const (); // 0x30
-    f[7] = device_adapter as *const (); // 0x38
-    Table(f)
-};
-
-/// IUnknown 3, object 4, adapter 3 + 1 + 1.
-static ADAPTER_FUNCTIONS: Table<24> = {
-    let mut f = object::missing_table::<ADAPTER, 24>();
-    f[0] = adapter_query as *const ();
-    f[6] = adapter_parent as *const (); // 0x30
-    f[7] = adapter_outputs as *const (); // 0x38
-    f[8] = adapter_description as *const (); // 0x40
-    Table(f)
-};
-
-/// IUnknown 3, object 4, factory 5 + 2 + 11.
-static FACTORY_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<FACTORY, 32>();
-    f[0] = factory_query as *const ();
-    f[7] = factory_adapters as *const (); // 0x38
-    f[12] = factory_adapters as *const (); // 0x60, the same for version 1
-    Table(f)
-};
-
-/// A display mode as the console lists it: size, refresh rate (numerator,
-/// denominator), format, scanline order, scaling, flags.
-#[repr(C)]
-struct Mode {
-    width: u32,
-    height: u32,
-    refresh: [u32; 2],
-    format: u32,
-    scanlines: u32,
-    scaling: u32,
-    flags: u32,
+extern "system" fn output_get_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    answer_if_known(OUTPUT, iid, &ADAPTER_IIDS, &raw const DXGI_ADAPTER_OBJ, out)
 }
-const _: () = assert!(size_of::<Mode>() == 32);
 
-/// Reported virtual console display dimensions (defaulting to 3840x2160 UHD).
-fn display_size() -> (u32, u32) {
-    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
+fn virtual_display_dimensions() -> (u32, u32) {
+    static LOGGED_DIMS: OnceLock<(u32, u32)> = OnceLock::new();
+    *LOGGED_DIMS.get_or_init(|| {
         let dims = (3840u32, 2160u32);
         tracing::info!(
             width = dims.0,
             height = dims.1,
-            "pegasus dxgi virtual display mode"
+            "advertising virtual console DXGI display dimensions"
         );
         dims
     })
 }
 
-/// The console's mode list: 4K at 60 Hz and 120 Hz (the title checks for a
-/// 120 Hz mode to unlock 120 Hz frame intervals).
-extern "system" fn modes(
-    _: This,
-    _format: u32,
-    _flags: u32,
-    count: *mut u32,
-    out: *mut Mode,
-) -> HRESULT {
-    let available = supported_modes(display_size());
-    // SAFETY: the title passes its count (null is tolerated).
-    let Some(count) = (unsafe { count.as_mut() }) else {
-        return E_INVALIDARG;
-    };
-    if out.is_null() {
-        *count = available.len() as u32;
-        return S_OK;
-    }
-    if (*count as usize) < available.len() {
-        *count = available.len() as u32;
-        return MORE_DATA;
-    }
-    *count = available.len() as u32;
-    for (i, mode) in available.into_iter().enumerate() {
-        // SAFETY: checked non-null; room for `available.len()` modes.
-        unsafe { out.add(i).write(mode) };
-    }
-    S_OK
-}
-
-fn supported_modes((width, height): (u32, u32)) -> [Mode; 2] {
-    [60, 120].map(|hz| Mode {
+fn build_console_modes((width, height): (u32, u32)) -> [DxgiModeDesc; 2] {
+    [60u32, 120u32].map(|hz| DxgiModeDesc {
         width,
         height,
-        refresh: [hz, 1],
+        refresh_rate: [hz, 1],
         format: 0,
-        scanlines: 1, // progressive
+        scanline_ordering: 1, // DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE
         scaling: 0,
         flags: 0,
     })
 }
 
-/// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
-static OUTPUT_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<OUTPUT, 32>();
-    f[0] = output_query as *const ();
-    f[6] = output_parent as *const (); // 0x30
-    f[21] = modes as *const (); // 0xa8
-    Table(f)
-};
+/// Console `IDXGIOutput::GetDisplayModeListX` (vtable slot 21, offset `0xA8`).
+/// Exposes 4K@60 Hz and 4K@120 Hz modes so the title enables 120 Hz pacing options.
+extern "system" fn output_get_display_modes(
+    _: This,
+    _format: u32,
+    _flags: u32,
+    num_modes: *mut u32,
+    desc_out: *mut DxgiModeDesc,
+) -> HRESULT {
+    if num_modes.is_null() {
+        return E_INVALIDARG;
+    }
+    let list = build_console_modes(virtual_display_dimensions());
+    let needed = list.len() as u32;
+    if desc_out.is_null() {
+        // SAFETY: `num_modes` is non-null and writable.
+        unsafe { num_modes.write(needed) };
+        return S_OK;
+    }
+    // SAFETY: `num_modes` holds caller buffer capacity and receives required count.
+    let capacity = unsafe { num_modes.replace(needed) };
+    if capacity < needed {
+        return MORE_DATA;
+    }
+    // SAFETY: Caller confirmed room for all `list.len()` records.
+    unsafe { desc_out.copy_from_nonoverlapping(list.as_ptr(), list.len()) };
+    S_OK
+}
+
+const fn build_dxgi_device_vtable() -> Table<32> {
+    let mut vt = object::missing_table::<DXGI_DEVICE, 32>();
+    vt[0] = dxgi_device_query as *const ();
+    vt[6] = dxgi_device_get_parent as *const ();
+    vt[7] = dxgi_device_get_adapter as *const ();
+    Table(vt)
+}
+
+const fn build_adapter_vtable() -> Table<24> {
+    let mut vt = object::missing_table::<ADAPTER, 24>();
+    vt[0] = adapter_query as *const ();
+    vt[6] = adapter_get_parent as *const ();
+    vt[7] = adapter_enum_outputs as *const ();
+    vt[8] = adapter_get_desc as *const ();
+    Table(vt)
+}
+
+const fn build_factory_vtable() -> Table<32> {
+    let mut vt = object::missing_table::<FACTORY, 32>();
+    vt[0] = factory_query as *const ();
+    vt[7] = factory_enum_adapters as *const ();
+    vt[12] = factory_enum_adapters as *const (); // EnumAdapters1
+    Table(vt)
+}
+
+const fn build_output_vtable() -> Table<32> {
+    let mut vt = object::missing_table::<OUTPUT, 32>();
+    vt[0] = output_query as *const ();
+    vt[6] = output_get_parent as *const ();
+    vt[21] = output_get_display_modes as *const ();
+    Table(vt)
+}
+
+static DXGI_DEVICE_VTABLE: Table<32> = build_dxgi_device_vtable();
+static DXGI_ADAPTER_VTABLE: Table<24> = build_adapter_vtable();
+static DXGI_FACTORY_VTABLE: Table<32> = build_factory_vtable();
+static DXGI_OUTPUT_VTABLE: Table<32> = build_output_vtable();
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
     #[test]
-    fn supported_modes_expose_60hz_and_120hz() {
-        let modes = super::supported_modes((3840, 2160));
-        assert_eq!(modes.map(|m| m.refresh), [[60, 1], [120, 1]]);
+    fn dxgi_iids_match_published_uuids() {
+        let pairs = [
+            (DEVICE_IIDS[0], "54ec77fa-1377-44e6-8c32-88fd5f44c84c"),
+            (DEVICE_IIDS[1], "77db970f-6276-48ba-ba28-070143b4392c"),
+            (DEVICE_IIDS[2], "05008617-fbfd-4051-a790-144884b4f6a9"),
+            (ADAPTER_IIDS[0], "2411e7e1-12ac-4ccf-bd14-9798e8534dc0"),
+            (ADAPTER_IIDS[1], "29038f61-3839-4626-91fd-086879011a05"),
+            (ADAPTER_IIDS[2], "0aa1ae0a-fa0e-4b84-8644-e05ff8e5acb5"),
+            (FACTORY_IIDS[0], "7b7166ec-21c7-44ae-b21a-c9ae321ae369"),
+            (FACTORY_IIDS[1], "770aae78-f26f-4dba-a829-253c83d1b387"),
+            (FACTORY_IIDS[2], "50c83a1c-e072-4c48-87b0-3630fa36a6d0"),
+            (OUTPUT_IIDS[0], "ae02eedb-c735-4690-8d52-5a8dc20213aa"),
+        ];
+        for (iid, want) in pairs {
+            assert_eq!(object::guid_text(&iid), want);
+        }
+    }
+
+    #[test]
+    fn console_modes_report_60hz_and_120hz() {
+        let list = build_console_modes((3840, 2160));
+        assert_eq!(list.map(|m| m.refresh_rate), [[60, 1], [120, 1]]);
+    }
+
+    #[test]
+    fn dxgi_device_query_separates_dxgi_d3d_and_unknown_interfaces() {
+        let local = Object::new(&DXGI_DEVICE_VTABLE);
+        let mut out = null();
+        assert_eq!(dxgi_device_query(&local, &DEVICE_IIDS[2], &mut out), S_OK);
+        assert_eq!(out, &raw const local);
+        assert_eq!(object::release(out), 0);
+
+        assert_eq!(
+            dxgi_device_query(&local, &crate::device::IID, &mut out),
+            S_OK
+        );
+        assert_eq!(out, crate::device::device());
+        object::release(out);
+
+        assert_eq!(
+            dxgi_device_query(&local, &ADAPTER_IIDS[0], &mut out),
+            object::E_NOINTERFACE
+        );
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn adapter_output_and_parent_enumeration_chain() {
+        let mut adapter = null();
+        assert_eq!(factory_enum_adapters(null(), 0, &mut adapter), S_OK);
+        assert_eq!(adapter, &raw const DXGI_ADAPTER_OBJ);
+        // Out-of-range enumeration leaves existing output pointer intact.
+        assert_eq!(factory_enum_adapters(null(), 1, &mut adapter), NOT_FOUND);
+        assert_eq!(adapter, &raw const DXGI_ADAPTER_OBJ);
+
+        let mut output = null();
+        assert_eq!(adapter_enum_outputs(adapter, 0, &mut output), S_OK);
+        let mut parent = null();
+        assert_eq!(
+            output_get_parent(output, &ADAPTER_IIDS[2], &mut parent),
+            S_OK
+        );
+        assert_eq!(parent, adapter);
+
+        for ptr in [parent, output, adapter] {
+            object::release(ptr);
+        }
+        assert_eq!(adapter_enum_outputs(null(), 1, null_mut()), NOT_FOUND);
+        assert_eq!(
+            adapter_enum_outputs(null(), 0, null_mut()),
+            object::E_POINTER
+        );
+    }
+
+    #[test]
+    fn adapter_desc_populates_label_vendor_and_memory_split() {
+        assert_eq!(adapter_get_desc(null(), null_mut()), E_INVALIDARG);
+        let mut raw = std::mem::MaybeUninit::uninit();
+        assert_eq!(adapter_get_desc(null(), raw.as_mut_ptr()), S_OK);
+        // SAFETY: `adapter_get_desc` wrote the full struct on `S_OK`.
+        let desc = unsafe { raw.assume_init() };
+        let label = "PegasusVI Virtual Console GPU";
+        assert!(
+            desc.description[..label.len()]
+                .iter()
+                .copied()
+                .eq(label.encode_utf16())
+        );
+        assert!(desc.description[label.len()..].iter().all(|&u| u == 0));
+        assert_eq!(desc.vendor_id, AMD_VENDOR_ID);
+        assert_eq!(desc.adapter_luid, [1, 0]);
+        assert_eq!(
+            (desc.dedicated_video_memory, desc.shared_system_memory),
+            crate::console::current().title_memory()
+        );
+    }
+
+    #[test]
+    fn display_mode_list_checks_record_capacity_before_copying() {
+        let mut count = 0u32;
+        let mut buf = build_console_modes((1, 2));
+        let call = |n, out| output_get_display_modes(null(), 87, u32::MAX, n, out);
+
+        assert_eq!(call(null_mut(), null_mut()), E_INVALIDARG);
+        assert_eq!(call(&mut count, null_mut()), S_OK);
+        assert_eq!(count, 2);
+
+        count = 1;
+        assert_eq!(call(&mut count, buf.as_mut_ptr()), MORE_DATA);
+        assert_eq!(count, 2);
+        assert!(buf.iter().all(|m| m.width == 1));
+
+        count = 3;
+        assert_eq!(call(&mut count, buf.as_mut_ptr()), S_OK);
+        assert_eq!(count, 2);
+        for (mode, hz) in buf.iter().zip([60, 120]) {
+            assert_eq!(
+                (mode.width, mode.height, mode.refresh_rate),
+                (3840, 2160, [hz, 1])
+            );
+            assert_eq!(
+                (
+                    mode.format,
+                    mode.scanline_ordering,
+                    mode.scaling,
+                    mode.flags
+                ),
+                (0, 1, 0, 0)
+            );
+        }
     }
 }

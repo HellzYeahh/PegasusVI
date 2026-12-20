@@ -1,377 +1,454 @@
-//! Glyph outlines from the host's fonts, for the key caps' labels. It reads
-//! outlines through GDI and draws nothing.
+//! Host TrueType outline extraction via Windows GDI (`GetGlyphOutlineW`).
+//!
+//! Queries native unhinted quadratic-spline glyph curves directly into
+//! em-normalized coordinates without rasterizing bitmaps.
 
-use std::ptr;
-
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_BOLD,
-    GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS, GetGlyphIndicesW,
-    GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject, TT_PRIM_LINE, TT_PRIM_QSPLINE,
-};
+use windows_sys::Win32::Graphics::Gdi as gdi;
 
 use pegasus_formats::gfx::{Contour, Edge};
 
-use super::{EmPoint, Glyph};
+use super::{EmCoord, GlyphOutline};
 
-/// A face of the host the labels are drawn with; both ship with Windows.
-#[derive(Clone, Copy, Debug)]
-enum Face {
-    /// Segoe UI in bold, for letters and arrows: heavy, like the letters of
-    /// the title's own button pictures.
-    Letters,
-    /// Segoe UI Symbol, for the signs of Enter and Backspace, which the
-    /// first face lacks.
-    Signs,
-}
+/// Em height in pixels requested from GDI when sampling glyph outlines.
+const OUTLINE_EM_HEIGHT: i32 = 1024;
+/// Upper safety cap on a single `GetGlyphOutlineW` response buffer (1 MiB).
+const MAX_OUTLINE_BUFFER: u32 = 1024 * 1024;
+/// Sentinel glyph index returned by `GetGlyphIndicesW` for missing code points.
+const MISSING_GLYPH_INDEX: u16 = 0xffff;
+/// Sentinel returned by `GetGlyphOutlineW` on failure (`GDI_ERROR`).
+const GDI_OUTLINE_ERROR: u32 = u32::MAX;
 
-impl Face {
-    /// The faces to ask for, in order. Wine has neither Segoe face; it has
-    /// Tahoma, and Linux fonts often include DejaVu Sans (both signs) and
-    /// MS Gothic (Enter sign).
-    fn names(self) -> &'static [&'static str] {
-        match self {
-            Self::Letters => &["Segoe UI", "Tahoma"],
-            Self::Signs => &["Segoe UI Symbol", "DejaVu Sans", "MS Gothic"],
-        }
-    }
-}
+/// Preferred font family search chains: bold UI letters first, symbol fallback second
+/// (covering Wine/Proton hosts that ship Tahoma, DejaVu Sans, or MS Gothic).
+const LETTER_FAMILIES: &[&str] = &["Segoe UI", "Tahoma"];
+const SYMBOL_FAMILIES: &[&str] = &["Segoe UI Symbol", "DejaVu Sans", "MS Gothic"];
 
-/// The faces labels are drawn with, each opened when the host has it.
+/// Loaded host font stack providing outlines for alphanumeric keys and special symbols.
 pub(super) struct Fonts {
-    letters: Option<Font>,
-    signs: Option<Font>,
+    slots: [Option<GdiFace>; 2],
 }
 
 impl Fonts {
+    /// Opens the primary letter face and fallback symbol face on the current host.
     pub(super) fn open() -> Self {
+        let primary = GdiFace::open_preferred(LETTER_FAMILIES);
+        let symbols = GdiFace::open_preferred(SYMBOL_FAMILIES);
         Self {
-            letters: Font::open(Face::Letters),
-            signs: Font::open(Face::Signs),
+            slots: [primary, symbols],
         }
     }
 
-    /// The character's outline from the first face that has it.
-    pub(super) fn glyph(&self, character: char) -> Option<Glyph> {
-        let from = |font: &Option<Font>| font.as_ref()?.glyph(character);
-        from(&self.letters).or_else(|| from(&self.signs))
-    }
-}
-/// The size outlines are taken at.
-const EM_PIXELS: i32 = 1024;
-/// The largest outline taken.
-const LARGEST_OUTLINE_BYTES: u32 = 1 << 20;
-/// The glyph index GDI gives a character the font lacks.
-const MISSING_GLYPH: u16 = 0xFFFF;
-/// What `GetGlyphOutlineW` returns on failure (`GDI_ERROR`).
-const OUTLINE_FAILED: u32 = u32::MAX;
-
-/// A host face, selected into a memory device context.
-struct Font {
-    dc: HDC,
-    font: HFONT,
-}
-
-impl Font {
-    /// The first of the face's names the host has, or the first name, which
-    /// GDI then draws with a face of its own choosing.
-    fn open(face: Face) -> Option<Self> {
-        let names = face.names();
-        names
+    /// Extracts the vector outline of `ch` from the first configured face containing it.
+    pub(super) fn glyph(&self, ch: char) -> Option<GlyphOutline> {
+        self.slots
             .iter()
-            .find_map(|name| Self::open_named(name).filter(|font| font.is_named(name)))
-            .or_else(|| Self::open_named(names[0]))
+            .flatten()
+            .find_map(|face| face.extract_glyph(ch))
+    }
+}
+
+/// RAII wrapper around a memory `HDC` with a bold TrueType `HFONT` selected into it.
+struct GdiFace {
+    hdc: gdi::HDC,
+    hfont: gdi::HFONT,
+    previous_obj: gdi::HGDIOBJ,
+}
+
+impl GdiFace {
+    fn open_preferred(candidates: &[&str]) -> Option<Self> {
+        for &family in candidates {
+            if let Some(face) = Self::create_family(family)
+                && face.matches_family_name(family)
+            {
+                return Some(face);
+            }
+        }
+        candidates
+            .first()
+            .and_then(|&fallback| Self::create_family(fallback))
     }
 
-    /// Whether GDI gave this font the face `name` asked for.
-    fn is_named(&self, name: &str) -> bool {
-        let mut got = [0u16; 64];
-        // SAFETY: the buffer has room for the count given.
-        let len = unsafe { GetTextFaceW(self.dc, got.len() as i32, got.as_mut_ptr()) };
-        let len = usize::try_from(len).unwrap_or(0).min(got.len());
-        String::from_utf16_lossy(&got[..len])
-            .trim_end_matches('\0')
-            .eq_ignore_ascii_case(name)
-    }
-
-    fn open_named(name: &str) -> Option<Self> {
-        let face: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        // SAFETY: plain GDI calls; `face` is NUL-terminated and outlives the
-        // call that reads it.
+    fn create_family(family: &str) -> Option<Self> {
+        let wide_name: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+        let default_metric: i32 = 0;
+        let default_style: u32 = 0;
+        let charset = u32::from(gdi::DEFAULT_CHARSET);
+        // SAFETY: Valid Win32 GDI lifecycle calls; `wide_name` is NUL-terminated for the call.
         unsafe {
-            let dc = CreateCompatibleDC(ptr::null_mut());
-            if dc.is_null() {
+            let hdc = gdi::CreateCompatibleDC(std::ptr::null_mut());
+            if hdc.is_null() {
                 return None;
             }
-            let font = CreateFontW(
-                -EM_PIXELS,
-                0,
-                0,
-                0,
-                FW_BOLD.cast_signed(),
-                0,
-                0,
-                0,
-                u32::from(DEFAULT_CHARSET),
-                0,
-                0,
-                0,
-                0,
-                face.as_ptr(),
+            let hfont = gdi::CreateFontW(
+                -OUTLINE_EM_HEIGHT,
+                default_metric,
+                default_metric,
+                default_metric,
+                gdi::FW_BOLD as i32,
+                default_style,
+                default_style,
+                default_style,
+                charset,
+                default_style,
+                default_style,
+                default_style,
+                default_style,
+                wide_name.as_ptr(),
             );
-            if font.is_null() {
-                DeleteDC(dc);
+            if hfont.is_null() {
+                gdi::DeleteDC(hdc);
                 return None;
             }
-            SelectObject(dc, font);
-            Some(Self { dc, font })
+            let previous_obj = gdi::SelectObject(hdc, hfont);
+            Some(Self {
+                hdc,
+                hfont,
+                previous_obj,
+            })
         }
     }
 
-    /// The character's outline; `None` when the font has no glyph for it.
-    fn glyph(&self, character: char) -> Option<Glyph> {
-        let mut units = [0u16; 2];
-        let [unit] = *character.encode_utf16(&mut units) else {
+    fn matches_family_name(&self, expected: &str) -> bool {
+        let mut buf = [0u16; 64];
+        // SAFETY: `buf` length matches the capacity parameter passed to `GetTextFaceW`.
+        let chars_written =
+            unsafe { gdi::GetTextFaceW(self.hdc, buf.len() as i32, buf.as_mut_ptr()) };
+        if chars_written <= 0 {
+            return false;
+        }
+        let count = (chars_written as usize).min(buf.len());
+        let actual = String::from_utf16_lossy(&buf[..count]);
+        actual.trim_end_matches('\0').eq_ignore_ascii_case(expected)
+    }
+
+    fn query_outline_bytes(
+        &self,
+        code_unit: u16,
+        metrics: &mut gdi::GLYPHMETRICS,
+        dest: Option<&mut [u8]>,
+    ) -> u32 {
+        let xform = identity_mat2();
+        let format_flags = gdi::GGO_NATIVE | gdi::GGO_UNHINTED;
+        let (cap, out_ptr) = match dest {
+            Some(slice) => (slice.len() as u32, slice.as_mut_ptr().cast()),
+            None => (0u32, std::ptr::null_mut()),
+        };
+        // SAFETY: `out_ptr` is null when `cap == 0` or valid for `cap` writable bytes.
+        unsafe {
+            gdi::GetGlyphOutlineW(
+                self.hdc,
+                u32::from(code_unit),
+                format_flags,
+                metrics as *mut gdi::GLYPHMETRICS,
+                cap,
+                out_ptr,
+                &xform as *const gdi::MAT2,
+            )
+        }
+    }
+
+    fn extract_glyph(&self, ch: char) -> Option<GlyphOutline> {
+        let mut utf16_buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut utf16_buf);
+        if encoded.len() != 1 {
             return None;
-        };
-        let one = FIXED { fract: 0, value: 1 };
-        let zero = FIXED { fract: 0, value: 0 };
-        let identity = MAT2 {
-            eM11: one,
-            eM12: zero,
-            eM21: zero,
-            eM22: one,
-        };
-        let format = GGO_NATIVE | GGO_UNHINTED;
-        let mut index = MISSING_GLYPH;
-        let mut metrics = GLYPHMETRICS::default();
-        // SAFETY: one UTF-16 unit in and one index out; the outline call
-        // with no buffer only measures.
-        let size = unsafe {
-            GetGlyphIndicesW(
-                self.dc,
-                &raw const unit,
+        }
+        let code_unit = encoded[0];
+
+        let mut glyph_idx = MISSING_GLYPH_INDEX;
+        // SAFETY: Queries glyph existence for a single BMP UTF-16 code unit.
+        unsafe {
+            gdi::GetGlyphIndicesW(
+                self.hdc,
+                &code_unit as *const u16,
                 1,
-                &raw mut index,
-                GGI_MARK_NONEXISTING_GLYPHS,
+                &mut glyph_idx as *mut u16,
+                gdi::GGI_MARK_NONEXISTING_GLYPHS,
             );
-            if index == MISSING_GLYPH {
-                return None;
-            }
-            GetGlyphOutlineW(
-                self.dc,
-                u32::from(unit),
-                format,
-                &raw mut metrics,
-                0,
-                ptr::null_mut(),
-                &raw const identity,
-            )
-        };
-        if size == OUTLINE_FAILED || size > LARGEST_OUTLINE_BYTES {
+        }
+        if glyph_idx == MISSING_GLYPH_INDEX {
             return None;
         }
-        let mut bytes = vec![0u8; usize::try_from(size).ok()?];
-        // SAFETY: the buffer is `size` bytes, the size the call just asked
-        // for.
-        let written = unsafe {
-            GetGlyphOutlineW(
-                self.dc,
-                u32::from(unit),
-                format,
-                &raw mut metrics,
-                size,
-                bytes.as_mut_ptr().cast(),
-                &raw const identity,
-            )
-        };
-        if written != size {
+
+        let mut glyph_metrics = gdi::GLYPHMETRICS::default();
+        let required_bytes = self.query_outline_bytes(code_unit, &mut glyph_metrics, None);
+        if required_bytes == GDI_OUTLINE_ERROR || required_bytes > MAX_OUTLINE_BUFFER {
             return None;
         }
-        Some(Glyph {
-            contours: contours(&bytes)?,
-            advance_ems: f64::from(metrics.gmCellIncX) / f64::from(EM_PIXELS),
+
+        let byte_len = usize::try_from(required_bytes).ok()?;
+        let mut raw_outline = vec![0u8; byte_len];
+        let copied =
+            self.query_outline_bytes(code_unit, &mut glyph_metrics, Some(&mut raw_outline));
+        if copied != required_bytes {
+            return None;
+        }
+
+        let parsed_contours = decode_tt_polygons(&raw_outline)?;
+        Some(GlyphOutline {
+            contours: parsed_contours,
+            advance_em: f64::from(glyph_metrics.gmCellIncX) / f64::from(OUTLINE_EM_HEIGHT),
         })
     }
 }
 
-impl Drop for Font {
+impl Drop for GdiFace {
     fn drop(&mut self) {
-        // SAFETY: both handles are ours and not used after this.
+        // SAFETY: Restores the original GDI font object before releasing `hfont` and `hdc`.
         unsafe {
-            DeleteDC(self.dc);
-            DeleteObject(self.font);
+            if !self.previous_obj.is_null() {
+                gdi::SelectObject(self.hdc, self.previous_obj);
+            }
+            gdi::DeleteObject(self.hfont);
+            gdi::DeleteDC(self.hdc);
         }
     }
 }
 
-/// The contours of a native glyph outline: polygon records (a size, a type
-/// and a start point) of curve records (a kind, a count and that many
-/// points), every point a pair of 16.16 fixed-point pixels.
-fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
-    let word = |at: usize| Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
-    let long = |at: usize| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
-    let point = |at: usize| -> Option<EmPoint> {
-        let fixed =
-            |at: usize| Some(f64::from(long(at)?.cast_signed()) / 65536.0 / f64::from(EM_PIXELS));
-        Some([fixed(at)?, fixed(at.checked_add(4)?)?])
-    };
-    let mut found = Vec::new();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let size = usize::try_from(long(pos)?).ok()?;
-        let end = pos
-            .checked_add(size)
-            .filter(|&end| size >= 16 && end <= bytes.len())?;
-        let start = point(pos + 8)?;
-        let mut edges = Vec::new();
-        let mut from = start;
-        let mut record = pos + 16;
-        while record < end {
-            let (kind, count) = (u32::from(word(record)?), usize::from(word(record + 2)?));
-            let next = record + 4 + count * 8;
-            if next > end {
+const fn fixed_int(whole: i16) -> gdi::FIXED {
+    gdi::FIXED {
+        fract: 0,
+        value: whole,
+    }
+}
+
+const fn identity_mat2() -> gdi::MAT2 {
+    gdi::MAT2 {
+        eM11: fixed_int(1),
+        eM12: fixed_int(0),
+        eM21: fixed_int(0),
+        eM22: fixed_int(1),
+    }
+}
+
+/// Bounds-checked cursor for decoding `TTPOLYGONHEADER` + `TTPOLYCURVE` buffers.
+struct OutlineStream<'buf> {
+    slice: &'buf [u8],
+    cursor: usize,
+}
+
+impl<'buf> OutlineStream<'buf> {
+    const fn new(slice: &'buf [u8]) -> Self {
+        Self { slice, cursor: 0 }
+    }
+
+    fn read_u16(&mut self) -> Option<u16> {
+        let end = self.cursor.checked_add(2)?;
+        let raw: [u8; 2] = self.slice.get(self.cursor..end)?.try_into().ok()?;
+        self.cursor = end;
+        Some(u16::from_le_bytes(raw))
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let end = self.cursor.checked_add(4)?;
+        let raw: [u8; 4] = self.slice.get(self.cursor..end)?.try_into().ok()?;
+        self.cursor = end;
+        Some(u32::from_le_bytes(raw))
+    }
+
+    fn read_fixed_em(&mut self) -> Option<f64> {
+        let raw = self.read_u32()? as i32;
+        Some(f64::from(raw) / (65_536.0 * f64::from(OUTLINE_EM_HEIGHT)))
+    }
+
+    fn read_em_coord(&mut self) -> Option<EmCoord> {
+        let x = self.read_fixed_em()?;
+        let y = self.read_fixed_em()?;
+        Some([x, y])
+    }
+}
+
+/// Decodes a Windows GDI `GGO_NATIVE` outline buffer into closed em-space contours.
+///
+/// Each `TTPOLYGONHEADER` (16 bytes: `cb`, `dwType`, `pfxStart`) is followed by
+/// `TTPOLYCURVE` segments (`wType`, `cpfx`, `apfx[cpfx]`). Quadratic TrueType
+/// B-splines expand implied on-curve midpoints between adjacent off-curve controls.
+fn decode_tt_polygons(raw: &[u8]) -> Option<Vec<Contour<EmCoord>>> {
+    let mut contours_out = Vec::new();
+    let mut poly_start = 0usize;
+
+    while poly_start < raw.len() {
+        let mut header = OutlineStream::new(raw.get(poly_start..)?);
+        let poly_bytes = usize::try_from(header.read_u32()?).ok()?;
+        if poly_bytes < 16 {
+            return None;
+        }
+        let poly_end = poly_start.checked_add(poly_bytes)?;
+        if poly_end > raw.len() {
+            return None;
+        }
+        let _poly_type = header.read_u32()?;
+        let start_pt = header.read_em_coord()?;
+
+        let mut curves = OutlineStream::new(raw.get(poly_start + 16..poly_end)?);
+        let mut segments: Vec<Edge<EmCoord>> = Vec::new();
+        let mut current_pt = start_pt;
+
+        while curves.cursor < curves.slice.len() {
+            let prim_kind = u32::from(curves.read_u16()?);
+            let pt_count = usize::from(curves.read_u16()?);
+            let pts_bytes = pt_count.checked_mul(8)?;
+            if curves.cursor.checked_add(pts_bytes)? > curves.slice.len() {
                 return None;
             }
-            let points: Vec<_> = (0..count)
-                .map(|i| point(record + 4 + i * 8))
-                .collect::<Option<_>>()?;
-            match kind {
-                TT_PRIM_LINE => edges.extend(points.iter().map(|&to| Edge::Line(to))),
-                // A spline's points are controls, each curve ending midway
-                // to the next control, and the last point is the last end.
-                TT_PRIM_QSPLINE => edges.extend(points.windows(2).enumerate().map(|(i, pair)| {
-                    let (control, next) = (pair[0], pair[1]);
-                    let to = if i + 2 == points.len() {
-                        next
-                    } else {
-                        [(control[0] + next[0]) / 2.0, (control[1] + next[1]) / 2.0]
-                    };
-                    Edge::Curve { control, to }
-                })),
+            let mut pts = Vec::with_capacity(pt_count);
+            for _ in 0..pt_count {
+                pts.push(curves.read_em_coord()?);
+            }
+
+            match prim_kind {
+                gdi::TT_PRIM_LINE => {
+                    for &p in &pts {
+                        segments.push(Edge::Line(p));
+                        current_pt = p;
+                    }
+                }
+                gdi::TT_PRIM_QSPLINE => {
+                    if pts.len() >= 2 {
+                        let last_pair = pts.len() - 2;
+                        for idx in 0..=last_pair {
+                            let ctrl = pts[idx];
+                            let next = pts[idx + 1];
+                            let anchor = if idx == last_pair {
+                                next
+                            } else {
+                                [(ctrl[0] + next[0]) * 0.5, (ctrl[1] + next[1]) * 0.5]
+                            };
+                            segments.push(Edge::Curve {
+                                control: ctrl,
+                                to: anchor,
+                            });
+                            current_pt = anchor;
+                        }
+                    }
+                }
                 _ => return None,
             }
-            from = edges
-                .last()
-                .map_or(from, |edge: &Edge<EmPoint>| edge.points()[1]);
-            record = next;
         }
-        if from != start {
-            edges.push(Edge::Line(start));
+
+        if current_pt != start_pt {
+            segments.push(Edge::Line(start_pt));
         }
-        found.push(Contour { start, edges });
-        pos = end;
+        contours_out.push(Contour {
+            start: start_pt,
+            edges: segments,
+        });
+        poly_start = poly_end;
     }
-    Some(found)
+
+    Some(contours_out)
 }
 
 #[cfg(test)]
 mod tests {
     use pegasus_core::pad::fallback_key;
+    use pegasus_formats::gfx::Edge;
 
-    use super::super::{ICONS, key_label};
-    use pegasus_formats::gfx::{Contour, Edge};
+    use super::super::{ICON_CATALOG, resolve_vk_label};
+    use super::{Fonts, OUTLINE_EM_HEIGHT, decode_tt_polygons};
 
-    use super::{EM_PIXELS, Fonts, contours};
+    fn pack_point_fx(px_x: i32, px_y: i32) -> [u8; 8] {
+        let fx = (px_x << 16).to_le_bytes();
+        let fy = (px_y << 16).to_le_bytes();
+        [fx[0], fx[1], fx[2], fx[3], fy[0], fy[1], fy[2], fy[3]]
+    }
 
     #[test]
-    fn the_host_font_outlines_every_label_character_within_its_advance() {
-        let fonts = Fonts::open();
-        let mut characters: Vec<char> = ICONS
-            .iter()
-            .flat_map(|(_, controls)| controls.iter())
-            .filter_map(|&control| key_label(fallback_key(control)))
-            .flat_map(str::chars)
-            .collect();
-        characters.extend("Mouse0123456789-=;,./`[]\\'".chars());
-        characters.sort_unstable();
-        characters.dedup();
+    fn host_fonts_provide_valid_em_outlines_for_every_prompt_character() {
+        let host = Fonts::open();
+        let mut charset: Vec<char> = Vec::new();
+        for &(_, ctrls) in ICON_CATALOG {
+            for &ctrl in ctrls {
+                if let Some(txt) = resolve_vk_label(fallback_key(ctrl)) {
+                    charset.extend(txt.chars());
+                }
+            }
+        }
+        charset.extend("Mouse0123456789-=;,./`[]\\'".chars());
+        charset.sort_unstable();
+        charset.dedup();
 
-        for character in characters {
-            let glyph = fonts
-                .glyph(character)
-                .unwrap_or_else(|| panic!("{character}"));
-            let advance = glyph.advance_ems;
-            assert!(advance > 0.1 && advance < 1.5, "{character} {advance}");
-            assert!(!glyph.contours.is_empty(), "{character}");
-            // Ems, not the font's design units: the outline stays within
-            // the pen's advance and about an em of height.
-            for contour in &glyph.contours {
-                for [x, y] in contour.points() {
-                    assert!((-0.1..=advance + 0.1).contains(&x), "{character} x {x}");
-                    assert!((-0.4..=1.2).contains(&y), "{character} y {y}");
+        for ch in charset {
+            let glyph = host
+                .glyph(ch)
+                .unwrap_or_else(|| panic!("missing host glyph for '{ch}'"));
+            assert!(
+                glyph.advance_em > 0.1 && glyph.advance_em < 1.5,
+                "unexpected advance {} for '{ch}'",
+                glyph.advance_em
+            );
+            assert!(!glyph.contours.is_empty(), "empty contours for '{ch}'");
+            for path in &glyph.contours {
+                for pt in path.points() {
+                    assert!(
+                        (-0.1..=glyph.advance_em + 0.1).contains(&pt[0]),
+                        "x={} out of range for '{ch}'",
+                        pt[0]
+                    );
+                    assert!(
+                        (-0.4..=1.2).contains(&pt[1]),
+                        "y={} out of range for '{ch}'",
+                        pt[1]
+                    );
                 }
             }
         }
     }
 
-    fn fixed(pixels: i32) -> [u8; 4] {
-        (pixels << 16).to_le_bytes()
+    fn curve_seg(ctrl: [f64; 2], anchor: [f64; 2]) -> Edge<super::EmCoord> {
+        Edge::Curve {
+            control: ctrl,
+            to: anchor,
+        }
     }
 
-    fn point(x: i32, y: i32) -> Vec<u8> {
-        [fixed(x), fixed(y)].concat()
+    /// Validates quadratic TrueType B-spline midpoint expansion and contour closure.
+    #[test]
+    fn polygon_decoder_expands_qspline_midpoints_and_closes_contour() {
+        let em = OUTLINE_EM_HEIGHT;
+        let mut raw = Vec::new();
+        // Header (16 B) + line (12 B) + 3-point qspline (28 B) = 56 B.
+        raw.extend_from_slice(&56u32.to_le_bytes());
+        raw.extend_from_slice(&24u32.to_le_bytes()); // TT_POLYGON_TYPE
+        raw.extend_from_slice(&pack_point_fx(0, 0));
+        // TT_PRIM_LINE (1), 1 point
+        raw.extend_from_slice(&[1, 0, 1, 0]);
+        raw.extend_from_slice(&pack_point_fx(em, 0));
+        // TT_PRIM_QSPLINE (2), 3 points
+        raw.extend_from_slice(&[2, 0, 3, 0]);
+        raw.extend_from_slice(&pack_point_fx(em, em));
+        raw.extend_from_slice(&pack_point_fx(0, em));
+        raw.extend_from_slice(&pack_point_fx(0, em / 2));
+
+        let decoded = decode_tt_polygons(&raw).expect("valid polygon");
+        assert_eq!(decoded.len(), 1);
+        let c = &decoded[0];
+        assert_eq!(c.start, [0.0, 0.0]);
+        assert_eq!(c.edges.len(), 4);
+        assert_eq!(c.edges[0], Edge::Line([1.0, 0.0]));
+        assert_eq!(c.edges[1], curve_seg([1.0, 1.0], [0.5, 1.0]));
+        assert_eq!(c.edges[2], curve_seg([0.0, 1.0], [0.0, 0.5]));
+        assert_eq!(c.edges[3], Edge::Line([0.0, 0.0]));
     }
 
     #[test]
-    fn a_polygon_of_a_line_and_a_spline_is_closed_back_to_its_start() {
-        let em = EM_PIXELS;
-        let mut bytes = Vec::new();
-        // One polygon: 16 header bytes, a line record of one point and a
-        // spline record of three points.
-        bytes.extend(56u32.to_le_bytes());
-        bytes.extend(24u32.to_le_bytes());
-        bytes.extend(point(0, 0));
-        bytes.extend([1, 0, 1, 0]);
-        bytes.extend(point(em, 0));
-        bytes.extend([2, 0, 3, 0]);
-        bytes.extend(point(em, em));
-        bytes.extend(point(0, em));
-        bytes.extend(point(0, em / 2));
+    fn polygon_decoder_rejects_truncated_headers_and_overrunning_curves() {
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&64u32.to_le_bytes());
+        truncated.extend_from_slice(&24u32.to_le_bytes());
+        truncated.extend_from_slice(&pack_point_fx(0, 0));
+        assert!(decode_tt_polygons(&truncated).is_none());
 
-        assert_eq!(
-            contours(&bytes),
-            Some(vec![Contour {
-                start: [0.0, 0.0],
-                edges: vec![
-                    Edge::Line([1.0, 0.0]),
-                    Edge::Curve {
-                        control: [1.0, 1.0],
-                        to: [0.5, 1.0]
-                    },
-                    Edge::Curve {
-                        control: [0.0, 1.0],
-                        to: [0.0, 0.5]
-                    },
-                    Edge::Line([0.0, 0.0]),
-                ],
-            }])
-        );
-    }
-
-    #[test]
-    fn a_record_past_the_buffer_is_refused() {
-        let mut bytes = Vec::new();
-        bytes.extend(64u32.to_le_bytes());
-        bytes.extend(24u32.to_le_bytes());
-        bytes.extend(point(0, 0));
-
-        assert_eq!(contours(&bytes), None);
-    }
-
-    #[test]
-    fn a_curve_count_past_its_polygon_is_refused() {
-        // The first polygon's line names two points and holds one; the
-        // second point would be the next polygon's header.
-        let mut bytes = Vec::new();
-        bytes.extend(28u32.to_le_bytes());
-        bytes.extend(24u32.to_le_bytes());
-        bytes.extend(point(0, 0));
-        bytes.extend([1, 0, 2, 0]);
-        bytes.extend(point(1, 1));
-        bytes.extend(16u32.to_le_bytes());
-        bytes.extend(24u32.to_le_bytes());
-        bytes.extend(point(0, 0));
-
-        assert_eq!(contours(&bytes), None);
+        // Curve declares 2 points inside a 28-byte polygon that only fits 1.
+        let mut overrunning = Vec::new();
+        overrunning.extend_from_slice(&28u32.to_le_bytes());
+        overrunning.extend_from_slice(&24u32.to_le_bytes());
+        overrunning.extend_from_slice(&pack_point_fx(0, 0));
+        overrunning.extend_from_slice(&[1, 0, 2, 0]);
+        overrunning.extend_from_slice(&pack_point_fx(1, 1));
+        overrunning.extend_from_slice(&16u32.to_le_bytes());
+        overrunning.extend_from_slice(&24u32.to_le_bytes());
+        overrunning.extend_from_slice(&pack_point_fx(0, 0));
+        assert!(decode_tt_polygons(&overrunning).is_none());
     }
 }

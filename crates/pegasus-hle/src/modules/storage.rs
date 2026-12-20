@@ -1,38 +1,46 @@
-//! Persistent local storage: a host folder of the title's own
-//! (`runtime::Title::storage`, under the data directory, never the cache)
-//! with the quota its manifest declares, seen by the title as a drive
-//! (`files`).
+//! Persistent Local Storage (`XPersistentLocalStorage`) runtime provider.
+//!
+//! Maps each title's configured host storage directory (`runtime::Title::storage`)
+//! onto a virtual console drive root via `modules::files::mount`, accounts used
+//! bytes against the title's manifest quota, and caps writable space by host
+//! volume availability.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::path::Path;
+use std::ffi::c_void;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{self, null_mut};
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put,
-    put_string,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, VtableBuilder, put, put_string,
 };
 use crate::runtime;
 
-pub const PROVIDER: Guid = Guid::new(
+pub const PROVIDER: Guid = Guid::from_groups(
     0xf4fa_f4d4,
     0x2d04,
     0x4fce,
-    [0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84],
+    0xb3e0,
+    [0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84],
 );
-pub const IID: Guid = Guid::new(
+
+pub const IID: Guid = Guid::from_groups(
     0xd294_11df,
     0x0794,
     0x4553,
-    [0x8b, 0x27, 0x95, 0xfc, 0x02, 0xd0, 0xf7, 0x5d],
+    0x8b27,
+    [0x95, 0xfc, 0x02, 0xd0, 0xf7, 0x5d],
 );
 
-/// As the title (2026) asks for it; it calls 0x20 (path) and 0x28
-/// (space) with the same arguments.
-pub const IID_2026: Guid = Guid::new(
+/// Retail 2026 interface GUID sharing slots `0x18..=0x38`.
+pub const IID_2026: Guid = Guid::from_groups(
     0x41a4_e10c,
     0x5a7e,
     0x41d9,
-    [0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6],
+    0x8c37,
+    [0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6],
 );
 
 pub static OBJECT: Object = Object::new("persistent local storage", &VTABLE);
@@ -42,126 +50,206 @@ const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 type This = *const Object;
 
-/// The path titles get: the root of a virtual drive over the folder. On the
-/// console storage is a drive of its own, and titles rely on it: Minecraft
-/// keeps only what precedes the path's last `:\` and mounts that as a
-/// drive, so a host folder such as `D:\Data\..` would make it write to the
-/// root of `C:`. None (the path calls fail) before the title is set.
-fn folder() -> Option<String> {
-    let storage = runtime::title().storage;
-    if storage.as_os_str().is_empty() {
-        return None;
-    }
-    let drive = super::files::mount(&storage)?;
-    Some(format!("{drive}:\\"))
-}
-
-extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {
-    match folder() {
-        Some(path) => put(out, path.len() + 1),
-        None => NOT_SUPPORTED,
-    }
-}
-
-/// A buffer too small for the path fails with `E_FAIL`, the documented
-/// Xbox result (a PC gets `ERROR_INSUFFICIENT_BUFFER`).
-extern "system" fn path(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    match folder() {
-        Some(path) if size <= path.len() => E_FAIL,
-        Some(path) => put_string(&path, size, buffer, used),
-        None => NOT_SUPPORTED,
-    }
-}
-
-#[repr(C)]
+/// Binary-compatible `XPersistentLocalStorageSpaceInfo` (`32` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct SpaceInfo {
-    /// Writable now.
-    pub available_free: u64,
-    /// Left in the quota.
-    pub total_free: u64,
-    pub used: u64,
-    /// The quota.
-    pub total: u64,
+    /// Bytes immediately writable (bounded by both quota and host free space).
+    pub available_free_bytes: u64,
+    /// Bytes remaining inside the title's declared quota.
+    pub total_free_bytes: u64,
+    /// Bytes currently occupied under the storage root.
+    pub used_bytes: u64,
+    /// Declared quota ceiling.
+    pub total_quota_bytes: u64,
+}
+const _: () = assert!(size_of::<SpaceInfo>() == 32);
+
+impl SpaceInfo {
+    fn compute(quota_total: u64, occupied: u64, host_available: u64) -> Self {
+        let quota_remaining = quota_total.saturating_sub(occupied);
+        Self {
+            available_free_bytes: host_available.min(quota_remaining),
+            total_free_bytes: quota_remaining,
+            used_bytes: occupied,
+            total_quota_bytes: quota_total,
+        }
+    }
+
+    fn evaluate_prompt(&self, requested_bytes: u64) -> HRESULT {
+        if requested_bytes <= self.total_free_bytes {
+            S_OK
+        } else {
+            E_ABORT
+        }
+    }
 }
 
-fn used_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => used_bytes(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
-}
-
-/// What the host disk under `dir` has free (unlimited if unknown).
+/// Returns free bytes available to the caller on the host volume hosting `dir`,
+/// falling back to `u64::MAX` when the OS query fails.
 pub(crate) fn disk_free(dir: &Path) -> u64 {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0;
-    let null = std::ptr::null_mut();
-    // SAFETY: a NUL-terminated path and a valid output.
-    let ok = unsafe {
+    let wide_path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_for_caller = 0u64;
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `free_for_caller` is valid writable storage.
+    let succeeded = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free,
-            null,
-            null,
+            wide_path.as_ptr(),
+            &mut free_for_caller,
+            null_mut(),
+            null_mut(),
         )
     };
-    if ok != 0 {
-        return free;
-    }
-    u64::MAX
-}
-
-fn space() -> SpaceInfo {
-    let title = runtime::title();
-    let used = used_bytes(&title.storage);
-    let free = title.storage_bytes.saturating_sub(used);
-    SpaceInfo {
-        // Writable now: the quota's rest, as far as the host disk allows.
-        available_free: free.min(disk_free(&title.storage)),
-        total_free: free,
-        used,
-        total: title.storage_bytes,
-    }
-}
-
-extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
-    put(out, space())
-}
-
-/// Tells our prompts apart from other calls on the same block.
-static PROMPT: u8 = 0;
-
-/// There is nobody to ask: granted when the quota has room, else declined.
-extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = if bytes <= space().total_free {
-        S_OK
+    if succeeded != 0 {
+        free_for_caller
     } else {
-        E_ABORT
+        u64::MAX
+    }
+}
+
+/// Sums regular file sizes under `root` iteratively, skipping unreadable entries.
+fn measure_directory_tree(root: &Path) -> u64 {
+    let mut queue: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = queue.pop() {
+        let Ok(listing) = fs::read_dir(dir) else {
+            continue;
+        };
+        for item in listing.flatten() {
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                queue.push(item.path());
+            } else {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    total_bytes
+}
+
+/// Resolves the virtual drive root (`"<DRIVE>:\\"`) for the active title's storage folder.
+fn mounted_storage_root() -> Option<String> {
+    let host_dir = runtime::title().storage;
+    if host_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let drive_letter = super::files::mount(&host_dir)?;
+    Some(format!("{drive_letter}:\\"))
+}
+
+fn current_space_info() -> SpaceInfo {
+    let cfg = runtime::title();
+    let occupied = measure_directory_tree(&cfg.storage);
+    let host_free = disk_free(&cfg.storage);
+    SpaceInfo::compute(cfg.storage_bytes, occupied, host_free)
+}
+
+static PROMPT_TAG: u8 = 0;
+
+fn prompt_identity() -> *const c_void {
+    ptr::from_ref(&PROMPT_TAG).cast()
+}
+
+extern "system" fn get_path_size(_: This, out_size: *mut usize) -> HRESULT {
+    match mounted_storage_root() {
+        Some(root) => put(out_size, root.len() + 1),
+        None => NOT_SUPPORTED,
+    }
+}
+
+/// Xbox contract returns `E_FAIL` when the supplied path buffer is too short.
+extern "system" fn get_path(
+    _: This,
+    buffer_size: usize,
+    buffer: *mut u8,
+    used: *mut usize,
+) -> HRESULT {
+    let Some(root) = mounted_storage_root() else {
+        return NOT_SUPPORTED;
     };
-    xasync::finished(block, (&raw const PROMPT).cast(), hr)
+    if buffer_size <= root.len() {
+        return E_FAIL;
+    }
+    put_string(&root, buffer_size, buffer, used)
 }
 
-extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
-    let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
+extern "system" fn get_space_info(_: This, out_info: *mut SpaceInfo) -> HRESULT {
+    put(out_info, current_space_info())
 }
 
-static VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    path_size as *const (),        // 0x18
-    path as *const (),             // 0x20
-    space_info as *const (),       // 0x28
-    prompt_for_space as *const (), // 0x30
-    prompt_result as *const (),    // 0x38
-]);
+extern "system" fn prompt_for_space_async(
+    _: This,
+    requested_bytes: u64,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    let status = current_space_info().evaluate_prompt(requested_bytes);
+    xasync::finished(block, prompt_identity(), status)
+}
+
+extern "system" fn prompt_for_space_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    xasync::XAsyncGetResult(block, prompt_identity(), 0, null_mut(), null_mut())
+}
+
+static VTABLE: Methods<8> = VtableBuilder::<8>::with_iunknown()
+    .bind(0x18, get_path_size as *const ())
+    .bind(0x20, get_path as *const ())
+    .bind(0x28, get_space_info as *const ())
+    .bind(0x30, prompt_for_space_async as *const ())
+    .bind(0x38, prompt_for_space_result as *const ())
+    .finish();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null;
+
+    #[test]
+    fn tree_measurement_counts_nested_files_and_ignores_missing_dirs() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pegasus-pls-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        assert_eq!(measure_directory_tree(&root.join("missing")), 0);
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        fs::write(root.join("sub/deep/blob.bin"), b"1234").unwrap();
+        fs::write(root.join("index.dat"), b"xy").unwrap();
+        assert_eq!(measure_directory_tree(&root), 6);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn space_info_separates_quota_remaining_from_host_volume_limit() {
+        let capped = SpaceInfo::compute(200, 50, 20);
+        assert_eq!(capped.total_quota_bytes, 200);
+        assert_eq!(capped.used_bytes, 50);
+        assert_eq!(capped.total_free_bytes, 150);
+        assert_eq!(capped.available_free_bytes, 20);
+        assert_eq!(capped.evaluate_prompt(150), S_OK);
+        assert_eq!(capped.evaluate_prompt(151), E_ABORT);
+
+        let plenty_host = SpaceInfo::compute(200, 50, u64::MAX);
+        assert_eq!(plenty_host.available_free_bytes, 150);
+
+        let oversubscribed = SpaceInfo::compute(64, 96, 1024);
+        assert_eq!(oversubscribed.total_free_bytes, 0);
+        assert_eq!(oversubscribed.available_free_bytes, 0);
+        assert_eq!(oversubscribed.evaluate_prompt(0), S_OK);
+        assert_eq!(oversubscribed.evaluate_prompt(1), E_ABORT);
+    }
+
+    #[test]
+    fn prompt_async_round_trip_honors_identity() {
+        let mut block = AsyncBlock {
+            queue: null(),
+            context: null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(prompt_for_space_async(&OBJECT, 0, &mut block), S_OK);
+        assert_eq!(prompt_for_space_result(&OBJECT, &mut block), S_OK);
+    }
+}

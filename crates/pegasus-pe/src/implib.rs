@@ -1,110 +1,188 @@
-//! COFF import libraries (`.lib`).
+//! Parser for COFF short-format import archives (`.lib`).
 //!
-//! An umbrella import library tells us which DLL provides each API that a
-//! console title may link against. That is the map the runtime needs to
-//! decide which of our implementations answers which import.
+//! Umbrella SDK import libraries record which console DLL exports each API symbol,
+//! letting tooling and runtime inspection classify every title import cleanly.
+
+use std::collections::BTreeSet;
 
 use object::read::archive::ArchiveFile;
 use object::read::coff::{ImportFile, ImportName, ImportType};
 
-use crate::{ImportSymbol, PeError};
+use crate::{ImportSymbol, PeError, PeResult};
 
-/// One `dll!export` pair described by an import library.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct LibImport {
-    pub dll: String,
-    pub export: ImportSymbol,
-    pub kind: LibImportKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Classification of a short-format COFF import symbol.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LibImportKind {
     Code,
     Data,
     Const,
 }
 
-/// Result of reading an import library.
+impl From<ImportType> for LibImportKind {
+    fn from(raw: ImportType) -> Self {
+        match raw {
+            ImportType::Code => Self::Code,
+            ImportType::Data => Self::Data,
+            ImportType::Const => Self::Const,
+        }
+    }
+}
+
+/// Single `dll!symbol` binding extracted from an import library member.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LibImport {
+    pub dll: String,
+    pub export: ImportSymbol,
+    pub kind: LibImportKind,
+}
+
+/// Deduplicated, sorted summary of a COFF `.lib` archive.
 #[derive(Debug, Default)]
 pub struct ImportLibrary {
     pub imports: Vec<LibImport>,
-    /// Members that are not short-format import objects (regular objects,
-    /// long-format import descriptors). Reported so nothing is silently lost.
+    /// Count of archive members that are not valid short-format import objects
+    /// (such as regular COFF objects, long-format descriptors, or truncated payloads).
     pub other_members: usize,
 }
 
+fn convert_short_import(member_bytes: &[u8]) -> Option<LibImport> {
+    let parsed = ImportFile::parse(member_bytes).ok()?;
+    let dll = String::from_utf8_lossy(parsed.dll()).into_owned();
+    let export = match parsed.import() {
+        ImportName::Name(raw_name) => ImportSymbol::Name {
+            hint: 0,
+            name: String::from_utf8_lossy(raw_name).into_owned(),
+        },
+        ImportName::Ordinal(ord) => ImportSymbol::Ordinal(ord),
+    };
+    Some(LibImport {
+        dll,
+        export,
+        kind: LibImportKind::from(parsed.import_type()),
+    })
+}
+
 impl ImportLibrary {
-    pub fn parse(data: &[u8]) -> Result<Self, PeError> {
-        let archive = ArchiveFile::parse(data)?;
-        let mut lib = ImportLibrary::default();
-        for member in archive.members() {
-            let member = member?;
-            // Skip unreadable or truncated archive payloads instead of aborting
-            // the entire library scan; count them as non-import members.
-            let Ok(payload) = member.data(data) else {
-                lib.other_members += 1;
-                continue;
-            };
-            match ImportFile::parse(payload) {
-                Ok(import) => lib.imports.push(LibImport {
-                    dll: String::from_utf8_lossy(import.dll()).into_owned(),
-                    export: match import.import() {
-                        ImportName::Name(name) => ImportSymbol::Name {
-                            hint: 0,
-                            name: String::from_utf8_lossy(name).into_owned(),
-                        },
-                        ImportName::Ordinal(o) => ImportSymbol::Ordinal(o),
-                    },
-                    kind: match import.import_type() {
-                        ImportType::Code => LibImportKind::Code,
-                        ImportType::Data => LibImportKind::Data,
-                        ImportType::Const => LibImportKind::Const,
-                    },
-                }),
-                Err(_) => lib.other_members += 1,
+    /// Parses all short-format COFF import objects contained in `data`.
+    ///
+    /// Returns `Err(PeError::Malformed(_))` if the outer archive framing itself is
+    /// corrupt; individual non-import or unreadable member payloads are tallied in
+    /// [`Self::other_members`].
+    pub fn parse(data: &[u8]) -> PeResult<Self> {
+        let archive = ArchiveFile::parse(data).map_err(PeError::from)?;
+        let mut unique_imports = BTreeSet::new();
+        let mut other_members = 0usize;
+
+        for entry in archive.members() {
+            let member = entry.map_err(PeError::from)?;
+            match member.data(data).ok().and_then(convert_short_import) {
+                Some(binding) => {
+                    unique_imports.insert(binding);
+                }
+                None => {
+                    other_members += 1;
+                }
             }
         }
-        lib.imports.sort();
-        lib.imports.dedup();
-        Ok(lib)
+
+        Ok(Self {
+            imports: unique_imports.into_iter().collect(),
+            other_members,
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod implib_tests {
+    use super::{ImportLibrary, LibImportKind};
+    use crate::{ImportSymbol, PeError};
 
-    /// Encodes a 60-byte GNU/COFF ar member header with decimal byte length and trailer.
-    fn encode_ar_header(byte_len: usize) -> [u8; 60] {
-        let mut hdr = [b' '; 60];
-        let digits = format!("{byte_len:<10}");
-        hdr[48..58].copy_from_slice(&digits.as_bytes()[..10]);
-        hdr[58..60].copy_from_slice(b"`\n");
-        hdr
+    fn make_ar_member_header(payload_len: usize) -> [u8; 60] {
+        let mut header = [b' '; 60];
+        let size_ascii = format!("{payload_len:<10}");
+        header[48..58].copy_from_slice(&size_ascii.as_bytes()[..10]);
+        header[58..60].copy_from_slice(b"`\n");
+        header
     }
 
-    fn build_synthetic_archive(members: &[(usize, &[u8])]) -> Vec<u8> {
-        let mut buf = b"!<arch>\n".to_vec();
-        for &(declared_len, body) in members {
-            buf.extend_from_slice(&encode_ar_header(declared_len));
-            buf.extend_from_slice(body);
+    fn pack_archive(entries: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        for &(declared_size, payload) in entries {
+            out.extend_from_slice(&make_ar_member_header(declared_size));
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(b'\n');
+            }
         }
-        buf
+        out
+    }
+
+    fn build_short_import_obj(
+        type_and_name_flags: u16,
+        ordinal_or_hint: u16,
+        sym: &[u8],
+        dll: &[u8],
+    ) -> Vec<u8> {
+        let string_bytes = (sym.len() + 1 + dll.len() + 1) as u32;
+        let mut obj = Vec::with_capacity(20 + string_bytes as usize);
+        obj.extend_from_slice(&0u16.to_le_bytes()); // Sig1 = IMAGE_FILE_MACHINE_UNKNOWN
+        obj.extend_from_slice(&0xFFFFu16.to_le_bytes()); // Sig2 = IMPORT_OBJECT_HDR_SIG2
+        obj.extend_from_slice(&0u16.to_le_bytes()); // Version
+        obj.extend_from_slice(&crate::MACHINE_AMD64.to_le_bytes()); // Machine
+        obj.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+        obj.extend_from_slice(&string_bytes.to_le_bytes()); // SizeOfData
+        obj.extend_from_slice(&ordinal_or_hint.to_le_bytes());
+        obj.extend_from_slice(&type_and_name_flags.to_le_bytes());
+        obj.extend_from_slice(sym);
+        obj.push(0);
+        obj.extend_from_slice(dll);
+        obj.push(0);
+        obj
     }
 
     #[test]
-    fn skips_non_import_member_without_error() {
-        let raw = build_synthetic_archive(&[(4, b"OBJ!")]);
-        let parsed = ImportLibrary::parse(&raw).expect("valid ar wrapper with non-import entry");
-        assert_eq!(parsed.imports.len(), 0);
-        assert_eq!(parsed.other_members, 1);
+    fn ignores_regular_object_and_truncated_member_payloads() {
+        let raw = pack_archive(&[(4, b"COFF"), (256, b"short")]);
+        let lib = ImportLibrary::parse(&raw).expect("valid ar framing");
+        assert!(lib.imports.is_empty());
+        assert_eq!(lib.other_members, 2);
     }
 
     #[test]
-    fn truncated_member_payload_counts_as_other_member() {
-        let raw = build_synthetic_archive(&[(4, b"OBJ!"), (512, b"shortbuf")]);
-        let parsed = ImportLibrary::parse(&raw).expect("truncated member should not abort parse");
-        assert_eq!(parsed.imports.len(), 0);
-        assert_eq!(parsed.other_members, 2);
+    fn rejects_non_archive_input() {
+        assert!(matches!(
+            ImportLibrary::parse(b"not-an-archive"),
+            Err(PeError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn extracts_deduplicates_and_sorts_short_import_kinds() {
+        // bits 0..2: 0=Code, 1=Data, 2=Const; bits 2..5: 0=Ordinal, 1=Name
+        let by_name_code = build_short_import_obj(0b001_00, 9, b"Run", b"Api.dll");
+        let by_name_data = build_short_import_obj(0b001_01, 9, b"Run", b"Api.dll");
+        let by_ord_const = build_short_import_obj(0b000_10, 9, b"Run", b"Api.dll");
+
+        let archive = pack_archive(&[
+            (by_ord_const.len(), &by_ord_const),
+            (by_name_data.len(), &by_name_data),
+            (by_name_code.len(), &by_name_code),
+            (by_name_code.len(), &by_name_code),
+        ]);
+        let parsed = ImportLibrary::parse(&archive).expect("valid import library");
+        assert_eq!(parsed.other_members, 0);
+        assert_eq!(parsed.imports.len(), 3);
+        assert_eq!(parsed.imports[0].dll, "Api.dll");
+        assert_eq!(
+            parsed.imports[0].export,
+            ImportSymbol::Name {
+                hint: 0,
+                name: String::from("Run"),
+            }
+        );
+        assert_eq!(parsed.imports[0].kind, LibImportKind::Code);
+        assert_eq!(parsed.imports[1].kind, LibImportKind::Data);
+        assert_eq!(parsed.imports[2].kind, LibImportKind::Const);
+        assert_eq!(parsed.imports[2].export, ImportSymbol::Ordinal(9));
     }
 }

@@ -1,108 +1,151 @@
-//! Keeps a sampled digital KB/M tap visible to one current-reading request
-//! for this pad. With a 4 ms poll, a short press and release can both
-//! precede the next title frame. Never replays taps on a later device or
-//! after a long stall; analog stick motion follows its own rules.
+//! Short-press digital input latch for keyboard/mouse-to-gamepad emulation.
+//!
+//! Because keyboard polling runs faster than the title's frame read cadence,
+//! a brief press-and-release edge can complete between two `GameInput` polls.
+//! Each pad slot retains freshly asserted digital button and trigger edges for
+//! one title read (up to [`LATCH_WINDOW_US`]) while keeping analog stick axes
+//! unlatched and discarding latched edges whenever capture deactivates.
 
 use super::PadState;
 
+/// Digital button mask occupying bits `0..14` of `PadState::buttons`.
+const DIGITAL_BUTTON_MASK: u32 = 0x3FFF;
+/// Analog trigger threshold above which a digital trigger edge is detected.
+const TRIGGER_DIGITAL_THRESHOLD: f32 = 0.5;
+/// Maximum lifetime of an unconsumed digital tap, in microseconds (100 ms).
+const LATCH_WINDOW_US: u64 = 100_000;
+
+const TOTAL_CHANNELS: usize = 16;
+const LEFT_TRIGGER_CH: usize = 14;
+const RIGHT_TRIGGER_CH: usize = 15;
+
+/// Per-slot digital edge latch preserving transient presses across polls.
 #[derive(Default)]
 pub(super) struct Taps {
-    previous: u16,
-    pending: u16,
-    expires: [u64; 16],
+    last_sampled: u16,
+    deadlines_us: [Option<u64>; TOTAL_CHANNELS],
 }
 
-fn bits(p: PadState) -> u16 {
-    (p.buttons & 0x3fff) as u16
-        | (u16::from(p.left_trigger > 0.5) << 14)
-        | (u16::from(p.right_trigger > 0.5) << 15)
+fn encode_digital_channels(pad: PadState) -> u16 {
+    let mut mask = (pad.buttons & DIGITAL_BUTTON_MASK) as u16;
+    if pad.left_trigger > TRIGGER_DIGITAL_THRESHOLD {
+        mask |= 1u16 << LEFT_TRIGGER_CH;
+    }
+    if pad.right_trigger > TRIGGER_DIGITAL_THRESHOLD {
+        mask |= 1u16 << RIGHT_TRIGGER_CH;
+    }
+    mask
 }
 
 impl Taps {
-    pub(super) fn poll(&mut self, keys: PadState, active: bool, now: u64) -> PadState {
+    /// Updates rising-edge latches for `sampled` at microsecond timestamp `now_us`
+    /// and returns `sampled` merged with any still-valid unconsumed taps.
+    pub(super) fn poll(&mut self, sampled: PadState, active: bool, now_us: u64) -> PadState {
         if !active {
-            self.previous = 0;
-            self.pending = 0;
-            return keys;
+            self.clear();
+            return sampled;
         }
-        let down = bits(keys);
-        let rising = down & !std::mem::replace(&mut self.previous, down);
-        self.pending |= rising;
-        let mut check = self.pending;
-        while check != 0 {
-            let i = check.trailing_zeros() as usize;
-            let bit = 1u16 << i;
-            check &= !bit;
-            if rising & bit != 0 {
-                self.expires[i] = now.saturating_add(100_000);
-            } else if now >= self.expires[i] {
-                self.pending &= !bit;
+
+        let current_mask = encode_digital_channels(sampled);
+        let rising_mask = current_mask & !self.last_sampled;
+        self.last_sampled = current_mask;
+
+        let next_deadline = now_us.saturating_add(LATCH_WINDOW_US);
+        let mut latched_buttons = 0u32;
+
+        for (ch, slot_deadline) in self.deadlines_us.iter_mut().enumerate() {
+            let bit = 1u16 << ch;
+            if (rising_mask & bit) != 0 {
+                *slot_deadline = Some(next_deadline);
+            } else if slot_deadline.is_some_and(|exp| now_us >= exp) {
+                *slot_deadline = None;
+            }
+            if ch < LEFT_TRIGGER_CH && slot_deadline.is_some() {
+                latched_buttons |= 1u32 << ch;
             }
         }
-        PadState {
-            buttons: keys.buttons | u32::from(self.pending & 0x3fff),
-            left_trigger: if self.pending & (1 << 14) != 0 {
-                1.0
-            } else {
-                keys.left_trigger
-            },
-            right_trigger: if self.pending & (1 << 15) != 0 {
-                1.0
-            } else {
-                keys.right_trigger
-            },
-            ..keys
+
+        let mut merged = sampled;
+        merged.buttons |= latched_buttons;
+        if self.deadlines_us[LEFT_TRIGGER_CH].is_some() {
+            merged.left_trigger = 1.0;
+        }
+        if self.deadlines_us[RIGHT_TRIGGER_CH].is_some() {
+            merged.right_trigger = 1.0;
+        }
+        merged
+    }
+
+    /// Acknowledges that `delivered` has been observed by the title, clearing
+    /// the corresponding latched channels so a tap is reported at most once.
+    pub(super) fn read(&mut self, delivered: PadState) {
+        let ack_mask = encode_digital_channels(delivered);
+        for (ch, slot_deadline) in self.deadlines_us.iter_mut().enumerate() {
+            if (ack_mask & (1u16 << ch)) != 0 {
+                *slot_deadline = None;
+            }
         }
     }
 
-    pub(super) fn read(&mut self, pad: PadState) {
-        self.pending &= !bits(pad);
+    fn clear(&mut self) {
+        self.last_sampled = 0;
+        self.deadlines_us = [None; TOTAL_CHANNELS];
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::gameinput::A;
+mod tap_tests {
+    use super::Taps;
+    use crate::modules::gameinput::{A, B, PadState};
 
     #[test]
-    fn a_16ms_press_reaches_a_30fps_reader_once_on_its_own_device() {
-        let neutral = PadState::default();
-        let held = PadState {
+    fn brief_tap_survives_until_consumed_independently_per_slot() {
+        let idle = PadState::default();
+        let tap = PadState {
             buttons: A,
             right_trigger: 1.0,
-            ..neutral
+            ..idle
         };
-        let mut slots: [Taps; 2] = Default::default();
-        for slot in &mut slots {
-            slot.poll(held, true, 8_000);
-            assert_eq!(slot.poll(neutral, true, 24_000), held);
+
+        let mut per_device = [Taps::default(), Taps::default()];
+        for latch in &mut per_device {
+            let _ = latch.poll(tap, true, 10_000);
+            assert_eq!(latch.poll(idle, true, 26_000), tap);
         }
-        slots[1].read(held);
-        assert_eq!(slots[1].poll(neutral, true, 32_000), neutral);
-        let read = slots[0].poll(neutral, true, 32_000);
-        assert_eq!(read, held);
-        slots[0].read(read);
-        assert_eq!(slots[0].poll(neutral, true, 40_000), neutral);
+
+        // Consuming on slot 1 must not disturb slot 0.
+        per_device[1].read(tap);
+        assert_eq!(per_device[1].poll(idle, true, 34_000), idle);
+
+        let seen_on_zero = per_device[0].poll(idle, true, 34_000);
+        assert_eq!(seen_on_zero, tap);
+        per_device[0].read(seen_on_zero);
+        assert_eq!(per_device[0].poll(idle, true, 42_000), idle);
     }
 
     #[test]
-    fn unread_edges_expire_independently_and_capture_changes_discard_them() {
-        let mut t = Taps::default();
-        let rest = PadState::default();
-        t.poll(
-            PadState {
-                left_trigger: 1.0,
-                right_x: 0.8,
-                ..rest
-            },
-            true,
-            5,
-        );
-        let second = PadState { buttons: A, ..rest };
-        t.poll(second, true, 80_005);
-        assert_eq!(t.poll(rest, true, 100_005), second);
-        assert_eq!(t.poll(rest, false, 105_005), rest);
-        assert_eq!(t.poll(rest, true, 115_005), rest);
+    fn channels_expire_separately_and_inactive_clears_pending_taps() {
+        let mut latch = Taps::default();
+        let idle = PadState::default();
+
+        // First press includes analog right_x, which must never be latched.
+        let first = PadState {
+            left_trigger: 1.0,
+            right_x: 0.75,
+            ..idle
+        };
+        let _ = latch.poll(first, true, 1_000);
+
+        // Second press occurs 80 ms later on a different button.
+        let second = PadState { buttons: B, ..idle };
+        let _ = latch.poll(second, true, 81_000);
+
+        // At 101 ms, the first press expires while the second remains latched.
+        let after_first_expiry = latch.poll(idle, true, 101_000);
+        assert_eq!(after_first_expiry, second);
+
+        // Losing capture immediately flushes remaining latches and does not replay on return.
+        assert_eq!(latch.poll(idle, false, 106_000), idle);
+        assert_eq!(latch.poll(idle, true, 112_000), idle);
     }
 }

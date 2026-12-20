@@ -1,376 +1,490 @@
-//! Thread notices for title images. The prepared copies have no entry point
-//! and no TLS callbacks, so the Windows loader tells them nothing when a
-//! thread starts or ends. Our own TLS callback, which Windows calls on every
-//! thread of the process whoever created it (title, host CRT or our
-//! runtime), passes each notice on to every attached image: its TLS
-//! callbacks, then a DLL's `DllMain`.
+//! Process-wide thread lifecycle forwarding and ordered process-exit teardown
+//! for mapped Xbox title images.
+//!
+//! Prepared title binaries have their native entry points and TLS callback
+//! pointers stripped so Windows will not run them automatically. A linker-placed
+//! host TLS callback in `.CRT$XLAV` intercepts every `DLL_THREAD_ATTACH` and
+//! `DLL_THREAD_DETACH` across the process and replays those notices onto all
+//! attached title modules in Windows loader order. On process exit, a CRT
+//! `atexit` hook terminates peer threads and delivers `DLL_PROCESS_DETACH`
+//! (DLLs in reverse attach order, then the main executable) under a 5-second
+//! hard-termination watchdog.
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::ffi::{CStr, c_void};
+use std::sync::atomic as atom;
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
+
+use windows_sys::Wdk::System::Threading as wdk_thr;
+use windows_sys::Win32::{
+    Foundation as win_base,
+    System::{Diagnostics::ToolHelp as win_th, LibraryLoader as win_lib, Threading as win_thr},
+};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
 
-const DLL_THREAD_ATTACH: u32 = 2;
-const DLL_THREAD_DETACH: u32 = 3;
+const REASON_THREAD_ATTACH: u32 = 2;
+const REASON_THREAD_DETACH: u32 = 3;
+const EXIT_WATCHDOG_LIMIT: Duration = Duration::from_secs(5);
 
-struct Mapped {
-    image: Arc<LoadedImage>,
-    /// Its `DLL_PROCESS_ATTACH` is done; only then does it get thread notices.
+struct TrackedModule<T> {
+    base: usize,
+    is_dll: bool,
+    has_static_tls: bool,
     attached: bool,
-    /// `DisableThreadLibraryCalls`: no more `DllMain` thread notices.
-    quiet: bool,
+    suppress_thread_dllmain: bool,
+    payload: T,
 }
 
-/// Every title image we mapped, in load order.
-static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
-
-fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
-    IMAGES.lock().unwrap_or_else(|e| e.into_inner())
+/// Ordered lifecycle table for mapped title images (generic over payload for pure unit tests).
+struct LifecycleTable<T> {
+    entries: Vec<TrackedModule<T>>,
 }
 
-pub(crate) fn mapped(image: &LoadedImage) {
-    // SAFETY: reads our own static, so the linker keeps it (and its section).
-    unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
-    let image = Arc::new(image.clone());
-    let mut images = images();
-    images.retain(|m| m.image.base() != image.base());
-    images.push(Mapped {
-        image,
-        attached: false,
-        quiet: false,
-    });
-}
-
-/// Its `DLL_PROCESS_ATTACH` is done. The list keeps attach order, which is
-/// the Windows loader's initialisation order.
-pub(crate) fn attached(base: usize) {
-    let mut images = images();
-    if let Some(i) = images.iter().position(|m| m.image.base() == base) {
-        let mut m = images.remove(i);
-        m.attached = true;
-        images.push(m);
+impl<T: Clone> LifecycleTable<T> {
+    const fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
     }
-    static AT_EXIT: std::sync::Once = std::sync::Once::new();
-    // Registered before the title's own exit functions, so it runs after
-    // them, as `ExitProcess` follows `exit`'s functions on Windows.
-    // SAFETY: registers a function with the host CRT's exit table.
-    AT_EXIT.call_once(|| unsafe {
-        atexit(detach_all);
+
+    fn register(&mut self, base: usize, is_dll: bool, has_static_tls: bool, payload: T) {
+        self.entries.retain(|item| item.base != base);
+        self.entries.push(TrackedModule {
+            base,
+            is_dll,
+            has_static_tls,
+            attached: false,
+            suppress_thread_dllmain: false,
+            payload,
+        });
+    }
+
+    /// Marks `base` attached and moves it to the tail to reflect initialization order.
+    fn mark_attached(&mut self, base: usize) {
+        if let Some(idx) = self.entries.iter().position(|item| item.base == base) {
+            let mut item = self.entries.remove(idx);
+            item.attached = true;
+            self.entries.push(item);
+        }
+    }
+
+    fn mark_detached(&mut self, base: usize) {
+        if let Some(item) = self.entries.iter_mut().find(|item| item.base == base) {
+            item.attached = false;
+        }
+    }
+
+    fn unregister(&mut self, base: usize) {
+        self.entries.retain(|item| item.base != base);
+    }
+
+    fn disable_thread_dllmain(&mut self, base: usize) -> Option<bool> {
+        let entry = self.entries.iter_mut().find(|item| item.base == base)?;
+        if entry.has_static_tls {
+            return Some(false);
+        }
+        entry.suppress_thread_dllmain = true;
+        Some(true)
+    }
+
+    fn snapshot_attached(&self) -> Vec<(T, bool)> {
+        self.entries
+            .iter()
+            .filter(|item| item.attached)
+            .map(|item| (item.payload.clone(), !item.suppress_thread_dllmain))
+            .collect()
+    }
+
+    /// Marks all attached entries detached and returns `(dlls, exes)` in reverse attach order.
+    fn drain_for_process_exit(&mut self) -> (Vec<T>, Vec<T>) {
+        let mut dlls = Vec::new();
+        let mut exes = Vec::new();
+        for item in self.entries.iter_mut().rev() {
+            if !item.attached {
+                continue;
+            }
+            item.attached = false;
+            if item.is_dll {
+                dlls.push(item.payload.clone());
+            } else {
+                exes.push(item.payload.clone());
+            }
+        }
+        (dlls, exes)
+    }
+}
+
+static MODULE_TABLE: Mutex<LifecycleTable<Arc<LoadedImage>>> = Mutex::new(LifecycleTable::empty());
+static PROCESS_EXITING: atom::AtomicBool = atom::AtomicBool::new(false);
+
+fn lock_table() -> MutexGuard<'static, LifecycleTable<Arc<LoadedImage>>> {
+    MODULE_TABLE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+/// Records a newly mapped image so it can receive thread notices once attached.
+pub(crate) fn mapped(image: &LoadedImage) {
+    // Keep the `.CRT$XLAV` callback reference alive against linker section GC.
+    // SAFETY: volatile read of our own static function pointer.
+    unsafe { std::ptr::from_ref(&HOST_TLS_CALLBACK).read_volatile() };
+
+    let info = image.info();
+    lock_table().register(
+        image.base(),
+        info.is_dll(),
+        info.tls.is_some(),
+        Arc::new(image.clone()),
+    );
+}
+
+/// Marks `base` as initialized in attach order and registers our process-exit hook.
+pub(crate) fn attached(base: usize) {
+    lock_table().mark_attached(base);
+
+    static REGISTER_EXIT: Once = Once::new();
+    // Register ahead of title `atexit` handlers so CRT LIFO runs title exit
+    // callbacks first, followed by our `DLL_PROCESS_DETACH` sequence.
+    // SAFETY: registering an `extern "C" fn()` with the host CRT exit table.
+    REGISTER_EXIT.call_once(|| unsafe {
+        atexit(process_exit_teardown);
     });
 }
 
 pub(crate) fn detached(base: usize) {
-    if let Some(m) = images().iter_mut().find(|m| m.image.base() == base) {
-        m.attached = false;
-    }
-}
-
-unsafe extern "C" {
-    fn atexit(f: extern "C" fn()) -> i32;
-}
-
-/// Set once the process is ending: no more thread notices.
-static EXITING: AtomicBool = AtomicBool::new(false);
-
-/// How long title images may take to detach before the process ends anyway
-/// (a thread ended while holding a lock their detach code wants).
-const DETACH_DEADLINE: Duration = Duration::from_secs(5);
-
-/// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
-/// order: the title's exit functions have run; every other thread ends
-/// (title threads and ours); every attached image gets
-/// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
-/// exe's TLS callbacks; then the CRT ends the process.
-extern "C" fn detach_all() {
-    let attached: Vec<_> = images()
-        .iter_mut()
-        .filter(|m| m.attached)
-        .map(|m| {
-            m.attached = false;
-            m.image.clone()
-        })
-        .collect();
-    let (dlls, exes): (Vec<_>, Vec<_>) =
-        attached.into_iter().rev().partition(|i| i.info().is_dll());
-    tracing::info!(
-        images = dlls.len() + exes.len(),
-        "process exit: ending other threads, detaching title images"
-    );
-    EXITING.store(true, Ordering::SeqCst);
-    // As on Windows, a lock a thread held when it ended stays taken; detach
-    // code that waits for one would hang the exit. The watchdog runs before
-    // the other threads end: a thread that ends can hold the heap lock or
-    // the loader lock, and a new thread needs both to start. After the
-    // deadline it only ends the process; it does not log, because logging
-    // needs the heap and the log writer's lock.
-    // Its thread id, set when it runs its own code; 0 until then.
-    static WATCHDOG: AtomicU32 = AtomicU32::new(0);
-    drop(std::thread::spawn(|| {
-        // SAFETY: a plain query of the calling thread.
-        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        WATCHDOG.store(id, Ordering::SeqCst);
-        std::thread::sleep(DETACH_DEADLINE);
-        end_process();
-    }));
-    // Its start (loader notices, Rust's thread set-up) is done only when
-    // it runs its own code. The loader notices need the loader lock. This
-    // thread can hold it, or a thread that waits for this thread can hold
-    // it. Then the watchdog does not start, so this wait has the same
-    // deadline.
-    let waiting = Instant::now();
-    let watchdog = loop {
-        match WATCHDOG.load(Ordering::SeqCst) {
-            0 if waiting.elapsed() >= DETACH_DEADLINE => end_process(),
-            0 => std::thread::yield_now(),
-            id => break id,
-        }
-    };
-    end_other_threads(&[watchdog]);
-    for image in dlls.iter().chain(&exes) {
-        // SAFETY: attached images are bound. A non-null third argument
-        // tells the entry points the process is ending.
-        unsafe {
-            image.notify(
-                DLL_PROCESS_DETACH,
-                true,
-                std::ptr::without_provenance_mut(1),
-            )
-        };
-    }
-}
-
-/// Ends this process when the title images do not detach in time. It does
-/// not use the heap or any lock: a thread that ended can hold them.
-fn end_process() {
-    // SAFETY: ends this process, which is exiting anyway.
-    unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            1,
-        )
-    };
-}
-
-/// Ends every thread of the process but this one and those in `keep` (and
-/// the ones started while doing so), as `ExitProcess` does first; except
-/// the system's thread-pool workers, which `TerminateThread` refuses (the
-/// process fails fast) and which run no title code (no title image uses
-/// that pool).
-fn end_other_threads(keep: &[u32]) {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION,
-        THREAD_TERMINATE, TerminateThread,
-    };
-    // SAFETY: plain queries of the calling process and thread.
-    let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let mut ended = std::collections::HashSet::new();
-    loop {
-        // SAFETY: a snapshot of every thread, walked with a sized entry.
-        let others: Vec<u32> = unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                break;
-            }
-            let mut entry = THREADENTRY32 {
-                dwSize: size_of::<THREADENTRY32>() as u32,
-                ..std::mem::zeroed()
-            };
-            let mut ids = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == process
-                    && entry.th32ThreadID != me
-                    && !keep.contains(&entry.th32ThreadID)
-                {
-                    ids.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-            ids
-        };
-        let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
-        if new.is_empty() {
-            break;
-        }
-        for id in new {
-            // SAFETY: a thread of this process, which is exiting.
-            unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
-                if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
-                    }
-                    CloseHandle(thread);
-                }
-            }
-        }
-    }
+    lock_table().mark_detached(base);
 }
 
 pub(crate) fn unmapped(base: usize) {
-    images().retain(|m| m.image.base() != base);
+    lock_table().unregister(base);
 }
 
-/// `DisableThreadLibraryCalls` for a title image; `None` if `base` is not
-/// one. Fails, as on Windows, for an image with static TLS.
+/// Implements `DisableThreadLibraryCalls` for a title module base address.
+///
+/// Returns `None` if `base` is not a tracked title image, `Some(false)` when
+/// the image uses static TLS (matching Windows), or `Some(true)` on success.
 pub fn disable_thread_calls(base: usize) -> Option<bool> {
-    let mut images = images();
-    let m = images.iter_mut().find(|m| m.image.base() == base)?;
-    if m.image.info().tls.is_some() {
-        return Some(false);
-    }
-    m.quiet = true;
-    Some(true)
+    lock_table().disable_thread_dllmain(base)
 }
 
-/// Windows calls every pointer between the CRT's markers `.CRT$XLA` and
-/// `.CRT$XLZ`; `XLAV` sorts ahead of the usual `XLB`, so ours runs before
-/// any other callback linked into the exe.
+/// Linker-placed PE TLS callback sorted ahead of `.CRT$XLB` so it runs before
+/// standard host callbacks on every thread creation and exit.
 #[used]
 #[unsafe(link_section = ".CRT$XLAV")]
-static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_thread;
+static HOST_TLS_CALLBACK: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) =
+    on_host_tls_event;
 
-unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
-    if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
+unsafe extern "system" fn on_host_tls_event(_: *mut c_void, reason: u32, _: *mut c_void) {
+    if reason != REASON_THREAD_ATTACH && reason != REASON_THREAD_DETACH {
         return;
     }
-    if EXITING.load(Ordering::SeqCst) {
-        return; // our exit watchdog, or threads ending with the process
-    }
-    // A snapshot: title code may map and attach another DLL from here.
-    let notify: Vec<_> = images()
-        .iter()
-        .filter(|m| m.attached)
-        .map(|m| (m.image.clone(), !m.quiet))
-        .collect();
-    if notify.is_empty() {
+    if PROCESS_EXITING.load(atom::Ordering::SeqCst) {
         return;
     }
-    // Rust's std sets its threads up after this callback and aborts the
-    // process if their per-thread state was touched first (the current
-    // thread's id, which our logging asks for when title code calls us).
-    // That state is put back as the thread started.
-    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
-    // Arm diagnostic TLS write watches before notifying title DLL/TLS hooks.
+
+    // Snapshot while holding the mutex, then release before invoking title code
+    // because callbacks may dynamically load or attach additional modules.
+    let targets = lock_table().snapshot_attached();
+    if targets.is_empty() {
+        return;
+    }
+
+    // Rust's standard library initializes its own per-thread state after PE TLS
+    // callbacks return and aborts if title-triggered logging touches that state
+    // prematurely. Preserve and restore our host static TLS slice around attach.
+    let _tls_restore = (reason == REASON_THREAD_ATTACH && current_thread_started_in_host_exe())
+        .then(HostTlsBackup::capture);
+
     #[cfg(feature = "diagnostics")]
-    if reason == DLL_THREAD_ATTACH {
+    if reason == REASON_THREAD_ATTACH {
         crate::tls_guard::arm_current_thread();
     }
-    // Starts in load order, ends in reverse, as the Windows loader does.
-    let notify_one = |(image, dll_main): &(Arc<LoadedImage>, bool)| {
-        // SAFETY: attached images have their imports bound.
-        unsafe { image.notify(reason, *dll_main, std::ptr::null_mut()) };
+
+    let forward_one = |(img, call_dllmain): &(Arc<LoadedImage>, bool)| {
+        // SAFETY: all attached modules have bound IAT entries.
+        unsafe { img.notify(reason, *call_dllmain, std::ptr::null_mut()) };
     };
-    if reason == DLL_THREAD_ATTACH {
-        notify.iter().for_each(notify_one);
+
+    if reason == REASON_THREAD_ATTACH {
+        targets.iter().for_each(forward_one);
     } else {
-        notify.iter().rev().for_each(notify_one);
-    }
-    if let Some(saved) = saved {
-        saved.restore();
+        targets.iter().rev().for_each(forward_one);
     }
 }
 
-/// Our own image's static TLS block on this thread (Rust's std keeps its
-/// per-thread state there), as copied before title code ran.
-struct OwnTls {
-    block: *mut u8,
-    saved: Vec<u8>,
+/// CRT `atexit` handler emulating Windows `ExitProcess` teardown order for
+/// mapped title images.
+extern "C" fn process_exit_teardown() {
+    let (dlls, exes) = lock_table().drain_for_process_exit();
+    tracing::info!(
+        images = dlls.len() + exes.len(),
+        "process exit: stopping peer threads and detaching title modules"
+    );
+    PROCESS_EXITING.store(true, atom::Ordering::SeqCst);
+
+    let watchdog_tid = launch_exit_watchdog();
+    terminate_peer_threads(watchdog_tid);
+
+    let terminating_sentinel = std::ptr::without_provenance_mut::<c_void>(1);
+    for img in dlls.iter().chain(&exes) {
+        // SAFETY: attached modules are bound; non-null `reserved` signals process exit.
+        unsafe { img.notify(DLL_PROCESS_DETACH, true, terminating_sentinel) };
+    }
 }
 
-/// The TLS directory the linker emits for our image (the CRT's symbol).
+/// Spawns a lock-free hard-exit watchdog before stopping peer threads (a killed
+/// thread could hold the heap or loader lock, blocking later thread creation).
+fn launch_exit_watchdog() -> u32 {
+    static WATCHDOG_TID: atom::AtomicU32 = atom::AtomicU32::new(0);
+    drop(std::thread::spawn(|| {
+        // SAFETY: reads current OS thread ID.
+        let tid = unsafe { win_thr::GetCurrentThreadId() };
+        WATCHDOG_TID.store(tid, atom::Ordering::SeqCst);
+        std::thread::sleep(EXIT_WATCHDOG_LIMIT);
+        force_terminate_self();
+    }));
+
+    let started = Instant::now();
+    loop {
+        let tid = WATCHDOG_TID.load(atom::Ordering::SeqCst);
+        if tid != 0 {
+            return tid;
+        }
+        if started.elapsed() >= EXIT_WATCHDOG_LIMIT {
+            force_terminate_self();
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Immediately terminates the current process without touching heap or locks.
+fn force_terminate_self() {
+    // SAFETY: terminating our own exiting process after deadline expiry.
+    unsafe {
+        win_thr::TerminateProcess(win_thr::GetCurrentProcess(), 1);
+    }
+}
+
+/// Terminates all other threads in this process except `watchdog_tid` and
+/// Windows thread-pool workers starting inside `ntdll.dll` (whose termination
+/// triggers OS fail-fast).
+fn terminate_peer_threads(watchdog_tid: u32) {
+    // SAFETY: plain process/thread ID queries.
+    let (pid, self_tid) = unsafe {
+        (
+            win_thr::GetCurrentProcessId(),
+            win_thr::GetCurrentThreadId(),
+        )
+    };
+    let mut processed = HashSet::new();
+
+    loop {
+        let discovered = snapshot_peer_tids(pid, self_tid, watchdog_tid);
+        let fresh: Vec<u32> = discovered
+            .into_iter()
+            .filter(|tid| processed.insert(*tid))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for tid in fresh {
+            terminate_non_pool_thread(tid);
+        }
+    }
+}
+
+fn terminate_non_pool_thread(tid: u32) {
+    let flags = win_thr::THREAD_TERMINATE | win_thr::THREAD_QUERY_INFORMATION;
+    // SAFETY: opens a peer thread in this exiting process.
+    let handle = unsafe { win_thr::OpenThread(flags, 0, tid) };
+    if handle.is_null() {
+        return;
+    }
+    if !thread_starts_in_module(handle, Some(c"ntdll.dll")) {
+        // SAFETY: peer thread is not an OS thread-pool worker; process is exiting.
+        unsafe { win_thr::TerminateThread(handle, 0) };
+    }
+    // SAFETY: closes the handle obtained from `OpenThread`.
+    unsafe { win_base::CloseHandle(handle) };
+}
+
+fn snapshot_peer_tids(pid: u32, self_tid: u32, skip_tid: u32) -> Vec<u32> {
+    // SAFETY: enumerates threads via Win32 ToolHelp snapshot.
+    let snap = unsafe { win_th::CreateToolhelp32Snapshot(win_th::TH32CS_SNAPTHREAD, 0) };
+    if snap == win_base::INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // SAFETY: zero-initialized `THREADENTRY32` with `dwSize` set before iteration.
+    let mut entry: win_th::THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<win_th::THREADENTRY32>() as u32;
+
+    // SAFETY: `snap` is open and `entry.dwSize` matches struct size.
+    let mut has_entry = unsafe { win_th::Thread32First(snap, &mut entry) } != 0;
+    while has_entry {
+        if entry.th32OwnerProcessID == pid
+            && entry.th32ThreadID != self_tid
+            && entry.th32ThreadID != skip_tid
+        {
+            out.push(entry.th32ThreadID);
+        }
+        // SAFETY: advancing ToolHelp thread enumeration.
+        has_entry = unsafe { win_th::Thread32Next(snap, &mut entry) } != 0;
+    }
+    // SAFETY: closing our ToolHelp snapshot handle.
+    unsafe { win_base::CloseHandle(snap) };
+    out
+}
+
+/// Mirror of `IMAGE_TLS_DIRECTORY64` emitted by MSVC/LLD as `_tls_used`.
 #[repr(C)]
-struct TlsDirectory {
-    start: usize,
-    end: usize,
-    index: *const u32,
-    callbacks: usize,
-    zero_fill: u32,
+struct HostTlsDirectory64 {
+    raw_start: usize,
+    raw_end: usize,
+    slot_index_ptr: *const u32,
+    callbacks_va: usize,
+    zero_fill_size: u32,
     characteristics: u32,
 }
 
 unsafe extern "C" {
-    static _tls_used: TlsDirectory;
+    static _tls_used: HostTlsDirectory64;
 }
 
-impl OwnTls {
-    fn save() -> OwnTls {
-        let array: *const *mut u8;
-        // SAFETY: reads TEB.ThreadLocalStoragePointer; the directory is our
-        // image's, and Windows set up its block on this thread before
-        // calling TLS callbacks.
-        let (block, len) = unsafe {
-            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly));
+/// RAII backup of the host executable's static TLS block for the current thread.
+struct HostTlsBackup {
+    block_ptr: *mut u8,
+    saved_bytes: Vec<u8>,
+}
+
+impl HostTlsBackup {
+    fn capture() -> Self {
+        let tls_array: *const *mut u8;
+        // SAFETY: reads `TEB.ThreadLocalStoragePointer` and `_tls_used` initialized
+        // by Windows prior to invoking PE TLS callbacks on this thread.
+        let (block_ptr, block_len) = unsafe {
+            std::arch::asm!(
+                "mov {}, gs:[0x58]",
+                out(reg) tls_array,
+                options(nostack, readonly)
+            );
             let dir = &raw const _tls_used;
-            let block = *array.add((*dir).index.read() as usize);
-            (block, (*dir).end - (*dir).start + (*dir).zero_fill as usize)
+            let slot = (*dir).slot_index_ptr.read() as usize;
+            let block_ptr = *tls_array.add(slot);
+            let raw_span = (*dir).raw_end.saturating_sub((*dir).raw_start);
+            let block_len = raw_span + (*dir).zero_fill_size as usize;
+            (block_ptr, block_len)
         };
-        // SAFETY: the block is `len` bytes, live for the thread's life.
-        let saved = unsafe { std::slice::from_raw_parts(block, len) }.to_vec();
-        OwnTls { block, saved }
-    }
-
-    fn restore(self) {
-        // SAFETY: the same block on the same thread, no reference to it held.
-        unsafe { std::ptr::copy_nonoverlapping(self.saved.as_ptr(), self.block, self.saved.len()) };
+        // SAFETY: current thread's static TLS block spans `block_len` readable bytes.
+        let saved_bytes = unsafe { std::slice::from_raw_parts(block_ptr, block_len) }.to_vec();
+        Self {
+            block_ptr,
+            saved_bytes,
+        }
     }
 }
 
-/// Whether Rust's std started this thread (its start routine is in our
-/// exe): the title's main thread and our runtime's workers, which run
-/// title callbacks.
-fn started_by_rust() -> bool {
-    // SAFETY: the calling thread's pseudo handle.
-    starts_in(
-        unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() },
-        c"",
-    )
+impl Drop for HostTlsBackup {
+    fn drop(&mut self) {
+        // SAFETY: restores the identical static TLS slice on the same thread.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.saved_bytes.as_ptr(),
+                self.block_ptr,
+                self.saved_bytes.len(),
+            );
+        }
+    }
 }
 
-/// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
-fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
-    use windows_sys::Wdk::System::Threading::{
-        NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
-    };
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleHandleA, GetModuleHandleExW,
-    };
+fn current_thread_started_in_host_exe() -> bool {
+    // SAFETY: pseudo-handle representing the calling thread.
+    let this_thread = unsafe { win_thr::GetCurrentThread() };
+    thread_starts_in_module(this_thread, None)
+}
 
-    let mut start = 0usize;
-    // SAFETY: writes one pointer-sized start address.
-    let status = unsafe {
-        NtQueryInformationThread(
+/// Returns true when `thread`'s Win32 start address falls inside `module_name`
+/// (or the host executable when `module_name` is `None`).
+fn thread_starts_in_module(thread: win_base::HANDLE, module_name: Option<&CStr>) -> bool {
+    let mut start_addr = 0usize;
+    // SAFETY: queries one pointer-sized Win32 start address for `thread`.
+    let nt_status = unsafe {
+        wdk_thr::NtQueryInformationThread(
             thread,
-            ThreadQuerySetWin32StartAddress,
-            (&raw mut start).cast(),
+            wdk_thr::ThreadQuerySetWin32StartAddress,
+            (&raw mut start_addr).cast::<c_void>(),
             size_of::<usize>() as u32,
             std::ptr::null_mut(),
         )
     };
-    let mut found = std::ptr::null_mut();
-    let name = if module.is_empty() {
-        std::ptr::null()
-    } else {
-        module.as_ptr().cast()
+    if nt_status != 0 {
+        return false;
+    }
+
+    let mut owner_module = std::ptr::null_mut();
+    let query_flags = win_lib::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        | win_lib::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: resolves owning HMODULE for `start_addr` without altering refcount.
+    let resolved = unsafe {
+        win_lib::GetModuleHandleExW(query_flags, start_addr as *const u16, &mut owner_module)
     };
-    // SAFETY: looks up the module containing an address, taking no reference.
-    status == 0
-        && unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                start as *const u16,
-                &mut found,
+    if resolved == 0 {
+        return false;
+    }
+
+    let query_name = module_name.map_or(std::ptr::null(), |name| name.as_ptr().cast::<u8>());
+    // SAFETY: queries an existing loaded module handle without incrementing refcount.
+    let expected_module = unsafe { win_lib::GetModuleHandleA(query_name) };
+    owner_module == expected_module
+}
+
+#[cfg(test)]
+mod thread_lifecycle_tests {
+    use super::{LifecycleTable, disable_thread_calls, thread_starts_in_module, win_thr};
+
+    #[test]
+    fn lifecycle_table_orders_attach_and_exit_detach() {
+        let mut tbl = LifecycleTable::empty();
+        tbl.register(0x1000, false, true, "game.exe");
+        tbl.register(0x2000, true, false, "a.dll");
+        tbl.register(0x3000, true, true, "b.dll");
+
+        assert_eq!(tbl.disable_thread_dllmain(0x3000), Some(false));
+        assert_eq!(tbl.disable_thread_dllmain(0x2000), Some(true));
+        assert_eq!(tbl.disable_thread_dllmain(0x9999), None);
+
+        tbl.mark_attached(0x3000);
+        tbl.mark_attached(0x2000);
+        tbl.mark_attached(0x1000);
+        assert_eq!(
+            tbl.snapshot_attached(),
+            vec![("b.dll", true), ("a.dll", false), ("game.exe", true)]
+        );
+
+        let (dlls, exes) = tbl.drain_for_process_exit();
+        assert_eq!(dlls, vec!["a.dll", "b.dll"]);
+        assert_eq!(exes, vec!["game.exe"]);
+        assert!(tbl.snapshot_attached().is_empty());
+    }
+
+    #[test]
+    fn host_thread_origin_detection_distinguishes_exe_and_ntdll() {
+        let (in_exe, in_ntdll) = std::thread::spawn(|| {
+            // SAFETY: pseudo-handle of this thread.
+            let me = unsafe { win_thr::GetCurrentThread() };
+            (
+                thread_starts_in_module(me, None),
+                thread_starts_in_module(me, Some(c"ntdll.dll")),
             )
-        } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+        })
+        .join()
+        .expect("join probe thread");
+        assert!(in_exe);
+        assert!(!in_ntdll);
+        assert_eq!(disable_thread_calls(0xDEAD_BEEF), None);
+    }
 }

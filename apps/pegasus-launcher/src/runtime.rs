@@ -6,7 +6,7 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
@@ -23,6 +23,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_core::{PCWSTR, w};
 
+use crate::first_run::SetupStatus;
 use crate::settings_io::QuickSettings;
 
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -31,6 +32,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Launcher-specific preferences stored in `<runtime_root>\pegasus-launcher.ini`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherConfig {
+    pub setup: SetupStatus,
     pub game_dir: Option<PathBuf>,
     pub skip_intro: bool,
     pub d3d12_debug: bool,
@@ -41,6 +43,7 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
+            setup: SetupStatus::New,
             game_dir: None,
             skip_intro: true,
             d3d12_debug: false,
@@ -54,7 +57,10 @@ impl LauncherConfig {
     pub fn load(runtime_root: &Path) -> Self {
         let mut cfg = Self::default();
         let ini_path = runtime_root.join("pegasus-launcher.ini");
-        if let Ok(text) = fs::read_to_string(&ini_path) {
+        // Decide before discovery or any writes. A sibling game is not a previous launch.
+        let text = fs::read_to_string(&ini_path).ok();
+        cfg.setup = SetupStatus::detect(runtime_root, text.as_deref());
+        if let Some(text) = text {
             for line in text.lines() {
                 let t = line.trim();
                 if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
@@ -79,6 +85,8 @@ impl LauncherConfig {
                             "1" | "on" | "true" | "yes"
                         );
                     }
+                    "setup" if val == "finished" => cfg.setup = SetupStatus::Finished,
+                    "setup" if val == "skipped" => cfg.setup = SetupStatus::Skipped,
                     "extra_args" => cfg.extra_args = val.to_owned(),
                     "last_update_check" => cfg.last_update_check = val.to_owned(),
                     _ => {}
@@ -111,11 +119,13 @@ impl LauncherConfig {
              skip_intro = {}\r\n\
              d3d12_debug = {}\r\n\
              extra_args = {}\r\n\
-             last_update_check = {}\r\n",
+             last_update_check = {}\r\n\
+             setup = {}\r\n",
             if self.skip_intro { "on" } else { "off" },
             if self.d3d12_debug { "on" } else { "off" },
             self.extra_args.trim(),
             self.last_update_check.trim(),
+            self.setup.token(),
         );
         fs::write(&ini_path, body).with_context(|| format!("writing {}", ini_path.display()))?;
 
@@ -242,30 +252,28 @@ pub fn settings_ini_path(runtime_root: &Path) -> PathBuf {
         .join("settings.ini")
 }
 
-/// Spawns `bin\pegasus.exe` cleanly detached to launch the game with the user's current settings.
-pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings) -> Result<u32> {
-    let exe = pegasus_exe_path(runtime_root);
+/// Shared runtime environment. Only the Play action adds execution flags and title arguments.
+fn runtime_command(runtime_root: &Path, cfg: &LauncherConfig) -> Result<(Command, PathBuf)> {
+    let runtime_root = std::path::absolute(runtime_root)?;
+    let exe = pegasus_exe_path(&runtime_root);
     if !exe.is_file() {
         bail!("pegasus.exe not found at {}", exe.display());
     }
     let title_exe = cfg
         .title_exe()
         .context("Locate game_scarlett_master.exe first before launching")?;
-    let game_dir = title_exe.parent().unwrap_or(runtime_root).to_path_buf();
+    let title_exe = std::path::absolute(title_exe)?;
+    let game_dir = title_exe.parent().unwrap_or(&runtime_root);
 
     let cache_dir = runtime_root.join("cache");
     let data_dir = runtime_root.join("data");
-    let logs_dir = runtime_root.join("logs");
-    let _ = fs::create_dir_all(&cache_dir);
-    let _ = fs::create_dir_all(&data_dir);
-    let _ = fs::create_dir_all(&logs_dir);
 
-    let bin_dir = exe.parent().unwrap_or(runtime_root);
+    let bin_dir = exe.parent().unwrap_or(&runtime_root);
     let mut cmd = Command::new(&exe);
-    cmd.current_dir(runtime_root)
+    cmd.current_dir(&runtime_root)
         .env("PEGASUS_CACHE_DIR", &cache_dir)
         .env("PEGASUS_DATA_DIR", &data_dir)
-        .env("PEGASUS_GAME_DIR", &game_dir)
+        .env("PEGASUS_GAME_DIR", game_dir)
         .env("PEGASUS_SHADER_REPLACE", bin_dir.join("shader-replace"))
         .env("PEGASUS_DLSS_PATH", bin_dir.join("dlss"))
         .env("PEGASUS_FSR_PATH", bin_dir.join("fsr"))
@@ -276,6 +284,35 @@ pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings
         cmd.env("PEGASUS_D3D12_DEBUG", "1");
     }
 
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    Ok((cmd, title_exe))
+}
+
+pub fn prepare_command(
+    runtime_root: &Path,
+    cfg: &LauncherConfig,
+    qs: &QuickSettings,
+) -> Result<Command> {
+    let (mut cmd, title_exe) = runtime_command(runtime_root, cfg)?;
+    cmd.arg("prepare")
+        .arg(title_exe)
+        .arg("--console")
+        .arg(qs.console_profile.as_ini())
+        .env_remove("PEGASUS_PRELOAD")
+        .env_remove("PEGASUS_HIDDEN_WINDOW")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+/// The launcher tracks this child until exit so preparation cannot overlap Play.
+pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings) -> Result<Child> {
+    let (mut cmd, title_exe) = runtime_command(runtime_root, cfg)?;
+    let logs_dir = runtime_root.join("logs");
+    let _ = fs::create_dir_all(runtime_root.join("cache"));
+    let _ = fs::create_dir_all(runtime_root.join("data"));
+    let _ = fs::create_dir_all(&logs_dir);
     cmd.arg("run")
         .arg(&title_exe)
         .arg("--execute")
@@ -298,11 +335,7 @@ pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings
         }
     }
 
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("spawning {}", exe.display()))?;
-    Ok(child.id())
+    cmd.spawn().context("spawning pegasus.exe")
 }
 
 pub fn to_wide_null(s: &OsStr) -> Vec<u16> {

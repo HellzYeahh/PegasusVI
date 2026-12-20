@@ -36,39 +36,58 @@ impl Eq for StaticSampler {}
 impl StaticSampler {
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
-        let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
-        // wrap, mirror, clamp, mirror once; the half-border modes have no
-        // D3D form and become their nearest.
-        let address = |m: u32| [1, 2, 3, 5, 3, 5, 4, 5][m as usize];
-        let (mag, min, mip) = (bits(w[2], 20, 2), bits(w[2], 22, 2), bits(w[2], 26, 2));
-        let reduction = match bits(w[0], 29, 2) {
-            1 => 2,
-            2 => 3,
-            _ => 0,
-        };
-        let filter = if mag >= 2 || min >= 2 {
-            0x55 | reduction << 7
+        let [mode, range, sampling, color] = w;
+        let mip = (sampling >> 26) & 3;
+        // Each XY mode has an anisotropic flag and a linear flag. Either
+        // anisotropic flag selects the entire D3D anisotropic filter.
+        let xy = (sampling >> 20) & 15;
+        let filter = if xy & 0b1010 != 0 {
+            0x55
         } else {
-            (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
+            ((xy & 0b0101) << 2) | u32::from(mip == 2)
         };
-        let lod = |v: u32| v as f32 / 256.0;
-        // Without a mip filter the base level is sampled.
-        let (min_lod, max_lod) = if mip == 0 {
-            (0.0, 0.0)
-        } else {
-            (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
-        };
-        StaticSampler {
-            filter,
-            address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
-            max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
-            comparison: bits(w[0], 12, 3) + 1,
-            // shortcut: a custom border colour (type 3, a table entry) becomes
-            // transparent black; upgrade when a title uses one.
-            border: bits(w[3], 30, 2) % 3,
-            min_lod,
-            max_lod,
+        let reduction = [0, 0x100, 0x180, 0][((mode >> 29) & 3) as usize];
+        let lod = if mip == 0 { 0 } else { range };
+        let fixed = |n: u32| (n & 0xfff) as f32 / 256.0;
+        // Bias the signed 14-bit field into unsigned order before centering it.
+        let bias = ((sampling & 0x3fff) ^ 0x2000) as i32 - 0x2000;
+        Self {
+            filter: filter | reduction,
+            address: [0u32, 3, 6]
+                .map(|shift| [1, 2, 3, 5, 3, 5, 4, 5][((mode >> shift) & 7) as usize]),
+            mip_lod_bias: bias as f32 / 256.0,
+            max_anisotropy: (1 << ((mode >> 9) & 7)).min(16),
+            comparison: 1 + ((mode >> 12) & 7),
+            // Custom table entries fall back to transparent black.
+            border: [0, 1, 2, 0][(color >> 30) as usize],
+            min_lod: fixed(lod),
+            max_lod: fixed(lod >> 12),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_filters_and_fixed_point_boundaries() {
+        for fields in 0..256u32 {
+            let [mag, min, mip, reduce] = [0u32, 2, 4, 6].map(|n| fields >> n & 3);
+            let modes = (reduce << 29) | 0x7fee;
+            let sampling = (mag << 20) | (min << 22) | (mip << 26) | 0x2000;
+            let s = StaticSampler::from_words([modes, 0xfff001, sampling, u32::MAX]);
+            let basic = if mag.max(min) > 1 {
+                0x55
+            } else {
+                16 * min + 4 * mag + u32::from(mip == 2)
+            };
+            assert_eq!(s.filter, basic + [0, 256, 384, 0][reduce as usize]);
+            assert_eq!(s.address, [4, 5, 5]);
+            assert_eq!((s.max_anisotropy, s.comparison, s.border), (16, 8, 0));
+            let unit = if mip == 0 { 0.0 } else { 1.0 / 256.0 };
+            assert_eq!((s.min_lod, s.max_lod), (unit, 4095.0 * unit));
+            assert_eq!(s.mip_lod_bias, -32.0);
         }
     }
 }

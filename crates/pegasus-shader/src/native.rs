@@ -309,24 +309,20 @@ impl ComputeIo {
     /// The SGPR of each enabled thread-group id component, in order after
     /// the user SGPRs, then the thread-group info SGPR if enabled.
     pub fn system_sgprs(&self) -> ([Option<u8>; 3], Option<u8>) {
-        let mut next = self.user_sgprs();
-        let mut take = |bit: u32| {
-            (self.rsrc2 >> bit & 1 != 0).then(|| {
-                next += 1;
-                next - 1
-            })
+        // Enabled fields occupy consecutive registers in increasing bit order.
+        let enabled = (self.rsrc2 >> 7) & 0xf;
+        let slot = |bit: u32| {
+            (enabled & bit != 0)
+                .then(|| self.user_sgprs() + (enabled & (bit - 1)).count_ones() as u8)
         };
-        let ids = [take(7), take(8), take(9)];
-        (ids, take(10))
+        ([1, 2, 4].map(slot), slot(8))
     }
 
     /// SGPRs the hardware initializes: the user SGPRs, the enabled system
     /// ones, then the scratch wave offset when scratch is enabled (bit 0).
     /// The ones above hold whatever the previous wave left.
     pub fn initialized_sgprs(&self) -> u8 {
-        let (ids, info) = self.system_sgprs();
-        let end = ids.into_iter().chain([info]).flatten().map(|s| s + 1).max();
-        end.unwrap_or(0).max(self.user_sgprs()) + (self.rsrc2 & 1) as u8
+        self.user_sgprs() + (self.rsrc2 & ((0xf << 7) | 1)).count_ones() as u8
     }
 
     /// Thread id components in v0, v1, v2 (1 to 3).
@@ -413,247 +409,316 @@ pub struct UsedResource {
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let _span = pegasus_tracy::zone!("pegasus::shader::native_decode");
-    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+    let Some(index) = part
+        .get(XDAT_OFFSET..)
+        .and_then(|d| d.strip_prefix(b"XDAT"))
+    else {
         return Ok(Vec::new());
-    }
-    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
+    };
+    let count = u32_at(index, 0)? as usize;
     if count > MAX_XDAT_ENTRIES {
         return Err(Malformed("implausible XDAT entry count"));
     }
-    let mut out = Vec::new();
-    for i in 0..count {
-        let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
-            continue;
+
+    // After the count and a reserved word, entries are three dwords each.
+    // Only the kind is needed for foreign entries, even at the end of the part.
+    let mut entries = index.get(8..).unwrap_or_default().chunks(12);
+    let mut programs = Vec::new();
+    for _ in 0..count {
+        let entry = entries.next().ok_or(Malformed("truncated"))?;
+        if u32_at(entry, 0)? == KIND_NATIVE {
+            let blob = region(part, u32_at(entry, 4)?.into(), u32_at(entry, 8)?.into())
+                .ok_or(Malformed("XDAT entry out of bounds"))?;
+            read_fssm(&unpack(blob)?, &mut programs)?;
         }
-        let offset = u32_at(part, at + 4)?.into();
-        let size = u32_at(part, at + 8)?.into();
-        let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
     }
-    Ok(out)
+    Ok(programs)
+}
+
+/// Bound the start and length separately so even a wrapping end is out of range.
+fn region(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+    data.get(usize::try_from(offset).ok()?..)?
+        .get(..usize::try_from(len).ok()?)
 }
 
 fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
-    if blob.get(0..4) != Some(b"XBCH") {
+    if !blob.starts_with(b"XBCH") {
         return Err(Malformed("native blob lacks XBCH magic"));
     }
     if u32_at(blob, 4)? != XBCH_VERSION {
         return Err(Malformed("unknown XBCH version"));
     }
     let packed = u64_at(blob, 8)?;
-    let unpacked = u64_at(blob, 16)?;
-    if unpacked > MAX_UNPACKED {
+    let expected = u64_at(blob, 16)?;
+    if expected > MAX_UNPACKED {
         return Err(Malformed("implausible XBCH unpacked size"));
     }
     let stream =
-        bytes(blob, XBCH_HEADER as u64, packed).ok_or(Malformed("XBCH stream out of bounds"))?;
-    let out = inflate_zlib_exact(stream, unpacked as usize)
-        .ok_or(Malformed("XBCH stream does not inflate to its stated size"))?;
-    Ok(out)
+        region(blob, XBCH_HEADER as u64, packed).ok_or(Malformed("XBCH stream out of bounds"))?;
+    inflate_zlib_exact(stream, expected as usize)
+        .ok_or(Malformed("XBCH stream does not inflate to its stated size"))
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Grow only as the inflater fills the buffer. At the declared limit a
+/// single spare byte lets it finish the trailer or prove an overrun.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let mut out = Vec::new();
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    use zlib_rs::{Inflate, InflateFlush, Status};
+
+    let mut decoder = Inflate::new(true, 15);
+    let initial = source.len().saturating_mul(4).max(4096);
+    let mut output = vec![0; initial.min(expected)];
     loop {
-        if out_pos == expected {
-            let mut extra = [0u8; 1];
-            let status = state
-                .decompress(
-                    &source[in_pos..],
-                    &mut extra,
-                    zlib_rs::InflateFlush::NoFlush,
-                )
-                .ok()?;
-            return (status == zlib_rs::Status::StreamEnd
-                && state.total_out() as usize == expected)
-                .then_some(out);
-        }
-        if out_pos == out.len() {
-            let next_len = if out.is_empty() {
-                expected.min(source.len().saturating_mul(4).max(4096))
-            } else {
-                out.len().saturating_mul(2).min(expected)
-            };
-            out.resize(next_len, 0);
-        }
-        let status = state
-            .decompress(
-                &source[in_pos..],
-                &mut out[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            )
+        let consumed = decoder.total_in() as usize;
+        let written = decoder.total_out() as usize;
+        let mut spare = [0];
+        let dst = if written == expected {
+            &mut spare[..]
+        } else {
+            if written == output.len() {
+                output.resize((written * 2).min(expected), 0);
+            }
+            &mut output[written..]
+        };
+        let status = decoder
+            .decompress(&source[consumed..], dst, InflateFlush::NoFlush)
             .ok()?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
+        let produced = decoder.total_out() as usize;
         match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return (next_out == expected).then_some(out);
-            }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+            Status::StreamEnd => return (produced == expected).then_some(output),
+            Status::Ok
+                if written < expected
+                    && (produced > written || decoder.total_in() as usize > consumed) => {}
+            _ => return None,
         }
     }
 }
 
-fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
-    if fssm.get(0..4) != Some(b"FSSM") {
+fn read_fssm(blob: &[u8], programs: &mut Vec<NativeProgram>) -> Result<(), ShaderError> {
+    if !blob.starts_with(b"FSSM") {
         return Err(Malformed("native blob lacks FSSM magic"));
     }
-    if u32_at(fssm, 4)? != FSSM_VERSION {
+    if u32_at(blob, 4)? != FSSM_VERSION {
         return Err(Malformed("unknown FSSM version"));
     }
-    let payload = &fssm[FSSM_HEADER.min(fssm.len())..];
-    if u64_at(fssm, 8)? != payload.len() as u64 {
+    let size = u64_at(blob, 8)?;
+    let payload = &blob[FSSM_HEADER..];
+    if size != payload.len() as u64 {
         return Err(Malformed("FSSM payload size disagrees"));
     }
     if u64_at(payload, 0)? != GRAPHICS_SLOT_COUNT {
         return Err(Malformed("unexpected FSSM slot count"));
     }
-    let mut out = Vec::new();
-    for (stage, at) in SLOTS {
-        let start = u64_at(payload, at)?;
-        if start == ABSENT {
-            continue;
+    // Keep directory and hardware slot order. The caller selects the first
+    // usable stage, and an earlier record error takes priority over later slots.
+    for (stage, slot) in SLOTS {
+        let offset = u64_at(payload, slot)?;
+        if offset != ABSENT {
+            programs.push(read_stage(payload, stage, offset)?);
         }
-        let record =
-            bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
-        let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
-            .ok_or(Malformed("native code out of bounds"))?;
-        let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
-        if vgprs > 256 {
-            return Err(Malformed("implausible VGPR count"));
-        }
-        let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
-            let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
-            if len == 0 {
-                return Ok(&[]);
-            }
-            bytes(payload, u64_at(record, at)?, len)
-                .ok_or(Malformed("FSSM root table out of bounds"))
-        };
-        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
-            .as_chunks::<{ ENTRY_SIZE as usize }>()
-            .0
-            .iter()
-            .map(|e| RootParam {
-                root: RootType::from_raw(le32(e, 0)),
-                table_offset_dwords: le32(e, 4),
-                sgprs: le32(e, 8),
-                base_register: le32(e, 12),
-                user_data: e[16],
-                slot: e[17],
-            })
-            .collect();
-        let used = table(RECORD_USED, RECORD_COUNTS + 4)?
-            .as_chunks::<{ ENTRY_SIZE as usize }>()
-            .0
-            .iter()
-            .map(|e| UsedResource {
-                kind: match e[0] {
-                    0 => ResourceType::Srv,
-                    1 => ResourceType::Sampler,
-                    2 => ResourceType::Cbv,
-                    3 => ResourceType::Uav,
-                    n => ResourceType::Other(n),
-                },
-                root: RootType::from_raw(e[1].into()),
-                table_offset_dwords: le32(e, 4),
-                lower_bound: le32(e, 8),
-                stride: le32(e, 12),
-                dwords: e[16],
-                user_data: e[17],
-                slot: e[18],
-            })
-            .collect();
-        // The record is in bounds, so its end is too.
-        let stage_data = &payload[(start + RECORD_SIZE) as usize..];
-        let io = match stage {
-            HwStage::Ps => ps_io(stage_data, code.len())?,
-            HwStage::Vs => vs_io(stage_data)?,
-            HwStage::Cs => StageIo::Cs(ComputeIo {
-                rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                threads: [
-                    u32_at(stage_data, CS_THREADS)?,
-                    u32_at(stage_data, CS_THREADS + 4)?,
-                    u32_at(stage_data, CS_THREADS + 8)?,
-                ],
-            }),
-            HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
-            _ => StageIo::None,
-        };
-        out.push(NativeProgram {
-            stage,
-            wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
-            vgprs,
-            layout,
-            used,
-            io,
-            code: code.to_vec(),
-        });
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The entries of `size` bytes from `at`, with their count at `count_at`.
-fn semantics(data: &[u8], at: usize, size: usize, count_at: usize) -> Result<&[u8], ShaderError> {
-    let count = u32_at(data, count_at)?;
+fn read_stage(payload: &[u8], stage: HwStage, offset: u64) -> Result<NativeProgram, ShaderError> {
+    let (record, data) = usize::try_from(offset)
+        .ok()
+        .and_then(|start| payload.get(start..))
+        .and_then(|rest| rest.split_at_checked(RECORD_SIZE as usize))
+        .ok_or(Malformed("FSSM record out of bounds"))?;
+    let code = region(payload, u64_at(record, 0)?, u64_at(record, 8)?)
+        .ok_or(Malformed("native code out of bounds"))?;
+    let vgprs = (u32_at(record, RECORD_REGS)? & 0x3ff) as u16;
+    if vgprs > 256 {
+        return Err(Malformed("implausible VGPR count"));
+    }
+
+    // Both tables have a four-dword prefix and four individual bytes.
+    // Empty tables may leave a sentinel in their pointer field.
+    let table = |pointer, count| -> Result<_, ShaderError> {
+        let n = u32_at(record, count)?;
+        let raw = if n == 0 {
+            &[][..]
+        } else {
+            region(payload, u64_at(record, pointer)?, ENTRY_SIZE * u64::from(n))
+                .ok_or(Malformed("FSSM root table out of bounds"))?
+        };
+        Ok(raw.as_chunks::<{ ENTRY_SIZE as usize }>().0)
+    };
+    let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?;
+    let used = table(RECORD_USED, RECORD_COUNTS + 4)?;
+    let io = match stage {
+        HwStage::Cs => {
+            let rsrc2 = u32_at(data, CS_RSRC2)?;
+            let mut threads = [0; 3];
+            for (axis, length) in threads.iter_mut().enumerate() {
+                *length = u32_at(data, CS_THREADS + 4 * axis)?;
+            }
+            StageIo::Cs(ComputeIo { rsrc2, threads })
+        }
+        HwStage::Vs => vertex_io(data, None)?,
+        HwStage::Ms => vertex_io(data, Some(u32_at(record, RECORD_LDS)?))?,
+        HwStage::Ps => pixel_io(data, code.len())?,
+        _ => StageIo::None,
+    };
+    Ok(NativeProgram {
+        stage,
+        wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
+        vgprs,
+        layout: layout.iter().map(root_param).collect(),
+        used: used.iter().map(resource).collect(),
+        io,
+        code: code.to_vec(),
+    })
+}
+
+fn prefix(row: &[u8; ENTRY_SIZE as usize]) -> [u32; 4] {
+    let (words, _) = row.as_chunks::<4>();
+    std::array::from_fn(|i| u32::from_le_bytes(words[i]))
+}
+
+fn root_param(row: &[u8; ENTRY_SIZE as usize]) -> RootParam {
+    let [ty, table_offset_dwords, sgprs, base_register] = prefix(row);
+    RootParam {
+        root: RootType::from_raw(ty),
+        table_offset_dwords,
+        sgprs,
+        base_register,
+        user_data: row[16],
+        slot: row[17],
+    }
+}
+
+fn resource(row: &[u8; ENTRY_SIZE as usize]) -> UsedResource {
+    let [_, table_offset_dwords, lower_bound, stride] = prefix(row);
+    let kind = match row[0] {
+        0 => ResourceType::Srv,
+        1 => ResourceType::Sampler,
+        2 => ResourceType::Cbv,
+        3 => ResourceType::Uav,
+        other => ResourceType::Other(other),
+    };
+    UsedResource {
+        kind,
+        root: RootType::from_raw(row[1].into()),
+        table_offset_dwords,
+        lower_bound,
+        stride,
+        dwords: row[16],
+        user_data: row[17],
+        slot: row[18],
+    }
+}
+
+/// Each signature array ends at its count word. Borrow only the populated rows.
+fn semantics<const N: usize>(
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<&[[u8; N]], ShaderError> {
+    let count = u32_at(data, end)?;
     if count > MAX_SEMANTICS {
         return Err(Malformed("implausible semantic count"));
     }
-    data.get(at..at + size * count as usize)
+    data[start..end]
+        .as_chunks::<N>()
+        .0
+        .get(..count as usize)
         .ok_or(Malformed("stage data out of bounds"))
 }
 
-fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
-    let inputs = semantics(data, PS_INPUTS, 8, PS_INPUT_COUNT)?
-        .as_chunks::<8>()
-        .0
+fn vertex_io(data: &[u8], mesh_lds: Option<u32>) -> Result<StageIo, ShaderError> {
+    // Mesh records share the two arrays. Check the input count for both,
+    // but only materialize vertex fetch bindings for an actual VS.
+    let fetch = semantics::<5>(data, VS_INPUTS, VS_INPUT_COUNT)?;
+    let outputs = semantics::<6>(data, VS_OUTPUTS, VS_OUTPUT_COUNT)?
         .iter()
-        .map(|e| PsInput {
-            usage: Usage::from_raw(e[0]),
-            row: e[1],
-            mask: e[2] & 0xf,
-            attr: e[3],
-            flat: e[7] & 1 != 0,
-            fp16: e[7] & 8 != 0,
-            pack2: e[7] & 0x10 != 0,
-            row2: e[5],
+        .map(|&[usage, row, param, _, _, flags]| VsOutput {
+            usage: Usage::from_raw(usage),
+            row,
+            param,
+            fp16: flags & 1 != 0,
+            pack2: flags & 2 != 0,
         })
         .collect();
+    let Some(lds_bytes) = mesh_lds else {
+        let inputs = fetch
+            .iter()
+            .map(|&[usage, row, mask, vgpr, _]| VsInput {
+                usage: Usage::from_raw(usage),
+                row,
+                mask: mask & 15,
+                vgpr,
+            })
+            .collect();
+        return Ok(StageIo::Vs { inputs, outputs });
+    };
+    let info = data
+        .get(MS_INFO..MS_INFO + 8)
+        .ok_or(Malformed("stage data out of bounds"))?;
+    let (halves, _) = info.as_chunks::<2>();
+    Ok(StageIo::Ms(MeshIo {
+        outputs,
+        clip_cntl: u32_at(data, MS_CLIP_CNTL)?,
+        threads: u16::from_le_bytes(halves[0]).into(),
+        max_vertices: u16::from_le_bytes(halves[1]).into(),
+        max_primitives: u16::from_le_bytes(halves[2]).into(),
+        topology: info[7],
+        lds_bytes,
+    }))
+}
+
+fn pixel_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
+    let rows = semantics::<8>(data, PS_INPUTS, PS_INPUT_COUNT)?;
     let size = u32_at(data, PS_PATCH_SIZE)? as usize;
-    if size > PATCH_SLOT_DWORDS {
-        return Err(Malformed("implausible export patch size"));
-    }
+    // A patch may exceed the program length if every MRT is absent.
+    // Zero words fit immediately after the last complete dword.
+    let last_start = match size {
+        0..=PATCH_SLOT_DWORDS => (code_len / 4).checked_sub(size),
+        _ => return Err(Malformed("implausible export patch size")),
+    };
     let mut patches = Vec::new();
     for mrt in 0..MRTS {
-        let at = PS_PATCHES + mrt * PATCH_BYTES;
-        let offset = u32_at(data, at)?;
-        if offset == u32::MAX {
-            continue;
+        let base = PS_PATCHES + PATCH_BYTES * mrt;
+        let offset = u32_at(data, base)?;
+        match (offset, last_start) {
+            (u32::MAX, _) => continue,
+            (_, Some(last)) if offset as usize <= last => {}
+            _ => return Err(Malformed("export patch outside the code")),
         }
-        if (offset as usize + size) * 4 > code_len {
-            return Err(Malformed("export patch outside the code"));
+        // An absent or zero-length last patch need not carry any slot data.
+        let mut code = Vec::new();
+        if size != 0 {
+            let start = base + 4 * (1 + PATCH_FULL * PATCH_SLOT_DWORDS);
+            let raw = data
+                .get(start..start + 4 * size)
+                .ok_or(Malformed("truncated"))?;
+            code = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
         }
-        let full = at + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4;
-        let code = (0..size)
-            .map(|i| u32_at(data, full + 4 * i))
-            .collect::<Result<_, _>>()?;
         patches.push(ExportPatch {
             mrt: mrt as u8,
             offset,
             code,
         });
     }
+    let inputs = rows
+        .iter()
+        .map(|&[usage, row, mask, attr, _, row2, _, flags]| PsInput {
+            usage: Usage::from_raw(usage),
+            row,
+            mask: mask & 15,
+            attr,
+            row2,
+            flat: flags & 1 != 0,
+            fp16: flags & 8 != 0,
+            pack2: flags & 16 != 0,
+        })
+        .collect();
     Ok(StageIo::Ps {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
@@ -662,59 +727,84 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
     })
 }
 
-fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
-    let inputs = semantics(data, VS_INPUTS, 5, VS_INPUT_COUNT)?
-        .as_chunks::<5>()
-        .0
-        .iter()
-        .map(|e| VsInput {
-            usage: Usage::from_raw(e[0]),
-            row: e[1],
-            mask: e[2] & 0xf,
-            vgpr: e[3],
-        })
-        .collect();
-    let outputs = semantics(data, VS_OUTPUTS, 6, VS_OUTPUT_COUNT)?
-        .as_chunks::<6>()
-        .0
-        .iter()
-        .map(|e| VsOutput {
-            usage: Usage::from_raw(e[0]),
-            row: e[1],
-            param: e[2],
-            fp16: e[5] & 1 != 0,
-            pack2: e[5] & 2 != 0,
-        })
-        .collect();
-    Ok(StageIo::Vs { inputs, outputs })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn ms_io(data: &[u8], lds_bytes: u32) -> Result<StageIo, ShaderError> {
-    let StageIo::Vs { outputs, .. } = vs_io(data)? else {
-        unreachable!()
-    };
-    let info = data
-        .get(MS_INFO..MS_INFO + 8)
-        .ok_or(Malformed("stage data out of bounds"))?;
-    let half = |at: usize| u32::from(u16::from_le_bytes([info[at], info[at + 1]]));
-    Ok(StageIo::Ms(MeshIo {
-        outputs,
-        clip_cntl: u32_at(data, MS_CLIP_CNTL)?,
-        threads: half(0),
-        max_vertices: half(2),
-        max_primitives: half(4),
-        topology: info[7],
-        lds_bytes,
-    }))
-}
+    #[test]
+    fn inflate_requires_exact_length_and_complete_trailer() {
+        // Zlib stream of 8192 zeroes, large enough to grow the initial buffer.
+        let stream = [
+            0x78, 0x9c, 0xed, 0xc1, 1, 13, 0, 0, 0, 0xc2, 0xa0, 0xf7, 0x4f, 0x6d, 14, 0x37, 0xa0,
+            0, 0, 0, 0, 0, 0, 0, 0x80, 0x77, 3, 0x20, 0, 0, 1,
+        ];
+        for end in 0..stream.len() {
+            assert!(inflate_zlib_exact(&stream[..end], 8192).is_none());
+        }
+        for size in [0, 4096, 8191, 8193] {
+            assert!(inflate_zlib_exact(&stream, size).is_none());
+        }
+        assert_eq!(inflate_zlib_exact(&stream, 8192).unwrap(), [0; 8192]);
+        let empty = [0x78, 0x9c, 3, 0, 0, 0, 0, 1];
+        assert_eq!(inflate_zlib_exact(&empty, 0), Some(Vec::new()));
+    }
 
-/// For entries already sized by `as_chunks`.
-fn le32(entry: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(entry[at..at + 4].try_into().unwrap())
-}
+    #[test]
+    fn absent_exports_need_no_code_but_still_obey_the_slot_limit() {
+        let mut data = vec![0; PS_PATCHES + (MRTS - 1) * PATCH_BYTES + 4];
+        data[PS_PATCHES..].fill(0xff);
+        data[PS_PATCH_SIZE] = PATCH_SLOT_DWORDS as u8;
+        assert!(pixel_io(&data, 0).is_ok());
+        data[PS_PATCHES..PS_PATCHES + 4].fill(0);
+        assert_eq!(
+            pixel_io(&data, 0),
+            Err(Malformed("export patch outside the code"))
+        );
+        data[PS_PATCH_SIZE] += 1;
+        assert_eq!(
+            pixel_io(&data[..PS_PATCHES], 0),
+            Err(Malformed("implausible export patch size"))
+        );
+    }
 
-/// `data[offset..offset + len]` with untrusted 64-bit bounds.
-fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
-    let start = usize::try_from(offset).ok()?;
-    data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+    #[test]
+    fn last_mrt_reads_only_its_selected_words() {
+        let last = PS_PATCHES + (MRTS - 1) * PATCH_BYTES;
+        let mut data = vec![0; last + 4];
+        for at in (PS_PATCHES..last).step_by(PATCH_BYTES) {
+            data[at..at + 4].fill(0xff);
+        }
+        data[last] = 1;
+        assert!(pixel_io(&data, 4).is_ok());
+        data[PS_PATCH_SIZE] = 1;
+        assert_eq!(
+            pixel_io(&data, 7),
+            Err(Malformed("export patch outside the code"))
+        );
+        assert_eq!(pixel_io(&data, 8), Err(Malformed("truncated")));
+        data.resize(last + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4, 0);
+        data.extend(0x01020304u32.to_le_bytes());
+        let StageIo::Ps { patches, .. } = pixel_io(&data, 8).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            patches,
+            [ExportPatch {
+                mrt: 7,
+                offset: 1,
+                code: vec![0x01020304]
+            }]
+        );
+    }
+
+    #[test]
+    fn only_native_entries_require_a_location() {
+        let mut part = [0; XDAT_OFFSET + 16];
+        part[XDAT_OFFSET..XDAT_OFFSET + 4].copy_from_slice(b"XDAT");
+        part[XDAT_OFFSET + 4] = 1;
+        assert_eq!(native_programs(&part), Ok(Vec::new()));
+        part[XDAT_OFFSET + 12] = KIND_NATIVE as u8;
+        assert_eq!(native_programs(&part), Err(Malformed("truncated")));
+        assert!(region(&part, 1, u64::MAX).is_none());
+    }
 }

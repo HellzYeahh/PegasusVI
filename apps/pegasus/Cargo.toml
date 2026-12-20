@@ -14,6 +14,7 @@ pegasus-loader.workspace = true
 pegasus-hle.workspace = true
 pegasus-shader = { workspace = true, features = ["host"] }
 pegasus-game.workspace = true
+pegasus-gpu.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

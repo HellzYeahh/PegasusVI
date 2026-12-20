@@ -43,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 use super::wave::{self, Op, Shape};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
 
 type Why = &'static str;
 
@@ -68,165 +68,199 @@ pub(super) struct OwnBits {
     pub alike: HashSet<Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum User {
-    Inst(usize, usize),
-    Phi(usize, usize),
+type Site = (usize, usize);
+type Failure = (usize, Why);
+
+#[derive(Default)]
+struct Uses {
+    readers: Vec<Site>,
+    joins: Vec<Site>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Arg {
-    Val(Value),
-    K(u32),
-    Other,
+#[derive(Default)]
+struct Trace {
+    remaining: HashSet<Value>,
+    steps: HashSet<Site>,
+    alike: Vec<Value>,
 }
 
 struct Ctx<'a> {
     p: &'a Program,
     st: &'a Structured,
-    users: HashMap<Value, Vec<User>>,
-    /// The instruction writing each value.
-    def: HashMap<Value, (usize, usize)>,
-    /// Values an instruction reads, directly or through joins.
-    live: HashSet<Value>,
+    users: HashMap<Value, Uses>,
+    def: HashMap<Value, Site>,
     idom: Vec<usize>,
-    sections: Vec<HashMap<usize, wave::Section>>,
+    rank: Vec<usize>,
+    sections: &'a [HashMap<usize, wave::Section>],
 }
 
-/// The values instruction `i` of block `b` uses: what its operands read, without EXEC (lane
-/// masks are followed as booleans) and without the old value of a VGPR it writes, which only
-/// lanes outside a guard keep.
-fn used(p: &Program, st: &Structured, b: usize, i: usize) -> Vec<Value> {
+/// Structured masks account for EXEC. Only guarded writes depend on an
+/// implicit old VGPR, whereas explicit sources count under every guard.
+fn used<'a>(
+    p: &'a Program,
+    st: &Structured,
+    b: usize,
+    i: usize,
+) -> impl Iterator<Item = Value> + 'a {
     let inst = &p.blocks[b].insts[i];
-    let ops = crate::ir::operand_reads(p, inst);
     let guarded = st.guards[b][i].is_some();
-    inst.reads
-        .iter()
-        .filter(|&&(r, _)| match r {
-            Reg::S(c) if c == EXEC || c == EXEC + 1 => false,
-            Reg::V(_) => ops.contains(&r) || guarded,
-            _ => true,
-        })
-        .map(|r| r.1)
-        .collect()
+    let operands = (!guarded && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_))))
+        .then(|| crate::ir::operand_reads(p, inst));
+    inst.reads.iter().filter_map(move |&(r, v)| match r {
+        Reg::S(c) if c == EXEC || c == EXEC + 1 => None,
+        Reg::V(_) if operands.as_ref().is_some_and(|ops| !ops.contains(&r)) => None,
+        _ => Some(v),
+    })
 }
 
-fn value(inst: &Inst, op: &Operand) -> Option<Value> {
-    match *op {
-        Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
-        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
-        _ => None,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arg {
+    Val(Value),
+    K(u32),
+}
+
+fn args(inst: &Inst) -> &[Operand] {
+    match &inst.fields {
+        Fields::Sop { src, .. } => src,
+        Fields::Valu(v) if v.dpp.is_none() && wave::unmodified_math(v) => &v.src,
+        _ => &[],
     }
 }
 
-/// The sources of a scalar or unmodified vector operation.
-fn args(inst: &Inst) -> Vec<Arg> {
-    let src: &[Operand] = match &inst.fields {
-        Fields::Sop { src, .. } => src,
-        Fields::Valu(v)
-            if v.dpp.is_none()
-                && v.sdwa.is_none()
-                && v.abs == 0
-                && v.neg == 0
-                && !v.clamp
-                && v.omod == 0 =>
-        {
-            &v.src
-        }
-        _ => &[],
-    };
-    src.iter()
-        .map(|o| match (value(inst, o), o) {
-            (Some(v), _) => Arg::Val(v),
-            (None, &Operand::Const(c)) => crate::resource::inline(c).map_or(Arg::Other, Arg::K),
-            (None, &Operand::Literal(x)) => Arg::K(x),
-            _ => Arg::Other,
-        })
-        .collect()
+fn arg(inst: &Inst, op: Operand) -> Option<Arg> {
+    match op {
+        Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)).map(Arg::Val),
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).map(Arg::Val),
+        _ => wave::immediate(op).map(Arg::K),
+    }
 }
 
-/// The other source of a two-source operation that reads `a`.
-fn other(inst: &Inst, a: Value) -> Option<Arg> {
-    match args(inst)[..] {
-        [Arg::Val(x), o] if x == a => Some(o),
-        [o, Arg::Val(x)] if x == a => Some(o),
-        _ => None,
+fn pair(inst: &Inst) -> Option<(Arg, Arg)> {
+    let &[a, b] = args(inst) else { return None };
+    Some((arg(inst, a)?, arg(inst, b)?))
+}
+
+fn other(inst: &Inst, value: Value) -> Option<Arg> {
+    let (a, b) = pair(inst)?;
+    if a == Arg::Val(value) {
+        Some(b)
+    } else {
+        (b == Arg::Val(value)).then_some(a)
     }
 }
 
 /// The scalar (not SCC) or vector dword an instruction writes, if it writes one.
 fn result(inst: &Inst) -> Option<Value> {
-    let mut w = inst.writes.iter().filter(|w| w.0 != Reg::Scc);
-    match (w.next(), w.next()) {
-        (Some(&(_, v)), None) => Some(v),
-        _ => None,
+    let mut data = None;
+    for &(reg, value) in &inst.writes {
+        if reg != Reg::Scc && data.replace(value).is_some() {
+            return None;
+        }
+    }
+    data
+}
+
+enum GuardRule<'a> {
+    Requires(Atom),
+    Independent(&'a HashSet<Atom>),
+}
+
+// Both proofs are universal over the two children of a decision. Cache
+// subgraphs per rule, including shared tails of distinct guards and masks.
+fn guard_checker<'a>(bools: &'a Bools, rule: GuardRule<'a>) -> impl FnMut(Bool) -> bool + 'a {
+    let mut solved = HashMap::new();
+    let mut pending = Vec::new();
+    move |mut b| {
+        let known = |b, solved: &HashMap<Bool, bool>| match b {
+            Bool::FALSE => Some(true),
+            Bool::TRUE => Some(matches!(rule, GuardRule::Independent(_))),
+            _ => solved.get(&b).copied(),
+        };
+        if let Some(ok) = known(b, &solved) {
+            return ok;
+        }
+        loop {
+            let (atom, lo, hi) = bools.node(b).expect("nonterminal guard");
+            let ok = match rule {
+                // In an ordered BDD the tested atom cannot occur again below it.
+                GuardRule::Requires(a) if atom == a => lo == Bool::FALSE,
+                GuardRule::Independent(deps) if deps.contains(&atom) => false,
+                _ => match (known(lo, &solved), known(hi, &solved)) {
+                    (Some(false), _) | (_, Some(false)) => false,
+                    (Some(true), Some(true)) => true,
+                    (left, _) => {
+                        pending.push(b);
+                        b = if left.is_none() { lo } else { hi };
+                        continue;
+                    }
+                },
+            };
+            solved.insert(b, ok);
+            let Some(parent) = pending.pop() else {
+                return ok;
+            };
+            b = parent;
+        }
     }
 }
 
-/// The same test as `wave_local`'s and `Lower::inst`'s `effect`, and the messages a program
-/// sends.
-fn effect(inst: &Inst) -> bool {
-    let name = inst.name();
-    matches!(inst.fields, Fields::Exp { .. })
-        || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
-        || name.contains("store")
-        || name.contains("atomic")
-        || matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_read")
-                || name.starts_with("ds_swizzle")
-                || name.contains("permute"))
-        || matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
-}
-
-impl Ctx<'_> {
-    fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
-        let mut users: HashMap<Value, Vec<User>> = HashMap::new();
+impl<'a> Ctx<'a> {
+    fn new(
+        p: &'a Program,
+        st: &'a Structured,
+        sections: &'a [HashMap<usize, wave::Section>],
+    ) -> Self {
+        let mut users = HashMap::<Value, Uses>::new();
         let mut def = HashMap::new();
-        let mut live: HashSet<Value> = HashSet::new();
+        let mut pending = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
-            for (k, phi) in block.phis.iter().enumerate() {
-                for &a in &phi.args {
-                    users.entry(a).or_default().push(User::Phi(b, k));
-                }
+            for phi in &block.phis {
+                pending.insert(phi.value, &phi.args);
             }
             for (i, inst) in block.insts.iter().enumerate() {
-                for v in used(p, st, b, i) {
-                    users.entry(v).or_default().push(User::Inst(b, i));
-                    live.insert(v);
+                for value in used(p, st, b, i) {
+                    let reads = &mut users.entry(value).or_default().readers;
+                    if reads.last() != Some(&(b, i)) {
+                        reads.push((b, i));
+                    }
                 }
                 for &(_, w) in &inst.writes {
                     def.insert(w, (b, i));
                 }
             }
         }
-        // through joins
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in &p.blocks {
-                for phi in &block.phis {
-                    if live.contains(&phi.value) {
-                        for &a in &phi.args {
-                            changed |= live.insert(a);
-                        }
+        // Walk backwards from instruction operands. Removing a visited phi
+        // handles cycles and leaves precisely the dead joins in pending.
+        let mut work: Vec<_> = users.keys().filter_map(|v| pending.remove(v)).collect();
+        while let Some(inputs) = work.pop() {
+            work.extend(inputs.iter().filter_map(|v| pending.remove(v)));
+        }
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (k, phi) in block.phis.iter().enumerate() {
+                if pending.contains_key(&phi.value) {
+                    continue;
+                }
+                for &input in &phi.args {
+                    let joins = &mut users.entry(input).or_default().joins;
+                    if joins.last() != Some(&(b, k)) {
+                        joins.push((b, k));
                     }
                 }
             }
         }
         let order = crate::ir::reverse_postorder(&p.blocks);
         let mut index = vec![usize::MAX; p.blocks.len()];
-        for (n, &b) in order.iter().enumerate() {
-            index[b] = n;
+        for (rank, &b) in order.iter().enumerate() {
+            index[b] = rank;
         }
         let idom = crate::ir::idoms(&p.blocks, &order, &index);
-        let sections = (0..p.blocks.len()).map(|b| wave::sections(p, b)).collect();
-        Ctx {
+        Self {
             p,
             st,
             users,
             def,
-            live,
             idom,
+            rank: index,
             sections,
         }
     }
@@ -239,392 +273,339 @@ impl Ctx<'_> {
         self.inst(u).machine.offset
     }
 
-    /// Whether block `a` dominates block `b`.
+    // Strict dominators precede their descendants in reverse postorder.
+    // Stop as soon as the chain reaches or passes the candidate's rank.
     fn dominates(&self, a: usize, mut b: usize) -> bool {
-        loop {
-            if a == b {
-                return true;
-            }
-            let d = self.idom.get(b).copied().unwrap_or(usize::MAX);
-            if d == b || d == usize::MAX {
-                return false;
-            }
-            b = d;
+        let limit = self.rank.get(a).copied().unwrap_or(usize::MAX);
+        while let Some(&r) = self.rank.get(b)
+            && r != usize::MAX
+            && r > limit
+        {
+            b = self.idom[b];
         }
+        a == b
     }
 
-    fn readers(&self, v: Value) -> Vec<(usize, usize)> {
-        let mut out: Vec<(usize, usize)> = self
-            .users
-            .get(&v)
-            .into_iter()
-            .flatten()
-            .filter_map(|u| match *u {
-                User::Inst(b, i) => Some((b, i)),
-                User::Phi(..) => None,
-            })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+    fn readers(&self, v: Value) -> &[Site] {
+        self.users.get(&v).map_or(&[], |u| &u.readers)
     }
 
-    /// The joins reading `v` whose value something reads.
-    fn joins(&self, v: Value) -> Vec<(usize, usize)> {
-        let mut out: Vec<(usize, usize)> = self
-            .users
-            .get(&v)
-            .into_iter()
-            .flatten()
-            .filter_map(|u| match *u {
-                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => {
-                    Some((b, k))
-                }
-                _ => None,
-            })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+    fn joins(&self, v: Value) -> &[Site] {
+        self.users.get(&v).map_or(&[], |u| &u.joins)
     }
 
-    /// The loop of header `h`: the blocks that reach one of its back edges without passing it.
+    // Grow backwards from every latch, stopping at the header (including
+    // single-block loops where the header is its own latch).
     fn natural_loop(&self, h: usize) -> Vec<bool> {
         let mut inside = vec![false; self.p.blocks.len()];
-        let mut work: Vec<usize> = self.p.blocks[h]
-            .preds
-            .iter()
-            .copied()
-            .filter(|&q| self.dominates(h, q))
-            .collect();
-        if work.is_empty() {
-            return inside;
-        }
-        inside[h] = true;
-        while let Some(b) = work.pop() {
-            if inside[b] {
-                continue;
+        let mut todo = Vec::new();
+        for &pred in &self.p.blocks[h].preds {
+            if self.dominates(h, pred) {
+                inside[h] = true;
+                todo.push(pred);
             }
-            inside[b] = true;
-            work.extend(self.p.blocks[b].preds.iter().copied());
+        }
+        while let Some(b) = todo.pop() {
+            if !std::mem::replace(&mut inside[b], true) {
+                todo.extend_from_slice(&self.p.blocks[b].preds);
+            }
         }
         inside
     }
 
-    /// Whether `b` holds only in lanes where `a` does.
-    fn implied(&self, b: Bool, a: Atom, memo: &mut HashMap<Bool, bool>) -> bool {
-        if b == Bool::FALSE {
-            return true;
+    // Normalize both comparison and branch polarity to (nonempty, empty).
+    // A dead SCC is harmless, but it cannot establish an exit.
+    fn branch(
+        &self,
+        (scc, nonzero): (Value, bool),
+        offset: usize,
+    ) -> Result<Option<(Site, usize, usize)>, Failure> {
+        let bad = (offset, USED);
+        if !self.joins(scc).is_empty() {
+            return Err(bad);
         }
-        if let Some(&r) = memo.get(&b) {
-            return r;
-        }
-        let r = match self.st.bools.node(b) {
-            None => false,
-            Some((x, lo, _)) if x == a => lo == Bool::FALSE,
-            Some((_, lo, hi)) => self.implied(lo, a, memo) && self.implied(hi, a, memo),
+        let u = match self.readers(scc) {
+            [] => return Ok(None),
+            &[u] => u,
+            _ => return Err(bad),
         };
-        memo.insert(b, r);
-        r
+        let block = &self.p.blocks[u.0];
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            return Err(bad);
+        };
+        if u.1 + 1 != block.insts.len() {
+            return Err(bad);
+        }
+        let on_set = match self.inst(u).name() {
+            "s_cbranch_scc1" => true,
+            "s_cbranch_scc0" => false,
+            _ => return Err(bad),
+        };
+        Ok(Some(if on_set == nonzero {
+            (u, taken, not_taken)
+        } else {
+            (u, not_taken, taken)
+        }))
     }
 
-    /// The conditional branch reading `scc`, as (its place, the block it goes to when SCC is
-    /// set, the other one).
-    fn branch(&self, scc: Value) -> Option<((usize, usize), usize, usize)> {
-        let [u] = self.readers(scc)[..] else {
-            return None;
-        };
-        let Exit::Branch { taken, not_taken } = self.p.blocks[u.0].exit else {
-            return None;
-        };
-        if u.1 + 1 != self.p.blocks[u.0].insts.len() {
-            return None;
+    // Both the initial total and the updated set may reach the loop phi
+    // through one unguarded move. Neither copy can escape as data.
+    fn copies(
+        &self,
+        value: Value,
+        initial: bool,
+        trace: &mut Trace,
+        tests: &mut Vec<(Value, bool)>,
+    ) -> Result<Vec<Value>, Failure> {
+        let mut values = vec![value];
+        trace.remaining.insert(value);
+        for &u in self.readers(value) {
+            let inst = self.inst(u);
+            let name = inst.name();
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(inst, value) == Some(Arg::K(0))
+                && (!initial || tests.is_empty())
+                && let Some(scc) = inst.write(Reg::Scc)
+            {
+                tests.push((scc, name.contains("_lg_")));
+                trace.remaining.insert(scc);
+            } else if matches!(name, "v_mov_b32" | "s_mov_b32")
+                && matches!(args(inst), &[op] if arg(inst, op) == Some(Arg::Val(value)))
+                && self.st.guards[u.0][u.1].is_none()
+                && let Some(copy) = result(inst)
+            {
+                values.push(copy);
+                trace.remaining.insert(copy);
+                if matches!(inst.writes[0].0, Reg::V(_)) {
+                    trace.alike.push(copy);
+                }
+            } else {
+                return Err((self.at(u), USED));
+            }
+            trace.steps.insert(u);
         }
-        match self.inst(u).name() {
-            "s_cbranch_scc1" => Some((u, taken, not_taken)),
-            "s_cbranch_scc0" => Some((u, not_taken, taken)),
-            _ => None,
+        for &copy in &values[1..] {
+            if let Some(&u) = self.readers(copy).first() {
+                return Err((self.at(u), USED));
+            }
         }
+        Ok(values)
     }
 
-    /// One wave OR `t` of `x` over the lanes of `mask`, left by a section of block `sb`: the
-    /// VGPR values its loop keeps alike, or where and why it is not such a loop.
-    fn site(&self, sb: usize, t: Value, x: Value, mask: Value) -> Result<Vec<Value>, (usize, Why)> {
-        let p = self.p;
-        let st = self.st;
+    // The removed bit must come from the current set's first set bit.
+    // Some encodings explicitly mask the shift count down to five bits.
+    fn lowest_bit(&self, bit: Value, idx: Value, inside: &[bool]) -> bool {
+        let Some(&site) = self.def.get(&bit) else {
+            return false;
+        };
+        let shift = self.inst(site);
+        if !inside[site.0] || shift.name() != "s_lshl_b32" {
+            return false;
+        }
+        let Some((Arg::K(1), Arg::Val(amount))) = pair(shift) else {
+            return false;
+        };
+        amount == idx
+            || self.def.get(&amount).is_some_and(|&u| {
+                let inst = self.inst(u);
+                inst.name() == "s_and_b32" && other(inst, idx) == Some(Arg::K(31))
+            })
+    }
+
+    // Match the emitter's effect rules first. DS permutes and swizzles
+    // are reads, but still depend on which lanes took part in this round.
+    fn hazard(&self, b: usize, i: usize) -> Option<Why> {
+        let inst = self.inst((b, i));
+        let op = inst.name();
+        if matches!(op, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
+            || op.contains("store")
+            || op.contains("atomic")
+        {
+            return Some(EFFECT);
+        }
+        let shuffle = op.starts_with("ds_swizzle") || op.contains("permute");
+        match &inst.fields {
+            Fields::Exp { .. } => return Some(EFFECT),
+            Fields::Flat { .. } if !op.starts_with("global_load_") => return Some(EFFECT),
+            Fields::Ds { .. } if !shuffle && !op.starts_with("ds_read") => return Some(EFFECT),
+            Fields::Valu(v) if v.dpp.is_some() => return Some(CROSS),
+            _ => {}
+        }
+        (shuffle
+            || op.contains("lane")
+            || op.starts_with("v_mbcnt")
+            || super::lower::reads_mask_as_data(self.st, inst)
+            || self.sections[b]
+                .iter()
+                .any(|(&start, s)| (start..=s.end).contains(&i)))
+        .then_some(CROSS)
+    }
+
+    /// One wave OR of x. A successful trace certifies both the traversal
+    /// of its bits and the lifetime of every value outside the guarded body.
+    fn site(&self, sb: usize, t: Value, x: Value, mask: Value) -> Result<Vec<Value>, Failure> {
+        let (p, st) = (self.p, self.st);
         let n = p.blocks.len();
         let here = p.blocks[sb].offset;
-        let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-        // every lane that runs the section is one of the lanes ORed
         let &mb = st.masks.get(&mask).ok_or((here, MASK))?;
         if st.bools.meet(&[(st.reach[sb], true), (mb, false)]) {
             return Err((here, MASK));
         }
-        // ---- the bits still to visit, and the loop's own steps ----
-        let mut rem: HashSet<Value> = HashSet::from([t]);
-        let mut pattern: HashSet<(usize, usize)> = HashSet::new();
-        let mut alike: Vec<Value> = Vec::new();
-        // an unguarded copy
-        let copy = |u: (usize, usize)| -> Option<Value> {
-            let i = self.inst(u);
-            (matches!(i.name(), "v_mov_b32" | "s_mov_b32")
-                && args(i).len() == 1
-                && st.guards[u.0][u.1].is_none())
-            .then(|| result(i))
-            .flatten()
-        };
-        let mut init = vec![t];
-        // (SCC, whether it is set when the OR is empty)
-        let mut zero: Option<(Value, bool)> = None;
-        for u in self.readers(t) {
-            let i = self.inst(u);
-            let name = i.name();
-            if matches!(
-                name,
-                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
-            ) && other(i, t) == Some(Arg::K(0))
-                && zero.is_none()
-                && let Some(scc) = i.write(Reg::Scc)
-            {
-                zero = Some((scc, name.contains("_eq_")));
-                rem.insert(scc);
-            } else if let Some(w) = copy(u) {
-                init.push(w);
-                rem.insert(w);
-                if matches!(i.writes[0].0, Reg::V(_)) {
-                    alike.push(w);
-                }
-            } else {
-                return Err((self.at(u), USED));
-            }
-            pattern.insert(u);
+
+        let mut trace = Trace::default();
+        let mut entry = Vec::new();
+        let init = self.copies(t, true, &mut trace, &mut entry)?;
+        let mut joins = init.iter().flat_map(|&v| self.joins(v));
+        let &(h, k) = joins.next().ok_or((here, NO_LOOP))?;
+        if let Some(&(b, _)) = joins.find(|&&j| j != (h, k)) {
+            return Err((p.blocks[b].offset, USED));
         }
-        // the loop's join of them
-        let mut join: Option<(usize, usize)> = None;
-        for &v in &init {
-            if v != t
-                && let Some(&u) = self.readers(v).first()
-            {
-                return Err((self.at(u), USED));
-            }
-            for j in self.joins(v) {
-                if join.is_some_and(|q| q != j) {
-                    return Err((p.blocks[j.0].offset, USED));
-                }
-                join = Some(j);
-            }
-        }
-        let (h, k) = join.ok_or((here, NO_LOOP))?;
-        let phi = &p.blocks[h].phis[k];
-        let r = phi.value;
-        rem.insert(r);
-        let head = p.blocks[h].offset;
+        let header = &p.blocks[h];
+        let head = header.offset;
+        let phi = &header.phis[k];
         let lp = self.natural_loop(h);
         if !lp[h] || lp[sb] {
             return Err((head, NO_LOOP));
         }
-        // the set as a scalar: the first lane's copy of it
+
+        let r = phi.value;
+        trace.remaining.insert(r);
         let cur = if matches!(phi.reg, Reg::V(_)) {
-            alike.push(r);
-            let [u] = self.readers(r)[..] else {
+            let &[u] = self.readers(r) else {
                 return Err((head, USED));
             };
-            let i = self.inst(u);
-            if i.name() != "v_readfirstlane_b32" || args(i).len() != 1 || !lp[u.0] {
+            let read = self.inst(u);
+            if !lp[u.0] || read.name() != "v_readfirstlane_b32" || args(read).len() != 1 {
                 return Err((self.at(u), USED));
             }
-            pattern.insert(u);
-            let c = result(i).ok_or((self.at(u), SHAPE))?;
-            if !self.joins(r).is_empty() {
+            let scalar = result(read).ok_or((self.at(u), SHAPE))?;
+            if !self.joins(r).is_empty() || !self.joins(scalar).is_empty() {
                 return Err((head, USED));
             }
-            c
+            trace.alike.push(r);
+            trace.steps.insert(u);
+            trace.remaining.insert(scalar);
+            scalar
         } else {
             r
         };
-        rem.insert(cur);
-        // its lowest bit, the set without it, the tests for "that was the last"
-        let mut idx: Option<Value> = None;
-        let mut next: Option<(Value, Value)> = None;
-        // (SCC, whether it is set while bits remain)
-        let mut more: Vec<(Value, bool)> = Vec::new();
-        let mut bits: Vec<Value> = Vec::new();
-        for u in self.readers(cur) {
-            let i = self.inst(u);
-            let name = i.name();
+
+        let mut index = None;
+        let mut update = None;
+        let mut more = Vec::new();
+        let mut compared = Vec::new();
+        for &u in self.readers(cur) {
+            let inst = self.inst(u);
+            let bad = (self.at(u), USED);
             if !lp[u.0] {
-                return Err((self.at(u), USED));
+                return Err(bad);
             }
-            match (name, &args(i)[..]) {
-                ("s_ff1_i32_b32", [Arg::Val(_)]) if idx.is_none() => idx = result(i),
-                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)])
-                    if next.is_none() =>
+            match inst.name() {
+                "s_ff1_i32_b32"
+                    if index.is_none()
+                        && matches!(args(inst), &[op] if arg(inst, op) == Some(Arg::Val(cur))) =>
                 {
-                    let bit = match (name, &args(i)[..]) {
-                        ("s_andn2_b32", [Arg::Val(c), Arg::Val(b)]) if *c == cur && *b != cur => *b,
-                        ("s_xor_b32", _) => match other(i, cur) {
-                            Some(Arg::Val(b)) if b != cur => b,
-                            _ => return Err((self.at(u), USED)),
-                        },
-                        _ => return Err((self.at(u), USED)),
+                    index = result(inst);
+                }
+                "s_xor_b32" | "s_andn2_b32" if update.is_none() => {
+                    let Some(Arg::Val(bit)) = other(inst, cur) else {
+                        return Err(bad);
                     };
-                    let w = result(i).ok_or((self.at(u), SHAPE))?;
-                    next = Some((w, bit));
-                    bits.push(bit);
-                    if let Some(scc) = i.write(Reg::Scc) {
+                    if bit == cur
+                        || (inst.name() == "s_andn2_b32"
+                            && pair(inst) != Some((Arg::Val(cur), Arg::Val(bit))))
+                    {
+                        return Err(bad);
+                    }
+                    update = Some((result(inst).ok_or((self.at(u), SHAPE))?, bit));
+                    if let Some(scc) = inst.write(Reg::Scc) {
                         more.push((scc, true));
-                        rem.insert(scc);
+                        trace.remaining.insert(scc);
                     }
                 }
-                ("s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32", _) => {
-                    let (Some(Arg::Val(b)), Some(scc)) = (other(i, cur), i.write(Reg::Scc)) else {
-                        return Err((self.at(u), USED));
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32" => {
+                    let (Some(Arg::Val(bit)), Some(scc)) = (other(inst, cur), inst.write(Reg::Scc))
+                    else {
+                        return Err(bad);
                     };
-                    bits.push(b);
-                    more.push((scc, name.contains("_lg_")));
-                    rem.insert(scc);
+                    compared.push(bit);
+                    more.push((scc, inst.name().contains("_lg_")));
+                    trace.remaining.insert(scc);
                 }
-                _ => return Err((self.at(u), USED)),
+                _ => return Err(bad),
             }
-            pattern.insert(u);
+            trace.steps.insert(u);
         }
-        if cur != r && !self.joins(cur).is_empty() {
+        let (Some(idx), Some((nx, bit))) = (index, update) else {
+            return Err((head, SHAPE));
+        };
+        if compared.iter().any(|&v| v != bit) || !self.lowest_bit(bit, idx, &lp) {
+            return Err((head, SHAPE));
+        }
+        let next = self.copies(nx, false, &mut trace, &mut more)?;
+        if next
+            .iter()
+            .flat_map(|&v| self.joins(v))
+            .any(|&j| j != (h, k))
+        {
             return Err((head, USED));
         }
-        let (Some(idx), Some((nx, bit))) = (idx, next) else {
-            return Err((head, SHAPE));
-        };
-        if bits.iter().any(|&b| b != bit) {
-            return Err((head, SHAPE));
-        }
-        // the bit: 1 shifted by the lowest set bit's number (a shift takes five bits of it)
-        let made = |v: Value| self.def.get(&v).map(|&u| (u, self.inst(u)));
-        let shifted = match made(bit) {
-            Some((u, i)) if i.name() == "s_lshl_b32" && lp[u.0] => match args(i)[..] {
-                [Arg::K(1), Arg::Val(sh)] => Some(sh),
-                _ => None,
-            },
-            _ => None,
-        };
-        let by_idx = shifted.is_some_and(|sh| {
-            sh == idx
-                || made(sh).is_some_and(|(_, i)| {
-                    i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31))
-                })
-        });
-        if !by_idx {
+        if header.preds.len() != phi.args.len()
+            || header.preds.iter().zip(&phi.args).any(|(&pred, v)| {
+                let allowed = if lp[pred] { &next } else { &init };
+                !allowed.contains(v)
+            })
+        {
             return Err((head, SHAPE));
         }
-        // the set less the bit: back into the join, or tested for empty
-        rem.insert(nx);
-        let mut nexts = vec![nx];
-        for u in self.readers(nx) {
-            let i = self.inst(u);
-            let name = i.name();
-            if matches!(
-                name,
-                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
-            ) && other(i, nx) == Some(Arg::K(0))
-                && let Some(scc) = i.write(Reg::Scc)
-            {
-                more.push((scc, name.contains("_lg_")));
-                rem.insert(scc);
-            } else if let Some(w) = copy(u) {
-                nexts.push(w);
-                rem.insert(w);
-                if matches!(i.writes[0].0, Reg::V(_)) {
-                    alike.push(w);
-                }
-            } else {
-                return Err((self.at(u), USED));
-            }
-            pattern.insert(u);
-        }
-        for &v in &nexts {
-            if v != nx
-                && let Some(&u) = self.readers(v).first()
-            {
-                return Err((self.at(u), USED));
-            }
-            if self.joins(v).iter().any(|&j| j != (h, k)) {
-                return Err((head, USED));
-            }
-        }
-        for (q, a) in p.blocks[h].preds.iter().zip(&phi.args) {
-            let ok = if lp[*q] {
-                nexts.contains(a)
-            } else {
-                init.contains(a)
-            };
-            if !ok {
-                return Err((head, SHAPE));
-            }
-        }
-        // the loop goes on while bits remain and is left when none does
-        let mut leaves: HashSet<usize> = HashSet::new();
-        for &(scc, set_while_more) in &more {
-            if !self.joins(scc).is_empty() {
-                return Err((head, USED));
-            }
-            if self.readers(scc).is_empty() {
+
+        let mut leaves = HashSet::new();
+        for test in more {
+            let Some((u, on, out)) = self.branch(test, head)? else {
                 continue;
-            }
-            let (u, set, clear) = self.branch(scc).ok_or((head, USED))?;
-            let (on, out) = if set_while_more {
-                (set, clear)
-            } else {
-                (clear, set)
             };
             if !lp[u.0] || !lp[on] || lp[out] {
                 return Err((self.at(u), SHAPE));
             }
+            trace.steps.insert(u);
             leaves.insert(u.0);
-            pattern.insert(u);
         }
         if leaves.is_empty() {
             return Err((head, SHAPE));
         }
-        // "no bit at all" skips the loop; what lies between that test and the loop runs only
-        // when there is one
+
+        // An optional empty-set bypass may skip a preheader region. Its
+        // only way out on a nonempty input must be the loop header.
         let mut pre = vec![false; n];
-        if let Some((scc, set_when_empty)) = zero {
-            if !self.joins(scc).is_empty() {
-                return Err((here, USED));
+        if let Some(&test) = entry.first()
+            && let Some((u, some, none)) = self.branch(test, here)?
+        {
+            if none == some || lp[u.0] {
+                return Err((self.at(u), SHAPE));
             }
-            if !self.readers(scc).is_empty() {
-                let (u, set, clear) = self.branch(scc).ok_or((here, USED))?;
-                let (none, some) = if set_when_empty {
-                    (set, clear)
-                } else {
-                    (clear, set)
-                };
-                if none == some || lp[u.0] {
+            trace.steps.insert(u);
+            if some != h {
+                if p.blocks[some].preds != [u.0] || !self.dominates(some, h) {
                     return Err((self.at(u), SHAPE));
                 }
-                if some != h {
-                    if p.blocks[some].preds[..] != [u.0] || !self.dominates(some, h) {
-                        return Err((self.at(u), SHAPE));
-                    }
-                    for b in 0..n {
-                        pre[b] = self.dominates(some, b) && !self.dominates(h, b);
-                    }
-                    for b in (0..n).filter(|&b| pre[b]) {
-                        let inside = match p.blocks[b].exit {
-                            Exit::End | Exit::Indirect => false,
-                            ref e => e.successors().iter().all(|&s| pre[s] || s == h),
-                        };
-                        if !inside {
-                            return Err((p.blocks[b].offset, SHAPE));
-                        }
+                for (b, belongs) in pre.iter_mut().enumerate() {
+                    *belongs = self.dominates(some, b) && !self.dominates(h, b);
+                }
+                for (b, block) in p.blocks.iter().enumerate() {
+                    if pre[b]
+                        && (matches!(block.exit, Exit::End | Exit::Indirect)
+                            || block.exit.successors().any(|s| !pre[s] && s != h))
+                    {
+                        return Err((block.offset, SHAPE));
                     }
                 }
-                pattern.insert(u);
             }
         }
-        // ---- the lane's test of its own bit ----
-        // (the atom of the compare, its block, its index)
-        let mut tests: Vec<(Atom, usize, usize)> = Vec::new();
-        for u in self.readers(bit) {
+        // Every written dword of an admitted comparison supplies a lane atom.
+        let mut tests = Vec::new();
+        for &u in self.readers(bit) {
             let i = self.inst(u);
             if i.name() != "v_and_b32"
                 || other(i, bit) != Some(Arg::Val(x))
@@ -633,7 +614,7 @@ impl Ctx<'_> {
                 continue;
             }
             let Some(y) = result(i) else { continue };
-            for c in self.readers(y) {
+            for &c in self.readers(y).iter().filter(|c| lp[c.0]) {
                 let ci = self.inst(c);
                 if matches!(
                     ci.name(),
@@ -646,142 +627,128 @@ impl Ctx<'_> {
                         | "v_cmp_lg_i32"
                         | "v_cmpx_lg_i32"
                 ) && other(ci, y) == Some(Arg::K(0))
-                    && lp[c.0]
                 {
-                    tests.extend(ci.writes.iter().map(|w| (Atom::Lane(w.1), c.0, c.1)));
+                    for &(_, value) in &ci.writes {
+                        let atom = Atom::Lane(value);
+                        let implies = guard_checker(&st.bools, GuardRule::Requires(atom));
+                        tests.push((c, atom, implies));
+                    }
                 }
             }
         }
         if tests.is_empty() {
             return Err((head, TEST));
         }
-        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::new(); tests.len()];
-        // what a lane only reaches with its own bit set, in the round of that test
-        let mut body_block = vec![false; n];
-        for b in (0..n).filter(|&b| lp[b]) {
-            body_block[b] = tests.iter().enumerate().any(|(j, &(a, tb, _))| {
-                b != tb && self.dominates(tb, b) && self.implied(st.reach[b], a, &mut memo[j])
-            });
-        }
-        let body_inst = |b: usize, i: usize, memo: &mut Vec<HashMap<Bool, bool>>| {
-            body_block[b]
-                || lp[b]
-                    && st.guards[b][i].is_some_and(|g| {
-                        tests.iter().enumerate().any(|(j, &(a, tb, ti))| {
-                            (b == tb && i > ti || b != tb && self.dominates(tb, b))
-                                && self.implied(g, a, &mut memo[j])
-                        })
-                    })
+        // Whole blocks may be guarded. Within a test block itself only
+        // instructions strictly after the comparison can use its result.
+        let mut guarded = |b, i: Option<usize>, condition| {
+            tests.iter_mut().any(|(site, _, implies)| {
+                let (tb, ti) = *site;
+                let after = if b == tb {
+                    i.is_some_and(|i| i > ti)
+                } else {
+                    self.dominates(tb, b)
+                };
+                after && implies(condition)
+            })
         };
-        // ---- a round outside the body leaves nothing behind ----
-        for b in (0..n).filter(|&b| lp[b] || pre[b]) {
-            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                if lp[b] && body_inst(b, i, &mut memo) {
+        let body: Vec<_> = (0..n)
+            .map(|b| lp[b] && guarded(b, None, st.reach[b]))
+            .collect();
+        for (b, block) in p.blocks.iter().enumerate() {
+            if body[b] || !(lp[b] || pre[b]) {
+                continue;
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if lp[b] && st.guards[b][i].is_some_and(|g| guarded(b, Some(i), g)) {
                     continue;
                 }
-                let u = (b, i);
+                let at = inst.machine.offset;
                 for &(reg, w) in &inst.writes {
-                    if rem.contains(&w)
-                        || is_mask(w)
+                    if trace.remaining.contains(&w)
+                        || st.masks.contains_key(&w)
+                        || st.highs.contains_key(&w)
                         || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
                     {
                         continue;
                     }
-                    for user in self.users.get(&w).into_iter().flatten() {
-                        let stays = match *user {
-                            User::Inst(b2, _) => lp[b2] || pre[b2],
-                            User::Phi(b2, k2) => {
-                                body_block[b2] || !self.live.contains(&p.blocks[b2].phis[k2].value)
-                            }
-                        };
-                        if !stays {
-                            return Err((self.at(u), LEAVES));
-                        }
+                    if self
+                        .readers(w)
+                        .iter()
+                        .any(|&(block, _)| !lp[block] && !pre[block])
+                        || self.joins(w).iter().any(|&(block, _)| !body[block])
+                    {
+                        return Err((at, LEAVES));
                     }
                 }
-                if pattern.contains(&u) {
+                if trace.steps.contains(&(b, i)) {
                     continue;
                 }
-                if effect(inst) {
-                    return Err((self.at(u), EFFECT));
+                if let Some(reason) = self.hazard(b, i) {
+                    return Err((at, reason));
                 }
-                let name = inst.name();
-                let cross = name.starts_with("ds_swizzle")
-                    || name.contains("permute")
-                    || name.starts_with("v_mbcnt")
-                    || name.contains("lane")
-                    || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || super::lower::reads_mask_as_data(st, inst)
-                    || self.sections[b]
-                        .iter()
-                        .any(|(&s, sec)| i >= s && i <= sec.end);
-                if cross {
-                    return Err((self.at(u), CROSS));
-                }
-                if used(p, st, b, i).iter().any(|v| rem.contains(v)) {
-                    return Err((self.at(u), USED));
+                if used(p, st, b, i).any(|v| trace.remaining.contains(&v)) {
+                    return Err((at, USED));
                 }
             }
-            // left only by "no bits left"; the body may leave it as it likes
-            if lp[b] && !body_block[b] {
-                let ok = match p.blocks[b].exit {
-                    Exit::End | Exit::Indirect => false,
-                    ref e => leaves.contains(&b) || e.successors().iter().all(|&s| lp[s]),
-                };
-                if !ok {
-                    return Err((p.blocks[b].offset, EXIT));
+            if lp[b]
+                && (matches!(block.exit, Exit::End | Exit::Indirect)
+                    || (!leaves.contains(&b) && block.exit.successors().any(|s| !lp[s])))
+            {
+                return Err((block.offset, EXIT));
+            }
+        }
+
+        // Test-dependent masks may flow through cycles of joins. Propagate
+        // once per affected atom, even if several incoming edges share it.
+        let mut dependents = HashMap::<Atom, Vec<Atom>>::new();
+        for (&id, inputs) in &st.phi_masks {
+            for &edge in inputs {
+                for atom in st.bools.support(edge) {
+                    dependents.entry(atom).or_default().push(Atom::Phi(id));
                 }
             }
         }
-        // ---- no mask that depends on the test outlives its round ----
-        let mut dep: HashSet<Atom> = tests.iter().map(|t| t.0).collect();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (&id, edges) in &st.phi_masks {
-                if !dep.contains(&Atom::Phi(id))
-                    && edges
-                        .iter()
-                        .any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
-                {
-                    dep.insert(Atom::Phi(id));
-                    changed = true;
-                }
+        let mut pending: Vec<_> = tests.iter().map(|t| t.1).collect();
+        let mut dep = HashSet::new();
+        while let Some(atom) = pending.pop() {
+            if dep.insert(atom)
+                && let Some(next) = dependents.get(&atom)
+            {
+                pending.extend_from_slice(next);
             }
         }
-        let mut seen: HashMap<Bool, bool> = HashMap::new();
-        let mut tainted = |b: Bool| -> bool {
-            *seen
-                .entry(b)
-                .or_insert_with(|| st.bools.support(b).iter().any(|a| dep.contains(a)))
-        };
-        for b in 0..n {
-            if lp[b] && tests.iter().any(|&(_, tb, _)| self.dominates(tb, b)) {
+        let mut independent = guard_checker(&st.bools, GuardRule::Independent(&dep));
+        for (b, block) in p.blocks.iter().enumerate() {
+            if lp[b] && tests.iter().any(|&((tb, _), _, _)| self.dominates(tb, b)) {
                 continue;
             }
-            let stale = st.guards[b].iter().flatten().any(|&g| tainted(g))
-                || matches!(st.exits[b], LaneExit::Branch { when, .. } if tainted(when));
-            if stale {
-                return Err((p.blocks[b].offset, STALE));
+            let branch = match st.exits[b] {
+                LaneExit::Branch { when, .. } => Some(when),
+                _ => None,
+            };
+            if !st.guards[b]
+                .iter()
+                .flatten()
+                .copied()
+                .chain(branch)
+                .all(&mut independent)
+            {
+                return Err((block.offset, STALE));
             }
         }
         for (&v, &m) in &st.masks {
-            if !tainted(m) {
-                continue;
-            }
-            for user in self.users.get(&v).into_iter().flatten() {
-                let outside = match *user {
-                    User::Inst(b2, _) => !lp[b2],
-                    User::Phi(b2, k2) => {
-                        !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value)
-                    }
-                };
-                if outside {
-                    return Err((head, STALE));
-                }
+            if !independent(m)
+                && self
+                    .readers(v)
+                    .iter()
+                    .chain(self.joins(v))
+                    .any(|&(b, _)| !lp[b])
+            {
+                return Err((head, STALE));
             }
         }
-        Ok(alike)
+        Ok(trace.alike)
     }
 }
 
@@ -789,8 +756,10 @@ impl Ctx<'_> {
 pub(super) fn find(prog: &Program, structured: &Structured) -> OwnBits {
     let mut found = OwnBits::default();
     let mut analysis: Option<Ctx> = None;
-    for blk in 0..prog.blocks.len() {
-        let block_sections = wave::sections(prog, blk);
+    let sections: Vec<_> = (0..prog.blocks.len())
+        .map(|b| wave::sections(prog, b))
+        .collect();
+    for (blk, block_sections) in sections.iter().enumerate() {
         let mut section_starts: Vec<usize> = block_sections.keys().copied().collect();
         section_starts.sort_unstable();
         for start_idx in section_starts {
@@ -802,12 +771,12 @@ pub(super) fn find(prog: &Program, structured: &Structured) -> OwnBits {
                 let Shape::Active(Op::Or, src_val, mask_val, 0) = shape else {
                     continue;
                 };
-                let ctx = analysis.get_or_insert_with(|| Ctx::new(prog, structured));
-                let is_internal_user = |u: &User| matches!(*u, User::Inst(ub, ui) if ub == blk && ui > start_idx && ui < section.end);
-                if ctx
-                    .users
-                    .get(&total_val)
-                    .is_none_or(|list| list.iter().all(is_internal_user))
+                let ctx = analysis.get_or_insert_with(|| Ctx::new(prog, structured, &sections));
+                if ctx.joins(total_val).is_empty()
+                    && ctx
+                        .readers(total_val)
+                        .iter()
+                        .all(|&(b, i)| b == blk && start_idx < i && i < section.end)
                 {
                     continue;
                 }
@@ -819,4 +788,153 @@ pub(super) fn find(prog: &Program, structured: &Structured) -> OwnBits {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Mask v0 with saved EXEC, reduce by XOR-distance partners, exchange rows,
+    // and on Wave64 join the two 32-lane totals. Only s4 leaves the section.
+    fn loop_program(wide: bool, clear: u32, vector: bool) -> (Program, Structured) {
+        let mut words: Vec<u32> = vec![
+            if wide { 0xbeea_25c1 } else { 0xbeea_3dc1 },
+            0x0202_0080, // v_cndmask_b32 v1, 0, v0, vcc
+        ];
+        for stride in [1, 2, 4, 8] {
+            words.extend([0x3802_02fa, 0xff01_6001 | (stride << 8)]);
+        }
+        words.extend([
+            0xd778_0802, // fetch-inactive at full EXEC
+            0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+            0x3802_0302, // v_or_b32 v1, v2, v1
+        ]);
+        if wide {
+            words.extend([
+                0xd760_0002,
+                0x0001_0101, // s2 = v1[0]
+                0xd760_0003,
+                0x0001_4101, // s3 = v1[32]
+                0x7e04_0202,
+                0x3802_0403, // v1 = s2 | s3
+            ]);
+        }
+        words.extend([
+            0xd760_0004,
+            0x0001_0101, // s4 = v1[0]
+            if wide { 0xbefe_046a } else { 0xbefe_036a },
+        ]);
+        if vector {
+            words.extend([
+                0xbf06_8004,
+                0xbf85_0009, // skip the loop when s4 is empty
+                0x7e08_0204, // v4 = s4
+                0x7e08_0504, // loop: s4 = readfirstlane(v4)
+            ]);
+        }
+        words.extend([
+            0xbe85_1304, // s5 = ff1(s4)
+            0x8f06_0581, // s6 = 1 << s5
+            0x3606_0006, // v3 = s6 & v0
+            0x7d8a_0680, // vcc = 0 != v3
+            clear,       // s4 = s4 ^ s6 or s4 & !s6
+        ]);
+        if vector {
+            words.extend([0x7e08_0204, 0xbf85_fff8]); // carry v4 around the loop
+        } else {
+            words.push(0xbf85_fffa);
+        }
+        words.push(0xbf81_0000);
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&bytes, wide, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        (p, st)
+    }
+
+    #[test]
+    fn proof_checks_guard_order_and_mask_lifetime() {
+        let (mut p, mut st) = loop_program(false, 0x8904_0604, false);
+        let cmp = p.blocks[1].insts[3].write(Reg::S(crate::ir::VCC)).unwrap();
+        let test = st.masks[&cmp];
+        let LaneExit::Branch { when, .. } = st.exits[1] else {
+            unreachable!()
+        };
+        let both = st.bools.and(when, test);
+        let either = st.bools.or(when, test);
+        let check = |p: &Program, st: &Structured| {
+            let sections: Vec<_> = (0..p.blocks.len()).map(|b| wave::sections(p, b)).collect();
+            let total = p.blocks[0]
+                .insts
+                .iter()
+                .find_map(|i| i.write(Reg::S(4)))
+                .unwrap();
+            let Shape::Active(Op::Or, x, mask, 0) = sections[0][&0].shapes[&total] else {
+                unreachable!()
+            };
+            Ctx::new(p, st, &sections).site(0, total, x, mask)
+        };
+
+        // A swizzle may only run under a condition implying the earlier lane test.
+        let words = [0xd8d4_0000u32, 0x0700_0000, 0xbf81_0000];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut extra = crate::ir::build(&bytes, false, 8).unwrap();
+        let mut swizzle = extra.blocks[0].insts.remove(0);
+        assert_eq!(swizzle.name(), "ds_swizzle_b32");
+        swizzle.writes.clear();
+        swizzle.reads.clear();
+        p.blocks[1].insts.insert(4, swizzle);
+        st.guards[1].insert(4, Some(either));
+        assert_eq!(check(&p, &st), Err((0, CROSS)));
+        st.guards[1][4] = Some(both);
+        assert!(check(&p, &st).is_ok());
+        p.blocks[1].insts.swap(3, 4);
+        st.guards[1].swap(3, 4);
+        assert_eq!(check(&p, &st), Err((0, CROSS)));
+        p.blocks[1].insts.swap(3, 4);
+        st.guards[1].swap(3, 4);
+
+        // A stale branch is diagnosed at the branch before escaping mask data at the header.
+        p.blocks[2].insts[0]
+            .reads
+            .push((Reg::S(crate::ir::VCC), cmp));
+        assert_eq!(check(&p, &st), Err((p.blocks[1].offset, STALE)));
+        st.exits[2] = LaneExit::Branch {
+            when: either,
+            taken: 0,
+            not_taken: 1,
+        };
+        assert_eq!(check(&p, &st), Err((p.blocks[2].offset, STALE)));
+    }
+
+    #[test]
+    fn only_the_own_bit_loop_can_skip_exchange() {
+        for wide in [false, true] {
+            for clear in [0x8904_0604, 0x8a04_0604] {
+                let (p, st) = loop_program(wide, clear, true);
+                let proven = find(&p, &st);
+                assert_eq!(proven.totals.len(), 1);
+                assert_eq!(proven.alike.len(), 3); // entry copy, phi and latch copy
+
+                let (mut p, mut st) = loop_program(wide, clear, false);
+                let total = p.blocks[0]
+                    .insts
+                    .iter()
+                    .find_map(|i| i.write(Reg::S(4)))
+                    .unwrap();
+                assert_eq!(find(&p, &st).totals, HashSet::from([total]));
+                st.guards[1][2] = Some(Bool::TRUE);
+                assert!(find(&p, &st).totals.is_empty());
+                st.guards[1][2] = None;
+                let cmp = p.blocks[1].insts[3].write(Reg::S(crate::ir::VCC)).unwrap();
+                st.guards[2][0] = Some(st.masks[&cmp]);
+                assert!(find(&p, &st).totals.is_empty(), "a stale guard escaped");
+                st.guards[2][0] = None;
+                // Invert the continuation condition.
+                p.blocks[1].insts.last_mut().unwrap().machine.opcode = 4;
+                assert!(find(&p, &st).totals.is_empty());
+            }
+            let (p, st) = loop_program(wide, 0x8a04_0406, false); // reversed ANDN2
+            assert!(find(&p, &st).totals.is_empty());
+        }
+    }
 }

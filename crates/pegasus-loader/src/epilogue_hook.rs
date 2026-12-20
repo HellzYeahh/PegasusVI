@@ -6,14 +6,15 @@
 //! with unmodified arguments and stack frame, then invokes a Rust callback with
 //! `(orig_rcx, user_cookie)` before returning the callee's `rax` and `xmm0`.
 
-use std::cell::RefCell;
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::FlushInstructionCache,
+    Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    },
+    Threading::GetCurrentProcess,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::patcher::{DetourError, call_site};
 
@@ -176,8 +177,9 @@ pub unsafe fn call_after(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod epilogue_hook_tests {
+    use super::call_after;
+    use super::{FlushInstructionCache, GetCurrentProcess, PAGE_EXECUTE_READ, VirtualProtect};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEEN_RCX: AtomicUsize = AtomicUsize::new(0);

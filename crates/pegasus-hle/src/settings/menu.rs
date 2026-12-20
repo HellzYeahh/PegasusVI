@@ -48,7 +48,8 @@ const TAB_CONTROLS: usize = 4;
 const TABS_COUNT: usize = 5;
 
 const LOOK_SENS_CHOICES: [f32; 12] = [
-    0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
+    0.20, 0.35, 0.50, 0.75, 1.00, 1.25, // low-to-standard
+    1.50, 2.00, 2.50, 3.00, 4.00, 5.00, // high-speed
 ];
 const ADS_SENS_CHOICES: [f32; 10] = [0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 1.00, 1.25, 1.50, 2.00];
 
@@ -57,13 +58,13 @@ const VK_DELETE: u8 = 0x2E;
 const VK_F1: u8 = 0x70;
 
 /// Lock-free open flag checked on Win32 window messages.
-static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static MENU_VISIBLE_FLAG: AtomicBool = AtomicBool::new(false);
 /// Lock-free hover hint for switching between `IDC_ARROW` and `IDC_HAND`.
 static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` while the `F1` Settings Menu is open.
 pub fn is_open() -> bool {
-    MENU_OPEN.load(Ordering::Acquire)
+    MENU_VISIBLE_FLAG.load(Ordering::Acquire)
 }
 
 /// Returns `true` when the mouse cursor is hovering a clickable menu element.
@@ -73,20 +74,20 @@ pub fn cursor_is_hand() -> bool {
 
 pub(super) fn clear_overlay_flags() {
     CURSOR_HAND.store(false, Ordering::Relaxed);
-    MENU_OPEN.store(false, Ordering::Release);
+    MENU_VISIBLE_FLAG.store(false, Ordering::Release);
     mouse::set_capturing_rebind(false, false);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlRow {
+enum ControlsEntry {
     InputMode,
     MouseCamera,
     Profile,
     LookSensitivity,
     AdsSensitivity,
     ButtonPrompts,
-    KeyboardDriving,
-    VehicleAutoCenter,
+    KeyboardDrive,
+    VehAutoCenter,
     LmbMelee,
     InvertY,
     WheelInvert,
@@ -94,38 +95,38 @@ enum ControlRow {
     Bind(usize),
 }
 
-const CONTROL_SETTING_ROWS: [ControlRow; 12] = [
-    ControlRow::InputMode,
-    ControlRow::MouseCamera,
-    ControlRow::Profile,
-    ControlRow::LookSensitivity,
-    ControlRow::AdsSensitivity,
-    ControlRow::ButtonPrompts,
-    ControlRow::KeyboardDriving,
-    ControlRow::VehicleAutoCenter,
-    ControlRow::LmbMelee,
-    ControlRow::InvertY,
-    ControlRow::WheelInvert,
-    ControlRow::MapMouse,
+const CONTROL_SETTING_ROWS: [ControlsEntry; 12] = [
+    ControlsEntry::InputMode,
+    ControlsEntry::MouseCamera,
+    ControlsEntry::Profile,
+    ControlsEntry::LookSensitivity,
+    ControlsEntry::AdsSensitivity,
+    ControlsEntry::ButtonPrompts,
+    ControlsEntry::KeyboardDrive,
+    ControlsEntry::VehAutoCenter,
+    ControlsEntry::LmbMelee,
+    ControlsEntry::InvertY,
+    ControlsEntry::WheelInvert,
+    ControlsEntry::MapMouse,
 ];
 
 fn controls_row_count() -> usize {
     CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len()
 }
 
-fn control_row_at(idx: usize) -> Option<ControlRow> {
+fn control_row_at(idx: usize) -> Option<ControlsEntry> {
     if idx < CONTROL_SETTING_ROWS.len() {
         Some(CONTROL_SETTING_ROWS[idx])
     } else {
         let bind_idx = idx - CONTROL_SETTING_ROWS.len();
-        (bind_idx < mouse::CONTROLS.len()).then_some(ControlRow::Bind(bind_idx))
+        (bind_idx < mouse::CONTROLS.len()).then_some(ControlsEntry::Bind(bind_idx))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropdownTarget {
     Setting(usize),
-    Control(ControlRow),
+    Control(ControlsEntry),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,9 +142,9 @@ struct OpenDropdown {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RebindState {
-    control_idx: usize,
+    action_idx: usize,
     /// Wait for the triggering button/key press to release before capturing input.
-    wait_release: bool,
+    await_release: bool,
     /// Whether capture was initiated by a mouse click (release comes from `on_mouse_up`).
     started_by_mouse: bool,
 }
@@ -292,8 +293,8 @@ pub(super) struct MenuState {
     profile_edited: bool,
     dragging_scrollbar: bool,
     dropdown: Option<OpenDropdown>,
-    rebind: Option<RebindState>,
-    rebind_swallow: bool,
+    rebind_capture: Option<RebindState>,
+    swallow_rebind_release: bool,
     held: u32,
     prev_pad_mask: u32,
     prev_vks: Vec<u8>,
@@ -475,71 +476,75 @@ fn dropdown_items(
     items
 }
 
-fn control_dropdown_items(row: ControlRow) -> Vec<String> {
+fn control_dropdown_items(row: ControlsEntry) -> Vec<String> {
     let t = pegasus_core::i18n::text;
     match row {
-        ControlRow::InputMode => vec![
+        ControlsEntry::InputMode => vec![
             t("menu.choice.auto").to_owned(),
             t("controls.choice.kbm").to_owned(),
             t("controls.choice.gamepad").to_owned(),
         ],
-        ControlRow::MouseCamera => vec![
+        ControlsEntry::MouseCamera => vec![
             t("controls.choice.direct_1_1").to_owned(),
             t("controls.choice.stick").to_owned(),
         ],
-        ControlRow::Profile => Profile::ALL
+        ControlsEntry::Profile => Profile::ALL
             .iter()
             .map(|p| t(p.i18n_key()).to_owned())
             .collect(),
-        ControlRow::LookSensitivity => LOOK_SENS_CHOICES
+        ControlsEntry::LookSensitivity => LOOK_SENS_CHOICES
             .iter()
             .map(|v| format!("{v:.2}"))
             .collect(),
-        ControlRow::AdsSensitivity => ADS_SENS_CHOICES.iter().map(|v| format!("{v:.2}")).collect(),
-        ControlRow::ButtonPrompts => vec![
+        ControlsEntry::AdsSensitivity => {
+            ADS_SENS_CHOICES.iter().map(|v| format!("{v:.2}")).collect()
+        }
+        ControlsEntry::ButtonPrompts => vec![
             t("menu.choice.auto").to_owned(),
             t("controls.choice.pc").to_owned(),
             t("controls.choice.xbox").to_owned(),
             t("controls.choice.playstation").to_owned(),
         ],
-        ControlRow::VehicleAutoCenter => vec![
+        ControlsEntry::VehAutoCenter => vec![
             t("menu.choice.on").to_owned(),
             t("controls.choice.auto_1_5s").to_owned(),
             t("menu.choice.off").to_owned(),
         ],
-        ControlRow::KeyboardDriving
-        | ControlRow::LmbMelee
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert
-        | ControlRow::MapMouse
-        | ControlRow::Bind(_) => Vec::new(),
+        ControlsEntry::KeyboardDrive
+        | ControlsEntry::LmbMelee
+        | ControlsEntry::InvertY
+        | ControlsEntry::WheelInvert
+        | ControlsEntry::MapMouse
+        | ControlsEntry::Bind(_) => Vec::new(),
     }
 }
 
-fn control_selected_index(row: ControlRow) -> usize {
+fn control_selected_index(row: ControlsEntry) -> usize {
     match row {
-        ControlRow::InputMode => match mouse::controls_mode() {
+        ControlsEntry::InputMode => match mouse::controls_mode() {
             ControlsMode::Auto => 0,
             ControlsMode::Mnk => 1,
             ControlsMode::Pad => 2,
         },
-        ControlRow::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
-        ControlRow::Profile => match mouse::profile() {
+        ControlsEntry::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
+        ControlsEntry::Profile => match mouse::profile() {
             Profile::Modern => 0,
             Profile::Classic => 1,
             Profile::Custom => 2,
         },
-        ControlRow::LookSensitivity => {
+        ControlsEntry::LookSensitivity => {
             closest_f32_idx(mouse::look_sensitivity(), &LOOK_SENS_CHOICES)
         }
-        ControlRow::AdsSensitivity => closest_f32_idx(mouse::ads_sensitivity(), &ADS_SENS_CHOICES),
-        ControlRow::ButtonPrompts => match mouse::prompt_preference() {
+        ControlsEntry::AdsSensitivity => {
+            closest_f32_idx(mouse::ads_sensitivity(), &ADS_SENS_CHOICES)
+        }
+        ControlsEntry::ButtonPrompts => match mouse::prompt_preference() {
             PromptPreference::Auto => 0,
             PromptPreference::Pc => 1,
             PromptPreference::Xbox => 2,
             PromptPreference::PlayStation => 3,
         },
-        ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
+        ControlsEntry::VehAutoCenter => match mouse::vehicle_auto_center_mode() {
             AutoCenterMode::On => 0,
             AutoCenterMode::Auto => 1,
             AutoCenterMode::Off => 2,
@@ -548,82 +553,82 @@ fn control_selected_index(row: ControlRow) -> usize {
     }
 }
 
-fn control_display_value(row: ControlRow) -> String {
+fn control_display_value(row: ControlsEntry) -> String {
     let t = pegasus_core::i18n::text;
     match row {
-        ControlRow::InputMode => match mouse::controls_mode() {
+        ControlsEntry::InputMode => match mouse::controls_mode() {
             ControlsMode::Auto => t("menu.choice.auto").to_owned(),
             ControlsMode::Mnk => t("controls.choice.kbm").to_owned(),
             ControlsMode::Pad => t("controls.choice.gamepad").to_owned(),
         },
-        ControlRow::MouseCamera => {
+        ControlsEntry::MouseCamera => {
             if mouse::mouse_camera_direct() {
                 t("controls.choice.direct_1_1").to_owned()
             } else {
                 t("controls.choice.stick").to_owned()
             }
         }
-        ControlRow::Profile => t(mouse::profile().i18n_key()).to_owned(),
-        ControlRow::LookSensitivity => format!("{:.2}", mouse::look_sensitivity()),
-        ControlRow::AdsSensitivity => format!("{:.2}", mouse::ads_sensitivity()),
-        ControlRow::ButtonPrompts => match mouse::prompt_preference() {
+        ControlsEntry::Profile => t(mouse::profile().i18n_key()).to_owned(),
+        ControlsEntry::LookSensitivity => format!("{:.2}", mouse::look_sensitivity()),
+        ControlsEntry::AdsSensitivity => format!("{:.2}", mouse::ads_sensitivity()),
+        ControlsEntry::ButtonPrompts => match mouse::prompt_preference() {
             PromptPreference::Auto => t("menu.choice.auto").to_owned(),
             PromptPreference::Pc => t("controls.choice.pc").to_owned(),
             PromptPreference::Xbox => t("controls.choice.xbox").to_owned(),
             PromptPreference::PlayStation => t("controls.choice.playstation").to_owned(),
         },
-        ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
+        ControlsEntry::VehAutoCenter => match mouse::vehicle_auto_center_mode() {
             AutoCenterMode::On => t("menu.choice.on").to_owned(),
             AutoCenterMode::Auto => t("controls.choice.auto_1_5s").to_owned(),
             AutoCenterMode::Off => t("menu.choice.off").to_owned(),
         },
-        ControlRow::KeyboardDriving
-        | ControlRow::LmbMelee
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert
-        | ControlRow::MapMouse
-        | ControlRow::Bind(_) => String::new(),
+        ControlsEntry::KeyboardDrive
+        | ControlsEntry::LmbMelee
+        | ControlsEntry::InvertY
+        | ControlsEntry::WheelInvert
+        | ControlsEntry::MapMouse
+        | ControlsEntry::Bind(_) => String::new(),
     }
 }
 
-fn control_is_toggle(row: ControlRow) -> bool {
+fn control_is_toggle(row: ControlsEntry) -> bool {
     matches!(
         row,
-        ControlRow::KeyboardDriving
-            | ControlRow::LmbMelee
-            | ControlRow::InvertY
-            | ControlRow::WheelInvert
-            | ControlRow::MapMouse
+        ControlsEntry::KeyboardDrive
+            | ControlsEntry::LmbMelee
+            | ControlsEntry::InvertY
+            | ControlsEntry::WheelInvert
+            | ControlsEntry::MapMouse
     )
 }
 
-fn control_toggle_on(row: ControlRow) -> bool {
+fn control_toggle_on(row: ControlsEntry) -> bool {
     match row {
-        ControlRow::KeyboardDriving => mouse::keyboard_driving_wanted(),
-        ControlRow::LmbMelee => mouse::lmb_melee(),
-        ControlRow::InvertY => mouse::look_invert_y(),
-        ControlRow::WheelInvert => mouse::wheel_invert(),
-        ControlRow::MapMouse => mouse::map_mouse_enabled(),
+        ControlsEntry::KeyboardDrive => mouse::keyboard_driving_wanted(),
+        ControlsEntry::LmbMelee => mouse::lmb_melee(),
+        ControlsEntry::InvertY => mouse::look_invert_y(),
+        ControlsEntry::WheelInvert => mouse::wheel_invert(),
+        ControlsEntry::MapMouse => mouse::map_mouse_enabled(),
         _ => false,
     }
 }
 
-fn control_label(row: ControlRow) -> String {
+fn control_label(row: ControlsEntry) -> String {
     let t = pegasus_core::i18n::text;
     match row {
-        ControlRow::InputMode => t("controls.input_mode.label").to_owned(),
-        ControlRow::MouseCamera => t("controls.mouse_camera.label").to_owned(),
-        ControlRow::Profile => t("controls.profile.label").to_owned(),
-        ControlRow::LookSensitivity => t("controls.look_sensitivity.label").to_owned(),
-        ControlRow::AdsSensitivity => t("controls.ads_sensitivity.label").to_owned(),
-        ControlRow::ButtonPrompts => t("controls.button_prompts.label").to_owned(),
-        ControlRow::KeyboardDriving => t("controls.keyboard_driving.label").to_owned(),
-        ControlRow::VehicleAutoCenter => t("controls.vehicle_auto_center.label").to_owned(),
-        ControlRow::LmbMelee => t("controls.lmb_melee.label").to_owned(),
-        ControlRow::InvertY => t("controls.invert_y.label").to_owned(),
-        ControlRow::WheelInvert => t("controls.wheel_invert.label").to_owned(),
-        ControlRow::MapMouse => t("controls.map_mouse.label").to_owned(),
-        ControlRow::Bind(idx) => {
+        ControlsEntry::InputMode => t("controls.input_mode.label").to_owned(),
+        ControlsEntry::MouseCamera => t("controls.mouse_camera.label").to_owned(),
+        ControlsEntry::Profile => t("controls.profile.label").to_owned(),
+        ControlsEntry::LookSensitivity => t("controls.look_sensitivity.label").to_owned(),
+        ControlsEntry::AdsSensitivity => t("controls.ads_sensitivity.label").to_owned(),
+        ControlsEntry::ButtonPrompts => t("controls.button_prompts.label").to_owned(),
+        ControlsEntry::KeyboardDrive => t("controls.keyboard_driving.label").to_owned(),
+        ControlsEntry::VehAutoCenter => t("controls.vehicle_auto_center.label").to_owned(),
+        ControlsEntry::LmbMelee => t("controls.lmb_melee.label").to_owned(),
+        ControlsEntry::InvertY => t("controls.invert_y.label").to_owned(),
+        ControlsEntry::WheelInvert => t("controls.wheel_invert.label").to_owned(),
+        ControlsEntry::MapMouse => t("controls.map_mouse.label").to_owned(),
+        ControlsEntry::Bind(idx) => {
             let meta = &mouse::CONTROLS[idx];
             let key = format!("controls.bind.{}.label", meta.key);
             pegasus_core::i18n::lookup(&key)
@@ -633,22 +638,22 @@ fn control_label(row: ControlRow) -> String {
     }
 }
 
-fn control_about(row: ControlRow) -> String {
+fn control_about(row: ControlsEntry) -> String {
     let t = pegasus_core::i18n::text;
     match row {
-        ControlRow::InputMode => t("controls.input_mode.about").to_owned(),
-        ControlRow::MouseCamera => t("controls.mouse_camera.about").to_owned(),
-        ControlRow::Profile => t("controls.profile.about").to_owned(),
-        ControlRow::LookSensitivity => t("controls.look_sensitivity.about").to_owned(),
-        ControlRow::AdsSensitivity => t("controls.ads_sensitivity.about").to_owned(),
-        ControlRow::ButtonPrompts => t("controls.button_prompts.about").to_owned(),
-        ControlRow::KeyboardDriving => t("controls.keyboard_driving.about").to_owned(),
-        ControlRow::VehicleAutoCenter => t("controls.vehicle_auto_center.about").to_owned(),
-        ControlRow::LmbMelee => t("controls.lmb_melee.about").to_owned(),
-        ControlRow::InvertY => t("controls.invert_y.about").to_owned(),
-        ControlRow::WheelInvert => t("controls.wheel_invert.about").to_owned(),
-        ControlRow::MapMouse => t("controls.map_mouse.about").to_owned(),
-        ControlRow::Bind(idx) => {
+        ControlsEntry::InputMode => t("controls.input_mode.about").to_owned(),
+        ControlsEntry::MouseCamera => t("controls.mouse_camera.about").to_owned(),
+        ControlsEntry::Profile => t("controls.profile.about").to_owned(),
+        ControlsEntry::LookSensitivity => t("controls.look_sensitivity.about").to_owned(),
+        ControlsEntry::AdsSensitivity => t("controls.ads_sensitivity.about").to_owned(),
+        ControlsEntry::ButtonPrompts => t("controls.button_prompts.about").to_owned(),
+        ControlsEntry::KeyboardDrive => t("controls.keyboard_driving.about").to_owned(),
+        ControlsEntry::VehAutoCenter => t("controls.vehicle_auto_center.about").to_owned(),
+        ControlsEntry::LmbMelee => t("controls.lmb_melee.about").to_owned(),
+        ControlsEntry::InvertY => t("controls.invert_y.about").to_owned(),
+        ControlsEntry::WheelInvert => t("controls.wheel_invert.about").to_owned(),
+        ControlsEntry::MapMouse => t("controls.map_mouse.about").to_owned(),
+        ControlsEntry::Bind(idx) => {
             let meta = &mouse::CONTROLS[idx];
             let key = format!("controls.bind.{}.about", meta.key);
             pegasus_core::i18n::lookup(&key)
@@ -658,10 +663,10 @@ fn control_about(row: ControlRow) -> String {
     }
 }
 
-fn control_status(row: ControlRow) -> Option<String> {
+fn control_status(row: ControlsEntry) -> Option<String> {
     let t = pegasus_core::i18n::text;
     match row {
-        ControlRow::MouseCamera => {
+        ControlsEntry::MouseCamera => {
             if !mouse::mouse_camera_direct() {
                 Some(t("controls.status.stick_active").to_owned())
             } else if crate::mousehook::hook_installed() {
@@ -670,10 +675,10 @@ fn control_status(row: ControlRow) -> Option<String> {
                 Some(t("controls.status.direct_fallback").to_owned())
             }
         }
-        ControlRow::MapMouse => {
+        ControlsEntry::MapMouse => {
             crate::mapmouse::hook_installed().then(|| t("controls.status.map_active").to_owned())
         }
-        ControlRow::ButtonPrompts => {
+        ControlsEntry::ButtonPrompts => {
             #[cfg(windows)]
             let active = match pegasus_game::prompts::hook::active_style() {
                 Some(pegasus_game::prompts::Style::KeyCaps) => t("controls.choice.pc"),
@@ -691,12 +696,12 @@ fn control_status(row: ControlRow) -> Option<String> {
                 &[&active],
             ))
         }
-        ControlRow::VehicleAutoCenter => Some(t("controls.status.vehicle_f8").to_owned()),
+        ControlsEntry::VehAutoCenter => Some(t("controls.status.vehicle_f8").to_owned()),
         _ => None,
     }
 }
 
-/// Whether `ControlRow::ButtonPrompts` swaps live without requiring a restart.
+/// Whether `ControlsEntry::ButtonPrompts` swaps live without requiring a restart.
 ///
 /// Live whenever the Scaleform GFx 4 prompt hot-swap hooks are active; falls back
 /// gracefully to `[RESTART]` if an unknown title build refused the live hooks.
@@ -712,9 +717,9 @@ fn button_prompts_are_live(s: &SettingsRuntime) -> bool {
     }
 }
 
-fn apply_control_choice(s: &mut SettingsRuntime, row: ControlRow, idx: usize) {
-    let res = match row {
-        ControlRow::InputMode => {
+fn apply_control_choice(s: &mut SettingsRuntime, row: ControlsEntry, idx: usize) {
+    let outcome = match row {
+        ControlsEntry::InputMode => {
             let mode = ControlsMode::ALL
                 .get(idx)
                 .copied()
@@ -729,20 +734,20 @@ fn apply_control_choice(s: &mut SettingsRuntime, row: ControlRow, idx: usize) {
             }
             res
         }
-        ControlRow::MouseCamera => mouse::set_mouse_camera_direct(idx == 0),
-        ControlRow::Profile => {
+        ControlsEntry::MouseCamera => mouse::set_mouse_camera_direct(idx == 0),
+        ControlsEntry::Profile => {
             let prof = Profile::ALL.get(idx).copied().unwrap_or(Profile::Modern);
             mouse::set_profile(prof)
         }
-        ControlRow::LookSensitivity => {
+        ControlsEntry::LookSensitivity => {
             let sens = LOOK_SENS_CHOICES.get(idx).copied().unwrap_or(1.0);
             mouse::set_sensitivity(sens)
         }
-        ControlRow::AdsSensitivity => {
+        ControlsEntry::AdsSensitivity => {
             let sens = ADS_SENS_CHOICES.get(idx).copied().unwrap_or(1.0);
             mouse::set_ads_sensitivity(sens)
         }
-        ControlRow::ButtonPrompts => {
+        ControlsEntry::ButtonPrompts => {
             let prev = mouse::prompt_preference();
             let pref = PromptPreference::ALL
                 .get(idx)
@@ -756,40 +761,40 @@ fn apply_control_choice(s: &mut SettingsRuntime, row: ControlRow, idx: usize) {
             }
             res
         }
-        ControlRow::VehicleAutoCenter => {
+        ControlsEntry::VehAutoCenter => {
             let mode = AutoCenterMode::ALL
                 .get(idx)
                 .copied()
-                .unwrap_or(AutoCenterMode::On);
+                .unwrap_or_else(|| AutoCenterMode::On);
             mouse::set_vehicle_auto_center_mode(mode)
         }
         _ => return,
     };
-    if let Err(err) = res {
+    if let Err(err) = outcome {
         s.menu.status_note = Some(err);
     }
 }
 
-fn toggle_control(s: &mut SettingsRuntime, row: ControlRow) {
+fn toggle_control(s: &mut SettingsRuntime, row: ControlsEntry) {
     let next = !control_toggle_on(row);
-    let res = match row {
-        ControlRow::KeyboardDriving => mouse::set_keyboard_driving(next),
-        ControlRow::LmbMelee => mouse::set_lmb_melee(next),
-        ControlRow::InvertY => mouse::set_invert_y(next),
-        ControlRow::WheelInvert => mouse::set_wheel_invert(next),
-        ControlRow::MapMouse => mouse::set_map_mouse(next),
+    let outcome = match row {
+        ControlsEntry::KeyboardDrive => mouse::set_keyboard_driving(next),
+        ControlsEntry::LmbMelee => mouse::set_lmb_melee(next),
+        ControlsEntry::InvertY => mouse::set_invert_y(next),
+        ControlsEntry::WheelInvert => mouse::set_wheel_invert(next),
+        ControlsEntry::MapMouse => mouse::set_map_mouse(next),
         _ => return,
     };
-    if let Err(err) = res {
+    if let Err(err) = outcome {
         s.menu.status_note = Some(err);
     }
 }
 
-fn start_rebind(s: &mut SettingsRuntime, control_idx: usize, started_by_mouse: bool) {
+fn start_rebind(s: &mut SettingsRuntime, action_idx: usize, started_by_mouse: bool) {
     s.menu.dropdown = None;
-    s.menu.rebind = Some(RebindState {
-        control_idx,
-        wait_release: true,
+    s.menu.rebind_capture = Some(RebindState {
+        action_idx,
+        await_release: true,
         started_by_mouse,
     });
     mouse::set_capturing_rebind(true, false);
@@ -797,20 +802,21 @@ fn start_rebind(s: &mut SettingsRuntime, control_idx: usize, started_by_mouse: b
 }
 
 fn cancel_rebind(s: &mut SettingsRuntime, show_note: bool) {
-    s.menu.rebind = None;
+    s.menu.rebind_capture = None;
     mouse::set_capturing_rebind(false, false);
     if show_note {
         s.menu.status_note = Some(pegasus_core::i18n::text("controls.note.cancelled").to_owned());
     }
 }
 
-fn commit_rebind_vk(s: &mut SettingsRuntime, control_idx: usize, vk: u8) {
-    let meta = &mouse::CONTROLS[control_idx];
-    let label = control_label(ControlRow::Bind(control_idx));
-    s.menu.rebind = None;
-    s.menu.rebind_swallow = true;
+fn commit_rebind_vk(s: &mut SettingsRuntime, action_idx: usize, vk: u8) {
+    let meta = &mouse::CONTROLS[action_idx];
+    let label = control_label(ControlsEntry::Bind(action_idx));
+    s.menu.rebind_capture = None;
+    s.menu.swallow_rebind_release = true;
     mouse::set_capturing_rebind(false, false);
-    match mouse::rebind_control(meta.key, vk) {
+    let rebind_res = mouse::rebind_control(meta.key, vk);
+    match rebind_res {
         Ok((bound_name, _)) => {
             s.menu.status_note = Some(pegasus_core::i18n::format(
                 "controls.note.bound",
@@ -821,13 +827,14 @@ fn commit_rebind_vk(s: &mut SettingsRuntime, control_idx: usize, vk: u8) {
     }
 }
 
-fn clear_rebind(s: &mut SettingsRuntime, control_idx: usize) {
-    let meta = &mouse::CONTROLS[control_idx];
-    let label = control_label(ControlRow::Bind(control_idx));
-    s.menu.rebind = None;
-    s.menu.rebind_swallow = true;
+fn clear_rebind(s: &mut SettingsRuntime, action_idx: usize) {
+    let meta = &mouse::CONTROLS[action_idx];
+    let label = control_label(ControlsEntry::Bind(action_idx));
+    s.menu.rebind_capture = None;
+    s.menu.swallow_rebind_release = true;
     mouse::set_capturing_rebind(false, false);
-    match mouse::clear_control(meta.key) {
+    let clear_res = mouse::clear_control(meta.key);
+    match clear_res {
         Ok(_) => {
             s.menu.status_note = Some(pegasus_core::i18n::format(
                 "controls.note.cleared",
@@ -842,11 +849,11 @@ fn open_menu(rt: &mut SettingsRuntime) {
     rt.menu.xess = XessFiles::detect();
     rt.menu.visible = true;
     rt.menu.close_guard = None;
-    rt.menu.rebind = None;
-    rt.menu.rebind_swallow = false;
+    rt.menu.rebind_capture = None;
+    rt.menu.swallow_rebind_release = false;
     rt.menu.dragging_scrollbar = false;
     mouse::set_capturing_rebind(false, false);
-    MENU_OPEN.store(true, Ordering::Release);
+    MENU_VISIBLE_FLAG.store(true, Ordering::Release);
     present_menu(rt);
     mouse::notify_menu_state_changed(true);
 }
@@ -854,8 +861,8 @@ fn open_menu(rt: &mut SettingsRuntime) {
 fn close_menu(rt: &mut SettingsRuntime) {
     rt.menu.visible = false;
     rt.menu.dropdown = None;
-    rt.menu.rebind = None;
-    rt.menu.rebind_swallow = false;
+    rt.menu.rebind_capture = None;
+    rt.menu.swallow_rebind_release = false;
     rt.menu.nav_repeat = None;
     rt.menu.status_note = None;
     rt.menu.hovered_tab = None;
@@ -874,7 +881,7 @@ fn close_menu(rt: &mut SettingsRuntime) {
     ));
     mouse::set_capturing_rebind(false, false);
     CURSOR_HAND.store(false, Ordering::Relaxed);
-    MENU_OPEN.store(false, Ordering::Release);
+    MENU_VISIBLE_FLAG.store(false, Ordering::Release);
     pegasus_gpu::overlay::hide_all();
     mouse::notify_menu_state_changed(false);
 }
@@ -892,7 +899,7 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
     rt.menu.xess = XessFiles::detect();
     rt.menu.visible = true;
     rt.menu.tab = 0;
-    MENU_OPEN.store(true, Ordering::Release);
+    MENU_VISIBLE_FLAG.store(true, Ordering::Release);
     match mode.as_str() {
         "dropdown" => {
             let list = on_tab(rt, 0);
@@ -921,7 +928,7 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
             rt.menu.cursor[TAB_CONTROLS] = 2; // Profile
             rt.menu.top[TAB_CONTROLS] = 0;
             rt.menu.dropdown = Some(OpenDropdown {
-                target: DropdownTarget::Control(ControlRow::Profile),
+                target: DropdownTarget::Control(ControlsEntry::Profile),
                 row_slot: 2,
                 highlighted: 1,
                 scroll_offset: 0,
@@ -932,9 +939,9 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
             let bind_row = CONTROL_SETTING_ROWS.len();
             rt.menu.top[TAB_CONTROLS] = bind_row.saturating_sub(2);
             rt.menu.cursor[TAB_CONTROLS] = bind_row;
-            rt.menu.rebind = Some(RebindState {
-                control_idx: 0,
-                wait_release: false,
+            rt.menu.rebind_capture = Some(RebindState {
+                action_idx: 0,
+                await_release: false,
                 started_by_mouse: false,
             });
             rt.menu.status_note =
@@ -1013,18 +1020,18 @@ pub fn input_with_state(action_bits: u32, digital_pad: u32, down_vks: &[u8]) -> 
 
         // Active live key/mouse rebind capture intercepts all raw keys and mouse buttons.
         if rt.menu.visible
-            && let Some(rb) = rt.menu.rebind
+            && let Some(rb) = rt.menu.rebind_capture
         {
             rt.menu.held = action_bits;
             if let Some(mouse_vk) = mouse::take_rebind_mouse_vk() {
-                commit_rebind_vk(rt, rb.control_idx, mouse_vk);
+                commit_rebind_vk(rt, rb.action_idx, mouse_vk);
                 present_menu(rt);
                 return true;
             }
-            if rb.wait_release {
+            if rb.await_release {
                 if !rb.started_by_mouse && down_vks.is_empty() && action_bits == 0 {
-                    if let Some(live_rb) = rt.menu.rebind.as_mut() {
-                        live_rb.wait_release = false;
+                    if let Some(live_rb) = rt.menu.rebind_capture.as_mut() {
+                        live_rb.await_release = false;
                     }
                     mouse::set_capturing_rebind(true, true);
                 }
@@ -1033,23 +1040,23 @@ pub fn input_with_state(action_bits: u32, digital_pad: u32, down_vks: &[u8]) -> 
             if let Some(&vk) = down_vks.first() {
                 if vk == VK_ESCAPE || vk == VK_F1 {
                     cancel_rebind(rt, true);
-                    rt.menu.rebind_swallow = true;
+                    rt.menu.swallow_rebind_release = true;
                 } else if vk == VK_DELETE {
-                    clear_rebind(rt, rb.control_idx);
+                    clear_rebind(rt, rb.action_idx);
                 } else {
-                    commit_rebind_vk(rt, rb.control_idx, vk);
+                    commit_rebind_vk(rt, rb.action_idx, vk);
                 }
                 present_menu(rt);
             }
             return true;
         }
 
-        if rt.menu.rebind_swallow {
+        if rt.menu.swallow_rebind_release {
             rt.menu.held = action_bits;
             if !down_vks.is_empty() || action_bits != 0 {
                 return true;
             }
-            rt.menu.rebind_swallow = false;
+            rt.menu.swallow_rebind_release = false;
         }
 
         let newly_pressed = action_bits & !rt.menu.held;
@@ -1112,7 +1119,7 @@ pub fn on_mouse_move(lx: i32, ly: i32) {
     let Some(rt) = rt_guard.as_mut() else {
         return;
     };
-    if !rt.menu.visible || rt.menu.rebind.is_some() {
+    if !rt.menu.visible || rt.menu.rebind_capture.is_some() {
         return;
     }
     if apply_mouse_move(rt, lx, ly) && rt.menu.visible {
@@ -1155,10 +1162,10 @@ pub fn on_mouse_up() {
         return;
     };
     rt.menu.dragging_scrollbar = false;
-    if let Some(rb) = rt.menu.rebind.as_mut()
-        && rb.wait_release
+    if let Some(rb) = rt.menu.rebind_capture.as_mut()
+        && rb.await_release
     {
-        rb.wait_release = false;
+        rb.await_release = false;
         mouse::set_capturing_rebind(true, true);
     }
 }
@@ -1172,7 +1179,7 @@ pub fn on_right_click() {
     if !rt.menu.visible {
         return;
     }
-    if rt.menu.rebind.is_some() {
+    if rt.menu.rebind_capture.is_some() {
         cancel_rebind(rt, true);
         present_menu(rt);
     } else if rt.menu.dropdown.take().is_some() {
@@ -1186,7 +1193,7 @@ pub fn on_mouse_wheel(lx: i32, ly: i32, delta: i16) {
     let Some(rt) = rt_guard.as_mut() else {
         return;
     };
-    if !rt.menu.visible || delta == 0 || rt.menu.rebind.is_some() {
+    if !rt.menu.visible || delta == 0 || rt.menu.rebind_capture.is_some() {
         return;
     }
     if apply_mouse_wheel(rt, lx, ly, delta) && rt.menu.visible {
@@ -1301,7 +1308,7 @@ fn apply_mouse_down(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
 }
 
 fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDownAction {
-    if s.menu.rebind.is_some() {
+    if s.menu.rebind_capture.is_some() {
         cancel_rebind(s, true);
         return MouseDownAction::Redraw;
     }
@@ -1405,7 +1412,8 @@ fn apply_mouse_wheel(s: &mut SettingsRuntime, _lx: i32, _ly: i32, delta: i16) ->
         } else {
             (dd.scroll_offset + step).min(max_scroll)
         };
-        if next != dd.scroll_offset {
+        let scrolled = next != dd.scroll_offset;
+        if scrolled {
             let mut updated = dd;
             updated.scroll_offset = next;
             if updated.highlighted < next {
@@ -1414,9 +1422,8 @@ fn apply_mouse_wheel(s: &mut SettingsRuntime, _lx: i32, _ly: i32, delta: i16) ->
                 updated.highlighted = next + MAX_DROPDOWN_VISIBLE - 1;
             }
             s.menu.dropdown = Some(updated);
-            return true;
         }
-        return false;
+        return scrolled;
     }
 
     let tab = s.menu.tab;
@@ -1460,7 +1467,7 @@ fn activate_option(s: &mut SettingsRuntime, opt_idx: usize, row_slot: usize) {
 
 fn activate_control(
     s: &mut SettingsRuntime,
-    row: ControlRow,
+    row: ControlsEntry,
     row_slot: usize,
     started_by_mouse: bool,
 ) {
@@ -1468,7 +1475,7 @@ fn activate_control(
         toggle_control(s, row);
         return;
     }
-    if let ControlRow::Bind(ctrl_idx) = row {
+    if let ControlsEntry::Bind(ctrl_idx) = row {
         start_rebind(s, ctrl_idx, started_by_mouse);
         return;
     }
@@ -1736,13 +1743,13 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
 }
 
 fn setting_label(def: &Setting) -> &str {
-    let key = format!("setting.{}.label", def.key);
-    pegasus_core::i18n::lookup(&key).unwrap_or(def.label)
+    let i18n_key = format!("setting.{}.label", def.key);
+    pegasus_core::i18n::lookup(&i18n_key).unwrap_or(def.label)
 }
 
 fn setting_about(def: &Setting) -> &str {
-    let key = format!("setting.{}.about", def.key);
-    pegasus_core::i18n::lookup(&key).unwrap_or(def.about)
+    let i18n_key = format!("setting.{}.about", def.key);
+    pegasus_core::i18n::lookup(&i18n_key).unwrap_or(def.about)
 }
 
 fn live_display_text(opt: &SettingSlot, menu: &MenuState) -> String {
@@ -1822,8 +1829,11 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         let focused = top + slot == cursor;
         let hovered = s.menu.hovered_slot == Some(slot);
         let (badge, badge_text, control) = match row {
-            ControlRow::Bind(ctrl_idx) => {
-                let capturing = s.menu.rebind.is_some_and(|rb| rb.control_idx == ctrl_idx);
+            ControlsEntry::Bind(ctrl_idx) => {
+                let capturing = s
+                    .menu
+                    .rebind_capture
+                    .is_some_and(|rb| rb.action_idx == ctrl_idx);
                 let raw_bind = mouse::format_binding(mouse::CONTROLS[ctrl_idx].key);
                 let is_unbound = raw_bind == "(unbound)";
                 let display = if capturing {
@@ -1863,11 +1873,12 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
                     .menu
                     .dropdown
                     .is_some_and(|dd| dd.target == DropdownTarget::Control(row));
-                let (badge_kind, badge_lbl) = if row == ControlRow::ButtonPrompts && !prompts_live {
-                    (BadgeKind::Restart, restart_badge.clone())
-                } else {
-                    (BadgeKind::Live, live_badge.clone())
-                };
+                let (badge_kind, badge_lbl) =
+                    if row == ControlsEntry::ButtonPrompts && !prompts_live {
+                        (BadgeKind::Restart, restart_badge.clone())
+                    } else {
+                        (BadgeKind::Live, live_badge.clone())
+                    };
                 (
                     badge_kind,
                     badge_lbl,
@@ -1905,7 +1916,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         .and_then(|slot| control_row_at(top + slot))
         .or_else(|| control_row_at(cursor));
     let footer_description = inspected.map_or_else(String::new, control_about);
-    let is_restart_row = inspected == Some(ControlRow::ButtonPrompts) && !prompts_live;
+    let is_restart_row = inspected == Some(ControlsEntry::ButtonPrompts) && !prompts_live;
     let footer_effect = if is_restart_row {
         pegasus_core::i18n::format(
             "menu.effect.start",
@@ -1922,12 +1933,12 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     let saved_restart_note = pegasus_core::i18n::text("menu.note.saved_restart");
     if let Some(note) = &s.menu.status_note {
         status = Some(note.clone());
-        status_amber = s.menu.rebind.is_some()
+        status_amber = s.menu.rebind_capture.is_some()
             || *note == pegasus_core::i18n::text("controls.note.hooks_restart")
             || (restart_needed(s) && *note == saved_restart_note);
     }
 
-    let footer_hint = if s.menu.rebind.is_some() {
+    let footer_hint = if s.menu.rebind_capture.is_some() {
         pegasus_core::i18n::text("menu.hints.rebind").to_owned()
     } else if s.menu.dropdown.is_some() {
         pegasus_core::i18n::text("menu.hints.edit").to_owned()
@@ -2178,15 +2189,17 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod unit_tests {
     use std::path::Path;
+
+    use super::*;
 
     fn test_state() -> SettingsRuntime {
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+            .unwrap_or_default()
+            .as_nanos();
         let tmp = std::env::temp_dir().join(format!("pegasus_menu_test_{pid}_{nanos}.ini"));
         SettingsRuntime {
             path: tmp,
@@ -2743,7 +2756,7 @@ mod tests {
         assert!(view.footer_status_amber);
         assert_eq!(
             view.footer_status.as_deref(),
-            Some("Saved — click Save & Restart to apply")
+            Some(pegasus_core::i18n::text("menu.note.saved_restart"))
         );
         pegasus_core::i18n::set_language(None);
         let _ = std::fs::remove_file(&s.path);
@@ -2908,7 +2921,7 @@ mod tests {
         // Button prompts (slot 5) applies LIVE when live Scaleform hooks are active (no restart needed).
         assert_eq!(view.rows[5].badge, BadgeKind::Live);
         assert!(!s.menu.restart_needed);
-        apply_control_choice(&mut s, ControlRow::ButtonPrompts, 1); // PC
+        apply_control_choice(&mut s, ControlsEntry::ButtonPrompts, 1); // PC
         assert_eq!(mouse::prompt_preference(), PromptPreference::Pc);
         assert!(!s.menu.restart_needed);
         let live_view = build_view(&s);
@@ -2920,14 +2933,14 @@ mod tests {
         s.live_hooks = false;
         let fallback_view = build_view(&s);
         assert_eq!(fallback_view.rows[5].badge, BadgeKind::Restart);
-        apply_control_choice(&mut s, ControlRow::ButtonPrompts, 1); // PC
+        apply_control_choice(&mut s, ControlsEntry::ButtonPrompts, 1); // PC
         assert!(s.menu.restart_needed);
         let restart_view = build_view(&s);
         assert!(restart_view.restart_needed);
         assert!(restart_view.footer_status_amber);
         assert_eq!(
             restart_view.footer_status.as_deref(),
-            Some("Saved — click Save & Restart to apply")
+            Some(pegasus_core::i18n::text("menu.note.saved_restart"))
         );
         s.live_hooks = true;
         s.menu.restart_needed = false;
@@ -2952,7 +2965,7 @@ mod tests {
         assert!(apply_mouse_down(&mut s, prof_ctrl.x + 12, prof_ctrl.y + 10));
         assert_eq!(
             s.menu.dropdown.expect("profile dropdown").target,
-            DropdownTarget::Control(ControlRow::Profile)
+            DropdownTarget::Control(ControlsEntry::Profile)
         );
         let layout = compute_layout(&build_view(&s));
         let (_, classic_rect) = layout
@@ -2996,18 +3009,19 @@ mod tests {
         let layout = compute_layout(&build_view(&s));
         let walk_ctrl = layout.control_rects[0];
         assert!(apply_mouse_down(&mut s, walk_ctrl.x + 12, walk_ctrl.y + 10));
-        assert!(s.menu.rebind.is_some());
+        assert!(s.menu.rebind_capture.is_some());
         let cap_view = build_view(&s);
-        assert!(matches!(
+        let is_capturing = matches!(
             cap_view.rows[0].control,
             ControlKind::Keybind {
                 capturing: true,
                 ..
             }
-        ));
+        );
+        assert!(is_capturing);
 
         // Put state in global STATE to exercise public on_mouse_up + input_with_keys.
-        MENU_OPEN.store(true, Ordering::Release);
+        MENU_VISIBLE_FLAG.store(true, Ordering::Release);
         *lock_runtime() = Some(s);
         on_mouse_up();
         assert!(input_with_keys(0, true, &[b'B']));
@@ -3027,7 +3041,14 @@ mod tests {
         assert!(input_with_keys(CONFIRM, true, &[0x0D]));
         assert!(input_with_keys(0, false, &[]));
         assert!(input_with_keys(BACK, true, &[VK_ESCAPE]));
-        assert!(lock_runtime().as_ref().unwrap().menu.rebind.is_none());
+        assert!(
+            lock_runtime()
+                .as_ref()
+                .unwrap()
+                .menu
+                .rebind_capture
+                .is_none()
+        );
         assert!(
             is_open(),
             "Esc during rebind cancels rebind without closing menu"
@@ -3379,7 +3400,7 @@ mod tests {
 
         s.menu.cursor[TAB_CONTROLS] = 2; // Controls Profile
         s.menu.dropdown = Some(OpenDropdown {
-            target: DropdownTarget::Control(ControlRow::Profile),
+            target: DropdownTarget::Control(ControlsEntry::Profile),
             row_slot: 2,
             highlighted: 1,
             scroll_offset: 0,
@@ -3391,9 +3412,9 @@ mod tests {
         let walk_row = CONTROL_SETTING_ROWS.len();
         s.menu.top[TAB_CONTROLS] = walk_row.saturating_sub(2);
         s.menu.cursor[TAB_CONTROLS] = walk_row;
-        s.menu.rebind = Some(RebindState {
-            control_idx: 0,
-            wait_release: false,
+        s.menu.rebind_capture = Some(RebindState {
+            action_idx: 0,
+            await_release: false,
             started_by_mouse: false,
         });
         s.menu.status_note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
@@ -3439,7 +3460,8 @@ mod tests {
         let mut s = test_state();
         s.live_hooks = false;
         let pre_hook = build_view(&s);
-        let fps_cap_pre = pre_hook.rows.iter().find(|r| r.label == "FPS Cap").unwrap();
+        let fps_label = pegasus_core::i18n::text("setting.frame_rate.label");
+        let fps_cap_pre = pre_hook.rows.iter().find(|r| r.label == fps_label).unwrap();
         assert_eq!(fps_cap_pre.badge, BadgeKind::Restart);
 
         s.live_hooks = true;
@@ -3448,7 +3470,7 @@ mod tests {
         let fps_cap_post = post_hook
             .rows
             .iter()
-            .find(|r| r.label == "FPS Cap")
+            .find(|r| r.label == fps_label)
             .unwrap();
         assert_eq!(fps_cap_post.badge, BadgeKind::Live);
         pegasus_core::i18n::set_language(None);
@@ -3475,7 +3497,7 @@ mod tests {
         let click_y = rb.y + rb.h / 2;
 
         // 1. Mouse click Save & Restart while STATE is populated (would deadlock if guard stayed held).
-        MENU_OPEN.store(true, Ordering::Release);
+        MENU_VISIBLE_FLAG.store(true, Ordering::Release);
         *lock_runtime() = Some(s);
         *LAST_RESTART_CAPTURE
             .lock()
@@ -3503,7 +3525,7 @@ mod tests {
             rt.menu.visible = true;
             rt.menu.held = 0;
         }
-        MENU_OPEN.store(true, Ordering::Release);
+        MENU_VISIBLE_FLAG.store(true, Ordering::Release);
         let _ = std::fs::remove_file(&path);
         assert!(input(RESTART, true));
         assert!(
@@ -3528,7 +3550,7 @@ mod tests {
             rt.menu.held = 0;
             rt.path = missing_dir;
         }
-        MENU_OPEN.store(true, Ordering::Release);
+        MENU_VISIBLE_FLAG.store(true, Ordering::Release);
         on_mouse_down(click_x, click_y);
         assert!(
             LAST_RESTART_CAPTURE
@@ -3612,7 +3634,10 @@ mod tests {
             let slot = &s.slots[idx];
             assert_eq!(badge_for(slot, true, true).0, BadgeKind::Live);
             let items = dropdown_items(slot, &s.menu, false, None);
-            assert_eq!(items[0], "Console Default");
+            assert_eq!(
+                items[0],
+                pegasus_core::i18n::text("menu.choice.console_default")
+            );
 
             commit_setting_change(&mut s, idx, Some(0));
             assert!(crate::timecycle::get_dial(dial).is_some());

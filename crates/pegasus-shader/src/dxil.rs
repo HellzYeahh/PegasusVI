@@ -84,37 +84,38 @@ pub struct XboxExtras {
 
 impl<'a> DxilProgram<'a> {
     pub fn parse(part: &'a [u8]) -> Result<Self, ShaderError> {
-        let version = u32_at(part, 0)?;
-        let size = (u32_at(part, 4)? as usize)
+        use ShaderError::Malformed;
+
+        // The part can include bytes beyond the declared program. Work
+        // relative to its DXIL header so no offset + length can wrap.
+        let words = u32_at(part, 4)? as usize;
+        let program = words
             .checked_mul(4)
-            .filter(|&s| s <= part.len() && s >= 24)
-            .ok_or(ShaderError::Malformed(
-                "program size disagrees with part size",
-            ))?;
-        let part = &part[..size];
-        if part.get(8..12) != Some(b"DXIL") {
-            return Err(ShaderError::Malformed("missing DXIL magic"));
+            .filter(|&size| size >= 24)
+            .and_then(|size| part.get(..size))
+            .ok_or(Malformed("program size disagrees with part size"))?;
+        let (version, dxil) = program.split_at(8);
+        if !dxil.starts_with(b"DXIL") {
+            return Err(Malformed("missing DXIL magic"));
         }
-        let dxil_version = u32_at(part, 12)?;
-        let offset = u32_at(part, 16)?;
-        let len = u32_at(part, 20)? as usize;
-        let start = 8 + offset as usize;
-        let bitcode = part
-            .get(start..start + len)
-            .ok_or(ShaderError::Malformed("bitcode out of bounds"))?;
-        if bitcode.get(0..4) != Some(&LLVM_BITCODE_MAGIC) {
-            return Err(ShaderError::Malformed("bitcode lacks LLVM magic"));
+        let offset = u32_at(dxil, 8)? as usize;
+        let len = u32_at(dxil, 12)? as usize;
+        let bounds = || Malformed("bitcode out of bounds");
+        let (before, payload) = dxil.split_at_checked(offset).ok_or_else(bounds)?;
+        let (bitcode, trailer) = payload.split_at_checked(len).ok_or_else(bounds)?;
+        if !bitcode.starts_with(&LLVM_BITCODE_MAGIC) {
+            return Err(Malformed("bitcode lacks LLVM magic"));
         }
-        let prefix = part
-            .get(24..start)
-            .ok_or(ShaderError::Malformed("bitcode offset too small"))?;
-        Ok(DxilProgram {
-            kind: ShaderKind::from_raw((version >> 16) as u16),
-            shader_model: (((version >> 4) & 0xF) as u8, (version & 0xF) as u8),
-            dxil_version,
+        let prefix = before
+            .get(16..)
+            .ok_or(Malformed("bitcode offset too small"))?;
+        Ok(Self {
+            kind: ShaderKind::from_raw(u16::from_le_bytes([version[2], version[3]])),
+            shader_model: (version[0] >> 4, version[0] & 15),
+            dxil_version: u32_at(dxil, 4)?,
             bitcode,
             prefix,
-            trailer: &part[start + len..],
+            trailer,
         })
     }
 
@@ -129,4 +130,51 @@ impl<'a> DxilProgram<'a> {
             xbop: self.trailer.windows(4).any(|w| w == b"xbop"),
         }
     }
+}
+
+#[test]
+fn program_relative_ranges() {
+    use ShaderError::Malformed;
+    let mut data =
+        *b"\x65\0\x0d\0\x09\0\0\0DXIL\x06\0\x01\0\x14\0\0\0\x04\0\0\0XDATBC\xc0\xdexbopTAIL";
+    let xbox = DxilProgram::parse(&data).unwrap();
+    assert_eq!(xbox.kind, ShaderKind::Mesh);
+    assert_eq!(xbox.shader_model, (6, 5));
+    assert_eq!(xbox.dxil_version, 0x10006);
+    assert_eq!(
+        xbox.xbox_extras(),
+        XboxExtras {
+            xdat: true,
+            xbop: true
+        }
+    );
+    assert_eq!(xbox.trailer, b"xbop");
+    for end in 0..36 {
+        assert!(DxilProgram::parse(&data[..end]).is_err());
+    }
+    data[20] = 9;
+    assert_eq!(
+        DxilProgram::parse(&data).unwrap_err(),
+        Malformed("bitcode out of bounds")
+    );
+    data[20] = 4;
+    data[4] = 7;
+    data[16] = 16;
+    data[24..28].copy_from_slice(&LLVM_BITCODE_MAGIC);
+    assert!(DxilProgram::parse(&data).unwrap().is_standard_layout());
+    data[16] = 4;
+    assert_eq!(
+        DxilProgram::parse(&data).unwrap_err(),
+        Malformed("bitcode lacks LLVM magic")
+    );
+    data[12..16].copy_from_slice(&LLVM_BITCODE_MAGIC);
+    assert_eq!(
+        DxilProgram::parse(&data).unwrap_err(),
+        Malformed("bitcode offset too small")
+    );
+    data[16..20].fill(0xff);
+    assert_eq!(
+        DxilProgram::parse(&data).unwrap_err(),
+        Malformed("bitcode out of bounds")
+    );
 }

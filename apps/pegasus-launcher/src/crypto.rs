@@ -100,7 +100,6 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Computes lowercase hex SHA-256 of an in-memory byte slice.
-#[cfg(test)]
 pub fn sha256_bytes(data: &[u8]) -> Result<String> {
     let mut h = Sha256Hasher::new()?;
     h.update(data)?;

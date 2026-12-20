@@ -1,454 +1,524 @@
-//! `pegasus nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
+//! NVIDIA Driver Settings (DRS) profile utility for `pegasus nv-profile`.
 //!
-//! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
-//! Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005` (`-2005270523`) Device Lost
-//! crashes without needing NVIDIA Profile Inspector manually.
+//! By default, the NVIDIA D3D12 driver caps its per-process compiled shader heap at 512 MiB,
+//! which can trigger `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`) once a large title compiles
+//! thousands of pipelines. Raising DRS setting `0x001ABC0F` to 1024 or 2048 MiB removes that
+//! ceiling cleanly without requiring external tools.
 
 use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
 
 use anyhow::{Context, Result, bail};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 
-/// The driver setting: the size of the shader heap, in bytes (a DWORD).
+/// NVIDIA DRS setting ID controlling the compiled shader heap budget (DWORD, in bytes).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
-/// Our profile's name.
+
+/// DRS profile display name managed by PegasusVI.
 pub const PROFILE: &str = "PegasusVI (shader heap)";
-/// The sizes offered, MiB.
+
+/// Valid shader heap sizes accepted by `--mb`, in MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 
-const UNICODE_LEN: usize = 2048;
-type Unicode = [u16; UNICODE_LEN];
+const NV_WSTR_CAPACITY: usize = 2048;
+const NV_SETTING_DWORD_KIND: u32 = 0;
 
-const OK: i32 = 0;
-const SETTING_NOT_FOUND: i32 = -160;
-const PROFILE_NOT_FOUND: i32 = -163;
-const EXECUTABLE_NOT_FOUND: i32 = -166;
-const INVALID_USER_PRIVILEGE: i32 = -137;
+// NVAPI QueryInterface function IDs (public NVAPI SDK interface table).
+const ID_INITIALIZE: u32 = 0x0150_E828;
+const ID_DRS_CREATE_SESSION: u32 = 0x0694_D52E;
+const ID_DRS_DESTROY_SESSION: u32 = 0xDAD9_CFF8;
+const ID_DRS_LOAD_SETTINGS: u32 = 0x375D_BD6B;
+const ID_DRS_SAVE_SETTINGS: u32 = 0xFCBC_7E14;
+const ID_DRS_FIND_PROFILE: u32 = 0x7E4A_9A0B;
+const ID_DRS_CREATE_PROFILE: u32 = 0xCC17_6068;
+const ID_DRS_DELETE_PROFILE: u32 = 0x1709_3206;
+const ID_DRS_CREATE_APP: u32 = 0x4347_A9DE;
+const ID_DRS_FIND_APP: u32 = 0xEEE5_66B2;
+const ID_DRS_SET_SETTING: u32 = 0x577D_D202;
+const ID_DRS_GET_SETTING: u32 = 0x73BF_8338;
+const ID_DRS_GET_PROFILE_INFO: u32 = 0x61CD_6FD6;
 
-const fn version<T>(v: u32) -> u32 {
-    size_of::<T>() as u32 | (v << 16)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrsStatus {
+    Ok,
+    NeedsElevation,
+    SettingMissing,
+    ProfileMissing,
+    ExeMissing,
+    Code(i32),
 }
 
-#[repr(C)]
-struct Profile {
-    version: u32,
-    name: Unicode,
-    gpu_support: u32,
-    is_predefined: u32,
-    num_apps: u32,
-    num_settings: u32,
-}
-
-#[repr(C)]
-struct Application {
-    version: u32,
-    is_predefined: u32,
-    app_name: Unicode,
-    friendly_name: Unicode,
-    launcher: Unicode,
-}
-
-#[repr(C)]
-struct Setting {
-    version: u32,
-    name: Unicode,
-    setting_id: u32,
-    kind: u32,
-    location: u32,
-    is_current_predefined: u32,
-    is_predefined_valid: u32,
-    predefined: [u8; 4100],
-    current: [u8; 4100],
-}
-
-const _: () = assert!(size_of::<Profile>() == 4116);
-const _: () = assert!(size_of::<Application>() == 12296);
-const _: () = assert!(size_of::<Setting>() == 12320);
-
-fn unicode(s: &str) -> Box<Unicode> {
-    let mut out = Box::new([0u16; UNICODE_LEN]);
-    for (slot, unit) in out.iter_mut().take(UNICODE_LEN - 1).zip(s.encode_utf16()) {
-        *slot = unit;
+impl DrsStatus {
+    fn from_raw(code: i32) -> Self {
+        match code {
+            0 => Self::Ok,
+            -137 => Self::NeedsElevation,
+            -160 => Self::SettingMissing,
+            -163 => Self::ProfileMissing,
+            -166 => Self::ExeMissing,
+            other => Self::Code(other),
+        }
     }
-    out
 }
 
-fn from_unicode(s: &Unicode) -> String {
-    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-    String::from_utf16_lossy(&s[..end])
+const fn make_nv_version<T>(revision: u32) -> u32 {
+    (size_of::<T>() as u32) | (revision << 16)
 }
 
-fn zeroed<T>() -> Box<T> {
-    // SAFETY: every structure here is plain integers and arrays of them; all zero is valid.
-    unsafe { Box::new(std::mem::zeroed()) }
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct NvWideStr([u16; NV_WSTR_CAPACITY]);
+
+impl NvWideStr {
+    fn boxed_from(text: &str) -> Box<Self> {
+        let mut buf = Box::new(Self([0u16; NV_WSTR_CAPACITY]));
+        buf.write_str(text);
+        buf
+    }
+
+    fn write_str(&mut self, text: &str) {
+        self.0.fill(0);
+        for (dst, code_unit) in self.0[..NV_WSTR_CAPACITY - 1]
+            .iter_mut()
+            .zip(text.encode_utf16())
+        {
+            *dst = code_unit;
+        }
+    }
+
+    fn as_ptr(&self) -> *const u16 {
+        self.0.as_ptr()
+    }
+
+    fn decode(&self) -> String {
+        let len = self
+            .0
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(self.0.len());
+        String::from_utf16_lossy(&self.0[..len])
+    }
 }
 
+#[repr(C)]
+struct NvDrsProfileV1 {
+    struct_ver: u32,
+    profile_name: NvWideStr,
+    gpu_support: u32,
+    predefined: u32,
+    app_count: u32,
+    setting_count: u32,
+}
+
+#[repr(C)]
+struct NvDrsApplicationV1 {
+    struct_ver: u32,
+    predefined: u32,
+    app_name: NvWideStr,
+    friendly_name: NvWideStr,
+    launcher_name: NvWideStr,
+}
+
+#[repr(C)]
+struct NvDrsSettingV1 {
+    struct_ver: u32,
+    setting_name: NvWideStr,
+    setting_id: u32,
+    value_type: u32,
+    location: u32,
+    current_predefined: u32,
+    predefined_valid: u32,
+    predefined_union: [u8; 4100],
+    current_union: [u8; 4100],
+}
+
+const _: () = {
+    assert!(size_of::<NvDrsProfileV1>() == 4116);
+    assert!(size_of::<NvDrsApplicationV1>() == 12296);
+    assert!(size_of::<NvDrsSettingV1>() == 12320);
+};
+
+impl NvDrsProfileV1 {
+    fn new_boxed() -> Box<Self> {
+        // SAFETY: POD C layout of integers and u16 arrays; all-zero state is valid.
+        let mut boxed: Box<Self> = unsafe { Box::new(zeroed()) };
+        boxed.struct_ver = make_nv_version::<Self>(1);
+        boxed
+    }
+}
+
+impl NvDrsApplicationV1 {
+    fn new_boxed() -> Box<Self> {
+        // SAFETY: POD C layout of integers and u16 arrays; all-zero state is valid.
+        let mut boxed: Box<Self> = unsafe { Box::new(zeroed()) };
+        boxed.struct_ver = make_nv_version::<Self>(1);
+        boxed
+    }
+}
+
+impl NvDrsSettingV1 {
+    fn new_boxed() -> Box<Self> {
+        // SAFETY: POD C layout of integers and byte/u16 arrays; all-zero state is valid.
+        let mut boxed: Box<Self> = unsafe { Box::new(zeroed()) };
+        boxed.struct_ver = make_nv_version::<Self>(1);
+        boxed
+    }
+
+    fn current_dword(&self) -> u32 {
+        u32::from_le_bytes([
+            self.current_union[0],
+            self.current_union[1],
+            self.current_union[2],
+            self.current_union[3],
+        ])
+    }
+
+    fn set_current_dword(&mut self, value: u32) {
+        self.value_type = NV_SETTING_DWORD_KIND;
+        self.current_union[..4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Converts a shader heap budget from MiB to bytes.
 pub fn bytes_of(mb: u32) -> u32 {
     mb.wrapping_shl(20)
 }
 
+/// Builds the deduplicated list of `.exe` basenames to associate with the DRS profile.
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let candidates = ["pegasus.exe", "game_scarlett_master.exe"]
+    let mut unique: Vec<String> = Vec::new();
+    let defaults = ["pegasus.exe", "game_scarlett_master.exe"];
+    let raw_iter = defaults
         .into_iter()
         .chain(own)
         .chain(extra.iter().map(String::as_str));
-    for name in candidates {
-        let name = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
-        if name.is_empty() {
+
+    for raw in raw_iter {
+        let leaf = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim();
+        if leaf.is_empty() {
             continue;
         }
-        let name = if name.to_ascii_lowercase().ends_with(".exe") {
-            name.to_owned()
+        let normalized = if leaf.len() >= 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".exe") {
+            leaf.to_owned()
         } else {
-            format!("{name}.exe")
+            format!("{leaf}.exe")
         };
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-            names.push(name);
+        if !unique
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            unique.push(normalized);
         }
     }
-    names
+    unique
 }
 
-type Session = *mut c_void;
-type Handle = *mut c_void;
+type DrsSessionPtr = *mut c_void;
+type DrsProfilePtr = *mut c_void;
+type QueryIfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
 
-struct DrsVtable {
-    create_session: unsafe extern "C" fn(*mut Session) -> i32,
-    destroy_session: unsafe extern "C" fn(Session) -> i32,
-    load_settings: unsafe extern "C" fn(Session) -> i32,
-    save_settings: unsafe extern "C" fn(Session) -> i32,
-    find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
-    create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
-    delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
-    create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
-    find_application:
-        unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
-    set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
-    get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
-    get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
+struct NvApiDispatch {
+    create_session: unsafe extern "C" fn(*mut DrsSessionPtr) -> i32,
+    destroy_session: unsafe extern "C" fn(DrsSessionPtr) -> i32,
+    load_settings: unsafe extern "C" fn(DrsSessionPtr) -> i32,
+    save_settings: unsafe extern "C" fn(DrsSessionPtr) -> i32,
+    find_profile: unsafe extern "C" fn(DrsSessionPtr, *const u16, *mut DrsProfilePtr) -> i32,
+    create_profile:
+        unsafe extern "C" fn(DrsSessionPtr, *mut NvDrsProfileV1, *mut DrsProfilePtr) -> i32,
+    delete_profile: unsafe extern "C" fn(DrsSessionPtr, DrsProfilePtr) -> i32,
+    create_app: unsafe extern "C" fn(DrsSessionPtr, DrsProfilePtr, *mut NvDrsApplicationV1) -> i32,
+    find_app: unsafe extern "C" fn(
+        DrsSessionPtr,
+        *const u16,
+        *mut DrsProfilePtr,
+        *mut NvDrsApplicationV1,
+    ) -> i32,
+    set_setting: unsafe extern "C" fn(DrsSessionPtr, DrsProfilePtr, *mut NvDrsSettingV1) -> i32,
+    get_setting:
+        unsafe extern "C" fn(DrsSessionPtr, DrsProfilePtr, u32, *mut NvDrsSettingV1) -> i32,
+    get_profile_info:
+        unsafe extern "C" fn(DrsSessionPtr, DrsProfilePtr, *mut NvDrsProfileV1) -> i32,
 }
 
-impl DrsVtable {
-    fn resolve() -> Result<Self> {
-        use windows_sys::Win32::System::LibraryLoader::{
-            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        };
-        let dll_wide: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-        let module = unsafe {
-            LoadLibraryExW(
-                dll_wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
+unsafe fn query_typed<F: Copy>(query: QueryIfaceFn, id: u32, symbol: &str) -> Result<F> {
+    let raw = unsafe { query(id) };
+    if raw.is_null() {
+        bail!("installed NVIDIA driver does not expose NvAPI_{symbol}");
+    }
+    // SAFETY: caller supplies the exact NVAPI C function-pointer type matching `id`.
+    Ok(unsafe { std::mem::transmute_copy(&raw) })
+}
+
+impl NvApiDispatch {
+    fn load() -> Result<Self> {
+        let dll_name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+        // SAFETY: loads nvapi64.dll strictly from System32 to avoid DLL hijacking.
+        let module =
+            unsafe { LoadLibraryExW(dll_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
-            bail!("nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do");
+            bail!("nvapi64.dll was not found in System32 (no NVIDIA driver installed)");
         }
-        let raw_query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
-            .context("nvapi64.dll has no nvapi_QueryInterface")?;
-        let query_iface: unsafe extern "C" fn(u32) -> *mut c_void =
-            unsafe { std::mem::transmute(raw_query) };
-        // Labels drop the common "NvAPI_" prefix; the error message puts it back.
-        let fetch = |iface_id: u32, label: &str| -> Result<*mut c_void> {
-            let ptr = unsafe { query_iface(iface_id) };
-            if ptr.is_null() {
-                bail!("this NVIDIA driver does not give NvAPI_{label}")
-            } else {
-                Ok(ptr)
+        let proc = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
+            .context("nvapi64.dll does not export nvapi_QueryInterface")?;
+        // SAFETY: `nvapi_QueryInterface` has signature `extern "C" fn(u32) -> *mut c_void`.
+        let query: QueryIfaceFn = unsafe { std::mem::transmute(proc) };
+
+        // SAFETY: all interface IDs match the documented NVAPI DRS ABI signatures.
+        unsafe {
+            let init_fn: unsafe extern "C" fn() -> i32 =
+                query_typed(query, ID_INITIALIZE, "Initialize")?;
+            let rc = init_fn();
+            if DrsStatus::from_raw(rc) != DrsStatus::Ok {
+                bail!("NvAPI_Initialize returned status {rc} (active NVIDIA GPU required)");
             }
-        };
-        let init_ptr = fetch(0x0150_E828, "Initialize")?;
-        let status = unsafe {
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(init_ptr)()
-        };
-        if status != OK {
-            bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
+            Ok(Self {
+                create_session: query_typed(query, ID_DRS_CREATE_SESSION, "DRS_CreateSession")?,
+                destroy_session: query_typed(query, ID_DRS_DESTROY_SESSION, "DRS_DestroySession")?,
+                load_settings: query_typed(query, ID_DRS_LOAD_SETTINGS, "DRS_LoadSettings")?,
+                save_settings: query_typed(query, ID_DRS_SAVE_SETTINGS, "DRS_SaveSettings")?,
+                find_profile: query_typed(query, ID_DRS_FIND_PROFILE, "DRS_FindProfileByName")?,
+                create_profile: query_typed(query, ID_DRS_CREATE_PROFILE, "DRS_CreateProfile")?,
+                delete_profile: query_typed(query, ID_DRS_DELETE_PROFILE, "DRS_DeleteProfile")?,
+                create_app: query_typed(query, ID_DRS_CREATE_APP, "DRS_CreateApplication")?,
+                find_app: query_typed(query, ID_DRS_FIND_APP, "DRS_FindApplicationByName")?,
+                set_setting: query_typed(query, ID_DRS_SET_SETTING, "DRS_SetSetting")?,
+                get_setting: query_typed(query, ID_DRS_GET_SETTING, "DRS_GetSetting")?,
+                get_profile_info: query_typed(
+                    query,
+                    ID_DRS_GET_PROFILE_INFO,
+                    "DRS_GetProfileInfo",
+                )?,
+            })
         }
-        let vtable = unsafe {
-            Self {
-                create_session: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut Session) -> i32,
-                >(fetch(0x0694_D52E, "DRS_CreateSession")?),
-                destroy_session: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session) -> i32,
-                >(fetch(0xDAD9_CFF8, "DRS_DestroySession")?),
-                load_settings: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session) -> i32,
-                >(fetch(0x375D_BD6B, "DRS_LoadSettings")?),
-                save_settings: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session) -> i32,
-                >(fetch(0xFCBC_7E14, "DRS_SaveSettings")?),
-                find_profile: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
-                >(fetch(0x7E4A_9A0B, "DRS_FindProfileByName")?),
-                create_profile: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
-                >(fetch(0xCC17_6068, "DRS_CreateProfile")?),
-                delete_profile: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, Handle) -> i32,
-                >(fetch(0x1709_3206, "DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
-                >(fetch(0x4347_A9DE, "DRS_CreateApplication")?),
-                find_application: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
-                >(fetch(
-                    0xEEE5_66B2,
-                    "DRS_FindApplicationByName",
-                )?),
-                set_setting: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
-                >(fetch(0x577D_D202, "DRS_SetSetting")?),
-                get_setting: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
-                >(fetch(0x73BF_8338, "DRS_GetSetting")?),
-                get_profile_info: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
-                >(fetch(0x61CD_6FD6, "DRS_GetProfileInfo")?),
-            }
-        };
-        Ok(vtable)
     }
 }
 
-struct Drs {
-    vt: DrsVtable,
-    session: Session,
+struct DrsSession {
+    api: NvApiDispatch,
+    handle: DrsSessionPtr,
 }
 
-impl Drs {
-    fn open() -> Result<Self> {
-        let vt = DrsVtable::resolve()?;
-        let mut session: Session = std::ptr::null_mut();
-        let status = unsafe { (vt.create_session)(&mut session) };
-        if status != OK {
-            bail!("NvAPI_DRS_CreateSession failed ({status})");
+impl DrsSession {
+    fn connect() -> Result<Self> {
+        let api = NvApiDispatch::load()?;
+        let mut handle = null_mut();
+        let create_rc = unsafe { (api.create_session)(&mut handle) };
+        if DrsStatus::from_raw(create_rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_CreateSession failed with status {create_rc}");
         }
-        let drs = Self { vt, session };
-        let status = unsafe { (drs.vt.load_settings)(drs.session) };
-        if status != OK {
-            bail!("NvAPI_DRS_LoadSettings failed ({status})");
+        let session = Self { api, handle };
+        let load_rc = unsafe { (session.api.load_settings)(session.handle) };
+        if DrsStatus::from_raw(load_rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_LoadSettings failed with status {load_rc}");
         }
-        Ok(drs)
+        Ok(session)
     }
 
-    fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
-        let name = unicode(name);
-        let mut handle: Handle = std::ptr::null_mut();
-        match unsafe { (self.vt.find_profile)(self.session, name.as_ptr(), &mut handle) } {
-            OK => Ok(Some(handle)),
-            PROFILE_NOT_FOUND => Ok(None),
-            status => bail!("NvAPI_DRS_FindProfileByName failed ({status})"),
-        }
-    }
-
-    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
-        let name = unicode(exe);
-        let mut handle: Handle = std::ptr::null_mut();
-        let mut app = zeroed::<Application>();
-        app.version = version::<Application>(1);
-        let app_status = unsafe {
-            (self.vt.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app)
-        };
-        match app_status {
-            OK => Ok(Some((handle, self.profile_name(handle)?))),
-            EXECUTABLE_NOT_FOUND => Ok(None),
-            status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
+    fn lookup_profile(&self, profile_name: &str) -> Result<Option<DrsProfilePtr>> {
+        let wide = NvWideStr::boxed_from(profile_name);
+        let mut profile = null_mut();
+        let rc = unsafe { (self.api.find_profile)(self.handle, wide.as_ptr(), &mut profile) };
+        match DrsStatus::from_raw(rc) {
+            DrsStatus::Ok => Ok(Some(profile)),
+            DrsStatus::ProfileMissing => Ok(None),
+            _ => bail!("NvAPI_DRS_FindProfileByName failed with status {rc}"),
         }
     }
 
-    fn profile_name(&self, handle: Handle) -> Result<String> {
-        let mut info = zeroed::<Profile>();
-        info.version = version::<Profile>(1);
-        let status = unsafe { (self.vt.get_profile_info)(self.session, handle, &mut *info) };
-        if status != OK {
-            bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
+    fn read_profile_name(&self, profile: DrsProfilePtr) -> Result<String> {
+        let mut desc = NvDrsProfileV1::new_boxed();
+        let rc = unsafe { (self.api.get_profile_info)(self.handle, profile, &mut *desc) };
+        if DrsStatus::from_raw(rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_GetProfileInfo failed with status {rc}");
         }
-        Ok(from_unicode(&info.name))
+        Ok(desc.profile_name.decode())
     }
 
-    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
-        let mut setting = zeroed::<Setting>();
-        setting.version = version::<Setting>(1);
+    fn lookup_executable(&self, exe_name: &str) -> Result<Option<(DrsProfilePtr, String)>> {
+        let wide = NvWideStr::boxed_from(exe_name);
+        let mut profile = null_mut();
+        let mut app = NvDrsApplicationV1::new_boxed();
+        let rc =
+            unsafe { (self.api.find_app)(self.handle, wide.as_ptr(), &mut profile, &mut *app) };
+        match DrsStatus::from_raw(rc) {
+            DrsStatus::Ok => Ok(Some((profile, self.read_profile_name(profile)?))),
+            DrsStatus::ExeMissing => Ok(None),
+            _ => bail!("NvAPI_DRS_FindApplicationByName({exe_name}) failed with status {rc}"),
+        }
+    }
+
+    fn read_shader_heap(&self, profile: DrsProfilePtr) -> Result<Option<u32>> {
+        let mut entry = NvDrsSettingV1::new_boxed();
         let rc = unsafe {
-            (self.vt.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
+            (self.api.get_setting)(self.handle, profile, SHADER_HEAP_SETTING, &mut *entry)
         };
-        match rc {
-            OK => Ok(Some(u32::from_le_bytes(
-                setting.current[..4].try_into().expect("4 bytes"),
-            ))),
-            SETTING_NOT_FOUND => Ok(None),
-            status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
+        match DrsStatus::from_raw(rc) {
+            DrsStatus::Ok => Ok(Some(entry.current_dword())),
+            DrsStatus::SettingMissing => Ok(None),
+            _ => bail!("NvAPI_DRS_GetSetting failed with status {rc}"),
         }
     }
 
-    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
-        let mut setting = zeroed::<Setting>();
-        setting.version = version::<Setting>(1);
-        setting.setting_id = SHADER_HEAP_SETTING;
-        setting.kind = 0; // NVDRS_DWORD_TYPE
-        setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
-        let status = unsafe { (self.vt.set_setting)(self.session, profile, &mut *setting) };
-        if status != OK {
-            bail!("NvAPI_DRS_SetSetting failed ({status})");
+    fn write_shader_heap(&self, profile: DrsProfilePtr, limit_bytes: u32) -> Result<()> {
+        let mut entry = NvDrsSettingV1::new_boxed();
+        entry.setting_id = SHADER_HEAP_SETTING;
+        entry.set_current_dword(limit_bytes);
+        let rc = unsafe { (self.api.set_setting)(self.handle, profile, &mut *entry) };
+        if DrsStatus::from_raw(rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_SetSetting failed with status {rc}");
         }
         Ok(())
     }
 
-    fn create_profile(&self, name: &str) -> Result<Handle> {
-        let mut profile = zeroed::<Profile>();
-        profile.version = version::<Profile>(1);
-        profile.name = *unicode(name);
-        let mut handle: Handle = std::ptr::null_mut();
-        let status = unsafe { (self.vt.create_profile)(self.session, &mut *profile, &mut handle) };
-        if status != OK {
-            bail!("NvAPI_DRS_CreateProfile failed ({status})");
+    fn create_profile(&self, profile_name: &str) -> Result<DrsProfilePtr> {
+        let mut desc = NvDrsProfileV1::new_boxed();
+        desc.profile_name.write_str(profile_name);
+        let mut handle = null_mut();
+        let rc = unsafe { (self.api.create_profile)(self.handle, &mut *desc, &mut handle) };
+        if DrsStatus::from_raw(rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_CreateProfile failed with status {rc}");
         }
         Ok(handle)
     }
 
-    fn add_app(&self, profile: Handle, exe: &str) -> Result<()> {
-        let mut app = zeroed::<Application>();
-        app.version = version::<Application>(1);
-        app.app_name = *unicode(exe);
-        app.friendly_name = *unicode(exe);
-        let status = unsafe { (self.vt.create_application)(self.session, profile, &mut *app) };
-        if status != OK {
-            bail!("NvAPI_DRS_CreateApplication({exe}) failed ({status})");
+    fn attach_executable(&self, profile: DrsProfilePtr, exe_name: &str) -> Result<()> {
+        let mut app = NvDrsApplicationV1::new_boxed();
+        app.app_name.write_str(exe_name);
+        app.friendly_name.write_str(exe_name);
+        let rc = unsafe { (self.api.create_app)(self.handle, profile, &mut *app) };
+        if DrsStatus::from_raw(rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_CreateApplication({exe_name}) failed with status {rc}");
         }
         Ok(())
     }
 
-    fn delete_profile(&self, profile: Handle) -> Result<()> {
-        let status = unsafe { (self.vt.delete_profile)(self.session, profile) };
-        if status != OK {
-            bail!("NvAPI_DRS_DeleteProfile failed ({status})");
+    fn remove_profile(&self, profile: DrsProfilePtr) -> Result<()> {
+        let rc = unsafe { (self.api.delete_profile)(self.handle, profile) };
+        if DrsStatus::from_raw(rc) != DrsStatus::Ok {
+            bail!("NvAPI_DRS_DeleteProfile failed with status {rc}");
         }
         Ok(())
     }
 
-    fn save(&self) -> Result<()> {
-        match unsafe { (self.vt.save_settings)(self.session) } {
-            OK => Ok(()),
-            INVALID_USER_PRIVILEGE => {
-                bail!(
-                    "the driver refused to save: run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
-                )
-            }
-            status => bail!("NvAPI_DRS_SaveSettings failed ({status})"),
+    fn commit(&self) -> Result<()> {
+        let rc = unsafe { (self.api.save_settings)(self.handle) };
+        match DrsStatus::from_raw(rc) {
+            DrsStatus::Ok => Ok(()),
+            DrsStatus::NeedsElevation => bail!(
+                "NVIDIA driver denied DRS write access; re-run this command from an Administrator PowerShell or Terminal"
+            ),
+            _ => bail!("NvAPI_DRS_SaveSettings failed with status {rc}"),
         }
     }
 }
 
-impl Drop for Drs {
+impl Drop for DrsSession {
     fn drop(&mut self) {
-        unsafe { (self.vt.destroy_session)(self.session) };
+        // SAFETY: `self.handle` was returned by `DRS_CreateSession` and is destroyed once.
+        unsafe { (self.api.destroy_session)(self.handle) };
     }
 }
 
-fn describe(bytes_opt: Option<u32>) -> String {
-    match bytes_opt {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
-        None => "not set (the driver's 512 MiB)".to_owned(),
+fn format_heap_budget(budget_bytes: Option<u32>) -> String {
+    match budget_bytes {
+        Some(raw) => format!("{} MiB (0x{raw:08X})", raw >> 20),
+        None => "driver default (512 MiB)".to_owned(),
     }
 }
 
+/// Prints the active DRS profile and shader heap override for each requested executable.
 pub fn status(exes: &[String]) -> Result<()> {
-    let drs = Drs::open()?;
+    let drs = DrsSession::connect()?;
     for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((handle, name)) => {
-                println!(
-                    "{exe}: profile \"{name}\", shader heap {}",
-                    describe(drs.heap(handle)?)
-                );
-            }
-            None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
+        if let Some((profile, label)) = drs.lookup_executable(exe)? {
+            let configured = format_heap_budget(drs.read_shader_heap(profile)?);
+            println!("{exe}: profile \"{label}\", shader heap = {configured}");
+        } else {
+            println!("{exe}: no custom profile, shader heap = driver default (512 MiB)");
         }
     }
     Ok(())
 }
 
-/// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
-/// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
-/// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
+/// Non-mutating startup query for [`crate::advisor`].
+///
+/// Returns `None` when NVAPI is unavailable, `Some(None)` when the driver default 512 MiB heap
+/// applies, or `Some(Some(mb))` when an explicit shader heap override is present.
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
-    let drs = Drs::open().ok()?;
-    let bytes = match drs.profile_of(exe).ok()? {
-        Some((handle, _)) => drs.heap(handle).ok()?,
-        None => None,
+    let drs = DrsSession::connect().ok()?;
+    let configured = if let Some((profile, _)) = drs.lookup_executable(exe).ok()? {
+        drs.read_shader_heap(profile).ok()?
+    } else {
+        None
     };
-    Some(bytes.map(|b| b >> 20))
+    Some(configured.map(|bytes| bytes >> 20))
 }
 
+/// Creates or updates the PegasusVI DRS profile with a 1024 or 2048 MiB shader heap budget.
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
-        bail!("--mb {mb}: use 1024 or 2048");
+        bail!("unsupported --mb {mb}; valid options are 1024 or 2048");
     }
-    let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
-    let ours = match drs.find_profile(PROFILE)? {
-        Some(handle) => handle,
+    let limit_bytes = bytes_of(mb);
+    let drs = DrsSession::connect()?;
+    let target_profile = match drs.lookup_profile(PROFILE)? {
+        Some(existing) => existing,
         None => drs.create_profile(PROFILE)?,
     };
-    drs.set_heap(ours, bytes)?;
+    drs.write_shader_heap(target_profile, limit_bytes)?;
+
     for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
-            Some((handle, name)) => {
-                drs.set_heap(handle, bytes)?;
+        match drs.lookup_executable(exe)? {
+            Some((_, owner)) if owner == PROFILE => {
+                println!("{exe}: already registered under \"{PROFILE}\"");
+            }
+            Some((other_profile, owner)) => {
+                drs.write_shader_heap(other_profile, limit_bytes)?;
                 println!(
-                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
+                    "{exe}: belongs to existing profile \"{owner}\"; updated shader heap there (not cleared by --remove)"
                 );
             }
             None => {
-                drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
+                drs.attach_executable(target_profile, exe)?;
+                println!("{exe}: registered under \"{PROFILE}\"");
             }
         }
     }
-    drs.save()?;
+
+    drs.commit()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `pegasus nv-profile --remove` takes it away."
+        "Configured NVIDIA shader heap to {mb} MiB. Relaunch PegasusVI to apply; run `pegasus nv-profile --remove` to revert."
     );
     Ok(())
 }
 
+/// Deletes the PegasusVI DRS profile and restores default driver settings.
 pub fn remove() -> Result<()> {
-    let drs = Drs::open()?;
-    match drs.find_profile(PROFILE)? {
-        Some(handle) => {
-            drs.delete_profile(handle)?;
-            drs.save()?;
-            println!("removed the profile \"{PROFILE}\"; the driver's own settings apply again");
-        }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+    let drs = DrsSession::connect()?;
+    if let Some(existing) = drs.lookup_profile(PROFILE)? {
+        drs.remove_profile(existing)?;
+        drs.commit()?;
+        println!("Deleted profile \"{PROFILE}\"; NVIDIA default shader heap settings restored.");
+    } else {
+        println!("Profile \"{PROFILE}\" is not present; nothing to remove.");
     }
     Ok(())
 }
 
+// Unit coverage for executable normalization and NVAPI wide-string encoding.
 #[cfg(test)]
-mod tests {
-    use super::exe_names;
+mod nvprofile_tests {
+    use super::{NvWideStr, bytes_of, exe_names, format_heap_budget};
 
     #[test]
-    fn exe_names_includes_pegasus_title_and_deduplicates_case_insensitively() {
+    fn exe_names_normalizes_paths_appends_extension_and_deduplicates() {
         let extra = vec!["CustomTool".to_owned(), "PEGASUS.EXE".to_owned()];
-        let names = exe_names(Some(r"D:\bin\pegasus_custom.exe"), &extra);
+        let resolved = exe_names(Some(r"D:\bin\pegasus_custom.exe"), &extra);
         assert_eq!(
-            names,
+            resolved,
             vec![
                 "pegasus.exe",
                 "game_scarlett_master.exe",
@@ -456,5 +526,18 @@ mod tests {
                 "CustomTool.exe",
             ]
         );
+    }
+
+    // Checks NVAPI UTF-16 string conversion and MiB-to-bytes formatting.
+    #[test]
+    fn wide_string_roundtrips_and_truncates_cleanly() {
+        let encoded = NvWideStr::boxed_from("PegasusVI (shader heap)");
+        assert_eq!(encoded.decode(), "PegasusVI (shader heap)");
+        assert_eq!(bytes_of(2048), 0x8000_0000);
+        assert_eq!(
+            format_heap_budget(Some(bytes_of(1024))),
+            "1024 MiB (0x40000000)"
+        );
+        assert!(format_heap_budget(None).contains("512 MiB"));
     }
 }

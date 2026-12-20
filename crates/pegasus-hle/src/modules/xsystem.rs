@@ -1,54 +1,50 @@
-//! XSystem: the console's identity and sandbox, and how analytics describe
-//! the device. Fixed values: one offline retail console, the model the user
-//! chose ([`pegasus_gpu::console`]).
+//! `XSystem` runtime identity, analytics descriptor, and OEM `ConsoleMode`
+//! registry virtualization.
+//!
+//! Reports a single offline retail console matching the active profile selected
+//! in [`pegasus_gpu::console`].
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put_string,
-};
+use pegasus_gpu::console::{self, Console};
 
-pub const PROVIDER: Guid = Guid::new(
+use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, VtableBuilder, put_string};
+
+pub const PROVIDER: Guid = Guid::from_groups(
     0xe349_bd1a,
     0xfc20,
     0x4e40,
-    [0xb9, 0x9c, 0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f],
+    0xb99c,
+    [0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f],
 );
 
-/// The interface as Minecraft (2022) asks for it; an older table
-/// ended before the device id.
-pub const IID: Guid = Guid::new(
+pub const IID: Guid = Guid::from_groups(
     0x6fd7_1f09,
     0x7513,
     0x49f0,
-    [0x89, 0xbc, 0xbf, 0xaf, 0x5d, 0xf6, 0xf8, 0x52],
+    0x89bc,
+    [0xbf, 0xaf, 0x5d, 0xf6, 0xf8, 0x52],
 );
 
-/// Analytics information; its interface id is the provider's.
-pub const ANALYTICS: Guid = Guid::new(
-    0xb884_675d,
-    0xb738,
-    0x4a9c,
-    [0x81, 0x5d, 0x9a, 0x9a, 0x1e, 0x0c, 0x6c, 0x9b],
-);
-
-/// 38 characters (39 bytes with the NUL).
-const CONSOLE_ID: &str = "00000000000000000000000000000000000001";
-/// The retail sandbox.
-const SANDBOX: &str = "RETAIL";
-/// Base64 of 32 bytes: 44 characters (45 bytes with the NUL).
-const DEVICE_ID: &str = "VkljdG9yeSBvZmZsaW5lIGRldmljZSBpZGVudGl0eSE=";
-
-pub static OBJECT: Object = Object::new("system", &VTABLE);
-pub static ANALYTICS_OBJECT: Object = Object::new("analytics", &ANALYTICS_VTABLE);
-
-/// The interface as the title (2026) asks for it; it calls the
-/// same three slots (0x18, 0x20, 0x28) with the same arguments.
-pub const IID_2026: Guid = Guid::new(
+/// Retail 2026 interface GUID sharing slots `0x18`, `0x20`, and `0x28`.
+pub const IID_2026: Guid = Guid::from_groups(
     0x1861_cf2e,
     0xe18b,
     0x4834,
-    [0xa9, 0xf5, 0xb4, 0xa4, 0xe6, 0xef, 0xb4, 0xcf],
+    0xa9f5,
+    [0xb4, 0xa4, 0xe6, 0xef, 0xb4, 0xcf],
 );
+
+/// Analytics descriptor provider/interface GUID.
+pub const ANALYTICS: Guid = Guid::from_groups(
+    0xb884_675d,
+    0xb738,
+    0x4a9c,
+    0x815d,
+    [0x9a, 0x9a, 0x1e, 0x0c, 0x6c, 0x9b],
+);
+
+pub static OBJECT: Object = Object::new("system", &VTABLE);
+pub static ANALYTICS_OBJECT: Object = Object::new("analytics", &ANALYTICS_VTABLE);
 
 pub const INTERFACES: &[Interface] = &[
     (PROVIDER, IID, &OBJECT),
@@ -56,252 +52,396 @@ pub const INTERFACES: &[Interface] = &[
     (ANALYTICS, ANALYTICS, &ANALYTICS_OBJECT),
 ];
 
+/// Fixed 38-character console identifier (`39` bytes with NUL).
+const OFFLINE_CONSOLE_ID: &str = "00000000000000000000000000000000000001";
+/// Retail sandbox identifier.
+const OFFLINE_SANDBOX_ID: &str = "RETAIL";
+/// Fixed 44-character base64 device identifier (`45` bytes with NUL).
+const OFFLINE_DEVICE_ID: &str = "VkljdG9yeSBvZmZsaW5lIGRldmljZSBpZGVudGl0eSE=";
+
 type This = *const Object;
 
-extern "system" fn console_id(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    put_string(CONSOLE_ID, size, buffer, used)
-}
-extern "system" fn sandbox_id(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    put_string(SANDBOX, size, buffer, used)
-}
-/// The device id this title sees (titles see different ones).
-extern "system" fn device_id(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    put_string(DEVICE_ID, size, buffer, used)
-}
-
-#[repr(C)]
+/// Binary-compatible `XVersion` (`8` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Version {
-    pub major: u16,
-    pub minor: u16,
-    pub build: u16,
-    pub revision: u16,
+    pub major_ver: u16,
+    pub minor_ver: u16,
+    pub build_num: u16,
+    pub rev_num: u16,
 }
+const _: () = assert!(size_of::<Version>() == 8);
 
+/// Binary-compatible `XSystemAnalyticsInfo` (`144` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct AnalyticsInfo {
-    pub os: Version,
-    pub hosting_os: Version,
-    /// NUL-terminated.
-    pub family: [u8; 64],
-    pub form: [u8; 64],
+    pub os_version: Version,
+    pub hosting_os_version: Version,
+    pub device_family: [u8; 64],
+    pub device_form: [u8; 64],
 }
+const _: () = assert!(size_of::<AnalyticsInfo>() == 144);
 
-const OS: Version = Version {
-    major: 10,
-    minor: 0,
-    build: 22000,
-    revision: 0,
+const CONSOLE_OS_VERSION: Version = Version {
+    major_ver: 10,
+    minor_ver: 0,
+    build_num: 22000,
+    rev_num: 0,
 };
 
-fn text(s: &str) -> [u8; 64] {
-    let mut out = [0; 64];
-    out[..s.len()].copy_from_slice(s.as_bytes());
-    out
+fn encode_fixed_cstr(value: &str) -> [u8; 64] {
+    let mut slot = [0u8; 64];
+    let bytes = value.as_bytes();
+    let count = bytes.len().min(slot.len() - 1);
+    slot[..count].copy_from_slice(&bytes[..count]);
+    slot
 }
 
-fn analytics_for(console: pegasus_gpu::console::Console) -> AnalyticsInfo {
+fn build_analytics_info(profile: Console) -> AnalyticsInfo {
     AnalyticsInfo {
-        os: OS,
-        hosting_os: OS,
-        family: text("Xbox"),
-        form: text(console.analytics_form()),
+        os_version: CONSOLE_OS_VERSION,
+        hosting_os_version: CONSOLE_OS_VERSION,
+        device_family: encode_fixed_cstr("Xbox"),
+        device_form: encode_fixed_cstr(profile.analytics_form()),
     }
 }
 
-/// A struct this large comes back through the caller's buffer, whose
-/// address is also the return value.
-extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
-    let info = analytics_for(pegasus_gpu::console::current());
-    // SAFETY: the caller passes room for the struct.
-    unsafe { out.write(info) };
+extern "system" fn get_console_id(
+    _: This,
+    buffer_size: usize,
+    buffer: *mut u8,
+    used: *mut usize,
+) -> HRESULT {
+    put_string(OFFLINE_CONSOLE_ID, buffer_size, buffer, used)
+}
+
+extern "system" fn get_sandbox_id(
+    _: This,
+    buffer_size: usize,
+    buffer: *mut u8,
+    used: *mut usize,
+) -> HRESULT {
+    put_string(OFFLINE_SANDBOX_ID, buffer_size, buffer, used)
+}
+
+extern "system" fn get_device_id(
+    _: This,
+    buffer_size: usize,
+    buffer: *mut u8,
+    used: *mut usize,
+) -> HRESULT {
+    put_string(OFFLINE_DEVICE_ID, buffer_size, buffer, used)
+}
+
+/// Hidden-sret ABI: populates caller-owned `AnalyticsInfo` and returns its address.
+extern "system" fn get_analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    let snapshot = build_analytics_info(console::current());
+    // SAFETY: Title allocates full `AnalyticsInfo` return buffer per x64 MSVC ABI.
+    unsafe { out.write(snapshot) };
     out
 }
 
-static VTABLE: Methods<6> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    console_id as *const (), // 0x18, by the older table; titles seen do not call it
-    sandbox_id as *const (), // 0x20
-    device_id as *const (),  // 0x28
-]);
+static VTABLE: Methods<6> = VtableBuilder::<6>::with_iunknown()
+    .bind(0x18, get_console_id as *const ())
+    .bind(0x20, get_sandbox_id as *const ())
+    .bind(0x28, get_device_id as *const ())
+    .finish();
 
-static ANALYTICS_VTABLE: Methods<4> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    analytics_info as *const (), // 0x18
-]);
+static ANALYTICS_VTABLE: Methods<4> = VtableBuilder::<4>::with_iunknown()
+    .bind(0x18, get_analytics_info as *const ())
+    .finish();
 
-/// The device type is not a runtime call: code linked into the title reads
-/// `ConsoleMode` from this key (`RegOpenKeyW`, `RegQueryValueExW`) and
-/// takes a missing value for a PC.
+/// Virtualizes `HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM\ConsoleMode`
+/// so title CRT/SDK device-type probes observe the selected Xbox hardware model
+/// without touching the host registry.
 mod device_type {
     #![allow(non_snake_case)]
 
     use std::ffi::c_void;
+    use std::ptr;
 
     use pegasus_gpu::console::{self, Console};
 
     use crate::modules::files::host;
     use crate::{HleModule, hle_export};
 
-    type Key = *mut c_void;
-    const LOCAL_MACHINE: Key = 0xffff_ffff_8000_0002_u64 as Key;
-    const KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
-    const VALUE: &str = "ConsoleMode";
-    const SUCCESS: u32 = 0;
-    const FILE_NOT_FOUND: u32 = 2;
-    const INVALID_PARAMETER: u32 = 87;
-    const MORE_DATA: u32 = 234;
-    const DWORD: u32 = 4;
+    type HKey = *mut c_void;
 
-    /// Stands for the key; never a host handle value.
-    static OEM: u8 = 0;
-    fn oem() -> Key {
-        (&raw const OEM).cast_mut().cast()
+    const HKEY_LOCAL_MACHINE: HKey = 0xffff_ffff_8000_0002_u64 as HKey;
+    const OEM_SUBKEY_PATH: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
+    const CONSOLE_MODE_VALUE: &str = "ConsoleMode";
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_MORE_DATA: u32 = 234;
+    const REG_DWORD: u32 = 4;
+
+    /// Synthetic sentinel address representing the virtual OEM key.
+    static VIRTUAL_OEM_KEY: u8 = 0;
+
+    fn virtual_key_handle() -> HKey {
+        ptr::from_ref(&VIRTUAL_OEM_KEY).cast_mut().cast()
     }
 
-    /// What the title's code maps to each model's device type.
-    pub(super) fn console_mode(console: Console) -> u32 {
-        match console {
+    /// Registry DWORD value mapped by GDK title code to `XSystemDeviceType`.
+    pub(super) fn console_mode_dword(profile: Console) -> u32 {
+        match profile {
             Console::SeriesX | Console::Ps5Pro => 0x64,
             Console::SeriesS => 0x60,
         }
     }
 
-    fn is(text: *const u16, expected: &str) -> bool {
-        if text.is_null() {
+    /// Case-insensitive comparison of a NUL-terminated UTF-16 string against an ASCII literal.
+    fn utf16_eq_ascii_ignore_case(wide: *const u16, expected_ascii: &str) -> bool {
+        if wide.is_null() {
             return false;
         }
-        // SAFETY: the title passes a NUL-terminated string.
-        let text = unsafe {
-            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
-        };
-        text.eq_ignore_ascii_case(expected)
+        debug_assert!(expected_ascii.is_ascii());
+        for (offset, target_byte) in expected_ascii.bytes().chain(Some(0u8)).enumerate() {
+            // SAFETY: Caller passes a NUL-terminated UTF-16 buffer; mismatch or NUL stops reads.
+            let code_unit = unsafe { *wide.add(offset) };
+            if code_unit > 0x7f || !(code_unit as u8).eq_ignore_ascii_case(&target_byte) {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Opens our key for its path; the key has no subkeys. `None`: not
-    /// ours, ask the host.
-    fn open(root: Key, sub: *const u16, out: *mut Key) -> Option<u32> {
-        if root == oem() {
-            return Some(FILE_NOT_FOUND);
+    /// Intercepts opens targeting the virtual OEM key or any descendant of it.
+    fn intercept_open(parent: HKey, subkey: *const u16, out_key: *mut HKey) -> Option<u32> {
+        if parent == virtual_key_handle() {
+            return Some(ERROR_FILE_NOT_FOUND);
         }
-        if root == LOCAL_MACHINE && is(sub, KEY) && !out.is_null() {
-            // SAFETY: checked non-null; the title passes room for a key.
-            unsafe { out.write(oem()) };
-            return Some(SUCCESS);
+        if parent == HKEY_LOCAL_MACHINE
+            && !out_key.is_null()
+            && utf16_eq_ascii_ignore_case(subkey, OEM_SUBKEY_PATH)
+        {
+            // SAFETY: Non-null output pointer receives one `HKey`.
+            unsafe { out_key.write(virtual_key_handle()) };
+            return Some(ERROR_SUCCESS);
         }
         None
     }
 
-    // Our titles import only these registry functions (and `RegOpenKeyExW`
-    // below), so no other call can reach the host with our key.
-    pub extern "system" fn RegOpenKeyW(root: Key, sub: *const u16, out: *mut Key) -> u32 {
-        open(root, sub, out).unwrap_or_else(|| {
-            host!("advapi32.dll", "RegOpenKeyW": extern "system" fn(Key, *const u16, *mut Key) -> u32)(
-                root, sub, out,
-            )
-        })
+    fn answer_console_mode_query(
+        value_name: *const u16,
+        out_type: *mut u32,
+        out_data: *mut u8,
+        in_out_bytes: *mut u32,
+    ) -> u32 {
+        if !utf16_eq_ascii_ignore_case(value_name, CONSOLE_MODE_VALUE) {
+            return ERROR_FILE_NOT_FOUND;
+        }
+        if !out_data.is_null() && in_out_bytes.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+
+        const DWORD_BYTES: u32 = size_of::<u32>() as u32;
+        if !out_type.is_null() {
+            // SAFETY: Caller supplied writable `u32` type output.
+            unsafe { out_type.write(REG_DWORD) };
+        }
+        if out_data.is_null() {
+            if !in_out_bytes.is_null() {
+                // SAFETY: Size-only probe writes required byte length without reading old value.
+                unsafe { in_out_bytes.write(DWORD_BYTES) };
+            }
+            return ERROR_SUCCESS;
+        }
+
+        // SAFETY: Both `out_data` and `in_out_bytes` were checked non-null above.
+        let provided = unsafe { in_out_bytes.replace(DWORD_BYTES) };
+        if provided < DWORD_BYTES {
+            return ERROR_MORE_DATA;
+        }
+
+        let profile = console::current();
+        let mode_value = console_mode_dword(profile);
+        // SAFETY: Caller confirmed `provided >= 4` bytes; buffer need not be 4-byte aligned.
+        unsafe { out_data.cast::<u32>().write_unaligned(mode_value) };
+        tracing::debug!(
+            profile = profile.name(),
+            "xsystem console device type queried"
+        );
+        ERROR_SUCCESS
+    }
+
+    pub extern "system" fn RegOpenKeyW(root: HKey, subkey: *const u16, out_key: *mut HKey) -> u32 {
+        if let Some(status) = intercept_open(root, subkey, out_key) {
+            return status;
+        }
+        let host_fn = host!(
+            "advapi32.dll",
+            "RegOpenKeyW": extern "system" fn(HKey, *const u16, *mut HKey) -> u32
+        );
+        host_fn(root, subkey, out_key)
     }
 
     pub extern "system" fn RegOpenKeyExW(
-        root: Key,
-        sub: *const u16,
+        root: HKey,
+        subkey: *const u16,
         options: u32,
-        access: u32,
-        out: *mut Key,
+        sam_desired: u32,
+        out_key: *mut HKey,
     ) -> u32 {
-        open(root, sub, out).unwrap_or_else(|| {
-            host!("advapi32.dll", "RegOpenKeyExW": extern "system" fn(
-                Key, *const u16, u32, u32, *mut Key,
-            ) -> u32)(root, sub, options, access, out)
-        })
+        if let Some(status) = intercept_open(root, subkey, out_key) {
+            return status;
+        }
+        let host_fn = host!(
+            "advapi32.dll",
+            "RegOpenKeyExW": extern "system" fn(HKey, *const u16, u32, u32, *mut HKey) -> u32
+        );
+        host_fn(root, subkey, options, sam_desired, out_key)
     }
 
     pub extern "system" fn RegQueryValueExW(
-        key: Key,
-        name: *const u16,
+        key: HKey,
+        value_name: *const u16,
         reserved: *mut u32,
-        kind: *mut u32,
-        data: *mut u8,
-        size: *mut u32,
+        out_type: *mut u32,
+        out_data: *mut u8,
+        in_out_bytes: *mut u32,
     ) -> u32 {
-        if key != oem() {
-            return host!("advapi32.dll", "RegQueryValueExW": extern "system" fn(
-                Key, *const u16, *mut u32, *mut u32, *mut u8, *mut u32,
-            ) -> u32)(key, name, reserved, kind, data, size);
+        if key == virtual_key_handle() {
+            return answer_console_mode_query(value_name, out_type, out_data, in_out_bytes);
         }
-        if !is(name, VALUE) {
-            return FILE_NOT_FOUND;
-        }
-        if !data.is_null() && size.is_null() {
-            return INVALID_PARAMETER;
-        }
-        // SAFETY: the title passes valid or null pointers, sized by `size`.
-        unsafe {
-            if !kind.is_null() {
-                kind.write(DWORD);
-            }
-            if size.is_null() {
-                return SUCCESS;
-            }
-            let room = size.read();
-            size.write(4);
-            if data.is_null() {
-                return SUCCESS;
-            }
-            if room < 4 {
-                return MORE_DATA;
-            }
-            let profile = console::current();
-            let mode_dword = console_mode(profile);
-            std::ptr::write_unaligned(data.cast::<u32>(), mode_dword);
-        }
-        tracing::debug!(
-            profile = console::current().name(),
-            "xsystem console device type queried"
+        let host_fn = host!(
+            "advapi32.dll",
+            "RegQueryValueExW": extern "system" fn(
+                HKey, *const u16, *mut u32, *mut u32, *mut u8, *mut u32
+            ) -> u32
         );
-        SUCCESS
+        host_fn(key, value_name, reserved, out_type, out_data, in_out_bytes)
     }
 
-    pub extern "system" fn RegCloseKey(key: Key) -> u32 {
-        if key == oem() {
-            return SUCCESS;
+    pub extern "system" fn RegCloseKey(key: HKey) -> u32 {
+        if key == virtual_key_handle() {
+            return ERROR_SUCCESS;
         }
-        host!("advapi32.dll", "RegCloseKey": extern "system" fn(Key) -> u32)(key)
+        let host_fn = host!("advapi32.dll", "RegCloseKey": extern "system" fn(HKey) -> u32);
+        host_fn(key)
     }
 
     pub(crate) fn module() -> HleModule {
+        let reg_exports = [
+            hle_export!(RegOpenKeyW),
+            hle_export!(RegOpenKeyExW),
+            hle_export!(RegQueryValueExW),
+            hle_export!(RegCloseKey),
+        ];
         HleModule {
             name: "device type",
             dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
-            exports: vec![
-                hle_export!(RegOpenKeyW),
-                hle_export!(RegOpenKeyExW),
-                hle_export!(RegQueryValueExW),
-                hle_export!(RegCloseKey),
-            ],
+            exports: reg_exports.to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    mod oem_registry_tests {
+        use super::*;
+        use std::ptr::{null, null_mut};
+
+        fn to_wide_nul(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(Some(0)).collect()
+        }
+
+        #[test]
+        fn virtual_oem_key_answers_console_mode_and_never_escapes() {
+            let mut key: HKey = null_mut();
+            let subkey = to_wide_nul(&OEM_SUBKEY_PATH.to_lowercase());
+            assert_eq!(
+                intercept_open(HKEY_LOCAL_MACHINE, subkey.as_ptr(), &mut key),
+                Some(ERROR_SUCCESS)
+            );
+            assert_eq!(key, virtual_key_handle());
+            assert_eq!(
+                intercept_open(key, null(), null_mut()),
+                Some(ERROR_FILE_NOT_FOUND)
+            );
+            assert_eq!(RegCloseKey(key), ERROR_SUCCESS);
+
+            let value_name = to_wide_nul("consoleMODE");
+            let mut reg_type = 0u32;
+            let mut len = 99u32;
+            assert_eq!(
+                answer_console_mode_query(value_name.as_ptr(), &mut reg_type, null_mut(), &mut len),
+                ERROR_SUCCESS
+            );
+            assert_eq!(reg_type, REG_DWORD);
+            assert_eq!(len, 4);
+
+            let mut unaligned = [0xeeu8; 5];
+            let dst = unaligned[1..].as_mut_ptr();
+            assert_eq!(
+                answer_console_mode_query(value_name.as_ptr(), &mut reg_type, dst, null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            let mut short_len = 2u32;
+            assert_eq!(
+                answer_console_mode_query(value_name.as_ptr(), &mut reg_type, dst, &mut short_len),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(short_len, 4);
+            assert_eq!(unaligned, [0xee; 5]);
+
+            assert_eq!(
+                answer_console_mode_query(value_name.as_ptr(), &mut reg_type, dst, &mut short_len),
+                ERROR_SUCCESS
+            );
+            assert_eq!(unaligned[0], 0xee);
+            assert_eq!(
+                unaligned[1..],
+                console_mode_dword(console::current()).to_ne_bytes()
+            );
         }
     }
 }
+
 pub(crate) use device_type::module;
 
 #[cfg(test)]
 mod tests {
-    use pegasus_gpu::console::Console;
-
-    use super::{analytics_for, device_type, text};
+    use super::*;
+    use crate::modules::xgameruntime::S_OK;
 
     #[test]
-    fn console_mode_and_analytics_report_xbox_hardware() {
+    fn analytics_and_console_mode_align_per_hardware_profile() {
         for profile in [Console::SeriesX, Console::Ps5Pro] {
-            assert_eq!(device_type::console_mode(profile), 0x64);
-            assert_eq!(analytics_for(profile).form, text("Xbox Series X"));
+            assert_eq!(device_type::console_mode_dword(profile), 0x64);
+            assert_eq!(
+                build_analytics_info(profile).device_form,
+                encode_fixed_cstr("Xbox Series X")
+            );
         }
-        assert_eq!(device_type::console_mode(Console::SeriesS), 0x60);
-        assert_eq!(analytics_for(Console::SeriesS).form, text("Xbox Series S"));
+        assert_eq!(device_type::console_mode_dword(Console::SeriesS), 0x60);
+        assert_eq!(
+            build_analytics_info(Console::SeriesS).device_form,
+            encode_fixed_cstr("Xbox Series S")
+        );
+    }
+
+    #[test]
+    fn system_string_getters_return_expected_offline_identities() {
+        let mut buf = [0u8; 64];
+        let mut used = 0usize;
+        assert_eq!(
+            get_sandbox_id(&OBJECT, buf.len(), buf.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(&buf[..used], b"RETAIL\0");
+
+        assert_eq!(
+            get_console_id(&OBJECT, buf.len(), buf.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 39);
+
+        assert_eq!(
+            get_device_id(&OBJECT, buf.len(), buf.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 45);
     }
 }

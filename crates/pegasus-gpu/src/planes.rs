@@ -80,18 +80,20 @@ pub(crate) const fn composite_mode(
     overlay: bool,
     space: PlaneSpace,
 ) -> CompositeMode {
+    use CompositeMode as Mode;
     match (hdr_out, overlay, space) {
-        (true, true, PlaneSpace::Pq) => CompositeMode::PqPass,
-        (true, true, _) => CompositeMode::SdrToPq,
-        (true, false, PlaneSpace::Sdr) => CompositeMode::SdrToPq,
-        (true, false, _) => CompositeMode::PqPass,
-        (false, _, PlaneSpace::Pq) => CompositeMode::PqToSdr,
-        (false, _, _) => CompositeMode::SdrPass,
+        (true, true, PlaneSpace::Pq) => Mode::PqPass,
+        (true, true, _) => Mode::SdrToPq,
+        (true, false, PlaneSpace::Sdr) => Mode::SdrToPq,
+        (true, false, _) => Mode::PqPass,
+        (false, _, PlaneSpace::Pq) => Mode::PqToSdr,
+        (false, _, _) => Mode::SdrPass,
     }
 }
 
 const fn mode_bits(mode: CompositeMode, overlay: bool) -> u32 {
-    mode as u32 | if overlay { FLAG_PREMULTIPLIED } else { 0 }
+    let flag = if overlay { FLAG_PREMULTIPLIED } else { 0 };
+    (mode as u32) | flag
 }
 
 const SPACE_UNDECLARED: u32 = u32::MAX;
@@ -107,22 +109,23 @@ pub(crate) fn note_plane_spaces(world: Option<u32>, ui: Option<u32>) {
     let world_was = WORLD_SPACE.swap(world, Ordering::Relaxed);
     let ui_was = UI_SPACE.swap(ui, Ordering::Relaxed);
     if world_was != world || ui_was != ui {
+        let world_kind = space_of(world);
+        let ui_kind = space_of(ui);
         tracing::info!(
             subsystem = crate::hdr::HDR_IDENTITY,
             world = world as i64,
             ui = ui as i64,
-            world_kind = ?space_of(world),
-            ui_kind = ?space_of(ui),
-            "present: plane color spaces declared by the title"
+            ?world_kind,
+            ?ui_kind,
+            "present: title updated plane color spaces"
         );
     }
 }
 
 fn space_of(raw: u32) -> PlaneSpace {
-    if raw == SPACE_UNDECLARED {
-        PlaneSpace::Unknown
-    } else {
-        PlaneSpace::from_dxgi(raw)
+    match raw {
+        SPACE_UNDECLARED => PlaneSpace::Unknown,
+        code => PlaneSpace::from_dxgi(code),
     }
 }
 
@@ -161,37 +164,42 @@ pub(crate) fn back_buffer_is_pq() -> bool {
     crate::hdr::hdr_active()
 }
 
-static EXPOSURE_EV_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+const EXPOSURE_EPSILON: f32 = 1e-4;
+const EXPOSURE_MIN_EV: f32 = -2.0;
+const EXPOSURE_MAX_EV: f32 = 2.0;
+static LIVE_EXPOSURE_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, `0.0` = neutral).
+/// Configures the real-time exposure trim in EV (`-2.0..=2.0`; `0.0` disables trim).
 pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() {
-        (ev as f32).clamp(-2.0, 2.0)
+    let sanitized = if ev.is_finite() {
+        (ev as f32).clamp(EXPOSURE_MIN_EV, EXPOSURE_MAX_EV)
     } else {
         0.0
     };
-    EXPOSURE_EV_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    LIVE_EXPOSURE_BITS.store(sanitized.to_bits(), Ordering::Relaxed);
 }
 
-/// Returns the current exposure offset in EV.
+/// Reads the currently active exposure trim in EV.
 pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV_BITS.load(Ordering::Relaxed))
+    let bits = LIVE_EXPOSURE_BITS.load(Ordering::Relaxed);
+    f32::from_bits(bits)
 }
 
-/// Returns whether a non-zero exposure offset is currently active.
+/// Indicates whether a non-neutral EV trim is applied during compositing.
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+    let ev = exposure_ev();
+    ev.abs() > EXPOSURE_EPSILON
 }
 
-/// Formats the localized status text for the settings overlay.
+/// Builds the localized overlay readout describing the active exposure trim.
 pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
+    let current = exposure_ev();
+    if current.abs() <= EXPOSURE_EPSILON {
         return String::new();
     }
-    let sign_ev = format!("{ev:+.2}");
-    let gain = format!("{:.2}", ev.exp2());
-    pegasus_core::i18n::format("status.exposure_active", &[&sign_ev, &gain])
+    let formatted_ev = format!("{current:+.2}");
+    let linear_mult = format!("{:.2}", current.exp2());
+    pegasus_core::i18n::format("status.exposure_active", &[&formatted_ev, &linear_mult])
 }
 
 const SRV_RING_SLOTS: u32 = 64;
@@ -235,29 +243,28 @@ impl Compositor {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: d3d12::D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
-        let root_params = [
-            d3d12::D3D12_ROOT_PARAMETER {
-                ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: d3d12::D3D12_ROOT_DESCRIPTOR_TABLE {
-                        NumDescriptorRanges: 1,
-                        pDescriptorRanges: &srv_range,
-                    },
+        let srv_table = d3d12::D3D12_ROOT_PARAMETER {
+            ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
+            Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: d3d12::D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &srv_range,
                 },
-                ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
             },
-            d3d12::D3D12_ROOT_PARAMETER {
-                ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
-                    Constants: d3d12::D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: 0,
-                        Num32BitValues: ROOT_CONSTANTS,
-                    },
+        };
+        let push_consts = d3d12::D3D12_ROOT_PARAMETER {
+            ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
+            Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
+                Constants: d3d12::D3D12_ROOT_CONSTANTS {
+                    Num32BitValues: ROOT_CONSTANTS,
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
                 },
-                ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
             },
-        ];
+        };
+        let root_params = [srv_table, push_consts];
         let static_sampler = d3d12::D3D12_STATIC_SAMPLER_DESC {
             Filter: d3d12::D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: d3d12::D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -401,51 +408,66 @@ fn is_approx_16_9(w: u32, h: u32) -> bool {
     (ratio - sixteen_nine).abs() / sixteen_nine < 0.01
 }
 
-/// Fit an existing picture only when the client has a different aspect.
-/// A native picture takes the full viewport, including on non-16:9 displays.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] < 320 || win[1] < 320 {
+/// Computes a letterboxed or pillarboxed viewport whenever the window client aspect differs
+/// materially from the swap-chain back-buffer aspect; returns `None` for full-frame output.
+fn aspect_viewport_for(backbuffer: [u32; 2], client: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
+    const MIN_CLIENT_EDGE: u32 = 320;
+    const ASPECT_TOLERANCE: f32 = 0.01;
+    const SQUARE_GUARD: f32 = 0.02;
+
+    let [bb_w, bb_h] = backbuffer;
+    let [cl_w, cl_h] = client;
+    if bb_w == 0 || bb_h == 0 || cl_w < MIN_CLIENT_EDGE || cl_h < MIN_CLIENT_EDGE {
         return None;
     }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - 1.0).abs() < 0.02 || (win_ar - buf_ar).abs() / buf_ar < 0.01 {
+
+    let target_aspect = bb_w as f32 / bb_h as f32;
+    let window_aspect = cl_w as f32 / cl_h as f32;
+    let near_square = (window_aspect - 1.0).abs() < SQUARE_GUARD;
+    let aspect_matches = (window_aspect - target_aspect).abs() / target_aspect < ASPECT_TOLERANCE;
+    if near_square || aspect_matches {
         return None;
     }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
-        let vh = bh * (win_ar / buf_ar);
-        (0.0, (bh - vh) * 0.5, bw, vh)
-    } else {
-        let vw = bw * (buf_ar / win_ar);
-        ((bw - vw) * 0.5, 0.0, vw, bh)
-    };
-    Some(d3d12::D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
+
+    let full_w = bb_w as f32;
+    let full_h = bb_h as f32;
+    let mut vp = d3d12::D3D12_VIEWPORT {
         MinDepth: 0.0,
         MaxDepth: 1.0,
-    })
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: full_w,
+        Height: full_h,
+    };
+    if window_aspect < target_aspect {
+        let fitted_h = full_h * (window_aspect / target_aspect);
+        vp.TopLeftY = (full_h - fitted_h) * 0.5;
+        vp.Height = fitted_h;
+    } else {
+        let fitted_w = full_w * (target_aspect / window_aspect);
+        vp.TopLeftX = (full_w - fitted_w) * 0.5;
+        vp.Width = fitted_w;
+    }
+    Some(vp)
 }
 
-/// Returns the viewport for a mismatched client unless `PEGASUS_STRETCH=1`.
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
-    static STRETCH_ENABLED: OnceLock<bool> = OnceLock::new();
-    if *STRETCH_ENABLED
-        .get_or_init(|| pegasus_core::env::var("PEGASUS_STRETCH").is_ok_and(|s| s.trim() == "1"))
-    {
+/// Returns a fitted presentation viewport for mismatched client aspects unless `PEGASUS_STRETCH=1`.
+pub(crate) fn aspect_viewport(backbuffer: [u32; 2]) -> Option<d3d12::D3D12_VIEWPORT> {
+    static STRETCH_OVERRIDE: OnceLock<bool> = OnceLock::new();
+    let stretch = *STRETCH_OVERRIDE.get_or_init(|| {
+        pegasus_core::env::var("PEGASUS_STRETCH").is_ok_and(|raw| raw.trim() == "1")
+    });
+    if stretch {
         return None;
     }
-    if let Some(mon) = crate::host::shown_monitor_size()
-        && is_approx_16_9(mon[0], mon[1])
-        && is_approx_16_9(buf[0], buf[1])
-    {
+    let mon_is_16_9 = crate::host::shown_monitor_size().is_some_and(|mon| {
+        is_approx_16_9(mon[0], mon[1]) && is_approx_16_9(backbuffer[0], backbuffer[1])
+    });
+    if mon_is_16_9 {
         return None;
     }
-    let client = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, client)
+    let client_dims = crate::host::shown_client_size()?;
+    aspect_viewport_for(backbuffer, client_dims)
 }
 
 /// Composites `plane` onto swap-chain `back` buffer using `cmd_list`.
@@ -567,7 +589,8 @@ pub(crate) fn record_with_viewport(
             root_consts.as_ptr().cast(),
             0,
         );
-        if !blend_alpha && letterbox_vp.is_some() {
+        let clear_bars = !blend_alpha && letterbox_vp.is_some();
+        if clear_bars {
             cmd_list.ClearRenderTargetView(rtv_handle, &[0.0, 0.0, 0.0, 1.0], None);
         }
         cmd_list.OMSetRenderTargets(1, Some(&rtv_handle), false, None);
@@ -579,9 +602,14 @@ pub(crate) fn record_with_viewport(
     true
 }
 
+// Unit coverage for two-plane color spaces, viewport aspect fitting, and HLSL constants.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod plane_compositor_tests {
+    use super::{
+        COMPOSITE_HLSL, CompositeMode, FLAG_PREMULTIPLIED, PlaneSpace, SPACE_UNDECLARED,
+        aspect_viewport_for, composite_mode, mode_bits, space_of, world_is_pq_for,
+    };
+    use windows::core::s;
 
     #[test]
     fn native_and_proportionally_fitted_clients_use_the_full_picture() {
@@ -601,25 +629,29 @@ mod tests {
     }
 
     #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        let vp_16_10 = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp_16_10.TopLeftX, 0.0);
-        assert!((vp_16_10.Height - 1944.0).abs() < 0.5);
-        assert!((vp_16_10.TopLeftY - 108.0).abs() < 0.5);
-        let vp_21_9 = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(vp_21_9.TopLeftY, 0.0);
-        assert!((vp_21_9.Width - 2857.67).abs() < 1.0);
-        let vp_32_9 = aspect_viewport_for([2560, 1440], [5120, 1440]).unwrap();
-        assert_eq!(vp_32_9.TopLeftY, 0.0);
-        assert!((vp_32_9.Width - 1280.0).abs() < 0.5);
-        assert!((vp_32_9.TopLeftX - 640.0).abs() < 0.5);
+    fn letterbox_and_pillarbox_viewports_fit_non_16_9_clients() {
+        for same_16_9 in [[1920, 1080], [2560, 1440]] {
+            assert!(aspect_viewport_for([3840, 2160], same_16_9).is_none());
+        }
+        let tall_16_10 = aspect_viewport_for([3840, 2160], [1920, 1200]).expect("16:10 letterbox");
+        assert_eq!(tall_16_10.TopLeftX, 0.0);
+        assert!((tall_16_10.Height - 1944.0).abs() < 0.5);
+        assert!((tall_16_10.TopLeftY - 108.0).abs() < 0.5);
+
+        let wide_21_9 = aspect_viewport_for([3840, 2160], [3440, 1440]).expect("21:9 pillarbox");
+        assert_eq!(wide_21_9.TopLeftY, 0.0);
+        assert!((wide_21_9.Width - 2857.67).abs() < 1.0);
+
+        let superwide_32_9 =
+            aspect_viewport_for([2560, 1440], [5120, 1440]).expect("32:9 pillarbox");
+        assert_eq!(superwide_32_9.TopLeftY, 0.0);
+        assert!((superwide_32_9.Width - 1280.0).abs() < 0.5);
+        assert!((superwide_32_9.TopLeftX - 640.0).abs() < 0.5);
     }
 
     #[test]
     fn aspect_viewport_skips_bogus_square_and_tiny_rects() {
-        for bogus in [
+        let invalid_clients = [
             [1024, 1024],
             [1440, 1440],
             [1010, 1000],
@@ -627,8 +659,9 @@ mod tests {
             [319, 600],
             [600, 319],
             [0, 0],
-        ] {
-            assert!(aspect_viewport_for([2560, 1440], bogus).is_none());
+        ];
+        for dims in invalid_clients {
+            assert!(aspect_viewport_for([2560, 1440], dims).is_none());
         }
     }
 
@@ -725,6 +758,7 @@ mod tests {
         }
     }
 
+    /// Confirms that the embedded compositor shaders compile cleanly via D3DCompile.
     #[test]
     fn plane_shaders_compile_cleanly_via_d3dcompile() {
         let vs = crate::host::compile(COMPOSITE_HLSL, s!("vs_fullscreen"), s!("vs_5_1"))
@@ -735,4 +769,4 @@ mod tests {
         assert!(ps.starts_with(b"DXBC"), "ps bytecode must be DXBC");
         assert!(vs.len() > 64 && ps.len() > 64);
     }
-}
+} // mod plane_compositor_tests

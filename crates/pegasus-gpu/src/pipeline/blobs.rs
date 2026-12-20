@@ -478,6 +478,10 @@ fn load_cached_blob(blob_key: &str) -> CacheLookup {
     let Some(base_dir) = blob_folder() else {
         return CacheLookup::Miss;
     };
+    read_from_disk(base_dir, blob_key)
+}
+
+fn read_from_disk(base_dir: &Path, blob_key: &str) -> CacheLookup {
     let _tracy = pegasus_tracy::zone!("pso_blob::read");
     let start = Instant::now();
     let result = match std::fs::read(blob_disk_path(base_dir, blob_key)) {
@@ -490,6 +494,17 @@ fn load_cached_blob(blob_key: &str) -> CacheLookup {
     };
     METRICS.read_latency.observe(start.elapsed());
     result
+}
+
+/// Prepare checks the same bytes a first title creation will read, bypassing
+/// the in-flight map and ignoring both the manifest and the creation lists.
+pub(super) fn persisted(base_dir: &Path, key: &str) -> bool {
+    matches!(read_from_disk(base_dir, key), CacheLookup::Hit(bytes) if !bytes.is_empty())
+}
+
+pub(super) fn persistence_failed() -> bool {
+    METRICS.get_blob_errors.load(Ordering::Relaxed) != 0
+        || METRICS.disk_write_errors.load(Ordering::Relaxed) != 0
 }
 
 /// Creates a host `ID3D12PipelineState` via `create_fn`, attempting a cached blob hit first
@@ -638,6 +653,7 @@ fn enqueue_blob_write(blob_key: &str, payload: Arc<[u8]>, overwrite: bool) {
         overwrite,
     });
     if !dispatched {
+        METRICS.disk_write_errors.fetch_add(1, Ordering::Relaxed);
         complete_queued_write(blob_key);
     }
 }
@@ -717,21 +733,7 @@ fn write_blob_atomic(blob_key: &str, payload: &[u8], overwrite: bool) {
     }
 
     let start = Instant::now();
-    let staged_path = final_path.with_extension("tmp");
-    let hdr = encode_blob_header(payload);
-
-    let io_res = (|| -> std::io::Result<()> {
-        if let Some(parent) = final_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        {
-            let mut out_file = std::fs::File::create(&staged_path)?;
-            out_file.write_all(&hdr)?;
-            out_file.write_all(payload)?;
-        }
-        std::fs::rename(&staged_path, &final_path)?;
-        Ok(())
-    })();
+    let io_res = publish(&final_path, payload);
 
     METRICS.write_latency.observe(start.elapsed());
     match io_res {
@@ -743,7 +745,6 @@ fn write_blob_atomic(blob_key: &str, payload: &[u8], overwrite: bool) {
             );
         }
         Err(err) => {
-            let _ = std::fs::remove_file(&staged_path);
             if METRICS.disk_write_errors.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!(
                     reason = %err,
@@ -753,6 +754,35 @@ fn write_blob_atomic(blob_key: &str, payload: &[u8], overwrite: bool) {
             }
         }
     }
+}
+
+fn publish(final_path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = final_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Never truncate an existing file, even if a killed writer left a
+    // staging file or another process is warming the same descriptor.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let staged_path = loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = final_path.with_extension(format!("{}-{serial}.tmp", std::process::id()));
+        let mut out = match std::fs::File::create_new(&candidate) {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        };
+        let result = out
+            .write_all(&encode_blob_header(payload))
+            .and_then(|_| out.write_all(payload));
+        drop(out);
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(&candidate);
+            return Err(err);
+        }
+        break candidate;
+    };
+    std::fs::rename(&staged_path, final_path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged_path);
+    })
 }
 
 /// Periodically schedules catalog and warm-manifest flushes on the background blob writer.
@@ -874,6 +904,42 @@ pub(crate) fn diagnostics_summary() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_first_launch_reads_without_catalogs_and_rejects_failed_or_evicted_blobs() {
+        let root = std::env::temp_dir().join(format!("prepare-blob-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder = root.join("blobs");
+        let key = name("compute", b"layout", &[b"code"], "");
+        let path = blob_disk_path(&folder, &key);
+        // A file where the cache directory belongs causes a deterministic IO failure.
+        std::fs::write(&folder, b"preserve").unwrap();
+        assert!(publish(&path, b"payload").is_err());
+        assert!(!persisted(&folder, &key));
+        assert_eq!(std::fs::read(&folder).unwrap(), b"preserve");
+        std::fs::remove_file(&folder).unwrap();
+        publish(&path, b"payload").unwrap();
+        let stale = path.with_extension("tmp");
+        std::fs::write(&stale, b"torn").unwrap();
+        assert!(persisted(&folder, &key));
+        // The live lookup computes its key from the descriptor alone.
+        let first_use = name("compute", b"layout", &[b"code"], "");
+        assert!(
+            matches!(read_from_disk(&folder, &first_use), CacheLookup::Hit(bytes) if &*bytes == b"payload")
+        );
+        assert!(!root.join("created-pipelines.bin").exists());
+        assert!(!root.join("created-shaders.bin").exists());
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(!persisted(&folder, &key));
+        publish(&path, b"restored").unwrap();
+        assert!(persisted(&folder, &key));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!persisted(&folder, &key));
+        std::fs::remove_file(stale).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn blob_header_verifies_payload_and_rejects_corruption() {

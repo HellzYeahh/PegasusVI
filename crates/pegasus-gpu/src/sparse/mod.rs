@@ -1,73 +1,28 @@
-//! Reserved buffers whose card memory follows their use. Three kinds of buffer need an address
-//! range that never moves but are only ever used in part: ray tracing's structure memory and
-//! its pool of positions (`crate::rt`), and the buffers that hold streamed geometry's pieces
-//! (`crate::pieces`).
+//! Demand-mapped D3D12 reserved (tiled) buffers whose VRAM backing tracks active
+//! byte ranges in whole 64 KiB tile chunks.
 //!
-//! # Shape
+//! Used by subsystems requiring a stable virtual address space with sparse
+//! residency: ray-tracing acceleration structure memory and triangle position
+//! pools (`crate::rt`), and streamed geometry piece stores (`crate::pieces`).
 //!
-//! A [`Reserved`] is a D3D12 reserved buffer (`CreateReservedResource`): its whole size is
-//! address range, and card memory is mapped under it one chunk at a time, a chunk being a whole
-//! number of 64 KiB tiles (`ID3D12CommandQueue::UpdateTileMappings`, whose ranges are counted
-//! in tiles, not bytes; a reserved resource may take its tiles from several heaps). A chunk's
-//! memory is a piece of a card heap from `crate::heaps` ([`crate::heaps::TileRun`]), counted in
-//! the memory account (`crate::hostmem`, the pool of the buffer's [`Purpose`]) for as long as the
-//! chunk holds it. Buffers are row-major whether reserved or not, so a byte sits at the same
-//! offset as in a whole buffer.
+//! Hardware requirements:
+//! - `Positions` / `Structures` require Tiled Resources Tier 1 (all accessed
+//!   chunks are backed before first GPU build/use).
+//! - `Geometry` requires Tiled Resources Tier 2 so late writes or rounded reads
+//!   touching a freshly unmapped NULL tile degrade safely.
 //!
-//! Reserved resources need tiled resources tier 1 (`D3D12_FEATURE_D3D12_OPTIONS`); below that
-//! they cannot be used at all, not even for buffers. There, or when creation fails,
-//! [`Reserved::make`] returns nothing and the caller makes a whole buffer instead (`tier`).
-//!
-//! # Chunks and spans
-//!
-//! A fresh reserved resource maps nothing, and on tier 1 reading or writing an unmapped tile is
-//! undefined, so nothing may touch a chunk without memory. Whatever uses bytes of a buffer
-//! holds a [`ChunkHold`] of them ([`Reserved::span`]): each chunk in it counts one more user, and a
-//! chunk without memory takes its piece of a heap right then, so that a shortage is known while
-//! the work can still be refused. Dropping the span counts the users down. A chunk is either
-//! without memory, taken (it has its piece, its mapping not yet sent), or mapped. A taken chunk
-//! whose last user goes gives its piece back at once, since no queue maps it yet. A mapped
-//! chunk left without users for [`IDLE_US`] is unmapped, so a structure freed and another built
-//! in its place a frame later costs no queue work.
-//!
-//! # Acceleration structures
-//!
-//! The ray-tracing specification forbids a tile mapped into an acceleration structure buffer
-//! and another buffer at once, so a piece belongs to one buffer at a time: it returns to the
-//! heaps only after its mapping to NULL has run (`send`), and a buffer that ends maps its
-//! chunks to NULL before its pieces go. Mapping a tile into or out of such a buffer invalidates
-//! its contents, so a chunk is mapped before the first build into it and unmapped only when no
-//! user, and so no structure, lies in it.
-//!
-//! # Queue work
-//!
-//! [`send`] runs from `Host::submit` beside the layer's other sends, ahead of the submission's
-//! lists and under the submission lock. Every taken chunk is mapped on the graphics queue.
-//! A change to any chunk is a write to its reserved buffer for queue ordering. Both new mappings
-//! and NULL mappings follow pending compute users, and later compute work follows the
-//! graphics send. Unmapped pieces and ended buffers retire with the submission.
-//!
-//! Geometry mappings and uploads into shared stores use the same graphics
-//! queue. The geometry fence still brackets both new and NULL mappings for
-//! the piece uploads on COPY. A queued shared upload can outlive its piece
-//! and write a NULL tile on tier 2, which drops those bytes.
-//!
-//! # Lock order
-//!
-//! The registry's lock is taken under any of `crate::rt`'s locks (dropping a span with the
-//! record of a structure, with a range of the positions' pool, with what a top level holds or
-//! with what a heap slot shows) and under `crate::pieces`' state (a piece's span taken or
-//! dropped), never before them. Under it only the heaps' lock is taken (a chunk's piece taken or returned), and
-//! under that one the list of made objects (`crate::made`, for a new heap). The submission lock
-//! is held around [`send`] and never taken under the registry's; nothing is retired under it.
+//! Lock hierarchy: always acquire `registry::lock()` inside `crate::rt` or
+//! `crate::pieces` locks (never before them); under `registry::lock()`, only
+//! `crate::heaps` and `crate::made` locks may be taken. `send()` runs under the
+//! host submission lock before command lists execute.
 
 mod counts;
 mod queue;
 mod registry;
 mod tier;
 
-use crate::hostmem::HostPool as MemoryPool;
 use std::sync::Arc;
+
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
@@ -76,226 +31,213 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+use crate::hostmem::HostPool;
+
 #[cfg(feature = "diagnostics")]
 pub(crate) use counts::counts;
 pub(crate) use queue::send;
 
-/// One D3D12 tile, in bytes.
-const TILE: u64 = 0x1_0000;
+/// D3D12 standard tiled-resource granularity (`64 KiB`).
+const TILE: u64 = 65_536;
 const _: () = assert!(TILE == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64);
 
-/// How long a mapped chunk stays mapped with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2 * 1_000_000;
+/// Grace period (`2 s`) before an unused mapped chunk is unmapped to NULL.
+const IDLE_US: u64 = 2_000_000;
 
-/// What a buffer is for: its counts, its memory pool and the tier it needs.
+/// Subsystem class of a reserved buffer, selecting its memory pool and required
+/// D3D12 tiled resources tier.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Purpose {
-    /// Ray tracing's pool of vertex positions.
-    Positions,
-    /// The title's acceleration structure memory.
-    Structures,
-    /// The buffers that hold streamed geometry's pieces.
-    Geometry,
+    Positions = 0,
+    Structures = 1,
+    Geometry = 2,
 }
 
-/// The number of classes.
-const CLASSES: usize = Purpose::Geometry as usize + 1;
+const CLASSES: usize = 3;
 
 impl Purpose {
-    /// The memory account pool its chunks' memory is counted in.
-    fn pool(self) -> MemoryPool {
-        if self == Purpose::Geometry {
-            MemoryPool::Geometry
-        } else {
-            MemoryPool::RayTracing
+    #[inline]
+    fn pool(self) -> HostPool {
+        match self {
+            Self::Geometry => HostPool::Geometry,
+            Self::Positions | Self::Structures => HostPool::RayTracing,
         }
     }
 
-    /// The lowest tiled resources tier a buffer of this class is reserved at: tier 1 where
-    /// nothing ever touches an unmapped chunk, tier 2 for the pieces' buffers, where a late
-    /// write or a rounded-up read may (see "Queue work" above).
-    fn least_tier(self) -> i32 {
-        let needed = if self == Purpose::Geometry {
-            D3D12_TILED_RESOURCES_TIER_2
-        } else {
-            D3D12_TILED_RESOURCES_TIER_1
-        };
-        needed.0
+    #[inline]
+    fn minimum_tier(self) -> i32 {
+        match self {
+            Self::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
+            Self::Positions | Self::Structures => D3D12_TILED_RESOURCES_TIER_1.0,
+        }
     }
 }
 
-/// A reserved buffer, mapped where it is used. Its memory goes when the last holder lets it
-/// go: its owner and every [`ChunkHold`] of it.
+/// Demand-backed D3D12 reserved buffer. Unmaps remaining chunks and retires the
+/// underlying resource when the final `Arc<Reserved>` drops.
 pub(crate) struct Reserved {
     id: u64,
     buffer: ID3D12Resource,
     width: u64,
-    /// The bytes of one chunk: whole tiles.
     chunk_bytes: u64,
     kind: Purpose,
 }
 
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl core::marker::Send for Reserved {}
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl core::marker::Sync for Reserved {}
+// SAFETY: `ID3D12Resource` COM handles are thread-safe.
+unsafe impl Send for Reserved {}
+// SAFETY: `ID3D12Resource` COM handles are thread-safe.
+unsafe impl Sync for Reserved {}
 
-/// Chunks `first` to `last` of a [`Reserved`] in use: mapped from the next submission on, and
-/// kept mapped while the span is held.
+/// Lease keeping chunks `[first_chunk..=last_chunk]` of a [`Reserved`] buffer
+/// backed and mapped while held.
 pub(crate) struct ChunkHold {
     owner: Arc<Reserved>,
     first_chunk: u32,
     last_chunk: u32,
 }
 
-/// Counts a whole buffer of `kind` made where a reserved one was asked for.
+/// Records fallback creation of a fully committed buffer where a reserved buffer
+/// was requested.
 pub(crate) fn whole(kind: Purpose) {
     counts::of(kind).made_whole();
 }
 
-/// `size` bytes (at least one) rounded up to whole chunks of `chunk` bytes; `None` for a
-/// chunk of 0 or a width past the top of u64.
-fn chunk_width(size: u64, per_chunk: u64) -> Option<u64> {
-    if per_chunk == 0 {
+/// Rounds `requested` (clamped to at least 1 byte) up to a multiple of `chunk_size`.
+fn chunk_width(requested: u64, chunk_size: u64) -> Option<u64> {
+    if chunk_size == 0 {
         return None;
     }
-    let short = size.max(1) % per_chunk;
-    if short == 0 {
-        Some(size.max(1))
+    let clamped = requested.max(1);
+    let rem = clamped % chunk_size;
+    if rem == 0 {
+        Some(clamped)
     } else {
-        size.max(1).checked_add(per_chunk - short)
+        clamped.checked_add(chunk_size - rem)
     }
 }
 
-/// The chunks, first and last, that `len` bytes at `at` touch in a buffer of `width` bytes:
-/// clipped to the buffer, a use of no bytes still holding the byte at `at`, and a length past
-/// the top of u64 reaching the buffer's end rather than wrapping. `None` from the buffer's end
-/// on.
-fn chunk_range(width: u64, per_chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
-    if per_chunk == 0 || at >= width {
+/// Computes the inclusive `[first, last]` chunk indices covering `[offset, offset + len)`
+/// clamped to `total_width`. Zero-length queries still hold the chunk containing `offset`.
+fn chunk_range(total_width: u64, chunk_size: u64, offset: u64, len: u64) -> Option<(u32, u32)> {
+    if chunk_size == 0 || offset >= total_width {
         return None;
     }
-    let past = width.min(at.saturating_add(len.max(1)));
-    let first = at / per_chunk;
-    let last = (past - 1) / per_chunk;
-    Some((first as u32, last as u32))
+    let span = len.max(1);
+    let end_exclusive = offset.saturating_add(span).min(total_width);
+    let first = (offset / chunk_size) as u32;
+    let last = ((end_exclusive - 1) / chunk_size) as u32;
+    Some((first, last))
 }
+
+fn reserved_buffer_desc(byte_width: u64) -> D3D12_RESOURCE_DESC {
+    let mut desc = D3D12_RESOURCE_DESC::default();
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = byte_width;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc = DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
+    };
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc
+}
+
+type ResState = D3D12_RESOURCE_STATES;
 
 impl Reserved {
-    /// A reserved buffer of `size` bytes (in chunks of `chunk_bytes`, whole tiles), starting in
-    /// `state`, with unordered access and nothing mapped. `None` below the tiled resources tier
-    /// its kind needs, or when creation fails (logged the first time), and the caller then
-    /// makes a whole buffer.
-    pub(crate) fn make(
-        size: u64,
-        chunk_bytes: u64,
-        state: D3D12_RESOURCE_STATES,
-        kind: Purpose,
-    ) -> Option<Arc<Reserved>> {
+    /// Creates a reserved UAV buffer sized to `sz` bytes (rounded up to `chunk`,
+    /// a non-zero multiple of 64 KiB) in state `st`. Returns `None` if the host
+    /// adapter lacks the required tiled-resources tier or creation fails.
+    pub(crate) fn make(sz: u64, chunk: u64, st: ResState, kind: Purpose) -> Option<Arc<Self>> {
         let host = crate::host::host()?;
-        let tier_too_low = tier::of(&host.device) < kind.least_tier();
-        if tier_too_low || chunk_bytes == 0 || !chunk_bytes.is_multiple_of(TILE) {
+        if tier::of(&host.device) < kind.minimum_tier() || chunk == 0 || !chunk.is_multiple_of(TILE)
+        {
             return None;
         }
-        let width = chunk_width(size, chunk_bytes)?;
-        if width / chunk_bytes > u64::from(u32::MAX) {
+        let width = chunk_width(sz, chunk)?;
+        if width / chunk > u64::from(u32::MAX) {
             return None;
         }
-        let description = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            Width: width,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        let mut created: Option<ID3D12Resource> = None;
-        // SAFETY: the creation of a plain buffer from a complete description.
-        let outcome = unsafe {
+
+        let desc = reserved_buffer_desc(width);
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: Valid D3D12 buffer description passed to `CreateReservedResource`.
+        let status = unsafe {
             host.device
-                .CreateReservedResource(&description, state, None, &mut created)
+                .CreateReservedResource(&desc, st, None, &mut resource)
         };
-        let buffer = match (outcome.as_ref(), created) {
-            (Ok(()), Some(buffer)) => buffer,
-            _ => {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
+        let buffer = match (status, resource) {
+            (Ok(()), Some(res)) => res,
+            (err_res, _) => {
+                static LOGGED_ONCE: std::sync::Once = std::sync::Once::new();
+                LOGGED_ONCE.call_once(|| {
                     tracing::warn!(
-                        error = ?outcome.err(),
-                        size,
-                        "a reserved buffer could not be created, so a whole one is made \
-                         instead; this is logged only the first time"
+                        error = ?err_res.err(),
+                        size = sz,
+                        "sparse: CreateReservedResource failed; falling back to committed buffer"
                     );
                 });
                 return None;
             }
         };
-        let id = registry::lock().register(buffer.clone(), chunk_bytes, width, kind);
+
+        let id = registry::lock().register(buffer.clone(), chunk, width, kind);
         counts::of(kind).buffer_made(width);
-        Some(Arc::new(Reserved {
+        Some(Arc::new(Self {
             id,
             buffer,
             width,
-            chunk_bytes,
+            chunk_bytes: chunk,
             kind,
         }))
     }
 
-    /// The buffer (its width the size asked for, rounded to chunks).
+    /// Returns the underlying host `ID3D12Resource`.
+    #[inline]
     pub(crate) fn buffer(&self) -> &ID3D12Resource {
         &self.buffer
     }
 
-    /// A span of the `bytes` bytes at `offset` (from the buffer's start): every chunk they touch
-    /// counts one more user, and one with no memory takes a piece of a heap now. `None`
-    /// (counted, said once) where a piece cannot be had, and then nothing is taken; `None` too
-    /// for bytes past the end (which no user asks for: their ranges lie in the buffer).
+    /// Acquires backing tile runs for every chunk intersecting `[offset, offset + bytes)`.
     pub(crate) fn span(self: &Arc<Self>, offset: u64, bytes: u64) -> Option<ChunkHold> {
-        let (first, last) = chunk_range(self.width, self.chunk_bytes, offset, bytes)?;
+        let (first_chunk, last_chunk) = chunk_range(self.width, self.chunk_bytes, offset, bytes)?;
         let host = crate::host::host()?;
-        let pieces = registry::Pieces {
+        let alloc_ctx = registry::Pieces {
             device: &host.device,
             bytes: self.chunk_bytes,
             pool: self.kind.pool(),
             kind: self.kind,
         };
-        registry::lock().hold(self.id, first, last, &pieces)?;
+        registry::lock().hold(self.id, first_chunk, last_chunk, &alloc_ctx)?;
         Some(ChunkHold {
             owner: Arc::clone(self),
-            first_chunk: first,
-            last_chunk: last,
+            first_chunk,
+            last_chunk,
         })
     }
 }
 
-impl core::ops::Drop for Reserved {
-    /// Its chunks that were never mapped give their pieces back now; the mapped ones are
-    /// mapped to NULL at the next [`send`], and the buffer goes then. (No span of it is left:
-    /// each one holds it.)
+impl Drop for Reserved {
     fn drop(&mut self) {
-        let gone = registry::lock().end(self.id);
-        // A submission running now may have used it.
-        if let Some(buffer) = gone {
-            crate::host::retire(buffer);
+        if let Some(retired) = registry::lock().end(self.id) {
+            crate::host::retire(retired);
         }
     }
 }
 
 impl ChunkHold {
-    /// The chunks it holds: the buffer's id, then the first chunk and the last.
+    /// Returns `(buffer_id, first_chunk, last_chunk)` held by this lease.
+    #[inline]
     pub(crate) fn held_chunks(&self) -> (u64, u32, u32) {
         (self.owner.id, self.first_chunk, self.last_chunk)
     }
 }
 
-impl core::ops::Drop for ChunkHold {
+impl Drop for ChunkHold {
     fn drop(&mut self) {
         let (id, first, last) = self.held_chunks();
         registry::lock().let_go(id, first, last);

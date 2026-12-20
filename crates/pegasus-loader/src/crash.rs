@@ -1,735 +1,924 @@
-//! Names the faulting code when title code crashes.
+//! Vectored and unhandled exception diagnostics, crash logging, Win64 stack
+//! unwinding, and fallback AMD Zen 2 instruction emulation.
 //!
-//! A vectored handler sees every exception first, so it only prints the
-//! kinds that end a process (access violations and the like, and
-//! breakpoints: titles assert with `int3`, fatal without a debugger) as
-//! first-chance, since a handler may still take them (ntdll's loader does
-//! with its own probes). What nobody handles, of any kind (an uncaught C++
-//! exception too), is reported from the unhandled-exception filter
-//! (`report_unhandled`, which the runtime calls ahead of the title's own)
-//! and appended to the crash log, with the title's last debug output, which
-//! often states the reason. Panics of ours go to the crash log too.
+//! Installing [`report_crashes`] attaches:
+//! - a vectored exception handler that first dispatches `#UD` traps through
+//!   [`crate::isa_emu::emulate`] and a secondary Zen 2 fallback emulator before
+//!   reporting fatal first-chance exceptions to stderr; and
+//! - an unhandled-exception filter (`report_unhandled`) that logs full register
+//!   state, unwound `module+rva` frames, virtual memory diagnostics, C++ RTTI
+//!   throw details, and buffered title debug output to both stderr and the file
+//!   configured via [`log_crashes_to`].
 
+use std::collections::VecDeque;
+use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
+use std::mem::offset_of;
+use std::path::PathBuf;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{
-    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::{
+    Foundation as win_base,
+    System::{
+        Diagnostics::Debug as win_dbg, LibraryLoader as win_lib, Memory as win_mem,
+        Threading as win_thr,
+    },
 };
 
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
-};
-use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
-};
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+const VEH_CONTINUE_SEARCH: i32 = 0;
+const VEH_CONTINUE_EXECUTION: i32 = -1;
+const BREAKPOINT_CODE_U32: u32 = 0x8000_0003;
+const MSVC_CPP_THROW_CODE: i32 = 0xE06D_7363_u32 as i32;
+const MSVC_CPP_MAGIC: usize = 0x1993_0520;
+const PAGE_BYTES: usize = 0x1000;
+const MAX_X86_INSN_BYTES: usize = 15;
+const OUTPUT_RING_CAP: usize = 8;
 
-const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
-/// Frames listed per report.
+/// Maximum stack frames captured per crash or stall report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
-/// The file crash reports are appended to, besides being printed.
-static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// 16-byte aligned wrapper for Win64 `CONTEXT`, required by `RtlVirtualUnwind`
+/// and `GetThreadContext` (which issue aligned XMM stores).
+#[repr(C, align(16))]
+pub(crate) struct Aligned16(pub(crate) win_dbg::CONTEXT);
 
-/// Also appends every unhandled-exception report and panic to `file`, so a
-/// crash can be read after the console is gone.
-pub fn log_crashes_to(file: std::path::PathBuf) {
-    if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
-            let ctx_line = pegasus_core::crash_context::current(&mut ctx_buf)
-                .map(|ctx| format!("  context: {ctx}\n"))
-                .unwrap_or_default();
-            append_to_log(&format!(
-                "pegasus: panic on thread {:?}: {info}\n{ctx_line}{}",
-                std::thread::current().name().unwrap_or("?"),
-                title_output()
-            ));
-        }));
+fn is_first_chance_fatal(code: i32) -> bool {
+    matches!(
+        code,
+        win_base::EXCEPTION_ACCESS_VIOLATION
+            | win_base::EXCEPTION_ILLEGAL_INSTRUCTION
+            | win_base::EXCEPTION_PRIV_INSTRUCTION
+            | win_base::EXCEPTION_INT_DIVIDE_BY_ZERO
+            | win_base::EXCEPTION_STACK_OVERFLOW
+            | win_base::EXCEPTION_BREAKPOINT
+    )
+}
+
+static CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+struct RecentTitleLog {
+    capacity: usize,
+    entries: VecDeque<String>,
+}
+
+impl RecentTitleLog {
+    const fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(text.to_owned());
+    }
+
+    fn format_lines(&self) -> String {
+        self.entries.iter().fold(String::new(), |mut acc, item| {
+            acc.push_str("  title said: ");
+            acc.push_str(item);
+            acc.push('\n');
+            acc
+        })
     }
 }
 
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
-pub fn log_crash(text: &str) {
-    let text = format!("{text}\n{}", title_output());
-    eprint!("{text}");
-    append_to_log(&text);
+static RECENT_TITLE_OUTPUT: Mutex<RecentTitleLog> =
+    Mutex::new(RecentTitleLog::with_capacity(OUTPUT_RING_CAP));
+
+/// Configures the crash log file path and wraps the Rust panic hook so panics
+/// are also persisted alongside active crash context and recent title output.
+pub fn log_crashes_to(file: PathBuf) {
+    if CRASH_LOG_FILE.set(file).is_err() {
+        return;
+    }
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        previous_hook(panic_info);
+        let mut ctx_storage = [0u8; pegasus_core::crash_context::MAX_LEN];
+        let ctx_section = pegasus_core::crash_context::current(&mut ctx_storage)
+            .map(|ctx| format!("  context: {ctx}\n"))
+            .unwrap_or_default();
+        let thread_label = std::thread::current().name().unwrap_or("?").to_owned();
+        let entry = format!(
+            "pegasus: panic on thread {thread_label:?}: {panic_info}\n{ctx_section}{}",
+            snapshot_title_output()
+        );
+        persist_crash_record(&entry);
+    }));
 }
 
-fn append_to_log(text: &str) {
-    use std::io::Write;
-    let Some(file) = LOG.get() else { return };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+/// Prints a non-exception fatal diagnostic (such as a host GPU device removal)
+/// to stderr and appends it to the crash log with recent title debug lines.
+pub fn log_crash(text: &str) {
+    let combined = format!("{text}\n{}", snapshot_title_output());
+    eprint!("{combined}");
+    persist_crash_record(&combined);
+}
+
+/// Retains one non-empty line of title debug output in the crash ring buffer.
+pub fn note_title_output(line: &str) {
+    let mut ring = RECENT_TITLE_OUTPUT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    ring.record(line);
+}
+
+fn snapshot_title_output() -> String {
+    // Use try_lock so faulting while another thread logs never deadlocks reporting.
+    RECENT_TITLE_OUTPUT
+        .try_lock()
+        .map(|ring| ring.format_lines())
+        .unwrap_or_default()
+}
+
+fn persist_crash_record(payload: &str) {
+    let Some(path) = CRASH_LOG_FILE.get() else {
+        return;
+    };
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_secs());
     let opened = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(
-            f,
-            "unix time {now}, process {}\n{text}\n",
+        .open(path);
+    if let Ok(mut file) = opened {
+        let _ = writeln!(
+            file,
+            "unix time {unix_secs}, process {}\n{payload}",
             std::process::id()
         );
     }
 }
 
-/// The title's last lines of debug output, kept for crash reports.
-static SAID: std::sync::Mutex<std::collections::VecDeque<String>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-const SAID_LINES: usize = 8;
-
-/// Keeps a line of the title's debug output for the next crash report.
-pub fn note_title_output(line: &str) {
-    if line.is_empty() {
-        return;
-    }
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.len() == SAID_LINES {
-        said.pop_front();
-    }
-    said.push_back(line.to_owned());
-}
-
-/// The kept lines, one per report line; nothing if another thread holds
-/// them (it may be the one that faulted).
-fn title_output() -> String {
-    let Ok(said) = SAID.try_lock() else {
-        return String::new();
-    };
-    said.iter()
-        .map(|l| format!("  title said: {l}\n"))
-        .collect()
-}
-
-/// Installs the handlers; call once before running title code.
+/// Registers the process vectored exception handler and unhandled-exception filter.
 pub fn report_crashes() {
-    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched.
+    unsafe extern "system" fn unhandled_filter(info: *const win_dbg::EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows passes valid exception pointers for the faulting thread.
         unsafe { report_unhandled(info) };
-        EXCEPTION_CONTINUE_SEARCH
+        VEH_CONTINUE_SEARCH
     }
-    // SAFETY: registers handlers that only read the exception they are
-    // given; the title's own filter, once it sets one, takes the place of
-    // ours and calls `report_unhandled` first.
+
+    // SAFETY: installs read-mostly diagnostic/emulation handlers; `first = 0` ensures
+    // diagnostic hardware-watch handlers (if enabled) run ahead of this VEH.
     unsafe {
-        AddVectoredExceptionHandler(0, Some(handler));
-        SetUnhandledExceptionFilter(Some(filter));
+        win_dbg::AddVectoredExceptionHandler(0, Some(vectored_exception_entry));
+        win_dbg::SetUnhandledExceptionFilter(Some(unhandled_filter));
     }
     #[cfg(feature = "diagnostics")]
     crate::tls_guard::install_guard();
 }
 
-/// What the vectored handler reports as it happens.
-const FATAL: [i32; 6] = [
-    EXCEPTION_ACCESS_VIOLATION,
-    EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_PRIV_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO,
-    EXCEPTION_STACK_OVERFLOW,
-    EXCEPTION_BREAKPOINT,
-];
+/// Formats and persists an unhandled-exception report for `info`.
+///
+/// # Safety
+/// `info` must be a valid `EXCEPTION_POINTERS` structure supplied by Windows SEH.
+pub unsafe fn report_unhandled(info: *const win_dbg::EXCEPTION_POINTERS) {
+    // SAFETY: forwarded from caller.
+    unsafe { emit_exception_report("unhandled exception", info, true) };
+}
 
-/// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
-/// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
-/// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
-/// a spin loop around them works with mwaitx as a yield.
-unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's bytes are readable, as the CPU just fetched them.
-    unsafe {
-        let record = &*(*info).ExceptionRecord;
-        let context = &mut *(*info).ContextRecord;
-        if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
+unsafe extern "system" fn vectored_exception_entry(info: *mut win_dbg::EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: Windows supplies valid exception and context records to VEH callbacks.
+    let exc_code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+    if exc_code == win_base::EXCEPTION_ILLEGAL_INSTRUCTION {
+        // SAFETY: live faulting thread context for `#UD` emulation.
+        let emu_status = unsafe { crate::isa_emu::emulate(&mut *(*info).ContextRecord) };
+        if emu_status != 0 {
+            return emu_status;
+        }
+        // Secondary fallback handles fused `clwb` cache-flush loops and direct opcodes
+        // when `isa_emu` delegates back.
+        // SAFETY: live exception pointers for `#UD` fallback emulation.
+        if unsafe { amd_fallback::try_emulate(info) } {
+            return VEH_CONTINUE_EXECUTION;
+        }
+    }
+
+    if is_first_chance_fatal(exc_code) {
+        // SAFETY: valid exception pointers for read-only first-chance reporting.
+        unsafe { emit_exception_report("first-chance exception", info, false) };
+    }
+    VEH_CONTINUE_SEARCH
+}
+
+/// Secondary fallback emulation for Zen 2 instructions (`clzero`, `monitorx`,
+/// `mwaitx`, fused `clwb` sweep loops, standalone `clwb`, and SSE4a `extrq`/`insertq`).
+mod amd_fallback {
+    use super::{PAGE_BYTES, offset_of, win_base, win_dbg};
+
+    const ARITH_FLAGS_MASK: u32 = 0x08D5;
+
+    /// Byte offsets of the 16 x86-64 GPR fields in Win64 `CONTEXT`, ordered by ModRM encoding.
+    const CONTEXT_GPR_OFFSETS: [usize; 16] = [
+        offset_of!(win_dbg::CONTEXT, Rax),
+        offset_of!(win_dbg::CONTEXT, Rcx),
+        offset_of!(win_dbg::CONTEXT, Rdx),
+        offset_of!(win_dbg::CONTEXT, Rbx),
+        offset_of!(win_dbg::CONTEXT, Rsp),
+        offset_of!(win_dbg::CONTEXT, Rbp),
+        offset_of!(win_dbg::CONTEXT, Rsi),
+        offset_of!(win_dbg::CONTEXT, Rdi),
+        offset_of!(win_dbg::CONTEXT, R8),
+        offset_of!(win_dbg::CONTEXT, R9),
+        offset_of!(win_dbg::CONTEXT, R10),
+        offset_of!(win_dbg::CONTEXT, R11),
+        offset_of!(win_dbg::CONTEXT, R12),
+        offset_of!(win_dbg::CONTEXT, R13),
+        offset_of!(win_dbg::CONTEXT, R14),
+        offset_of!(win_dbg::CONTEXT, R15),
+    ];
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct ClwbSweep {
+        pub(super) ptr_reg: u8,
+        pub(super) bound_reg: u8,
+        pub(super) byte_len: usize,
+    }
+
+    /// Attempts to emulate an AMD-specific `#UD` instruction at `info.ContextRecord.Rip`.
+    ///
+    /// # Safety
+    /// `info` must point to valid live `EXCEPTION_POINTERS` for an `#UD` fault.
+    pub(super) unsafe fn try_emulate(info: *mut win_dbg::EXCEPTION_POINTERS) -> bool {
+        // SAFETY: validated live VEH exception pointers.
+        let (record, ctx) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+        if record.ExceptionCode != win_base::EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
-        let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
-            _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
-                    // A whole write-back loop in one exception (see `clwb_loop`).
-                    let limit = *gpr(context, pass.limit);
-                    let base = gpr(context, pass.base);
-                    let steps = if *base <= limit {
-                        ((limit - *base) >> 6).wrapping_add(1)
-                    } else {
-                        1
-                    };
-                    *base = base.wrapping_add(steps.wrapping_mul(64));
-                    let flags = cmp_flags(*base, limit);
-                    context.EFlags = context.EFlags & !CMP_FLAGS | flags;
-                    context.Rip += pass.len as u64;
+        let ip_ptr = ctx.Rip as *const u8;
+        let page_rem = PAGE_BYTES - ((ctx.Rip as usize) & (PAGE_BYTES - 1));
+        let mut window = [0u8; 32];
+        let avail = page_rem.min(window.len());
+        // SAFETY: bytes up to the end of the current page are executable and readable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ip_ptr, window.as_mut_ptr(), avail);
+        }
+
+        if avail >= 3 {
+            match [window[0], window[1], window[2]] {
+                [0x0F, 0x01, 0xFC] => {
+                    // `clzero`: zero the 64-byte cache line containing `rax`.
+                    let line_va = (ctx.Rax & !63u64) as *mut u8;
+                    // SAFETY: faulting `clzero` targeted this writable line.
+                    unsafe { std::ptr::write_bytes(line_va, 0, 64) };
+                    ctx.Rip = ctx.Rip.wrapping_add(3);
                     return true;
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
-                    // A write-back hint: the PC's memory is coherent, so it has nothing to do.
-                    context.Rip += len as u64;
+                [0x0F, 0x01, 0xFA] => {
+                    // `monitorx`: memory-monitoring hint; harmless no-op on PC.
+                    ctx.Rip = ctx.Rip.wrapping_add(3);
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
-                    return false;
-                };
-                context.Rip += len as u64;
-                return true;
+                [0x0F, 0x01, 0xFB] => {
+                    // `mwaitx`: timed wait hint; yield timeslice.
+                    std::thread::yield_now();
+                    ctx.Rip = ctx.Rip.wrapping_add(3);
+                    return true;
+                }
+                _ => {}
             }
         }
-        context.Rip += 3;
-    }
-    true
-}
 
-/// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
-        return None;
-    }
-    let modrm = code[at + 2];
-    let (mode, rm) = (modrm >> 6, modrm & 7);
-    if mode == 3 || (modrm >> 3) & 7 != 6 {
-        return None;
-    }
-    let mut len = at + 3;
-    let mut base = rm;
-    if rm == 4 {
-        base = code[len] & 7;
-        len += 1;
-    }
-    len += match mode {
-        0 if rm == 5 || (rm == 4 && base == 5) => 4,
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    Some(len)
-}
+        if let Some(sweep) = match_clwb_sweep_loop(&window[..avail]) {
+            execute_clwb_sweep(ctx, sweep);
+            return true;
+        }
 
-/// A `clwb` write-back loop as the title's compilers build it, one cache line a
-/// pass (`base` and `limit` any registers):
-///
-/// ```text
-/// top: clwb [base]
-///      add  base, 0x40
-///      cmp  base, limit
-///      jbe  top
-/// ```
-///
-/// An exception costs about a microsecond and the title writes back whole
-/// buffers this way while it loads, so the loop is done in one: `clwb` has
-/// nothing to do on the PC, `base` ends past `limit` as the last pass leaves it.
-struct ClwbLoop {
-    base: u8,
-    limit: u8,
-    /// Bytes from `clwb` to the instruction after `jbe`.
-    len: usize,
-}
+        if let Some(insn_len) = decode_clwb_length(&window[..avail]) {
+            // `clwb` is a cache write-back hint; PC memory is coherent.
+            ctx.Rip = ctx.Rip.wrapping_add(insn_len as u64);
+            return true;
+        }
 
-fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
-    // clwb [base]: 66 [40|41] 0f ae, ModRM mod 00, reg 6, no SIB or displacement.
-    let (rex, at) = match code.get(1)? {
-        0x40 | 0x41 => (code[1], 2),
-        _ => (0, 1),
-    };
-    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
-        return None;
-    }
-    let modrm = *code.get(at + 2)?;
-    let rm = modrm & 7;
-    if modrm >> 6 != 0 || (modrm >> 3) & 7 != 6 || rm == 4 || rm == 5 {
-        return None;
-    }
-    let base = rm | (rex & 1) << 3;
-    // add base, 0x40: REX.W(+B) 83 /0 ib.
-    let add = at + 3;
-    if *code.get(add..add + 4)? != [0x48 | base >> 3, 0x83, 0xc0 | (base & 7), 0x40] {
-        return None;
-    }
-    // cmp base, limit: REX.W 39 /r with base in r/m.
-    let cmp = add + 4;
-    let &[cmp_rex @ 0x48..=0x4f, 0x39, cmp_modrm] = code.get(cmp..cmp + 3)? else {
-        return None;
-    };
-    if cmp_modrm >> 6 != 3 || (cmp_modrm & 7 | (cmp_rex & 1) << 3) != base {
-        return None;
-    }
-    let limit = (cmp_modrm >> 3) & 7 | (cmp_rex & 4) << 1;
-    // jbe top.
-    let jump = cmp + 3;
-    let len = jump + 2;
-    if *code.get(jump)? != 0x76 || i64::from(*code.get(jump + 1)? as i8) != -(len as i64) {
-        return None;
-    }
-    (limit != base).then_some(ClwbLoop { base, limit, len })
-}
+        // SAFETY: `FltSave.XmmRegisters` stores the thread's 16 XMM registers in Win64 CONTEXT.
+        let xmms = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+        if let Some(insn_len) = emulate_sse4a_slice(&window[..avail], xmms) {
+            ctx.Rip = ctx.Rip.wrapping_add(insn_len as u64);
+            return true;
+        }
 
-/// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
-    match n & 15 {
-        0 => &mut context.Rax,
-        1 => &mut context.Rcx,
-        2 => &mut context.Rdx,
-        3 => &mut context.Rbx,
-        4 => &mut context.Rsp,
-        5 => &mut context.Rbp,
-        6 => &mut context.Rsi,
-        7 => &mut context.Rdi,
-        8 => &mut context.R8,
-        9 => &mut context.R9,
-        10 => &mut context.R10,
-        11 => &mut context.R11,
-        12 => &mut context.R12,
-        13 => &mut context.R13,
-        14 => &mut context.R14,
-        _ => &mut context.R15,
+        false
     }
-}
 
-/// The status flags `cmp a, b` leaves (CF, PF, AF, ZF, SF, OF) as `EFLAGS` bits.
-fn cmp_flags(a: u64, b: u64) -> u32 {
-    let r = a.wrapping_sub(b);
-    u32::from(a < b)
-        | u32::from((r as u8).count_ones().is_multiple_of(2)) << 2
-        | (((a ^ b ^ r) >> 4) as u32 & 1) << 4
-        | u32::from(r == 0) << 6
-        | ((r >> 63) as u32) << 7
-        | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
-}
-const CMP_FLAGS: u32 = 0x8d5;
-
-/// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
-    } else {
-        (0, 1)
-    };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
-        return None;
-    }
-    let modrm = b(at + 2);
-    if modrm >> 6 != 3 {
-        return None;
-    }
-    let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
-    let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
-    let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
-    } else {
-        // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 {
-            xmm[src].Low
-        } else {
-            xmm[src].High as u64
-        };
-        ((f as u8, (f >> 8) as u8), at + 3)
-    };
-    let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
-    let bits = if n == 0 { 64 } else { n };
-    let mask = if bits == 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
-    if prefix == 0x66 {
-        // extrq: register form takes its fields from src, works on dst.
-        if immediate && (modrm >> 3) & 7 != 0 {
+    /// Recognizes the canonical compiler-emitted cache-line flush loop:
+    /// `clwb [ptr]; add ptr, 0x40; cmp ptr, bound; jbe top`.
+    pub(super) fn match_clwb_sweep_loop(bytes: &[u8]) -> Option<ClwbSweep> {
+        if *bytes.first()? != 0x66 {
             return None;
         }
-        let target = if immediate { src } else { dst };
-        xmm[target].Low = (xmm[target].Low >> at_bit) & mask;
-    } else {
-        let value = (xmm[src].Low & mask) << at_bit;
-        xmm[dst].Low = xmm[dst].Low & !(mask << at_bit) | value;
-    }
-    Some(len)
-}
-
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
-        // SAFETY: the faulting thread's context, for the exception being dispatched.
-        let r = unsafe { crate::isa_emu::emulate(&mut *(*info).ContextRecord) };
-        if r != 0 {
-            return r;
+        let (rex_b, op_pos) = match *bytes.get(1)? {
+            0x40 => (0u8, 2usize),
+            0x41 => (1u8, 2usize),
+            _ => (0u8, 1usize),
+        };
+        if bytes.get(op_pos..op_pos + 2)? != [0x0F, 0xAE] {
+            return None;
         }
+        let modrm = *bytes.get(op_pos + 2)?;
+        let rm = modrm & 7;
+        let mod_bits = modrm >> 6;
+        let reg_ext = (modrm >> 3) & 7;
+        if mod_bits != 0 || reg_ext != 6 || rm == 4 || rm == 5 {
+            return None;
+        }
+        let ptr_reg = rm | (rex_b << 3);
+
+        let add_pos = op_pos + 3;
+        let expected_add = [0x48 | (ptr_reg >> 3), 0x83, 0xC0 | (ptr_reg & 7), 0x40];
+        if bytes.get(add_pos..add_pos + 4)? != expected_add {
+            return None;
+        }
+
+        let cmp_pos = add_pos + 4;
+        let cmp_bytes = bytes.get(cmp_pos..cmp_pos + 3)?;
+        let cmp_rex = cmp_bytes[0];
+        if !(0x48..=0x4F).contains(&cmp_rex) || cmp_bytes[1] != 0x39 {
+            return None;
+        }
+        let cmp_modrm = cmp_bytes[2];
+        if (cmp_modrm >> 6) != 3 {
+            return None;
+        }
+        let cmp_rm = (cmp_modrm & 7) | ((cmp_rex & 1) << 3);
+        if cmp_rm != ptr_reg {
+            return None;
+        }
+        let bound_reg = ((cmp_modrm >> 3) & 7) | ((cmp_rex & 4) << 1);
+        if bound_reg == ptr_reg {
+            return None;
+        }
+
+        let jcc_pos = cmp_pos + 3;
+        let total_len = jcc_pos + 2;
+        if *bytes.get(jcc_pos)? != 0x76 {
+            return None;
+        }
+        let disp = i64::from(*bytes.get(jcc_pos + 1)? as i8);
+        if disp != -(total_len as i64) {
+            return None;
+        }
+        Some(ClwbSweep {
+            ptr_reg,
+            bound_reg,
+            byte_len: total_len,
+        })
     }
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { emulate_amd_only(info) } {
-        return -1; // EXCEPTION_CONTINUE_EXECUTION
-    }
-    // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
-    }
-    EXCEPTION_CONTINUE_SEARCH
-}
 
-/// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log.
-///
-/// # Safety
-/// `info` comes from the system, for an exception being dispatched.
-pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
-    // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
-}
-
-/// The bytes at `at` as hex, as many as the longest x86 instruction (15),
-/// but none past the end of `at`'s page: the next page may not be mapped.
-/// For an instruction the CPU refused, they name it (`0f 01 fd` is
-/// `rdpru`), which the address alone does not.
-///
-/// # Safety
-/// `at`'s page is readable.
-unsafe fn instruction_bytes(at: usize) -> String {
-    let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
-    let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    hex.join(" ")
-}
-
-/// MSVC's code for a C++ `throw`, and its magic first parameter.
-const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
-const CPP_MAGIC: usize = 0x1993_0520;
-
-/// What a C++ throw threw: the decorated name of its type, then its value
-/// where that names the cause (an integer, e.g. an HRESULT; a standard
-/// exception's message).
-///
-/// # Safety
-/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char).to_string_lossy()
+    fn execute_clwb_sweep(ctx: &mut win_dbg::CONTEXT, sweep: ClwbSweep) {
+        let bound_val = *gpr_slot_mut(ctx, sweep.bound_reg);
+        let ptr_slot = gpr_slot_mut(ctx, sweep.ptr_reg);
+        let start_val = *ptr_slot;
+        let iterations = if start_val <= bound_val {
+            ((bound_val - start_val) >> 6).wrapping_add(1)
+        } else {
+            1
         };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
+        let end_val = start_val.wrapping_add(iterations.wrapping_mul(64));
+        *ptr_slot = end_val;
+
+        let new_flags = compute_cmp_eflags(end_val, bound_val);
+        ctx.EFlags = (ctx.EFlags & !ARITH_FLAGS_MASK) | new_flags;
+        ctx.Rip = ctx.Rip.wrapping_add(sweep.byte_len as u64);
+    }
+
+    /// Decodes the length in bytes of a standalone `clwb m8` (`66 [REX] 0F AE /6`).
+    pub(super) fn decode_clwb_length(bytes: &[u8]) -> Option<usize> {
+        if *bytes.first()? != 0x66 {
+            return None;
+        }
+        let has_rex = (*bytes.get(1)? & 0xF0) == 0x40;
+        let op_pos = if has_rex { 2 } else { 1 };
+        if bytes.get(op_pos..op_pos + 2)? != [0x0F, 0xAE] {
+            return None;
+        }
+        let modrm = *bytes.get(op_pos + 2)?;
+        let mod_bits = modrm >> 6;
+        let reg_ext = (modrm >> 3) & 7;
+        let rm = modrm & 7;
+        if mod_bits == 3 || reg_ext != 6 {
+            return None;
+        }
+
+        let mut cursor = op_pos + 3;
+        let mut sib_base = rm;
+        if rm == 4 {
+            let sib = *bytes.get(cursor)?;
+            sib_base = sib & 7;
+            cursor += 1;
+        }
+        let disp_bytes = match mod_bits {
+            0 if rm == 5 || (rm == 4 && sib_base == 5) => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
         };
-        format!("{first}{value}")
+        let total = cursor + disp_bytes;
+        (total <= bytes.len()).then_some(total)
+    }
+
+    /// Emulates register-form SSE4a `extrq` (`66 0F 78/79`) and `insertq` (`F2 0F 78/79`).
+    pub(super) fn emulate_sse4a_slice(
+        bytes: &[u8],
+        xmms: &mut [win_dbg::M128A; 16],
+    ) -> Option<usize> {
+        let prefix = *bytes.first()?;
+        if prefix != 0x66 && prefix != 0xF2 {
+            return None;
+        }
+        let b1 = *bytes.get(1)?;
+        let (rex, op_pos) = if (b1 & 0xF0) == 0x40 {
+            (b1, 2usize)
+        } else {
+            (0u8, 1usize)
+        };
+        if *bytes.get(op_pos)? != 0x0F {
+            return None;
+        }
+        let opcode = *bytes.get(op_pos + 1)?;
+        let is_imm = match opcode {
+            0x78 => true,
+            0x79 => false,
+            _ => return None,
+        };
+        let modrm = *bytes.get(op_pos + 2)?;
+        if (modrm >> 6) != 3 {
+            return None;
+        }
+
+        let dst_idx = usize::from(((modrm >> 3) & 7) | ((rex & 4) << 1));
+        let src_idx = usize::from((modrm & 7) | ((rex & 1) << 3));
+
+        let ((raw_len, raw_idx), total_len) = if is_imm {
+            (
+                (*bytes.get(op_pos + 3)?, *bytes.get(op_pos + 4)?),
+                op_pos + 5,
+            )
+        } else {
+            let ctrl = if prefix == 0x66 {
+                xmms[src_idx].Low
+            } else {
+                xmms[src_idx].High as u64
+            };
+            ((ctrl as u8, (ctrl >> 8) as u8), op_pos + 3)
+        };
+
+        let width_bits = match u32::from(raw_len & 63) {
+            0 => 64u32,
+            w => w,
+        };
+        let shift_bits = u32::from(raw_idx & 63);
+        let bit_mask = if width_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width_bits) - 1
+        };
+
+        if prefix == 0x66 {
+            if is_imm && ((modrm >> 3) & 7) != 0 {
+                return None;
+            }
+            let target = if is_imm { src_idx } else { dst_idx };
+            xmms[target].Low = (xmms[target].Low >> shift_bits) & bit_mask;
+        } else {
+            let inserted = (xmms[src_idx].Low & bit_mask) << shift_bits;
+            let cleared = xmms[dst_idx].Low & !(bit_mask << shift_bits);
+            xmms[dst_idx].Low = cleared | inserted;
+        }
+        Some(total_len)
+    }
+
+    pub(super) fn compute_cmp_eflags(lhs: u64, rhs: u64) -> u32 {
+        let diff = lhs.wrapping_sub(rhs);
+        let cf = u32::from(lhs < rhs);
+        let pf = u32::from((diff as u8).count_ones().is_multiple_of(2)) << 2;
+        let af = ((((lhs ^ rhs ^ diff) >> 4) & 1) as u32) << 4;
+        let zf = u32::from(diff == 0) << 6;
+        let sf = ((diff >> 63) as u32) << 7;
+        let of = ((((lhs ^ rhs) & (lhs ^ diff)) >> 63) as u32) << 11;
+        cf | pf | af | zf | sf | of
+    }
+
+    fn gpr_slot_mut(ctx: &mut win_dbg::CONTEXT, reg_num: u8) -> &mut u64 {
+        let byte_off = CONTEXT_GPR_OFFSETS[usize::from(reg_num & 0x0F)];
+        let base_ptr = std::ptr::from_mut(ctx).cast::<u8>();
+        // SAFETY: `CONTEXT_GPR_OFFSETS` contains compile-time `offset_of!` offsets
+        // of `u64` fields inside `win_dbg::CONTEXT`.
+        unsafe { &mut *base_ptr.add(byte_off).cast::<u64>() }
     }
 }
 
-/// # Safety
-/// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
-    let code = record.ExceptionCode;
-    let at = record.ExceptionAddress as usize;
-    let p = record.ExceptionInformation;
-    let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
+/// Streams a structured crash report line by line to stderr, optionally
+/// persisting the complete report plus recent title output to the crash log.
+unsafe fn emit_exception_report(
+    label: &str,
+    info: *const win_dbg::EXCEPTION_POINTERS,
+    persist: bool,
+) {
+    // SAFETY: caller guarantees valid Windows exception pointers.
+    let (record, ctx) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    let exc_code = record.ExceptionCode;
+    let fault_va = record.ExceptionAddress as usize;
+    let params = &record.ExceptionInformation;
+
+    let extra_detail = if exc_code == win_base::EXCEPTION_ACCESS_VIOLATION {
+        let access_kind = match params[0] {
             0 => "read",
             1 => "write",
             _ => "execute",
         };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
-    } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
-        format!(" (code {})", unsafe { instruction_bytes(at) })
+        let target_va = params[1];
+        format!(
+            " ({access_kind} {target_va:#x}: {})",
+            describe_vm_region(target_va)
+        )
+    } else if exc_code == MSVC_CPP_THROW_CODE
+        && record.NumberParameters >= 4
+        && params[0] == MSVC_CPP_MAGIC
+    {
+        // SAFETY: live MSVC C++ throw exception parameters.
+        format!(" (C++ {} thrown)", unsafe { decode_msvc_throw(params) })
+    } else if exc_code == win_base::EXCEPTION_ILLEGAL_INSTRUCTION
+        || exc_code == win_base::EXCEPTION_PRIV_INSTRUCTION
+    {
+        // SAFETY: the CPU fetched the faulting instruction at `fault_va`.
+        format!(" (code {})", unsafe { format_instruction_window(fault_va) })
     } else {
         String::new()
     };
-    // Printed line by line (a fault while unwinding must not lose the
-    // lines before it), and kept for the file.
-    let mut text = String::new();
-    let mut line = |l: String| {
-        eprintln!("{l}");
-        text.push_str(&l);
-        text.push('\n');
+
+    let mut transcript = String::new();
+    let mut emit = |msg: String| {
+        eprintln!("{msg}");
+        transcript.push_str(&msg);
+        transcript.push('\n');
     };
-    line(format!(
-        "pegasus: {what} {:#010x} at {}{detail}",
-        code as u32,
-        locate(at)
+
+    emit(format!(
+        "pegasus: {label} {:#010x} at {}{extra_detail}",
+        exc_code as u32,
+        locate(fault_va)
     ));
+
     let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
-    if let Some(ctx) = pegasus_core::crash_context::current(&mut ctx_buf) {
-        line(format!("  context: {ctx}"));
+    if let Some(ctx_str) = pegasus_core::crash_context::current(&mut ctx_buf) {
+        emit(format!("  context: {ctx_str}"));
     }
-    line(format!(
+
+    emit(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
-        context.Rax,
-        context.Rbx,
-        context.Rcx,
-        context.Rdx,
-        context.Rsi,
-        context.Rdi,
-        context.Rsp,
-        context.Rbp
+        ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.Rsp, ctx.Rbp
     ));
-    line(format!(
+    emit(format!(
         "  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
-        context.R8,
-        context.R9,
-        context.R10,
-        context.R11,
-        context.R12,
-        context.R13,
-        context.R14,
-        context.R15
+        ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15
     ));
-    for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+
+    for (frame_idx, rip) in unwind(*ctx).into_iter().enumerate() {
+        emit(format!("  #{frame_idx:<2} {}", locate(rip as usize)));
     }
-    // On breakpoint assertions, dump the watched TLS list-header region (+0x180..+0x1d0).
-    if code as u32 == 0x8000_0003u32 {
-        if let Some(tls_slot) = crate::tls::active_tls_slot() {
-            let tls_arr: usize;
-            // SAFETY: reads TEB+0x58 TLS array base for the faulting thread.
-            unsafe {
-                std::arch::asm!(
-                    "mov {arr}, gs:[0x58]",
-                    arr = out(reg) tls_arr,
-                    options(nostack, readonly, preserves_flags)
-                );
-            }
-            let tls_blk = if tls_arr == 0 {
-                0
-            } else {
-                // SAFETY: reads the title's TLS pointer slot for this thread.
-                unsafe { ((tls_arr + tls_slot as usize * 8) as *const usize).read() }
-            };
-            if tls_blk != 0 {
-                let mut dump = Vec::with_capacity(10);
-                for off in (0x180..0x1D0).step_by(8) {
-                    // SAFETY: live TLS block of the faulting thread.
-                    let word = unsafe { ((tls_blk + off) as *const u64).read() };
-                    dump.push(format!("{word:#x}"));
-                }
-                line(format!(
-                    "  title TLS block {tls_blk:#x} [+0x180..+0x1c8]: {}",
-                    dump.join(" ")
-                ));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_guard::at_assertion(tls_blk));
-            }
-        }
+
+    // On `int3` assertion traps, capture the title's static TLS region (+0x180..+0x1c8).
+    if exc_code as u32 == BREAKPOINT_CODE_U32 {
+        emit_breakpoint_tls_snapshot(&mut emit);
     }
-    if to_file {
-        let said = title_output();
-        eprint!("{said}");
-        text.push_str(&said);
-        append_to_log(&text);
+
+    if persist {
+        let title_tail = snapshot_title_output();
+        eprint!("{title_tail}");
+        transcript.push_str(&title_tail);
+        persist_crash_record(&transcript);
     }
 }
 
-/// Return addresses of the faulting thread's frames, from the faulting
-/// instruction up, by the unwind data of each image (the Windows loader
-/// registered it for title images too). Code without unwind data (our
-/// thunks, leaf functions) is taken to have its return address at `rsp`.
-pub(crate) fn unwind(ctx: CONTEXT) -> Vec<u64> {
-    let (mut low, mut high) = (0, 0);
-    // SAFETY: writes the current thread's stack bounds.
-    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+fn emit_breakpoint_tls_snapshot(emit: &mut dyn FnMut(String)) {
+    let Some(slot) = crate::tls::active_tls_slot() else {
+        return;
+    };
+    let tls_array: usize;
+    // SAFETY: reads TEB+0x58 static TLS pointer array on the current thread.
+    unsafe {
+        std::arch::asm!(
+            "mov {out_arr}, gs:[0x58]",
+            out_arr = out(reg) tls_array,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    if tls_array == 0 {
+        return;
+    }
+    // SAFETY: reads the title's TLS block pointer at `tls_array[slot]`.
+    let tls_block = unsafe { ((tls_array + (slot as usize) * 8) as *const usize).read() };
+    if tls_block == 0 {
+        return;
+    }
+    let mut words = Vec::with_capacity(10);
+    for off in (0x180usize..0x1D0usize).step_by(8) {
+        // SAFETY: reads live static TLS block words of the faulting thread.
+        let val = unsafe { ((tls_block + off) as *const u64).read() };
+        words.push(format!("{val:#x}"));
+    }
+    emit(format!(
+        "  title TLS block {tls_block:#x} [+0x180..+0x1c8]: {}",
+        words.join(" ")
+    ));
+    #[cfg(feature = "diagnostics")]
+    emit(crate::tls_guard::at_assertion(tls_block));
+}
+
+/// Reads up to 15 instruction bytes starting at `va`, stopping at the end of `va`'s 4 KiB page.
+///
+/// # Safety
+/// The page containing `va` must be readable.
+unsafe fn format_instruction_window(va: usize) -> String {
+    let count = (PAGE_BYTES - (va & (PAGE_BYTES - 1))).min(MAX_X86_INSN_BYTES);
+    // SAFETY: `count` stays strictly within `va`'s readable 4 KiB page.
+    let slice = unsafe { std::slice::from_raw_parts(va as *const u8, count) };
+    let mut out = String::with_capacity(count * 3);
+    for (idx, byte) in slice.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Extracts the MSVC C++ RTTI type name (and integer value or `std::exception::what()`
+/// string when recognizable) from an `0xE06D7363` throw record.
+///
+/// # Safety
+/// `params` must be the 4+ exception parameters of a live MSVC C++ exception.
+unsafe fn decode_msvc_throw(params: &[usize]) -> String {
+    let obj_va = params[1];
+    let throw_info_va = params[2];
+    let img_base = params[3];
+    // SAFETY: traverses MSVC `ThrowInfo` -> `CatchableTypeArray` -> `CatchableType` -> `TypeDescriptor`.
+    unsafe {
+        let read_rva = |addr: usize| (addr as *const u32).read_unaligned() as usize;
+        let catchable_array = img_base + read_rva(throw_info_va + 12);
+        let type_count = read_rva(catchable_array);
+        let type_name = |idx: usize| -> String {
+            let catchable = img_base + read_rva(catchable_array + 4 + idx * 4);
+            let type_desc = img_base + read_rva(catchable + 4);
+            CStr::from_ptr((type_desc + 16) as *const c_char)
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let primary = type_name(0);
+        let suffix = match primary.as_str() {
+            ".H" | ".I" | ".J" | ".K" if obj_va != 0 => {
+                format!(" = {:#010x}", (obj_va as *const u32).read_unaligned())
+            }
+            _ if (0..type_count).any(|idx| type_name(idx) == ".?AVexception@std@@") => {
+                let msg_ptr = (obj_va as *const *const c_char).add(1).read();
+                if msg_ptr.is_null() {
+                    String::new()
+                } else {
+                    format!(": {}", CStr::from_ptr(msg_ptr).to_string_lossy())
+                }
+            }
+            _ => String::new(),
+        };
+        format!("{primary}{suffix}")
+    }
+}
+
+/// Unwinds the current thread's call stack starting from `ctx`.
+pub(crate) fn unwind(ctx: win_dbg::CONTEXT) -> Vec<u64> {
+    let (mut stack_lo, mut stack_hi) = (0usize, 0usize);
+    // SAFETY: writes stack bounds for the calling thread.
+    unsafe { win_thr::GetCurrentThreadStackLimits(&mut stack_lo, &mut stack_hi) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(ctx, low, high, &mut frames);
+    unwind_into(ctx, stack_lo, stack_hi, &mut frames);
     frames
 }
 
-/// A `CONTEXT` at the 16-byte alignment the unwind and capture functions need.
-#[repr(C, align(16))]
-pub(crate) struct Aligned16(pub(crate) CONTEXT);
-
-/// [`unwind`] for any thread of the process, its stack being `low..high`;
-/// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
-/// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
-    // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
-    // the stack can land 8 bytes off and fault (seen in a debug build).
+/// Unwinds up to [`MAX_FRAMES`] return addresses from `context` bounded by stack
+/// range `[low, high)` into `frames` without allocating if `frames` has capacity.
+pub(crate) fn unwind_into(
+    context: win_dbg::CONTEXT,
+    low: usize,
+    high: usize,
+    frames: &mut Vec<u64>,
+) {
     let mut aligned = Aligned16(context);
-    let context = &mut aligned.0;
-    frames.push(context.Rip);
+    let state = &mut aligned.0;
+    frames.push(state.Rip);
+
     while frames.len() < MAX_FRAMES {
-        // Stop where reading the stack would fault inside this handler.
-        let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let rsp = state.Rsp as usize;
+        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
-        if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
+        let mut image_base = 0u64;
+        // SAFETY: queries runtime `.pdata` unwind table for `state.Rip`.
+        let fn_entry =
+            unsafe { win_dbg::RtlLookupFunctionEntry(state.Rip, &mut image_base, null_mut()) };
+        if fn_entry.is_null() {
+            // Leaf function or generated stub without `.pdata`: pop return address directly.
+            // SAFETY: `[rsp, rsp + 8)` verified inside thread stack `[low, high)`.
+            state.Rip = unsafe { (rsp as *const u64).read() };
+            state.Rsp = state.Rsp.wrapping_add(8);
         } else {
-            let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy.
+            let mut handler_data = null_mut::<c_void>();
+            let mut establisher_frame = 0u64;
+            // SAFETY: `fn_entry` belongs to `image_base` and `state` is 16-byte aligned.
             unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    context.Rip,
-                    entry,
-                    context,
-                    &mut data,
-                    &mut frame,
+                win_dbg::RtlVirtualUnwind(
+                    win_dbg::UNW_FLAG_NHANDLER,
+                    image_base,
+                    state.Rip,
+                    fn_entry,
+                    state,
+                    &mut handler_data,
+                    &mut establisher_frame,
                     null_mut(),
-                )
-            };
+                );
+            }
         }
-        if context.Rip == 0 {
+        if state.Rip == 0 {
             break;
         }
-        frames.push(context.Rip);
+        frames.push(state.Rip);
     }
 }
 
-/// `module+rva`, or the bare address.
+/// Formats `address` as `module.dll+0xRVA`, or a bare hex address if unmapped.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    resolve_module_offset(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
-fn module_of(address: usize) -> Option<String> {
-    let mut module: HMODULE = std::ptr::null_mut();
-    // SAFETY: looks up the module containing `address`; no reference taken.
-    let found = unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            address as *const u16,
-            &mut module,
-        )
-    };
-    if found == 0 {
+fn resolve_module_offset(address: usize) -> Option<String> {
+    let mut handle: win_base::HMODULE = null_mut();
+    let flags = win_lib::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        | win_lib::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: queries owning module without modifying its reference count.
+    let ok = unsafe { win_lib::GetModuleHandleExW(flags, address as *const u16, &mut handle) };
+    if ok == 0 {
         return None;
     }
-    let mut path = [0u16; 260];
-    // SAFETY: `module` is a loaded module; the buffer length is passed.
-    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let mut wide_buf = [0u16; 260];
+    // SAFETY: `handle` is a valid loaded module; buffer length matches array capacity.
+    let written = unsafe {
+        win_lib::GetModuleFileNameW(handle, wide_buf.as_mut_ptr(), wide_buf.len() as u32)
+    };
+    let full_path = String::from_utf16_lossy(&wide_buf[..written as usize]);
+    let basename = full_path.rsplit('\\').next().unwrap_or(&full_path);
+    let rva = address.saturating_sub(handle as usize);
+    Some(format!("{basename}+{rva:#x}"))
 }
 
-/// What is at `address`, for an access violation there: nothing, memory
-/// reserved but never committed, a guard page, or the protection the access
-/// broke (with the module, for an image's pages). Each points at a different
-/// cause: a wild pointer, an allocation whose commit failed, a stack
-/// overrun, a write to code or constants.
-fn memory_at(address: usize) -> String {
-    use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
-    };
-    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: reads the address space's bookkeeping, not `address` itself.
-    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 {
-        // Above the process's address space: Windows reports a
-        // non-canonical address as all ones.
-        return "outside the address space".into();
+/// Describes the virtual memory state and protection at `address` for access-violation diagnostics.
+fn describe_vm_region(address: usize) -> String {
+    // SAFETY: zero-initialized `MEMORY_BASIC_INFORMATION` is valid for `VirtualQuery`.
+    let mut mbi: win_mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries VM page metadata without dereferencing `address`.
+    let queried =
+        unsafe { win_mem::VirtualQuery(address as *const c_void, &mut mbi, size_of_val(&mbi)) };
+    if queried == 0 {
+        return "outside the address space".to_owned();
     }
-    let protect = match info.State {
-        MEM_FREE => return "nothing mapped there".into(),
-        MEM_RESERVE => return "reserved, never committed".into(),
-        _ if info.Protect & PAGE_GUARD != 0 => return "a guard page".into(),
-        _ => match info.Protect & 0xff {
-            PAGE_NOACCESS => "no access".into(),
-            PAGE_READONLY => "read-only".into(),
-            PAGE_READWRITE => "read-write".into(),
-            PAGE_WRITECOPY => "copy-on-write".into(),
-            PAGE_EXECUTE => "execute-only".into(),
-            PAGE_EXECUTE_READ => "read-execute".into(),
-            PAGE_EXECUTE_READWRITE => "read-write-execute".into(),
-            PAGE_EXECUTE_WRITECOPY => "copy-on-write, executable".into(),
-            _ => format!("protection {:#x}", info.Protect),
-        },
-    };
-    match module_of(address) {
-        Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
-        _ => protect,
+    if mbi.State == win_mem::MEM_FREE {
+        return "nothing mapped there".to_owned();
     }
+    if mbi.State == win_mem::MEM_RESERVE {
+        return "reserved, never committed".to_owned();
+    }
+    if (mbi.Protect & win_mem::PAGE_GUARD) != 0 {
+        return "a guard page".to_owned();
+    }
+
+    let prot_label = match mbi.Protect & 0xFF {
+        win_mem::PAGE_NOACCESS => "no access".to_owned(),
+        win_mem::PAGE_READONLY => "read-only".to_owned(),
+        win_mem::PAGE_READWRITE => "read-write".to_owned(),
+        win_mem::PAGE_WRITECOPY => "copy-on-write".to_owned(),
+        win_mem::PAGE_EXECUTE => "execute-only".to_owned(),
+        win_mem::PAGE_EXECUTE_READ => "read-execute".to_owned(),
+        win_mem::PAGE_EXECUTE_READWRITE => "read-write-execute".to_owned(),
+        win_mem::PAGE_EXECUTE_WRITECOPY => "copy-on-write, executable".to_owned(),
+        _ => format!("protection {:#x}", mbi.Protect),
+    };
+
+    if mbi.Type == win_mem::MEM_IMAGE {
+        if let Some(mod_loc) = resolve_module_offset(address) {
+            return format!("{prot_label}, in {mod_loc}");
+        }
+    }
+    prot_label
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD as WinExcRec;
+mod crash_unit_tests {
+    use super::{
+        Aligned16, RecentTitleLog, amd_fallback, describe_vm_region, locate, win_base, win_dbg,
+    };
 
     #[repr(align(32))]
-    struct CodeBuf32([u8; 32]);
-
-    #[repr(C, align(16))]
-    struct Context16(CONTEXT);
+    struct AlignedCode([u8; 32]);
 
     #[test]
     fn clwb_sweep_wraps_cleanly_at_u64_max_boundary() {
-        // 64-byte cacheline flush loop across the top of the 64-bit address space.
-        let mut buf = CodeBuf32([0u8; 32]);
+        let mut code = AlignedCode([0u8; 32]);
+        // `clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13`
         let seq = [
             0x66u8, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x76, 0xF3,
         ];
-        buf.0[..seq.len()].copy_from_slice(&seq);
+        code.0[..seq.len()].copy_from_slice(&seq);
 
-        let mut exc_rec: WinExcRec = unsafe { std::mem::zeroed() };
-        exc_rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        let mut rec: win_dbg::EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        rec.ExceptionCode = win_base::EXCEPTION_ILLEGAL_INSTRUCTION;
 
-        let mut aligned_ctx = Context16(unsafe { std::mem::zeroed() });
-        aligned_ctx.0.Rip = buf.0.as_ptr() as u64;
-        aligned_ctx.0.Rax = 0;
-        aligned_ctx.0.Rdx = u64::MAX - 63;
+        let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = 0;
+        ctx.0.Rdx = u64::MAX - 63;
 
-        let mut exc_ptrs = EXCEPTION_POINTERS {
-            ExceptionRecord: &mut exc_rec,
-            ContextRecord: &mut aligned_ctx.0,
+        let mut ptrs = win_dbg::EXCEPTION_POINTERS {
+            ExceptionRecord: &mut rec,
+            ContextRecord: &mut ctx.0,
         };
 
-        assert!(unsafe { emulate_amd_only(&mut exc_ptrs) });
-        assert_eq!(aligned_ctx.0.Rip, buf.0.as_ptr() as u64 + seq.len() as u64);
-        assert_eq!(aligned_ctx.0.Rax, 0);
+        assert!(unsafe { amd_fallback::try_emulate(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + seq.len() as u64);
+        assert_eq!(ctx.0.Rax, 0);
+    }
+
+    #[test]
+    fn clwb_decoder_handles_addressing_modes_and_rejects_invalid() {
+        assert_eq!(
+            amd_fallback::decode_clwb_length(&[0x66, 0x0F, 0xAE, 0x30]),
+            Some(4)
+        );
+        assert_eq!(
+            amd_fallback::decode_clwb_length(&[0x66, 0x41, 0x0F, 0xAE, 0x74, 0x24, 0x10]),
+            Some(7)
+        );
+        assert_eq!(
+            amd_fallback::decode_clwb_length(&[0x66, 0x0F, 0xAE, 0x35, 0, 0x10, 0, 0]),
+            Some(8)
+        );
+        // Reject mod == 3 (register) and reg != 6 (clflush /7).
+        assert!(amd_fallback::decode_clwb_length(&[0x66, 0x0F, 0xAE, 0xF0]).is_none());
+        assert!(amd_fallback::decode_clwb_length(&[0x66, 0x0F, 0xAE, 0x38]).is_none());
+    }
+
+    #[test]
+    fn sse4a_extrq_and_insertq_immediate_forms() {
+        let mut xmms = [win_dbg::M128A { Low: 0, High: 0 }; 16];
+        xmms[1].Low = 0x1122_3344_5566_7788;
+        let len =
+            amd_fallback::emulate_sse4a_slice(&[0x66, 0x0F, 0x78, 0xC1, 0x10, 0x08], &mut xmms)
+                .expect("extrq imm decoded");
+        assert_eq!(len, 6);
+        assert_eq!(xmms[1].Low, 0x6677);
+
+        xmms[2].Low = 0xFFFF_0000_FFFF_0000;
+        xmms[3].Low = 0x0000_0000_0000_00AB;
+        let len2 =
+            amd_fallback::emulate_sse4a_slice(&[0xF2, 0x0F, 0x78, 0xD3, 0x08, 0x08], &mut xmms)
+                .expect("insertq imm decoded");
+        assert_eq!(len2, 6);
+        assert_eq!(xmms[2].Low, 0xFFFF_0000_FFFF_AB00);
+    }
+
+    #[test]
+    fn cmp_flags_ring_buffer_and_address_lookup() {
+        assert_eq!(
+            amd_fallback::compute_cmp_eflags(42, 42) & 0x08D5,
+            (1 << 6) | (1 << 2)
+        );
+        let under = amd_fallback::compute_cmp_eflags(0, 1);
+        assert_ne!(under & (1 << 0), 0);
+        assert_ne!(under & (1 << 7), 0);
+
+        let mut ring = RecentTitleLog::with_capacity(2);
+        ring.record("");
+        ring.record("first");
+        ring.record("second");
+        ring.record("third");
+        assert_eq!(
+            ring.format_lines(),
+            "  title said: second\n  title said: third\n"
+        );
+
+        let fn_loc = locate(locate as *const () as usize);
+        assert!(fn_loc.contains('+'), "expected module+rva, got {fn_loc}");
+
+        let stack_var = 0u64;
+        let desc = describe_vm_region(&raw const stack_var as usize);
+        assert_eq!(desc, "read-write");
     }
 }

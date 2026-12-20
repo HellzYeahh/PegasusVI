@@ -5,6 +5,7 @@
 
 mod crash_doctor;
 mod crypto;
+mod first_run;
 mod hardware;
 mod health;
 mod json;

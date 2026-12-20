@@ -1,140 +1,189 @@
-//! Pass-through to the host's own implementation of shared APIs.
+//! Host System32 pass-through policy and symbol loader for shared Windows APIs.
+//!
+//! Xbox titles import heavily from Windows API sets whose behavior is identical
+//! on desktop Windows. Allowlisted DLLs fall back to System32 whenever no HLE
+//! module overrides the requested symbol.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::sync::{OnceLock, RwLock};
 
 use pegasus_pe::ImportSymbol;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 
-/// Which DLLs may be satisfied by the host's own implementation.
-///
-/// Console titles link mostly against Windows API sets that behave the same
-/// on PC. Passing those through lets bring-up focus on what really differs.
-/// Anything whose semantics differ on console (memory, files, threads) is
-/// overridden in `modules`, which always wins over the host.
-#[derive(Debug, Clone)]
+use crate::registry::dll_pattern_matches;
+
+/// Default set of desktop Windows DLLs and API-set prefixes permitted for pass-through
+/// (sorted alphabetically; network egress is separately guarded by [`crate::modules::net`]
+/// and Media Foundation source resolution by [`crate::modules::media`]).
+const DEFAULT_HOST_ALLOWLIST: &[&str] = &[
+    "advapi32.dll",
+    "api-ms-win-core-*",
+    "api-ms-win-crt-*",
+    "api-ms-win-eventing-*",
+    "api-ms-win-security-*",
+    "api-ms-win-shcore-*",
+    "avrt.dll",
+    "bcrypt.dll",
+    "cabinet.dll",
+    "crypt32.dll",
+    "dbghelp.dll",
+    "ext-ms-win-rtcore-ntuser-*",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "mfplat.dll",
+    "mfreadwrite.dll",
+    "msvcp140*",
+    "msvcp_win.dll",
+    "ncrypt.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "sspicli.dll",
+    "ucrtbase.dll",
+    "vcruntime140*",
+    "winhttp.dll",
+    "ws2_32.dll",
+    "xaudio2_9.dll",
+];
+
+/// Controls which host DLLs may satisfy title imports not overridden by HLE modules.
+#[derive(Clone, Debug)]
 pub struct HostPolicy {
-    /// Lower-case patterns; a trailing `*` matches a prefix.
+    /// Lowercase DLL names or trailing-`*` prefix patterns.
     pub allow: Vec<String>,
 }
 
-impl Default for HostPolicy {
-    fn default() -> Self {
-        let allow = [
-            "api-ms-win-core-*",
-            "api-ms-win-eventing-*",
-            "api-ms-win-security-*",
-            "api-ms-win-crt-*",
-            "kernel32.dll",
-            "kernelbase.dll",
-            "ntdll.dll",
-            "ucrtbase.dll",
-            "vcruntime140*",
-            "msvcp140*",
-            // Off-machine traffic is refused in `modules::net`.
-            "ws2_32.dll",
-            "bcrypt.dll",
-            "crypt32.dll",
-            "ncrypt.dll",
-            "winhttp.dll",
-            "sspicli.dll",
-            "cabinet.dll",
-            "avrt.dll",
-            // Window, message and shell APIs: the host's desktop window
-            // stands in for the console's single core window.
-            "ext-ms-win-rtcore-ntuser-*",
-            "api-ms-win-shcore-*",
-            "msvcp_win.dll",
-            "ole32.dll",
-            "advapi32.dll",
-            "iphlpapi.dll",
-            // The title's crash handler writes minidumps with it (loaded by name).
-            "dbghelp.dll",
-            // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
-            // on both); Media Foundation reads local media files.
-            "xaudio2_9.dll",
-            "mfplat.dll",
-            "mfreadwrite.dll",
-        ];
-        HostPolicy {
-            allow: allow.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-}
-
 impl HostPolicy {
-    /// No pass-through at all: shows the full surface a title needs.
+    /// Creates an empty pass-through policy (all unresolved symbols report as missing).
     pub fn none() -> Self {
-        HostPolicy { allow: Vec::new() }
+        Self { allow: Vec::new() }
     }
 
+    /// Returns `true` when `dll` matches any configured allowlist pattern.
     pub fn allows(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
-        self.allow
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+        self.allow.iter().any(|rule| dll_pattern_matches(rule, dll))
     }
 
+    /// Resolves `symbol` from System32 `dll` if allowed by this policy.
     pub(crate) fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         if !self.allows(dll) {
             return None;
         }
-        imp::resolve(dll, symbol)
+        system_libraries().resolve_symbol(dll, symbol)
     }
 }
 
-/// The host's own `name` from the System32 DLL `dll`: what a title import
-/// of it is bound to when we do not override it.
-pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
-    let name = ImportSymbol::Name {
-        hint: 0,
-        name: name.into(),
-    };
-    imp::resolve(dll, &name)
-}
-
-mod imp {
-    use std::collections::HashMap;
-    use std::ffi::CString;
-    use std::sync::{LazyLock, Mutex};
-
-    use pegasus_pe::ImportSymbol;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
-    };
-
-    /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
-    static MODULES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
-
-    pub(super) fn resolve(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
-        let module = module(dll)?;
-        let proc = match symbol {
-            ImportSymbol::Name { name, .. } => {
-                let name = CString::new(name.as_str()).ok()?;
-                // SAFETY: valid module handle, NUL-terminated name.
-                unsafe { GetProcAddress(module as _, name.as_ptr().cast()) }
-            }
-            // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
-            ImportSymbol::Ordinal(o) => unsafe { GetProcAddress(module as _, *o as usize as _) },
-        };
-        proc.map(|f| f as *const () as usize)
-    }
-
-    fn module(dll: &str) -> Option<usize> {
-        let key = dll.to_ascii_lowercase();
-        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&m) = cache.get(&key) {
-            return Some(m);
+impl Default for HostPolicy {
+    fn default() -> Self {
+        Self {
+            allow: DEFAULT_HOST_ALLOWLIST
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
         }
-        let name = CString::new(key.as_str()).ok()?;
-        // System32 only: never pick up a same-named DLL from the current folder or PATH.
-        // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
-        let handle = unsafe {
-            LoadLibraryExA(
-                name.as_ptr().cast(),
+    }
+}
+
+/// Looks up a named export directly in a host System32 DLL (used by HLE shims
+/// that wrap or delegate to the underlying OS routine).
+pub(crate) fn function(dll: &str, export_name: &str) -> Option<usize> {
+    let sym = ImportSymbol::Name {
+        hint: 0,
+        name: export_name.to_owned(),
+    };
+    system_libraries().resolve_symbol(dll, &sym)
+}
+
+/// Thread-safe cache of `HMODULE` handles loaded strictly from `%SystemRoot%\System32`.
+struct SystemLibraryBank {
+    loaded: RwLock<HashMap<String, usize>>,
+}
+
+impl SystemLibraryBank {
+    fn new() -> Self {
+        Self {
+            loaded: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn load_system32(&self, dll: &str) -> Option<usize> {
+        let normalized = dll.to_ascii_lowercase();
+        {
+            let guard = self.loaded.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(&handle) = guard.get(&normalized) {
+                return Some(handle);
+            }
+        }
+
+        if normalized.contains('\0') {
+            return None;
+        }
+        let wide_name: Vec<u16> = normalized.encode_utf16().chain(Some(0)).collect();
+        // Restrict lookup exclusively to System32 so title/working directories cannot shadow OS DLLs.
+        // SAFETY: `wide_name` is a NUL-terminated UTF-16 DLL name.
+        let raw_handle = unsafe {
+            LoadLibraryExW(
+                wide_name.as_ptr(),
                 std::ptr::null_mut(),
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         } as usize;
-        (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+        if raw_handle == 0 {
+            return None;
+        }
+
+        let mut guard = self.loaded.write().unwrap_or_else(|p| p.into_inner());
+        Some(*guard.entry(normalized).or_insert(raw_handle))
+    }
+
+    fn resolve_symbol(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
+        let module_handle = self.load_system32(dll)?;
+        let proc_ptr = match symbol {
+            ImportSymbol::Name { name, .. } => {
+                let c_name = CString::new(name.as_str()).ok()?;
+                // SAFETY: `module_handle` is a resident System32 HMODULE and `c_name` is NUL-terminated.
+                unsafe { GetProcAddress(module_handle as _, c_name.as_ptr().cast()) }
+            }
+            ImportSymbol::Ordinal(ord) => {
+                let ord_ptr = (*ord as usize) as *const u8;
+                // SAFETY: `module_handle` is a resident System32 HMODULE and `ord_ptr` encodes an ordinal.
+                unsafe { GetProcAddress(module_handle as _, ord_ptr) }
+            }
+        };
+        proc_ptr.map(|fp| fp as *const () as usize)
+    }
+}
+
+static SYSTEM_LIBS: OnceLock<SystemLibraryBank> = OnceLock::new();
+
+fn system_libraries() -> &'static SystemLibraryBank {
+    SYSTEM_LIBS.get_or_init(SystemLibraryBank::new)
+}
+
+#[cfg(test)]
+mod host_policy_tests {
+    use super::{HostPolicy, function};
+
+    #[test]
+    fn default_policy_matches_core_sets_and_blocks_unknown_dlls() {
+        let policy = HostPolicy::default();
+        assert!(policy.allows("KERNEL32.dll"));
+        assert!(policy.allows("api-ms-win-core-synch-l1-2-0.dll"));
+        assert!(policy.allows("VCRUNTIME140_1.dll"));
+        assert!(policy.allows("mfplat.dll"));
+        assert!(!policy.allows("wininet.dll"));
+        assert!(!policy.allows("xgameruntime.dll"));
+
+        let empty = HostPolicy::none();
+        assert!(!empty.allows("kernel32.dll"));
+    }
+
+    #[test]
+    fn system32_lookup_finds_kernel32_get_current_process_id() {
+        let addr = function("kernel32.dll", "GetCurrentProcessId");
+        assert!(addr.is_some_and(|ptr| ptr != 0));
     }
 }

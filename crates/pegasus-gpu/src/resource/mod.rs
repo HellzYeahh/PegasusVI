@@ -1,47 +1,47 @@
-//! Heaps, committed and placed resources, and resource sizes.
+//! Console D3D12.X heaps, committed/placed resources, layout decoding, and
+//! host GPU backing coordination.
 //!
-//! Heaps and resources are host memory and a resource's GPU address is its
-//! CPU address, as on the console; textures also get a host copy, and
-//! buffers a host copy when a draw reads them (`shadow`).
-//!
-//! The pieces: what a description means (`layout`), the textures the title
-//! places without an object (`placed`), memory and heaps (`memory`), the
-//! title's resource objects and their entry points (`entry`), a texture's
-//! host side (`hosted`), host copies (`host_copy`), depth textures shaders
-//! also write (`depth`), the tables that find textures by address
-//! (`by_address`), and the memory line's count (`census`).
+//! Title resource GPU addresses coincide with host CPU virtual addresses as on
+//! unified console memory; texture objects also maintain a host D3D12 image
+//! (and optional UAV twin for unordered-access depth textures), while buffer
+//! objects mirror into VRAM lazily via `shadow` and `cardmem`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 
-use crate::object::{self, HEAP, Iid, Object, RESOURCE, Table, This};
-use crate::object::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HRESULT, S_OK};
+use crate::object::{
+    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK,
+    Table, This,
+};
 
-mod layout;
-pub(crate) use layout::*;
-mod placed;
-pub(crate) use placed::*;
-mod memory;
-pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
-use memory::{Backing, Heap, heap_desc, heap_query, heap_release};
-pub(crate) use memory::{Memory, create_heap};
 mod by_address;
-pub(crate) use by_address::*;
 #[cfg(feature = "diagnostics")]
 mod census;
+mod depth;
+mod entry;
+mod host_copy;
+mod hosted;
+mod layout;
+mod memory;
+mod placed;
+
+pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
+
+pub(crate) use by_address::*;
 #[cfg(feature = "diagnostics")]
 pub(crate) use census::*;
-mod depth;
 pub(crate) use depth::*;
-mod entry;
 pub(crate) use entry::*;
-mod host_copy;
 pub(crate) use host_copy::*;
-mod hosted;
 pub(crate) use hosted::*;
+pub(crate) use layout::*;
+pub(crate) use memory::{Memory, create_heap};
+pub(crate) use placed::*;
 
 #[cfg(test)]
 use memory::resource_attributes;
+use memory::{Backing, Heap, heap_desc, heap_query, heap_release};
+
 #[cfg(test)]
 mod entry_tests;
 #[cfg(test)]
@@ -49,94 +49,109 @@ mod layout_pins;
 #[cfg(test)]
 mod pins;
 
-/// A title resource object: the COM header the title calls through, what
-/// it was created with, where its bytes are, and for a texture its host
-/// side.
+/// Title-visible `ID3D12Resource` COM object.
+///
+/// The `#[repr(C)]` layout guarantees `object` sits at byte offset `0` so COM
+/// slot invocations resolve the vtable directly; all subsequent fields hold
+/// internal emulation metadata, console backing storage, and host GPU handles.
 #[repr(C)]
 struct Resource {
     object: Object,
+    backing: Backing,
+    host: HostSide,
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
-    backing: Backing,
-    /// Textures also live on the host GPU (decision 0007); buffers do not
-    /// yet. With, for a depth texture the title also writes as unordered
-    /// access, the colour texture shaders write instead ([`Twin`]).
-    host: HostSide,
 }
 
 impl Resource {
-    /// Where its bytes are (its GPU address).
+    /// Returns the CPU/GPU base address of this resource's console bytes.
+    #[inline]
     fn data(&self) -> *mut u8 {
         self.backing.bytes()
     }
 
-    /// Whether it is a texture (anything but a buffer).
+    /// Returns `true` for 1D/2D/3D textures and `false` for linear buffers.
+    #[inline]
     fn is_texture(&self) -> bool {
         self.desc.dimension != BUFFER
     }
 
-    /// Its own address, the key the tables know it by.
+    /// Stable object address key used by lookup registries.
+    #[inline]
     fn key(&self) -> usize {
         std::ptr::from_ref(self) as usize
     }
 }
 
-/// The resource behind a pointer the title hands back.
-fn resource<'a>(this: This) -> &'a Resource {
-    // SAFETY: only called with resources of ours.
-    unsafe { &*this.cast::<Resource>() }
+/// Casts an emulated resource COM pointer back to its owning [`Resource`].
+#[inline]
+fn resource<'a>(ptr: This) -> &'a Resource {
+    // SAFETY: Internal callers pass only pointers validated as emulated `Resource` objects.
+    unsafe { &*ptr.cast::<Resource>() }
 }
 
-/// Whether a pointer the title hands back is one of our resource objects:
-/// its method table is the resources' own.
-pub(crate) fn is_resource(handed_back: This) -> bool {
-    if handed_back.is_null() {
+/// Checks whether a COM pointer supplied by the title is one of our emulated
+/// `ID3D12Resource` instances by comparing its vtable address.
+pub(crate) fn is_resource(candidate: This) -> bool {
+    if candidate.is_null() {
         return false;
     }
-    // SAFETY: what the title hands back is null or an object of ours.
-    let table = unsafe { (*handed_back).table() };
-    std::ptr::eq(table, RESOURCE_FUNCTIONS.0.as_ptr())
+    // SAFETY: Non-null COM pointers handed back by title code expose an `Object` header.
+    let vtbl = unsafe { (*candidate).table() };
+    std::ptr::eq(vtbl, RESOURCE_FUNCTIONS.0.as_ptr())
 }
 
-/// A texture's memory on the console side and its description. `None` for
-/// a buffer, and for an object at a loaded handle, which has no memory.
-pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
-    let r = (!this.is_null()).then(|| resource(this))?;
-    let has_memory = r.is_texture() && !matches!(r.backing, Backing::Handle(_));
-    has_memory.then(|| (r.data().cast_const(), r.desc))
+/// Returns a texture's console-memory byte pointer and description.
+/// Yields `None` for null pointers, linear buffers, or handle-backed mip arenas.
+pub(crate) fn texture_memory(ptr: This) -> Option<(*const u8, ResourceDesc)> {
+    if ptr.is_null() {
+        return None;
+    }
+    let res = resource(ptr);
+    if !res.is_texture() || matches!(res.backing, Backing::Handle(_)) {
+        return None;
+    }
+    Some((res.data().cast_const(), res.desc))
 }
 
-/// A buffer's host memory and size; `None` for textures.
-pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
-    let r = (!this.is_null()).then(|| resource(this))?;
-    (!r.is_texture()).then(|| (r.data(), r.desc.width))
+/// Returns a linear buffer's mutable console-memory slice base and byte length.
+/// Yields `None` for null pointers or textures.
+pub(crate) fn buffer_bytes(ptr: This) -> Option<(*mut u8, u64)> {
+    if ptr.is_null() {
+        return None;
+    }
+    let res = resource(ptr);
+    if res.is_texture() {
+        return None;
+    }
+    Some((res.data(), res.desc.width))
 }
 
-/// The heap's methods: IUnknown 3, object 4, device child 1, heap 1.
-static HEAP_FUNCTIONS: Table<24> = {
-    let mut slots = object::d3d12_object(object::missing_table::<HEAP, 24>());
-    slots[0] = heap_query as *const ();
-    slots[2] = heap_release as *const ();
-    // Device child at 0x38, the heap's description at 0x40.
-    slots[7] = object::parent_device as *const ();
-    slots[8] = heap_desc as *const ();
-    Table(slots)
-};
+const fn build_heap_vtable() -> Table<24> {
+    let mut entries = object::d3d12_object(object::missing_table::<HEAP, 24>());
+    entries[0] = heap_query as *const ();
+    entries[2] = heap_release as *const ();
+    entries[7] = object::parent_device as *const (); // ID3D12DeviceChild::GetDevice (0x38)
+    entries[8] = heap_desc as *const (); // ID3D12Heap::GetDesc (0x40)
+    Table(entries)
+}
 
-/// The resource's methods: IUnknown 3, object 4, device child 1, resource
-/// 10 (7 as on PC, then 3 console ones).
-static RESOURCE_FUNCTIONS: Table<32> = {
-    let mut slots = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
-    slots[0] = resource_query as *const ();
-    slots[2] = resource_release as *const ();
-    // Device child at 0x38; Map, Unmap, GetDesc and the GPU address at 0x40
-    // to 0x58; the heap properties at 0x70.
-    slots[7] = object::parent_device as *const ();
-    slots[8] = map as *const ();
-    slots[9] = unmap as *const ();
-    slots[10] = resource_desc as *const ();
-    slots[11] = gpu_address as *const ();
-    slots[14] = heap_properties as *const ();
-    Table(slots)
-};
+const fn build_resource_vtable() -> Table<32> {
+    let mut entries = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
+    entries[0] = resource_query as *const ();
+    entries[2] = resource_release as *const ();
+    entries[7] = object::parent_device as *const (); // ID3D12DeviceChild::GetDevice (0x38)
+    entries[8] = map as *const (); // ID3D12Resource::Map (0x40)
+    entries[9] = unmap as *const (); // ID3D12Resource::Unmap (0x48)
+    entries[10] = resource_desc as *const (); // ID3D12Resource::GetDesc (0x50)
+    entries[11] = gpu_address as *const (); // ID3D12Resource::GetGPUVirtualAddress (0x58)
+    entries[14] = heap_properties as *const (); // ID3D12Resource::GetHeapProperties (0x70)
+    Table(entries)
+}
+
+/// `ID3D12Heap` COM vtable (IUnknown 3, Object 4, DeviceChild 1, Heap 1).
+static HEAP_FUNCTIONS: Table<24> = build_heap_vtable();
+
+/// `ID3D12Resource` COM vtable (IUnknown 3, Object 4, DeviceChild 1, Resource PC+console slots).
+static RESOURCE_FUNCTIONS: Table<32> = build_resource_vtable();

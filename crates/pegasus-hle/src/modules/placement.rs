@@ -22,13 +22,13 @@
 //!   them within processor group 0; otherwise console masks are dropped.
 //! - `free`: disables all pinning and ignores title group-affinity masks.
 
-#![allow(non_snake_case)]
-// Win32 import shims receive raw pointers supplied directly by title binaries.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{
+    Mutex, Once, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
@@ -541,12 +541,41 @@ struct BindTelemetry {
     bind_failures: AtomicU64,
 }
 
-static TELEMETRY: BindTelemetry = BindTelemetry {
-    title_bound: AtomicU64::new(0),
-    frame_bound: AtomicU64::new(0),
-    background_bound: AtomicU64::new(0),
-    bind_failures: AtomicU64::new(0),
-};
+impl BindTelemetry {
+    const fn new() -> Self {
+        Self {
+            title_bound: AtomicU64::new(0),
+            frame_bound: AtomicU64::new(0),
+            background_bound: AtomicU64::new(0),
+            bind_failures: AtomicU64::new(0),
+        }
+    }
+
+    fn note_failure(&self) -> u64 {
+        self.bind_failures.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn note_bound(&self, origin: ThreadOrigin) {
+        let counter = match origin {
+            ThreadOrigin::Title => &self.title_bound,
+            ThreadOrigin::FrameWorker => &self.frame_bound,
+            ThreadOrigin::BackgroundWorker => &self.background_bound,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn snapshot(&self) -> [u64; 4] {
+        [
+            self.title_bound.load(Ordering::Relaxed),
+            self.frame_bound.load(Ordering::Relaxed),
+            self.background_bound.load(Ordering::Relaxed),
+            self.bind_failures.load(Ordering::Relaxed),
+        ]
+    }
+}
+
+static TELEMETRY: BindTelemetry = BindTelemetry::new();
 
 fn pin_thread_handle_to(handle: *mut c_void, mask: usize, origin: ThreadOrigin) {
     let set_affinity = host!(
@@ -554,25 +583,16 @@ fn pin_thread_handle_to(handle: *mut c_void, mask: usize, origin: ThreadOrigin) 
         "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize
     );
     if set_affinity(handle, mask) == 0 {
-        if TELEMETRY.bind_failures.fetch_add(1, Ordering::Relaxed) == 0 {
+        if TELEMETRY.note_failure() == 0 {
+            let os_err = std::io::Error::last_os_error();
             tracing::warn!(
-                error = %std::io::Error::last_os_error(),
+                error = %os_err,
                 "placement: SetThreadAffinityMask rejected domain mask; thread stays on process mask"
             );
         }
         return;
     }
-    match origin {
-        ThreadOrigin::Title => {
-            TELEMETRY.title_bound.fetch_add(1, Ordering::Relaxed);
-        }
-        ThreadOrigin::FrameWorker => {
-            TELEMETRY.frame_bound.fetch_add(1, Ordering::Relaxed);
-        }
-        ThreadOrigin::BackgroundWorker => {
-            TELEMETRY.background_bound.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    TELEMETRY.note_bound(origin);
 }
 
 fn pin_thread_handle(handle: *mut c_void, origin: ThreadOrigin) {
@@ -614,22 +634,17 @@ fn bind_frame_thread() {
 #[cfg(feature = "diagnostics")]
 fn log_binding_summary() {
     static LAST_SNAPSHOT: Mutex<[u64; 4]> = Mutex::new([0; 4]);
-    let snapshot = [
-        TELEMETRY.title_bound.load(Ordering::Relaxed),
-        TELEMETRY.frame_bound.load(Ordering::Relaxed),
-        TELEMETRY.background_bound.load(Ordering::Relaxed),
-        TELEMETRY.bind_failures.load(Ordering::Relaxed),
-    ];
+    let counts = TELEMETRY.snapshot();
     let mut prev = LAST_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    if *prev == snapshot {
+    if *prev == counts {
         return;
     }
-    *prev = snapshot;
+    *prev = counts;
     tracing::debug!(
-        title_threads = snapshot[0],
-        frame_threads = snapshot[1],
-        background_threads = snapshot[2],
-        refused = snapshot[3],
+        title_threads = counts[0],
+        frame_threads = counts[1],
+        background_threads = counts[2],
+        refused = counts[3],
         "placement: pinned thread totals"
     );
 }
@@ -827,20 +842,26 @@ const SERVED_DLLS: &[&str] = &[
 ];
 
 pub(crate) fn module() -> HleModule {
+    let exports = vec![
+        hle_export!(SetThreadGroupAffinity),
+        hle_export!(SetThreadAffinityMask),
+        hle_export!(CreateThread),
+    ];
     HleModule {
         name: "placement",
         dlls: SERVED_DLLS,
-        exports: vec![
-            hle_export!(SetThreadGroupAffinity),
-            hle_export!(SetThreadAffinityMask),
-            hle_export!(CreateThread),
-        ],
+        exports,
     }
 }
 
+// Topology parsing, CCD selection, hybrid core clipping, and complement mask tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod placement_tests {
+    use super::{
+        CoreEntry, GroupAction, HostTopology, L3Domain, PlacementPolicy, REL_CACHE,
+        REL_PROCESSOR_CORE, TopologyIssue, XBOX_TITLE_THREADS, compute_domain_masks,
+        decide_group_action, format_cpu_ranges, parse_core_entries, parse_l3_entries,
+    };
 
     fn encode_core_record(
         efficiency_class: u8,

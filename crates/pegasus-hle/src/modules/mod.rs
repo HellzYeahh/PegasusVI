@@ -1,71 +1,86 @@
-//! Implementations, one module per area of the console API.
+//! Console API subsystem registry for `pegasus-hle`.
 //!
-//! Adding an API: write an `extern "system"` function named exactly like
-//! the import, then list it with `hle_export!` in the module's `module()`.
-//! Run `pegasus census` over a title package to inspect unresolved imports.
-//!
-//! Planned areas (driven by census results, not by completeness):
-//! `file` (package paths), `thread` (TLS callbacks for title threads),
-//! `xaudio2`, `xstore` stubs.
+//! Each child module implements one domain of the Xbox Series runtime surface
+//! and exposes its `extern "system"` entry points through a [`HleModule`]
+//! descriptor collected by [`all`].
 
-pub mod apu;
-pub mod audio;
+// Graphics, display shell, and shader/texture infrastructure
 pub mod d3d12x;
 pub mod display;
+pub mod theme; // Win32 DWM dark title-bar integration
+pub mod xg;
+
+// Audio DSP, hardware codec, and speech synthesis
+pub mod apu;
+pub mod audio;
 pub mod dsp;
+pub mod media;
+pub mod speech;
+
+// Input, window lifecycle, and scheduling primitives
+pub mod gameinput;
+pub mod lifecycle;
+pub mod placement; // thread-affinity and CCD placement
+pub mod waits; // instrumented Sleep bridge
+
+// Memory, filesystem, DirectStorage, and kernel runtime
 pub mod dstorage;
 pub mod files;
-pub mod gameinput;
 pub mod kernel;
-pub mod lifecycle;
-pub mod media;
-pub mod net;
-pub mod placement; // thread-affinity and CCD placement
-pub mod speech;
 pub mod storage;
-pub mod theme;
-pub mod waits; // instrumented Sleep bridge
 pub mod xasync;
-pub mod xg;
+pub mod xmem;
+
+// Platform services, networking, saves, and Xbox runtime shells
+pub mod net;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
-pub mod xmem;
 pub mod xnetworking;
+pub mod xsystem;
+
+// Packaging, storefront, and user identity stubs
 pub mod xpackage;
 pub mod xstore;
-pub mod xsystem;
 pub mod xuser;
+
+use std::ffi::OsStr;
+use std::sync::OnceLock;
 
 use crate::HleModule;
 
-pub(crate) fn all() -> Vec<HleModule> {
-    let builders: &[fn() -> HleModule] = &[
-        kernel::module,
-        xgameruntime::module,
-        gameinput::module,
-        d3d12x::module,
-        audio::module,
-        dsp::module,
-        xg::module,
-        apu::module,
-        media::module,
-        dstorage::module,
-        files::module,
-        lifecycle::module,
-        net::module,
-        placement::module,
-        waits::module,
-        xmem::module,
-        xsystem::module,
-    ];
-    builders.iter().map(|build| build()).collect()
+/// Gates the opt-in shared-memory trainer IPC page (`PEGASUS_TRAINER=1`).
+#[inline]
+pub(crate) fn trainer() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        pegasus_core::env::var_os("PEGASUS_TRAINER")
+            .as_deref()
+            .is_some_and(|raw| raw == OsStr::new("1"))
+    })
 }
 
-/// `PEGASUS_TRAINER=1` (off by default): maps a shared controller IPC page at `0x5A52_4F58_0000`
-/// for external in-process mod menus so menu navigation buttons can be held back from the title.
-pub(crate) fn trainer() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pegasus_core::env::var_os("PEGASUS_TRAINER").is_some_and(|v| v == "1"))
+/// Instantiates every HLE module registered for title import resolution.
+pub(crate) fn all() -> Vec<HleModule> {
+    let factories: [fn() -> HleModule; 17] = [
+        d3d12x::module,
+        xg::module,
+        apu::module,
+        audio::module,
+        dsp::module,
+        media::module,
+        gameinput::module,
+        lifecycle::module,
+        placement::module,
+        waits::module,
+        dstorage::module,
+        files::module,
+        kernel::module,
+        xmem::module,
+        net::module,
+        xgameruntime::module,
+        xsystem::module,
+    ];
+    factories.into_iter().map(|make| make()).collect()
 }

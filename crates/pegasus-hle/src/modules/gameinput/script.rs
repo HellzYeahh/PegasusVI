@@ -235,10 +235,9 @@ fn parse_action_tokens(tokens: &[&str]) -> Result<ScriptAction, String> {
                 format!("invalid prompts mode `{mode}` (expected auto, pc, xbox, or playstation)")
             }),
         ["device", dev] => Ok(ScriptAction::SetDevice(DeviceKind::from_token(dev)?)),
-        _ => Err(
-            "unknown directive (supported: press, down, up, stick, trigger, prompts, device)"
-                .to_owned(),
-        ),
+        _ => Err(String::from(
+            "unknown directive (supported: press, down, up, stick, trigger, prompts, device)",
+        )),
     }
 }
 
@@ -277,23 +276,28 @@ struct OverlayPad {
 }
 
 impl OverlayPad {
-    fn compose(&self, host: PadState) -> PadState {
-        let (lx, ly) = self.left_stick.unwrap_or((host.left_x, host.left_y));
-        let (rx, ry) = self.right_stick.unwrap_or((host.right_x, host.right_y));
-        PadState {
-            buttons: host.buttons | self.held_buttons,
-            left_trigger: self.left_trigger.unwrap_or(host.left_trigger),
-            right_trigger: self.right_trigger.unwrap_or(host.right_trigger),
-            left_x: lx,
-            left_y: ly,
-            right_x: rx,
-            right_y: ry,
+    fn compose(&self, mut composed: PadState) -> PadState {
+        composed.buttons |= self.held_buttons;
+        if let Some(lt) = self.left_trigger {
+            composed.left_trigger = lt;
         }
+        if let Some(rt) = self.right_trigger {
+            composed.right_trigger = rt;
+        }
+        if let Some((lx, ly)) = self.left_stick {
+            composed.left_x = lx;
+            composed.left_y = ly;
+        }
+        if let Some((rx, ry)) = self.right_stick {
+            composed.right_x = rx;
+            composed.right_y = ry;
+        }
+        composed
     }
 }
 
-/// Zero-allocation dual-queue scheduler separating wall-clock directives from
-/// frame-indexed directives while preserving exact file order on ties.
+/// Dual-queue scheduler separating wall-clock directives from frame-indexed
+/// directives while preserving exact file order on simultaneous ties.
 struct ScriptTimeline {
     origin: Instant,
     timed_queue: VecDeque<(Duration, usize, ScriptAction)>,
@@ -338,8 +342,7 @@ impl ScriptTimeline {
 
         let elapsed = now.saturating_duration_since(self.origin);
         // Every directive that has come due by this poll runs in file order,
-        // whatever its timestamp or frame: both queues are sorted by their own
-        // key, so their due entries are prefixes, merged here by line.
+        // regardless of whether it arrived via elapsed time or frame index.
         let mut due: Vec<(usize, ScriptAction)> = Vec::new();
         while let Some(&(at, _, _)) = self.timed_queue.front() {
             if elapsed < at {
@@ -459,28 +462,28 @@ fn resolve_process_origin() -> Instant {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: GetCurrentProcess returns a valid pseudo-handle; all four FILETIME pointers are valid.
-    let succeeded = unsafe {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel_time = FILETIME::default();
+    let mut user_time = FILETIME::default();
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; all FILETIME pointers are writable.
+    let ok = unsafe {
+        let proc_handle = GetCurrentProcess();
         GetProcessTimes(
-            GetCurrentProcess(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
+            proc_handle,
+            &mut created,
+            &mut exited,
+            &mut kernel_time,
+            &mut user_time,
         ) != 0
     };
     let anchor = Instant::now();
-    if !succeeded {
+    if !ok {
         tracing::warn!("scripted input: GetProcessTimes failed; anchoring script clock to now");
         return anchor;
     }
 
-    let ticks_100ns =
-        (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    let ticks_100ns = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
     if ticks_100ns == 0 {
         tracing::warn!("scripted input: zero creation FILETIME; anchoring script clock to now");
         return anchor;
@@ -547,19 +550,21 @@ pub(super) fn attach(inner: Box<dyn Source>) -> Box<dyn Source> {
         process_age_s = format_args!("{:.1}", origin.elapsed().as_secs_f64()),
         "scripted input: active on host pad slot 0"
     );
-    Box::new(ScriptSource {
-        inner,
-        timeline: ScriptTimeline::new(origin, entries),
-    })
+    let timeline = ScriptTimeline::new(origin, entries);
+    Box::new(ScriptSource { inner, timeline })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod script_unit_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        A, B, DEFAULT_PULSE_MS, HandSide, LEFT_SHOULDER, MENU, PadState, ScriptAction, ScriptEntry,
+        ScriptTimeline, TriggerPoint, X, parse_script,
+    };
 
     #[test]
     fn directives_due_at_one_poll_run_in_file_order() {
-        // Expected values from the scripted input before the wave 1a rewrite.
         let poll_once = |text: &str, age: Duration, frame: u64| {
             let now = Instant::now();
             let mut timeline = ScriptTimeline::new(now - age, parse_script(text).unwrap());

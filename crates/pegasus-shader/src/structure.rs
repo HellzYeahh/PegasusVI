@@ -90,11 +90,107 @@ pub struct Bools {
     unique_tbl: UniqueTable,
     /// Lossy direct-mapped `ite(f, g, h)` memoisation cache; evictions never alter node IDs.
     ite_cache: IteCache,
-    atoms: Vec<Atom>,
-    /// Reverse-postorder index of the block that defines each atom.
-    born: Vec<usize>,
+    variables: Vec<Variable>,
+    expansions: Vec<Expansion>,
     ids: Map<Atom, u32>,
     overflow: bool,
+}
+
+enum Projection<'a> {
+    Bind(u32, bool),
+    Exists(&'a dyn Fn(usize) -> bool),
+}
+
+#[derive(Default)]
+struct ProjectWork {
+    done: Map<Bool, Bool>,
+    stack: Vec<(Bool, Option<Bool>)>,
+}
+
+/// Suspended Shannon expansion. Resolve low first to preserve canonical
+/// allocation order across cache resets and different initial capacities.
+#[derive(Debug, Clone)]
+struct Expansion {
+    request: [Bool; 3],
+    pivot: u32,
+    high: [Bool; 3],
+    low: Option<Bool>,
+}
+
+/// Variable indices identify atoms even when no decision has been built
+/// yet (e.g. a reverse-order table). The unit node is local to this order.
+#[derive(Debug, Clone, Copy)]
+struct Variable {
+    atom: Atom,
+    born: usize,
+    unit: Option<Bool>,
+}
+
+/// A depth-first SAT search. Parent and child terms occupy disjoint
+/// slices of one arena. The low bit encodes the required truth value.
+#[derive(Default)]
+struct Conjunctions {
+    literals: Vec<u32>,
+    start: usize,
+    stack: Vec<CaseSplit>,
+}
+
+struct CaseSplit {
+    start: usize,
+    pivot: u32,
+    sides: std::array::IntoIter<bool, 2>,
+}
+
+impl Conjunctions {
+    fn require(&mut self, node: Bool, bit: bool) -> bool {
+        match node {
+            Bool::TRUE => bit,
+            Bool::FALSE => !bit,
+            Bool(id) => {
+                self.literals.push((id << 1) | u32::from(bit));
+                true
+            }
+        }
+    }
+
+    fn terms(&mut self) -> &[u32] {
+        let tail = &mut self.literals[self.start..];
+        tail.sort_unstable();
+        let mut count = 0;
+        for i in 0..tail.len() {
+            if i == 0 || tail[i] != tail[i - 1] {
+                tail[count] = tail[i];
+                count += 1;
+            }
+        }
+        self.literals.truncate(self.start + count);
+        &self.literals[self.start..]
+    }
+
+    fn open(&mut self, pivot: u32) {
+        self.stack.push(CaseSplit {
+            start: self.start,
+            pivot,
+            sides: [false, true].into_iter(),
+        });
+        self.start = self.literals.len();
+    }
+
+    fn next_case(&mut self, seen: &mut Meets) -> Option<(std::ops::Range<usize>, u32, bool)> {
+        self.literals.truncate(self.start);
+        while let Some(split) = self.stack.last_mut() {
+            if let Some(high) = split.sides.next() {
+                return Some((split.start..self.start, split.pivot, high));
+            }
+            self.start = split.start;
+            if seen.unsat.len() < MAX_MEETS {
+                seen.unsat.insert(self.literals[self.start..].into());
+            }
+            self.literals.truncate(self.start);
+            self.stack.pop();
+        }
+        None
+    }
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -111,8 +207,17 @@ impl Hasher for Fx {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+        // The SAT memo hashes boxed slices of packed u32 literals. Mix a
+        // pair at a time, with a delimiter for a final partial word.
+        let (words, tail) = bytes.as_chunks::<8>();
+        for &word in words {
+            self.write_u64(u64::from_le_bytes(word));
+        }
+        if !tail.is_empty() {
+            let mut last = [0; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            last[tail.len()] = 1;
+            self.write_u64(u64::from_le_bytes(last));
         }
     }
 
@@ -122,6 +227,11 @@ impl Hasher for Fx {
 
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_isize(&mut self, n: isize) {
+        // Enum discriminants are native integers, just like table indices.
+        self.write_u64(n as u64);
     }
 
     fn write_usize(&mut self, n: usize) {
@@ -333,8 +443,8 @@ impl Bools {
             ],
             unique_tbl: UniqueTable::new(),
             ite_cache: IteCache::new(),
-            atoms: Vec::new(),
-            born: Vec::new(),
+            variables: Vec::new(),
+            expansions: Vec::new(),
             ids: Map::default(),
             overflow: false,
         }
@@ -347,8 +457,8 @@ impl Bools {
         tbl.nodes.truncate(2);
         tbl.unique_tbl.reset();
         tbl.ite_cache.reset();
-        tbl.atoms.clear();
-        tbl.born.clear();
+        tbl.variables.clear();
+        tbl.expansions.clear();
         tbl.ids.clear();
         tbl.overflow = false;
     }
@@ -357,10 +467,9 @@ impl Bools {
     /// (most recently introduced atoms nearest the root).
     fn reversed_order(&self) -> Self {
         let mut out = Bools::new();
-        out.atoms = self.atoms.iter().rev().copied().collect();
-        out.born = self.born.iter().rev().copied().collect();
-        for (var_idx, &atom) in out.atoms.iter().enumerate() {
-            out.ids.insert(atom, var_idx as u32);
+        for &var in self.variables.iter().rev() {
+            out.ids.insert(var.atom, out.variables.len() as u32);
+            out.variables.push(Variable { unit: None, ..var });
         }
         out
     }
@@ -372,8 +481,8 @@ impl Bools {
             nodes: src.nodes.clone(),
             unique_tbl: src.unique_tbl.clone(),
             ite_cache: IteCache::new(),
-            atoms: src.atoms.clone(),
-            born: src.born.clone(),
+            variables: src.variables.clone(),
+            expansions: Vec::new(),
             ids: src.ids.clone(),
             overflow: src.overflow,
         }
@@ -391,8 +500,8 @@ impl Bools {
         let (src_var, src_lo, src_hi) = src.nodes[node.0 as usize];
         let mapped_lo = self.import_from(src, src_lo, cache);
         let mapped_hi = self.import_from(src, src_hi, cache);
-        let dst_var = self.ids[&src.atoms[src_var as usize]];
-        let decision = self.mk(dst_var, Bool::FALSE, Bool::TRUE);
+        let dst_var = self.ids[&src.variables[src_var as usize].atom];
+        let decision = self.unit(dst_var);
         let rebuilt = self.ite(decision, mapped_hi, mapped_lo);
         cache.insert(node, rebuilt);
         rebuilt
@@ -402,17 +511,28 @@ impl Bools {
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
-        (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+        self.variables
+            .get(v as usize)
+            .map(|variable| (variable.atom, lo, hi))
     }
 
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);
         vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        vars.into_iter()
+            .map(|v| self.variables[v as usize].atom)
+            .collect()
     }
 
     fn vars(&self, root: Bool) -> Vec<u32> {
+        let (top, low, high) = self.nodes[root.0 as usize];
+        if top == TERMINAL {
+            return Vec::new();
+        }
+        if low.0 <= Bool::TRUE.0 && high.0 <= Bool::TRUE.0 {
+            return vec![top];
+        }
         let mut visited: FastSet<Bool> = FastSet::default();
         let mut seen_vars: FastSet<u32> = FastSet::default();
         let mut out_vars = Vec::new();
@@ -432,12 +552,25 @@ impl Bools {
     }
 
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
-        let v = *self.ids.entry(atom).or_insert_with(|| {
-            self.atoms.push(atom);
-            self.born.push(born);
-            (self.atoms.len() - 1) as u32
-        });
-        self.mk(v, Bool::FALSE, Bool::TRUE)
+        let next = self.variables.len() as u32;
+        let var = *self.ids.entry(atom).or_insert(next);
+        if var == next {
+            self.variables.push(Variable {
+                atom,
+                born,
+                unit: None,
+            });
+        }
+        self.unit(var)
+    }
+
+    fn unit(&mut self, var: u32) -> Bool {
+        if let Some(id) = self.variables[var as usize].unit {
+            return id;
+        }
+        let id = self.mk(var, Bool::FALSE, Bool::TRUE);
+        self.variables[var as usize].unit = Some(id);
+        id
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
@@ -459,45 +592,102 @@ impl Bools {
         id
     }
 
-    /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
-    fn split(&self, b: Bool, v: u32) -> (Bool, Bool) {
-        match self.nodes[b.0 as usize] {
-            (bv, lo, hi) if bv == v => (lo, hi),
-            _ => (b, b),
+    /// Terminal reductions and cache hits need no traversal state. The
+    /// same fast path applies to either cofactor during a descent.
+    #[inline]
+    fn resolved(&self, [test, yes, no]: [Bool; 3]) -> Option<Bool> {
+        match test {
+            Bool::TRUE => Some(yes),
+            Bool::FALSE => Some(no),
+            _ if yes == no => Some(yes),
+            _ if yes == Bool::TRUE && no == Bool::FALSE => Some(test),
+            _ => self.ite_cache.get(test, yes, no),
         }
     }
 
+    #[inline]
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
-        if f == Bool::TRUE || g == h {
-            return g;
+        let request = [f, g, h];
+        self.resolved(request)
+            .unwrap_or_else(|| self.expand(request))
+    }
+
+    /// Only pending subproblems use the explicit stack. Resolve the low
+    /// side first, including all its cache writes, before testing the high
+    /// side. This keeps node allocation independent of the fast paths.
+    fn expand(&mut self, mut request: [Bool; 3]) -> Bool {
+        'visit: loop {
+            let [a, b, c] = request;
+            let x = self.nodes[a.0 as usize];
+            let y = self.nodes[b.0 as usize];
+            let z = self.nodes[c.0 as usize];
+            let pivot = x.0.min(y.0).min(z.0);
+            let arms = |id, (var, lo, hi)| if var == pivot { (lo, hi) } else { (id, id) };
+            let (a0, a1) = arms(a, x);
+            let (b0, b1) = arms(b, y);
+            let (c0, c1) = arms(c, z);
+            let low = [a0, b0, c0];
+            let high = [a1, b1, c1];
+            let Some(left) = self.resolved(low) else {
+                self.expansions.push(Expansion {
+                    request,
+                    pivot,
+                    high,
+                    low: None,
+                });
+                request = low;
+                continue;
+            };
+            let Some(right) = self.resolved(high) else {
+                self.expansions.push(Expansion {
+                    request,
+                    pivot,
+                    high,
+                    low: Some(left),
+                });
+                request = high;
+                continue;
+            };
+            let mut result = self.mk(pivot, left, right);
+            self.ite_cache.put(a, b, c, result);
+
+            while let Some(mut frame) = self.expansions.pop() {
+                let (lo, hi) = match frame.low {
+                    Some(lo) => (lo, result),
+                    None => match self.resolved(frame.high) {
+                        Some(hi) => (result, hi),
+                        None => {
+                            request = frame.high;
+                            frame.low = Some(result);
+                            self.expansions.push(frame);
+                            continue 'visit;
+                        }
+                    },
+                };
+                result = self.mk(frame.pivot, lo, hi);
+                let [test, yes, no] = frame.request;
+                self.ite_cache.put(test, yes, no, result);
+            }
+            return result;
         }
-        if f == Bool::FALSE {
-            return h;
-        }
-        if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
-        }
-        if let Some(node_hit) = self.ite_cache.get(f, g, h) {
-            return node_hit;
-        }
-        let top = |b: Bool| self.nodes[b.0 as usize].0;
-        let v = top(f).min(top(g)).min(top(h));
-        let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
-        let lo = self.ite(f0, g0, h0);
-        let hi = self.ite(f1, g1, h1);
-        let res = self.mk(v, lo, hi);
-        self.ite_cache.put(f, g, h, res);
-        res
     }
 
     #[inline]
     pub(crate) fn and(&mut self, lhs: Bool, rhs: Bool) -> Bool {
-        self.ite(lhs, rhs, Bool::FALSE)
+        if lhs == rhs {
+            lhs
+        } else {
+            self.ite(lhs, rhs, Bool::FALSE)
+        }
     }
 
     #[inline]
     pub(crate) fn or(&mut self, lhs: Bool, rhs: Bool) -> Bool {
-        self.ite(lhs, Bool::TRUE, rhs)
+        if lhs == rhs {
+            lhs
+        } else {
+            self.ite(lhs, Bool::TRUE, rhs)
+        }
     }
 
     #[inline]
@@ -511,133 +701,118 @@ impl Bools {
         self.ite(lhs, not_rhs, rhs)
     }
 
-    /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
-    /// `b` where `holds`, its negation where not. Yes when the search grows
-    /// too large to finish.
+    /// Can a lane meet all signed requirements? A search that exhausts
+    /// its split allowance returns "possible", never a proof of exclusion.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         self.meet_seen(all, &mut Meets::default())
     }
 
-    /// Runs [`Self::meet`] reusing and updating previously proven unsatisfiable
-    /// sub-conjunctions stored in `seen` for the same [`Bools`] instance.
+    /// Reuse proofs from the same node table. Only failed subtrees whose
+    /// two cofactors were both ruled out can enter the shared memo.
     pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
         self.meet_within(all, MAX_MEET, seen)
     }
 
-    /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
-        let mut work = all
-            .iter()
-            .map(|&(b, holds)| b.0 << 1 | u32::from(holds))
-            .collect();
-        self.meet_in(0, &mut work, &mut budget, seen)
-    }
-
-    /// Recursive case-split satisfiability check over `work[at..]` (encoded as
-    /// `(node_id << 1) | required_bit`). Memoising unsatisfiable sorted literal sets
-    /// in `seen` collapses exponential cofactor overlap without changing soundness.
-    fn meet_in(
-        &self,
-        at: usize,
-        work: &mut Vec<u32>,
-        budget: &mut usize,
-        seen: &mut Meets,
-    ) -> bool {
-        // Constants either fail or say nothing.
-        let mut kept = at;
-        for i in at..work.len() {
-            let (b, holds) = (work[i] >> 1, work[i] & 1 != 0);
-            if b > Bool::TRUE.0 {
-                work[kept] = work[i];
-                kept += 1;
-            } else if (b == Bool::TRUE.0) != holds {
-                work.truncate(at);
+        let mut search = Conjunctions::default();
+        for &(node, bit) in all {
+            if !search.require(node, bit) {
                 return false;
             }
         }
-        work.truncate(kept);
-        if kept == at || *budget == 0 {
-            work.truncate(at);
-            return true;
-        }
-        // As a set: neither order nor repeats change the search.
-        work[at..].sort_unstable();
-        let mut end = at + 1;
-        for i in at + 1..kept {
-            if work[i] != work[end - 1] {
-                work[end] = work[i];
-                end += 1;
+
+        let mut possible = true;
+        loop {
+            if possible {
+                let terms = search.terms();
+                if terms.is_empty() || budget == 0 {
+                    return true;
+                }
+                if !seen.unsat.contains(terms) {
+                    let pivot = terms
+                        .iter()
+                        .map(|&lit| self.nodes[(lit >> 1) as usize].0)
+                        .min()
+                        .expect("nonempty conjunction");
+                    budget -= 1;
+                    search.open(pivot);
+                }
             }
+            // Rejections (including memo hits) resume at the closest
+            // untried sibling. No recursive call for each variable.
+            let Some((mut range, pivot, high)) = search.next_case(seen) else {
+                return false;
+            };
+            possible = range.all(|slot| {
+                let literal = search.literals[slot];
+                let root = Bool(literal >> 1);
+                let (var, lo, hi) = self.nodes[root.0 as usize];
+                let child = if var != pivot {
+                    root
+                } else if high {
+                    hi
+                } else {
+                    lo
+                };
+                search.require(child, literal & 1 != 0)
+            });
         }
-        work.truncate(end);
-        if seen.unsat.contains(&work[at..]) {
-            work.truncate(at);
-            return false;
-        }
-        *budget -= 1;
-        let top = |code: u32| self.nodes[(code >> 1) as usize].0;
-        let v = work[at..].iter().map(|&c| top(c)).min().expect("not empty");
-        let mut found = false;
-        for value in [false, true] {
-            for i in at..end {
-                let (lo, hi) = self.split(Bool(work[i] >> 1), v);
-                work.push((if value { hi } else { lo }).0 << 1 | work[i] & 1);
-            }
-            if self.meet_in(end, work, budget, seen) {
-                found = true;
-                break;
-            }
-        }
-        if !found && seen.unsat.len() < MAX_MEETS {
-            seen.unsat.insert(work[at..end].into());
-        }
-        work.truncate(at);
-        found
     }
 
     #[inline]
     pub(crate) fn implies(&mut self, ant: Bool, cons: Bool) -> bool {
         let not_cons = self.not(cons);
-        self.and(ant, not_cons) == Bool::FALSE
+        ant == cons || self.and(ant, not_cons) == Bool::FALSE
     }
 
-    /// `b` with every atom born at reverse-postorder index `from` or later
-    /// existentially quantified: what still holds once those are redefined.
-    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (v, lo, hi) = self.nodes[b.0 as usize];
-        if v == TERMINAL {
-            return b;
+    // Restriction and existential projection have the same traversal:
+    // prune ordered subtrees when possible, otherwise rebuild from the
+    // transformed children. A shared workspace also covers repeated
+    // back-edge projections and the two cofactors needed by compose.
+    fn project(&mut self, root: Bool, op: Projection<'_>, work: &mut ProjectWork) -> Bool {
+        work.done.clear();
+        let mut node = root;
+        'visit: loop {
+            let (var, lo, hi) = self.nodes[node.0 as usize];
+            let mut result = match op {
+                _ if var == TERMINAL => node,
+                Projection::Bind(target, _) if var > target => node,
+                Projection::Bind(target, bit) if var == target => {
+                    if bit {
+                        hi
+                    } else {
+                        lo
+                    }
+                }
+                _ => {
+                    if let Some(&value) = work.done.get(&node) {
+                        value
+                    } else {
+                        work.stack.push((node, None));
+                        node = lo;
+                        continue;
+                    }
+                }
+            };
+            while let Some((parent, first)) = work.stack.last_mut() {
+                let (var, lo, hi) = self.nodes[parent.0 as usize];
+                let Some(low) = *first else {
+                    *first = Some(result);
+                    node = hi;
+                    continue 'visit;
+                };
+                result = match op {
+                    Projection::Exists(remove) if remove(self.variables[var as usize].born) => {
+                        self.or(low, result)
+                    }
+                    _ if low == lo && result == hi => *parent,
+                    _ => self.mk(var, low, result),
+                };
+                work.done.insert(*parent, result);
+                work.stack.pop();
+            }
+            return result;
         }
-        if let Some(&r) = memo.get(&b) {
-            return r;
-        }
-        let lo = self.forget(lo, from, memo);
-        let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
-        } else {
-            self.mk(v, lo, hi)
-        };
-        memo.insert(b, r);
-        r
-    }
-
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (bv, lo, hi) = self.nodes[b.0 as usize];
-        if bv == TERMINAL || bv > v {
-            return b;
-        }
-        if bv == v {
-            return if value { hi } else { lo };
-        }
-        if let Some(&r) = memo.get(&b) {
-            return r;
-        }
-        let l = self.restrict(lo, v, value, memo);
-        let h = self.restrict(hi, v, value, memo);
-        let r = self.mk(bv, l, h);
-        memo.insert(b, r);
-        r
     }
 
     /// Reports whether node allocation hit `MAX_NODES`, invalidating subsequent queries.
@@ -649,7 +824,7 @@ impl Bools {
     /// Returns the unit BDD variable for `atom` if already registered in this table.
     pub(crate) fn var(&mut self, target: Atom) -> Option<Bool> {
         let var_id = *self.ids.get(&target)?;
-        Some(self.mk(var_id, Bool::FALSE, Bool::TRUE))
+        Some(self.unit(var_id))
     }
 
     /// Substitutes BDD function `replacement` for variable node `var_node` inside `root`.
@@ -658,60 +833,40 @@ impl Bools {
         if target_var == TERMINAL {
             return root;
         }
-        let mut cache = Map::default();
-        let pos_branch = self.restrict(root, target_var, true, &mut cache);
-        cache.clear();
-        let neg_branch = self.restrict(root, target_var, false, &mut cache);
+        let mut work = ProjectWork::default();
+        let pos_branch = self.project(root, Projection::Bind(target_var, true), &mut work);
+        let neg_branch = self.project(root, Projection::Bind(target_var, false), &mut work);
         self.ite(replacement, pos_branch, neg_branch)
     }
 
     /// Existentially quantifies every atom whose birth RPO index satisfies `predicate`.
     pub(crate) fn forget_where(&mut self, root: Bool, predicate: &dyn Fn(usize) -> bool) -> Bool {
-        fn quant(
-            tbl: &mut Bools,
-            cur: Bool,
-            predicate: &dyn Fn(usize) -> bool,
-            cache: &mut Map<Bool, Bool>,
-        ) -> Bool {
-            let (var_id, lo_child, hi_child) = tbl.nodes[cur.0 as usize];
-            if var_id == TERMINAL {
-                return cur;
-            }
-            if let Some(&memo_val) = cache.get(&cur) {
-                return memo_val;
-            }
-            let q_lo = quant(tbl, lo_child, predicate, cache);
-            let q_hi = quant(tbl, hi_child, predicate, cache);
-            let res = if predicate(tbl.born[var_id as usize]) {
-                tbl.or(q_lo, q_hi)
-            } else {
-                tbl.mk(var_id, q_lo, q_hi)
-            };
-            cache.insert(cur, res);
-            res
-        }
-        quant(self, root, predicate, &mut Map::default())
+        self.project(
+            root,
+            Projection::Exists(predicate),
+            &mut ProjectWork::default(),
+        )
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        let mut restrict_cache: Map<Bool, Bool> = Map::default();
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            let forced = if self.implies(known, x) {
-                Some(true)
-            } else if self.implies(known, nx) {
-                Some(false)
-            } else {
-                None
-            };
-            if let Some(val) = forced {
-                restrict_cache.clear();
-                b = self.restrict(b, v, val, &mut restrict_cache);
+    /// Restrict only variables forced by the path. Test the positive
+    /// literal first so that unreachable paths simplify deterministically.
+    fn given(&mut self, mut root: Bool, path: Bool) -> Bool {
+        let mut work = ProjectWork::default();
+        for var in self.vars(root) {
+            let bit = self.unit(var);
+            let complement = self.not(bit);
+            // We already have both polarities. Avoid complementing each
+            // again in implies, including the second full decision walk
+            // when the path is itself this literal.
+            if path == Bool::TRUE {
+                continue;
+            }
+            let positive = path == bit || self.and(path, complement) == Bool::FALSE;
+            if positive || path == complement || self.and(path, bit) == Bool::FALSE {
+                root = self.project(root, Projection::Bind(var, positive), &mut work);
             }
         }
-        b
+        root
     }
 }
 
@@ -882,477 +1037,1066 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
     let _span = pegasus_tracy::zone!("pegasus::shader::structurise");
-    let mut solver = Lanes::init(program)?;
-    solver.wide = wide.clone();
-    for &blk in wide {
-        if let Some(flag) = solver.wide_flags.get_mut(blk) {
-            *flag = true;
-        }
-    }
+    let graph = Flow::build(program, wide)?;
+    let mut pass = Lanes::new(&graph);
     loop {
-        let execs = solver.masks_in_order();
-        let cond = solver.paths()?;
-        let (wrong, new_derived) = solver.check_joins(&cond);
-        if solver.b.overflow {
+        pass.scan();
+        let reach = pass.paths()?;
+        let changes = pass.validate(&reach);
+        if pass.b.overflowed() {
             return Err(TOO_LARGE);
         }
-        if wrong.is_empty() && new_derived.is_empty() {
-            return solver.finish(&execs, &cond);
+        if !pass.rules.apply(changes) {
+            return pass.finish(reach, wide);
         }
-        solver.unresolved.extend(wrong);
-        solver.derived_phis.extend(new_derived);
-        solver.reset();
+        pass.restart();
     }
 }
 
-/// A lane mask by the values of its low and high dword (both the low one in
-/// wave32).
+// A Wave32 use repeats the low word. In Wave64 the SSA identities of BOTH
+// words participate, even when only one side of a phi was simplified away.
 type Key = (Value, Value);
-
-struct Lanes<'a> {
-    p: &'a Program,
-    order: Vec<usize>,
-    /// Reverse-postorder index per block.
-    index: Vec<usize>,
-    /// Per block, in predecessor order: (block, over its taken edge).
-    incoming: Vec<Vec<(usize, bool)>>,
-    /// Block and instruction index writing each value.
-    defs: Map<Value, (usize, usize)>,
-    /// Block and index of each phi value.
-    phis: Map<Value, (usize, usize)>,
-    /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
-    /// Phi ids whose joins depend on EXEC or VALU results (including along
-    /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
-    b: Bools,
-    /// Masks derived from EXEC and VALU results.
-    masks: Map<Key, Bool>,
-    /// Other values read as masks: constants, uniform selects, opaque ones.
-    other: Map<Key, Bool>,
-    /// Pairs read as masks that `mask` does not see: carry-ins, and pairs
-    /// joins take over back edges.
-    seen: Vec<Key>,
-    /// For branches: SCC of a mask operation ("some lane is set") as the
-    /// lane's own bit.
-    scc_lane: Map<Value, Bool>,
-    /// Joins resolved to a constant, to check once all edges are known.
-    joins: Vec<Join>,
-    /// [`Atom::Phi`] joins created in the current pass, resolved in
-    /// `check_joins` and exported in `finish`.
-    phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
-    /// Per block: what a lane knows on entry, over forward edges only.
-    first: Vec<Bool>,
-    /// Per block ending in a branch: when a lane takes it.
-    when: Vec<Option<Bool>>,
-    /// See [`Structured::active`].
-    active: HashSet<Value>,
-    /// See [`Structured::wide`].
-    wide: HashSet<usize>,
-    /// Flat boolean table mirroring [`Self::wide`] for constant-time edge lookups.
-    wide_flags: Vec<bool>,
-    /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
-    /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
-    /// See [`Structured::wave_any`].
-    wave_any: Vec<Option<bool>>,
-    /// Per-block lane-inactive predicate for stripped `s_cbranch_execz` sentinels.
-    stripped_conds: Vec<Option<Bool>>,
-    /// Live mask values fed to `s_wqm` (empty when [`without_live_quads`] is active).
-    wqm_live_masks: HashSet<Value>,
-    /// Per-kill SCC quad-liveness atoms ([`Atom::QuadLive`]) overriding `scc_lane` at branches.
-    kill_quad_scc: Map<Value, Bool>,
-}
-
-/// A mask join taken as `value` in every lane that reaches `block`: each
-/// incoming mask held (or failed) on its edge.
-struct Join {
-    block: usize,
-    /// The phi value naming the join.
-    id: Value,
-    value: bool,
-    derived: bool,
-    args: Vec<Key>,
-}
-
-/// A mask join represented as [`Atom::Phi`], whose incoming edge masks are
-/// resolved once every block (including loop back edges) has been visited.
-struct PhiJoin {
-    block: usize,
-    id: Value,
-    derived: bool,
-    args: Vec<Key>,
-}
-
-struct SopMasks {
-    dst: Option<(Key, Bool)>,
-    exec: Option<(Key, Bool)>,
-    /// Some operand derives from EXEC or a VALU result.
-    derived: bool,
-    /// For branches: SCC ("result is not zero") per lane.
-    scc: Option<Bool>,
-}
+type Site = (usize, usize);
 
 const MAX_ROUNDS: usize = 256;
+const TOO_LARGE: ShaderError = ShaderError::Isa {
+    offset: 0,
+    reason: "lane conditions too large",
+};
 
-impl<'a> Lanes<'a> {
-    fn init(p: &'a Program) -> Result<Self, ShaderError> {
-        let blocks = &p.blocks;
-        let order = crate::ir::reverse_postorder(blocks);
-        let mut index = vec![usize::MAX; blocks.len()];
-        for (i, &b) in order.iter().enumerate() {
-            index[b] = i;
+/// Immutable data shared by all attempts to solve a program. Edge positions
+/// follow ir::link, including both arms of a branch to the same successor.
+struct Flow<'p> {
+    p: &'p Program,
+    order: Vec<usize>,
+    index: Vec<usize>,
+    incoming: Vec<Vec<(usize, bool)>>,
+    defs: Map<Value, Site>,
+    phis: Map<Value, Site>,
+    wide_flags: Vec<bool>,
+    has_back_edge: bool,
+    entry_exec: Option<Key>,
+    live: HashSet<Value>,
+}
+
+impl<'p> Flow<'p> {
+    fn build(p: &'p Program, wide: &HashSet<usize>) -> Result<Self, ShaderError> {
+        let count = p.blocks.len();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; count];
+        for (rank, &block) in order.iter().enumerate() {
+            index[block] = rank;
         }
-        check_reducible(p, &order, &index)?;
-        let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (Map::default(), Map::default());
-        for (b, block) in blocks.iter().enumerate() {
-            for (k, s) in block.exit.successors().into_iter().enumerate() {
-                incoming[s].push((b, k == 0));
-            }
-            for (i, phi) in block.phis.iter().enumerate() {
-                phis.insert(phi.value, (b, i));
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, v) in &inst.writes {
-                    defs.insert(v, (b, i));
-                }
-            }
+        // Back-edge projection relies on every loop having a single header.
+        if let Some((source, _)) = crate::ir::irreducible_edge(&p.blocks, &order, &index) {
+            return Err(ShaderError::Unsupported {
+                offset: p.blocks[source].offset,
+                what: "irreducible control flow",
+            });
         }
-        let wqm_live_masks = if ENABLE_LIVE_QUADS.get() {
-            live_quad_sources(p)
-        } else {
-            HashSet::new()
-        };
-        Ok(Lanes {
+
+        let mut graph = Self {
             p,
             order,
             index,
-            incoming,
-            defs,
-            phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
-            b: Bools::new(),
-            masks: Map::default(),
-            other: Map::default(),
-            seen: Vec::new(),
-            scc_lane: Map::default(),
-            joins: Vec::new(),
-            phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
-            first: vec![Bool::FALSE; blocks.len()],
-            when: vec![None; blocks.len()],
-            active: HashSet::new(),
-            wide: HashSet::new(),
-            wide_flags: vec![false; blocks.len()],
-            scc_every: HashSet::new(),
-            wave_any: vec![None; blocks.len()],
-            stripped_conds: vec![None; blocks.len()],
-            wqm_live_masks,
-            kill_quad_scc: Map::default(),
-        })
-    }
-
-    fn reset(&mut self) {
-        self.b.reset_in_place();
-        self.masks.clear();
-        self.other.clear();
-        self.seen.clear();
-        self.scc_lane.clear();
-        self.kill_quad_scc.clear();
-        self.scc_every.clear();
-        self.wave_any.fill(None);
-        self.joins.clear();
-        self.phi_joins.clear();
-        self.phi_join_ids.clear();
-        self.first.fill(Bool::FALSE);
-        self.when.fill(None);
-        self.stripped_conds.fill(None);
-        self.active.clear();
-    }
-
-    /// Lane masks, branch conditions and forward-edge knowledge, block by
-    /// block in reverse postorder; returns EXEC at each instruction reading it.
-    fn masks_in_order(&mut self) -> Vec<Vec<Option<Bool>>> {
-        let p = self.p;
-        let input = |reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
-        if let Some(lo) = input(Reg::S(EXEC)) {
+            incoming: vec![Vec::new(); count],
+            defs: Map::default(),
+            phis: Map::default(),
+            wide_flags: vec![false; count],
+            has_back_edge: false,
+            entry_exec: None,
+            live: if ENABLE_LIVE_QUADS.get() {
+                live_quad_sources(p)
+            } else {
+                HashSet::new()
+            },
+        };
+        for &block in wide {
+            if let Some(flag) = graph.wide_flags.get_mut(block) {
+                *flag = true;
+            }
+        }
+        for (id, block) in p.blocks.iter().enumerate() {
+            let mut link = |dest: usize, taken| {
+                graph.incoming[dest].push((id, taken));
+                graph.has_back_edge |= graph.index[dest] <= graph.index[id];
+            };
+            match block.exit {
+                Exit::Branch { taken, not_taken } => {
+                    link(taken, true);
+                    link(not_taken, false);
+                }
+                Exit::Jump(next) => link(next, true),
+                Exit::End | Exit::Indirect => {}
+            }
+            graph.phis.extend(
+                block
+                    .phis
+                    .iter()
+                    .enumerate()
+                    .map(|(n, phi)| (phi.value, (id, n))),
+            );
+            for (n, inst) in block.insts.iter().enumerate() {
+                graph
+                    .defs
+                    .extend(inst.writes.iter().map(|&(_, v)| (v, (id, n))));
+            }
+        }
+        let input = |code| {
+            p.inputs
+                .iter()
+                .find(|(reg, _)| *reg == Reg::S(code))
+                .map(|&(_, v)| v)
+        };
+        graph.entry_exec = input(EXEC).map(|lo| {
             let hi = if p.wave64 {
-                input(Reg::S(EXEC + 1)).unwrap_or(lo)
+                input(EXEC + 1).unwrap_or(lo)
             } else {
                 lo
             };
-            let entry_exec = (lo, hi);
-            self.masks.insert(entry_exec, Bool::TRUE);
-            self.active.insert(lo);
-        }
-        let mut execs: Vec<Vec<Option<Bool>>> =
-            p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
-        for n in 0..self.order.len() {
-            let b = self.order[n];
-            let mut c = if n == 0 { Bool::TRUE } else { Bool::FALSE };
-            for k in 0..self.incoming[b].len() {
-                let (q, taken) = self.incoming[b][k];
-                if self.index[q] < n {
-                    let e = self.edge(self.first[q], q, taken);
-                    c = self.b.or(c, e);
-                }
-            }
-            self.first[b] = c;
-            // EXEC joined at the block's entry holds the lanes that arrive.
-            for phi in &p.blocks[b].phis {
-                if phi.reg == Reg::S(EXEC) {
-                    self.active.insert(phi.value);
-                }
-            }
-            // EXEC where known in this block (read or written so far).
-            let mut now = None;
-            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                if inst.read(Reg::S(EXEC)).is_some() {
-                    let e = self.exec(inst);
-                    execs[b][i] = Some(e);
-                    now = Some(e);
-                }
-                self.step(inst, now);
-                if let Some(k) = self.key(|r| inst.write(r), EXEC) {
-                    now = self.masks.get(&k).or(self.other.get(&k)).copied();
-                }
-            }
-            if let Exit::Branch { .. } = p.blocks[b].exit
-                && let Some(last) = p.blocks[b].insts.last()
-            {
-                self.when[b] = Some(self.branch(last));
-                self.wave_any[b] = self.wave_kind(last);
-            }
-            // Record stripped `s_cbranch_execz` sentinel predicates separately from CFG edges.
-            if matches!(p.blocks[b].exit, Exit::Jump(_))
-                && let Some(sentinel) = p.blocks[b].insts.last()
-                && sentinel.name() == "s_cbranch_execz"
-            {
-                self.stripped_conds[b] = Some(self.branch(sentinel));
-            }
-        }
-        execs
+            (lo, hi)
+        });
+        Ok(graph)
     }
 
-    /// `c` narrowed by the branch at the end of `q` towards one successor.
-    fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide_flags.get(q).copied().unwrap_or(false) {
-            // the wave's decision: it says nothing about this lane's own bit
-            return c;
-        }
-        match self.when[q] {
-            Some(w) if taken => self.b.and(c, w),
-            Some(w) => {
-                let nw = self.b.not(w);
-                self.b.and(c, nw)
+    fn pair(&self, code: u8, value: impl Fn(Reg) -> Option<Value>) -> Option<Key> {
+        let low = value(Reg::S(code))?;
+        let high = if self.p.wave64 {
+            value(Reg::S(code.checked_add(1)?))?
+        } else {
+            low
+        };
+        Some((low, high))
+    }
+
+    fn source(&self, inst: &Inst, op: &Operand) -> Option<Key> {
+        match *op {
+            // Instruction reads are pooled across operands. In Wave64,
+            // two adjacent single-word sources do not form a mask pair.
+            Operand::Scalar { code, dwords } if code != NULL && (!self.p.wave64 || dwords >= 2) => {
+                self.pair(code, |reg| inst.read(reg))
             }
-            None => c,
+            _ => None,
         }
     }
 
-    /// Joins whose constant fails on some edge, and joins that need another
-    /// pass because a later edge turned out to derive from EXEC or VALU.
-    fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
-        let mut wrong = Vec::new();
-        let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
-        let mut j = 0;
-        let mut p = 0;
-        // Checking an argument can resolve another join; it is checked too.
-        while j < self.joins.len() || p < self.phi_joins.len() {
-            while j < self.joins.len() {
-                let (block, id, value, was_derived) = (
-                    self.joins[j].block,
-                    self.joins[j].id,
-                    self.joins[j].value,
-                    self.joins[j].derived,
+    fn born(&self, value: Value) -> usize {
+        self.defs
+            .get(&value)
+            .or_else(|| self.phis.get(&value))
+            .map_or(0, |&(block, _)| self.index[block])
+    }
+
+    fn writer(&self, value: Value) -> Option<&'p Inst> {
+        let &(block, at) = self.defs.get(&value)?;
+        Some(&self.p.blocks[block].insts[at])
+    }
+
+    // The SCC produced by the EXEC update immediately before a loop's
+    // execnz latch must be clear on fallthrough. Other exits would need a phi.
+    fn empty_on_exit(&self, scc: Value) -> bool {
+        let Some(&(id, at)) = self.defs.get(&scc) else {
+            return false;
+        };
+        let block = &self.p.blocks[id];
+        let Exit::Branch { taken, .. } = block.exit else {
+            return false;
+        };
+        if self.index[taken] > self.index[id] {
+            return false;
+        }
+        let [update, latch] = &block.insts[at..] else {
+            return false;
+        };
+        let same = |code| update.write(Reg::S(code)) == latch.read(Reg::S(code));
+        latch.name() == "s_cbranch_execnz"
+            && update.write(Reg::S(EXEC)).is_some()
+            && same(EXEC)
+            && (!self.p.wave64 || same(EXEC + 1))
+    }
+}
+
+/// The only information allowed to survive BDD reset. Both sets grow
+/// monotonically, so each retry must settle at least one new fact.
+#[derive(Default)]
+struct PhiRules {
+    dynamic: FastSet<Value>,
+    derived: FastSet<Value>,
+}
+
+impl PhiRules {
+    fn apply(&mut self, updates: Self) -> bool {
+        let previous = (self.dynamic.len(), self.derived.len());
+        self.dynamic.extend(updates.dynamic);
+        self.derived.extend(updates.derived);
+        previous != (self.dynamic.len(), self.derived.len())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mask {
+    bits: Bool,
+    // A mask coming from EXEC or VALU can be consumed as per-lane data.
+    derived: bool,
+}
+
+struct Join {
+    block: usize,
+    id: Value,
+    args: Vec<Key>,
+    derived: bool,
+}
+
+#[derive(Default)]
+struct Joins {
+    predictions: Vec<(Join, Bool)>,
+    symbolic: Vec<Join>,
+    emitted: FastSet<Value>,
+    ambiguous: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Reduction {
+    Any,
+    All,
+}
+
+/// Keep the value as data separate from the quad-sensitive branch test.
+#[derive(Clone, Copy)]
+struct Scc {
+    data: Bool,
+    reduction: Reduction,
+    quad: Option<Bool>,
+    // The same instruction set SCC from the nonzero test of its new
+    // full EXEC value. Arithmetic carries do not have this property.
+    tests_exec: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Test {
+    when: Bool,
+    any: Option<bool>,
+}
+
+impl Test {
+    fn new(b: &mut Bools, bit: Bool, reduction: Option<Reduction>, positive: bool) -> Self {
+        Self {
+            when: if positive { bit } else { b.not(bit) },
+            // Negating a wave predicate also interchanges "any" and "all".
+            any: reduction.map(|r| matches!(r, Reduction::Any) == positive),
+        }
+    }
+}
+
+struct Effects {
+    destination: Option<(Key, Bool)>,
+    exec: Option<(Key, Bool)>,
+    scc: Option<Bool>,
+    derived: bool,
+}
+
+enum Gate {
+    And,
+    Or,
+    Xor,
+}
+
+impl Gate {
+    // Normalize source and result polarity independently. In particular
+    // saveexec and wrexec always take the old EXEC as the second source.
+    fn apply(b: &mut Bools, op: &str, mut lhs: Bool, mut rhs: Bool) -> Option<Bool> {
+        let gate = match op {
+            "and" | "andn1" | "andn2" | "nand" => Self::And,
+            "or" | "orn1" | "orn2" | "nor" => Self::Or,
+            "xor" | "xnor" => Self::Xor,
+            _ => return None,
+        };
+        match op {
+            "andn1" | "orn1" => lhs = b.not(lhs),
+            "andn2" | "orn2" => rhs = b.not(rhs),
+            _ => {}
+        }
+        let value = match gate {
+            Self::And => b.and(lhs, rhs),
+            Self::Or => b.or(lhs, rhs),
+            Self::Xor => b.xor(lhs, rhs),
+        };
+        Some(if matches!(op, "nand" | "nor" | "xnor") {
+            b.not(value)
+        } else {
+            value
+        })
+    }
+}
+
+/// Only proven lane values are exported. Keeping their index separate
+/// avoids rebuilding the exact-pair table at handoff to Wave64 lowering.
+#[derive(Default)]
+struct MaskStore {
+    derived: Map<Key, Bool>,
+    scalar: Map<Key, Bool>,
+}
+
+impl MaskStore {
+    fn get(&self, key: &Key) -> Option<Mask> {
+        if let Some(&bits) = self.derived.get(key) {
+            return Some(Mask {
+                bits,
+                derived: true,
+            });
+        }
+        self.scalar.get(key).map(|&bits| Mask {
+            bits,
+            derived: false,
+        })
+    }
+
+    fn insert(&mut self, key: Key, mask: Mask) {
+        let table = if mask.derived {
+            &mut self.derived
+        } else {
+            &mut self.scalar
+        };
+        table.insert(key, mask.bits);
+    }
+}
+
+struct Lanes<'a> {
+    flow: &'a Flow<'a>,
+    rules: PhiRules,
+    b: Bools,
+    known: MaskStore,
+    // Carry inputs and back edges must participate in split detection
+    // even when interpreting them as a lane phi would be unsound.
+    observed: Vec<Key>,
+    active: HashSet<Value>,
+    scc: Map<Value, Scc>,
+    joins: Joins,
+    first: Vec<Bool>,
+    tests: Vec<Option<Test>>,
+    stripped_conds: Vec<Option<Bool>>,
+    execs: Vec<Vec<Option<Bool>>>,
+}
+
+impl<'a> Lanes<'a> {
+    fn new(flow: &'a Flow<'a>) -> Self {
+        let blocks = &flow.p.blocks;
+        Self {
+            flow,
+            rules: PhiRules::default(),
+            b: Bools::new(),
+            known: MaskStore::default(),
+            observed: Vec::new(),
+            active: HashSet::new(),
+            scc: Map::default(),
+            joins: Joins::default(),
+            first: vec![Bool::FALSE; blocks.len()],
+            tests: vec![None; blocks.len()],
+            stripped_conds: vec![None; blocks.len()],
+            execs: blocks
+                .iter()
+                .map(|block| vec![None; block.insts.len()])
+                .collect(),
+        }
+    }
+
+    fn restart(&mut self) {
+        self.b.reset_in_place();
+        self.known.derived.clear();
+        self.known.scalar.clear();
+        self.observed.clear();
+        self.active.clear();
+        self.scc.clear();
+        self.joins.predictions.clear();
+        self.joins.symbolic.clear();
+        self.joins.emitted.clear();
+        self.joins.ambiguous = None;
+        // scan overwrites all forward reach, branch and EXEC slots it reads.
+        // Clear tests because a back edge may refer to a later block.
+        self.tests.fill(None);
+        self.first.fill(Bool::FALSE);
+        self.stripped_conds.fill(None);
+    }
+
+    fn edge(&mut self, incoming: Bool, from: usize, taken: bool) -> Bool {
+        let Some(test) = self.tests[from] else {
+            return incoming;
+        };
+        if self.flow.wide_flags[from] {
+            // A wave decision gives no information about the individual lane.
+            return incoming;
+        }
+        let bit = if taken {
+            test.when
+        } else {
+            self.b.not(test.when)
+        };
+        self.b.and(incoming, bit)
+    }
+
+    fn scan(&mut self) {
+        let flow = self.flow;
+        if let Some(pair) = flow.entry_exec {
+            self.define(pair, Bool::TRUE, true);
+        }
+        for (rank, &id) in flow.order.iter().enumerate() {
+            let block = &flow.p.blocks[id];
+            let mut incoming = if rank == 0 { Bool::TRUE } else { Bool::FALSE };
+            for &(pred, taken) in &flow.incoming[id] {
+                if flow.index[pred] < rank {
+                    let arm = self.edge(self.first[pred], pred, taken);
+                    incoming = self.b.or(incoming, arm);
+                }
+            }
+            self.first[id] = incoming;
+            self.active.extend(
+                block
+                    .phis
+                    .iter()
+                    .filter(|p| p.reg == Reg::S(EXEC))
+                    .map(|p| p.value),
+            );
+
+            let mut current = None;
+            for (slot, inst) in block.insts.iter().enumerate() {
+                let read = inst.read(Reg::S(EXEC)).map(|_| self.exec(inst));
+                self.execs[id][slot] = read;
+                current = read.or(current);
+                match &inst.fields {
+                    Fields::Sop { src, .. } => self.scalar(inst, src, current),
+                    Fields::Valu(v) => {
+                        let exec = read.unwrap_or(Bool::TRUE);
+                        self.vector(inst, v, exec);
+                    }
+                    _ => {}
+                }
+                if let Some(pair) = flow.pair(EXEC, |r| inst.write(r)) {
+                    current = self.known.get(&pair).map(|mask| mask.bits);
+                }
+            }
+            let Some(last) = block.insts.last() else {
+                continue;
+            };
+            match block.exit {
+                Exit::Branch { .. } => self.tests[id] = Some(self.branch(last)),
+                Exit::Jump(_) if last.name() == "s_cbranch_execz" => {
+                    self.stripped_conds[id] = Some(self.branch(last).when);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn define(&mut self, key: Key, bits: Bool, active: bool) {
+        self.known.derived.insert(key, bits);
+        if active {
+            self.active.insert(key.0);
+        }
+    }
+
+    fn exec(&mut self, inst: &Inst) -> Bool {
+        self.flow
+            .pair(EXEC, |r| inst.read(r))
+            .map_or(Bool::TRUE, |key| self.mask(key).bits)
+    }
+
+    fn mask(&mut self, key: Key) -> Mask {
+        if let Some(mask) = self.known.get(&key) {
+            return mask;
+        }
+        let mask = self.phi_mask(key).unwrap_or_else(|| self.reconstruct(key));
+        self.known.insert(key, mask);
+        mask
+    }
+
+    // Untracked scalar data can become a mask at its first use. A complete
+    // scalar definition may be replayed. Never replay half a Wave64 write.
+    fn reconstruct(&mut self, (lo, hi): Key) -> Mask {
+        let flow = self.flow;
+        let replay = if flow.defs.get(&lo) == flow.defs.get(&hi) {
+            flow.writer(lo)
+                .and_then(|inst| self.evaluate(inst))
+                .and_then(|result| result.destination.map(|(_, bits)| bits))
+        } else {
+            None
+        };
+        let bits = replay.unwrap_or_else(|| {
+            self.b
+                .atom(Atom::Opaque(lo, hi), flow.born(lo).max(flow.born(hi)))
+        });
+        let from_exec = |word| {
+            flow.writer(word).is_some_and(|inst| {
+                [EXEC, EXEC + 1]
+                    .into_iter()
+                    .any(|code| inst.write(Reg::S(code)) == Some(word))
+            })
+        };
+        Mask {
+            bits,
+            derived: from_exec(lo) || from_exec(hi),
+        }
+    }
+
+    // A missing half is invariant on all edges. Two different join sites
+    // cannot be zipped, so the caller has to keep the opaque pair instead.
+    fn phi_mask(&mut self, (lo, hi): Key) -> Option<Mask> {
+        let flow = self.flow;
+        let low = flow.phis.get(&lo);
+        let high = flow.phis.get(&hi);
+        let &(block, _) = low.or(high)?;
+        if high.is_some_and(|&(other, _)| other != block) {
+            return None;
+        }
+        let target = &flow.p.blocks[block];
+        let id = if low.is_some() { lo } else { hi };
+        let mut join = Join {
+            id,
+            block,
+            derived: self.rules.derived.contains(&id),
+            args: Vec::with_capacity(target.preds.len()),
+        };
+        let mut forward = Vec::with_capacity(target.preds.len());
+        for n in 0..target.preds.len() {
+            let word = |site: Option<&Site>, fallback| {
+                site.map_or(fallback, |&(_, slot)| target.phis[slot].args[n])
+            };
+            let arg = (word(low, lo), word(high, hi));
+            join.args.push(arg);
+            let (pred, taken) = flow.incoming[block][n];
+            if flow.index[pred] >= flow.index[block] {
+                if flow.p.wave64 {
+                    self.observed.push(arg);
+                }
+                continue;
+            }
+            let input = self.mask(arg);
+            join.derived |= input.derived;
+            forward.push((self.edge(self.first[pred], pred, taken), input.bits));
+        }
+        let derived = join.derived;
+        if forward.len() == join.args.len()
+            && let Some(&(_, bits)) = forward.first()
+            && forward.iter().all(|&(_, arg)| arg == bits)
+        {
+            return Some(Mask { bits, derived });
+        }
+
+        // Prefer true on unreachable edges. A guess is only useful once
+        // verified against the fixed point, including loop-carried values.
+        if !self.rules.dynamic.contains(&id) {
+            for bits in [Bool::TRUE, Bool::FALSE] {
+                if forward
+                    .iter()
+                    .all(|&(edge, arg)| self.proves(edge, arg, bits))
+                {
+                    self.joins.predictions.push((join, bits));
+                    return Some(Mask { bits, derived });
+                }
+            }
+        }
+        if self.joins.emitted.insert(id) {
+            self.joins.symbolic.push(join);
+        } else if flow.p.wave64 {
+            // Exact repeats hit the pair cache before phi_mask. A second
+            // symbolic resolution therefore needs different incoming masks
+            // under the same Atom::Phi id. Pruning exports cannot repair a
+            // guard built from that id. Refuse if this attempt is final.
+            self.joins.ambiguous.get_or_insert(target.offset);
+        }
+        Some(Mask {
+            bits: self.b.atom(Atom::Phi(id), flow.index[block]),
+            derived,
+        })
+    }
+
+    fn proves(&mut self, edge: Bool, arg: Bool, expected: Bool) -> bool {
+        let predicate = if expected == Bool::TRUE {
+            arg
+        } else {
+            self.b.not(arg)
+        };
+        self.b.implies(edge, predicate)
+    }
+
+    // Resolving an argument may enqueue more joins. Process batches in
+    // discovery order, without cloning argument lists or holding references
+    // into a vector across a recursive lookup.
+    fn validate(&mut self, reach: &[Bool]) -> PhiRules {
+        let mut updates = PhiRules::default();
+        let mut symbolic = 0;
+        let mut predicted = 0;
+        while predicted < self.joins.predictions.len() || symbolic < self.joins.symbolic.len() {
+            while predicted < self.joins.predictions.len() {
+                let (join, expected) = &self.joins.predictions[predicted];
+                let (block, id, expected, count) =
+                    (join.block, join.id, *expected, join.args.len());
+                let mut derived = join.derived;
+                let mut valid = true;
+                for n in 0..count {
+                    let (pred, taken) = self.flow.incoming[block][n];
+                    let edge = self.edge(reach[pred], pred, taken);
+                    let arg = self.mask(self.joins.predictions[predicted].0.args[n]);
+                    derived |= arg.derived;
+                    if valid {
+                        valid = self.proves(edge, arg.bits, expected);
+                    }
+                }
+                if !valid {
+                    updates.dynamic.insert(id);
+                }
+                if derived && !self.joins.predictions[predicted].0.derived {
+                    updates.derived.insert(id);
+                }
+                predicted += 1;
+            }
+            while symbolic < self.joins.symbolic.len() {
+                let join = &self.joins.symbolic[symbolic];
+                let (id, count, was_derived) = (join.id, join.args.len(), join.derived);
+                let mut derived = was_derived;
+                for n in 0..count {
+                    derived |= self.mask(self.joins.symbolic[symbolic].args[n]).derived;
+                }
+                if derived && !was_derived {
+                    updates.derived.insert(id);
+                }
+                symbolic += 1;
+            }
+        }
+        updates
+    }
+
+    fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<Mask> {
+        if let Some(pair) = self.flow.source(inst, op) {
+            return Some(self.mask(pair));
+        }
+        // Inline negatives sign-extend. Literal words zero-extend even for
+        // a 64-bit operation. Only a full-width all-ones value is true.
+        let raw = match *op {
+            Operand::Const(code @ 128..=192) => u64::from(code - 128),
+            Operand::Const(code @ 193..=208) => u64::from(code - 192).wrapping_neg(),
+            Operand::Literal(bits) => u64::from(bits),
+            _ => return None,
+        };
+        let full = if self.flow.p.wave64 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let bits = match raw & full {
+            0 => Bool::FALSE,
+            value if value == full => Bool::TRUE,
+            value => self.b.atom(Atom::Constant(value), 0),
+        };
+        Some(Mask {
+            bits,
+            derived: false,
+        })
+    }
+
+    /// Evaluate a scalar instruction without committing any of its writes.
+    /// The scalar destination, next EXEC and SCC can all hold different data.
+    fn evaluate(&mut self, inst: &Inst) -> Option<Effects> {
+        let Fields::Sop { dst, src, .. } = &inst.fields else {
+            return None;
+        };
+        let flow = self.flow;
+        let suffix = if flow.p.wave64 { "_b64" } else { "_b32" };
+        let op = inst.name().strip_prefix("s_")?.strip_suffix(suffix)?;
+        let output = match dst {
+            Some(Operand::Scalar { code, .. }) if *code != NULL => {
+                flow.pair(*code, |reg| inst.write(reg))
+            }
+            _ => None,
+        };
+        let write_exec = flow.pair(EXEC, |reg| inst.write(reg));
+        let arg = self.operand(inst, src.first()?)?;
+        let mut derived = arg.derived || write_exec.is_some();
+        let mut saved = None;
+        let lhs = arg.bits;
+        let result = match op {
+            "mov" => lhs,
+            "not" => self.b.not(lhs),
+            "wqm" => {
+                let (id, _) = output.or(write_exec)?;
+                let quad = self.b.atom(Atom::Quad(id), flow.born(id));
+                self.b.or(lhs, quad)
+            }
+            _ if op.ends_with("_saveexec") || op.ends_with("_wrexec") => {
+                let (gate, action) = op.rsplit_once('_')?;
+                let previous = self.exec(inst);
+                if action == "saveexec" {
+                    saved = Some(previous);
+                }
+                derived = true;
+                Gate::apply(&mut self.b, gate, lhs, previous)?
+            }
+            _ => {
+                let rhs = self.operand(inst, src.get(1)?)?;
+                derived |= rhs.derived;
+                if op == "cselect" {
+                    let scc = inst.read(Reg::Scc)?;
+                    if self.scc.get(&scc).is_some_and(|fact| fact.tests_exec)
+                        && flow.empty_on_exit(scc)
+                    {
+                        rhs.bits
+                    } else {
+                        let choice = self.b.atom(Atom::Uniform(scc), flow.born(scc));
+                        self.b.ite(choice, lhs, rhs.bits)
+                    }
+                } else {
+                    Gate::apply(&mut self.b, op, lhs, rhs.bits)?
+                }
+            }
+        };
+        Some(Effects {
+            derived,
+            destination: output.map(|pair| (pair, saved.unwrap_or(result))),
+            exec: write_exec.map(|pair| (pair, result)),
+            scc: (!matches!(op, "mov" | "cselect")).then_some(result),
+        })
+    }
+
+    fn scalar(&mut self, inst: &Inst, src: &[Operand], current: Option<Bool>) {
+        let flow = self.flow;
+        let mut has_mask = false;
+        // Visit every phi, even after finding a mask. A later source may be
+        // the only use which forces another join to be exported.
+        for pair in src.iter().filter_map(|op| flow.source(inst, op)) {
+            let joined = flow.phis.contains_key(&pair.0) || flow.phis.contains_key(&pair.1);
+            has_mask |= if joined {
+                self.mask(pair).derived
+            } else {
+                self.known.derived.contains_key(&pair)
+            };
+        }
+        if !has_mask && inst.read(Reg::S(EXEC)).is_none() && inst.write(Reg::S(EXEC)).is_none() {
+            return;
+        }
+        if let Some(writes) = self.evaluate(inst).filter(|w| w.derived) {
+            for (key, bits) in writes.destination.into_iter().chain(writes.exec) {
+                let active = writes.exec.is_some_and(|(out, _)| out == key)
+                    || current.is_some_and(|exec| self.b.implies(bits, exec));
+                self.define(key, bits, active);
+            }
+            if let (Some(id), Some(data)) = (inst.write(Reg::Scc), writes.scc) {
+                let quad = match writes.destination {
+                    Some(((lo, _), value))
+                        if writes.exec.is_none() && value == data && flow.live.contains(&lo) =>
+                    {
+                        Some(self.b.atom(Atom::QuadLive(lo), flow.born(lo)))
+                    }
+                    _ => None,
+                };
+                self.scc.insert(
+                    id,
+                    Scc {
+                        data,
+                        reduction: Reduction::Any,
+                        quad,
+                        tests_exec: writes.exec.is_some(),
+                    },
                 );
-                let mut failed = false;
-                for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
-                    let (q, taken) = self.incoming[block][n];
-                    let e = self.edge(cond[q], q, taken);
-                    let (mut m, d) = self.mask(a);
-                    if !was_derived
-                        && d
-                        && !self.derived_phis.contains(&id)
-                        && seen_derived.insert(id)
-                    {
-                        new_derived.push(id);
-                    }
-                    if !value {
-                        m = self.b.not(m);
-                    }
-                    if !failed && !self.b.implies(e, m) {
-                        wrong.push(id);
-                        failed = true;
-                    }
-                }
-                j += 1;
-            }
-            while p < self.phi_joins.len() {
-                let (id, was_derived) = (self.phi_joins[p].id, self.phi_joins[p].derived);
-                for a in self.phi_joins[p].args.clone() {
-                    let (_, d) = self.mask(a);
-                    if !was_derived
-                        && d
-                        && !self.derived_phis.contains(&id)
-                        && seen_derived.insert(id)
-                    {
-                        new_derived.push(id);
-                    }
-                }
-                p += 1;
             }
         }
-        (wrong, new_derived)
+        if has_mask
+            && let Some(id) = inst.write(Reg::Scc)
+            && let Some(test) = self.mask_test(inst, src, current)
+        {
+            self.scc.insert(id, test);
+        }
+    }
+
+    fn mask_test(&mut self, inst: &Inst, src: &[Operand], current: Option<Bool>) -> Option<Scc> {
+        let name = inst.name();
+        let (data, reduction) = match src {
+            [input] if name.starts_with("s_bcnt1_i32_b") => {
+                let mask = self.operand(inst, input)?;
+                if !mask.derived {
+                    return None;
+                }
+                let exec = current.unwrap_or(Bool::TRUE);
+                let bit = self.b.given(mask.bits, exec);
+                // A population count tests the entire wave. Its SCC can be
+                // represented locally only if all active lanes agree.
+                if !self.b.implies(mask.bits, exec)
+                    || self
+                        .b
+                        .support(bit)
+                        .iter()
+                        .any(|atom| !matches!(atom, Atom::Uniform(_)))
+                {
+                    return None;
+                }
+                // Uniformity within EXEC is only an eligibility check.
+                // Reducing the restricted bit would turn count(EXEC) into
+                // true even when no lane contributes to the count.
+                (mask.bits, Reduction::Any)
+            }
+            [a, b] => {
+                let equal = match (self.flow.p.wave64, name) {
+                    (true, "s_cmp_eq_u64") | (false, "s_cmp_eq_u32") => true,
+                    (true, "s_cmp_lg_u64") | (false, "s_cmp_lg_u32") => false,
+                    _ => return None,
+                };
+                let (lhs, rhs) = (self.operand(inst, a), self.operand(inst, b));
+                let different = self.b.xor(lhs?.bits, rhs?.bits);
+                if equal {
+                    (self.b.not(different), Reduction::All)
+                } else {
+                    (different, Reduction::Any)
+                }
+            }
+            _ => return None,
+        };
+        Some(Scc {
+            data,
+            reduction,
+            quad: None,
+            tests_exec: false,
+        })
+    }
+
+    fn vector(&mut self, inst: &Inst, valu: &crate::gfx10::Valu, exec: Bool) {
+        let name = inst.name();
+        let flow = self.flow;
+        match name {
+            "v_cndmask_b32" => {
+                if let Some(key) = valu.src.get(2).and_then(|op| flow.source(inst, op)) {
+                    self.mask(key);
+                }
+            }
+            "v_div_fmas_f32" | "v_div_fmas_f64" => {
+                if let Some(key) = flow.pair(VCC, |reg| inst.read(reg)) {
+                    self.mask(key);
+                }
+            }
+            _ if flow.p.wave64 && name.contains("_co_ci_") => {
+                // Observing a carry pair is sufficient. Synthesizing a phi
+                // for a divergent carry-in could accept an invalid program.
+                if let Some(key) = valu.src.get(2).and_then(|op| flow.source(inst, op)) {
+                    self.observed.push(key);
+                }
+            }
+            _ => {}
+        }
+
+        let mut write = |code| {
+            if let Some(key) = flow.pair(code, |reg| inst.write(reg)) {
+                let lane = self.b.atom(Atom::Lane(key.0), flow.born(key.0));
+                let masked = self.b.and(exec, lane);
+                self.define(key, masked, true);
+            }
+        };
+        if name.starts_with("v_cmpx") {
+            write(EXEC);
+            return;
+        }
+        if name.starts_with("v_cmp")
+            && let Some(Operand::Scalar { code, .. }) = valu.dst
+        {
+            write(code);
+        }
+        if let Some(Operand::Scalar { code, .. }) = valu.carry {
+            write(code);
+        }
+    }
+
+    fn branch(&mut self, inst: &Inst) -> Test {
+        let exec = self.exec(inst);
+        let name = inst.name();
+        let (bit, reduction, positive) = match name {
+            "s_cbranch_execz" | "s_cbranch_execnz" => {
+                (exec, Some(Reduction::Any), name.ends_with("nz"))
+            }
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                let mask = self
+                    .flow
+                    .pair(VCC, |reg| inst.read(reg))
+                    .map_or(Bool::FALSE, |pair| self.mask(pair).bits);
+                (
+                    self.b.and(mask, exec),
+                    Some(Reduction::Any),
+                    name.ends_with("nz"),
+                )
+            }
+            _ => {
+                let Some(id) = inst.read(Reg::Scc) else {
+                    return Test {
+                        when: Bool::FALSE,
+                        any: None,
+                    };
+                };
+                let positive = name == "s_cbranch_scc1";
+                match self.scc.get(&id) {
+                    Some(scc) => {
+                        let wave = matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1");
+                        (
+                            scc.quad.unwrap_or(scc.data),
+                            wave.then_some(scc.reduction),
+                            positive,
+                        )
+                    }
+                    None => {
+                        let bit = self.b.atom(Atom::Uniform(id), self.flow.born(id));
+                        (bit, None, positive)
+                    }
+                }
+            }
+        };
+        Test::new(&mut self.b, bit, reduction, positive)
+    }
+
+    /// Remove ambiguous low words before any consumer (including the
+    /// stripped-region proof) can treat one as a complete Wave64 mask.
+    fn reject_splits(&mut self) {
+        if !self.flow.p.wave64 {
+            return;
+        }
+        let mut partners = Map::default();
+        for &(lo, hi) in self
+            .known
+            .derived
+            .keys()
+            .chain(self.known.scalar.keys())
+            .chain(&self.observed)
+        {
+            let one = partners.entry(lo).or_insert(Some(hi));
+            if *one != Some(hi) {
+                *one = None;
+            }
+        }
+        let split = |lo: &Value| matches!(partners.get(lo), Some(None));
+        self.known.derived.retain(|(lo, _), _| !split(lo));
+        self.active.retain(|lo| !split(lo));
     }
 
     fn finish(
         mut self,
-        execs: &[Vec<Option<Bool>>],
-        cond: &[Bool],
+        reach: Vec<Bool>,
+        wide: &HashSet<usize>,
     ) -> Result<Structured, ShaderError> {
-        let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
-        let stripped_sites = crate::ir::left(self.p);
-        let track_stripped = !stripped_sites.is_empty();
-        let mut joined_phis: Vec<(Value, usize, Vec<Bool>)> = Vec::new();
-        for pj in phi_joins {
-            let mut edge_masks = Vec::new();
-            let incoming: Vec<Bool> = pj
-                .args
-                .into_iter()
-                .enumerate()
-                .map(|(n, a)| {
-                    let (q, taken) = self.incoming[pj.block][n];
-                    let e = self.edge(cond[q], q, taken);
-                    let m = self.mask(a).0;
-                    if track_stripped {
-                        edge_masks.push(self.b.and(m, e));
-                    }
-                    self.b.given(m, e)
-                })
-                .collect();
-            if track_stripped {
-                joined_phis.push((pj.id, pj.block, edge_masks));
-            }
-            phi_masks.insert(pj.id, incoming);
+        let flow = self.flow;
+        if let Some(offset) = self.joins.ambiguous {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "ambiguous Wave64 mask phi",
+            });
         }
-        let blocks = &self.p.blocks;
-        let b = &mut self.b;
-        let mut guard_memo: Map<(Bool, Bool), Option<Bool>> = Map::default();
-        let guards = blocks
-            .iter()
-            .enumerate()
-            .map(|(n, block)| {
-                let reach_b = cond[n];
-                block
-                    .insts
-                    .iter()
-                    .zip(&execs[n])
-                    .map(|(inst, exec)| match (exec, &inst.fields) {
-                        (None, _)
-                        | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
-                            None
-                        }
-                        (&Some(exec_b), _) => {
-                            if let Some(&cached) = guard_memo.get(&(exec_b, reach_b)) {
-                                cached
-                            } else {
-                                let simplified = if b.implies(reach_b, exec_b) {
-                                    None
-                                } else {
-                                    Some(b.given(exec_b, reach_b))
-                                };
-                                guard_memo.insert((exec_b, reach_b), simplified);
-                                simplified
-                            }
-                        }
+        let sites = crate::ir::left(flow.p);
+        let mut joined_phis = Vec::new();
+        let mut phi_masks = HashMap::with_capacity(self.joins.symbolic.len());
+        for join in std::mem::take(&mut self.joins.symbolic) {
+            let mut inputs = Vec::with_capacity(join.args.len());
+            let mut bounded = Vec::new();
+            for (key, &(pred, taken)) in join.args.into_iter().zip(&flow.incoming[join.block]) {
+                let edge = self.edge(reach[pred], pred, taken);
+                let value = self.mask(key).bits;
+                if !sites.is_empty() {
+                    bounded.push(self.b.and(value, edge));
+                }
+                inputs.push(self.b.given(value, edge));
+            }
+            if !sites.is_empty() {
+                joined_phis.push((join.id, join.block, bounded));
+            }
+            phi_masks.insert(join.id, inputs);
+        }
+
+        // Simplify only after the reach fixpoint. Keep separate memo tables
+        // because an implied guard disappears but a branch remains explicit.
+        let execs = std::mem::take(&mut self.execs);
+        let mut guards = Vec::with_capacity(reach.len());
+        let mut guard_memo = Map::default();
+        for ((block, row), &known) in flow.p.blocks.iter().zip(&execs).zip(&reach) {
+            let mut output = Vec::with_capacity(row.len());
+            for (inst, &read) in block.insts.iter().zip(row) {
+                let guard = read
+                    .filter(|_| {
+                        !matches!(
+                            inst.fields,
+                            Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
+                        )
                     })
-                    .collect()
-            })
-            .collect();
-        let mut branch_memo: Map<(Bool, Bool), Bool> = Map::default();
-        let exits = blocks
-            .iter()
-            .enumerate()
-            .map(|(n, block)| match block.exit {
-                Exit::Jump(t) => LaneExit::Jump(t),
-                Exit::End => LaneExit::End,
-                Exit::Indirect => LaneExit::Indirect,
+                    .and_then(|exec| {
+                        *guard_memo.entry((exec, known)).or_insert_with(|| {
+                            (!self.b.implies(known, exec)).then(|| self.b.given(exec, known))
+                        })
+                    });
+                output.push(guard);
+            }
+            guards.push(output);
+        }
+
+        let mut exits = Vec::with_capacity(reach.len());
+        let mut wave_any = Vec::with_capacity(reach.len());
+        let mut branch_memo = Map::default();
+        for (id, block) in flow.p.blocks.iter().enumerate() {
+            let test = self.tests[id];
+            wave_any.push(test.and_then(|t| t.any));
+            exits.push(match block.exit {
                 Exit::Branch { taken, not_taken } => {
-                    let raw_when = self.when[n].unwrap_or(Bool::FALSE);
-                    let reach_b = cond[n];
-                    let when = if let Some(&cached) = branch_memo.get(&(raw_when, reach_b)) {
-                        cached
-                    } else {
-                        let simplified = b.given(raw_when, reach_b);
-                        branch_memo.insert((raw_when, reach_b), simplified);
-                        simplified
-                    };
+                    let raw = test.map_or(Bool::FALSE, |t| t.when);
+                    let known = reach[id];
+                    let when = *branch_memo
+                        .entry((raw, known))
+                        .or_insert_with(|| self.b.given(raw, known));
                     LaneExit::Branch {
                         when,
                         taken,
                         not_taken,
                     }
                 }
-            })
-            .collect();
-        if self.b.overflow {
+                Exit::End => LaneExit::End,
+                Exit::Indirect => LaneExit::Indirect,
+                Exit::Jump(id) => LaneExit::Jump(id),
+            });
+        }
+        if self.b.overflowed() {
             return Err(TOO_LARGE);
         }
-        // Exports go by low dword. A low dword read with two high dwords
-        // (one rewritten alone) names no one mask: it is left out, so
-        // lowering refuses what reads it instead of taking the other
-        // pair's lanes 32-63. Not where the low dword holds a number: see
-        // the shortcut in `mask`.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
-        let keys = self.masks.keys().chain(self.other.keys());
-        for &(lo, hi) in keys.chain(&self.seen) {
-            if *high.entry(lo).or_insert(hi) != hi {
-                split.insert(lo);
+        self.reject_splits();
+        let (left, revived, leaks) =
+            self.analyze_stripped_sites(&execs, &reach, &sites, &joined_phis);
+        if self.b.overflowed() {
+            return Err(TOO_LARGE);
+        }
+
+        let mut masks = HashMap::with_capacity(self.known.derived.len());
+        let mut highs = HashMap::new();
+        for (&(lo, hi), &bits) in &self.known.derived {
+            masks.insert(lo, bits);
+            if lo != hi {
+                highs.insert(hi, lo);
             }
         }
-        self.masks.retain(|k, _| !split.contains(&k.0));
-        self.active.retain(|lo| !split.contains(lo));
-        let (stripped_left, revived_sites, leaking_sites) =
-            self.analyze_stripped_sites(execs, cond, &stripped_sites, &joined_phis);
-        if track_stripped && self.b.overflowed() {
-            return Err(TOO_LARGE);
-        }
+        let paired_masks = if flow.p.wave64 {
+            self.known.derived
+        } else {
+            Map::default()
+        };
+        let scc_some = self
+            .scc
+            .into_iter()
+            .filter_map(|(id, scc)| {
+                matches!(scc.reduction, Reduction::Any).then_some((id, scc.data))
+            })
+            .collect();
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            highs: self
-                .masks
-                .keys()
-                .filter(|(lo, hi)| lo != hi)
-                .map(|&(lo, hi)| (hi, lo))
-                .collect(),
-            paired_masks: if self.p.wave64 {
-                self.masks
-            } else {
-                Map::default()
-            },
-            active: self.active,
-            wide: self.wide,
-            wave_any: self.wave_any,
-            scc_some: self
-                .scc_lane
-                .iter()
-                .filter(|(scc, _)| !self.scc_every.contains(scc))
-                .map(|(&scc, &m)| (scc, m))
-                .collect(),
-            phi_masks,
-            left: stripped_left,
-            revived: revived_sites,
-            leaks: leaking_sites,
             bools: self.b,
             exits,
             guards,
-            reach: cond.to_vec(),
+            reach,
+            masks,
+            paired_masks,
+            highs,
+            active: self.active,
+            phi_masks,
+            wide: wide.clone(),
+            wave_any,
+            scc_some,
+            left,
+            revived,
+            leaks,
         })
     }
 
@@ -1369,8 +2113,8 @@ impl<'a> Lanes<'a> {
         HashSet<(usize, usize)>,
         HashSet<usize>,
     ) {
-        let blocks = &self.p.blocks;
-        let wave64 = self.p.wave64;
+        let blocks = &self.flow.p.blocks;
+        let wave64 = self.flow.p.wave64;
         let mut left_map = HashMap::new();
         let mut revived_set = HashSet::new();
         let mut leak_set = HashSet::new();
@@ -1390,7 +2134,7 @@ impl<'a> Lanes<'a> {
                 let mut inv = Bool::TRUE;
                 for &idx in &bounded_joins {
                     let (phi_val, phi_blk, _) = &joined_phis[idx];
-                    let birth_rpo = self.index[*phi_blk];
+                    let birth_rpo = self.flow.index[*phi_blk];
                     let phi_var = self.b.atom(Atom::Phi(*phi_val), birth_rpo);
                     let not_phi = self.b.not(phi_var);
                     let subset_clause = self.b.or(not_phi, active_at_branch);
@@ -1430,8 +2174,8 @@ impl<'a> Lanes<'a> {
                 if stripped.region[dst_blk] {
                     continue;
                 }
-                for edge_idx in 0..self.incoming[dst_blk].len() {
-                    let (src_blk, taken) = self.incoming[dst_blk][edge_idx];
+                for edge_idx in 0..self.flow.incoming[dst_blk].len() {
+                    let (src_blk, taken) = self.flow.incoming[dst_blk][edge_idx];
                     if !stripped.region[src_blk] {
                         continue;
                     }
@@ -1453,13 +2197,14 @@ impl<'a> Lanes<'a> {
                     outgoing_execs.push(((lo_val, hi_val), edge_cond));
                 }
                 for ins in &blk.insts {
-                    let Some(exec_key) = self.key(|reg| ins.read(reg), EXEC) else {
+                    let Some(exec_key) = self.flow.pair(EXEC, |reg| ins.read(reg)) else {
                         continue;
                     };
                     let def_blk = self
+                        .flow
                         .defs
                         .get(&exec_key.0)
-                        .or_else(|| self.phis.get(&exec_key.0))
+                        .or_else(|| self.flow.phis.get(&exec_key.0))
                         .map(|loc| loc.0);
                     if def_blk.is_some_and(|blk_id| stripped.region[blk_id]) {
                         outgoing_execs.push((exec_key, Bool::TRUE));
@@ -1468,11 +2213,7 @@ impl<'a> Lanes<'a> {
             }
 
             for (exec_key, edge_cond) in outgoing_execs {
-                let Some(&mask_b) = self
-                    .masks
-                    .get(&exec_key)
-                    .or_else(|| self.other.get(&exec_key))
-                else {
+                let Some(Mask { bits: mask_b, .. }) = self.known.get(&exec_key) else {
                     continue;
                 };
                 let on_edge = self.b.and(mask_b, edge_cond);
@@ -1489,548 +2230,49 @@ impl<'a> Lanes<'a> {
         (left_map, revived_set, leak_set)
     }
 
-    fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
-        let lo = value(Reg::S(code))?;
-        let hi = if self.p.wave64 {
-            value(Reg::S(code + 1))?
-        } else {
-            lo
-        };
-        Some((lo, hi))
-    }
-
-    fn born(&self, v: Value) -> usize {
-        match (self.defs.get(&v), self.phis.get(&v)) {
-            (Some(&(b, _)), _) | (_, Some(&(b, _))) => self.index[b],
-            _ => 0,
-        }
-    }
-
-    fn exec(&mut self, inst: &Inst) -> Bool {
-        if let Some(exec_key) = self.key(|r| inst.read(r), EXEC) {
-            self.mask(exec_key).0
-        } else {
-            Bool::TRUE
-        }
-    }
-
-    /// The mask a value pair holds, and whether it derives from EXEC or a
-    /// VALU result.
-    fn mask(&mut self, k: Key) -> (Bool, bool) {
-        if let Some(&m) = self.masks.get(&k) {
-            return (m, true);
-        }
-        if let Some(&m) = self.other.get(&k) {
-            return (m, false);
-        }
-        let p = self.p;
-        let (m, derived) = match self.join(k) {
-            Some(join) => join,
-            None => {
-                let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
-                let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &p.blocks[b].insts[i]);
-                let m = match (lo, hi) {
-                    (Some(at), Some(hi)) if at == hi => def(lo)
-                        .and_then(|i| self.sop(i))
-                        .and_then(|r| r.dst)
-                        .map(|d| d.1),
-                    _ => None,
-                };
-                // What an EXEC write the pass does not follow leaves there.
-                let exec_write = |d: Option<(usize, usize)>, v: Value| {
-                    def(d).is_some_and(|i| {
-                        i.write(Reg::S(EXEC)) == Some(v) || i.write(Reg::S(EXEC + 1)) == Some(v)
-                    })
-                };
-                let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
-                // Track both register-pair dwords as read so upper lanes read `k.1`
-                // even when the halves were moved independently.
-                let m = m.unwrap_or_else(|| {
-                    let birth_rpo = self.born(k.0).max(self.born(k.1));
-                    self.b.atom(Atom::Opaque(k.0, k.1), birth_rpo)
-                });
-                (m, derived)
-            }
-        };
-        let cache = if derived {
-            &mut self.masks
-        } else {
-            &mut self.other
-        };
-        cache.insert(k, m);
-        (m, derived)
-    }
-
-    /// A mask joined by phis at a block entry, and whether a mask coming in
-    /// on a forward edge derives from EXEC or a VALU result. Where every
-    /// lane arriving so far has the incoming mask set (or clear), the join
-    /// is that constant, for a lane can only read it after arriving.
-    fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
-        let p = self.p;
-        let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
-        let block = match (lo, hi) {
-            (Some((a, _)), Some((b, _))) if a != b => return None,
-            (Some((b, _)), _) | (_, Some((b, _))) => b,
-            _ => return None,
-        };
-        let target = &p.blocks[block];
-        let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
-            phi.map_or(own, |(_, i)| target.phis[i].args[n])
-        };
-        let args: Vec<Key> = (0..target.preds.len())
-            .map(|n| (arg(lo, k.0, n), arg(hi, k.1, n)))
-            .collect();
-        let id = lo.map_or(k.1, |_| k.0);
-        let mut derived = self.derived_phis.contains(&id);
-        // (edge condition, mask) per forward edge; back edges come later.
-        let mut forward = Vec::new();
-        for (n, &a) in args.iter().enumerate() {
-            let (q, taken) = self.incoming[block][n];
-            if self.index[q] < self.index[block] {
-                let (m, d) = self.mask(a);
-                derived |= d;
-                let e = self.edge(self.first[q], q, taken);
-                forward.push((e, m));
-            } else {
-                self.seen.push(a);
-            }
-        }
-        if forward.len() == args.len()
-            && let Some(&(_, m)) = forward.first()
-            && forward.iter().all(|f| f.1 == m)
-        {
-            return Some((m, derived));
-        }
-        if !self.unresolved.contains(&id) {
-            for value in [true, false] {
-                let b = &mut self.b;
-                let holds = forward.iter().all(|&(e, m)| {
-                    let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
-                });
-                if holds {
-                    self.joins.push(Join {
-                        block,
-                        id,
-                        value,
-                        derived,
-                        args,
-                    });
-                    let m = if value { Bool::TRUE } else { Bool::FALSE };
-                    return Some((m, derived));
-                }
-            }
-        }
-        if self.phi_join_ids.insert(id) {
-            self.phi_joins.push(PhiJoin {
-                block,
-                id,
-                derived,
-                args,
-            });
-        }
-        let born = self.index[block];
-        Some((self.b.atom(Atom::Phi(id), born), derived))
-    }
-
-    fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
-        let wave64 = self.p.wave64;
-        let constant = |b: &mut Bools, v: u64| {
-            let v = if wave64 { v } else { v & 0xFFFF_FFFF };
-            match v {
-                0 => Bool::FALSE,
-                _ if v == u64::MAX >> (32 * u8::from(!wave64)) => Bool::TRUE,
-                _ => b.atom(Atom::Constant(v), 0),
-            }
-        };
-        Some(match *op {
-            Operand::Scalar { code, .. } if code != NULL => {
-                let k = self.key(|r| inst.read(r), code)?;
-                self.mask(k)
-            }
-            Operand::Const(c @ 128..=208) => {
-                let v = if c <= 192 {
-                    i64::from(c) - 128
-                } else {
-                    192 - i64::from(c)
-                };
-                (constant(&mut self.b, v as u64), false)
-            }
-            Operand::Literal(x) => (constant(&mut self.b, u64::from(x)), false),
-            _ => return None,
-        })
-    }
-
-    /// Lane-mask meaning of a lane-width scalar operation.
-    fn sop(&mut self, inst: &Inst) -> Option<SopMasks> {
-        let Fields::Sop { dst, src, .. } = &inst.fields else {
-            return None;
-        };
-        let width = if self.p.wave64 { "_b64" } else { "_b32" };
-        let op = inst.name().strip_prefix("s_")?.strip_suffix(width)?;
-        let dst = match dst {
-            Some(Operand::Scalar { code, .. }) if *code != NULL => {
-                self.key(|r| inst.write(r), *code)
-            }
-            _ => None,
-        };
-        let exec_out = self.key(|r| inst.write(r), EXEC);
-        let (save, f) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
-            (Some(f), _) => (Some(true), f),
-            (_, Some(f)) => (Some(false), f),
-            _ => (None, op),
-        };
-        let mut derived = exec_out.is_some() || save.is_some();
-        let mut arg = |n: usize, l: &mut Self| {
-            let (m, d) = l.operand(inst, src.get(n)?)?;
-            derived |= d;
-            Some(m)
-        };
-        if let Some(saveexec) = save {
-            let s = arg(0, self)?;
-            let exec = self.exec(inst);
-            let new = self.combine(f, s, exec)?;
-            let saved = if saveexec { exec } else { new };
-            return Some(SopMasks {
-                dst: dst.map(|d| (d, saved)),
-                exec: exec_out.map(|e| (e, new)),
-                derived,
-                scc: Some(new),
-            });
-        }
-        let (result, scc) = match op {
-            "mov" => (arg(0, self)?, None),
-            "not" => {
-                let a = arg(0, self)?;
-                let r = self.b.not(a);
-                (r, Some(r))
-            }
-            "wqm" => {
-                let a = arg(0, self)?;
-                let lo = dst.or(exec_out)?.0;
-                let born = self.born(lo);
-                let q = self.b.atom(Atom::Quad(lo), born);
-                let r = self.b.or(a, q);
-                (r, Some(r))
-            }
-            "cselect" => {
-                let (a, c) = (arg(0, self)?, arg(1, self)?);
-                let scc = inst.read(Reg::Scc)?;
-                if self.clear_after_loop(scc) {
-                    (c, None)
-                } else {
-                    let born = self.born(scc);
-                    let u = self.b.atom(Atom::Uniform(scc), born);
-                    (self.b.ite(u, a, c), None)
-                }
-            }
-            _ => {
-                let (a, c) = (arg(0, self)?, arg(1, self)?);
-                let r = self.combine(op, a, c)?;
-                (r, Some(r))
-            }
-        };
-        Some(SopMasks {
-            dst: dst.map(|d| (d, result)),
-            exec: exec_out.map(|e| (e, result)),
-            derived,
-            scc,
-        })
-    }
-
-    /// Whether SCC value `scc` is clear wherever it is read: the instruction before an
-    /// `s_cbranch_execnz` that closes a loop wrote it as "the EXEC it leaves is not
-    /// empty" (`s_andn2_wrexec`, say), and the wave leaves `do { .. } while (EXEC)`
-    /// with EXEC empty. A read inside the loop or behind another way out of it sees a
-    /// join of this value, not the value itself.
-    fn clear_after_loop(&self, scc: Value) -> bool {
-        let Some(&(b, i)) = self.defs.get(&scc) else {
-            return false;
-        };
-        let block = &self.p.blocks[b];
-        let (Some(writer), Some(last)) = (block.insts.get(i), block.insts.last()) else {
-            return false;
-        };
-        let exec = writer.write(Reg::S(EXEC));
-        let back = match block.exit {
-            Exit::Branch { taken, .. } => self.index[taken] <= self.index[b],
-            _ => false,
-        };
-        back && i + 2 == block.insts.len()
-            && exec.is_some()
-            && last.name() == "s_cbranch_execnz"
-            && last.read(Reg::S(EXEC)) == exec
-            && (!self.p.wave64 || last.read(Reg::S(EXEC + 1)) == writer.write(Reg::S(EXEC + 1)))
-    }
-
-    fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {
-        let b = &mut self.b;
-        Some(match f {
-            "and" => b.and(a, c),
-            "or" => b.or(a, c),
-            "xor" => b.xor(a, c),
-            "andn2" => {
-                let nc = b.not(c);
-                b.and(a, nc)
-            }
-            "orn2" => {
-                let nc = b.not(c);
-                b.or(a, nc)
-            }
-            "andn1" => {
-                let na = b.not(a);
-                b.and(na, c)
-            }
-            "orn1" => {
-                let na = b.not(a);
-                b.or(na, c)
-            }
-            "nand" => {
-                let r = b.and(a, c);
-                b.not(r)
-            }
-            "nor" => {
-                let r = b.or(a, c);
-                b.not(r)
-            }
-            "xnor" => {
-                let r = b.xor(a, c);
-                b.not(r)
-            }
-            _ => return None,
-        })
-    }
-
-    /// Records the masks `inst` defines; `exec` is EXEC there, if known.
-    fn step(&mut self, inst: &Inst, exec: Option<Bool>) {
-        let name = inst.name();
-        match &inst.fields {
-            Fields::Sop { src, .. } => {
-                let mut takes_mask = false;
-                for s in src {
-                    if let Operand::Scalar { code, .. } = *s
-                        && code != NULL
-                        && let Some(k) = self.key(|r| inst.read(r), code)
-                    {
-                        let phi = self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1);
-                        takes_mask |= self.masks.contains_key(&k) || phi && self.mask(k).1;
-                    }
-                }
-                let touches_exec =
-                    inst.write(Reg::S(EXEC)).is_some() || inst.read(Reg::S(EXEC)).is_some();
-                if (takes_mask || touches_exec)
-                    && let Some(r) = self.sop(inst).filter(|r| r.derived)
-                {
-                    for (k, m) in r.dst.into_iter().chain(r.exec) {
-                        self.masks.insert(k, m);
-                        // EXEC itself holds the lanes that run here.
-                        if r.exec.is_some_and(|e| e.0 == k)
-                            || exec.is_some_and(|e| self.b.implies(m, e))
-                        {
-                            self.active.insert(k.0);
-                        }
-                    }
-                    if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
-                        self.scc_lane.insert(scc, m);
-                        // Pixel kill mask fed into `s_wqm`: record quad-liveness predicate for SCC.
-                        if r.exec.is_none()
-                            && let Some((dst_key, dst_val)) = r.dst
-                            && dst_val == m
-                            && self.wqm_live_masks.contains(&dst_key.0)
-                        {
-                            let birth_rpo = self.born(dst_key.0);
-                            let quad_atom = self.b.atom(Atom::QuadLive(dst_key.0), birth_rpo);
-                            self.kill_quad_scc.insert(scc, quad_atom);
-                        }
-                    }
-                }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
-                let width = if self.p.wave64 { "64" } else { "32" };
-                if takes_mask
-                    && let (Some(rest), Some(scc)) =
-                        (name.strip_prefix("s_cmp_"), inst.write(Reg::Scc))
-                    && rest
-                        .strip_suffix(width)
-                        .is_some_and(|r| r == "eq_u" || r == "lg_u")
-                    && let [a, c] = &src[..]
-                    && let (Some((a, _)), Some((c, _))) =
-                        (self.operand(inst, a), self.operand(inst, c))
-                {
-                    let ne = self.b.xor(a, c);
-                    let m = if rest.starts_with("eq") {
-                        self.b.not(ne)
-                    } else {
-                        ne
-                    };
-                    self.scc_lane.insert(scc, m);
-                    if rest.starts_with("eq") {
-                        self.scc_every.insert(scc);
-                    }
-                }
-                // `s_bcnt1` of a mask every running lane sees alike (EXEC under a scalar
-                // condition, or EXEC itself): its SCC, "some lane is set", is each lane's own
-                // bit. A branch on it then reads no ballot.
-                if takes_mask
-                    && name.starts_with("s_bcnt1_i32_b")
-                    && let Some(scc) = inst.write(Reg::Scc)
-                    && let [a] = &src[..]
-                    && let Some((m, true)) = self.operand(inst, a)
-                {
-                    let e = exec.unwrap_or(Bool::TRUE);
-                    let own = self.b.given(m, e);
-                    if self.b.implies(m, e)
-                        && self
-                            .b
-                            .support(own)
-                            .iter()
-                            .all(|a| matches!(a, Atom::Uniform(_)))
-                    {
-                        self.scc_lane.insert(scc, own);
-                    }
-                }
-            }
-            Fields::Valu(v) => {
-                let exec = self.exec(inst);
-                let lane = |l: &mut Self, k: Key| {
-                    let born = l.born(k.0);
-                    let a = l.b.atom(Atom::Lane(k.0), born);
-                    let m = l.b.and(exec, a);
-                    l.masks.insert(k, m);
-                    l.active.insert(k.0);
-                };
-                // A select reads a mask nothing else may: a join of compare
-                // results is resolved here, as for EXEC. A carry-in is only
-                // recorded for `finish`: resolving its join would turn a
-                // refusal into a per-lane phi, wrong after a divergent branch.
-                if (name == "v_cndmask_b32" || name.contains("_co_ci_"))
-                    && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
-                    && code != NULL
-                    && let Some(k) = self.key(|r| inst.read(r), code)
-                {
-                    if name == "v_cndmask_b32" {
-                        self.mask(k);
-                    } else {
-                        self.seen.push(k);
-                    }
-                }
-                if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64")
-                    && let Some(k) = self.key(|r| inst.read(r), VCC)
-                {
-                    self.mask(k);
-                }
-                if name.starts_with("v_cmpx") {
-                    if let Some(k) = self.key(|r| inst.write(r), EXEC) {
-                        lane(self, k);
-                    }
-                } else {
-                    let compare = v.dst.filter(|_| name.starts_with("v_cmp"));
-                    for op in compare.iter().chain(&v.carry) {
-                        if let Operand::Scalar { code, .. } = *op
-                            && let Some(k) = self.key(|r| inst.write(r), code)
-                        {
-                            lane(self, k);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The per-lane condition under which a block's closing branch is taken.
-    /// How the console decides the branch `inst` on a lane mask, in terms of the lanes' own
-    /// `when` ([`Self::branch`]): taken when some lane's holds (`true`) or when every lane's
-    /// does (`false`). `execnz`/`vccnz` ask for some set bit, `execz`/`vccz` for none; SCC
-    /// of a mask operation is "some lane's bit is set", SCC of `s_cmp_eq` of two masks is
-    /// "every lane's is" ([`Self::scc_every`]), and `scc0` branches on the opposite. None
-    /// for a branch on a scalar condition.
-    fn wave_kind(&self, inst: &Inst) -> Option<bool> {
-        match inst.name() {
-            "s_cbranch_execnz" | "s_cbranch_vccnz" => Some(true),
-            "s_cbranch_execz" | "s_cbranch_vccz" => Some(false),
-            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
-                let scc = inst.read(Reg::Scc)?;
-                self.scc_lane.get(&scc)?;
-                // set: SCC is 1 when some lane's bit is set (every lane's, for a compare)
-                let every = self.scc_every.contains(&scc);
-                Some((n == "s_cbranch_scc1") != every)
-            }
-            _ => None,
-        }
-    }
-
-    fn branch(&mut self, inst: &Inst) -> Bool {
-        let exec = self.exec(inst);
-        match inst.name() {
-            "s_cbranch_execz" => self.b.not(exec),
-            "s_cbranch_execnz" => exec,
-            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc = match self.key(|r| inst.read(r), VCC) {
-                    Some(k) => self.mask(k).0,
-                    None => Bool::FALSE,
-                };
-                let any = self.b.and(vcc, exec);
-                if n.ends_with("nz") {
-                    any
-                } else {
-                    self.b.not(any)
-                }
-            }
-            n => {
-                let Some(scc) = inst.read(Reg::Scc) else {
-                    return Bool::FALSE;
-                };
-                let lane_cond = self
-                    .kill_quad_scc
-                    .get(&scc)
-                    .or_else(|| self.scc_lane.get(&scc))
-                    .copied();
-                let set = match lane_cond {
-                    Some(m) => m,
-                    None => {
-                        let born = self.born(scc);
-                        self.b.atom(Atom::Uniform(scc), born)
-                    }
-                };
-                if n == "s_cbranch_scc1" {
-                    set
-                } else {
-                    self.b.not(set)
-                }
-            }
-        }
-    }
-
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
-        let block_count = self.p.blocks.len();
+        let flow = self.flow;
+        // On a DAG the forward sweep already saw every predecessor in
+        // order, so the exact fixpoint is available without a second scan.
+        if self.b.overflowed() {
+            return Err(TOO_LARGE);
+        }
+        if !flow.has_back_edge {
+            return Ok(self.first.clone());
+        }
+        let block_count = flow.p.blocks.len();
         let mut cond = vec![Bool::FALSE; block_count];
         let mut dirty = vec![true; block_count];
-        if let Some(&entry) = self.order.first() {
+        if let Some(&entry) = flow.order.first() {
             cond[entry] = Bool::TRUE;
             dirty[entry] = false;
         }
         let mut back_edge_cache: Map<(Bool, usize), Bool> = Map::default();
-        let mut quant_scratch: Map<Bool, Bool> = Map::default();
+        let mut quant_scratch = ProjectWork::default();
+        let mut start = 1;
         for _ in 0..MAX_ROUNDS {
-            let mut changed = false;
-            for rpo_pos in 1..self.order.len() {
-                let blk = self.order[rpo_pos];
+            let mut retry = None;
+            for rpo_pos in start..flow.order.len() {
+                let blk = flow.order[rpo_pos];
                 if !dirty[blk] {
                     continue;
                 }
                 dirty[blk] = false;
                 let mut combined = Bool::FALSE;
-                for edge_idx in 0..self.incoming[blk].len() {
-                    let (pred_blk, taken) = self.incoming[blk][edge_idx];
+                for edge_idx in 0..flow.incoming[blk].len() {
+                    let (pred_blk, taken) = flow.incoming[blk][edge_idx];
                     let mut edge_pred = self.edge(cond[pred_blk], pred_blk, taken);
-                    if rpo_pos <= self.index[pred_blk] {
+                    if rpo_pos <= flow.index[pred_blk] {
                         edge_pred = if let Some(&hit) = back_edge_cache.get(&(edge_pred, rpo_pos)) {
                             hit
                         } else {
-                            quant_scratch.clear();
-                            let forgotten = self.b.forget(edge_pred, rpo_pos, &mut quant_scratch);
+                            let forgotten = self.b.project(
+                                edge_pred,
+                                Projection::Exists(&|birth| birth >= rpo_pos),
+                                &mut quant_scratch,
+                            );
                             back_edge_cache.insert((edge_pred, rpo_pos), forgotten);
                             forgotten
                         };
@@ -2039,40 +2281,28 @@ impl<'a> Lanes<'a> {
                 }
                 if combined != cond[blk] {
                     cond[blk] = combined;
-                    changed = true;
-                    for succ in self.p.blocks[blk].exit.successors() {
+                    // Only a successor already visited can need another sweep.
+                    // Even an empty retry counts against the convergence limit.
+                    let first = retry.get_or_insert(flow.order.len());
+                    for succ in flow.p.blocks[blk].exit.successors() {
                         dirty[succ] = true;
+                        let rank = flow.index[succ];
+                        if rank != 0 && rank <= rpo_pos {
+                            *first = (*first).min(rank);
+                        }
                     }
                 }
             }
-            if self.b.overflow {
-                return Err(TOO_LARGE);
-            }
-            if !changed {
-                return Ok(cond);
+            match (self.b.overflowed(), retry) {
+                (true, _) => return Err(TOO_LARGE),
+                (false, None) => return Ok(cond),
+                (false, Some(first)) => start = first,
             }
         }
         Err(ShaderError::Isa {
             offset: 0,
             reason: "lane conditions do not settle",
         })
-    }
-}
-
-const TOO_LARGE: ShaderError = ShaderError::Isa {
-    offset: 0,
-    reason: "lane conditions too large",
-};
-
-/// `ir::build` splits irreducible loops; checked again because everything
-/// here assumes a reducible graph.
-fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), ShaderError> {
-    match crate::ir::irreducible_edge(&p.blocks, order, index) {
-        Some((from, _)) => Err(ShaderError::Unsupported {
-            offset: p.blocks[from].offset,
-            what: "irreducible control flow",
-        }),
-        None => Ok(()),
     }
 }
 
@@ -2233,6 +2463,420 @@ mod tests {
             "load factor exceeded 50%: {live_entries} / {}",
             tbl.unique_tbl.capacity(),
         );
+    }
+
+    // Tiny GFX10 programs exercise the decoder, SSA renaming and lane pass
+    // together. Use inline zero (128) and minus one (193) as mask literals.
+    const END: u32 = 0xbf81_0000;
+    const MOVE: u32 = 0x7e00_0280; // v_mov_b32 v0, 0
+    const COMPARE: u32 = 0x7c00_0080 | (0xc2 << 17); // v_cmp_eq_u32 vcc, 0, v0
+
+    fn shader(wave64: bool, words: &[u32]) -> Program {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&bytes, wave64, 4).expect("test shader")
+    }
+
+    fn unary(op: u32, dst: u8, src: u8) -> u32 {
+        0xbe80_0000 | u32::from(dst) << 16 | op << 8 | u32::from(src)
+    }
+
+    fn binary(op: u32, dst: u8, a: u8, b: u8) -> u32 {
+        0x8000_0000 | op << 23 | u32::from(dst) << 16 | u32::from(b) << 8 | u32::from(a)
+    }
+
+    #[test]
+    fn widening_an_exec_skip_keeps_the_fallthrough_guard() {
+        for wave64 in [false, true] {
+            let save = unary(if wave64 { 0x24 } else { 0x3c }, 0, VCC);
+            let p = shader(wave64, &[COMPARE, save, 0xbf88_0001, MOVE, END]);
+            let local = structure(&p).unwrap();
+            let wide = structure_wide(&p, &HashSet::from([0])).unwrap();
+            let LaneExit::Branch { not_taken, .. } = local.exits[0] else {
+                panic!()
+            };
+            let write = &p.blocks[0].insts[1];
+            let old = write.write(Reg::S(0)).unwrap();
+            let new = write.write(Reg::S(EXEC)).unwrap();
+            let exec = wide.masks[&new];
+            assert_eq!(wide.masks[&old], Bool::TRUE);
+            assert_eq!(local.wave_any[0], Some(false));
+            assert_eq!(local.reach[not_taken], local.masks[&new]);
+            assert_eq!(local.guards[not_taken][0], None);
+            assert_eq!(wide.reach[not_taken], Bool::TRUE);
+            assert_eq!(wide.guards[not_taken][0], Some(exec));
+            if wave64 {
+                let high = write.write(Reg::S(EXEC + 1)).unwrap();
+                assert_eq!(wide.mask_bits(new, Some(high)), Some(exec));
+                assert_eq!(wide.mask_bits(new, Some(old)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn split_exec_preserves_the_high_word_but_cannot_export_the_low_word() {
+        let p = shader(true, &[MOVE, unary(3, EXEC + 1, 128), MOVE, END]);
+        let st = structure(&p).unwrap();
+        let consumer = &p.blocks[0].insts[2];
+        let lo = consumer.read(Reg::S(EXEC)).unwrap();
+        let hi = consumer.read(Reg::S(EXEC + 1)).unwrap();
+        assert_eq!(st.guards[0][0], None);
+        assert_eq!(
+            st.bools.support(st.guards[0][2].unwrap()),
+            [Atom::Opaque(lo, hi)]
+        );
+        assert_eq!(st.mask_bits(lo, None), None);
+        assert_eq!(st.mask_bits(lo, Some(hi)), None);
+        assert!(!st.active.contains(&lo));
+    }
+
+    #[test]
+    fn a_loop_carried_zero_invalidates_an_initially_true_exec_phi() {
+        let p = shader(
+            false,
+            &[
+                unary(3, EXEC, 193),
+                MOVE,
+                unary(3, EXEC, 128),
+                0xbf85_fffd, // s_cbranch_scc1 back to MOVE
+                END,
+            ],
+        );
+        let st = structure(&p).unwrap();
+        let header = &p.blocks[1];
+        let phi = header
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::S(EXEC))
+            .unwrap();
+        assert_eq!(header.preds, [0, 1]);
+        assert_eq!(st.phi_masks[&phi.value], [Bool::TRUE, Bool::FALSE]);
+        assert_eq!(
+            st.bools.support(st.guards[1][0].unwrap()),
+            [Atom::Phi(phi.value)]
+        );
+        assert!(st.active.contains(&phi.value));
+    }
+
+    #[test]
+    fn kill_scc_keeps_lane_data_distinct_from_quad_liveness() {
+        let p = shader(
+            false,
+            &[
+                COMPARE,
+                binary(0x0e, 0, VCC, EXEC),
+                0xbf84_0001,
+                unary(9, EXEC, 0),
+                END,
+            ],
+        );
+        let write = &p.blocks[0].insts[1];
+        let live = write.write(Reg::S(0)).unwrap();
+        let scc = write.write(Reg::Scc).unwrap();
+        let lane = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        let check = |st: Structured, expected| {
+            let LaneExit::Branch { when, .. } = st.exits[0] else {
+                panic!()
+            };
+            assert_eq!(
+                st.bools.node(when),
+                Some((expected, Bool::TRUE, Bool::FALSE))
+            );
+            assert_eq!(st.bools.support(st.scc_some[&scc]), [Atom::Lane(lane)]);
+            assert_eq!(st.wave_any[0], Some(false));
+        };
+        without_live_quads(|| check(structure(&p).unwrap(), Atom::Lane(lane)));
+        check(structure(&p).unwrap(), Atom::QuadLive(live));
+    }
+
+    #[test]
+    fn mask_comparison_complements_both_the_bit_and_the_wave_reduction() {
+        for (test, equal) in [(0xbf06_8000, true), (0xbf07_8000, false)] {
+            for (branch, positive) in [(0xbf85_0001, true), (0xbf84_0001, false)] {
+                let p = shader(false, &[COMPARE, test | u32::from(VCC), branch, MOVE, END]);
+                let st = structure(&p).unwrap();
+                let scc = p.blocks[0].insts[1].write(Reg::Scc).unwrap();
+                let LaneExit::Branch { when, .. } = st.exits[0] else {
+                    panic!()
+                };
+                let (_, lo, hi) = st.bools.node(when).unwrap();
+                assert_eq!(lo == Bool::TRUE, positive == equal);
+                assert_ne!(lo, hi);
+                assert_eq!(st.wave_any[0], Some(positive != equal));
+                assert_eq!(st.scc_some.contains_key(&scc), !equal);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stripped_skip_detects_revival_and_escape_of_inactive_lanes() {
+        let p = shader(
+            false,
+            &[
+                COMPARE,
+                unary(0x3c, 0, VCC),
+                0xbf88_0002,
+                unary(3, EXEC, 193),
+                MOVE,
+                MOVE,
+                END,
+            ],
+        );
+        let stripped = crate::ir::with_gone(true, || crate::ir::without_skips(&p, false))
+            .expect("stripped execz");
+        let st = structure(&stripped).unwrap();
+        assert!(st.left.contains_key(&0));
+        assert!(st.revived.contains(&(1, 1)));
+        assert!(st.leaks.contains(&0));
+    }
+
+    #[test]
+    fn adjacent_scalar_reads_are_not_a_wave64_mask_phi() {
+        // The two arms define s3. Each AND reads that phi and a different
+        // definition of s2 as separate words, never as the pair s[2:3].
+        let p = shader(
+            true,
+            &[
+                0xbf85_0002,
+                unary(3, 3, 4),
+                0xbf82_0001,
+                unary(3, 3, 5),
+                unary(3, 2, 129),
+                binary(0x0e, 6, 3, 2),
+                unary(3, 2, 130),
+                binary(0x0e, 7, 2, 3),
+                END,
+            ],
+        );
+        let block = p.blocks.last().unwrap();
+        let phi = block.phis.iter().find(|p| p.reg == Reg::S(3)).unwrap();
+        let first = &block.insts[1];
+        let second = &block.insts[3];
+        assert_eq!(first.read(Reg::S(3)), Some(phi.value));
+        assert_eq!(second.read(Reg::S(3)), Some(phi.value));
+        assert_ne!(first.read(Reg::S(2)), second.read(Reg::S(2)));
+        let st = structure(&p).expect("two independent 32-bit sources");
+        assert!(!st.phi_masks.contains_key(&phi.value));
+    }
+
+    #[test]
+    fn distinct_wave64_guards_cannot_share_a_low_phi_after_a_high_write() {
+        let p = shader(
+            true,
+            &[
+                unary(4, EXEC, 128), // start with no active lanes
+                MOVE,
+                unary(3, EXEC + 1, 193),
+                MOVE,                // enable the upper half
+                unary(4, EXEC, 193), // next iteration starts with all lanes active
+                0xbf85_fffb,
+                END,
+            ],
+        );
+        let body = &p.blocks[1];
+        assert_eq!(
+            body.insts[0].read(Reg::S(EXEC)),
+            body.insts[2].read(Reg::S(EXEC))
+        );
+        assert_ne!(
+            body.insts[0].read(Reg::S(EXEC + 1)),
+            body.insts[2].read(Reg::S(EXEC + 1))
+        );
+        match structure(&p) {
+            Ok(st) => assert_ne!(st.guards[1][0], st.guards[1][2]),
+            Err(ShaderError::Unsupported { offset, what }) => {
+                assert_eq!(offset, body.offset);
+                assert_eq!(what, "ambiguous Wave64 mask phi");
+            }
+            Err(other) => panic!("unexpected failure: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn execnz_fallthrough_does_not_clear_arithmetic_carry() {
+        // -1 + 1 writes zero to EXEC and one to SCC. The following select
+        // consumes the carry even though the latch did not take its back edge.
+        let select = binary(0x0a, EXEC, 193, 128);
+        for (writer, is_carry) in [
+            (binary(0, EXEC, 193, 129), true),
+            (unary(0x3c, 0, 128), false),
+        ] {
+            let p = shader(
+                false,
+                &[0xbf80_0000, writer, 0xbf89_fffe, select, MOVE, END],
+            );
+            let st = structure(&p).unwrap();
+            let scc = p.blocks[1].insts[0].write(Reg::Scc).unwrap();
+            let exec = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+            if is_carry {
+                assert_ne!(st.masks[&exec], Bool::FALSE);
+                assert_eq!(
+                    st.bools.node(st.masks[&exec]),
+                    Some((Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
+                );
+            } else {
+                assert_eq!(st.masks[&exec], Bool::FALSE);
+            }
+        }
+    }
+
+    #[test]
+    fn count_of_empty_exec_never_forces_scc1() {
+        let compare_self = 0x7c00_0100 | (0xc1 << 17); // v_cmp_lt_u32 vcc, v0, v0
+        let p = shader(
+            false,
+            &[
+                compare_self,
+                unary(0x3c, 0, VCC),
+                unary(0x0f, 2, EXEC),
+                0xbf85_0001,
+                MOVE,
+                END,
+            ],
+        );
+        let scc = p.blocks[0].insts[2].write(Reg::Scc).unwrap();
+        let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        let states =
+            [HashSet::new(), HashSet::from([0])].map(|wide| structure_wide(&p, &wide).unwrap());
+        let outcomes = states.each_ref().map(|st| match st.exits[0] {
+            LaneExit::Branch { when, .. } => when,
+            _ => panic!("expected SCC branch"),
+        });
+        assert_eq!(outcomes, [states[0].masks[&cmp], states[1].masks[&cmp]]);
+        for st in states {
+            let LaneExit::Branch { when, .. } = st.exits[0] else {
+                panic!()
+            };
+            // The compare is opaque to this pass. Setting its result to
+            // false on every lane must make the wave decision false.
+            assert_eq!(
+                st.bools.node(when),
+                Some((Atom::Lane(cmp), Bool::FALSE, Bool::TRUE))
+            );
+            assert_eq!(st.scc_some[&scc], when);
+            assert_eq!(st.wave_any[0], Some(true));
+        }
+    }
+
+    fn evaluate_lane(table: &Bools, mut root: Bool, assignment: u32) -> bool {
+        while let Some((atom, lo, hi)) = table.node(root) {
+            let Atom::Lane(Value(i)) = atom else {
+                panic!("expected lane literal")
+            };
+            root = if assignment & (1 << i) == 0 { lo } else { hi };
+        }
+        root == Bool::TRUE
+    }
+
+    #[test]
+    fn signed_meets_and_projections_match_exhaustive_truth_tables() {
+        let mut table = Bools::new();
+        let [x, y, z] = [0, 1, 2].map(|i| table.atom(Atom::Lane(Value(i)), i as usize));
+        let mut seen = Meets::default();
+        // Enumerate all 256 Boolean functions of three independent lanes.
+        for truth in 0u32..256 {
+            let mut layer = std::array::from_fn::<_, 8, _>(|i| {
+                if truth & (1 << i) != 0 {
+                    Bool::TRUE
+                } else {
+                    Bool::FALSE
+                }
+            });
+            for (bit, var) in [z, y, x].into_iter().enumerate() {
+                let distance = 4 >> bit;
+                for i in 0..distance {
+                    layer[i] = table.ite(var, layer[i + distance], layer[i]);
+                }
+            }
+            let f = layer[0];
+            let substituted = table.compose(f, y, z);
+            let projected = table.forget_where(f, &|birth| birth == 1);
+            let forced = table.given(f, x);
+            let value = |a: u32| truth & (1 << a) != 0;
+            for a in 0..8 {
+                let expected = value(a);
+                let signed = [
+                    (x, a & 1 != 0),
+                    (y, a & 2 != 0),
+                    (z, a & 4 != 0),
+                    (f, true),
+                    (f, true),
+                ];
+                assert_eq!(table.meet_seen(&signed, &mut seen), expected);
+                assert_eq!(
+                    evaluate_lane(&table, substituted, a),
+                    value((a & !2) | ((a & 4) >> 1))
+                );
+                assert_eq!(
+                    evaluate_lane(&table, projected, a),
+                    expected || value(a ^ 2)
+                );
+                assert_eq!(evaluate_lane(&table, forced, a), value(a | 1));
+            }
+            assert!(!table.meet_seen(&[(f, true), (f, false)], &mut seen));
+        }
+    }
+
+    #[test]
+    fn an_unfinished_meet_cannot_certify_a_contradiction() {
+        let mut table = Bools::new();
+        let a = table.atom(Atom::Lane(Value(0)), 0);
+        let b = table.atom(Atom::Lane(Value(1)), 1);
+        let different = table.xor(a, b);
+        let conditions = [(a, true), (b, true), (different, true)];
+        let mut seen = Meets::default();
+        assert!(table.meet_within(&conditions, 1, &mut seen));
+        assert!(seen.unsat.is_empty());
+        assert!(!table.meet_seen(&conditions, &mut seen));
+        assert!(!seen.unsat.is_empty());
+        assert!(table.meet_within(&conditions, 0, &mut seen));
+        assert!(!table.meet_within(&[(Bool::TRUE, false)], 0, &mut seen));
+    }
+
+    #[test]
+    fn deep_decision_chains_use_bounded_native_stack() {
+        let mut table = Bools::new();
+        let mut all = Bool::TRUE;
+        for i in 0..8192 {
+            table.atom(Atom::Lane(Value(i)), i as usize);
+        }
+        for i in (0..8192).rev() {
+            all = table.mk(i, Bool::FALSE, all);
+        }
+        let inverse = table.not(all);
+        assert_eq!(table.not(inverse), all);
+        assert!(table.meet(&[(all, true)]));
+        assert!(!table.meet(&[(all, true), (inverse, true)]));
+        assert_eq!(table.forget_where(all, &|_| true), Bool::TRUE);
+        assert!(!table.overflowed());
+    }
+
+    #[test]
+    fn scalar_gate_polarities_agree_with_bitwise_operations() {
+        let mut table = Bools::new();
+        let x = table.atom(Atom::Lane(Value(0)), 0);
+        let y = table.atom(Atom::Lane(Value(1)), 0);
+        for (gate, truth) in [
+            ("and", 0b1000),
+            ("andn1", 0b0100),
+            ("andn2", 0b0010),
+            ("or", 0b1110),
+            ("orn1", 0b1101),
+            ("orn2", 0b1011),
+            ("xor", 0b0110),
+            ("nand", 0b0111),
+            ("nor", 0b0001),
+            ("xnor", 0b1001),
+        ] {
+            let result = Gate::apply(&mut table, gate, x, y).unwrap();
+            for a in 0..4 {
+                assert_eq!(
+                    evaluate_lane(&table, result, a),
+                    truth & (1 << a) != 0,
+                    "{gate} {a}"
+                );
+            }
+        }
+        assert_eq!(Gate::apply(&mut table, "add", x, y), None);
     }
 
     #[test]

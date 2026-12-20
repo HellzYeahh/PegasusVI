@@ -1,367 +1,417 @@
-//! In-process display language. Protocol text and saved option values are kept in English.
+//! Runtime UI localization and display-width utilities for PegasusVI.
+//!
+//! Persisted configuration tokens and diagnostic protocol identifiers stay in English;
+//! only user-facing overlay menus, HUD labels, and advisor messages are localized.
 
-use std::borrow::Cow;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Environment variable overriding the active UI language (`auto`/`system` or BCP-47 tag).
 pub const LANGUAGE: &str = "PEGASUS_LANGUAGE";
 
-struct Catalog {
-    tag: &'static str,
-    name: &'static str,
-    aliases: &'static [&'static str],
-    messages: &'static [(&'static str, &'static str)],
+struct LocaleTable {
+    code: &'static str,
+    label: &'static str,
+    fallbacks: &'static [&'static str],
+    entries: &'static [(&'static str, &'static str)],
 }
 
-impl Catalog {
-    fn message(&self, key: &str) -> Option<&'static str> {
-        let index = self
-            .messages
-            .binary_search_by_key(&key, |&(key, _)| key)
+impl LocaleTable {
+    fn get(&self, key: &str) -> Option<&'static str> {
+        let pos = self
+            .entries
+            .binary_search_by_key(&key, |entry| entry.0)
             .ok()?;
-        Some(self.messages[index].1)
+        Some(self.entries[pos].1)
+    }
+
+    fn matches_tag(&self, candidate: &str) -> bool {
+        self.code.eq_ignore_ascii_case(candidate)
+            || self
+                .fallbacks
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(candidate))
     }
 }
 
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
-const UNSET: usize = usize::MAX;
-static SELECTED: AtomicUsize = AtomicUsize::new(UNSET);
+static ACTIVE_LOCALE: AtomicUsize = AtomicUsize::new(DEFAULT_LOCALE_IDX);
 
-fn find_index(tag: &str) -> Option<usize> {
-    let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
-    let tag = if tag.contains('_') {
-        Cow::Owned(tag.replace('_', "-"))
-    } else {
-        Cow::Borrowed(tag)
-    };
-    let mut candidate = tag.as_ref();
+fn normalize_tag(raw: &str) -> String {
+    let base = raw.trim().split(['.', '@']).next().unwrap_or_default();
+    let mut normalized = String::with_capacity(base.len());
+    for ch in base.chars() {
+        normalized.push(if ch == '_' { '-' } else { ch });
+    }
+    normalized
+}
+
+fn match_locale_index(raw: &str) -> Option<usize> {
+    let cleaned = normalize_tag(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut probe = cleaned.as_str();
     loop {
-        if let Some(found_idx) = CATALOGS.iter().position(|locale| {
-            locale.tag.eq_ignore_ascii_case(candidate)
-                || locale
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(candidate))
-        }) {
-            return Some(found_idx);
+        if let Some(pos) = LOCALE_TABLES.iter().position(|tbl| tbl.matches_tag(probe)) {
+            return Some(pos);
         }
-        (candidate, _) = candidate.rsplit_once('-')?;
+        match probe.rsplit_once('-') {
+            Some((parent, _)) if !parent.is_empty() => probe = parent,
+            _ => return None,
+        }
     }
 }
 
-pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
-    CATALOGS.iter().map(|locale| (locale.tag, locale.name))
+fn is_auto_token(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("auto") || tag.eq_ignore_ascii_case("system")
 }
 
-pub fn language_tag(tag: &str) -> Option<&'static str> {
-    find_index(tag).map(|idx| CATALOGS[idx].tag)
+fn clean_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-pub fn language_name(tag: &str) -> Option<&'static str> {
-    find_index(tag).map(|idx| CATALOGS[idx].name)
-}
-
-fn select_index<T: AsRef<str>>(
-    explicit: Option<&str>,
-    env: Option<&str>,
-    system: impl IntoIterator<Item = T>,
+fn pick_locale_index<S: AsRef<str>>(
+    cli_override: Option<&str>,
+    env_override: Option<&str>,
+    os_prefs: impl IntoIterator<Item = S>,
 ) -> usize {
-    fn non_empty(s: Option<&str>) -> Option<&str> {
-        s.map(str::trim).filter(|tag| !tag.is_empty())
-    }
-    let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
-        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => {
-            find_index(tag)
-        }
-        _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
-    };
-    idx.unwrap_or(ENGLISH)
-}
-
-pub fn initialize(explicit: Option<&str>) {
-    let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-    let env = specified
-        .is_none()
-        .then(|| crate::env::var(LANGUAGE).ok())
-        .flatten();
-    let system = std::iter::once_with(system_languages).flatten();
-    let idx = select_index(specified, env.as_deref(), system);
-    SELECTED.store(idx, Ordering::Release);
-}
-
-/// Switches the active language at runtime (for example from the F1 settings menu).
-/// Passing `None`, `"auto"`, or `"system"` falls back to the OS language.
-pub fn set_language(tag: Option<&str>) {
-    let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
-            find_index(t).unwrap_or(ENGLISH)
-        }
-        _ => system_languages()
+    let chosen = match clean_opt(cli_override).or_else(|| clean_opt(env_override)) {
+        Some(requested) if !is_auto_token(requested) => match_locale_index(requested),
+        _ => os_prefs
             .into_iter()
-            .find_map(|t| find_index(&t))
-            .unwrap_or(ENGLISH),
+            .find_map(|pref| match_locale_index(pref.as_ref())),
     };
-    SELECTED.store(idx, Ordering::Release);
+    chosen.unwrap_or(DEFAULT_LOCALE_IDX)
 }
 
-#[cfg(windows)]
-fn system_languages() -> Vec<String> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetUserPreferredUILanguages(
-            flags: u32,
-            count: *mut u32,
-            names: *mut u16,
-            size: *mut u32,
-        ) -> i32;
-    }
-
-    const MUI_LANGUAGE_NAME: u32 = 8;
-    let (mut count, mut size) = (0, 0);
-    // SAFETY: a null buffer queries the required count of UTF-16 units.
-    if unsafe {
-        GetUserPreferredUILanguages(
-            MUI_LANGUAGE_NAME,
-            &mut count,
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    } == 0
-    {
-        return Vec::new();
-    }
-    let mut names = vec![0; size as usize];
-    // SAFETY: the UTF-16 output buffer contains size units.
-    if unsafe {
-        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size)
-    } == 0
-    {
-        return Vec::new();
-    }
-    names
-        .split(|&unit| unit == 0)
-        .take_while(|tag| !tag.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
+fn active_table() -> &'static LocaleTable {
+    let slot = ACTIVE_LOCALE.load(Ordering::Acquire);
+    LOCALE_TABLES
+        .get(slot)
+        .unwrap_or(&LOCALE_TABLES[DEFAULT_LOCALE_IDX])
 }
 
-#[cfg(not(windows))]
-fn system_languages() -> Vec<String> {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|tag| !tag.is_empty()))
-        .into_iter()
-        .collect()
+/// Iterates over all bundled `(tag, native_display_name)` pairs.
+pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LOCALE_TABLES.iter().map(|tbl| (tbl.code, tbl.label))
 }
 
-fn current_catalog() -> &'static Catalog {
-    let idx = SELECTED.load(Ordering::Acquire);
-    if idx < CATALOGS.len() {
-        &CATALOGS[idx]
+/// Resolves a user/OS language tag to its canonical bundled catalog tag.
+pub fn language_tag(tag: &str) -> Option<&'static str> {
+    match_locale_index(tag).map(|idx| LOCALE_TABLES[idx].code)
+}
+
+/// Resolves a user/OS language tag to its native human-readable name.
+pub fn language_name(tag: &str) -> Option<&'static str> {
+    match_locale_index(tag).map(|idx| LOCALE_TABLES[idx].label)
+}
+
+/// Initializes the process-wide locale using `explicit` -> `PEGASUS_LANGUAGE` -> OS UI languages.
+pub fn initialize(explicit: Option<&str>) {
+    let cli_val = clean_opt(explicit);
+    let env_val = if cli_val.is_none() {
+        crate::env::var(LANGUAGE).ok()
     } else {
-        &CATALOGS[ENGLISH]
-    }
+        None
+    };
+    let os_iter = std::iter::once_with(detect_os_languages).flatten();
+    let selected = pick_locale_index(cli_val, env_val.as_deref(), os_iter);
+    ACTIVE_LOCALE.store(selected, Ordering::Release);
 }
 
+/// Updates the active UI language immediately (e.g. from the in-game settings overlay).
+/// Passing `None`, `"auto"`, or `"system"` restores OS-language detection.
+pub fn set_language(tag: Option<&str>) {
+    let selected = match clean_opt(tag) {
+        Some(code) if !is_auto_token(code) => {
+            match_locale_index(code).unwrap_or(DEFAULT_LOCALE_IDX)
+        }
+        _ => detect_os_languages()
+            .into_iter()
+            .find_map(|pref| match_locale_index(&pref))
+            .unwrap_or(DEFAULT_LOCALE_IDX),
+    };
+    ACTIVE_LOCALE.store(selected, Ordering::Release);
+}
+
+/// Returns the canonical BCP-47 tag of the currently active catalog.
 pub fn language() -> &'static str {
-    current_catalog().tag
+    active_table().code
 }
 
+/// Looks up `key` in the active catalog, falling back to English when absent.
 pub fn lookup(key: &str) -> Option<&'static str> {
-    lookup_in(current_catalog(), key)
+    let tbl = active_table();
+    tbl.get(key)
+        .or_else(|| LOCALE_TABLES[DEFAULT_LOCALE_IDX].get(key))
 }
 
-/// Every message key: the English catalog's, which every other falls back to.
+/// Iterates over every canonical message key defined in the English source catalog.
 pub fn keys() -> impl Iterator<Item = &'static str> {
-    CATALOGS[ENGLISH].messages.iter().map(|&(key, _)| key)
+    LOCALE_TABLES[DEFAULT_LOCALE_IDX]
+        .entries
+        .iter()
+        .map(|entry| entry.0)
 }
 
+/// Returns the localized message for `key`, or `key` itself when undefined.
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
 
-fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
-    selected
-        .message(key)
-        .or_else(|| CATALOGS[ENGLISH].message(key))
-}
-
-fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
-    use std::fmt::Write;
-
-    let mut out = String::with_capacity(message.len());
-    while let Some((before, rest)) = message.split_once('{') {
-        out.push_str(before);
-        if let Some((index, after)) = rest.split_once('}')
-            && let Ok(index) = index.parse::<usize>()
-            && let Some(value) = args.get(index)
-        {
-            write!(out, "{value}").unwrap();
-            message = after;
+fn interpolate(pattern: &str, params: &[&dyn Display]) -> String {
+    let mut rendered = String::with_capacity(pattern.len() + params.len() * 8);
+    let mut remaining = pattern;
+    while let Some(open_pos) = remaining.find('{') {
+        rendered.push_str(&remaining[..open_pos]);
+        let after_open = &remaining[open_pos + 1..];
+        let replaced = after_open.find('}').and_then(|close_rel| {
+            let token = &after_open[..close_rel];
+            let arg_idx = token.parse::<usize>().ok()?;
+            let arg = params.get(arg_idx)?;
+            let _ = write!(rendered, "{arg}");
+            Some(&after_open[close_rel + 1..])
+        });
+        if let Some(next_tail) = replaced {
+            remaining = next_tail;
         } else {
-            out.push('{');
-            message = rest;
+            rendered.push('{');
+            remaining = after_open;
         }
     }
-    out.push_str(message);
-    out
+    rendered.push_str(remaining);
+    rendered
 }
 
+/// Formats a localized template by substituting positional `{0}`, `{1}`, ... arguments.
 pub fn format(key: &str, args: &[&dyn Display]) -> String {
-    format_template(text(key), args)
+    interpolate(text(key), args)
 }
 
-/// Terminal / overlay column width of a single Unicode scalar value:
-/// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
+const WIDE_SCALAR_SPANS: &[(u32, u32)] = &[
+    (0x1100, 0x115F),
+    (0x2E80, 0x303E),
+    (0x3040, 0xA4CF),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE10, 0xFE6F),
+    (0xFF00, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x20000, 0x2FFFD),
+];
+
+/// Returns the display column width of `c`: `2` for CJK / full-width codepoints, `1` otherwise.
 pub fn char_width(c: char) -> usize {
-    let cp = c as u32;
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2E80..=0x303E
-            | 0x3040..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x20000..=0x2FFFD
-    ) {
-        2
-    } else {
-        1
-    }
+    let scalar = c as u32;
+    let is_wide = WIDE_SCALAR_SPANS
+        .iter()
+        .any(|&(lo, hi)| scalar >= lo && scalar <= hi);
+    if is_wide { 2 } else { 1 }
 }
 
-/// Total overlay column width of `text`.
+/// Computes the summed display column width of `text`.
 pub fn display_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
+    text.chars().fold(0usize, |acc, ch| acc + char_width(ch))
+}
+
+#[cfg(windows)]
+fn detect_os_languages() -> Vec<String> {
+    const MUI_FLAG_LANGUAGE_NAME: u32 = 0x8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserPreferredUILanguages(
+            dw_flags: u32,
+            pul_num_languages: *mut u32,
+            pwsz_languages_buffer: *mut u16,
+            pcch_languages_buffer: *mut u32,
+        ) -> i32;
+    }
+
+    let mut num_langs = 0u32;
+    let mut buf_units = 0u32;
+    // SAFETY: null output buffer requests the required UTF-16 unit count.
+    let probe_ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_FLAG_LANGUAGE_NAME,
+            &mut num_langs,
+            std::ptr::null_mut(),
+            &mut buf_units,
+        )
+    };
+    if probe_ok == 0 || buf_units == 0 {
+        return Vec::new();
+    }
+
+    let mut wide_buf = vec![0u16; buf_units as usize];
+    // SAFETY: `wide_buf` holds `buf_units` UTF-16 code units as queried above.
+    let read_ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_FLAG_LANGUAGE_NAME,
+            &mut num_langs,
+            wide_buf.as_mut_ptr(),
+            &mut buf_units,
+        )
+    };
+    if read_ok == 0 {
+        return Vec::new();
+    }
+
+    let mut langs = Vec::with_capacity(num_langs as usize);
+    for slice in wide_buf.split(|&u| u == 0) {
+        if slice.is_empty() {
+            break;
+        }
+        langs.push(String::from_utf16_lossy(slice));
+    }
+    langs
+}
+
+#[cfg(not(windows))]
+fn detect_os_languages() -> Vec<String> {
+    for env_key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if !val.trim().is_empty() {
+                return vec![val];
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
-mod tests {
+mod i18n_tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    #[test]
-    fn tags_normalise_separators_encodings_aliases_and_subtags() {
-        assert_eq!(language_tag("en"), Some("en"));
-        assert_eq!(language_tag("en-GB"), Some("en"));
-        assert_eq!(language_tag("en_US.UTF-8"), Some("en"));
-        assert_eq!(language_tag("de-AT"), Some("de"));
-        assert_eq!(language_tag("fr-CA"), Some("fr"));
-        assert_eq!(language_tag("pl-PL"), Some("pl"));
-        assert_eq!(language_tag("tr-TR"), Some("tr"));
-        assert_eq!(language_tag("ZH_cn.UTF-8@Hans"), Some("zh-CN"));
-        assert_eq!(language_tag("zh-Hant-TW"), Some("zh-TW"));
-        assert_eq!(language_tag("zh-HK"), Some("zh-TW"));
-        assert_eq!(language_tag("  zh-CN  "), Some("zh-CN"));
-        assert_eq!(language_tag(""), None);
-        assert_eq!(language_tag("xx-YY"), None);
+    fn extract_placeholders(template: &str) -> BTreeSet<&str> {
+        let mut found = BTreeSet::new();
+        let mut slice = template;
+        while let Some(open) = slice.find('{') {
+            let tail = &slice[open + 1..];
+            let Some(close) = tail.find('}') else {
+                break;
+            };
+            found.insert(&tail[..close]);
+            slice = &tail[close + 1..];
+        }
+        found
     }
 
     #[test]
-    fn explicit_overrides_environment_and_system_while_auto_uses_system() {
-        let tag = |idx: usize| CATALOGS[idx].tag;
+    fn bcp47_normalization_handles_regions_scripts_and_posix_suffixes() {
+        let cases = [
+            ("en", Some("en")),
+            ("en-GB", Some("en")),
+            ("en_US.UTF-8", Some("en")),
+            ("de-CH", Some("de")),
+            ("fr-BE", Some("fr")),
+            ("pl_PL.UTF-8", Some("pl")),
+            ("tr-TR", Some("tr")),
+            ("ZH_cn.UTF-8@Hans", Some("zh-CN")),
+            ("zh-Hant-TW", Some("zh-TW")),
+            ("zh-MO", Some("zh-TW")),
+            ("  zh-CN  ", Some("zh-CN")),
+            ("", None),
+            ("zz-ZZ", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(language_tag(input), expected, "tag input={input:?}");
+        }
+    }
 
+    #[test]
+    fn precedence_prefers_cli_then_env_and_auto_defers_to_os() {
+        let code_at = |idx: usize| LOCALE_TABLES[idx].code;
         assert_eq!(
-            tag(select_index(Some("en"), Some("zh-CN"), ["zh-CN"])),
-            "en"
+            code_at(pick_locale_index(Some("de"), Some("fr"), ["zh-CN"])),
+            "de"
         );
         assert_eq!(
-            tag(select_index(Some("   "), Some("zh-CN"), ["en"])),
-            "zh-CN"
+            code_at(pick_locale_index(Some("  "), Some("pl"), ["en"])),
+            "pl"
         );
         assert_eq!(
-            tag(select_index(
+            code_at(pick_locale_index(
                 Some("auto"),
                 Some("en"),
-                ["xx_YY.UTF-8", "zh_CN.UTF-8"]
+                ["zz_ZZ.UTF-8", "zh_TW.UTF-8"]
             )),
-            "zh-CN"
+            "zh-TW"
         );
-        assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "de");
-        // An unknown explicit tag falls back to English rather than picking a different language.
         assert_eq!(
-            tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])),
+            code_at(pick_locale_index(None, Some("SYSTEM"), ["fr-FR"])),
+            "fr"
+        );
+        assert_eq!(
+            code_at(pick_locale_index(Some("unknown"), Some("de"), ["tr-TR"])),
             "en"
         );
     }
 
     #[test]
-    fn templates_replace_numbered_arguments_and_keep_other_braces_literal() {
+    fn positional_interpolation_preserves_unmatched_braces() {
         assert_eq!(
-            format_template("{1} of {0} ({0} again)", &[&"two", &1]),
-            "1 of two (two again)"
+            interpolate("{1} / {0} (repeat {0})", &[&"alpha", &42]),
+            "42 / alpha (repeat alpha)"
         );
         assert_eq!(
-            format_template("missing {2}, named {name}, trailing {", &[&"a"]),
-            "missing {2}, named {name}, trailing {"
+            interpolate("oob {5}, named {foo}, open {", &[&"only"]),
+            "oob {5}, named {foo}, open {"
         );
     }
 
     #[test]
-    fn display_width_counts_cjk_double_and_latin_single() {
-        assert_eq!(display_width("Settings"), 8);
-        assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
-        assert_eq!(display_width("设置 Settings"), 13);
-        assert_eq!(display_width("繁體中文"), 8);
-    }
-
-    fn placeholders(text: &str) -> BTreeSet<&str> {
-        let mut tokens = BTreeSet::new();
-        let mut rest = text;
-        while let Some((_, after_open)) = rest.split_once('{') {
-            if let Some((token, after_close)) = after_open.split_once('}') {
-                tokens.insert(token);
-                rest = after_close;
-            } else {
-                break;
-            }
-        }
-        tokens
+    fn east_asian_width_accounts_for_fullwidth_and_latin() {
+        assert_eq!(display_width("PegasusVI"), 9);
+        assert_eq!(display_width("Deutsch / Français / Türkçe / Łódź"), 34);
+        assert_eq!(display_width("显示 Display"), 12);
+        assert_eq!(display_width("顯示設定"), 8);
     }
 
     #[test]
-    fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
-        let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 7, "expected 7 bundled languages");
-        let mut seen_names = Vec::<&str>::new();
-        for locale in CATALOGS {
-            for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {
+    fn bundled_catalogs_are_complete_sorted_unique_and_placeholder_aligned() {
+        let en = &LOCALE_TABLES[DEFAULT_LOCALE_IDX];
+        assert_eq!(LOCALE_TABLES.len(), 7, "must bundle exactly 7 locales");
+
+        let mut registered_ids: Vec<&str> = Vec::new();
+        for tbl in LOCALE_TABLES {
+            for token in std::iter::once(tbl.code).chain(tbl.fallbacks.iter().copied()) {
                 assert!(
-                    !seen_names.iter().any(|prev| prev.eq_ignore_ascii_case(id)),
-                    "duplicate locale tag or alias {id:?}"
+                    !registered_ids
+                        .iter()
+                        .any(|seen| seen.eq_ignore_ascii_case(token)),
+                    "colliding locale identifier {token:?}"
                 );
-                seen_names.push(id);
+                registered_ids.push(token);
             }
-            for pair in locale.messages.windows(2) {
+            for adj in tbl.entries.windows(2) {
                 assert!(
-                    pair[0].0 < pair[1].0,
-                    "{}: unsorted keys {:?} >= {:?}",
-                    locale.tag,
-                    pair[0].0,
-                    pair[1].0
+                    adj[0].0 < adj[1].0,
+                    "{}: keys out of order {:?} >= {:?}",
+                    tbl.code,
+                    adj[0].0,
+                    adj[1].0
                 );
             }
             assert_eq!(
-                locale.messages.len(),
-                english.messages.len(),
-                "{}: must translate every English key (got {} of {})",
-                locale.tag,
-                locale.messages.len(),
-                english.messages.len()
+                tbl.entries.len(),
+                en.entries.len(),
+                "{}: key count mismatch ({} vs English {})",
+                tbl.code,
+                tbl.entries.len(),
+                en.entries.len()
             );
-            for &(key, translated) in locale.messages {
-                let base = english
-                    .message(key)
-                    .unwrap_or_else(|| panic!("{}: key {key:?} missing in English", locale.tag));
+            for &(key, value) in tbl.entries {
+                let en_val = en
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{}: key {key:?} absent in English", tbl.code));
                 assert_eq!(
-                    placeholders(translated),
-                    placeholders(base),
-                    "{}: placeholder mismatch on {key:?}",
-                    locale.tag
+                    extract_placeholders(value),
+                    extract_placeholders(en_val),
+                    "{}: placeholder mismatch for key {key:?}",
+                    tbl.code
                 );
             }
         }

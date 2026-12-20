@@ -1223,28 +1223,9 @@ impl Host {
                 );
             }
             SHOWN_IN.store(shown_in.0 as usize, Ordering::Release);
-            // The display mode asked at start (`PEGASUS_DISPLAY_MODE=borderless|fullscreen|
-            // windowed`) is posted to the window's thread, never applied from here: the render
-            // thread must not wait on the window's message loop (issue #31, Wine PR #23).
-            let hidden = hidden_window_on();
-            let display_mode = pegasus_core::env::var("PEGASUS_DISPLAY_MODE")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if should_post_borderless(hidden, &display_mode) {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(shown_in),
-                    WM_APP_BORDERLESS,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-                tracing::info!(
-                    mode = %display_mode,
-                    "display mode: borderless full screen posted to the window's thread"
-                );
-            } else if hidden {
-                tracing::info!("window: hidden mode active (PEGASUS_HIDDEN_WINDOW=1)");
-            }
+            // Apply startup display mode (`PEGASUS_DISPLAY_MODE`) asynchronously on the window
+            // thread so the render thread never blocks waiting on the UI message pump.
+            dispatch_startup_display_mode(shown_in);
             tracing::info!(
                 width,
                 height,
@@ -1316,8 +1297,29 @@ unsafe fn larger_than_monitor(window: HWND, width: u32, height: u32) -> bool {
     read && exceeds_monitor(width, height, monitor.rcMonitor)
 }
 
+fn dispatch_startup_display_mode(window: HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let is_hidden = hidden_window_on();
+    let requested_mode = pegasus_core::env::var("PEGASUS_DISPLAY_MODE")
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if should_post_borderless(is_hidden, &requested_mode) {
+        // SAFETY: `window` is a valid HWND owned by the window message thread.
+        let _ = unsafe { PostMessageW(Some(window), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0)) };
+        tracing::info!(
+            requested_mode = %requested_mode,
+            "display mode: queued borderless full-screen transition on window thread"
+        );
+    } else if is_hidden {
+        tracing::info!("window: hidden presentation mode active (PEGASUS_HIDDEN_WINDOW=1)");
+    }
+}
+
 #[cfg(test)]
-mod tests {
+mod presenting_unit_tests {
     use super::*;
 
     #[test]

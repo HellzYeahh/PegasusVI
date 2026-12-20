@@ -1,6 +1,9 @@
 //! Pure Win32 + Direct2D interactive window host with DWM dark Obsidian frame, PerMonitorV2 DPI
 //! scaling, responsive layout, keyboard/mouse navigation, and non-blocking worker threads.
 
+mod preparation;
+mod welcome;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,9 +38,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_HAND,
     IMAGE_ICON, LR_DEFAULTSIZE, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{Interface, PCWSTR, w};
 
@@ -45,8 +49,9 @@ use crate::crash_doctor::{self, DoctorAction};
 use crate::hardware::{GpuVendor, HardwareProfile};
 use crate::health::{self, HealthAction};
 use crate::runtime::{self, format_bytes, settings_ini_path};
-use crate::saves_mods::{self, MigrateReport};
+use crate::saves_mods;
 use crate::settings_io::{self, FrameGenPreset, Provider, QuickEdit};
+use crate::shaders::prepare::{Control, Outcome, Progress};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::theme;
 use crate::ui::render::{
@@ -62,6 +67,10 @@ const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899_000Cu32 as i32;
 
 /// Non-blocking messages sent from background worker threads back to the UI HWND.
 enum WorkerEvent {
+    Preparing(Progress),
+    Prepared(Outcome),
+    GameExited,
+    WorkerFailed,
     PrewarmProgress(PrewarmProgress),
     PrewarmDone(Result<PrewarmProgress, String>),
     ShaderStatsReady(ShaderCacheStats),
@@ -70,7 +79,7 @@ enum WorkerEvent {
         health: Box<health::HealthReport>,
     },
     SaveBackupDone(Result<Option<(PathBuf, usize)>, String>),
-    SaveMigrateDone(Result<MigrateReport, String>),
+    Setup(welcome::Event),
     UpdateCheckDone(Result<Vec<ReleaseInfo>, String>),
     UpdateProgress {
         status: String,
@@ -101,6 +110,9 @@ struct WindowApp {
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     prewarm_cancel: Arc<AtomicBool>,
+    prepare_tx: Option<mpsc::Sender<Control>>,
+    prepare_inputs: Option<preparation::Inputs>,
+    pressed: Option<ActionId>,
     update_cancel: Arc<AtomicBool>,
 }
 
@@ -128,7 +140,10 @@ impl WindowApp {
         let dwrite = create_dwrite_factory()?;
         let styles = TextStyles::new(&dwrite)?;
         let (tx, rx) = mpsc::channel();
-        let state = LauncherState::load_initial(runtime_root);
+        let mut state = LauncherState::load_initial(runtime_root);
+        if state.config.setup == crate::first_run::SetupStatus::New {
+            state.open_setup();
+        }
 
         Ok(Self {
             hwnd,
@@ -144,6 +159,9 @@ impl WindowApp {
             tx,
             rx,
             prewarm_cancel: Arc::new(AtomicBool::new(false)),
+            prepare_tx: None,
+            prepare_inputs: None,
+            pressed: None,
             update_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -203,13 +221,6 @@ impl WindowApp {
         }
     }
 
-    fn post_worker(&self, ev: WorkerEvent) {
-        let _ = self.tx.send(ev);
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_APP_WORKER, WPARAM(0), LPARAM(0));
-        }
-    }
-
     fn render(&mut self) {
         if self.ensure_target().is_err() {
             return;
@@ -241,10 +252,10 @@ impl WindowApp {
             h,
             &mut self.hits,
         );
-        self.state.max_scroll_y[self.state.active_tab.index()] = max_scroll;
-        let idx = self.state.active_tab.index();
-        if self.state.scroll_y[idx] > max_scroll {
-            self.state.scroll_y[idx] = max_scroll;
+        if !self.state.setup.visible() {
+            let idx = self.state.active_tab.index();
+            self.state.max_scroll_y[idx] = max_scroll;
+            self.state.scroll_y[idx] = self.state.scroll_y[idx].min(max_scroll);
         }
 
         let res = unsafe { rt_base.EndDraw(None, None) };
@@ -291,7 +302,7 @@ impl WindowApp {
         }
     }
 
-    fn on_click(&mut self, x_px: i32, y_px: i32) {
+    fn on_button(&mut self, x_px: i32, y_px: i32, down: bool) {
         let (x, y) = self.client_px_to_dip(x_px, y_px);
         let hit = self
             .hits
@@ -299,6 +310,15 @@ impl WindowApp {
             .rev()
             .find(|h| h.contains(x, y))
             .map(|h| h.action.clone());
+        // A completed worker or dismissed modal may reveal another button under
+        // the mouse. A release alone can never activate the newly exposed action.
+        if down {
+            self.pressed = hit;
+            return;
+        }
+        if self.pressed.take() != hit {
+            return;
+        }
         if let Some(action) = hit {
             self.handle_action(action);
         }
@@ -331,6 +351,7 @@ impl WindowApp {
         }
         match settings_io::save_quick_setting(&ini, edit) {
             Ok(current) => {
+                self.state.invalidate_preparation();
                 self.state.quick_settings = current;
                 self.generator_request = generator_request(&self.state);
                 self.state
@@ -343,23 +364,46 @@ impl WindowApp {
     }
 
     fn handle_action(&mut self, action: ActionId) {
+        // Dispatch shares the renderer's gate. This includes Enter, tab shortcuts,
+        // nested health/doctor actions and hits from the previous frame.
+        if !self.state.allows(&action) {
+            return;
+        }
+        if action.requires_idle_runtime() && shaders::cache_in_use(&self.state.runtime_root) {
+            self.state.invalidate_preparation();
+            self.state.set_toast(
+                ToastTone::Warning,
+                "Close the other game or preparation session first.",
+            );
+            self.invalidate();
+            return;
+        }
         if !matches!(action, ActionId::ClearShaderCache) {
             self.state.confirm_clear_cache = false;
         }
 
         match action {
+            ActionId::EasySetup => {
+                self.state.open_setup();
+                self.reset_setup_input();
+            }
+            ActionId::Setup(a) => self.handle_setup(a),
             ActionId::SelectTab(tab) => {
                 self.state.active_tab = tab;
                 self.invalidate();
             }
             ActionId::LaunchGame => {
+                self.refresh_settings();
                 let _ = self.state.config.save(&self.state.runtime_root);
                 match runtime::launch_game(
                     &self.state.runtime_root,
                     &self.state.config,
                     &self.state.quick_settings,
                 ) {
-                    Ok(pid) => {
+                    Ok(child) => {
+                        let pid = child.id();
+                        self.state.invalidate_preparation();
+                        self.track_game(child);
                         self.state.set_toast(
                             ToastTone::Success,
                             format!(
@@ -386,17 +430,20 @@ impl WindowApp {
                         chosen
                     };
                     if dir.join("game_scarlett_master.exe").is_file() {
-                        self.state.config.game_dir = Some(dir.clone());
-                        let _ = self.state.config.save(&self.state.runtime_root);
+                        self.state.invalidate_preparation();
+                        self.state.config.game_dir = Some(dir);
+                        let saved = self.state.config.save(&self.state.runtime_root).is_ok();
                         self.state.health = health::run_health_checks(
                             &self.state.runtime_root,
                             &self.state.config,
                             &self.state.hardware,
                         );
-                        self.state.set_toast(
-                            ToastTone::Success,
-                            format!("Title located: {}", dir.display()),
-                        );
+                        if saved {
+                            self.state
+                                .set_toast(ToastTone::Success, "Game location saved.");
+                        } else {
+                            self.state.set_toast(ToastTone::Warning, "Game located for this session. Check launcher folder permissions to save it.");
+                        }
                     } else {
                         self.state.set_toast(
                             ToastTone::Warning,
@@ -410,6 +457,7 @@ impl WindowApp {
                 let _ = runtime::open_in_explorer(&self.state.runtime_root);
             }
             ActionId::OpenSettingsIni => {
+                self.state.invalidate_preparation();
                 let p = settings_ini_path(&self.state.runtime_root);
                 if p.is_file() {
                     let _ = runtime::open_in_explorer(&p);
@@ -474,6 +522,7 @@ impl WindowApp {
                 self.invalidate();
             }
             ActionId::ToggleSkipIntro => {
+                self.state.invalidate_preparation();
                 self.state.config.skip_intro = !self.state.config.skip_intro;
                 let _ = self.state.config.save(&self.state.runtime_root);
                 self.state.set_toast(
@@ -490,6 +539,7 @@ impl WindowApp {
                 self.invalidate();
             }
             ActionId::ToggleD3d12Debug => {
+                self.state.invalidate_preparation();
                 self.state.config.d3d12_debug = !self.state.config.d3d12_debug;
                 let _ = self.state.config.save(&self.state.runtime_root);
                 self.state.set_toast(
@@ -523,6 +573,7 @@ impl WindowApp {
                     self.handle_action(ActionId::InstallDlssRr);
                 }
                 HealthAction::ApplyNvShaderHeap => {
+                    self.state.invalidate_preparation();
                     match runtime::apply_nvidia_shader_heap_elevated(&self.state.runtime_root) {
                         Ok(()) => {
                             self.state.set_toast(
@@ -543,7 +594,10 @@ impl WindowApp {
                     let _ = runtime::open_in_explorer(&self.state.runtime_root.join("bin"));
                 }
             },
+            ActionId::PrepareGame => self.start_prepare(),
+            ActionId::PrepareControl(control) => self.control_prepare(control),
             ActionId::StartPrewarm => {
+                self.state.invalidate_preparation();
                 self.spawn_prewarm();
             }
             ActionId::CancelPrewarm => {
@@ -564,6 +618,7 @@ impl WindowApp {
                     );
                 } else {
                     self.state.confirm_clear_cache = false;
+                    self.state.invalidate_preparation();
                     match shaders::clear_shader_cache(&self.state.runtime_root) {
                         Ok(freed) => {
                             self.state.shaders =
@@ -582,7 +637,7 @@ impl WindowApp {
                 self.invalidate();
             }
             ActionId::OpenCacheFolder => {
-                let _ = runtime::open_in_explorer(&self.state.runtime_root.join("cache"));
+                let _ = runtime::open_in_explorer(&self.state.shaders.cache_dir);
             }
             ActionId::BackupCurrentSaves => {
                 self.spawn_save_backup();
@@ -591,14 +646,14 @@ impl WindowApp {
                 if let Some(src) = runtime::pick_path_dialog(
                     self.hwnd,
                     true,
-                    "Select Source Save Folder to Import (Existing Saves Backed Up Automatically)",
+                    "Choose a previous PegasusVI build or saves folder to review",
                 ) {
-                    self.spawn_save_migrate(src);
+                    self.preview_saves(src);
                 }
             }
             ActionId::MigrateDetectedSource(idx) => {
                 if let Some(src) = self.state.saves.detected_sources.get(idx).cloned() {
-                    self.spawn_save_migrate(src);
+                    self.preview_saves(src);
                 }
             }
             ActionId::OpenSavesFolder => {
@@ -617,6 +672,7 @@ impl WindowApp {
                 ));
             }
             ActionId::ToggleMod(idx) => {
+                self.state.invalidate_preparation();
                 if let Some(m) = self.state.mods.get(idx).cloned() {
                     match saves_mods::toggle_mod(&self.state.runtime_root, &m.name, m.enabled) {
                         Ok(now_on) => {
@@ -684,7 +740,7 @@ impl WindowApp {
                     self.state.active_tab = Tab::Shaders;
                     self.state.set_toast(
                         ToastTone::Info,
-                        "Use 'Clear Shader Cache' then 'Pre-Warm Shaders' below.",
+                        "Use Clear Shader Cache, then Prepare Game.",
                     );
                     self.invalidate();
                 }
@@ -747,6 +803,7 @@ impl WindowApp {
                 self.invalidate();
             }
             ActionId::CreateRollbackSnapshot => {
+                self.state.snapshot_busy = true;
                 let root = self.state.runtime_root.clone();
                 let tx = self.tx.clone();
                 let hwnd_raw = self.hwnd.0 as usize;
@@ -755,25 +812,25 @@ impl WindowApp {
                     ToastTone::Info,
                     "Snapshotting current runtime to rollback\\...",
                 );
-                let _ = std::thread::Builder::new()
-                    .name("launcher-snapshot".into())
-                    .spawn(move || {
-                        let res = updater::create_rollback_snapshot(&root, pegasus_core::VERSION)
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(WorkerEvent::SnapshotCreated(res));
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_WORKER,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    });
+                self.spawn_background("launcher-snapshot", move || {
+                    let res = updater::create_rollback_snapshot(&root, pegasus_core::VERSION)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(WorkerEvent::SnapshotCreated(res));
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_WORKER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
                 self.invalidate();
             }
             ActionId::RestoreSnapshot(idx) => {
                 if let Some(snap) = self.state.updates.snapshots.get(idx).cloned() {
+                    self.state.snapshot_busy = true;
+                    self.state.invalidate_preparation();
                     let root = self.state.runtime_root.clone();
                     let tx = self.tx.clone();
                     let hwnd_raw = self.hwnd.0 as usize;
@@ -783,22 +840,20 @@ impl WindowApp {
                         ToastTone::Info,
                         format!("Restoring rollback snapshot {id}..."),
                     );
-                    let _ = std::thread::Builder::new()
-                        .name("launcher-rollback".into())
-                        .spawn(move || {
-                            let res = updater::restore_rollback_snapshot(&root, &id)
-                                .map(|n| (id, n))
-                                .map_err(|e| e.to_string());
-                            let _ = tx.send(WorkerEvent::SnapshotRestored(res));
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(hwnd_raw as *mut _)),
-                                    WM_APP_WORKER,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        });
+                    self.spawn_background("launcher-rollback", move || {
+                        let res = updater::restore_rollback_snapshot(&root, &id)
+                            .map(|n| (id, n))
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvent::SnapshotRestored(res));
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_WORKER,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
                     self.invalidate();
                 }
             }
@@ -807,6 +862,36 @@ impl WindowApp {
                     runtime::open_in_explorer(&updater::rollback_root(&self.state.runtime_root));
             }
         }
+    }
+
+    // Only one background operation can own the UI at a time. A thread
+    // creation failure must not permanently disable input or block closing.
+    fn spawn_background(&mut self, name: &str, work: impl FnOnce() + Send + 'static) {
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                    preparation::notify(hwnd, &tx, WorkerEvent::WorkerFailed);
+                }
+            });
+        if started.is_err() {
+            self.worker_failed();
+            self.invalidate();
+        }
+    }
+
+    fn worker_failed(&mut self) {
+        self.state.busy_label = None;
+        self.state.snapshot_busy = false;
+        self.state.prewarm.running = false;
+        self.state.updates.checking = false;
+        self.state.updates.downloading = false;
+        self.state.set_toast(
+            ToastTone::Error,
+            "Background task failed. Check the installation and retry.",
+        );
     }
 
     fn spawn_health_rescan(&mut self) {
@@ -819,24 +904,22 @@ impl WindowApp {
             ToastTone::Info,
             "Probing GPU, ReBAR, CPUID & runtime DLLs...",
         );
-        let _ = std::thread::Builder::new()
-            .name("launcher-health".into())
-            .spawn(move || {
-                let hw = HardwareProfile::probe(&root);
-                let report = health::run_health_checks(&root, &cfg, &hw);
-                let _ = tx.send(WorkerEvent::HealthRescanDone {
-                    hw: Box::new(hw),
-                    health: Box::new(report),
-                });
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_WORKER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+        self.spawn_background("launcher-health", move || {
+            let hw = HardwareProfile::probe(&root);
+            let report = health::run_health_checks(&root, &cfg, &hw);
+            let _ = tx.send(WorkerEvent::HealthRescanDone {
+                hw: Box::new(hw),
+                health: Box::new(report),
             });
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
         self.invalidate();
     }
 
@@ -845,20 +928,18 @@ impl WindowApp {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as usize;
         self.state.busy_label = Some("Scanning cache...".to_owned());
-        let _ = std::thread::Builder::new()
-            .name("launcher-shader-stats".into())
-            .spawn(move || {
-                let stats = shaders::inspect_shader_cache(&root);
-                let _ = tx.send(WorkerEvent::ShaderStatsReady(stats));
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_WORKER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+        self.spawn_background("launcher-shader-stats", move || {
+            let stats = shaders::inspect_shader_cache(&root);
+            let _ = tx.send(WorkerEvent::ShaderStatsReady(stats));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
         self.invalidate();
     }
 
@@ -882,26 +963,13 @@ impl WindowApp {
         self.state.busy_label = Some("Pre-warming shaders...".to_owned());
         self.state.set_toast(
             ToastTone::Info,
-            "Silent offline shader pre-warm started (PEGASUS_PRELOAD=1, zero popups).",
+            "Legacy warm-up started the game in the background.",
         );
 
-        let _ = std::thread::Builder::new()
-            .name("launcher-prewarm".into())
-            .spawn(move || {
-                let tx_prog = tx.clone();
-                let res = shaders::run_offline_prewarm(&root, &cfg, console, cancel, |p| {
-                    let _ = tx_prog.send(WorkerEvent::PrewarmProgress(p.clone()));
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as *mut _)),
-                            WM_APP_WORKER,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                })
-                .map_err(|e| e.to_string());
-                let _ = tx.send(WorkerEvent::PrewarmDone(res));
+        self.spawn_background("launcher-prewarm", move || {
+            let tx_prog = tx.clone();
+            let res = shaders::run_offline_prewarm(&root, &cfg, console, cancel, |p| {
+                let _ = tx_prog.send(WorkerEvent::PrewarmProgress(p.clone()));
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(hwnd_raw as *mut _)),
@@ -910,7 +978,18 @@ impl WindowApp {
                         LPARAM(0),
                     );
                 }
-            });
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::PrewarmDone(res));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
         self.invalidate();
     }
 
@@ -919,46 +998,18 @@ impl WindowApp {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as usize;
         self.state.busy_label = Some("Backing up saves...".to_owned());
-        let _ = std::thread::Builder::new()
-            .name("launcher-save-bak".into())
-            .spawn(move || {
-                let res = saves_mods::backup_current_saves(&root).map_err(|e| e.to_string());
-                let _ = tx.send(WorkerEvent::SaveBackupDone(res));
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_WORKER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
-        self.invalidate();
-    }
-
-    fn spawn_save_migrate(&mut self, src: PathBuf) {
-        let root = self.state.runtime_root.clone();
-        let tx = self.tx.clone();
-        let hwnd_raw = self.hwnd.0 as usize;
-        self.state.busy_label = Some("Migrating saves (SHA-256)...".to_owned());
-        self.state.set_toast(
-            ToastTone::Info,
-            "Backing up existing saves and migrating with SHA-256 verification...",
-        );
-        let _ = std::thread::Builder::new()
-            .name("launcher-save-mig".into())
-            .spawn(move || {
-                let res = saves_mods::migrate_saves_safely(&src, &root).map_err(|e| e.to_string());
-                let _ = tx.send(WorkerEvent::SaveMigrateDone(res));
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_WORKER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+        self.spawn_background("launcher-save-bak", move || {
+            let res = saves_mods::backup_current_saves(&root).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SaveBackupDone(res));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
         self.invalidate();
     }
 
@@ -973,6 +1024,10 @@ impl WindowApp {
         let root = self.state.runtime_root.clone();
 
         self.state.updates.checking = true;
+        self.state.updates.downloading = auto_dlss.is_some();
+        if auto_dlss.is_some() {
+            self.state.invalidate_preparation();
+        }
         self.state.updates.last_error = None;
         self.state.updates.progress = 0.25;
         self.state.updates.status_line =
@@ -982,82 +1037,79 @@ impl WindowApp {
         self.state
             .set_toast(ToastTone::Info, "Checking GTAHub releases (on-demand)...");
 
-        let _ = std::thread::Builder::new()
-            .name("launcher-update-check".into())
-            .spawn(move || {
-                let res = updater::fetch_gtahub_releases(&cancel);
-                match (&res, auto_dlss) {
-                    (Ok(releases), Some(dlss_kind)) => {
-                        let rel = releases
-                            .iter()
-                            .find(|r| !r.prerelease)
-                            .or_else(|| releases.first());
-                        let asset = rel.and_then(|r| {
-                            if dlss_kind == "dlss_srfg" {
-                                r.dlss_srfg_asset().cloned()
-                            } else {
-                                r.dlss_rr_asset().cloned()
-                            }
-                        });
-                        let _ = tx.send(WorkerEvent::UpdateCheckDone(Ok(releases.clone())));
-                        if let Some(a) = asset {
-                            let dest = root.join("bin").join("dlss");
-                            let tx_p = tx.clone();
-                            let apply_res = updater::download_and_apply_asset(
-                                &root,
-                                &a,
-                                &dest,
-                                false,
-                                true,
-                                &cancel,
-                                |st, pr| {
-                                    let _ = tx_p.send(WorkerEvent::UpdateProgress {
-                                        status: st.to_owned(),
-                                        progress: pr,
-                                    });
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            Some(HWND(hwnd_raw as *mut _)),
-                                            WM_APP_WORKER,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
-                                },
-                            )
-                            .map_err(|e| e.to_string());
-                            let _ = tx.send(WorkerEvent::UpdateApplyDone {
-                                kind: if dlss_kind == "dlss_srfg" {
-                                    "DLSS SR+FG"
-                                } else {
-                                    "DLSS Ray Reconstruction"
-                                },
-                                result: apply_res,
-                            });
+        self.spawn_background("launcher-update-check", move || {
+            let res = updater::fetch_gtahub_releases(&cancel);
+            match (&res, auto_dlss) {
+                (Ok(releases), Some(dlss_kind)) => {
+                    let rel = releases
+                        .iter()
+                        .find(|r| !r.prerelease)
+                        .or_else(|| releases.first());
+                    let asset = rel.and_then(|r| {
+                        if dlss_kind == "dlss_srfg" {
+                            r.dlss_srfg_asset().cloned()
                         } else {
-                            let _ = tx.send(WorkerEvent::UpdateApplyDone {
-                                kind: "DLSS Pack",
-                                result: Err(
-                                    "No matching DLSS ZIP asset found in latest GTAHub release."
-                                        .to_owned(),
-                                ),
-                            });
+                            r.dlss_rr_asset().cloned()
                         }
-                    }
-                    _ => {
-                        let _ =
-                            tx.send(WorkerEvent::UpdateCheckDone(res.map_err(|e| e.to_string())));
+                    });
+                    let _ = tx.send(WorkerEvent::UpdateCheckDone(Ok(releases.clone())));
+                    if let Some(a) = asset {
+                        let dest = root.join("bin").join("dlss");
+                        let tx_p = tx.clone();
+                        let apply_res = updater::download_and_apply_asset(
+                            &root,
+                            &a,
+                            &dest,
+                            false,
+                            true,
+                            &cancel,
+                            |st, pr| {
+                                let _ = tx_p.send(WorkerEvent::UpdateProgress {
+                                    status: st.to_owned(),
+                                    progress: pr,
+                                });
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as *mut _)),
+                                        WM_APP_WORKER,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            },
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvent::UpdateApplyDone {
+                            kind: if dlss_kind == "dlss_srfg" {
+                                "DLSS SR+FG"
+                            } else {
+                                "DLSS Ray Reconstruction"
+                            },
+                            result: apply_res,
+                        });
+                    } else {
+                        let _ = tx.send(WorkerEvent::UpdateApplyDone {
+                            kind: "DLSS Pack",
+                            result: Err(
+                                "No matching DLSS ZIP asset found in latest GTAHub release."
+                                    .to_owned(),
+                            ),
+                        });
                     }
                 }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_WORKER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                _ => {
+                    let _ = tx.send(WorkerEvent::UpdateCheckDone(res.map_err(|e| e.to_string())));
                 }
-            });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
         self.invalidate();
     }
 
@@ -1079,48 +1131,47 @@ impl WindowApp {
         let hwnd_raw = self.hwnd.0 as usize;
 
         self.state.updates.downloading = true;
+        self.state.invalidate_preparation();
         self.state.updates.last_error = None;
         self.state.updates.progress = 0.02;
         self.state.updates.status_line = format!("Starting {kind} download ({})...", asset.name);
         self.state.busy_label = Some(format!("Installing {kind}..."));
 
-        let _ = std::thread::Builder::new()
-            .name("launcher-download".into())
-            .spawn(move || {
-                let tx_p = tx.clone();
-                let res = updater::download_and_apply_asset(
-                    &root,
-                    &asset,
-                    &dest_root,
-                    create_snapshot,
-                    strip_common_root,
-                    &cancel,
-                    |status, progress| {
-                        let _ = tx_p.send(WorkerEvent::UpdateProgress {
-                            status: status.to_owned(),
-                            progress,
-                        });
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_WORKER,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    },
-                )
-                .map_err(|e| e.to_string());
-                let _ = tx.send(WorkerEvent::UpdateApplyDone { kind, result: res });
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_WORKER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+        self.spawn_background("launcher-download", move || {
+            let tx_p = tx.clone();
+            let res = updater::download_and_apply_asset(
+                &root,
+                &asset,
+                &dest_root,
+                create_snapshot,
+                strip_common_root,
+                &cancel,
+                |status, progress| {
+                    let _ = tx_p.send(WorkerEvent::UpdateProgress {
+                        status: status.to_owned(),
+                        progress,
+                    });
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_WORKER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                },
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::UpdateApplyDone { kind, result: res });
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
         self.invalidate();
     }
 
@@ -1129,7 +1180,18 @@ impl WindowApp {
         while let Ok(ev) = self.rx.try_recv() {
             dirty = true;
             match ev {
-                WorkerEvent::PrewarmProgress(p) => {
+                WorkerEvent::Preparing(p) => self.state.prepare.update(p),
+                WorkerEvent::Prepared(outcome) => self.finish_prepare(outcome),
+                WorkerEvent::GameExited => {
+                    self.state.game_running = false;
+                    self.state.invalidate_preparation();
+                    self.refresh_settings();
+                    self.state
+                        .set_toast(ToastTone::Info, "Game closed. Settings refreshed.");
+                }
+                WorkerEvent::WorkerFailed => self.worker_failed(),
+                WorkerEvent::PrewarmProgress(mut p) => {
+                    p.running = true; // retain exclusivity until the worker exits
                     self.state.prewarm = p;
                 }
                 WorkerEvent::PrewarmDone(res) => {
@@ -1162,17 +1224,19 @@ impl WindowApp {
                 WorkerEvent::ShaderStatsReady(stats) => {
                     self.state.busy_label = None;
                     self.state.shaders = stats;
-                    self.state
-                        .set_toast(ToastTone::Info, "Shader cache stats updated.");
+                    if self.state.prepare.outcome == Some(Outcome::Ready) {
+                        self.refresh_settings();
+                    } else if self.state.prepare.outcome.is_none() {
+                        self.state
+                            .set_toast(ToastTone::Info, "Shader cache stats updated.");
+                    }
                 }
                 WorkerEvent::HealthRescanDone { hw, health } => {
                     self.state.busy_label = None;
                     self.state.hardware = *hw;
                     self.state.health = *health;
-                    self.state.quick_settings = settings_io::load_quick_settings(
-                        &settings_ini_path(&self.state.runtime_root),
-                    );
-                    self.generator_request = generator_request(&self.state);
+                    self.state.invalidate_preparation();
+                    self.refresh_settings();
                     self.state.refresh_dlss_flags();
                     self.state.set_toast(
                         ToastTone::Success,
@@ -1204,31 +1268,12 @@ impl WindowApp {
                             .set_toast(ToastTone::Error, format!("Save backup failed: {e}")),
                     }
                 }
-                WorkerEvent::SaveMigrateDone(res) => {
-                    self.state.busy_label = None;
-                    self.state.saves = saves_mods::inspect_saves(&self.state.runtime_root);
-                    match res {
-                        Ok(rep) => self.state.set_toast(
-                            ToastTone::Success,
-                            format!(
-                                "Migrated {} save files ({}, {} SHA-256 verified){}",
-                                rep.files_copied,
-                                format_bytes(rep.bytes_copied),
-                                rep.sha256_verified,
-                                if rep.backup_dir.is_some() {
-                                    " — previous saves backed up!"
-                                } else {
-                                    "."
-                                }
-                            ),
-                        ),
-                        Err(e) => self
-                            .state
-                            .set_toast(ToastTone::Error, format!("Save migration failed: {e}")),
-                    }
-                }
+                WorkerEvent::Setup(event) => self.on_setup_event(event),
                 WorkerEvent::UpdateCheckDone(res) => {
                     self.state.updates.checking = false;
+                    if res.is_err() {
+                        self.state.updates.downloading = false;
+                    }
                     if !self.state.updates.downloading {
                         self.state.busy_label = None;
                     }
@@ -1322,6 +1367,7 @@ impl WindowApp {
                     }
                 }
                 WorkerEvent::SnapshotCreated(res) => {
+                    self.state.snapshot_busy = false;
                     self.state.busy_label = None;
                     self.state.updates.snapshots =
                         updater::list_rollback_snapshots(&self.state.runtime_root);
@@ -1339,6 +1385,7 @@ impl WindowApp {
                     }
                 }
                 WorkerEvent::SnapshotRestored(res) => {
+                    self.state.snapshot_busy = false;
                     self.state.busy_label = None;
                     match res {
                         Ok((id, n)) => self.state.set_toast(
@@ -1356,6 +1403,12 @@ impl WindowApp {
         }
         if dirty {
             self.invalidate();
+            if self.state.closing && !self.state.worker_active() {
+                // The last terminal event is sent after the child is reaped.
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
         }
     }
 }
@@ -1620,18 +1673,20 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(1);
                 }
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 let x = (lparam.0 as i32) << 16 >> 16;
                 let y = (lparam.0 as i32) >> 16;
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.on_click(x, y);
+                    app.on_button(x, y, msg == WM_LBUTTONDOWN);
                 }
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
                 let wheel = ((wparam.0 >> 16) as u16) as i16;
                 let delta = -(wheel as f32 / 120.0) * 56.0;
-                if let Ok(mut app) = cell.try_borrow_mut() {
+                if let Ok(mut app) = cell.try_borrow_mut()
+                    && !app.state.setup.visible()
+                {
                     app.state.scroll_by(delta);
                     app.invalidate();
                 }
@@ -1640,6 +1695,15 @@ unsafe extern "system" fn wnd_proc(
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 if let Ok(mut app) = cell.try_borrow_mut() {
+                    if app.state.closing {
+                        return LRESULT(0);
+                    }
+                    if app.state.setup.visible() {
+                        if lparam.0 & (1 << 30) == 0 {
+                            app.setup_key(vk);
+                        }
+                        return LRESULT(0);
+                    }
                     match vk {
                         x if x == VK_1.0 => app.handle_action(ActionId::SelectTab(Tab::Play)),
                         x if x == VK_2.0 => app.handle_action(ActionId::SelectTab(Tab::Health)),
@@ -1654,7 +1718,10 @@ unsafe extern "system" fn wnd_proc(
                                 Tab::ALL[(app.state.active_tab.index() + 1) % Tab::ALL.len()];
                             app.handle_action(ActionId::SelectTab(next));
                         }
-                        x if x == VK_RETURN.0 && app.state.active_tab == Tab::Play => {
+                        x if x == VK_RETURN.0
+                            && lparam.0 & (1 << 30) == 0
+                            && app.state.active_tab == Tab::Play =>
+                        {
                             if app.state.config.title_exe().is_some() {
                                 app.handle_action(ActionId::LaunchGame);
                             }
@@ -1663,10 +1730,6 @@ unsafe extern "system" fn wnd_proc(
                             if app.state.confirm_clear_cache {
                                 app.state.confirm_clear_cache = false;
                                 app.invalidate();
-                            } else {
-                                app.post_worker(WorkerEvent::ShaderStatsReady(
-                                    app.state.shaders.clone(),
-                                ));
                             }
                         }
                         _ => {}
@@ -1680,8 +1743,34 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_ACTIVATEAPP if wparam.0 != 0 => {
+                if let Ok(mut app) = cell.try_borrow_mut()
+                    && !app.state.worker_active()
+                    && !app.state.game_running
+                {
+                    app.refresh_settings();
+                    app.invalidate();
+                }
+            }
+            WM_CLOSE => {
+                let Ok(mut app) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                if app.state.worker_active() {
+                    // Do not destroy a window that owns a writer or child pipes.
+                    // Cancellation is cooperative, including when paused.
+                    app.state.closing = true;
+                    app.control_prepare(Control::Cancel);
+                    app.cancel_setup_download();
+                    app.prewarm_cancel.store(true, Ordering::Relaxed);
+                    app.update_cancel.store(true, Ordering::Relaxed);
+                    app.invalidate();
+                    return LRESULT(0);
+                }
+            }
             WM_DESTROY => {
                 if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.control_prepare(Control::Cancel);
                     app.prewarm_cancel.store(true, Ordering::Relaxed);
                     app.update_cancel.store(true, Ordering::Relaxed);
                     let _ = app.state.config.save(&app.state.runtime_root);

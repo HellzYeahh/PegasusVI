@@ -1550,10 +1550,11 @@ impl PacerSession {
         let Ok(back) = back_res else { return };
         let (win_dims, win_fmt) = self.win_spec;
 
-        let direct_copy = [surfs.color_sig.0, surfs.color_sig.1] == win_dims
-            && !crate::planes::exposure_active()
-            && crate::planes::world_copy_ok()
-            && crate::planes::aspect_viewport(win_dims).is_none();
+        let dims_match = [surfs.color_sig.0, surfs.color_sig.1] == win_dims;
+        let exposure_off = !crate::planes::exposure_active();
+        let copy_permitted = crate::planes::world_copy_ok();
+        let full_viewport = crate::planes::aspect_viewport(win_dims).is_none();
+        let direct_copy = dims_match && exposure_off && copy_permitted && full_viewport;
 
         let mut overlay_hold = None;
         let ok = self.execute(host, |cmd| {
@@ -1676,18 +1677,17 @@ impl PacerSession {
             ..Default::default()
         };
         let native_copy = fg_texture(&tex_desc, STATE_PICTURE_IDLE)?;
-        let synth_frames: Vec<_> = (0..gen_cnt)
-            .map(|_| fg_texture(&tex_desc, STATE_PICTURE_IDLE))
-            .collect::<Option<_>>()?;
-        let overlay_planes: Vec<_> = ov_descs
-            .into_iter()
-            .zip(overlays)
-            .map(|(mut d, ov)| {
-                d.Alignment = 0;
-                d.Flags = d3d12::D3D12_RESOURCE_FLAG_NONE;
-                Some((fg_texture(&d, STATE_OVERLAY_IDLE)?, ov.1))
-            })
-            .collect::<Option<_>>()?;
+        let mut synth_frames = Vec::with_capacity(gen_cnt as usize);
+        for _ in 0..gen_cnt {
+            synth_frames.push(fg_texture(&tex_desc, STATE_PICTURE_IDLE)?);
+        }
+        let mut overlay_planes = Vec::with_capacity(ov_descs.len());
+        for (mut ov_desc, ov_meta) in ov_descs.into_iter().zip(overlays) {
+            ov_desc.Alignment = 0;
+            ov_desc.Flags = d3d12::D3D12_RESOURCE_FLAG_NONE;
+            let tex = fg_texture(&ov_desc, STATE_OVERLAY_IDLE)?;
+            overlay_planes.push((tex, ov_meta.1));
+        }
 
         let fresh = Arc::new(OutputSurfaces {
             native_copy,
@@ -2461,10 +2461,11 @@ pub(crate) fn release_before_resize() {
 }
 
 fn pace_from_made_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
+    static PACE_FROM_MADE: OnceLock<bool> = OnceLock::new();
+    let enabled = PACE_FROM_MADE.get_or_init(|| {
         pegasus_core::env::var("PEGASUS_FG_PACE_MADE").map_or(true, |v| v.trim() != "0")
-    })
+    });
+    *enabled
 }
 
 fn clamp_frame_step(raw: Duration) -> Duration {
@@ -2498,10 +2499,10 @@ fn pacer_thread_main() {
                     *due_at += delta;
                 }
             } else {
-                guard = PACER_WAKE
+                let (next_guard, _) = PACER_WAKE
                     .wait_timeout(guard, Duration::from_micros(500))
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
                 continue;
             }
         }

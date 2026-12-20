@@ -46,94 +46,103 @@ struct Ray {
     inverse: [V; 3],
 }
 
+// A contiguous VGPR range and a non-sequential address list have the same logical
+// order. Validate the whole list before asking the emitter for any values.
+fn ray_registers(addr: &[Operand], wide: bool) -> Result<(u8, Option<u8>, [u8; 10]), Why> {
+    const INVALID: Why = "a ray-tracing node test's operands";
+    let mut regs = addr.iter().flat_map(|operand| {
+        let (start, count) = match *operand {
+            Operand::Vector { reg, dwords } => (reg, dwords),
+            _ => (0, 0),
+        };
+        (0..count).map(move |n| start + n)
+    });
+    let low = regs.next().ok_or(INVALID)?;
+    let high = if wide {
+        Some(regs.next().ok_or(INVALID)?)
+    } else {
+        None
+    };
+    let mut ray = [0; 10];
+    for reg in &mut ray {
+        *reg = regs.next().ok_or(INVALID)?;
+    }
+    if regs.next().is_some() {
+        return Err(INVALID);
+    }
+    Ok((low, high, ray))
+}
+
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
-        let Fields::Image {
-            data,
-            addr,
-            rsrc,
-            dmask,
-            a16,
-            d16,
-            tfe,
-            lwe,
-            ..
-        } = &inst.fields
-        else {
-            unreachable!()
-        };
-        if *a16 || *d16 || *tfe || *lwe || *dmask != 0xf {
-            return Err("a ray-tracing node test with 16-bit operands or a partial result");
-        }
-        let wide = inst.name() == "image_bvh64_intersect_ray";
-        // Operand VGPRs in order: the node pointer (two dwords in the
-        // 64-bit form), the ray's extent, origin, direction and inverse
-        // direction.
-        let mut regs = Vec::new();
-        for a in addr {
-            if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+        let (addr, data, rsrc) = match &inst.fields {
+            Fields::Image {
+                addr,
+                data,
+                rsrc,
+                dmask: 0xf,
+                a16: false,
+                d16: false,
+                tfe: false,
+                lwe: false,
+                ..
+            } => (addr, data, rsrc),
+            Fields::Image { .. } => {
+                return Err("a ray-tracing node test with 16-bit operands or a partial result");
             }
-        }
-        if regs.len() != if wide { 12 } else { 11 } {
-            return Err("a ray-tracing node test's operands");
-        }
+            _ => unreachable!(),
+        };
+        // Dispatch already identified MIMG BVH. Only opcode 0xe7 has a high pointer word.
+        let wide = inst.machine.opcode == 0xe7;
+        let (lo, hi, regs) = ray_registers(addr, wide)?;
         let Operand::Vector { reg: dst, .. } = *data else {
             return Err("a ray-tracing node test's result");
         };
         let site = (b, i);
-        let nodes = self
+        let &(_, nodes) = self
             .x
             .res
             .bvh
             .iter()
-            .find(|n| n.0 == site)
-            .map(|n| n.1)
+            .find(|(key, _)| *key == site)
             .ok_or("an untracked ray-tracing structure")?;
-        let (sort, barycentrics) = match nodes {
-            BvhNodes::Resource => (true, true),
-            BvhNodes::Memory { word1, word3 } => (
-                word1 & bvh::BOX_SORT != 0,
-                word3 & bvh::RETURN_BARYCENTRICS != 0,
-            ),
+        let sort = match nodes {
+            BvhNodes::Resource => true,
+            BvhNodes::Memory { word1, word3 } => {
+                if word3 & bvh::RETURN_BARYCENTRICS == 0 {
+                    return Err("a ray-tracing structure that returns triangle ids");
+                }
+                word1 & bvh::BOX_SORT != 0
+            }
         };
-        if !barycentrics {
-            // Mode 0 returns a triangle id and a hit status in the last two
-            // dwords; no program of the title asks for it.
-            return Err("a ray-tracing structure that returns triangle ids");
-        }
         let guard = self.guard(b, i)?;
-        let mut x = Vec::with_capacity(regs.len());
-        for &r in &regs {
-            let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
-            x.push(self.i32_of(v)?);
+        let mut read = |r| self.i32_of(inst.read(Reg::V(r)).ok_or("an unread operand")?);
+        let pointer = read(lo)?;
+        let pointer_high = hi.map(&mut read).transpose()?;
+        let mut words = [pointer; 10];
+        for (word, reg) in words.iter_mut().zip(regs) {
+            *word = read(reg)?;
         }
-        let pointer = x[0];
-        let pointer_high = wide.then(|| x[1]);
-        let f: Vec<V> = x[1 + usize::from(wide)..]
-            .iter()
-            .map(|&v| self.as_float(v))
-            .collect();
+        let [extent, ox, oy, oz, dx, dy, dz, ix, iy, iz] = words.map(|w| self.as_float(w));
         let ray = Ray {
-            extent: f[0],
-            origin: [f[1], f[2], f[3]],
-            direction: [f[4], f[5], f[6]],
-            inverse: [f[7], f[8], f[9]],
+            extent,
+            origin: [ox, oy, oz],
+            direction: [dx, dy, dz],
+            inverse: [ix, iy, iz],
         };
-        let c = self.cur;
-        let at = match nodes {
-            BvhNodes::Resource => {
-                let src = self
+        let at = match (nodes, *rsrc) {
+            (BvhNodes::Resource, _) => {
+                let c = self.cur;
+                let &src = self
                     .descriptors
                     .get(&(site, false))
-                    .copied()
                     .ok_or("an untracked ray-tracing structure")?;
                 let handle = self.handle(site, src, false, (11, 0))?;
-                // (pointer >> 3) << 6 from the buffer's start.
-                let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
-                let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
-                let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
+                let address_mask = self.s.m.i32(!7);
+                let scale = self.s.m.i32(3);
+                let units = self.s.m.bin(c, Bin::And, pointer, address_mask);
+                let byte = self.s.m.bin(c, Bin::Shl, units, scale);
                 // Compensate for any descriptor base offset applied when creating
                 // the host raw buffer view (`SLOT_SHIFTS` in `shader.rs`).
                 let shifted_byte = if let Some(bias) = self.raw_view_bias(src)? {
@@ -146,21 +155,12 @@ impl<'a> Lower<'a> {
                     byte: shifted_byte,
                 }
             }
-            BvhNodes::Memory { .. } => {
-                let Operand::Scalar { code, .. } = *rsrc else {
-                    return Err("a ray-tracing structure descriptor not in SGPRs");
-                };
-                let mut words = [pointer; 2];
-                for (k, w) in words.iter_mut().enumerate() {
-                    let v = inst
-                        .read(Reg::S(code + k as u8))
-                        .ok_or("an unread operand")?;
-                    *w = self.i32_of(v)?;
-                }
-                let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                // One look for the node's copy, before the branches: a
-                // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
+            (BvhNodes::Memory { .. }, Operand::Scalar { code, .. }) => {
+                let mut descriptor =
+                    |reg| self.i32_of(inst.read(Reg::S(reg)).ok_or("an unread operand")?);
+                let base = [descriptor(code)?, descriptor(code + 1)?];
+                let (low, high) = self.bvh_address(base, pointer, pointer_high);
+                // The aligned lower 64 bytes are always in one page, independent of kind.
                 let (mem_handle, mem_byte) = self.memory(low, high, guard);
                 NodeAt::Memory {
                     handle: mem_handle,
@@ -169,150 +169,156 @@ impl<'a> Lower<'a> {
                     high,
                 }
             }
+            (BvhNodes::Memory { .. }, _) => {
+                return Err("a ray-tracing structure descriptor not in SGPRs");
+            }
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
-        let head = self.cur;
-        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
-        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
-        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
-        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
-        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s
-            .m
-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
-        self.s
-            .m
-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
-        self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
-        let box_end = self.cur;
-        self.s.m.terminate(box_end, Term::Br(join));
-        self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
-        let triangle_end = self.cur;
-        self.s.m.terminate(triangle_end, Term::Br(join));
-        self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
-        let i32t = self.s.t.i32;
-        let mut results = Vec::with_capacity(4);
-        for k in 0..4 {
-            let phi = self.s.m.phi(join, i32t);
-            self.s.m.set_phi(
-                phi,
-                vec![
-                    (boxes[k], box_end),
-                    (triangle[k], triangle_end),
-                    (other[k], leaf_block),
-                ],
-            );
-            results.push((phi, zero));
-        }
-        let results = self.end_guarded(gate, &results);
-        for (k, &r) in results.iter().enumerate() {
-            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        let result = self.bvh_intersection(at, pointer, &ray, sort);
+        let lanes = self.end_guarded(gate, &result.map(|value| (value, zero)));
+        for (n, value) in lanes.into_iter().enumerate() {
+            self.write(inst, Reg::V(dst + n as u8), value, guard);
         }
         Ok(())
     }
 
-    /// Loads `count` dwords starting at `base + offset` in up to 4-dword raw loads.
+    fn bvh_intersection(&mut self, at: NodeAt, pointer: V, ray: &Ray, sort: bool) -> [V; 4] {
+        let head = self.cur;
+        let [four, box_mask, kind_mask] = [4, 6, 7].map(|k| self.s.m.i32(k));
+        let kind = self.s.m.bin(head, Bin::And, pointer, kind_mask);
+        let pair = self.s.m.bin(head, Bin::And, pointer, box_mask);
+        let is_box = self.s.m.cmp(head, pred::EQ, pair, four);
+        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, four);
+        let [boxes, leaf, triangles, join] = std::array::from_fn(|_| self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(is_box, boxes, leaf));
+        self.s
+            .m
+            .terminate(leaf, Term::CondBr(is_triangle, triangles, join));
+
+        self.cur = boxes;
+        let children = self.bvh_boxes(at, kind, ray, sort);
+        let box_exit = self.cur;
+        self.s.m.terminate(box_exit, Term::Br(join));
+
+        self.cur = triangles;
+        let hit = self.bvh_triangle(at, kind, ray);
+        let triangle_exit = self.cur;
+        self.s.m.terminate(triangle_exit, Term::Br(join));
+
+        // Instance and procedural nodes (6 and 7) fall through without node reads.
+        self.cur = join;
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        std::array::from_fn(|n| {
+            let value = self.s.m.phi(join, self.s.t.i32);
+            self.s.m.set_phi(
+                value,
+                vec![
+                    (children[n], box_exit),
+                    (hit[n], triangle_exit),
+                    (miss[n], leaf),
+                ],
+            );
+            value
+        })
+    }
+
+    /// Read N dwords starting at `base + offset`. Only the final load may be partial.
     /// Reads crossing byte 64 perform a separate [`Lower::memory`] lookup that may
     /// advance `self.cur` to a successor basic block.
-    fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
-        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        // The second half of a 128-byte node may lie in the next 64 KiB
-        // page, which may be in another copy: its own look, made once.
-        let mut second = None;
-        let mut out = Vec::with_capacity(count as usize);
-        for start in (0..count).step_by(4) {
-            let n = (count - start).min(4);
-            let node_byte = offset + 4 * start;
-            let (handle, mut byte) = match at {
-                NodeAt::Buffer { handle, byte } => (handle, byte),
-                NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
-                NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
-                    let (low, high) = self.address_plus(low, high, 64);
-                    // Every lane in this block runs the instruction.
-                    let (hi_handle, hi_byte) = self.memory(low, high, None);
-                    let sub64 = self.s.m.i32(64);
-                    let cur_blk = self.cur;
-                    (hi_handle, self.s.m.bin(cur_blk, Bin::Sub, hi_byte, sub64))
-                }),
+    fn bvh_node_words<const N: usize>(
+        &mut self,
+        at: NodeAt,
+        base: Option<V>,
+        offset: u32,
+    ) -> [V; N] {
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let mut words = [undef; N];
+        let mut upper = None;
+        for (group, dst) in words.chunks_mut(4).enumerate() {
+            let node_byte = offset + 16 * group as u32;
+            let (handle, byte) = match at {
+                NodeAt::Memory { low, high, .. } if node_byte >= 64 => {
+                    *upper.get_or_insert_with(|| {
+                        // Resolve the next page at most once. Rebase so both paths use node_byte.
+                        let (low, high) = self.address_plus(low, high, 64);
+                        let (hi_handle, hi_byte) = self.memory(low, high, None);
+                        let sub64 = self.s.m.i32(64);
+                        let cur_blk = self.cur;
+                        (hi_handle, self.s.m.bin(cur_blk, Bin::Sub, hi_byte, sub64))
+                    })
+                }
+                NodeAt::Memory { handle, byte, .. } | NodeAt::Buffer { handle, byte } => {
+                    (handle, byte)
+                }
             };
             let c = self.cur;
-            if let Some(b) = base {
-                byte = self.s.m.bin(c, Bin::Add, byte, b);
-            }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
+            let start = base.map_or(byte, |dynamic| self.s.m.bin(c, Bin::Add, byte, dynamic));
+            let delta = self.s.m.i32(node_byte);
+            let address = self.s.m.bin(c, Bin::Add, start, delta);
+            let mask = self.s.m.i8((1 << dst.len()) - 1);
+            let args = [handle, address, undef, mask, align];
+            let load = self.s.op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,
                 self.s.t.res_ret,
                 139,
-                &[handle, byte, undef, mask, align],
+                &args,
             );
-            for k in 0..n {
-                let f = self.s.m.extract(c, r, k);
-                out.push(self.as_int(f));
+            for (lane, word) in dst.iter_mut().enumerate() {
+                let f = self.s.m.extract(c, load, lane as u32);
+                *word = self.as_int(f);
             }
         }
-        out
+        words
     }
 
     /// Computes the 64-bit node address from the descriptor's 256-byte-aligned
     /// base (dword 0 plus the low byte of dword 1) and `(pointer >> 3) << 6`.
-    fn bvh_address(&mut self, word0: V, word1: V, pointer: V, pointer_high: Option<V>) -> (V, V) {
+    fn bvh_address(&mut self, [lo, hi]: [V; 2], pointer: V, pointer_high: Option<V>) -> (V, V) {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let (zero, byte) = (self.s.m.i32(0), self.s.m.i32(0xff));
-        let base_high = self.s.m.bin(c, Bin::And, word1, byte);
-        let base = self.join64(word0, base_high);
-        let k8 = self.s.m.int_const(i64t, 8);
-        let base = self.s.m.bin(c, Bin::Shl, base, k8);
-        let p = self.join64(pointer, pointer_high.unwrap_or(zero));
-        let (k3, k6) = (self.s.m.int_const(i64t, 3), self.s.m.int_const(i64t, 6));
-        let p = self.s.m.bin(c, Bin::LShr, p, k3);
-        let p = self.s.m.bin(c, Bin::Shl, p, k6);
-        let a = self.s.m.bin(c, Bin::Add, base, p);
+        let ty = self.s.m.int(64);
+        let zero = self.s.m.i32(0);
+        let mask = self.s.m.i32(0xff);
+        let hi = self.s.m.bin(c, Bin::And, hi, mask);
+        let units = self.join64(lo, hi);
+        let shift = self.s.m.int_const(ty, 8);
+        let base = self.s.m.bin(c, Bin::Shl, units, shift);
+
+        let tagged = self.join64(pointer, pointer_high.unwrap_or(zero));
+        let [tag_bits, node_bits] = [3, 6].map(|n| self.s.m.int_const(ty, n));
+        let index = self.s.m.bin(c, Bin::LShr, tagged, tag_bits);
+        let offset = self.s.m.bin(c, Bin::Shl, index, node_bits);
+        let address = self.s.m.bin(c, Bin::Add, base, offset);
         self.s.flags |= flags::INT64;
-        self.split64(a)
+        self.split64(address)
     }
 
-    /// Evaluates a 4-child BVH box node, returning child pointers for hit boxes
-    /// (sorted nearest-first when `sort` is set) and [`bvh::NONE`] for misses or
-    /// boxes disabled by a NaN minimum X. Updates `self.cur` to the merge block.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
-        let children = self.bvh_node_words(at, None, 0, 4);
-        let head = self.cur;
-        let k5 = self.s.m.i32(5);
-        let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
-        let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let join = self.s.m.new_block();
+    /// One branch reads six floats per child, the other unpacks three pairs.
+    fn bvh_bounds(&mut self, at: NodeAt, kind: V) -> [[V; 6]; 4] {
+        let full_kind = self.s.m.i32(5);
+        let wide = self.s.m.cmp(self.cur, pred::EQ, kind, full_kind);
+        let [wide_block, half_block, join] = std::array::from_fn(|_| self.s.m.new_block());
         self.s
             .m
-            .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
+            .terminate(self.cur, Term::CondBr(wide, wide_block, half_block));
+
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+        let floats = self
+            .bvh_node_words::<24>(at, None, 16)
+            .map(|word| self.as_float(word));
         // A second-half memory lookup may split `wide_block` into a later block.
         let wide_end = self.cur;
         self.s.m.terminate(wide_end, Term::Br(join));
         // 16-bit floats: 24 packed halves across 12 dwords starting at byte 16.
         self.cur = half_block;
-        let packed_words = self.bvh_node_words(at, None, 16, 12);
+        let packed_words = self.bvh_node_words::<12>(at, None, 16);
         let half_end = self.cur;
         let f32t = self.s.t.f32;
-        let mut halves = Vec::with_capacity(24);
-        for &word in &packed_words {
+        let halves = packed_words.map(|word| {
             let lo_f = self.s.op(
                 half_end,
                 "legacyF16ToF32",
@@ -330,212 +336,243 @@ impl<'a> Lower<'a> {
                 131,
                 &[hi_bits],
             );
-            halves.push(lo_f);
-            halves.push(hi_f);
-        }
+            [lo_f, hi_f]
+        });
         self.s.m.terminate(half_end, Term::Br(join));
         self.cur = join;
-        let mut coords = Vec::with_capacity(24);
-        for (&wide_v, &half_v) in floats.iter().zip(&halves) {
-            let phi = self.s.m.phi(join, f32t);
-            self.s
-                .m
-                .set_phi(phi, vec![(wide_v, wide_end), (half_v, half_end)]);
-            coords.push(phi);
-        }
+        let halves = halves.as_flattened();
+        std::array::from_fn(|child| {
+            std::array::from_fn(|axis| {
+                let n = child * 6 + axis;
+                let phi = self.s.m.phi(join, f32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(floats[n], wide_end), (halves[n], half_end)]);
+                phi
+            })
+        })
+    }
+
+    /// Evaluates a 4-child BVH box node, returning child pointers for hit boxes
+    /// (sorted nearest-first when `sort` is set) and [`bvh::NONE`] for misses or
+    /// boxes disabled by a NaN minimum X. Updates `self.cur` to the merge block.
+    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+        let children = self.bvh_node_words::<4>(at, None, 0);
+        let bounds = self.bvh_bounds(at, kind);
         // Clamp inverse ray direction to finite bounds so zero-direction components
         // do not generate 0 * inf = NaN when the origin sits on a box face.
         // Applying max-then-min also folds any input NaN to the finite lower bound.
-        let (most, least) = (
-            self.s.m.f32(f32::MAX.to_bits()),
-            self.s.m.f32((-f32::MAX).to_bits()),
-        );
-        let inverse = ray.inverse.map(|x| {
-            let x = self.binary(35, x, least);
-            self.binary(36, x, most)
+        let [upper, lower] = [f32::MAX, f32::MIN].map(|limit| self.s.m.f32(limit.to_bits()));
+        let mut inverse = ray.inverse;
+        for axis in &mut inverse {
+            let bounded = self.binary(35, *axis, lower);
+            *axis = self.binary(36, bounded, upper);
+        }
+        let c = self.cur;
+        let none = self.s.m.i32(bvh::NONE);
+        let infinity = self.s.m.f32(f32::INFINITY.to_bits());
+        let zero = self.s.m.f32(0);
+        let mut hits: [(V, V); 4] = std::array::from_fn(|n| {
+            let (hit, enter) = self.bvh_slab(bounds[n], ray, inverse, zero);
+            let child = self.s.m.select(c, hit, children[n], none);
+            let distance = self.s.m.select(c, hit, enter, infinity);
+            (distance, child)
         });
-        let c = join;
-        let (none, infinity, fzero) = (
-            self.s.m.i32(bvh::NONE),
-            self.s.m.f32(f32::INFINITY.to_bits()),
-            self.s.m.f32(0),
-        );
-        let mut ids = [none; 4];
-        let mut distances = [infinity; 4];
-        for n in 0..4 {
-            let bx = &coords[6 * n..6 * n + 6];
-            let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
-            for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
-                near[a] = self.binary(36, low, high);
-                far[a] = self.binary(35, low, high);
-            }
-            let enter = self.binary(35, near[0], near[1]);
-            let enter = self.binary(35, enter, near[2]);
-            let leave = self.binary(36, far[0], far[1]);
-            let leave = self.binary(36, leave, far[2]);
-            let from = self.binary(35, enter, fzero);
-            // Ordered compares: a NaN anywhere is a miss.
-            let through = self.s.m.cmp(c, pred::OGE, leave, from);
-            let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
-            let off = self.is_nan_f32(bx[0]);
-            let on = self.s.m.bool(true);
-            let on = self.s.m.bin(c, Bin::Xor, off, on);
-            let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
-            ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
-        }
         if sort {
+            // Keep the network and strict comparison: changing either can reorder ties.
             for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
-                let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
-                let (da, db) = (distances[a], distances[b]);
-                distances[a] = self.s.m.select(c, swap, db, da);
-                distances[b] = self.s.m.select(c, swap, da, db);
-                let (ia, ib) = (ids[a], ids[b]);
-                ids[a] = self.s.m.select(c, swap, ib, ia);
-                ids[b] = self.s.m.select(c, swap, ia, ib);
+                let (da, ia) = hits[a];
+                let (db, ib) = hits[b];
+                let swap = self.s.m.cmp(c, pred::OLT, db, da);
+                let left = self.s.m.select(c, swap, db, da);
+                let right = self.s.m.select(c, swap, da, db);
+                hits[a] = (left, self.s.m.select(c, swap, ib, ia));
+                hits[b] = (right, self.s.m.select(c, swap, ia, ib));
             }
         }
-        ids
+        hits.map(|(_, child)| child)
+    }
+
+    // Keep the unclipped entry distance for sorting and for the strict extent test.
+    fn bvh_slab(&mut self, bounds: [V; 6], ray: &Ray, inverse: [V; 3], zero: V) -> (V, V) {
+        let c = self.cur;
+        let spans = [0, 1, 2].map(|axis| {
+            let [a, b] = [bounds[axis], bounds[axis + 3]].map(|plane| {
+                let offset = self.s.m.bin(c, Bin::Sub, plane, ray.origin[axis]);
+                self.s.m.bin(c, Bin::Mul, offset, inverse[axis])
+            });
+            (self.binary(36, a, b), self.binary(35, a, b))
+        });
+        let [(x0, x1), (y0, y1), (z0, z1)] = spans;
+        let near = self.binary(35, x0, y0);
+        let enter = self.binary(35, near, z0);
+        let far = self.binary(36, x1, y1);
+        let leave = self.binary(36, far, z1);
+        let start = self.binary(35, enter, zero);
+        let overlaps = self.s.m.cmp(c, pred::OGE, leave, start);
+        let in_range = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
+        // A NaN minimum X disables a child even when FMin/FMax select the other plane.
+        let disabled = self.is_nan_f32(bounds[0]);
+        let yes = self.s.m.bool(true);
+        let enabled = self.s.m.bin(c, Bin::Xor, disabled, yes);
+        let touches = self.s.m.bin(c, Bin::And, overlaps, in_range);
+        (self.s.m.bin(c, Bin::And, touches, enabled), enter)
+    }
+
+    fn bvh_vertices(&mut self, at: NodeAt, kind: V, origin: [V; 3]) -> [[V; 3]; 3] {
+        let c = self.cur;
+        let [ids] = self.bvh_node_words(at, None, 60);
+        let [two, three, stride, mask] = [2, 3, 12, 15].map(|n| self.s.m.i32(n));
+        // The selected byte names the two weighted corners. The remaining corner
+        // comes first, with the same two-bit wrap for unusual ids.
+        let shift = self.s.m.bin(c, Bin::Shl, kind, three);
+        let id = self.s.m.bin(c, Bin::LShr, ids, shift);
+        let i = self.s.m.bin(c, Bin::And, id, three);
+        let j = self.s.m.bin(c, Bin::LShr, id, two);
+        let j = self.s.m.bin(c, Bin::And, j, three);
+        let rest = self.s.m.bin(c, Bin::Sub, three, i);
+        let rest = self.s.m.bin(c, Bin::Sub, rest, j);
+        let first = self.s.m.bin(c, Bin::And, rest, three);
+
+        // Select a packed vertex map before extracting the three four-bit indices.
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let maps = [0, 1, 2, 3].map(|n| self.s.m.i32(bvh::vertex_map(n)));
+        let matches = [zero, one, two].map(|tag| self.s.m.cmp(c, pred::EQ, kind, tag));
+        let map = (0..3).rev().fold(maps[3], |fallback, n| {
+            self.s.m.select(c, matches[n], maps[n], fallback)
+        });
+        [first, i, j].map(|corner| {
+            let bit = self.s.m.bin(c, Bin::Shl, corner, two);
+            let indices = self.s.m.bin(c, Bin::LShr, map, bit);
+            let vertex = self.s.m.bin(c, Bin::And, indices, mask);
+            let offset = self.s.m.bin(c, Bin::Mul, vertex, stride);
+            let xyz = self.bvh_node_words::<3>(at, Some(offset), 0);
+            std::array::from_fn(|axis| {
+                let coord = self.as_float(xyz[axis]);
+                self.s.m.bin(c, Bin::Sub, coord, origin[axis])
+            })
+        })
+    }
+
+    /// Put the dominant direction on Z and shear the triangle into ray space.
+    fn bvh_project(&mut self, ray: &Ray, vertices: [[V; 3]; 3], zero: V) -> [[V; 3]; 3] {
+        let c = self.cur;
+        let [x, y, z] = ray.direction.map(|d| self.unary(6, d));
+        // Ordered comparisons give X, then Y, priority on ties. Negating the
+        // first predicate is significant for unordered inputs.
+        let xy = self.s.m.cmp(c, pred::OGE, x, y);
+        let xz = self.s.m.cmp(c, pred::OGE, x, z);
+        let yz = self.s.m.cmp(c, pred::OGE, y, z);
+        let use_x = self.s.m.bin(c, Bin::And, xy, xz);
+        let yes = self.s.m.bool(true);
+        let other = self.s.m.bin(c, Bin::Xor, xy, yes);
+        let use_y = self.s.m.bin(c, Bin::And, other, yz);
+        let dominant = |l: &mut Self, [x, y, z]: [V; 3]| {
+            let rest = l.s.m.select(c, use_y, y, z);
+            l.s.m.select(c, use_x, x, rest)
+        };
+        let dz = dominant(self, ray.direction);
+        let reverse = self.s.m.cmp(c, pred::OLT, dz, zero);
+        let orient = |l: &mut Self, [x, y, z]: [V; 3]| {
+            let u = dominant(l, [y, z, x]);
+            let v = dominant(l, [z, x, y]);
+            [
+                l.s.m.select(c, reverse, v, u),
+                l.s.m.select(c, reverse, u, v),
+                dominant(l, [x, y, z]),
+            ]
+        };
+        let [dx, dy, _] = orient(self, ray.direction);
+        let scale = dominant(self, ray.inverse);
+        let sx = self.s.m.bin(c, Bin::Mul, dx, scale);
+        let sy = self.s.m.bin(c, Bin::Mul, dy, scale);
+        vertices.map(|point| {
+            let [x, y, z] = orient(self, point);
+            let [u, v] = [(x, sx), (y, sy)].map(|(coord, slope)| {
+                let shift = self.s.m.bin(c, Bin::Mul, slope, z);
+                self.s.m.bin(c, Bin::Sub, coord, shift)
+            });
+            [u, v, self.s.m.bin(c, Bin::Mul, scale, z)]
+        })
     }
 
     /// Emits a watertight Woop-Benthin-Wald ray-triangle intersection test in the
     /// current block, producing `(t_num, det, u_num, v_num)` on hit or [`bvh::MISS`]
     /// on miss, NaN input, or degenerate edge-on incidence.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
-        let c = self.cur;
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        // The triangle's byte of the dword at byte 60: which of its
-        // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
-        let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
-        let id = self.s.m.bin(c, Bin::LShr, id, shift);
-        let i = self.s.m.bin(c, Bin::And, id, k3);
-        let j = self.s.m.bin(c, Bin::LShr, id, k2);
-        let j = self.s.m.bin(c, Bin::And, j, k3);
-        let first = self.s.m.bin(c, Bin::Sub, k3, i);
-        let first = self.s.m.bin(c, Bin::Sub, first, j);
-        let first = self.s.m.bin(c, Bin::And, first, k3);
-        // The node's vertices the triangle is made of, four bits each.
-        let (k0, k1) = (k(self, 0), k(self, 1));
-        let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
-        let (is0, is1, is2) = (
-            self.s.m.cmp(c, pred::EQ, kind, k0),
-            self.s.m.cmp(c, pred::EQ, kind, k1),
-            self.s.m.cmp(c, pred::EQ, kind, k2),
-        );
-        let map = self.s.m.select(c, is2, maps[2], maps[3]);
-        let map = self.s.m.select(c, is1, maps[1], map);
-        let map = self.s.m.select(c, is0, maps[0], map);
-        let mut p = Vec::with_capacity(3);
-        for n in [first, i, j] {
-            let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
-            let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
-            let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
-            // Relative to the ray's origin.
-            let r: Vec<V> = (0..3)
-                .map(|a| {
-                    let f = self.as_float(words[a]);
-                    self.s.m.bin(c, Bin::Sub, f, ray.origin[a])
-                })
-                .collect();
-            p.push([r[0], r[1], r[2]]);
-        }
-        // The ray's largest axis z, and x and y after it in an order that
-        // keeps the winding.
-        let fzero = self.s.m.f32(0);
-        let size = ray.direction.map(|d| self.unary(6, d));
-        let xy = self.s.m.cmp(c, pred::OGE, size[0], size[1]);
-        let xz = self.s.m.cmp(c, pred::OGE, size[0], size[2]);
-        let yz = self.s.m.cmp(c, pred::OGE, size[1], size[2]);
-        let z0 = self.s.m.bin(c, Bin::And, xy, xz);
-        let on = self.s.m.bool(true);
-        let not_xy = self.s.m.bin(c, Bin::Xor, xy, on);
-        let z1 = self.s.m.bin(c, Bin::And, not_xy, yz);
-        // Component (kz + n) % 3 of `q`.
-        let pick = |l: &mut Self, q: [V; 3], n: usize| {
-            let rest = l.s.m.select(c, z1, q[(1 + n) % 3], q[(2 + n) % 3]);
-            l.s.m.select(c, z0, q[n % 3], rest)
-        };
-        let dz = pick(self, ray.direction, 0);
-        let backwards = self.s.m.cmp(c, pred::OLT, dz, fzero);
-        // (x, y, z) of `q`: the two after the largest axis, swapped for a
-        // ray that runs backwards along it.
-        let axes = |l: &mut Self, q: [V; 3]| {
-            let (x, y) = (pick(l, q, 1), pick(l, q, 2));
-            [
-                l.s.m.select(c, backwards, y, x),
-                l.s.m.select(c, backwards, x, y),
-                pick(l, q, 0),
-            ]
-        };
-        let d = axes(self, ray.direction);
-        let sz = pick(self, ray.inverse, 0);
-        let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
-        let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
-        let mut sheared = Vec::with_capacity(3);
-        for r in p {
-            let r = axes(self, r);
-            let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
-            let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
-            let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
-            sheared.push((x, y, z));
-        }
-        let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = sheared[..] else {
-            unreachable!()
-        };
-        // p * q - r * s.
-        let cross = |l: &mut Self, p: V, q: V, r: V, s: V| {
-            let a = l.s.m.bin(c, Bin::Mul, p, q);
-            let b = l.s.m.bin(c, Bin::Mul, r, s);
-            l.s.m.bin(c, Bin::Sub, a, b)
-        };
-        let u = cross(self, cx, by, cy, bx);
-        let v = cross(self, ax, cy, ay, cx);
-        let w = cross(self, bx, ay, by, ax);
-        let any = |l: &mut Self, p: u8| {
-            let a = l.s.m.cmp(c, p, u, fzero);
-            let b = l.s.m.cmp(c, p, v, fzero);
-            let d = l.s.m.cmp(c, p, w, fzero);
-            let a = l.s.m.bin(c, Bin::Or, a, b);
-            l.s.m.bin(c, Bin::Or, a, d)
-        };
-        let behind = any(self, pred::OLT);
-        let before = any(self, pred::OGT);
-        let outside = self.s.m.bin(c, Bin::And, behind, before);
-        let inside = self.s.m.bin(c, Bin::Xor, outside, on);
-        let det = self.s.m.bin(c, Bin::Add, v, w);
-        let det = self.s.m.bin(c, Bin::Add, u, det);
-        let t = self.s.m.bin(c, Bin::Mul, u, az);
-        let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        // The distance is not negative: the numerator has the
-        // denominator's sign (or is 0). Ordered compares: a denominator
-        // of 0 or a NaN is a miss.
-        let front = self.s.m.cmp(c, pred::OGT, det, fzero);
-        let front_ahead = self.s.m.cmp(c, pred::OGE, t, fzero);
-        let front = self.s.m.bin(c, Bin::And, front, front_ahead);
-        let back = self.s.m.cmp(c, pred::OLT, det, fzero);
-        let back_ahead = self.s.m.cmp(c, pred::OLE, t, fzero);
-        let back = self.s.m.bin(c, Bin::And, back, back_ahead);
-        let ahead = self.s.m.bin(c, Bin::Or, front, back);
-        let hit = self.s.m.bin(c, Bin::And, inside, ahead);
-        let miss = bvh::MISS.map(|f| self.s.m.f32(f.to_bits()));
-        let out = [t, det, v, w];
-        std::array::from_fn(|n| {
-            let f = self.s.m.select(c, hit, out[n], miss[n]);
-            self.as_int(f)
+        let block = self.cur;
+        let vertices = self.bvh_vertices(at, kind, ray.origin);
+        let zero = self.s.m.f32(0);
+        let [a, b, c] = self.bvh_project(ray, vertices, zero);
+        let edges = [(c, b), (a, c), (b, a)].map(|(p, q)| {
+            let xy = self.s.m.bin(block, Bin::Mul, p[0], q[1]);
+            let yx = self.s.m.bin(block, Bin::Mul, p[1], q[0]);
+            self.s.m.bin(block, Bin::Sub, xy, yx)
+        });
+        // Both windings include shared edges. Only mixed strict signs are outside.
+        let [negative, positive] = [pred::OLT, pred::OGT].map(|test| {
+            let [x, y, z] = edges.map(|edge| self.s.m.cmp(block, test, edge, zero));
+            let xy = self.s.m.bin(block, Bin::Or, x, y);
+            self.s.m.bin(block, Bin::Or, xy, z)
+        });
+        let mixed = self.s.m.bin(block, Bin::And, negative, positive);
+        let yes = self.s.m.bool(true);
+        let inside = self.s.m.bin(block, Bin::Xor, mixed, yes);
+
+        // Rounding is part of the ABI: u + (v + w), but (u*az + v*bz) + w*cz.
+        let [u, v, w] = edges;
+        let vw = self.s.m.bin(block, Bin::Add, v, w);
+        let det = self.s.m.bin(block, Bin::Add, u, vw);
+        let first = self.s.m.bin(block, Bin::Mul, u, a[2]);
+        let t = [(v, b[2]), (w, c[2])]
+            .into_iter()
+            .fold(first, |sum, (weight, z)| {
+                let term = self.s.m.bin(block, Bin::Mul, weight, z);
+                self.s.m.bin(block, Bin::Add, sum, term)
+            });
+
+        // Zero distance is valid for either winding. A zero determinant or an
+        // unordered comparison must miss. Triangles do not test ray.extent.
+        let [front, back] = [(pred::OGT, pred::OGE), (pred::OLT, pred::OLE)].map(|(sign, side)| {
+            let winding = self.s.m.cmp(block, sign, det, zero);
+            let forward = self.s.m.cmp(block, side, t, zero);
+            self.s.m.bin(block, Bin::And, winding, forward)
+        });
+        let ahead = self.s.m.bin(block, Bin::Or, front, back);
+        let hit = self.s.m.bin(block, Bin::And, inside, ahead);
+        let miss = bvh::MISS.map(|value| self.s.m.f32(value.to_bits()));
+        let result = [t, det, v, w];
+        std::array::from_fn(|lane| {
+            let selected = self.s.m.select(block, hit, result[lane], miss[lane]);
+            self.as_int(selected)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_width_and_nonsequential_ray_registers() {
+        let vgprs = |reg, dwords| Operand::Vector { reg, dwords };
+        let short = [vgprs(245, 11)];
+        let split = [vgprs(255, 1), vgprs(12, 4), vgprs(4, 7)];
+        assert_eq!(
+            ray_registers(&short, false),
+            Ok((
+                245,
+                None,
+                [246, 247, 248, 249, 250, 251, 252, 253, 254, 255]
+            ))
+        );
+        assert_eq!(
+            ray_registers(&split, true),
+            Ok((255, Some(12), [13, 14, 15, 4, 5, 6, 7, 8, 9, 10]))
+        );
+        let invalid = Err("a ray-tracing node test's operands");
+        assert_eq!(ray_registers(&short, true), invalid);
+        assert_eq!(ray_registers(&split, false), invalid);
     }
 }

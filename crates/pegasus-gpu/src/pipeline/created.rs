@@ -39,6 +39,7 @@
 
 mod frames;
 mod lines;
+pub mod recipes;
 mod record;
 mod saving;
 mod startup;

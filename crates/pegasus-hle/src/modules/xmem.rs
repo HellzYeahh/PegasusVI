@@ -7,11 +7,9 @@
 //! on-demand write-combined commits, and 64 KiB physical page aliasing via
 //! Win32 placeholders and coalesced `MapViewOfFile3` views.
 
-#![allow(non_snake_case)]
-// Title code calls these exports through its import table with console-trusted pointers.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -421,12 +419,14 @@ fn compute_va_bounds(xmem_flags: u64) -> (usize, usize) {
 }
 
 pub extern "system" fn XMemVirtualAlloc(
-    base: *mut c_void,
-    size: usize,
-    kind: u32,
-    flags: u64,
-    protect: u32,
+    req_base: *mut c_void,
+    byte_len: usize,
+    alloc_type: u32,
+    xmem_flags: u64,
+    page_prot: u32,
 ) -> *mut c_void {
+    let (base, size, kind, flags, protect) =
+        (req_base, byte_len, alloc_type, xmem_flags, page_prot);
     let orig_kind = kind;
     let orig_protect = protect;
     let (min_va, max_va) = compute_va_bounds(flags);
@@ -610,35 +610,42 @@ pub extern "system" fn XMemVirtualAlloc(
     result
 }
 
-/// Extended query block matching Xbox `XMEM_MEMORY_BASIC_INFORMATION`.
+/// Extended memory query record matching Xbox `XMEM_MEMORY_BASIC_INFORMATION`.
 #[repr(C)]
 pub struct BasicInformation {
-    host: MEMORY_BASIC_INFORMATION,
-    flags: u64,
-    tag_code: u32,
-    tag: [u8; 4],
+    region_info: MEMORY_BASIC_INFORMATION,
+    xmem_flags: u64,
+    tag_id: u32,
+    tag_bytes: [u8; 4],
 }
 
 pub extern "system" fn XMemVirtualQuery(
-    process: HANDLE,
-    address: *const c_void,
-    out: *mut BasicInformation,
+    proc_handle: HANDLE,
+    query_addr: *const c_void,
+    out_info: *mut BasicInformation,
 ) -> BOOL {
-    let mbi_size = size_of::<MEMORY_BASIC_INFORMATION>();
-    // SAFETY: caller provides writable `BasicInformation`; `VirtualQueryEx` rejects null.
-    unsafe {
-        if VirtualQueryEx(process, address, out.cast(), mbi_size) == 0 {
-            return 0;
-        }
-        let info = &mut *out;
-        info.flags = if info.host.State == MEM_COMMIT {
-            XMEM_FLAG_GRAPHICS
-        } else {
-            0
-        };
-        info.tag_code = 0;
-        info.tag = [0; 4];
+    if out_info.is_null() {
+        return 0;
     }
+    let mut base_mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: Queries virtual memory region info into local `base_mbi`.
+    let queried = unsafe { VirtualQueryEx(proc_handle, query_addr, &mut base_mbi, MBI_LEN) };
+    if queried == 0 {
+        return 0;
+    }
+    let xmem_flags = if base_mbi.State == MEM_COMMIT {
+        XMEM_FLAG_GRAPHICS
+    } else {
+        0
+    };
+    let filled = BasicInformation {
+        region_info: base_mbi,
+        xmem_flags,
+        tag_id: 0,
+        tag_bytes: [0; 4],
+    };
+    // SAFETY: `out_info` checked non-null; caller owns writable `BasicInformation`.
+    unsafe { out_info.write(filled) };
     1
 }
 
@@ -720,7 +727,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         return std::ptr::null_mut();
     };
     // SAFETY: `layout.size() >= align >= 16 > 0`.
-    let raw_mem = unsafe { alloc(layout) };
+    let raw_mem = unsafe { rust_alloc(layout) };
     if raw_mem.is_null() {
         return std::ptr::null_mut();
     }
@@ -747,7 +754,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user_ptr = address.cast::<u8>();
         let [total_size, align] = user_ptr.sub(BLOCK_META_BYTES).cast::<[usize; 2]>().read();
-        dealloc(
+        rust_dealloc(
             user_ptr.sub(align),
             Layout::from_size_align_unchecked(total_size, align),
         );
@@ -1001,12 +1008,12 @@ impl BackingSection {
                 let (_, sim_limit) = pegasus_core::sim::clamp_commit(committed, limit, real_phys);
                 perf.CommitLimit = (sim_limit / page) as usize;
             }
-            let perf_info = has_perf.then_some(&perf);
-            let diagnosis = format_commit_limit_diagnostic(byte_len, &os_err, perf_info);
+            let diagnosis =
+                format_commit_limit_diagnostic(byte_len, &os_err, has_perf.then_some(&perf));
             pegasus_loader::log_crash(&diagnosis);
-        } else {
-            tracing::warn!(byte_len, error = %os_err, "xmem: VirtualAlloc(MEM_COMMIT) on view failed");
+            return false;
         }
+        tracing::warn!(byte_len, error = %os_err, "xmem: VirtualAlloc(MEM_COMMIT) on view failed");
         false
     }
 }
@@ -1331,6 +1338,8 @@ impl PhysicalArena {
         fresh_span: (usize, usize),
     ) -> bool {
         let try_map = |section_handle: HANDLE, slot_start: usize| {
+            let sec_offset = (slot_start * PAGE_BYTES) as u64;
+            let map_flags = MEM_REPLACE_PLACEHOLDER;
             pegasus_gpu::mapping_call(false, || {
                 // SAFETY: replaces an exact placeholder matching `[base, base + len)`.
                 unsafe {
@@ -1338,9 +1347,9 @@ impl PhysicalArena {
                         section_handle,
                         GetCurrentProcess(),
                         base as *const c_void,
-                        (slot_start * PAGE_BYTES) as u64,
+                        sec_offset,
                         len,
-                        MEM_REPLACE_PLACEHOLDER,
+                        map_flags,
                         PAGE_READWRITE,
                         std::ptr::null_mut(),
                         0,
@@ -1587,10 +1596,11 @@ fn query_mapped_pages_nonblocking(
 // === Physical Page Exports (`XMemAllocate/Free/Map/MapScatterPhysicalPages`) ===
 
 pub extern "system" fn XMemAllocatePhysicalPages(
-    flags: u64,
-    count: *mut usize,
-    pages: *mut usize,
+    xmem_flags: u64,
+    io_count: *mut usize,
+    out_pfns: *mut usize,
 ) -> BOOL {
+    let (flags, count, pages) = (xmem_flags, io_count, out_pfns);
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1672,10 +1682,11 @@ fn record_mapping_origin(page_count: usize, is_map: bool) {
 }
 
 pub extern "system" fn XMemMapPhysicalPages(
-    address: *mut c_void,
-    n: usize,
-    pages: *const usize,
+    target_va: *mut c_void,
+    page_count: usize,
+    pfn_list: *const usize,
 ) -> *mut c_void {
+    let (address, n, pages) = (target_va, page_count, pfn_list);
     use pegasus_gpu::{ShortView, mapping_note};
     let base_va = address as usize;
     let is_map = !pages.is_null();
@@ -1749,10 +1760,11 @@ pub extern "system" fn XMemMapPhysicalPages(
 }
 
 pub extern "system" fn XMemMapPhysicalPagesScatter(
-    addresses: *const *mut c_void,
-    n: usize,
-    pages: *const usize,
+    target_vas: *const *mut c_void,
+    entry_count: usize,
+    pfn_list: *const usize,
 ) -> BOOL {
+    let (addresses, n, pages) = (target_vas, entry_count, pfn_list);
     use pegasus_gpu::mapping_note;
     if addresses.is_null() {
         return 0;
@@ -1848,26 +1860,35 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 
 // === Working Set Budget & System Memory Transfer ===
 
-/// Console `XMEM_WORKING_SET_STATISTICS` layout.
+/// Paired `(limit, used)` memory accounting slot inside `XMEM_WORKING_SET_STATISTICS`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MemoryBudgetPair {
+    pub limit: usize,
+    pub used: usize,
+}
+
+/// Console `XMEM_WORKING_SET_STATISTICS` ABI structure (`0x50` bytes on x64).
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSet {
-    pub title_limit: usize,
-    pub title_used: usize,
-    pub tools_limit: usize,
-    pub tools_used: usize,
+    pub title: MemoryBudgetPair,
+    pub tools: MemoryBudgetPair,
     pub stack_used: u32,
     pub physical_pages: u32,
-    pub gpu_optimal_limit: usize,
-    pub gpu_optimal_used: usize,
-    pub tools_gpu_optimal_limit: usize,
-    pub tools_gpu_optimal_used: usize,
+    pub gpu_optimal: MemoryBudgetPair,
+    pub tools_gpu_optimal: MemoryBudgetPair,
     pub kernel_pool_used: u32,
     pub kernel_pool_limit: u32,
 }
 
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
-    if out.is_null() {
+const _: () = assert!(size_of::<WorkingSet>() == 0x50);
+
+pub extern "system" fn XMemGetWorkingSetStatistics(
+    selector: u32,
+    stats_out: *mut WorkingSet,
+) -> BOOL {
+    if stats_out.is_null() {
         return 0;
     }
     let mut proc_mem = PROCESS_MEMORY_COUNTERS {
@@ -1877,10 +1898,16 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: queries current process memory counters into sized struct.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut proc_mem, proc_mem.cb) };
     let (gpu_optimal, standard) = pegasus_gpu::console::current().title_memory();
+    let title_cap = gpu_optimal + standard - TRANSFERRED_BYTES.load(Ordering::Relaxed);
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED_BYTES.load(Ordering::Relaxed),
-        title_used: proc_mem.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
+        title: MemoryBudgetPair {
+            limit: title_cap,
+            used: proc_mem.PagefileUsage,
+        },
+        gpu_optimal: MemoryBudgetPair {
+            limit: gpu_optimal,
+            used: 0,
+        },
         ..Default::default()
     };
     static QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1888,14 +1915,14 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if seq.is_multiple_of(1024) {
         tracing::debug!(
             query = seq + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
+            which = selector,
+            limit_mb = stats.title.limit >> 20,
+            used_mb = stats.title.used >> 20,
             "xmem: reported working-set statistics to title"
         );
     }
-    // SAFETY: `out` checked non-null; caller owns writable `WorkingSet`.
-    unsafe { out.write(stats) };
+    // SAFETY: `stats_out` checked non-null; caller owns writable `WorkingSet`.
+    unsafe { stats_out.write(stats) };
     1
 }
 
@@ -1933,30 +1960,33 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
+    const XMEM_DLLS: &[&str] = &["xmem.dll"];
     pegasus_gpu::regions::mapped_pages_from(query_mapped_pages_nonblocking);
+    let export_list = vec![
+        hle_export!(XMemAlloc),
+        hle_export!(XMemAllocDefault),
+        hle_export!(XMemAllocatePhysicalPages),
+        hle_export!(XMemFree),
+        hle_export!(XMemFreeDefault),
+        hle_export!(XMemFreePhysicalPages),
+        hle_export!(XMemGetWorkingSetStatistics),
+        hle_export!(XMemIsToolsMemAvailable),
+        hle_export!(XMemMapPhysicalPages),
+        hle_export!(XMemMapPhysicalPagesScatter),
+        hle_export!(XMemTransferMemory),
+        hle_export!(XMemVirtualAlloc),
+        hle_export!(XMemVirtualQuery),
+    ];
     HleModule {
         name: "xmem",
-        dlls: &["xmem.dll"],
-        exports: vec![
-            hle_export!(XMemAlloc),
-            hle_export!(XMemFree),
-            hle_export!(XMemAllocDefault),
-            hle_export!(XMemFreeDefault),
-            hle_export!(XMemIsToolsMemAvailable),
-            hle_export!(XMemAllocatePhysicalPages),
-            hle_export!(XMemFreePhysicalPages),
-            hle_export!(XMemMapPhysicalPages),
-            hle_export!(XMemMapPhysicalPagesScatter),
-            hle_export!(XMemVirtualAlloc),
-            hle_export!(XMemVirtualQuery),
-            hle_export!(XMemGetWorkingSetStatistics),
-            hle_export!(XMemTransferMemory),
-        ],
+        dlls: XMEM_DLLS,
+        exports: export_list,
     }
 }
 
+// Unit tests covering physical page allocation, placeholder coalescing, VA bounds, and 2 MiB large-page guards.
 #[cfg(test)]
-mod tests {
+mod xmem_tests {
     use super::*;
 
     const TEST_RESERVATION_PAGES: usize = 16;

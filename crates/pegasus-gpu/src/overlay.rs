@@ -1098,11 +1098,9 @@ unsafe fn pack_rgb_surface(pic: &Bitmap, fmt: SurfaceFormat, dst: *mut u8, row_p
                     ];
                     // SAFETY: `col < w` stays within row stride.
                     unsafe {
-                        dst_row
-                            .add(col * 8)
-                            .cast::<[u16; 4]>()
-                            .write_unaligned(half4)
-                    };
+                        let dst_texel = dst_row.add(col * 8).cast::<[u16; 4]>();
+                        dst_texel.write_unaligned(half4);
+                    }
                 }
             }
         }
@@ -1622,9 +1620,10 @@ mod uploader {
     }
 }
 
+// Unit test for HDR10 PQ RGB10A2 overlay surface packing.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod overlay_unit_tests {
+    use super::{Bitmap, SurfaceFormat, pack_rgb_surface};
 
     #[test]
     fn overlay_pq_packer_targets_calibrated_paper_white_and_tracks_changes() {

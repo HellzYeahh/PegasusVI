@@ -2,6 +2,7 @@
 
 pub mod preview;
 pub mod render;
+mod setup;
 pub mod widgets;
 pub mod window;
 
@@ -15,6 +16,7 @@ use crate::health::{self, HealthAction, HealthReport};
 use crate::runtime::{LauncherConfig, settings_ini_path};
 use crate::saves_mods::{self, ModItem, SaveSlotSummary};
 use crate::settings_io::{self, ConsoleProfile, FrameGenPreset, HudMode, Provider, QuickSettings};
+use crate::shaders::prepare::{Control, View};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::updater::{self, ReleaseInfo, RollbackSnapshot};
 
@@ -53,7 +55,7 @@ impl Tab {
         match self {
             Self::Play => "Play & Quick Configuration",
             Self::Health => "PC Health & 1-Click Auto-Fix",
-            Self::Shaders => "Offline Shader Cache Pre-Warmer",
+            Self::Shaders => "Prepare Game",
             Self::ModsSaves => "Save Migrator & Mod Manager",
             Self::CrashDoctor => "Plain-English Crash Doctor",
             Self::Updates => "GTAHub Releases, DLSS & Rollback",
@@ -68,9 +70,7 @@ impl Tab {
             Self::Health => {
                 "Live DXGI, D3D12 ReBAR, CPUID CLZERO, Agility SDK 1.621.0 & driver checks"
             }
-            Self::Shaders => {
-                "Commit-aware warm manifest inspection & silent background pipeline warming"
-            }
+            Self::Shaders => "Local shader translation and pipeline preparation",
             Self::ModsSaves => {
                 "SHA-256 verified backup-first save migration & non-destructive mod toggling"
             }
@@ -106,6 +106,8 @@ pub enum ToastTone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionId {
     SelectTab(Tab),
+    EasySetup,
+    Setup(setup::Action),
     LaunchGame,
     LocateGame,
     OpenRuntimeFolder,
@@ -121,6 +123,8 @@ pub enum ActionId {
     ToggleD3d12Debug,
     RescanHealth,
     RunHealthAction(HealthAction),
+    PrepareGame,
+    PrepareControl(Control),
     StartPrewarm,
     CancelPrewarm,
     RefreshShaderStats,
@@ -145,6 +149,36 @@ pub enum ActionId {
     CreateRollbackSnapshot,
     RestoreSnapshot(usize),
     OpenRollbackFolder,
+}
+
+impl ActionId {
+    // Direct CLI sessions are outside the launcher's child tracking.
+    fn requires_idle_runtime(&self) -> bool {
+        use ActionId::*;
+        !matches!(
+            self,
+            SelectTab(_)
+                | PrepareControl(_)
+                | CancelPrewarm
+                | CancelUpdateJob
+                | OpenRuntimeFolder
+                | OpenCacheFolder
+                | OpenLogsFolder
+                | OpenModsFolder
+                | OpenSavesFolder
+                | OpenRollbackFolder
+                | CopySafeReport
+                | Setup(
+                    setup::Action::Cancel
+                        | setup::Action::Back
+                        | setup::Action::Skip
+                        | setup::Action::Finish
+                        | setup::Action::ViewFiles
+                        | setup::Action::Next
+                        | setup::Action::Previous
+                )
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -186,11 +220,16 @@ pub struct LauncherState {
     pub scroll_y: [f32; 6],
     pub max_scroll_y: [f32; 6],
 
+    pub setup: setup::Setup,
     pub config: LauncherConfig,
     pub quick_settings: QuickSettings,
     pub hardware: HardwareProfile,
     pub health: HealthReport,
     pub shaders: ShaderCacheStats,
+    pub prepare: View,
+    pub game_running: bool,
+    pub closing: bool,
+    pub snapshot_busy: bool,
     pub prewarm: PrewarmProgress,
     pub confirm_clear_cache: bool,
     pub saves: SaveSlotSummary,
@@ -205,10 +244,14 @@ pub struct LauncherState {
 
 impl LauncherState {
     pub fn load_initial(runtime_root: PathBuf) -> Self {
+        let hardware = HardwareProfile::probe(&runtime_root);
+        Self::with_hardware(runtime_root, hardware)
+    }
+
+    fn with_hardware(runtime_root: PathBuf, hardware: HardwareProfile) -> Self {
         let config = LauncherConfig::load(&runtime_root);
         let ini_path = settings_ini_path(&runtime_root);
         let quick_settings = settings_io::load_quick_settings(&ini_path);
-        let hardware = HardwareProfile::probe(&runtime_root);
         let health = health::run_health_checks(&runtime_root, &config, &hardware);
         let shaders = shaders::inspect_shader_cache(&runtime_root);
         let saves = saves_mods::inspect_saves(&runtime_root);
@@ -247,6 +290,7 @@ impl LauncherState {
 
         Self {
             runtime_root,
+            setup: setup::Setup::default(),
             active_tab: Tab::Play,
             hovered_action: None,
             scroll_y: [0.0; 6],
@@ -256,6 +300,10 @@ impl LauncherState {
             hardware,
             health,
             shaders,
+            prepare: View::default(),
+            game_running: false,
+            closing: false,
+            snapshot_busy: false,
             prewarm: PrewarmProgress::default(),
             confirm_clear_cache: false,
             saves,
@@ -265,6 +313,109 @@ impl LauncherState {
             toast_text,
             toast_tone: ToastTone::Info,
             busy_label: None,
+        }
+    }
+
+    fn displayed_game_dir(&self) -> Option<&std::path::Path> {
+        self.config.game_dir.as_deref().map(|dir| {
+            // Software fixture screenshots must never include host directories.
+            if cfg!(test) {
+                std::path::Path::new(r"<drive>\Games\Example")
+            } else {
+                dir
+            }
+        })
+    }
+
+    // A fresh on-disk manifest is enough to foreground Play for a returning
+    // player. Only the worker's final checked report can say "Ready".
+    fn prefer_play(&self) -> bool {
+        !self.prepare.active()
+            && !self.prewarm.running
+            && !self.game_running
+            && self.config.title_exe().is_some()
+            && match self.prepare.outcome {
+                Some(outcome) => outcome == crate::shaders::prepare::Outcome::Ready,
+                None => {
+                    self.shaders.freshness == crate::shaders::CacheFreshness::WarmAndFresh
+                        && self.shaders.manifest_entries > 0
+                }
+            }
+    }
+
+    fn prepare_status(&self) -> String {
+        if self.game_running {
+            "Game running · Close the game to prepare or change settings.".into()
+        } else if self.prewarm.running {
+            "Legacy warm-up · Game running in the background".into()
+        } else if !self.prepare.active() && self.config.title_exe().is_none() {
+            "Locate the game to prepare shaders or play.".into()
+        } else if self.prepare.outcome.is_none() && self.prefer_play() {
+            "Warm cache · You can prepare again from Shaders.".into()
+        } else {
+            self.prepare.status()
+        }
+    }
+
+    fn can_open_setup(&self) -> bool {
+        self.allows(&ActionId::EasySetup)
+    }
+
+    // All hit tests and dispatch paths (including shortcuts and stale mouse hits)
+    // use the same gate. A modal owns the entire surface, even during a job.
+    pub fn allows(&self, action: &ActionId) -> bool {
+        if self.closing || !self.setup.allows(action) {
+            return false;
+        }
+        if matches!(action, ActionId::CancelPrewarm) {
+            return self.prewarm.running;
+        }
+        if matches!(action, ActionId::CancelUpdateJob) {
+            return self.updates.downloading || self.updates.checking;
+        }
+        if !allows_action(
+            action,
+            &self.prepare,
+            self.game_running || self.prewarm.running,
+            self.updates.checking || self.updates.downloading || self.snapshot_busy,
+            self.busy_label.is_some(),
+        ) {
+            return false;
+        }
+        match action {
+            ActionId::PrepareGame
+            | ActionId::LaunchGame
+            | ActionId::StartPrewarm
+            | ActionId::Setup(setup::Action::Prepare) => self.config.title_exe().is_some(),
+            _ => true,
+        }
+    }
+
+    // Closing the launcher leaves a separately launched game alone. Workers
+    // that own files or child pipes must drain before their window goes away.
+    fn worker_active(&self) -> bool {
+        self.setup.job.is_some()
+            || self.prepare.active()
+            || self.prewarm.running
+            || self.updates.checking
+            || self.updates.downloading
+            || self.snapshot_busy
+            || self.busy_label.is_some()
+    }
+
+    fn invalidate_preparation(&mut self) {
+        if !self.prepare.active() {
+            if self
+                .prepare
+                .outcome
+                .is_some_and(|o| o.notice() == self.toast_text)
+            {
+                self.set_toast(
+                    ToastTone::Info,
+                    "Run Prepare Game again for the current settings.",
+                );
+            }
+            self.prepare = View::default();
         }
     }
 
@@ -301,5 +452,78 @@ impl LauncherState {
     pub fn has_newer_release(&self) -> bool {
         self.latest_release()
             .is_some_and(|r| updater::is_newer_version(&r.tag_name, pegasus_core::VERSION))
+    }
+}
+
+fn allows_action(
+    action: &ActionId,
+    prepare: &View,
+    playing: bool,
+    updating: bool,
+    busy: bool,
+) -> bool {
+    use ActionId::*;
+    if let PrepareControl(control) = action {
+        return prepare.allows(*control);
+    }
+    if prepare.active() || playing || updating || busy {
+        return matches!(
+            action,
+            SelectTab(_)
+                | OpenRuntimeFolder
+                | OpenLogsFolder
+                | OpenModsFolder
+                | OpenSavesFolder
+                | OpenRollbackFolder
+                | CopySafeReport
+        );
+    }
+    true
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+    use ActionId::*;
+
+    #[test]
+    fn preparing_allows_navigation_and_controls_but_blocks_conflicting_actions() {
+        let active = View::begin();
+        let allowed = |action| allows_action(&action, &active, false, false, false);
+        for tab in Tab::ALL {
+            assert!(allowed(SelectTab(tab)));
+        }
+        assert!(allowed(PrepareControl(Control::Pause)));
+        assert!(allowed(PrepareControl(Control::Cancel)));
+        assert!(!allowed(PrepareControl(Control::Resume)));
+        for action in [
+            LaunchGame,
+            PrepareGame,
+            StartPrewarm,
+            LocateGame,
+            ToggleD3d12Debug,
+            SetConsoleProfile(ConsoleProfile::SeriesS),
+            RefreshShaderStats,
+            ClearShaderCache,
+            CheckUpdates,
+            InstallLatestRelease,
+            InstallDlssSrFg,
+            InstallDlssRr,
+            RestoreSnapshot(0),
+            CreateRollbackSnapshot,
+        ] {
+            assert!(!allowed(action));
+        }
+    }
+
+    #[test]
+    fn conflicting_workers_block_start_in_both_directions() {
+        let idle = View::default();
+        for action in [PrepareGame, LaunchGame, ClearShaderCache, StartPrewarm] {
+            assert!(allows_action(&action, &idle, false, false, false));
+            assert!(!allows_action(&action, &idle, true, false, false));
+            assert!(!allows_action(&action, &idle, false, true, false));
+        }
+        assert!(!allows_action(&PrepareGame, &idle, false, false, true));
     }
 }

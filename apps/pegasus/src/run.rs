@@ -90,7 +90,10 @@ fn env_console_override() -> Option<Console> {
     None
 }
 
-fn select_console_profile(cli_choice: Option<CliConsole>, settings_file: &Path) -> Console {
+pub(crate) fn select_console_profile(
+    cli_choice: Option<CliConsole>,
+    settings_file: &Path,
+) -> Console {
     cli_choice
         .map(Console::from)
         .or_else(env_console_override)
@@ -140,6 +143,7 @@ fn is_title_provided_dll(host_policy: &HostPolicy, dll_name: &str) -> bool {
 pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     pegasus_hle::modules::lifecycle::wait_for_previous();
     let config = pegasus_core::Config::load()?;
+    let _cache_access = crate::prepare::run_access(&config)?;
     let raw_image = std::fs::read(opts.exe)
         .with_context(|| format!("reading title image {}", opts.exe.display()))?;
     let prepared = pegasus_loader::prepare(&raw_image)?;
@@ -165,9 +169,8 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     {
         pegasus_hle::modules::d3d12x::feed_watchdog_at(hb_addr);
     }
-    // Release raw/patched file buffers (~230 MiB) now that the PE is mapped from disk.
-    drop(prepared);
-    drop(raw_image);
+    // Release raw and patched buffers (~230 MiB) once the PE image is mapped.
+    drop((prepared, raw_image));
 
     pegasus_hle::runtime::set_main_image(mapped.base());
     pegasus_hle::runtime::set_image_path(mapped.base(), opts.exe);
@@ -206,8 +209,8 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     };
     let settings_path = title_meta.settings_file();
     let console = select_console_profile(opts.console, &settings_path);
-    // The catalog selects the composite when it is first scanned. Apply the
-    // title's saved preference before that scan and any pipeline warmup.
+    // Apply the title's saved local-exposure preference before scanning the shader
+    // override catalog and any pipeline warmup.
     pegasus_hle::modules::d3d12x::shader_replace::load_title_overrides(
         pegasus_hle::settings::local_exposure_disabled(&settings_path),
     )
@@ -283,15 +286,7 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     let title_img = TitleImage::new(mapped.base());
     let image_base = title_img.base();
     let output = pegasus_hle::settings::requested_resolution();
-    if let Some(custom_res) = output {
-        title_hooks::ui_pool_for_resolution(
-            &build_hash,
-            title_img,
-            matches!(console, Console::SeriesS),
-            custom_res,
-        )?;
-        title_hooks::hud_safeframe(&build_hash, title_img, custom_res)?;
-    }
+    apply_custom_resolution_hooks(&build_hash, title_img, console, output)?;
     title_hooks::gameplay_view(
         &build_hash,
         title_img,
@@ -331,8 +326,8 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     title_hooks::global_tables(&build_hash, title_img);
     title_hooks::descriptor_tables(&build_hash, title_img);
     title_hooks::wcheap_final(&build_hash, title_img);
-    // Also unwind a partial startup. On normal exit the title has joined
-    // before this guard, and the host and window still exist.
+
+    // Ensure upscaler runtimes tear down cleanly on both normal exit and early startup unwinds.
     struct UpscalerGuard;
     impl Drop for UpscalerGuard {
         fn drop(&mut self) {
@@ -342,6 +337,7 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
         }
     }
     let _upscalers = UpscalerGuard;
+
     hook_upscaler_stack(&build_hash, &mapped, title_img)?;
     title_hooks::view_pool_free(&build_hash, title_img);
     title_hooks::stream_band_choice(&build_hash, title_img);
@@ -543,8 +539,7 @@ fn hook_upscaler_stack(build_hash: &str, mapped: &LoadedImage, img: TitleImage) 
             }
         }
     }
-    // Probe independently of NGX/FFX so an XeSS-only machine can use the
-    // same title imports and the same camera and FG probes below.
+    // Probe XeSS independently so Intel/non-NGX rigs share the same hook plumbing.
     if let Some(result) = hle_dlss::probe_xess_at_startup() {
         match result {
             Ok(summary) => {
@@ -701,8 +696,23 @@ impl ReentrantLoaderLock {
     }
 }
 
+fn apply_custom_resolution_hooks(
+    build_hash: &str,
+    title_img: TitleImage,
+    console: Console,
+    output: Option<(u32, u32)>,
+) -> anyhow::Result<()> {
+    let Some(dims) = output else {
+        return Ok(());
+    };
+    let series_s_mode = matches!(console, Console::SeriesS);
+    title_hooks::ui_pool_for_resolution(build_hash, title_img, series_s_mode, dims)?;
+    title_hooks::hud_safeframe(build_hash, title_img, dims)?;
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+mod run_unit_tests {
     use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
@@ -721,45 +731,24 @@ mod tests {
 
     #[test]
     fn prompt_style_startup_selection_prefers_pc_unless_pad_mode_or_explicit() {
-        assert_eq!(
-            choose_initial_prompt_style(PromptPreference::Pc, ControlsMode::Pad, || panic!(
-                "pad probed"
-            )),
-            Some(Style::KeyCaps)
-        );
-        assert_eq!(
-            choose_initial_prompt_style(PromptPreference::Xbox, ControlsMode::Mnk, || panic!(
-                "pad probed"
-            )),
-            None
-        );
-        assert_eq!(
-            choose_initial_prompt_style(
-                PromptPreference::PlayStation,
-                ControlsMode::Mnk,
-                || panic!("pad probed")
-            ),
-            Some(Style::PlayStation)
-        );
-        assert_eq!(
-            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Mnk, || panic!(
-                "pad probed"
-            )),
-            Some(Style::KeyCaps)
-        );
-        assert_eq!(
-            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Auto, || panic!(
-                "pad probed"
-            )),
-            Some(Style::KeyCaps)
-        );
-        assert_eq!(
-            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || true),
-            Some(Style::PlayStation)
-        );
-        assert_eq!(
-            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || false),
-            None
-        );
+        let no_probe = || panic!("pad probe unexpectedly called");
+        let (pad, mnk, auto) = (ControlsMode::Pad, ControlsMode::Mnk, ControlsMode::Auto);
+        let direct_cases = [
+            (PromptPreference::Pc, pad, Some(Style::KeyCaps)),
+            (PromptPreference::Xbox, mnk, None),
+            (PromptPreference::PlayStation, mnk, Some(Style::PlayStation)),
+            (PromptPreference::Auto, mnk, Some(Style::KeyCaps)),
+            (PromptPreference::Auto, auto, Some(Style::KeyCaps)),
+        ];
+        for (pref, mode, expected) in direct_cases {
+            let actual = choose_initial_prompt_style(pref, mode, no_probe);
+            assert_eq!(actual, expected, "pref={pref:?} mode={mode:?}");
+        }
+        let sony_pad =
+            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || true);
+        assert_eq!(sony_pad, Some(Style::PlayStation));
+        let xbox_pad =
+            choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || false);
+        assert_eq!(xbox_pad, None);
     }
 }

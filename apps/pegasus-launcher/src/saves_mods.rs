@@ -1,14 +1,16 @@
 //! Tab 4: 1-Click Backup-Safe SHA-256 Verified Save Migrator & Non-Destructive Mod Manager.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
 
-use crate::crypto::sha256_file;
-use crate::runtime::{format_timestamp_compact, format_timestamp_display};
+mod migration;
+
+use crate::runtime::format_timestamp_display;
+pub use migration::*;
 
 pub const TITLE_ID: &str = "7952987A";
 
@@ -93,13 +95,14 @@ pub fn inspect_saves(runtime_root: &Path) -> SaveSlotSummary {
         if !cand.is_dir() {
             return;
         }
-        if let (Some(c1), Ok(c2)) = (&dest_canon, fs::canonicalize(&cand)) {
-            if c1 == &c2 {
-                return;
-            }
+        if let (Some(c1), Ok(c2)) = (&dest_canon, fs::canonicalize(&cand))
+            && c1 == &c2
+        {
+            return;
         }
         let has_files = WalkDir::new(&cand)
-            .max_depth(3)
+            .follow_root_links(false)
+            .max_depth(5)
             .into_iter()
             .flatten()
             .any(|e| e.file_type().is_file());
@@ -123,14 +126,14 @@ pub fn inspect_saves(runtime_root: &Path) -> SaveSlotSummary {
                 .join("saves"),
         );
     }
-    if let Some(parent) = runtime_root.parent() {
-        if let Ok(rd) = fs::read_dir(parent) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    push_candidate(p.join("data").join(TITLE_ID).join("saves"));
-                    push_candidate(p.join("saves"));
-                }
+    if let Some(parent) = runtime_root.parent()
+        && let Ok(rd) = fs::read_dir(parent)
+    {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                push_candidate(saves_dir(&p));
+                push_candidate(p.join("saves"));
             }
         }
     }
@@ -145,19 +148,6 @@ pub fn inspect_saves(runtime_root: &Path) -> SaveSlotSummary {
     }
 }
 
-/// Validates a relative path so copy operations can never escape the target directory.
-fn validate_safe_rel_path(rel: &Path) -> Result<()> {
-    if rel.is_absolute() {
-        bail!("refusing absolute relative path: {}", rel.display());
-    }
-    for comp in rel.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            bail!("refusing traversal component in path: {}", rel.display());
-        }
-    }
-    Ok(())
-}
-
 /// Validates a single mod filename/folder name strictly against path traversal.
 pub fn validate_single_name(name: &str) -> Result<()> {
     if name.is_empty()
@@ -169,155 +159,6 @@ pub fn validate_single_name(name: &str) -> Result<()> {
         bail!("invalid mod entry name: {name}");
     }
     Ok(())
-}
-
-/// Creates a timestamped backup of `data\7952987A\saves\` into `backups\saves_<YYYYMMDD_HHMMSS>\`
-/// and verifies every copied file via SHA-256.
-pub fn backup_current_saves(runtime_root: &Path) -> Result<Option<(PathBuf, usize)>> {
-    let src = saves_dir(runtime_root);
-    if !src.is_dir() {
-        return Ok(None);
-    }
-    let files: Vec<PathBuf> = WalkDir::new(&src)
-        .into_iter()
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .collect();
-    if files.is_empty() {
-        return Ok(None);
-    }
-
-    let stamp = format_timestamp_compact(SystemTime::now());
-    let mut dst_root = backups_root(runtime_root).join(format!("saves_{stamp}"));
-    let mut suffix = 1u32;
-    while dst_root.exists() {
-        dst_root = backups_root(runtime_root).join(format!("saves_{stamp}_{suffix}"));
-        suffix += 1;
-    }
-    fs::create_dir_all(&dst_root)
-        .with_context(|| format!("creating backup dir {}", dst_root.display()))?;
-
-    let mut copied = 0usize;
-    for src_file in files {
-        let rel = src_file
-            .strip_prefix(&src)
-            .context("computing relative save path")?;
-        validate_safe_rel_path(rel)?;
-        let dst_file = dst_root.join(rel);
-        if let Some(parent) = dst_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&src_file, &dst_file).with_context(|| {
-            format!(
-                "backing up {} -> {}",
-                src_file.display(),
-                dst_file.display()
-            )
-        })?;
-        let src_hash = sha256_file(&src_file)?;
-        let dst_hash = sha256_file(&dst_file)?;
-        if src_hash != dst_hash {
-            bail!(
-                "SHA-256 verification failed during backup for {}",
-                rel.display()
-            );
-        }
-        copied += 1;
-    }
-
-    Ok(Some((dst_root, copied)))
-}
-
-/// Migrates saves from `source_dir` into `data\7952987A\saves\`:
-/// 1. Refuses if `source_dir` is identical to destination or empty.
-/// 2. ALWAYS backs up any existing destination saves into `backups\saves_<timestamp>\` first.
-/// 3. Copies every file and verifies exact SHA-256 equality via Windows CNG `BCrypt`.
-pub fn migrate_saves_safely(source_dir: &Path, runtime_root: &Path) -> Result<MigrateReport> {
-    if !source_dir.is_dir() {
-        bail!(
-            "source save folder does not exist: {}",
-            source_dir.display()
-        );
-    }
-    let dest = saves_dir(runtime_root);
-    if let (Ok(c_src), Ok(c_dst)) = (fs::canonicalize(source_dir), fs::canonicalize(&dest)) {
-        if c_src == c_dst {
-            bail!("source folder is already the active saves directory");
-        }
-    }
-
-    // If user picked a parent folder containing `data\7952987A\saves`, resolve cleanly into it.
-    let effective_src = if source_dir
-        .join("data")
-        .join(TITLE_ID)
-        .join("saves")
-        .is_dir()
-    {
-        source_dir.join("data").join(TITLE_ID).join("saves")
-    } else if source_dir.join(TITLE_ID).join("saves").is_dir() {
-        source_dir.join(TITLE_ID).join("saves")
-    } else if source_dir.join("saves").is_dir() {
-        source_dir.join("saves")
-    } else {
-        source_dir.to_path_buf()
-    };
-
-    let src_files: Vec<PathBuf> = WalkDir::new(&effective_src)
-        .into_iter()
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .collect();
-    if src_files.is_empty() {
-        bail!("no save files found under {}", effective_src.display());
-    }
-
-    // Step 1: Mandatory timestamped backup of any existing saves BEFORE modifying destination.
-    let backup_dir = backup_current_saves(runtime_root)?.map(|(p, _)| p);
-
-    fs::create_dir_all(&dest)
-        .with_context(|| format!("creating saves destination {}", dest.display()))?;
-
-    let mut files_copied = 0usize;
-    let mut bytes_copied = 0u64;
-    let mut sha256_verified = 0usize;
-
-    for src_file in src_files {
-        let rel = src_file
-            .strip_prefix(&effective_src)
-            .context("computing relative source save path")?;
-        validate_safe_rel_path(rel)?;
-        let dst_file = dest.join(rel);
-        if let Some(parent) = dst_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let n = fs::copy(&src_file, &dst_file).with_context(|| {
-            format!(
-                "copying save {} -> {}",
-                src_file.display(),
-                dst_file.display()
-            )
-        })?;
-        let src_hash = sha256_file(&src_file)?;
-        let dst_hash = sha256_file(&dst_file)?;
-        if src_hash != dst_hash {
-            bail!(
-                "SHA-256 verification mismatch after migrating {} (src={src_hash}, dst={dst_hash})",
-                rel.display()
-            );
-        }
-        files_copied += 1;
-        bytes_copied += n;
-        sha256_verified += 1;
-    }
-
-    Ok(MigrateReport {
-        backup_dir,
-        files_copied,
-        bytes_copied,
-        sha256_verified,
-    })
 }
 
 /// Scans `mods\` (enabled) and `mods_disabled\` (disabled) non-destructively.
@@ -409,10 +250,31 @@ pub fn toggle_mod(runtime_root: &Path, mod_name: &str, currently_enabled: bool) 
 mod tests {
     use super::*;
 
+    pub(super) struct Fixture(pub PathBuf);
+
+    impl Fixture {
+        pub fn new() -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "launcher-saves-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
     #[test]
     fn save_migration_always_creates_verified_backup_before_copy() {
-        let root = std::env::temp_dir().join("pegasus_launcher_save_mig_test");
-        let _ = fs::remove_dir_all(&root);
+        let root = &Fixture::new().0;
         let rt = root.join("runtime");
         let src = root.join("old_saves");
 
@@ -435,31 +297,26 @@ mod tests {
             fs::read(saves_dir(&rt).join("slot0.sav")).unwrap(),
             b"MIGRATED_SAVE_V2"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn mod_toggle_moves_non_destructively_and_blocks_traversal() {
-        let root = std::env::temp_dir().join("pegasus_launcher_mod_toggle_test");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(mods_enabled_dir(&root)).unwrap();
-        fs::write(mods_enabled_dir(&root).join("camera.asi"), b"MODDATA").unwrap();
+        let root = &Fixture::new().0;
+        fs::create_dir_all(mods_enabled_dir(root)).unwrap();
+        fs::write(mods_enabled_dir(root).join("camera.asi"), b"MODDATA").unwrap();
 
         // Path traversal must be rejected.
-        assert!(toggle_mod(&root, "../evil.dll", true).is_err());
-        assert!(toggle_mod(&root, "sub\\mod.asi", true).is_err());
+        assert!(toggle_mod(root, "../evil.dll", true).is_err());
+        assert!(toggle_mod(root, "sub\\mod.asi", true).is_err());
 
         // Disable then re-enable.
-        let now_enabled = toggle_mod(&root, "camera.asi", true).unwrap();
+        let now_enabled = toggle_mod(root, "camera.asi", true).unwrap();
         assert!(!now_enabled);
-        assert!(mods_disabled_dir(&root).join("camera.asi").is_file());
-        assert!(!mods_enabled_dir(&root).join("camera.asi").exists());
+        assert!(mods_disabled_dir(root).join("camera.asi").is_file());
+        assert!(!mods_enabled_dir(root).join("camera.asi").exists());
 
-        let re_enabled = toggle_mod(&root, "camera.asi", false).unwrap();
+        let re_enabled = toggle_mod(root, "camera.asi", false).unwrap();
         assert!(re_enabled);
-        assert!(mods_enabled_dir(&root).join("camera.asi").is_file());
-
-        let _ = fs::remove_dir_all(&root);
+        assert!(mods_enabled_dir(root).join("camera.asi").is_file());
     }
 }

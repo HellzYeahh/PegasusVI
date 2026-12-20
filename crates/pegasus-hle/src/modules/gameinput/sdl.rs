@@ -1,10 +1,9 @@
 //! Runtime-loaded SDL3 gamepad backend (`SDL3.dll`).
 //!
-//! When `SDL3.dll` is available in `PEGASUS_SDL_PATH` or next to the PegasusVI
-//! executable, a dedicated owner thread initializes SDL3's gamepad subsystem
-//! (without video), pumps hidden message-only windows, tracks hotplug slots,
-//! publishes lock-protected snapshots to the poll thread, and forwards rumble
-//! with periodic duration keepalive.
+//! When `SDL3.dll` is present in `PEGASUS_SDL_PATH` or adjacent to the PegasusVI
+//! binary, a dedicated owner thread initializes SDL3's gamepad subsystem (without
+//! video), pumps hidden message-only windows, tracks hotplug slots, publishes
+//! snapshots to the poll thread, and forwards rumble with duration keepalive.
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -689,29 +688,37 @@ pub(super) fn try_start() -> Result<Box<dyn Source>, String> {
         worker_main(tx, &worker_bridge);
     });
 
-    match rx.recv_timeout(INIT_TIMEOUT) {
+    let outcome = rx.recv_timeout(INIT_TIMEOUT);
+    match outcome {
         Ok(Ok(banner)) => {
             tracing::info!(backend = %banner, "host gamepads: SDL3 active");
-            Ok(Box::new(SdlSource {
+            let source = SdlSource {
                 bridge,
                 packets: HostPacketTracker::default(),
-            }))
+            };
+            Ok(Box::new(source))
         }
         Ok(Err(reason)) => Err(reason),
         Err(RecvTimeoutError::Timeout) => {
             let secs = INIT_TIMEOUT.as_secs();
             Err(format!("SDL3 gamepad worker timed out after {secs} s"))
         }
-        Err(RecvTimeoutError::Disconnected) => {
-            Err("SDL3 gamepad worker terminated before reporting ready".to_owned())
-        }
+        Err(RecvTimeoutError::Disconnected) => Err(String::from(
+            "SDL3 gamepad worker terminated before reporting ready",
+        )),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod sdl_unit_tests {
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        A, BridgeState, ControllerHub, DriverResult, GamepadDriver, MENU, MotorSpeeds,
+        RUMBLE_DURATION_MS, RawSample, SDL_AXIS_COUNT, TRIGGER_EDGE_THRESHOLD, VIEW, lock,
+        translate_buttons,
+    };
 
     #[derive(Default)]
     struct FakeDriver {
@@ -735,7 +742,7 @@ mod tests {
 
         fn open(&mut self, instance_id: u32) -> DriverResult<(Self::Handle, String)> {
             if self.fail_open.contains(&instance_id) {
-                return Err("mock open failure".to_owned());
+                return Err(String::from("mock open failure"));
             }
             self.connected.insert(instance_id, true);
             Ok((instance_id, format!("MockPad#{instance_id}")))

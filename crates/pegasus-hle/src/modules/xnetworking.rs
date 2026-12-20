@@ -1,160 +1,242 @@
-//! XNetworking as an offline console answers it: the network stack is up
-//! (titles wait for that before anything else) but reaches nothing, the
-//! connectivity hint never changes, and the title's security allow list,
-//! which comes from the service, cannot be fetched.
+//! Offline `XNetworking` runtime provider.
+//!
+//! Reports an initialized local network stack with no external connectivity
+//! (`level = 1`), returns the standard local multiplayer UDP port (`3074`),
+//! and denies security-allow-list lookups and server certificate validation
+//! with `ERROR_NETWORK_UNREACHABLE`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::ptr;
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, VtableBuilder, put, register, unregister, with_text,
 };
 
-pub const PROVIDER: Guid = Guid::new(
+pub const PROVIDER: Guid = Guid::from_groups(
     0x37e5_6907,
     0x2f10,
     0x41e8,
-    [0xb7, 0x2f, 0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a],
+    0xb72f,
+    [0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a],
 );
 
-/// As the title (2026) asks for it; the slots it calls (0x18-0x88)
-/// take the same arguments as under the provider's own id (older titles).
-pub const IID_2026: Guid = Guid::new(
+/// Retail 2026 interface GUID sharing the 0x18..=0x88 slot layout with `PROVIDER`.
+pub const IID_2026: Guid = Guid::from_groups(
     0xbf23_46b2,
     0x39af,
     0x4658,
-    [0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3],
+    0xb5ea,
+    [0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3],
 );
 
 pub static OBJECT: Object = Object::new("networking", &VTABLE);
 pub const INTERFACES: &[Interface] =
     &[(PROVIDER, PROVIDER, &OBJECT), (PROVIDER, IID_2026, &OBJECT)];
 
-/// `HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)`: what needs the service.
+/// `HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)`.
 pub const UNREACHABLE: HRESULT = 0x8007_04CF_u32 as i32;
 
-/// The documented default for the preferred local UDP multiplayer port.
-const UDP_PORT: u16 = 3074;
+const DEFAULT_MULTIPLAYER_UDP_PORT: u16 = 3074;
 
-/// The connectivity hint: level, cost, interface type, then four flags.
-#[repr(C)]
+/// Binary-compatible `XNetworkingConnectivityHint` (`16` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct ConnectivityHint {
-    pub level: u32,
-    pub cost: u32,
-    pub interface_type: u32,
-    pub initialized: bool,
-    pub approaching_data_limit: bool,
-    pub over_data_limit: bool,
-    pub roaming: bool,
+    pub connectivity_level: u32,
+    pub connectivity_cost: u32,
+    pub nic_type: u32,
+    pub network_initialized: bool,
+    pub approaching_limit: bool,
+    pub over_limit: bool,
+    pub is_roaming: bool,
 }
+const _: () = assert!(size_of::<ConnectivityHint>() == 16);
 
-/// Initialized, no connectivity (level 1), cost unknown (0).
-const OFFLINE: ConnectivityHint = ConnectivityHint {
-    level: 1,
-    cost: 0,
-    interface_type: 0,
-    initialized: true,
-    approaching_data_limit: false,
-    over_data_limit: false,
-    roaming: false,
+const OFFLINE_HINT: ConnectivityHint = ConnectivityHint {
+    connectivity_level: 1,
+    connectivity_cost: 0,
+    nic_type: 0,
+    network_initialized: true,
+    approaching_limit: false,
+    over_limit: false,
+    is_roaming: false,
 };
 
 type This = *const Object;
 
-extern "system" fn udp_port(_: This, out: *mut u16) -> HRESULT {
-    put(out, UDP_PORT)
+/// Distinct static identity markers separating concurrent async call kinds.
+#[repr(u8)]
+enum AsyncIdentity {
+    PreferredUdpPort,
+    SecurityAllowList,
 }
 
-/// Tells our port queries apart from other calls on the same block.
-static PORT: u8 = 0;
+static ID_UDP_PORT: AsyncIdentity = AsyncIdentity::PreferredUdpPort;
+static ID_SECURITY_INFO: AsyncIdentity = AsyncIdentity::SecurityAllowList;
 
-extern "system" fn udp_port_async(_: This, block: *mut AsyncBlock) -> HRESULT {
-    xasync::finished_with(block, (&raw const PORT).cast(), Ok(xasync::bytes(UDP_PORT)))
+impl AsyncIdentity {
+    fn tag(&'static self) -> *const c_void {
+        ptr::from_ref(self).cast()
+    }
 }
-extern "system" fn udp_port_result(_: This, block: *mut AsyncBlock, out: *mut u16) -> HRESULT {
-    xasync::result(block, (&raw const PORT).cast(), out)
+
+extern "system" fn query_preferred_udp_port(_: This, out_port: *mut u16) -> HRESULT {
+    put(out_port, DEFAULT_MULTIPLAYER_UDP_PORT)
 }
 
-static SECURITY: u8 = 0;
+extern "system" fn query_preferred_udp_port_async(_: This, block: *mut AsyncBlock) -> HRESULT {
+    xasync::finished_with(
+        block,
+        ID_UDP_PORT.tag(),
+        Ok(xasync::bytes(DEFAULT_MULTIPLAYER_UDP_PORT)),
+    )
+}
 
-/// The allow list comes from the service: unreachable offline.
-extern "system" fn security_info_async(
+extern "system" fn query_preferred_udp_port_result(
+    _: This,
+    block: *mut AsyncBlock,
+    out_port: *mut u16,
+) -> HRESULT {
+    xasync::result(block, ID_UDP_PORT.tag(), out_port)
+}
+
+extern "system" fn query_security_info_async(
     _: This,
     url: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "security information: offline"
-    );
-    xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        with_text(url, |target| {
+            tracing::debug!(
+                url = target.as_deref().unwrap_or_default(),
+                "xnetworking security allow-list denied offline"
+            );
+        });
+    }
+    xasync::finished(block, ID_SECURITY_INFO.tag(), UNREACHABLE)
 }
-extern "system" fn security_info_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
-    xasync::XAsyncGetResultSize(block, out)
-}
-extern "system" fn security_info_result(
+
+extern "system" fn query_security_info_size(
     _: This,
     block: *mut AsyncBlock,
-    size: usize,
-    used: *mut usize,
+    out_size: *mut usize,
+) -> HRESULT {
+    xasync::XAsyncGetResultSize(block, out_size)
+}
+
+extern "system" fn query_security_info_result(
+    _: This,
+    block: *mut AsyncBlock,
+    buffer_size: usize,
+    buffer_used: *mut usize,
     buffer: *mut u8,
-    _info: *mut *const c_void,
+    _out_info: *mut *const c_void,
 ) -> HRESULT {
     xasync::XAsyncGetResult(
         block,
-        (&raw const SECURITY).cast(),
-        size,
+        ID_SECURITY_INFO.tag(),
+        buffer_size,
         buffer.cast(),
-        used,
+        buffer_used,
     )
 }
 
-/// No security information can exist offline, so no certificate passes.
-extern "system" fn verify_certificate(
+extern "system" fn verify_server_certificate(
     _: This,
     _request: *mut c_void,
-    _info: *const c_void,
+    _security_info: *const c_void,
 ) -> HRESULT {
     UNREACHABLE
 }
 
-extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
-    put(out, OFFLINE)
+extern "system" fn get_connectivity_hint(_: This, out_hint: *mut ConnectivityHint) -> HRESULT {
+    put(out_hint, OFFLINE_HINT)
 }
 
-/// The hint never changes offline, so the callback never runs.
-extern "system" fn register(
-    _: This,
-    _queue: *const c_void,
-    _context: *mut c_void,
-    _callback: *const c_void,
-    out: *mut u64,
-) -> HRESULT {
-    put(out, token())
-}
-extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
-    true
-}
+static VTABLE: Methods<18> = VtableBuilder::<18>::with_iunknown()
+    .bind(0x18, query_preferred_udp_port as *const ())
+    .bind(0x20, query_preferred_udp_port_async as *const ())
+    .bind(0x28, query_preferred_udp_port_result as *const ())
+    .bind(0x40, query_security_info_async as *const ())
+    .bind(0x48, query_security_info_size as *const ())
+    .bind(0x50, query_security_info_result as *const ())
+    .bind(0x70, verify_server_certificate as *const ())
+    .bind(0x78, get_connectivity_hint as *const ())
+    .bind(0x80, register as *const ())
+    .bind(0x88, unregister as *const ())
+    .finish();
 
-static VTABLE: Methods<18> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    udp_port as *const (),             // 0x18
-    udp_port_async as *const (),       // 0x20
-    udp_port_result as *const (),      // 0x28
-    missing::<6> as *const (),         // 0x30 port changed
-    missing::<7> as *const (),         // 0x38
-    security_info_async as *const (),  // 0x40
-    security_info_size as *const (),   // 0x48
-    security_info_result as *const (), // 0x50
-    missing::<11> as *const (),        // 0x58 the same for UTF-16 URLs
-    missing::<12> as *const (),        // 0x60
-    missing::<13> as *const (),        // 0x68
-    verify_certificate as *const (),   // 0x70
-    connectivity_hint as *const (),    // 0x78
-    register as *const (),             // 0x80 hint changed (never)
-    unregister as *const (),           // 0x88
-]);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::xgameruntime::S_OK;
+    use std::ptr::{null, null_mut};
+
+    fn fresh_block() -> AsyncBlock {
+        AsyncBlock {
+            queue: null(),
+            context: null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    #[test]
+    fn connectivity_hint_and_sync_port_match_offline_console() {
+        assert_eq!(size_of::<ConnectivityHint>(), 16);
+        let mut port = 0u16;
+        assert_eq!(query_preferred_udp_port(&OBJECT, &mut port), S_OK);
+        assert_eq!(port, DEFAULT_MULTIPLAYER_UDP_PORT);
+        assert_eq!(
+            query_preferred_udp_port(&OBJECT, null_mut()),
+            xasync::E_INVALIDARG
+        );
+
+        let mut hint = ConnectivityHint {
+            connectivity_level: 9,
+            connectivity_cost: 9,
+            nic_type: 9,
+            network_initialized: false,
+            approaching_limit: true,
+            over_limit: true,
+            is_roaming: true,
+        };
+        assert_eq!(get_connectivity_hint(&OBJECT, &mut hint), S_OK);
+        assert_eq!(hint, OFFLINE_HINT);
+        assert_eq!(
+            verify_server_certificate(&OBJECT, null_mut(), null()),
+            UNREACHABLE
+        );
+    }
+
+    #[test]
+    fn async_operations_keep_separate_identities_and_reject_security_queries() {
+        let mut block = fresh_block();
+        let mut port = 0u16;
+        let mut used = 123usize;
+
+        assert_eq!(query_preferred_udp_port_async(&OBJECT, &mut block), S_OK);
+        assert_eq!(
+            query_security_info_result(&OBJECT, &mut block, 0, &mut used, null_mut(), null_mut()),
+            xasync::E_INVALIDARG
+        );
+        assert_eq!(
+            query_preferred_udp_port_result(&OBJECT, &mut block, &mut port),
+            S_OK
+        );
+        assert_eq!(port, DEFAULT_MULTIPLAYER_UDP_PORT);
+
+        assert_eq!(query_security_info_async(&OBJECT, null(), &mut block), S_OK);
+        assert_eq!(
+            query_security_info_size(&OBJECT, &mut block, &mut used),
+            UNREACHABLE
+        );
+        assert_eq!(
+            query_security_info_result(&OBJECT, &mut block, 0, &mut used, null_mut(), null_mut()),
+            UNREACHABLE
+        );
+        assert_eq!(used, 123);
+    }
+}

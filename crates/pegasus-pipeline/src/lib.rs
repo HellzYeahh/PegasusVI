@@ -1,23 +1,22 @@
-//! Offline conversion of the user's game data into host formats.
+//! Content-addressed offline conversion cache for local PegasusVI title assets.
 //!
-//! Everything here runs on the user's machine, reads the user's files and
-//! writes into the user's cache. Nothing produced here is ever committed:
-//! converted outputs remain local title artifacts.
-//!
-//! The unit of work is a [`Converter`]: bytes in, bytes out, deterministic.
-//! Results are stored in a content-addressed [`Cache`] keyed by converter
-//! id, converter version and input bytes, so re-running the pipeline after
-//! a game update or a converter fix only redoes what changed.
+//! Converters implement [`Converter`] as pure, deterministic byte-to-byte
+//! transformations. [`Cache`] stores their outputs outside any source checkout,
+//! addressed by a [`CacheKey`] derived from the converter identifier, format
+//! version, and raw input payload.
+
+/// Deterministic byte-buffer transformation backed by [`Cache`].
+pub trait Converter: Send + Sync {
+    /// Converts raw input bytes into the cached host-side artifact bytes.
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
+
+    /// Stable logical name included in the derived [`CacheKey`].
+    fn id(&self) -> &'static str;
+
+    /// Format revision bumped whenever output semantics change for identical input.
+    fn version(&self) -> u32;
+}
 
 mod cache;
 
-pub use cache::{Cache, CacheKey};
-
-/// A deterministic transformation of one input into one output.
-pub trait Converter: Send + Sync {
-    /// Stable identifier, e.g. `"texture.detile"`. Part of the cache key.
-    fn id(&self) -> &'static str;
-    /// Bump whenever the output for a given input changes.
-    fn version(&self) -> u32;
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
-}
+pub use self::cache::{Cache, CacheKey};

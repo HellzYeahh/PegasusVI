@@ -1,120 +1,115 @@
-//! Thread-local propagation of engine-known root SRV byte lengths.
+//! Thread-local handoff of engine-known root SRV byte sizes.
 //!
-//! Console root descriptor binds carry only a GPU virtual address, forcing conservative
-//! full-tail buffer synchronization by default. When the launcher hooks the title's
-//! graphics/compute root-view setters (`apps/pegasus/src/pieces.rs`), each setter records
-//! the `(address, byte_length)` pair on the calling thread via [`learned`]. The immediately
-//! following SRV bind on the same thread and pipeline domain consumes that hint via [`bound`]
-//! (within the current or immediately preceding frame), allowing exact byte-range refreshes
-//! instead of scanning the entire remainder of the backing buffer.
+//! D3D12.X root descriptor binds carry only a GPU virtual address without a
+//! byte length, which otherwise forces full-tail buffer synchronization. When
+//! `apps/pegasus/src/pieces.rs` hooks the title's graphics and compute root
+//! view setters, each setter deposits `(gpu_va, byte_len)` into a per-thread
+//! graphics or compute slot via [`learned`]. The subsequent SRV bind on the
+//! same thread consumes that hint via [`bound`] (provided it was recorded in
+//! the current or immediately preceding frame), bounding VRAM synchronization
+//! to the exact byte range.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "diagnostics")]
-use std::collections::{BTreeMap, HashMap};
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
-#[cfg(feature = "diagnostics")]
-use std::sync::atomic::AtomicU64;
-
-/// Pipeline domain distinguishing graphics vs. compute root-view setter slots.
+/// Single-frame thread-local byte-length hint from an engine root-view setter.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Domain {
-    Graphics = 0,
-    Compute = 1,
+struct SizeHint {
+    va: u64,
+    bytes: u64,
+    frame: u64,
 }
 
-impl Domain {
+/// Separate graphics and compute thread-local hint slots.
+struct ThreadHintSlots {
+    graphics: Cell<Option<SizeHint>>,
+    compute: Cell<Option<SizeHint>>,
+}
+
+impl ThreadHintSlots {
+    const fn empty() -> Self {
+        Self {
+            graphics: Cell::new(None),
+            compute: Cell::new(None),
+        }
+    }
+
     #[inline]
-    fn from_flag(is_compute: bool) -> usize {
+    fn slot(&self, is_compute: bool) -> &Cell<Option<SizeHint>> {
         if is_compute {
-            Self::Compute as usize
+            &self.compute
         } else {
-            Self::Graphics as usize
+            &self.graphics
         }
     }
 }
 
-/// Pending byte-length hint handed off from a hooked engine setter to the next bind.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PendingSizeHint {
-    gpu_va: u64,
-    byte_len: u64,
-    recorded_frame: u64,
-}
-
-static SETTER_HOOKS_ENABLED: AtomicBool = AtomicBool::new(false);
+static HOOKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static PENDING_HINTS: [Cell<Option<PendingSizeHint>>; 2] = const { [Cell::new(None), Cell::new(None)] };
+    static TLS_HINTS: ThreadHintSlots = const { ThreadHintSlots::empty() };
 }
 
-/// Enables thread-local consumption of root view byte lengths supplied by setter hooks.
+/// Marks the title's root-view setter hooks as active so [`bound`] consumes TLS hints.
 pub fn note_hooked() {
-    SETTER_HOOKS_ENABLED.store(true, Ordering::Relaxed);
+    HOOKS_ACTIVE.store(true, Ordering::Relaxed);
 }
 
-/// Returns whether the title's root-view setter hooks are currently active.
+/// Reports whether the engine root-view setter hooks have been installed.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn hook_installed() -> bool {
-    SETTER_HOOKS_ENABLED.load(Ordering::Relaxed)
+    HOOKS_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Records an engine-supplied `(gpu_va, byte_len)` hint on the active thread for `is_compute`
-/// (true = compute setter, false = graphics setter).
+/// Deposits an engine-known `(gpu_va, byte_len)` pair into this thread's
+/// graphics (`is_compute == false`) or compute (`is_compute == true`) slot.
 pub fn learned(is_compute: bool, gpu_va: u64, byte_len: u64) {
     if gpu_va == 0 {
         return;
     }
-    let current_frame = crate::frame::frame_index();
-    let incoming = PendingSizeHint {
-        gpu_va,
-        byte_len,
-        recorded_frame: current_frame,
+    let next = SizeHint {
+        va: gpu_va,
+        bytes: byte_len,
+        frame: crate::frame::frame_index(),
     };
-    let domain_idx = Domain::from_flag(is_compute);
-    let displaced = PENDING_HINTS.with(|slots| slots[domain_idx].replace(Some(incoming)));
+    let prior = TLS_HINTS.with(|slots| slots.slot(is_compute).replace(Some(next)));
 
     #[cfg(feature = "diagnostics")]
-    diag::record_hint(gpu_va, byte_len, displaced.is_some());
+    telemetry::on_hint_stored(gpu_va, byte_len, prior.is_some());
     #[cfg(not(feature = "diagnostics"))]
-    let _ = displaced;
+    let _ = prior;
 }
 
-/// Attempts to consume a thread-local size hint for a root descriptor bind at `param_slot`.
-///
-/// Always returns `None` when hooks are inactive, for UAV binds, for null addresses,
-/// or when no matching non-zero hint was stored on this thread in the current or previous frame.
+/// Consumes a matching thread-local root SRV byte length for `gpu_va` when hooks
+/// are active. Always returns `None` for UAV binds, null addresses, disabled hooks,
+/// or stale (>1 frame old) hints.
 pub(crate) fn bound(is_compute: bool, is_uav: bool, param_slot: u32, gpu_va: u64) -> Option<u64> {
-    if !SETTER_HOOKS_ENABLED.load(Ordering::Relaxed) {
+    if !HOOKS_ACTIVE.load(Ordering::Relaxed) {
         return None;
     }
-    let resolved = if is_uav || gpu_va == 0 {
+    let matched = if is_uav || gpu_va == 0 {
         None
     } else {
-        consume_matching_hint(is_compute, gpu_va, crate::frame::frame_index())
+        take_fresh_hint(is_compute, gpu_va, crate::frame::frame_index())
     };
 
     #[cfg(feature = "diagnostics")]
-    diag::record_bind(is_compute, is_uav, param_slot, gpu_va, resolved);
+    telemetry::on_bind_observed(is_compute, is_uav, param_slot, gpu_va, matched);
     #[cfg(not(feature = "diagnostics"))]
     let _ = param_slot;
 
-    resolved
+    matched
 }
 
-fn consume_matching_hint(compute: bool, address: u64, now_frame: u64) -> Option<u64> {
-    let domain_idx = Domain::from_flag(compute);
-    PENDING_HINTS.with(|slots| {
-        let slot_cell = &slots[domain_idx];
-        let hint = slot_cell.get()?;
-        let fresh_enough = now_frame.saturating_sub(hint.recorded_frame) <= 1;
-        if hint.gpu_va != address || !fresh_enough {
+fn take_fresh_hint(is_compute: bool, gpu_va: u64, current_frame: u64) -> Option<u64> {
+    TLS_HINTS.with(|slots| {
+        let cell = slots.slot(is_compute);
+        let hint = cell.get()?;
+        if hint.va != gpu_va || current_frame.saturating_sub(hint.frame) > 1 {
             return None;
         }
-        slot_cell.set(None);
-        (hint.byte_len > 0).then_some(hint.byte_len)
+        cell.set(None);
+        (hint.bytes != 0).then_some(hint.bytes)
     })
 }
 
@@ -126,276 +121,262 @@ pub(crate) fn used(
     synced_bytes: u64,
     tail_bytes: u64,
 ) {
-    if !SETTER_HOOKS_ENABLED.load(Ordering::Relaxed) {
-        return;
+    if HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        telemetry::on_draw_usage(is_uav, gpu_va, declared_bytes, synced_bytes, tail_bytes);
     }
-    diag::record_usage(is_uav, gpu_va, declared_bytes, synced_bytes, tail_bytes);
 }
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn taken_exact(span_count: usize, copied_bytes: u64, busy_bytes: u64, elapsed_us: u64) {
-    diag::record_exact_copy(span_count, copied_bytes, busy_bytes, elapsed_us);
+    telemetry::on_exact_sync(span_count, copied_bytes, busy_bytes, elapsed_us);
 }
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frame_count: f64) {
-    if !SETTER_HOOKS_ENABLED.load(Ordering::Relaxed) {
-        return;
+    if HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        telemetry::log_summary(frame_count);
     }
-    diag::emit_report(frame_count);
 }
 
 #[cfg(feature = "diagnostics")]
-mod diag {
-    use super::*;
+mod telemetry {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static HINTS_STORED: AtomicU64 = AtomicU64::new(0);
-    static HINTS_CLOBBERED: AtomicU64 = AtomicU64::new(0);
-    static SEEN_BY_VA: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
-    static METRICS: Mutex<Option<TelemetryBucket>> = Mutex::new(None);
+    static STORED_COUNT: AtomicU64 = AtomicU64::new(0);
+    static OVERWRITTEN_COUNT: AtomicU64 = AtomicU64::new(0);
+    static KNOWN_VA_SIZES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    static AGGREGATE: Mutex<Option<RootSizeMetrics>> = Mutex::new(None);
 
     #[derive(Default)]
-    struct BindCounters {
-        matched_tls: u64,
-        unmatched: u64,
-        null_va: u64,
-        would_match_va_map: u64,
+    struct SlotTally {
+        tls_hit: u64,
+        fallback: u64,
+        null_addr: u64,
+        history_hit: u64,
     }
 
     #[derive(Default)]
-    struct UsageCounters {
-        sized_draws: u64,
-        declared_bytes: u64,
-        synced_bytes: u64,
-        min_bytes: u64,
-        max_bytes: u64,
-        unsized_draws: u64,
-        unsized_synced_bytes: u64,
+    struct AccessTally {
+        sized_count: u64,
+        declared_sum: u64,
+        synced_sum: u64,
+        min_declared: u64,
+        max_declared: u64,
+        unsized_count: u64,
+        unsized_synced_sum: u64,
     }
 
     #[derive(Clone, Copy)]
-    struct BoundsOverrun {
-        gpu_va: u64,
-        declared_len: u64,
-        remaining: u64,
+    struct PeakOverrun {
+        va: u64,
+        declared: u64,
+        tail: u64,
     }
 
-    impl BoundsOverrun {
-        fn excess(self) -> u64 {
-            self.declared_len.saturating_sub(self.remaining)
+    impl PeakOverrun {
+        fn overflow(self) -> u64 {
+            self.declared.saturating_sub(self.tail)
         }
     }
 
     #[derive(Default)]
-    struct TelemetryBucket {
-        per_slot: BTreeMap<(bool, bool, u32), BindCounters>,
-        per_access: [UsageCounters; 2],
-        overrun_count: u64,
-        largest_overrun: Option<BoundsOverrun>,
+    struct RootSizeMetrics {
+        slots: BTreeMap<(bool, bool, u32), SlotTally>,
+        access: [AccessTally; 2],
+        overruns: u64,
+        worst_overrun: Option<PeakOverrun>,
         exact_spans: u64,
-        exact_copied_bytes: u64,
-        exact_skipped_busy_bytes: u64,
-        exact_elapsed_us: u64,
+        exact_copied: u64,
+        exact_busy_skipped: u64,
+        exact_us: u64,
     }
 
-    pub(super) fn record_hint(va: u64, byte_len: u64, replaced_prior: bool) {
-        HINTS_STORED.fetch_add(1, Ordering::Relaxed);
-        if replaced_prior {
-            HINTS_CLOBBERED.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn on_hint_stored(va: u64, byte_len: u64, displaced: bool) {
+        STORED_COUNT.fetch_add(1, Ordering::Relaxed);
+        if displaced {
+            OVERWRITTEN_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        let mut table = SEEN_BY_VA.lock().unwrap_or_else(|p| p.into_inner());
-        table.get_or_insert_with(HashMap::new).insert(va, byte_len);
+        let mut guard = KNOWN_VA_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(HashMap::new).insert(va, byte_len);
     }
 
-    fn known_in_va_history(va: u64) -> bool {
-        let table = SEEN_BY_VA.lock().unwrap_or_else(|p| p.into_inner());
-        table.as_ref().is_some_and(|map| map.contains_key(&va))
+    fn va_seen_before(va: u64) -> bool {
+        let guard = KNOWN_VA_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|m| m.contains_key(&va))
     }
 
-    pub(super) fn record_bind(compute: bool, uav: bool, slot: u32, va: u64, matched: Option<u64>) {
-        let legacy_hit = va != 0 && matched.is_none() && known_in_va_history(va);
-        let mut guard = METRICS.lock().unwrap_or_else(|p| p.into_inner());
-        let bucket = guard.get_or_insert_with(TelemetryBucket::default);
-        let entry = bucket.per_slot.entry((compute, uav, slot)).or_default();
+    pub(super) fn on_bind_observed(
+        compute: bool,
+        uav: bool,
+        param_slot: u32,
+        va: u64,
+        resolved: Option<u64>,
+    ) {
+        let in_history = va != 0 && resolved.is_none() && va_seen_before(va);
+        let mut guard = AGGREGATE.lock().unwrap_or_else(|e| e.into_inner());
+        let metrics = guard.get_or_insert_with(RootSizeMetrics::default);
+        let tally = metrics.slots.entry((compute, uav, param_slot)).or_default();
         if va == 0 {
-            entry.null_va += 1;
-        } else if matched.is_some() {
-            entry.matched_tls += 1;
+            tally.null_addr += 1;
+        } else if resolved.is_some() {
+            tally.tls_hit += 1;
         } else {
-            entry.unmatched += 1;
-            if legacy_hit {
-                entry.would_match_va_map += 1;
+            tally.fallback += 1;
+            if in_history {
+                tally.history_hit += 1;
             }
         }
     }
 
-    pub(super) fn record_usage(uav: bool, va: u64, declared: u64, synced: u64, remaining: u64) {
-        let mut guard = METRICS.lock().unwrap_or_else(|p| p.into_inner());
-        let bucket = guard.get_or_insert_with(TelemetryBucket::default);
-        let stats = &mut bucket.per_access[usize::from(uav)];
+    pub(super) fn on_draw_usage(uav: bool, va: u64, declared: u64, synced: u64, tail: u64) {
+        let mut guard = AGGREGATE.lock().unwrap_or_else(|e| e.into_inner());
+        let metrics = guard.get_or_insert_with(RootSizeMetrics::default);
+        let bucket = &mut metrics.access[usize::from(uav)];
         if declared == 0 {
-            stats.unsized_draws += 1;
-            stats.unsized_synced_bytes += synced;
+            bucket.unsized_count += 1;
+            bucket.unsized_synced_sum += synced;
             return;
         }
-        if stats.sized_draws == 0 {
-            stats.min_bytes = declared;
+        bucket.min_declared = if bucket.sized_count == 0 {
+            declared
         } else {
-            stats.min_bytes = stats.min_bytes.min(declared);
-        }
-        stats.max_bytes = stats.max_bytes.max(declared);
-        stats.sized_draws += 1;
-        stats.declared_bytes += declared;
-        stats.synced_bytes += synced;
+            bucket.min_declared.min(declared)
+        };
+        bucket.max_declared = bucket.max_declared.max(declared);
+        bucket.sized_count += 1;
+        bucket.declared_sum += declared;
+        bucket.synced_sum += synced;
 
-        if declared > remaining {
-            bucket.overrun_count += 1;
-            let candidate = BoundsOverrun {
-                gpu_va: va,
-                declared_len: declared,
-                remaining,
-            };
-            let replace = match bucket.largest_overrun {
-                None => true,
-                Some(prev) => candidate.excess() > prev.excess(),
-            };
-            if replace {
-                bucket.largest_overrun = Some(candidate);
+        if declared > tail {
+            metrics.overruns += 1;
+            let sample = PeakOverrun { va, declared, tail };
+            if metrics
+                .worst_overrun
+                .is_none_or(|prev| sample.overflow() > prev.overflow())
+            {
+                metrics.worst_overrun = Some(sample);
             }
         }
     }
 
-    pub(super) fn record_exact_copy(spans: usize, copied: u64, skipped_busy: u64, elapsed_us: u64) {
-        let mut guard = METRICS.lock().unwrap_or_else(|p| p.into_inner());
-        let bucket = guard.get_or_insert_with(TelemetryBucket::default);
-        bucket.exact_spans += spans as u64;
-        bucket.exact_copied_bytes += copied;
-        bucket.exact_skipped_busy_bytes += skipped_busy;
-        bucket.exact_elapsed_us += elapsed_us;
+    pub(super) fn on_exact_sync(spans: usize, copied: u64, busy_skipped: u64, elapsed_us: u64) {
+        let mut guard = AGGREGATE.lock().unwrap_or_else(|e| e.into_inner());
+        let metrics = guard.get_or_insert_with(RootSizeMetrics::default);
+        metrics.exact_spans += spans as u64;
+        metrics.exact_copied += copied;
+        metrics.exact_busy_skipped += busy_skipped;
+        metrics.exact_us += elapsed_us;
     }
 
-    pub(super) fn emit_report(frame_count: f64) {
-        let distinct_vas = SEEN_BY_VA
+    pub(super) fn log_summary(frame_count: f64) {
+        let tracked_vas = KNOWN_VA_SIZES
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, HashMap::len);
-        let snapshot = METRICS
+        let data = AGGREGATE
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_default();
 
-        let stored_per_frame = HINTS_STORED.swap(0, Ordering::Relaxed) as f64 / frame_count;
-        let clobbered_per_frame = HINTS_CLOBBERED.swap(0, Ordering::Relaxed) as f64 / frame_count;
-        let to_mb_per_frame = |bytes: u64| bytes as f64 / (1_000_000.0 * frame_count);
+        let captured = STORED_COUNT.swap(0, Ordering::Relaxed) as f64 / frame_count;
+        let clobbered = OVERWRITTEN_COUNT.swap(0, Ordering::Relaxed) as f64 / frame_count;
+        let mb_pf = |bytes: u64| bytes as f64 / (1_000_000.0 * frame_count);
 
         tracing::debug!(
-            "  rootsize summary: {stored_per_frame:.0}/frame hints captured, \
-             {clobbered_per_frame:.1}/frame overwritten unused, {distinct_vas} distinct VAs tracked"
+            "  rootsize summary: {captured:.0}/frame hints captured, \
+             {clobbered:.1}/frame overwritten unused, {tracked_vas} distinct VAs tracked"
         );
 
-        for (&(is_compute, is_uav, param_slot), counts) in &snapshot.per_slot {
-            let domain_label = if is_compute { "compute" } else { "graphics" };
-            let access_label = if is_uav { "UAV" } else { "SRV" };
+        for (&(is_cs, is_uav, slot), t) in &data.slots {
+            let domain = if is_cs { "compute" } else { "graphics" };
+            let kind = if is_uav { "UAV" } else { "SRV" };
             tracing::debug!(
-                "  rootsize bind [{domain_label} {access_label} param={param_slot}]: \
+                "  rootsize bind [{domain} {kind} param={slot}]: \
                  {:.1}/frame sized, {:.1}/frame fallback ({:.1}/frame va-history hit), {:.1}/frame null",
-                counts.matched_tls as f64 / frame_count,
-                counts.unmatched as f64 / frame_count,
-                counts.would_match_va_map as f64 / frame_count,
-                counts.null_va as f64 / frame_count,
+                t.tls_hit as f64 / frame_count,
+                t.fallback as f64 / frame_count,
+                t.history_hit as f64 / frame_count,
+                t.null_addr as f64 / frame_count,
             );
         }
 
-        for (access_label, usage) in [
-            ("SRV", &snapshot.per_access[0]),
-            ("UAV", &snapshot.per_access[1]),
-        ] {
+        for (label, u) in [("SRV", &data.access[0]), ("UAV", &data.access[1])] {
             tracing::debug!(
-                "  rootsize draw [{access_label}]: {:.1}/frame sized (declared {:.3} MB/frame, \
+                "  rootsize draw [{label}]: {:.1}/frame sized (declared {:.3} MB/frame, \
                  range {}..={} B, synced {:.3} MB/frame); {:.1}/frame unsized (synced {:.3} MB/frame)",
-                usage.sized_draws as f64 / frame_count,
-                to_mb_per_frame(usage.declared_bytes),
-                usage.min_bytes,
-                usage.max_bytes,
-                to_mb_per_frame(usage.synced_bytes),
-                usage.unsized_draws as f64 / frame_count,
-                to_mb_per_frame(usage.unsized_synced_bytes),
+                u.sized_count as f64 / frame_count,
+                mb_pf(u.declared_sum),
+                u.min_declared,
+                u.max_declared,
+                mb_pf(u.synced_sum),
+                u.unsized_count as f64 / frame_count,
+                mb_pf(u.unsized_synced_sum),
             );
         }
 
         tracing::debug!(
             "  rootsize exact sync: {:.1} spans/frame, {:.3} MB/frame copied in {:.2} ms/frame, \
              {:.3} MB/frame deferred (GPU busy)",
-            snapshot.exact_spans as f64 / frame_count,
-            to_mb_per_frame(snapshot.exact_copied_bytes),
-            snapshot.exact_elapsed_us as f64 / (1_000.0 * frame_count),
-            to_mb_per_frame(snapshot.exact_skipped_busy_bytes),
+            data.exact_spans as f64 / frame_count,
+            mb_pf(data.exact_copied),
+            data.exact_us as f64 / (1_000.0 * frame_count),
+            mb_pf(data.exact_busy_skipped),
         );
 
-        if let Some(peak) = snapshot.largest_overrun {
-            tracing::debug!(
+        match data.worst_overrun {
+            Some(peak) => tracing::debug!(
                 "  rootsize bounds overruns: {} total; max {:#x} B declared at {:#x} with {:#x} B remaining",
-                snapshot.overrun_count,
-                peak.declared_len,
-                peak.gpu_va,
-                peak.remaining,
-            );
-        } else {
-            tracing::debug!("  rootsize bounds overruns: none");
+                data.overruns,
+                peak.declared,
+                peak.va,
+                peak.tail,
+            ),
+            None => tracing::debug!("  rootsize bounds overruns: none"),
         }
     }
 }
 
+// Unit coverage for thread-local root size hint handoff.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod unit_tests {
+    use super::{SizeHint, TLS_HINTS, take_fresh_hint};
 
     #[test]
-    fn thread_local_hint_consumes_once_and_separates_domains() {
-        PENDING_HINTS.with(|slots| {
-            slots[0].set(None);
-            slots[1].set(None);
+    fn hints_are_single_use_and_isolated_by_pipeline_domain() {
+        TLS_HINTS.with(|slots| {
+            slots.graphics.set(Some(SizeHint {
+                va: 0x1000_0000,
+                bytes: 4096,
+                frame: 10,
+            }));
+            slots.compute.set(Some(SizeHint {
+                va: 0x2000_0000,
+                bytes: 8192,
+                frame: 10,
+            }));
         });
 
-        let gfx_hint = PendingSizeHint {
-            gpu_va: 0x1000_0000,
-            byte_len: 4096,
-            recorded_frame: 10,
-        };
-        let cs_hint = PendingSizeHint {
-            gpu_va: 0x2000_0000,
-            byte_len: 8192,
-            recorded_frame: 10,
-        };
-        PENDING_HINTS.with(|slots| {
-            slots[Domain::from_flag(false)].set(Some(gfx_hint));
-            slots[Domain::from_flag(true)].set(Some(cs_hint));
-        });
-
-        // Wrong VA leaves the pending hint intact.
-        assert_eq!(consume_matching_hint(false, 0x9999, 10), None);
-        // Too-old frame (>1 frame later) rejects without consuming.
-        assert_eq!(consume_matching_hint(false, 0x1000_0000, 12), None);
-        // Same or next frame consumes cleanly and returns byte_len.
-        assert_eq!(consume_matching_hint(false, 0x1000_0000, 11), Some(4096));
-        // Second consumption returns None.
-        assert_eq!(consume_matching_hint(false, 0x1000_0000, 11), None);
-        // Compute hint stayed isolated.
-        assert_eq!(consume_matching_hint(true, 0x2000_0000, 10), Some(8192));
+        assert_eq!(take_fresh_hint(false, 0x9999, 10), None);
+        assert_eq!(take_fresh_hint(false, 0x1000_0000, 12), None);
+        assert_eq!(take_fresh_hint(false, 0x1000_0000, 11), Some(4096));
+        assert_eq!(take_fresh_hint(false, 0x1000_0000, 11), None);
+        assert_eq!(take_fresh_hint(true, 0x2000_0000, 10), Some(8192));
     }
 
     #[test]
-    fn zero_length_hint_yields_none_after_consuming() {
-        PENDING_HINTS.with(|slots| {
-            slots[0].set(Some(PendingSizeHint {
-                gpu_va: 0x4000,
-                byte_len: 0,
-                recorded_frame: 5,
+    fn zero_byte_hint_is_consumed_and_returns_none() {
+        TLS_HINTS.with(|slots| {
+            slots.graphics.set(Some(SizeHint {
+                va: 0x4000,
+                bytes: 0,
+                frame: 5,
             }));
         });
-        assert_eq!(consume_matching_hint(false, 0x4000, 5), None);
-        PENDING_HINTS.with(|slots| assert!(slots[0].get().is_none()));
+        assert_eq!(take_fresh_hint(false, 0x4000, 5), None);
+        TLS_HINTS.with(|slots| assert!(slots.graphics.get().is_none()));
     }
 }

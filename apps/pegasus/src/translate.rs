@@ -5,10 +5,12 @@
 //! pipeline (including replacement overrides), and optionally validates via
 //! `dxil.dll` and compiles host D3D12 PSOs.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{collections, path, sync};
+
+use collections::{BTreeMap, HashSet};
+use path::{Path, PathBuf};
+use sync::Mutex;
 
 use anyhow::Result;
 use pegasus_hle::modules::d3d12x::shader_replace as sr;
@@ -104,12 +106,12 @@ impl BatchMetrics {
             let sample = make_label();
             self.listing_lines.push(format!("{sample}  {reason}"));
             self.failure_buckets.entry(reason).or_insert((0, sample)).0 += 1;
-        } else {
-            self.failure_buckets
-                .entry(reason)
-                .or_insert_with(|| (0, make_label()))
-                .0 += 1;
+            return;
         }
+        self.failure_buckets
+            .entry(reason)
+            .or_insert_with(|| (0, make_label()))
+            .0 += 1;
     }
 
     fn absorb(&mut self, rhs: BatchMetrics) {
@@ -271,6 +273,14 @@ impl WorkerVerifiers {
     }
 }
 
+struct BatchOptions {
+    roots: Vec<PathBuf>,
+    run_validator: bool,
+    compile_psos: bool,
+    emit_listing: bool,
+    worker_count: usize,
+}
+
 fn configure_translation_target_from_env() {
     if let Some(wave_cap) = pegasus_core::env::var("PEGASUS_HOST_MAX_WAVE")
         .ok()
@@ -289,38 +299,49 @@ fn configure_translation_target_from_env() {
     pegasus_shader::emit::set_host_nvidia(nvidia_mode);
 }
 
+/// Walks the supplied paths (or `PEGASUS_GAME_DIR`), translating and optionally validating all shaders.
 pub fn run(
-    paths: Vec<PathBuf>,
-    validate: bool,
-    pipelines: bool,
-    list: bool,
-    jobs: Option<usize>,
+    input_roots: Vec<PathBuf>,
+    run_validator: bool,
+    compile_psos: bool,
+    emit_listing: bool,
+    worker_jobs: Option<usize>,
 ) -> Result<()> {
-    let search_roots = crate::default_paths(paths)?;
+    let roots = crate::default_paths(input_roots)?;
+    let worker_count = worker_jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from))
+        .max(1);
+    execute_batch(BatchOptions {
+        roots,
+        run_validator,
+        compile_psos,
+        emit_listing,
+        worker_count,
+    })
+}
+
+fn execute_batch(opts: BatchOptions) -> Result<()> {
     sr::load_overrides().map_err(anyhow::Error::msg)?;
     configure_translation_target_from_env();
 
-    let dxil_dll_path = validate.then(Validator::default_path).flatten();
-    if validate {
+    let dxil_dll_path = opts.run_validator.then(Validator::default_path).flatten();
+    if opts.run_validator {
         Validator::load(dxil_dll_path.as_deref()).map_err(anyhow::Error::msg)?;
         let display_dll = dxil_dll_path
             .as_ref()
             .map_or_else(|| "dxil.dll".to_owned(), |p| p.display().to_string());
         println!("validator    {display_dll}");
     }
-    if pipelines {
-        if let Err(err) = Host::new() {
-            return Err(anyhow::Error::msg(err));
-        }
+    if opts.compile_psos
+        && let Err(err) = Host::new()
+    {
+        return Err(anyhow::Error::msg(err));
     }
 
-    let worker_limit = jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
-        .clamp(1, usize::MAX);
     let seen_digests: Mutex<HashSet<blake3::Hash>> = Mutex::new(HashSet::new());
-    let aggregated: Mutex<BatchMetrics> = Mutex::new(BatchMetrics::new(list));
+    let aggregated: Mutex<BatchMetrics> = Mutex::new(BatchMetrics::new(opts.emit_listing));
 
-    for root_path in &search_roots {
+    for root_path in &opts.roots {
         for entry in walkdir::WalkDir::new(root_path)
             .into_iter()
             .filter_map(Result::ok)
@@ -340,14 +361,17 @@ pub fn run(
             }
             let work_cursor = AtomicUsize::new(0);
             let thread_seq = AtomicUsize::new(0);
-            let active_workers = worker_limit.min(discovered.len());
+            let active_workers = opts.worker_count.min(discovered.len());
             std::thread::scope(|pool| {
                 for _ in 0..active_workers {
                     pool.spawn(|| {
                         if pegasus_tracy::ON && named_worker_init(&thread_seq) {}
-                        let mut local_metrics = BatchMetrics::new(list);
-                        let mut verifiers =
-                            WorkerVerifiers::create(validate, dxil_dll_path.as_deref(), pipelines);
+                        let mut local_metrics = BatchMetrics::new(opts.emit_listing);
+                        let mut verifiers = WorkerVerifiers::create(
+                            opts.run_validator,
+                            dxil_dll_path.as_deref(),
+                            opts.compile_psos,
+                        );
                         loop {
                             let idx = work_cursor.fetch_add(1, Ordering::Relaxed);
                             let Some(item) = discovered.get(idx) else {
@@ -637,27 +661,25 @@ fn translate_single_program(
         }
     }
 
-    if !did_emit {
-        if let Some(stage_str) = sr::stage_name(prog.stage) {
-            let direct_override = sr::without_translation(container_hash, stage_str, prog)
-                .and_then(|mut synth| {
-                    sr::apply(container_hash, stage_str, &mut synth).map(|file| (synth, file))
-                });
-            match direct_override {
-                Some((host_shader, override_file)) => {
-                    metrics.replaced_shaders += 1;
-                    let prog_label = || format!("{} {:?}", tag_fn(), prog.stage);
-                    if metrics.emit_listing {
-                        metrics.listing_lines.push(format!(
-                            "{}  replaced without translation by {}",
-                            prog_label(),
-                            override_file.display()
-                        ));
-                    }
-                    verify_emitted_shader(host_shader, metrics, verifiers, prog_label);
+    if !did_emit && let Some(stage_str) = sr::stage_name(prog.stage) {
+        let direct_override =
+            sr::without_translation(container_hash, stage_str, prog).and_then(|mut synth| {
+                sr::apply(container_hash, stage_str, &mut synth).map(|file| (synth, file))
+            });
+        match direct_override {
+            Some((host_shader, override_file)) => {
+                metrics.replaced_shaders += 1;
+                let prog_label = || format!("{} {:?}", tag_fn(), prog.stage);
+                if metrics.emit_listing {
+                    metrics.listing_lines.push(format!(
+                        "{}  replaced without translation by {}",
+                        prog_label(),
+                        override_file.display()
+                    ));
                 }
-                None => sr::untranslated(container_hash, stage_str),
+                verify_emitted_shader(host_shader, metrics, verifiers, prog_label);
             }
+            None => sr::untranslated(container_hash, stage_str),
         }
     }
 
@@ -697,15 +719,15 @@ fn verify_emitted_shader(
             .push(format!("{}  uses raw slot-shift SRV (t253)", label_fn()));
     }
 
-    if metrics.emit_listing {
-        if let Ok(dump_dir) = pegasus_core::env::var("PEGASUS_EMIT_DUMP") {
-            let sanitized: String = label_fn()
-                .chars()
-                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-                .collect();
-            let tail = &sanitized[sanitized.len().saturating_sub(100)..];
-            let _ = std::fs::write(format!("{dump_dir}/{tail}.dxil"), &host_out.dxil);
-        }
+    if metrics.emit_listing
+        && let Ok(dump_dir) = pegasus_core::env::var("PEGASUS_EMIT_DUMP")
+    {
+        let sanitized: String = label_fn()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect();
+        let tail = &sanitized[sanitized.len().saturating_sub(100)..];
+        let _ = std::fs::write(format!("{dump_dir}/{tail}.dxil"), &host_out.dxil);
     }
 
     if let Some((host_dev, stub_ps)) = &verifiers.d3d_host {
@@ -773,6 +795,20 @@ fn verify_emitted_shader(
     }
 }
 
+fn export_target_label(target: &io::Target) -> &'static str {
+    use io::Target;
+    match target {
+        Target::Position(_) => "position",
+        Target::Color(_) => "color",
+        Target::Depth => "depth",
+        Target::Param { .. } => "param",
+        Target::Unread => "unread param",
+        Target::Primitive => "primitive",
+        Target::PrimitiveParam { .. } => "primitive param",
+        Target::Null => "null",
+    }
+}
+
 fn record_io_stats(io_info: &io::Io, metrics: &mut BatchMetrics) {
     metrics.gfx_io_raised += 1;
     for (_, interp) in &io_info.interps {
@@ -786,18 +822,36 @@ fn record_io_stats(io_info: &io::Io, metrics: &mut BatchMetrics) {
         }
     }
     for exp in &io_info.exports {
-        let label = match exp.target {
-            io::Target::Color(_) => "color",
-            io::Target::Depth => "depth",
-            io::Target::Null => "null",
-            io::Target::Position(_) => "position",
-            io::Target::Param { .. } => "param",
-            io::Target::Unread => "unread param",
-            io::Target::Primitive => "primitive",
-            io::Target::PrimitiveParam { .. } => "primitive param",
-        };
-        *metrics.export_kinds.entry(label).or_default() += 1;
+        let bucket = export_target_label(&exp.target);
+        *metrics.export_kinds.entry(bucket).or_default() += 1;
         metrics.packed_f16_exports += usize::from(exp.compressed);
+    }
+}
+
+fn classify_descriptor_leaf(
+    leaf: &resource::Source,
+    res: &resource::Resources,
+    metrics: &mut BatchMetrics,
+) -> Option<resource::Address> {
+    use resource::Source as ResSrc;
+    match *leaf {
+        ResSrc::Loaded { load, .. } | ResSrc::Fetched { load, .. } => {
+            metrics.desc_loaded += 1;
+            res.scalar
+                .iter()
+                .find(|entry| entry.0 == load)
+                .map(|&(_, addr)| addr)
+        }
+        ResSrc::Built { address, .. } => {
+            metrics.desc_synthesized += 1;
+            metrics.dynamic_addresses += usize::from(address.dynamic.is_some());
+            Some(address)
+        }
+        ResSrc::Constant(_) => {
+            metrics.desc_constant += 1;
+            None
+        }
+        _ => unreachable!("descriptor leaves never yield phi, select, or lane-merge nodes"),
     }
 }
 
@@ -814,43 +868,17 @@ fn record_resource_stats(
         .filter(|entry| entry.1.dynamic.is_some())
         .count();
 
-    let lookup_scalar_addr = |load_id| {
-        let hit = res.scalar.iter().find(|entry| entry.0 == load_id);
-        hit.map(|&(_, addr)| addr)
-    };
     let mut traced_user_data: HashSet<u8> = HashSet::new();
 
     for leaf in res.descriptors.iter().flat_map(|desc| desc.source.leaves()) {
-        let maybe_addr = match *leaf {
-            resource::Source::Loaded { load, .. } | resource::Source::Fetched { load, .. } => {
-                metrics.desc_loaded += 1;
-                lookup_scalar_addr(load)
-            }
-            resource::Source::Built { address, .. } => {
-                metrics.desc_synthesized += 1;
-                metrics.dynamic_addresses += usize::from(address.dynamic.is_some());
-                Some(address)
-            }
-            resource::Source::Constant(_) => {
-                metrics.desc_constant += 1;
-                None
-            }
-            resource::Source::Phi { .. }
-            | resource::Source::Select { .. }
-            | resource::Source::Lanes { .. }
-            | resource::Source::LanePhi { .. } => {
-                unreachable!("descriptor leaves exclude phi/select/lane nodes")
-            }
-        };
-        if let Some(addr) = maybe_addr {
-            if addr.param != resource::CODE
-                && !matches!(
-                    prog.layout[addr.param].root,
-                    RootType::ResourceHeap | RootType::SamplerHeap
-                )
-            {
-                traced_user_data.insert(prog.layout[addr.param].user_data);
-            }
+        if let Some(addr) = classify_descriptor_leaf(leaf, res, metrics)
+            && addr.param != resource::CODE
+            && !matches!(
+                prog.layout[addr.param].root,
+                RootType::ResourceHeap | RootType::SamplerHeap
+            )
+        {
+            traced_user_data.insert(prog.layout[addr.param].user_data);
         }
     }
 
@@ -871,12 +899,12 @@ fn record_resource_stats(
         .filter(|d| d.role == resource::Role::Sampler)
     {
         for leaf in desc.source.leaves() {
-            if let resource::Source::Constant(words) = leaf {
-                if let Ok(arr) = <[u32; 4]>::try_from(&words[..words.len().min(4)]) {
-                    let sampler = emit::StaticSampler::from_words(arr);
-                    if !distinct_samplers.contains(&sampler) {
-                        distinct_samplers.push(sampler);
-                    }
+            if let resource::Source::Constant(words) = leaf
+                && let Ok(arr) = <[u32; 4]>::try_from(&words[..words.len().min(4)])
+            {
+                let sampler = emit::StaticSampler::from_words(arr);
+                if !distinct_samplers.contains(&sampler) {
+                    distinct_samplers.push(sampler);
                 }
             }
         }

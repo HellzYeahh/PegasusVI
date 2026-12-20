@@ -3,32 +3,24 @@
 //! 2. Exports `D3D12SDKVersion` and `D3D12SDKPath` data symbols for the D3D12 Agility SDK.
 //! 3. Compiles HLSL replacement shaders from `shaders/replace/` into `target/shader-replace/`
 //!    in parallel using Windows Kits `dxc.exe` (or `$DXC`), producing both standard `1M` view
-//!    heap artifacts and `heap-2097152` (`2M`) variants plus `nvidia-od`, `full-rt`, and `counts`
-//!    specialized builds while tracking `*.hlsli` / `*.h` include timestamps.
+//!    heap artifacts and `heap-2097152` (`2M`) variants plus `full-rt`, `counts`, `var-lds`,
+//!    and `no-local-exposure` specialized builds while tracking `*.hlsli` / `*.h` include
+//!    timestamps and pruning stale artifacts whose sources were removed.
 
-use std::{env, fs, time};
-
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs, path, process, sync, time};
+
+use path::{Path, PathBuf};
 
 const HEAP_2M_SUBDIR: &str = "heap-2097152";
 const HEAP_2M_MACRO: &str = "PEGASUS_VIEW_HEAP_SIZE=2097152u";
-const NVIDIA_OD_STEM: &str = "191ecaed66eea3b1.compute";
 
 /// Shaders built both normally and with `FULL_RT=1` for Full Ray Tracing shadow tile sorting.
 const FULL_RT_STEMS: [&str; 2] = ["67353810417f6c19.compute", "4e9b58cc637d9272.compute"];
 
-/// V-buffer ray-trace shaders that also emit an instrumented `RT_COUNTS=1` diagnostic variant.
-const RT_COUNT_STEMS: [&str; 6] = [
-    "08e50a381bf0a55d.compute",
-    "0fa0a1fcb90a8d21.compute",
-    "381ef16494cc782d.compute",
-    "41d9434155880e8a.compute",
-    "6d7fe7745ab9c6d8.compute",
-    "8e5d070d8d4793ea.compute",
-];
+/// Shaders that also emit an instrumented `RT_COUNTS=1` diagnostic variant.
+const RT_COUNT_STEMS: &[&str] = &[];
 
 /// GI compute shaders that also emit an Agility `1.621` `VariableGroupSharedLimits`
 /// (`var-lds/`, `PEGASUS_VAR_LDS_91K=1`, `-enable-16bit-types`) dual-heap variant.
@@ -37,11 +29,9 @@ const VAR_LDS_STEMS: &[&str] = &["34fb51b8a0312e82.compute"];
 /// Shaders that require `-enable-16bit-types` (SM 6.6 `float16_t` / `uint16_t`).
 const FP16_STEMS: &[&str] = &[];
 
-const VARIANT_SUBDIRS: [&str; 12] = [
+const VARIANT_SUBDIRS: [&str; 10] = [
     "",
     HEAP_2M_SUBDIR,
-    "nvidia-od",
-    "nvidia-od/heap-2097152",
     "full-rt",
     "full-rt/heap-2097152",
     "counts",
@@ -56,6 +46,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PEGASUS_ICON_PATH");
     watch_git_head();
+
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo provides OUT_DIR"));
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
@@ -64,8 +55,9 @@ fn main() {
         compile_windows_resources(&out_dir);
     }
     if is_msvc {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        for sym in ["D3D12SDKVersion", "D3D12SDKPath"] {
+            println!("cargo:rustc-link-arg-bins=/EXPORT:{sym},DATA");
+        }
     }
 
     build_shader_replacements();
@@ -211,8 +203,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 2,8,0,0
-PRODUCTVERSION 2,8,0,0
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -224,12 +216,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v2.8.0"
-            VALUE "FileVersion", "2.8.0.0"
+            VALUE "FileDescription", "PegasusVI v3.0.0"
+            VALUE "FileVersion", "3.0.0.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "2.8.0.0"
+            VALUE "ProductVersion", "3.0.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -261,7 +253,7 @@ fn compile_windows_resources(out_dir: &Path) {
         fs::write(&rc_file, rc_content).expect("write generated pegasus.rc");
     }
     if needs_write || !res_file.is_file() {
-        let output = Command::new(&rc_bin)
+        let output = process::Command::new(&rc_bin)
             .args(["/nologo", "/fo"])
             .arg(&res_file)
             .arg(&rc_file)
@@ -315,10 +307,9 @@ fn scan_latest_header_mtime(root: &Path) -> Option<time::SystemTime> {
             } else if matches!(
                 p.extension().and_then(|ext| ext.to_str()),
                 Some("hlsli" | "h")
-            ) {
-                if let Some(ts) = file_mtime(&p) {
-                    latest = Some(latest.map_or(ts, |prev| prev.max(ts)));
-                }
+            ) && let Some(ts) = file_mtime(&p)
+            {
+                latest = Some(latest.map_or(ts, |prev| prev.max(ts)));
             }
         }
     }
@@ -362,7 +353,7 @@ struct ShaderCompileTask {
 impl ShaderCompileTask {
     fn execute(&self, dxc_bin: &Path) -> Result<(), String> {
         let staged_path = self.dst_path.with_extension("dxil.part");
-        let mut cmd = Command::new(dxc_bin);
+        let mut cmd = process::Command::new(dxc_bin);
         cmd.args([
             "-nologo",
             "-T",
@@ -415,88 +406,126 @@ fn ensure_variant_dirs(output_root: &Path) {
     }
 }
 
-fn enqueue_hlsl_variants(
-    src_path: &Path,
-    stem: &str,
-    target_profile: &'static str,
-    src_mtime: Option<time::SystemTime>,
+/// Shared timestamp and output state used while queueing replacement HLSL builds.
+struct VariantBuildCtx<'a> {
+    output_root: &'a Path,
     header_mtime: Option<time::SystemTime>,
-    output_root: &Path,
-    tasks: &mut Vec<ShaderCompileTask>,
-) {
-    let mut base_builds: Vec<(PathBuf, &'static str, bool, Option<&'static str>)> = vec![(
-        output_root.to_path_buf(),
-        "-O3",
-        FP16_STEMS.contains(&stem),
-        None,
-    )];
+    expected_outputs: HashSet<PathBuf>,
+    tasks: Vec<ShaderCompileTask>,
+}
 
-    if stem == NVIDIA_OD_STEM {
-        base_builds.push((output_root.join("nvidia-od"), "-Od", false, None));
-    }
-    if stem == "7c649c422f6208e4.pixel" {
-        base_builds.push((
-            output_root.join("no-local-exposure"),
-            "-O3",
-            false,
-            Some("PEGASUS_DISABLE_LOCAL_EXPOSURE=1"),
-        ));
-    }
-    if FULL_RT_STEMS.contains(&stem) {
-        base_builds.push((
-            output_root.join("full-rt"),
+impl VariantBuildCtx<'_> {
+    fn enqueue_hlsl_variants(
+        &mut self,
+        src_path: &Path,
+        stem: &str,
+        target_profile: &'static str,
+        src_mtime: Option<time::SystemTime>,
+    ) {
+        let output_root = self.output_root;
+        let header_mtime = self.header_mtime;
+        let mut base_builds: Vec<(PathBuf, &'static str, bool, Option<&'static str>)> = vec![(
+            output_root.to_path_buf(),
             "-O3",
             FP16_STEMS.contains(&stem),
-            Some("FULL_RT=1"),
-        ));
-    }
-    if RT_COUNT_STEMS.contains(&stem) {
-        base_builds.push((
-            output_root.join("counts"),
-            "-O3",
-            false,
-            Some("RT_COUNTS=1"),
-        ));
-    }
-    if VAR_LDS_STEMS.contains(&stem) {
-        base_builds.push((
-            output_root.join("var-lds"),
-            "-O3",
-            true,
-            Some("PEGASUS_VAR_LDS_91K=1"),
-        ));
-    }
+            None,
+        )];
 
-    for (base_dir, opt_level, enable_16bit, feature_macro) in base_builds {
-        let heap_targets: [(PathBuf, Option<&'static str>); 2] = [
-            (base_dir.clone(), None),
-            (base_dir.join(HEAP_2M_SUBDIR), Some(HEAP_2M_MACRO)),
-        ];
-        for (variant_dir, heap_macro) in heap_targets {
-            let dst_path = variant_dir.join(format!("{stem}.dxil"));
-            let up_to_date = file_mtime(&dst_path).is_some_and(|dst_ts| {
-                src_mtime.is_none_or(|src_ts| dst_ts >= src_ts)
-                    && header_mtime.is_none_or(|hdr_ts| dst_ts >= hdr_ts)
-            });
-            if up_to_date {
+        if stem == "7c649c422f6208e4.pixel" {
+            base_builds.push((
+                output_root.join("no-local-exposure"),
+                "-O3",
+                false,
+                Some("PEGASUS_DISABLE_LOCAL_EXPOSURE=1"),
+            ));
+        }
+        if FULL_RT_STEMS.contains(&stem) {
+            base_builds.push((
+                output_root.join("full-rt"),
+                "-O3",
+                FP16_STEMS.contains(&stem),
+                Some("FULL_RT=1"),
+            ));
+        }
+        if RT_COUNT_STEMS.contains(&stem) {
+            base_builds.push((
+                output_root.join("counts"),
+                "-O3",
+                false,
+                Some("RT_COUNTS=1"),
+            ));
+        }
+        if VAR_LDS_STEMS.contains(&stem) {
+            base_builds.push((
+                output_root.join("var-lds"),
+                "-O3",
+                true,
+                Some("PEGASUS_VAR_LDS_91K=1"),
+            ));
+        }
+
+        for (base_dir, opt_level, enable_16bit, feature_macro) in base_builds {
+            let heap_targets: [(PathBuf, Option<&'static str>); 2] = [
+                (base_dir.clone(), None),
+                (base_dir.join(HEAP_2M_SUBDIR), Some(HEAP_2M_MACRO)),
+            ];
+            for (variant_dir, heap_macro) in heap_targets {
+                let dst_path = variant_dir.join(format!("{stem}.dxil"));
+                self.expected_outputs.insert(dst_path.clone());
+                let up_to_date = file_mtime(&dst_path).is_some_and(|dst_ts| {
+                    src_mtime.is_none_or(|src_ts| dst_ts >= src_ts)
+                        && header_mtime.is_none_or(|hdr_ts| dst_ts >= hdr_ts)
+                });
+                if up_to_date {
+                    continue;
+                }
+                let mut macros = Vec::with_capacity(2);
+                if let Some(m) = feature_macro {
+                    macros.push(m);
+                }
+                if let Some(m) = heap_macro {
+                    macros.push(m);
+                }
+                self.tasks.push(ShaderCompileTask {
+                    src_path: src_path.to_path_buf(),
+                    dst_path,
+                    target_profile,
+                    opt_level,
+                    enable_16bit,
+                    macros,
+                });
+            }
+        }
+    }
+}
+
+fn prune_stale_outputs(output_root: &Path, expected_outputs: &HashSet<PathBuf>) {
+    let legacy_dirs = ["nvidia-od/heap-2097152", "nvidia-od"];
+    for rel in VARIANT_SUBDIRS.iter().chain(legacy_dirs.iter()) {
+        let dir = if rel.is_empty() {
+            output_root.to_path_buf()
+        } else {
+            output_root.join(rel)
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if !path.is_file() {
                 continue;
             }
-            let mut macros = Vec::with_capacity(2);
-            if let Some(m) = feature_macro {
-                macros.push(m);
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("dxil" | "views" | "interface" | "part")
+            ) && !expected_outputs.contains(&path)
+            {
+                let _ = fs::remove_file(&path);
             }
-            if let Some(m) = heap_macro {
-                macros.push(m);
-            }
-            tasks.push(ShaderCompileTask {
-                src_path: src_path.to_path_buf(),
-                dst_path,
-                target_profile,
-                opt_level,
-                enable_16bit,
-                macros,
-            });
         }
+    }
+    for rel in legacy_dirs {
+        let _ = fs::remove_dir(output_root.join(rel));
     }
 }
 
@@ -508,8 +537,7 @@ fn build_shader_replacements() {
 
     println!("cargo:rerun-if-changed={}", shaders_root.display());
     println!("cargo:rerun-if-changed={}", output_root.display());
-    let dxc_var = "DXC";
-    println!("cargo:rerun-if-env-changed={dxc_var}");
+    println!("cargo:rerun-if-env-changed=DXC");
 
     let Ok(dir_iter) = fs::read_dir(&replace_src_dir) else {
         return;
@@ -519,9 +547,13 @@ fn build_shader_replacements() {
 
     ensure_variant_dirs(&output_root);
 
-    let latest_header = scan_latest_header_mtime(&shaders_root);
     let mut failures: Vec<String> = Vec::new();
-    let mut compile_queue: Vec<ShaderCompileTask> = Vec::new();
+    let mut ctx = VariantBuildCtx {
+        output_root: &output_root,
+        header_mtime: scan_latest_header_mtime(&shaders_root),
+        expected_outputs: HashSet::new(),
+        tasks: Vec::new(),
+    };
 
     for src_path in &source_files {
         let Some(stem) = src_path.file_stem().and_then(|s| s.to_str()) else {
@@ -543,66 +575,63 @@ fn build_shader_replacements() {
         let src_ts = file_mtime(src_path);
         if ext != "hlsl" {
             let sidecar_dst = output_root.join(format!("{stem}.{ext}"));
+            ctx.expected_outputs.insert(sidecar_dst.clone());
             let stale = match (file_mtime(&sidecar_dst), src_ts) {
                 (Some(dst_ts), Some(s_ts)) => dst_ts < s_ts,
                 (None, _) => true,
                 _ => false,
             };
-            if stale {
-                if let Err(err) = fs::copy(src_path, &sidecar_dst) {
-                    failures.push(format!("copying sidecar {}: {err}", sidecar_dst.display()));
-                }
+            if stale && let Err(err) = fs::copy(src_path, &sidecar_dst) {
+                failures.push(format!("copying sidecar {}: {err}", sidecar_dst.display()));
             }
             continue;
         }
-        enqueue_hlsl_variants(
-            src_path,
-            stem,
-            target_profile,
-            src_ts,
-            latest_header,
-            &output_root,
-            &mut compile_queue,
-        );
+        ctx.enqueue_hlsl_variants(src_path, stem, target_profile, src_ts);
     }
 
-    if !compile_queue.is_empty() {
-        let dxc_bin = locate_dxc_compiler();
-        let cursor = AtomicUsize::new(0);
-        let worker_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let worker_count = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .clamp(1, 16)
-            .min(compile_queue.len());
-
-        std::thread::scope(|pool| {
-            for _ in 0..worker_count {
-                let dxc_ref = &dxc_bin;
-                let queue_ref = &compile_queue;
-                let cursor_ref = &cursor;
-                let err_ref = &worker_errors;
-                pool.spawn(move || {
-                    loop {
-                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(task) = queue_ref.get(idx) else {
-                            break;
-                        };
-                        if let Err(msg) = task.execute(dxc_ref) {
-                            err_ref.lock().unwrap_or_else(|p| p.into_inner()).push(msg);
-                        }
-                    }
-                });
-            }
-        });
-        failures.extend(
-            worker_errors
-                .into_inner()
-                .unwrap_or_else(|p| p.into_inner()),
-        );
+    prune_stale_outputs(&output_root, &ctx.expected_outputs);
+    if !ctx.tasks.is_empty() {
+        run_dxc_batch(&ctx.tasks, &mut failures);
     }
 
     if !failures.is_empty() {
         panic!("replacement shader build failed:\n{}", failures.join("\n"));
+    }
+}
+
+fn run_dxc_batch(queue: &[ShaderCompileTask], failures: &mut Vec<String>) {
+    let dxc_bin = locate_dxc_compiler();
+    let cursor = AtomicUsize::new(0);
+    let worker_errors: sync::Mutex<Vec<String>> = sync::Mutex::new(Vec::new());
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(queue.len());
+
+    std::thread::scope(|pool| {
+        for _ in 0..worker_count {
+            pool.spawn(|| {
+                drain_compile_queue(&dxc_bin, queue, &cursor, &worker_errors);
+            });
+        }
+    });
+    failures.extend(
+        worker_errors
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+}
+
+fn drain_compile_queue(
+    dxc_bin: &Path,
+    queue: &[ShaderCompileTask],
+    cursor: &AtomicUsize,
+    errors: &sync::Mutex<Vec<String>>,
+) {
+    while let Some(task) = queue.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+        if let Err(msg) = task.execute(dxc_bin) {
+            errors.lock().unwrap_or_else(|p| p.into_inner()).push(msg);
+        }
     }
 }

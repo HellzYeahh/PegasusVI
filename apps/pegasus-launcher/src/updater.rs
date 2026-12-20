@@ -4,9 +4,12 @@
 //! Zero silent background network calls: WinHTTP is ONLY invoked when the user explicitly
 //! clicks "Check for Updates", "Install Update", or "Install DLSS".
 
+pub mod dlss_packs;
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -14,11 +17,13 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_core::{PCWSTR, w};
 
 use crate::crypto::sha256_file;
@@ -65,26 +70,15 @@ impl ReleaseInfo {
     }
 
     pub fn dlss_srfg_asset(&self) -> Option<&ReleaseAsset> {
-        self.assets.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.ends_with(".zip")
-                && n.contains("dlss")
-                && !n.contains("rr")
-                && !n.contains("ray")
-                && !n.contains("dlssd")
-        })
+        self.assets
+            .iter()
+            .find(|a| dlss_packs::Pack::SrFg.matches(&self.tag_name, &a.name))
     }
 
     pub fn dlss_rr_asset(&self) -> Option<&ReleaseAsset> {
-        self.assets.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.ends_with(".zip")
-                && (n.contains("dlss-rr")
-                    || n.contains("dlss_rr")
-                    || n.contains("ray-reconstruction")
-                    || n.contains("ray_reconstruction")
-                    || n.contains("dlssd"))
-        })
+        self.assets
+            .iter()
+            .find(|a| dlss_packs::Pack::Rr.matches(&self.tag_name, &a.name))
     }
 }
 
@@ -163,6 +157,9 @@ pub fn parse_forgejo_releases(json_text: &str) -> Result<Vec<ReleaseInfo>> {
 
     let mut releases = Vec::with_capacity(arr.len());
     for item in arr {
+        if !matches!(item.get("draft"), None | Some(JsonValue::Bool(false))) {
+            continue;
+        }
         let tag_name = item
             .get("tag_name")
             .and_then(JsonValue::as_str)
@@ -185,7 +182,7 @@ pub fn parse_forgejo_releases(json_text: &str) -> Result<Vec<ReleaseInfo>> {
         let prerelease = item
             .get("prerelease")
             .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let body = item
             .get("body")
             .and_then(JsonValue::as_str)
@@ -207,7 +204,10 @@ pub fn parse_forgejo_releases(json_text: &str) -> Result<Vec<ReleaseInfo>> {
                     .unwrap_or_default()
                     .to_owned();
                 let size = a.get("size").and_then(JsonValue::as_u64).unwrap_or(0);
-                if !name.is_empty() && !download_url.is_empty() {
+                if !name.is_empty() && download_url.is_empty() {
+                    bail!("Missing download URL on a named release asset.");
+                }
+                if !name.is_empty() {
                     let expected_sha256 = checksums.get(&name.to_ascii_lowercase()).cloned();
                     assets.push(ReleaseAsset {
                         name,
@@ -270,10 +270,19 @@ impl Drop for WinHttpHandle {
     }
 }
 
+/// Pin the origin before entering WinHTTP for release metadata and all pack
+/// requests. Keep the separate core archive transfer policy unchanged.
+#[derive(Clone, Copy)]
+enum RequestPolicy {
+    Update,
+    Pinned { max_bytes: u64 },
+}
+
 /// Streams an HTTPS GET response via native Windows WinHTTP into `sink`, reporting live bytes.
 fn winhttp_get_stream<W, F>(
     url: &str,
     sink: &mut W,
+    policy: RequestPolicy,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<u64>
@@ -320,6 +329,15 @@ where
             bail!("WinHttpOpenRequest failed for {}", parsed.path_and_query);
         }
         let request = WinHttpHandle(h_request);
+        if matches!(policy, RequestPolicy::Pinned { .. }) {
+            WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
+            )
+            .context("Could not disable GTAHub redirects")?;
+            WinHttpSetTimeouts(request.0, 10_000, 10_000, 15_000, 30_000)?;
+        }
 
         WinHttpSendRequest(request.0, None, None, 0, 0, 0)
             .context("WinHttpSendRequest failed (check internet connectivity)")?;
@@ -337,7 +355,10 @@ where
             std::ptr::null_mut(),
         )
         .context("reading HTTP status code")?;
-        if status_code < 200 || status_code >= 300 {
+        if matches!(policy, RequestPolicy::Pinned { .. }) && status_code != 200 {
+            bail!("GTAHub returned HTTP {status_code}. Redirects are disabled.");
+        }
+        if !(200..300).contains(&status_code) {
             bail!("GTAHub returned HTTP {status_code} for {url}");
         }
 
@@ -358,6 +379,9 @@ where
             0
         };
 
+        if matches!(policy, RequestPolicy::Pinned { max_bytes } if total_bytes > max_bytes) {
+            bail!("GTAHub download exceeds size limit");
+        }
         let mut buf = [0u8; 64 * 1024];
         let mut downloaded = 0u64;
         loop {
@@ -375,9 +399,18 @@ where
             if bytes_read == 0 {
                 break;
             }
-            sink.write_all(&buf[..bytes_read as usize])?;
             downloaded += u64::from(bytes_read);
+            if matches!(policy, RequestPolicy::Pinned { max_bytes } if downloaded > max_bytes) {
+                bail!("GTAHub download exceeds size limit");
+            }
+            sink.write_all(&buf[..bytes_read as usize])?;
             on_progress(downloaded, total_bytes);
+        }
+        if matches!(policy, RequestPolicy::Pinned { .. })
+            && total_bytes != 0
+            && downloaded != total_bytes
+        {
+            bail!("Incomplete GTAHub download");
         }
         Ok(downloaded)
     }
@@ -386,7 +419,15 @@ where
 /// Explicitly queries the GTAHub Forgejo Releases API on demand.
 pub fn fetch_gtahub_releases(cancel: &AtomicBool) -> Result<Vec<ReleaseInfo>> {
     let mut body = Vec::new();
-    winhttp_get_stream(GTAHUB_API_RELEASES_URL, &mut body, cancel, |_, _| {})?;
+    winhttp_get_stream(
+        GTAHUB_API_RELEASES_URL,
+        &mut body,
+        RequestPolicy::Pinned {
+            max_bytes: dlss_packs::MAX_RELEASES,
+        },
+        cancel,
+        |_, _| {},
+    )?;
     let text = String::from_utf8(body).context("GTAHub API response is not valid UTF-8")?;
     parse_forgejo_releases(&text)
 }
@@ -434,7 +475,7 @@ pub fn list_rollback_snapshots(runtime_root: &Path) -> Vec<RollbackSnapshot> {
             },
         ));
     }
-    snaps.sort_by(|a, b| b.0.cmp(&a.0));
+    snaps.sort_by_key(|s| std::cmp::Reverse(s.0));
     snaps.into_iter().map(|(_, s)| s).collect()
 }
 
@@ -535,6 +576,85 @@ pub fn restore_rollback_snapshot(runtime_root: &Path, snapshot_id: &str) -> Resu
     Ok(restored)
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn is_safe_regular_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() && !is_reparse_or_symlink(&meta),
+        Err(_) => false,
+    }
+}
+
+fn resolve_safe_subdir(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        cur.push(part);
+        if !is_safe_regular_dir(&cur) {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+/// Removes only the exact shipped `v2.8.0` shader replacement files retired in `v3.0.0`
+/// from `<runtime_root>/bin/shader-replace/`.
+///
+/// Link-safe and narrow by design:
+/// - Never follows symlinks, junctions, or reparse points on any directory or file.
+/// - Never deletes unknown custom user mods or active `v3.0.0` replacements.
+/// - Never touches `data/`, `cache/`, `saves/`, or `bin/dlss/`.
+pub fn prune_retired_shader_replace(runtime_root: &Path) -> Result<usize> {
+    if !is_safe_regular_dir(runtime_root) {
+        return Ok(0);
+    }
+    let bin_dir = runtime_root.join("bin");
+    if !is_safe_regular_dir(&bin_dir) {
+        return Ok(0);
+    }
+    let replace_dir = bin_dir.join("shader-replace");
+    if !is_safe_regular_dir(&replace_dir) {
+        return Ok(0);
+    }
+
+    let mut pruned = 0usize;
+    let remove_safe_file = |path: &Path, count: &mut usize| {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+            && !is_reparse_or_symlink(&meta)
+            && fs::remove_file(path).is_ok()
+        {
+            *count += 1;
+        }
+    };
+
+    for subdir in pegasus_core::retired_shaders::RETIRED_SHADER_REPLACE_SUBDIRS {
+        let Some(dir) = resolve_safe_subdir(&replace_dir, subdir) else {
+            continue;
+        };
+        for &(hash, stage) in pegasus_core::retired_shaders::RETIRED_SHADER_REPLACE_STEMS {
+            for suffix in pegasus_core::retired_shaders::RETIRED_STEM_SUFFIXES {
+                let candidate = dir.join(format!("{hash}.{stage}{suffix}"));
+                remove_safe_file(&candidate, &mut pruned);
+            }
+        }
+        if subdir.is_empty() {
+            for header in pegasus_core::retired_shaders::RETIRED_SHADER_REPLACE_HEADERS {
+                remove_safe_file(&dir.join(header), &mut pruned);
+            }
+        }
+    }
+
+    for obsolete_dir in ["nvidia-od/heap-2097152", "nvidia-od"] {
+        if let Some(dir) = resolve_safe_subdir(&replace_dir, obsolete_dir) {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
+    Ok(pruned)
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadApplyResult {
     pub asset_name: String,
@@ -544,8 +664,8 @@ pub struct DownloadApplyResult {
     pub self_updated: bool,
 }
 
-/// Downloads a GTAHub release ZIP asset, verifies SHA-256 (refusing on mismatch!), optionally
-/// snapshots current binaries for atomic rollback, and extracts safely via `zip_extract`.
+/// The existing Updates tab uses snapshots for core updates. Its two optional
+/// DLSS actions go through the same restricted installer as Easy Setup.
 pub fn download_and_apply_asset<F>(
     runtime_root: &Path,
     asset: &ReleaseAsset,
@@ -558,6 +678,19 @@ pub fn download_and_apply_asset<F>(
 where
     F: FnMut(&str, f32),
 {
+    // The older single-pack buttons must use the same restricted installer.
+    // They never get the general ZIP writer or the core snapshot path.
+    if !create_snapshot {
+        if dest_root != runtime_root.join("bin/dlss") {
+            bail!("Invalid DLSS destination");
+        }
+        return dlss_packs::install_one(runtime_root, asset, cancel, on_progress);
+    }
+
+    if dest_root != runtime_root || asset.name.to_ascii_lowercase().contains("dlss") {
+        bail!("Invalid core update selection");
+    }
+
     let staging_dir = rollback_root(runtime_root).join("_staging");
     fs::create_dir_all(&staging_dir)?;
     let part_path = staging_dir.join(format!("{}.part", asset.name));
@@ -567,26 +700,32 @@ where
         let mut out = File::create(&part_path)
             .with_context(|| format!("creating staging file {}", part_path.display()))?;
         let expected_size = asset.size;
-        winhttp_get_stream(&asset.download_url, &mut out, cancel, |got, hdr_total| {
-            let denom = if hdr_total > 0 {
-                hdr_total
-            } else {
-                expected_size
-            };
-            let frac = if denom > 0 {
-                (got as f32 / denom as f32).clamp(0.0, 1.0) * 0.65
-            } else {
-                0.35
-            };
-            on_progress(
-                &format!(
-                    "Downloading {} ({:.1} MiB)...",
-                    asset.name,
-                    got as f64 / (1024.0 * 1024.0)
-                ),
-                frac,
-            );
-        })?;
+        winhttp_get_stream(
+            &asset.download_url,
+            &mut out,
+            RequestPolicy::Update,
+            cancel,
+            |got, hdr_total| {
+                let denom = if hdr_total > 0 {
+                    hdr_total
+                } else {
+                    expected_size
+                };
+                let frac = if denom > 0 {
+                    (got as f32 / denom as f32).clamp(0.0, 1.0) * 0.65
+                } else {
+                    0.35
+                };
+                on_progress(
+                    &format!(
+                        "Downloading {} ({:.1} MiB)...",
+                        asset.name,
+                        got as f64 / (1024.0 * 1024.0)
+                    ),
+                    frac,
+                );
+            },
+        )?;
     }
 
     on_progress("Verifying SHA-256 checksum (Windows CNG)...", 0.70);
@@ -599,7 +738,7 @@ where
                 asset.name
             );
         }
-    } else if create_snapshot {
+    } else {
         // Core runtime updates require an embedded SHA-256 checksum in the release notes.
         let _ = fs::remove_file(&part_path);
         bail!(
@@ -608,12 +747,8 @@ where
         );
     }
 
-    let snapshot_id = if create_snapshot {
-        on_progress("Creating atomic rollback snapshot...", 0.76);
-        Some(create_rollback_snapshot(runtime_root, pegasus_core::VERSION)?.id)
-    } else {
-        None
-    };
+    on_progress("Creating atomic rollback snapshot...", 0.76);
+    let snapshot_id = Some(create_rollback_snapshot(runtime_root, pegasus_core::VERSION)?.id);
 
     on_progress("Extracting verified archive...", 0.80);
     let extract_report = zip_extract::extract_zip_safe(
@@ -622,10 +757,13 @@ where
         strip_common_root,
         cancel,
         |done, total, _name| {
-            let frac = 0.80 + 0.20 * (done as f32 / total.max(1) as f32);
+            let frac = 0.80 + 0.18 * (done as f32 / total.max(1) as f32);
             on_progress(&format!("Extracting {done}/{total} files..."), frac);
         },
     )?;
+
+    on_progress("Cleaning retired shader replacements...", 0.99);
+    let _ = prune_retired_shader_replace(dest_root);
 
     let _ = fs::remove_file(&part_path);
     on_progress("Verified & installed cleanly!", 1.0);
@@ -659,11 +797,11 @@ mod tests {
             "name": "PegasusVI v2.5.0",
             "published_at": "2026-12-14T12:00:00Z",
             "prerelease": false,
-            "body": "### Highlights\n- Native Direct2D Launcher\n\n## Checksums (SHA-256)\n`aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`  PegasusVI-v2.5.0.zip\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  PegasusVI-DLSS-SRFG.zip\n| PegasusVI-DLSS-RR.zip | `cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` |",
+            "body": "### Highlights\n- Native Direct2D Launcher\n\n## Checksums (SHA-256)\n`aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`  PegasusVI-v2.5.0.zip\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  PegasusVI-v2.5.0-nvidia-dlss-sr-fg.zip\n| PegasusVI-v2.5.0-nvidia-dlss-rr.zip | `cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc` |",
             "assets": [
-              { "name": "PegasusVI-v2.5.0.zip", "size": 18000000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v2.5.0/PegasusVI-v2.5.0.zip" },
-              { "name": "PegasusVI-DLSS-SRFG.zip", "size": 32000000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v2.5.0/PegasusVI-DLSS-SRFG.zip" },
-              { "name": "PegasusVI-DLSS-RR.zip", "size": 24000000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v2.5.0/PegasusVI-DLSS-RR.zip" }
+              { "name": "PegasusVI-v2.5.0.zip", "size": 18000000, "browser_download_url": "https://example.invalid/sample/PegasusVI/releases/download/v2.5.0/PegasusVI-v2.5.0.zip" },
+              { "name": "PegasusVI-v2.5.0-nvidia-dlss-sr-fg.zip", "size": 32000000, "browser_download_url": "https://example.invalid/sample/PegasusVI/releases/download/v2.5.0/PegasusVI-v2.5.0-nvidia-dlss-sr-fg.zip" },
+              { "name": "PegasusVI-v2.5.0-nvidia-dlss-rr.zip", "size": 24000000, "browser_download_url": "https://example.invalid/sample/PegasusVI/releases/download/v2.5.0/PegasusVI-v2.5.0-nvidia-dlss-rr.zip" }
             ]
           }
         ]"####;
@@ -713,6 +851,95 @@ mod tests {
         // Traversal attempt rejected.
         assert!(restore_rollback_snapshot(&root, "../escape").is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_place_v280_to_v300_upgrade_prunes_retired_shaders_and_preserves_custom_mods() {
+        let root = std::env::temp_dir().join(format!(
+            "pegasus_launcher_v280_to_v300_prune_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let sr = root.join("bin/shader-replace");
+        let sr_2m = sr.join("heap-2097152");
+        let sr_od = sr.join("nvidia-od");
+        let sr_od_2m = sr_od.join("heap-2097152");
+        let sr_counts = sr.join("counts");
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        for d in [
+            &sr, &sr_2m, &sr_od, &sr_od_2m, &sr_counts, &data_dir, &cache_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Retired v2.8.0 shipped files across root and variant subdirs.
+        let retired_files = [
+            sr.join("02737aba304c298a.compute.dxil"),
+            sr.join("02737aba304c298a.compute_2m.dxil"),
+            sr.join("02737aba304c298a.compute.views"),
+            sr.join("02737aba304c298a.compute.interface"),
+            sr.join("02737aba304c298a.compute.hlsl"),
+            sr_2m.join("02737aba304c298a.compute.dxil"),
+            sr.join("191ecaed66eea3b1.compute.dxil"),
+            sr_2m.join("191ecaed66eea3b1.compute.dxil"),
+            sr_od.join("191ecaed66eea3b1.compute.dxil"),
+            sr_od_2m.join("191ecaed66eea3b1.compute.dxil"),
+            sr.join("c3f65a5eb6b8cbb3.pixel.dxil"),
+            sr_2m.join("c3f65a5eb6b8cbb3.pixel.dxil"),
+            sr_counts.join("ffd9788ba9fec033.compute.dxil"),
+            sr.join("trace_shadow_rays.hlsli"),
+            sr.join("rt_tile_classes.hlsli"),
+            sr.join("classification_list_counts.hlsli"),
+        ];
+        for p in &retired_files {
+            fs::write(p, b"v280-retired").unwrap();
+        }
+
+        // Active v3.0.0 shipped files + unknown user mod + data/cache.
+        let preserved_files = [
+            sr.join("002e93a6cc2aa355.compute.dxil"),
+            sr.join("002e93a6cc2aa355.compute.views"),
+            sr.join("002e93a6cc2aa355.compute.interface"),
+            sr_2m.join("002e93a6cc2aa355.compute.dxil"),
+            sr.join("7c649c422f6208e4.pixel.dxil"),
+            sr.join("deadbeefcafebabe.compute.dxil"),
+            sr_2m.join("deadbeefcafebabe.compute.dxil"),
+            sr.join("custom_user_mod.txt"),
+            data_dir.join("user_save.dat"),
+            cache_dir.join("pipeline.bin"),
+        ];
+        for p in &preserved_files {
+            fs::write(p, b"keep-me").unwrap();
+        }
+
+        let pruned = prune_retired_shader_replace(&root).unwrap();
+        assert_eq!(pruned, retired_files.len());
+        for p in &retired_files {
+            assert!(
+                !p.exists(),
+                "retired file should be pruned: {}",
+                p.display()
+            );
+        }
+        assert!(
+            !sr_od_2m.exists(),
+            "empty obsolete nvidia-od/heap-2097152 removed"
+        );
+        assert!(!sr_od.exists(), "empty obsolete nvidia-od removed");
+        for p in &preserved_files {
+            assert_eq!(
+                fs::read(p).unwrap(),
+                b"keep-me",
+                "preserved file damaged or missing: {}",
+                p.display()
+            );
+        }
+
+        // Second pass is an idempotent no-op.
+        assert_eq!(prune_retired_shader_replace(&root).unwrap(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

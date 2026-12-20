@@ -41,10 +41,13 @@ unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
     unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
 }
 
-unsafe fn release(obj: Object) {
-    if !obj.is_null() {
+/// One reference returned by a successful DXC call.
+struct Owned(Object);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
         // SAFETY: slot 2 of every COM interface is Release.
-        unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
+        unsafe { method::<unsafe extern "system" fn(Object) -> u32>(self.0, 2)(self.0) };
     }
 }
 
@@ -68,17 +71,23 @@ unsafe extern "system" fn blob_qi(
     iid: *const [u8; 16],
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the validator passes valid pointers.
-    unsafe {
-        if *iid == IUNKNOWN || *iid == IDXC_BLOB {
+    const E_POINTER: Hresult = 0x8000_4003u32 as i32;
+    // SAFETY: non-null COM arguments designate a writable output slot
+    // and a readable IID for the duration of this call.
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return E_POINTER;
+    };
+    *out = std::ptr::null_mut();
+    match unsafe { iid.as_ref() } {
+        None => E_POINTER,
+        Some(&IUNKNOWN | &IDXC_BLOB) => {
             *out = this.cast();
             0
-        } else {
-            *out = std::ptr::null_mut();
-            0x8000_4002_u32 as i32 // E_NOINTERFACE
         }
+        _ => 0x8000_4002u32 as i32, // E_NOINTERFACE
     }
 }
+
 unsafe extern "system" fn blob_ref(_: *mut Blob) -> u32 {
     1
 }
@@ -109,7 +118,7 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 };
 
 pub struct Validator {
-    object: Object,
+    object: Owned,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -123,41 +132,46 @@ impl Validator {
             return Some(p.into());
         }
         let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
+        std::fs::read_dir(kits)
             .ok()?
-            .filter_map(Result::ok)
-            .map(|e| e.path().join(r"x64\dxil.dll"))
-            .filter(|p| p.exists())
-            .collect();
-        versions.sort();
-        versions.pop()
+            .flatten()
+            .map(|entry| entry.path().join(r"x64\dxil.dll"))
+            .filter(|file| file.exists())
+            .max()
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
-        let name: Vec<u16> = path
-            .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        // SAFETY: plain Win32 calls with a NUL-terminated name.
+        let file = path.unwrap_or_else(|| std::path::Path::new("dxil.dll"));
+        let mut name: Vec<u16> = file.to_string_lossy().encode_utf16().collect();
+        name.push(0);
+        // SAFETY: name is terminated. Keep the module loaded for the COM vtable.
+        let module = std::ptr::NonNull::new(unsafe { LoadLibraryW(name.as_ptr()) })
+            .ok_or_else(|| format!("cannot load {}", String::from_utf16_lossy(&name)))?;
+        // SAFETY: the named DXC export has the CreateInstance ABI.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
-            if module.is_null() {
-                return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
-            }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
-                .ok_or("dxil.dll lacks DxcCreateInstance")?;
-            let create: CreateInstance = std::mem::transmute(create);
-            let mut object = std::ptr::null_mut();
-            let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
-            if hr < 0 || object.is_null() {
-                return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
-            }
-            Ok(Validator {
-                object: object.cast(),
+            let entry = GetProcAddress(module.as_ptr(), c"DxcCreateInstance".as_ptr().cast());
+            Self::from_export(entry)
+        }
+    }
+
+    // A present export must be DxcCreateInstance from a module that stays loaded.
+    unsafe fn from_export(entry: windows_sys::Win32::Foundation::FARPROC) -> Result<Self, String> {
+        let Some(entry) = entry else {
+            return Err("dxil.dll lacks DxcCreateInstance".into());
+        };
+        let mut object = std::ptr::null_mut();
+        // SAFETY: the caller guarantees the ABI. Only success transfers a reference.
+        let hr = unsafe {
+            let factory: CreateInstance = std::mem::transmute(entry);
+            factory(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object)
+        };
+        if hr >= 0 && !object.is_null() {
+            Ok(Self {
+                object: Owned(object.cast()),
             })
+        } else {
+            Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"))
         }
     }
 
@@ -169,53 +183,185 @@ impl Validator {
             data: container.as_mut_ptr(),
             len: container.len(),
         };
-        // SAFETY: IDxcValidator::Validate (slot 3) with our blob; then
-        // IDxcOperationResult GetStatus (3) and GetErrorBuffer (5), and
-        // IDxcBlob GetBufferPointer (3) / GetBufferSize (4).
-        unsafe {
-            let mut result: Object = std::ptr::null_mut();
+        // SAFETY: Validate is slot 3. The input blob and its mutable
+        // backing slice outlive the operation and the returned interfaces.
+        let mut result = std::ptr::null_mut();
+        let hr = unsafe {
             let validate: unsafe extern "system" fn(
                 Object,
                 *mut Blob,
                 u32,
                 *mut Object,
-            ) -> Hresult = method(self.object, 3);
-            let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
-            if hr < 0 || result.is_null() {
-                return Err(format!("Validate failed: {hr:#x}"));
-            }
-            let mut status = 0;
-            let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
-                method(result, 3);
-            get_status(result, &mut status);
-            let mut text = String::new();
-            if status < 0 {
-                let mut errors: Object = std::ptr::null_mut();
-                let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
-                    method(result, 5);
-                if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
-                    let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
-                    let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
-                    text = String::from_utf8_lossy(bytes)
-                        .trim_end_matches('\0')
-                        .trim()
-                        .into();
-                    release(errors);
-                }
-                if text.is_empty() {
-                    text = format!("rejected ({status:#x})");
-                }
-            }
-            release(result);
-            if status < 0 { Err(text) } else { Ok(()) }
+            ) -> Hresult = method(self.object.0, 3);
+            validate(self.object.0, &mut blob, IN_PLACE_EDIT, &mut result)
+        };
+        if hr < 0 || result.is_null() {
+            return Err(format!("Validate failed: {hr:#x}"));
         }
+        let operation = Owned(result);
+        let mut status = 0;
+        // SAFETY: IDxcOperationResult::GetStatus (slot 3).
+        let hr = unsafe {
+            let get: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
+                method(operation.0, 3);
+            get(operation.0, &mut status)
+        };
+        if hr < 0 {
+            return Err(format!("GetStatus failed: {hr:#x}"));
+        }
+        if status >= 0 {
+            return Ok(());
+        }
+        // SAFETY: operation is a live IDxcOperationResult.
+        Err(unsafe { diagnostic(operation.0) }.unwrap_or_else(|| format!("rejected ({status:#x})")))
     }
 }
 
-impl Drop for Validator {
-    fn drop(&mut self) {
-        // SAFETY: we own one reference.
-        unsafe { release(self.object) };
+unsafe fn diagnostic(operation: Object) -> Option<String> {
+    let mut errors = std::ptr::null_mut();
+    // SAFETY: slot 5 returns an owned error blob on success, if available.
+    unsafe {
+        let get: unsafe extern "system" fn(Object, *mut Object) -> Hresult = method(operation, 5);
+        if get(operation, &mut errors) < 0 || errors.is_null() {
+            return None;
+        }
+        let blob = Owned(errors);
+        let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(blob.0, 3);
+        let len: unsafe extern "system" fn(Object) -> usize = method(blob.0, 4);
+        let data = ptr(blob.0);
+        let size = len(blob.0);
+        if data.is_null() || size == 0 || size > isize::MAX as usize {
+            return None;
+        }
+        // IDxcBlob keeps the reported buffer readable until Release.
+        let bytes = std::slice::from_raw_parts(data, size);
+        let message = String::from_utf8_lossy(bytes);
+        let text = message.trim_end_matches('\0').trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Stub {
+        table: *const usize,
+        output: Object,
+        hr: Hresult,
+        status: Hresult,
+        released: u32,
+        data: *const u8,
+        len: usize,
+    }
+
+    unsafe extern "system" fn release(obj: Object) -> u32 {
+        unsafe { (*obj.cast::<Stub>()).released += 1 };
+        0
+    }
+
+    unsafe extern "system" fn validate(
+        obj: Object,
+        input: *mut Blob,
+        flags: u32,
+        out: *mut Object,
+    ) -> Hresult {
+        unsafe {
+            let stub = &*obj.cast::<Stub>();
+            if flags == IN_PLACE_EDIT && blob_len(input) == 1 {
+                *blob_ptr(input) = 42;
+            }
+            *out = stub.output;
+            stub.hr
+        }
+    }
+
+    unsafe extern "system" fn status(obj: Object, out: *mut Hresult) -> Hresult {
+        unsafe {
+            let stub = &*obj.cast::<Stub>();
+            *out = stub.status;
+            stub.hr
+        }
+    }
+
+    unsafe extern "system" fn errors(obj: Object, out: *mut Object) -> Hresult {
+        unsafe { *out = (*obj.cast::<Stub>()).output };
+        0
+    }
+
+    unsafe extern "system" fn ptr(obj: Object) -> *const u8 {
+        unsafe { (*obj.cast::<Stub>()).data }
+    }
+
+    unsafe extern "system" fn len(obj: Object) -> usize {
+        unsafe { (*obj.cast::<Stub>()).len }
+    }
+
+    #[test]
+    fn validation_and_operation_failures() {
+        let release = release as *const () as usize;
+        let validator = [0, 0, release, validate as *const () as usize];
+        let result = [
+            0,
+            0,
+            release,
+            status as *const () as usize,
+            0,
+            errors as *const () as usize,
+        ];
+        let mut operation = Stub {
+            table: result.as_ptr(),
+            ..Stub::default()
+        };
+        let mut api = Stub {
+            table: validator.as_ptr(),
+            hr: -1,
+            ..Stub::default()
+        };
+        let mut v = Validator {
+            object: Owned((&raw mut api).cast()),
+        };
+        let mut bytes = [0u8];
+        assert_eq!(
+            v.validate(&mut bytes).unwrap_err(),
+            "Validate failed: 0xffffffff"
+        );
+        api.hr = 0;
+        assert_eq!(v.validate(&mut bytes).unwrap_err(), "Validate failed: 0x0");
+        api.output = (&raw mut operation).cast();
+        bytes[0] = 0;
+        v.validate(&mut bytes).unwrap();
+        assert_eq!(bytes, [42]);
+        operation.hr = -2;
+        assert_eq!(
+            v.validate(&mut bytes).unwrap_err(),
+            "GetStatus failed: 0xfffffffe"
+        );
+        operation.hr = 0;
+        operation.status = -3;
+        assert_eq!(v.validate(&mut bytes).unwrap_err(), "rejected (0xfffffffd)");
+        let message = b" bad record \0";
+        let messages = [
+            0,
+            0,
+            release,
+            ptr as *const () as usize,
+            len as *const () as usize,
+        ];
+        let mut blob = Stub {
+            table: messages.as_ptr(),
+            data: message.as_ptr(),
+            len: message.len(),
+            ..Stub::default()
+        };
+        operation.output = (&raw mut blob).cast();
+        assert_eq!(v.validate(&mut bytes).unwrap_err(), "bad record");
+        blob.data = std::ptr::null();
+        operation.output = (&raw mut blob).cast();
+        assert_eq!(v.validate(&mut bytes).unwrap_err(), "rejected (0xfffffffd)");
+        drop(v);
+        assert_eq!((api.released, operation.released, blob.released), (1, 5, 2));
     }
 }

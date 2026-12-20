@@ -10,15 +10,19 @@
 //! metadata (`SetHDRMetaData`). Displays without Windows HDR fall back to SDR
 //! automatically: the title is told HDR is unavailable and renders its SDR grade.
 
-use std::ffi::OsStr;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+use std::{
+    ffi::OsStr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    },
 };
+
 use windows::Win32::Graphics::Dxgi::{
+    Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+    },
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_HDR_METADATA_HDR10,
     DXGI_HDR_METADATA_TYPE_HDR10, DXGI_HDR_METADATA_TYPE_NONE,
     DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
@@ -33,7 +37,6 @@ pub const HDR_IDENTITY: &str = "VesperHDR";
 pub const DEFAULT_PAPER_WHITE_NITS: f32 = 200.0;
 const MIN_PAPER_WHITE_NITS: f32 = 80.0;
 const MAX_PAPER_WHITE_NITS: f32 = 400.0;
-
 const FALLBACK_MIN_LUMINANCE_NITS: f32 = 0.001;
 const FALLBACK_MAX_LUMINANCE_NITS: f32 = 1_000.0;
 const MIN_VALID_PEAK_LUMINANCE_NITS: f32 = 100.0;
@@ -71,7 +74,6 @@ struct OutputCapabilities {
     max_luminance: f32,
     max_full_frame_luminance: f32,
 }
-
 /// Sanitized HDR10 tone-mapping bounds `[min, max, max_full_frame]` in nits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ToneMapLuminance {
@@ -79,7 +81,6 @@ struct ToneMapLuminance {
     max_nits: f32,
     max_full_frame_nits: f32,
 }
-
 impl ToneMapLuminance {
     #[inline]
     const fn to_array(self) -> [f32; 3] {
@@ -170,7 +171,6 @@ fn resolve_tone_map_luminance(
         max_full_frame_nits,
     })
 }
-
 fn select_swap_chain_color_space(
     hdr_ready: bool,
     back_buffer_format: DXGI_FORMAT,
@@ -203,45 +203,43 @@ fn hdr10_metadata(bounds: ToneMapLuminance) -> DXGI_HDR_METADATA_HDR10 {
 /// monitor and otherwise returning the primary output's descriptor for diagnostics.
 fn probe_dxgi_output() -> Option<OutputCapabilities> {
     // SAFETY: Standard read-only DXGI factory/adapter/output enumeration COM calls.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut first_seen: Option<OutputCapabilities> = None;
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut first_seen: Option<OutputCapabilities> = None;
 
-        for adapter_idx in 0u32.. {
-            let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
+    for adapter_idx in 0u32.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+            break;
+        };
+        if let Ok(adapter_desc) = unsafe { adapter.GetDesc1() }
+            && (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+        {
+            continue;
+        }
+        for output_idx in 0u32.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
                 break;
             };
-            if let Ok(adapter_desc) = adapter.GetDesc1()
-                && (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
-            {
+            let Ok(output6) = output.cast::<IDXGIOutput6>() else {
                 continue;
+            };
+            let Ok(desc) = (unsafe { output6.GetDesc1() }) else {
+                continue;
+            };
+            let caps = OutputCapabilities {
+                color_space: desc.ColorSpace,
+                min_luminance: desc.MinLuminance,
+                max_luminance: desc.MaxLuminance,
+                max_full_frame_luminance: desc.MaxFullFrameLuminance,
+            };
+            if caps.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                return Some(caps);
             }
-            for output_idx in 0u32.. {
-                let Ok(output) = adapter.EnumOutputs(output_idx) else {
-                    break;
-                };
-                let Ok(output6) = output.cast::<IDXGIOutput6>() else {
-                    continue;
-                };
-                let Ok(desc) = output6.GetDesc1() else {
-                    continue;
-                };
-                let caps = OutputCapabilities {
-                    color_space: desc.ColorSpace,
-                    min_luminance: desc.MinLuminance,
-                    max_luminance: desc.MaxLuminance,
-                    max_full_frame_luminance: desc.MaxFullFrameLuminance,
-                };
-                if caps.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-                    return Some(caps);
-                }
-                if first_seen.is_none() {
-                    first_seen = Some(caps);
-                }
+            if first_seen.is_none() {
+                first_seen = Some(caps);
             }
         }
-        first_seen
     }
+    first_seen
 }
 
 /// Requests HDR10 output (`settings.ini` `hdr_enabled`). Read when the title first asks
@@ -306,40 +304,44 @@ fn peak_override() -> Option<f32> {
     parse_peak_override_nits(raw.as_deref())
 }
 
-/// Queries and caches host HDR10 luminance bounds `[min, max, max_full_frame]` in nits
-/// when HDR10 is requested and a hardware display is currently in Windows HDR mode.
-pub fn display_info() -> Option<[f32; 3]> {
-    *CACHED_BOUNDS.get_or_init(|| {
-        let requested = hdr_enabled();
-        LATCHED_REQUEST.store(requested, Ordering::Relaxed);
-        if !requested {
-            return None;
-        }
-        let Some(caps) = probe_dxgi_output() else {
-            tracing::warn!(
-                subsystem = HDR_IDENTITY,
-                "HDR: DXGI output probe returned no display; using SDR"
-            );
-            return None;
-        };
-        tracing::info!(
+fn probe_and_resolve_bounds() -> Option<[f32; 3]> {
+    let requested = hdr_enabled();
+    LATCHED_REQUEST.store(requested, Ordering::Relaxed);
+    if !requested {
+        return None;
+    }
+    let Some(caps) = probe_dxgi_output() else {
+        tracing::warn!(
             subsystem = HDR_IDENTITY,
-            color_space = caps.color_space.0,
-            min_nits = caps.min_luminance,
-            max_nits = caps.max_luminance,
-            max_full_nits = caps.max_full_frame_luminance,
-            "HDR: probed DXGI display output"
+            "HDR: DXGI output probe returned no display; using SDR"
         );
-        let Some(bounds) = resolve_tone_map_luminance(caps, peak_override()) else {
+        return None;
+    };
+    tracing::info!(
+        subsystem = HDR_IDENTITY,
+        color_space = caps.color_space.0,
+        min_nits = caps.min_luminance,
+        max_nits = caps.max_luminance,
+        max_full_nits = caps.max_full_frame_luminance,
+        "HDR: probed DXGI display output"
+    );
+    match resolve_tone_map_luminance(caps, peak_override()) {
+        Some(bounds) => Some(bounds.to_array()),
+        None => {
             tracing::warn!(
                 subsystem = HDR_IDENTITY,
                 color_space = caps.color_space.0,
                 "HDR: Windows HDR mode is inactive on display output; using SDR"
             );
-            return None;
-        };
-        Some(bounds.to_array())
-    })
+            None
+        }
+    }
+}
+
+/// Queries and caches host HDR10 luminance bounds `[min, max, max_full_frame]` in nits
+/// when HDR10 is requested and a hardware display is currently in Windows HDR mode.
+pub fn display_info() -> Option<[f32; 3]> {
+    *CACHED_BOUNDS.get_or_init(probe_and_resolve_bounds)
 }
 
 /// The resolved peak luminance in nits while HDR10 is active.
@@ -418,24 +420,23 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
         // Never leave HDR10 metadata on a chain that now presents SDR.
         set_metadata(swap_chain, None);
     }
-    if requesting_hdr {
-        if applied {
-            tracing::info!(
-                paper_white = paper_white(),
-                peak = peak_nits(),
-                "swap chain: HDR10 color space active (G2084/P2020)"
-            );
-        } else {
-            tracing::warn!(
-                supported,
-                "swap chain: HDR10 color space (G2084/P2020) unsupported or rejected; the PQ world plane is tone-mapped to SDR"
-            );
-        }
+    if requesting_hdr && applied {
+        tracing::info!(
+            paper_white = paper_white(),
+            peak = peak_nits(),
+            "swap chain: HDR10 color space active (G2084/P2020)"
+        );
+    } else if requesting_hdr {
+        tracing::warn!(
+            supported,
+            "swap chain: HDR10 color space (G2084/P2020) unsupported or rejected; the PQ world plane is tone-mapped to SDR"
+        );
     }
 }
 
+// Unit tests for VesperHDR switches, luminance clamping, and HDR10 metadata packing.
 #[cfg(test)]
-mod tests {
+mod vesper_hdr_tests {
     use super::*;
     use std::ffi::OsString;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;

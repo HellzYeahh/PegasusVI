@@ -28,7 +28,7 @@ use windows_core::{PCWSTR, w};
 use windows_numerics::Vector2;
 
 use crate::theme;
-use crate::ui::{ActionId, HitBox, Tab};
+use crate::ui::{ActionId, HitBox, LauncherState, Tab};
 
 /// Embedded PegasusVI circular gold-bordered mosaic crest PNG.
 pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../assets/pegasus-logo.png");
@@ -265,6 +265,7 @@ pub struct DrawCtx<'a> {
     pub logo: Option<&'a ID2D1Bitmap>,
     pub hovered: Option<&'a ActionId>,
     pub hits: &'a mut Vec<HitBox>,
+    pub state: &'a LauncherState,
 }
 
 pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
@@ -295,6 +296,7 @@ impl<'a> DrawCtx<'a> {
     }
 
     pub fn register_hit(&mut self, r: D2D_RECT_F, action: ActionId, enabled: bool) {
+        let enabled = enabled && self.state.allows(&action);
         self.hits.push(HitBox {
             rect: r,
             action,
@@ -509,6 +511,7 @@ impl<'a> DrawCtx<'a> {
         enabled: bool,
         with_play_icon: bool,
     ) {
+        let enabled = enabled && self.state.allows(&action);
         let hov = enabled && self.is_hovered(&action);
         if !enabled {
             self.fill_rounded(r, theme::BUTTON_RADIUS, theme::CARD_ELEVATED);
@@ -545,6 +548,7 @@ impl<'a> DrawCtx<'a> {
         enabled: bool,
         danger: bool,
     ) {
+        let enabled = enabled && self.state.allows(&action);
         let hov = enabled && self.is_hovered(&action);
         let (bg, border, fg) = if !enabled {
             (theme::CARD_INSET, theme::BORDER_SUBTLE, theme::TEXT_MUTED)
@@ -576,6 +580,7 @@ impl<'a> DrawCtx<'a> {
 
     /// Smooth pill toggle switch (optional locked state with tiny vector padlock).
     pub fn draw_toggle(&mut self, x: f32, cy: f32, on: bool, action: ActionId, enabled: bool) {
+        let enabled = enabled && self.state.allows(&action);
         let w = 48.0;
         let h = 24.0;
         let r = rect_wh(x, cy - h * 0.5, w, h);
@@ -636,7 +641,8 @@ impl<'a> DrawCtx<'a> {
                 r.left + pad + (i + 1) as f32 * seg_w,
                 r.bottom - pad,
             );
-            let hov = self.is_hovered(action);
+            let enabled = self.state.allows(action);
+            let hov = enabled && self.is_hovered(action);
             if *selected {
                 self.fill_rounded(sr, 5.0, theme::GOLD_WASH);
                 self.stroke_rounded(sr, 5.0, theme::GOLD, 1.0);
@@ -649,7 +655,9 @@ impl<'a> DrawCtx<'a> {
                     label,
                     sr,
                     &self.text.caption_center,
-                    if hov {
+                    if !enabled {
+                        theme::TEXT_MUTED
+                    } else if hov {
                         theme::TEXT_PRIMARY
                     } else {
                         theme::TEXT_SECONDARY

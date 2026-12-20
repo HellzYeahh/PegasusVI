@@ -1,162 +1,197 @@
-//! Windows DWM immersive dark title-bar integration.
+//! Desktop Window Manager (DWM) dark title-bar policy for PegasusVI windows.
 //!
-//! Configured via `PEGASUS_DARK_TITLE`:
-//! - unset / `auto`: follow Windows `AppsUseLightTheme` registry preference
-//! - `1`: force dark title bar
-//! - `0`: leave the default host title bar unchanged
+//! Honors `PEGASUS_DARK_TITLE`:
+//! - `"1"` forces dark window chrome.
+//! - `"0"` disables DWM overrides so Windows keeps its default frame.
+//! - Unset or `"auto"` mirrors the current user's `AppsUseLightTheme` preference.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TitleBarTheme {
-    FollowSystem,
-    ForceDark,
-    LeaveHostDefault,
+/// Policy governing whether DWM immersive dark chrome is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DarkChromePolicy {
+    SystemPreference,
+    AlwaysDark,
+    Disabled,
 }
 
-impl TitleBarTheme {
-    fn from_env_value(raw: Option<&str>) -> Self {
+impl DarkChromePolicy {
+    fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
-            Some("1") => Self::ForceDark,
-            Some("0") => Self::LeaveHostDefault,
-            _ => Self::FollowSystem,
+            Some("1") => Self::AlwaysDark,
+            Some("0") => Self::Disabled,
+            _ => Self::SystemPreference,
         }
     }
 
-    fn resolve_dark_flag(self, light_theme_dword: Option<u32>) -> Option<bool> {
+    fn desired_dark_mode(self, apps_use_light_theme: Option<u32>) -> Option<bool> {
         match self {
-            Self::LeaveHostDefault => None,
-            Self::ForceDark => Some(true),
-            Self::FollowSystem => Some(light_theme_dword == Some(0)),
+            Self::Disabled => None,
+            Self::AlwaysDark => Some(true),
+            Self::SystemPreference => Some(matches!(apps_use_light_theme, Some(0))),
         }
     }
 }
 
-#[cfg(windows)]
-pub(crate) use win32::{apply, apply_for_setting};
+/// Checks whether a UTF-16 `WM_SETTINGCHANGE` key slice matches `"ImmersiveColorSet"`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_immersive_color_set(utf16_key: &[u16]) -> bool {
+    const TARGET: &str = "ImmersiveColorSet";
+    utf16_key.iter().copied().eq(TARGET.encode_utf16())
+}
 
 #[cfg(windows)]
-mod win32 {
-    use super::TitleBarTheme;
+pub(crate) use host_dwm::{apply, apply_for_setting};
+
+#[cfg(windows)]
+mod host_dwm {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::null_mut;
+
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows_sys::Win32::UI::WindowsAndMessaging as winmsg;
-    use windows_sys::core::w;
+    use windows_sys::Win32::Graphics::Dwm as win_dwm;
+    use windows_sys::Win32::System::Registry as win_reg;
+    use windows_sys::Win32::UI::WindowsAndMessaging as win_ui;
+    use windows_sys::core::{PCWSTR, w as wide_lit};
 
-    const DWMWA_IMMERSIVE_DARK_MODE_PRE_20H1: u32 = 19;
+    use super::{DarkChromePolicy, is_immersive_color_set};
 
-    fn read_apps_use_light_theme() -> Option<u32> {
-        let mut dword = 0u32;
-        let mut byte_len = std::mem::size_of::<u32>() as u32;
-        // SAFETY: Output pointer and size describe `dword` for a REG_DWORD query.
+    /// Undocumented attribute index used on Windows 10 builds prior to 20H1 (build 18985).
+    const DWM_DARK_MODE_LEGACY_ATTR: u32 = 19;
+    /// Maximum UTF-16 units scanned when inspecting a `WM_SETTINGCHANGE` area string.
+    const MAX_SETTING_KEY_UNITS: usize = 64;
+
+    const PERSONALIZE_SUBKEY: PCWSTR =
+        wide_lit!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    const LIGHT_THEME_VALUE_NAME: PCWSTR = wide_lit!("AppsUseLightTheme");
+
+    fn query_user_light_theme_dword() -> Option<u32> {
+        let mut reg_dword: u32 = 0;
+        let mut byte_count = size_of::<u32>() as u32;
+        let dst: *mut c_void = (&raw mut reg_dword).cast();
+        // SAFETY: `reg_dword` is a 4-byte stack slot matching `RRF_RT_REG_DWORD` and `byte_count`.
         let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                w!("AppsUseLightTheme"),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut dword).cast(),
-                &mut byte_len,
+            win_reg::RegGetValueW(
+                win_reg::HKEY_CURRENT_USER,
+                PERSONALIZE_SUBKEY,
+                LIGHT_THEME_VALUE_NAME,
+                win_reg::RRF_RT_REG_DWORD,
+                null_mut(),
+                dst,
+                &mut byte_count,
             )
         };
-        (status == 0).then_some(dword)
+        (status == 0).then_some(reg_dword)
     }
 
-    pub(crate) fn apply(hwnd: HWND) {
-        let configured = pegasus_core::env::var("PEGASUS_DARK_TITLE").ok();
-        let mode = TitleBarTheme::from_env_value(configured.as_deref());
-        let Some(use_dark) = mode.resolve_dark_flag(read_apps_use_light_theme()) else {
-            return;
-        };
-        let flag = i32::from(use_dark);
-        // SAFETY: `flag` is a valid 4-byte BOOL value for DWM dark-mode attributes.
-        let applied = unsafe {
-            let try_attr = |attr: u32| {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    attr,
-                    (&raw const flag).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                ) >= 0
-            };
-            try_attr(DWMWA_USE_IMMERSIVE_DARK_MODE as u32)
-                || try_attr(DWMWA_IMMERSIVE_DARK_MODE_PRE_20H1)
-        };
-        if !applied {
-            return;
-        }
-        // SAFETY: Triggers non-client frame repaint without moving/resizing/activating `hwnd`.
+    fn set_dark_attribute(window: HWND, enable_dark: bool) -> bool {
+        let flag_dword: i32 = i32::from(enable_dark);
+        let flag_ptr: *const c_void = (&raw const flag_dword).cast();
+        let flag_bytes = size_of::<i32>() as u32;
+        let candidate_attrs = [
+            win_dwm::DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            DWM_DARK_MODE_LEGACY_ATTR,
+        ];
+        candidate_attrs.into_iter().any(|attr_id| {
+            // SAFETY: `flag_ptr` points to a valid 4-byte Win32 BOOL for DWM attributes.
+            unsafe { win_dwm::DwmSetWindowAttribute(window, attr_id, flag_ptr, flag_bytes) >= 0 }
+        })
+    }
+
+    fn refresh_nonclient_frame(window: HWND) {
+        let swp_flags = win_ui::SWP_FRAMECHANGED
+            | win_ui::SWP_NOMOVE
+            | win_ui::SWP_NOSIZE
+            | win_ui::SWP_NOZORDER
+            | win_ui::SWP_NOACTIVATE;
+        // SAFETY: Redraws non-client window chrome in place without moving or activating `window`.
         unsafe {
-            winmsg::SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                winmsg::SWP_FRAMECHANGED
-                    | winmsg::SWP_NOMOVE
-                    | winmsg::SWP_NOSIZE
-                    | winmsg::SWP_NOZORDER
-                    | winmsg::SWP_NOACTIVATE,
-            );
+            win_ui::SetWindowPos(window, null_mut(), 0, 0, 0, 0, swp_flags);
         }
-        tracing::debug!(use_dark, "applied DWM title-bar theme");
     }
 
-    pub(crate) fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {
-        if lparam == 0 {
+    /// Evaluates `PEGASUS_DARK_TITLE` and Windows theme settings and updates `window` chrome.
+    pub(crate) fn apply(window: HWND) {
+        let env_raw = pegasus_core::env::var("PEGASUS_DARK_TITLE").ok();
+        let policy = DarkChromePolicy::parse(env_raw.as_deref());
+        let Some(enable_dark) = policy.desired_dark_mode(query_user_light_theme_dword()) else {
+            return;
+        };
+        if set_dark_attribute(window, enable_dark) {
+            refresh_nonclient_frame(window);
+            tracing::debug!(enable_dark, "updated DWM window title-bar theme");
+        }
+    }
+
+    /// Reacts to `WM_SETTINGCHANGE` notifications when Windows switches light/dark color sets.
+    pub(crate) fn apply_for_setting(window: HWND, raw_lparam: LPARAM) {
+        let ptr = raw_lparam as *const u16;
+        if ptr.is_null() {
             return;
         }
-        let wide_ptr = lparam as *const u16;
-        // SAFETY: `WM_SETTINGCHANGE` passes a NUL-terminated UTF-16 key name in `lparam`.
-        let is_color_set = unsafe {
-            let mut len = 0usize;
-            while len < 64 && *wide_ptr.add(len) != 0 {
-                len += 1;
+        // SAFETY: `WM_SETTINGCHANGE` passes a NUL-terminated UTF-16 string pointer in `lparam`.
+        let matched = unsafe {
+            let mut count = 0usize;
+            while count < MAX_SETTING_KEY_UNITS && *ptr.add(count) != 0 {
+                count += 1;
             }
-            let slice = std::slice::from_raw_parts(wide_ptr, len);
-            slice.iter().copied().eq("ImmersiveColorSet".encode_utf16())
+            is_immersive_color_set(std::slice::from_raw_parts(ptr, count))
         };
-        if is_color_set {
-            apply(hwnd);
+        if !matched {
+            return;
         }
+        apply(window);
     }
 }
 
+// Theme policy and UTF-16 setting-name unit tests.
 #[cfg(test)]
-mod tests {
-    use super::TitleBarTheme;
+mod theme_tests {
+    use super::{DarkChromePolicy, is_immersive_color_set};
 
     #[test]
-    fn dark_title_theme_resolution() {
+    fn env_policy_and_registry_resolution() {
         assert_eq!(
-            TitleBarTheme::from_env_value(None),
-            TitleBarTheme::FollowSystem
+            DarkChromePolicy::parse(None),
+            DarkChromePolicy::SystemPreference
         );
         assert_eq!(
-            TitleBarTheme::from_env_value(Some("1")),
-            TitleBarTheme::ForceDark
+            DarkChromePolicy::parse(Some(" auto ")),
+            DarkChromePolicy::SystemPreference
         );
         assert_eq!(
-            TitleBarTheme::from_env_value(Some("0")),
-            TitleBarTheme::LeaveHostDefault
+            DarkChromePolicy::parse(Some(" 1 ")),
+            DarkChromePolicy::AlwaysDark
         );
         assert_eq!(
-            TitleBarTheme::FollowSystem.resolve_dark_flag(Some(0)),
+            DarkChromePolicy::parse(Some("0")),
+            DarkChromePolicy::Disabled
+        );
+
+        assert_eq!(
+            DarkChromePolicy::SystemPreference.desired_dark_mode(Some(0)),
             Some(true)
         );
         assert_eq!(
-            TitleBarTheme::FollowSystem.resolve_dark_flag(Some(1)),
+            DarkChromePolicy::SystemPreference.desired_dark_mode(Some(1)),
             Some(false)
         );
         assert_eq!(
-            TitleBarTheme::ForceDark.resolve_dark_flag(Some(1)),
-            Some(true)
+            DarkChromePolicy::SystemPreference.desired_dark_mode(None),
+            Some(false)
         );
         assert_eq!(
-            TitleBarTheme::LeaveHostDefault.resolve_dark_flag(Some(0)),
-            None
+            DarkChromePolicy::AlwaysDark.desired_dark_mode(Some(1)),
+            Some(true)
         );
+        assert_eq!(DarkChromePolicy::Disabled.desired_dark_mode(Some(0)), None);
+    }
+
+    #[test]
+    fn setting_change_key_matching_handles_immersive_color_set_only() {
+        let hit: Vec<u16> = "ImmersiveColorSet".encode_utf16().collect();
+        let miss: Vec<u16> = "Environment".encode_utf16().collect();
+        assert!(is_immersive_color_set(&hit));
+        assert!(!is_immersive_color_set(&miss));
+        assert!(!is_immersive_color_set(&[]));
     }
 }

@@ -1,11 +1,11 @@
-//! Persistent on-disk cache for translated host DXIL shaders (`HostShader`).
+//! On-disk cache for translated host DXIL shaders (`HostShader`).
 //!
-//! Each cache lookup is keyed by a deterministic fingerprint of the translator sources,
-//! binary codec source, crate version, descriptor-heap clamps, host wave width, float
-//! precision mode, optimization flags, active `pegasus_shader::SWITCHES`, per-program
-//! override rules, diagnostics divergence bit, and raw console container bytes.
-//! Serialization uses a compact length-checked binary framing (`PSH3`) backed by
-//! `pegasus_pipeline::Cache`.
+//! Entries are keyed by a deterministic Blake3 fingerprint incorporating all
+//! `pegasus-shader` sources, this codec module, crate version, descriptor-heap
+//! bounds, host wave width, float precision mode, shader optimization flags,
+//! active `pegasus_shader::SWITCHES`, per-shader override rules, diagnostics
+//! sensitivity, and raw console container bytes. Serialized blobs use the
+//! length-checked `PSH4` binary wire format stored via `pegasus_pipeline::Cache`.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -16,74 +16,63 @@ use pegasus_shader::emit::{HostShader, PromotedBinding, PromotedKind, StaticSamp
 use pegasus_shader::resource::RootIndexedView;
 use pegasus_shader::{HwStage, RootType};
 
-const CODEC_MAGIC: [u8; 4] = *b"PSH4";
-const CONVERTER_VERSION: u32 = 4;
-const KEY_HEADER_BYTES: usize = 32 + 1 + 1 + 32;
-const MAX_PREALLOC_ITEMS: usize = 256;
+const WIRE_MAGIC: [u8; 4] = *b"PSH4";
+const WIRE_VERSION: u32 = 4;
+const KEY_PREFIX_LEN: usize = 32 + 1 + 1 + 32;
+const VEC_RESERVE_CAP: usize = 256;
 
-const STAGE_TABLE: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
+static DISK_CACHE: OnceLock<Cache> = OnceLock::new();
+static HIT_COUNTER: AtomicU64 = AtomicU64::new(0);
+static MISS_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-static SHADER_STORE: OnceLock<Cache> = OnceLock::new();
-static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-
-/// Configures the directory where translated `HostShader` entries are stored.
-pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
-        Ok(store) => {
-            let _ = SHADER_STORE.set(store);
+/// Initializes the persistent directory used to store translated host shaders.
+pub fn use_shader_cache(path: PathBuf) {
+    match Cache::open(path) {
+        Ok(cache) => {
+            let _ = DISK_CACHE.set(cache);
         }
-        Err(err) => {
+        Err(reason) => {
             tracing::warn!(
-                reason = %err,
+                %reason,
                 "shader cache open failed; translating shaders without disk caching"
             );
         }
     }
 }
 
-/// Returns cumulative `(cache_hits, cache_misses)` recorded since startup.
+/// Returns `(hits, misses)` recorded by the shader disk cache since startup.
 pub(crate) fn counts() -> (u64, u64) {
     (
-        CACHE_HITS.load(Ordering::Relaxed),
-        CACHE_MISSES.load(Ordering::Relaxed),
+        HIT_COUNTER.load(Ordering::Relaxed),
+        MISS_COUNTER.load(Ordering::Relaxed),
     )
 }
 
-/// Translates a console shader container, reading from or populating the disk cache if enabled.
+/// Translates a console shader container via the promoted ABI, using the disk cache when enabled.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    lookup_or_translate(container, "shader.dxil", |raw| {
-        pegasus_shader::emit::translate(raw).map_err(|err| err.to_string())
+    fetch_or_emit(container, "shader.dxil", |bytes| {
+        pegasus_shader::emit::translate(bytes).map_err(|e| e.to_string())
     })
 }
 
 /// Translates a console shader container on the baseline (`space0`/`space1`) ABI
-/// with `space2` promotion disabled, cached independently from promoted entries.
+/// without `space2` promotion, stored under its own converter namespace.
 pub(crate) fn host_shader_baseline(container: &[u8]) -> Result<HostShader, String> {
-    lookup_or_translate(container, "shader-baseline.dxil", |raw| {
-        pegasus_shader::emit::translate_baseline(raw).map_err(|err| err.to_string())
+    fetch_or_emit(container, "shader-baseline.dxil", |bytes| {
+        pegasus_shader::emit::translate_baseline(bytes).map_err(|e| e.to_string())
     })
 }
 
-/// Translates the quad-sample-masked pixel shader variant, cached independently from the base shader.
-pub(crate) fn host_shader_quad_masked(raw_container: &[u8]) -> Result<HostShader, String> {
-    lookup_or_translate(raw_container, "shader-quad-mask.dxil", |raw| {
-        pegasus_shader::emit::translate_quad_masked(raw).map_err(|err| err.to_string())
+/// Translates the quad-sample-masked pixel shader variant under a dedicated cache namespace.
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    fetch_or_emit(container, "shader-quad-mask.dxil", |bytes| {
+        pegasus_shader::emit::translate_quad_masked(bytes).map_err(|e| e.to_string())
     })
 }
 
-fn translator_fingerprint() -> &'static [u8; 32] {
-    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
-    DIGEST.get_or_init(|| {
+fn static_translator_hash() -> &'static [u8; 32] {
+    static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
+    FINGERPRINT.get_or_init(|| {
         let loop_cap = pegasus_shader::emit::loop_limit();
         if loop_cap != pegasus_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -92,463 +81,478 @@ fn translator_fingerprint() -> &'static [u8; 32] {
             );
         }
 
-        // Ensure host descriptor heap bounds are probed before freezing the cache key.
+        // Probe host descriptor-heap bounds before freezing the cache key digest.
         crate::descriptor::host::probe_view_limit();
 
-        let mut digest = blake3::Hasher::default();
-        for src in pegasus_shader::sources()
+        let mut hasher = blake3::Hasher::new();
+        let all_sources = pegasus_shader::sources()
             .iter()
             .copied()
-            .chain(std::iter::once(include_str!("shader_cache.rs")))
-        {
-            digest.update(&(src.len() as u64).to_le_bytes());
-            digest.update(src.as_bytes());
+            .chain([include_str!("shader_cache.rs")]);
+        for text in all_sources {
+            hasher.update(&(text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
         }
 
-        digest.update(env!("CARGO_PKG_VERSION").as_bytes());
-        digest.update(&loop_cap.to_le_bytes());
-        digest.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
-        digest.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
-        digest.update(&[u8::from(pegasus_shader::emit::host_uses_wave32())]);
-        digest.update(&pegasus_shader::emit::host_float_bits().to_le_bytes());
-        digest.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
+        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hasher.update(&loop_cap.to_le_bytes());
+        hasher.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
+        hasher.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
+        hasher.update(&[u8::from(pegasus_shader::emit::host_uses_wave32())]);
+        hasher.update(&pegasus_shader::emit::host_float_bits().to_le_bytes());
+        hasher.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
 
-        for env_key in pegasus_shader::SWITCHES {
-            digest.update(env_key.as_bytes());
-            digest.update(b"=");
-            if let Some(val) = pegasus_core::env::var_os(env_key) {
-                digest.update(val.as_encoded_bytes());
+        for switch_name in pegasus_shader::SWITCHES {
+            hasher.update(switch_name.as_bytes());
+            hasher.update(b"=");
+            if let Some(val) = pegasus_core::env::var_os(switch_name) {
+                hasher.update(val.as_encoded_bytes());
             }
-            digest.update(&[0u8]);
+            hasher.update(&[0u8]);
         }
 
-        *digest.finalize().as_bytes()
+        *hasher.finalize().as_bytes()
     })
 }
 
-fn lookup_or_translate<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync>(
+fn assemble_cache_key(container: &[u8]) -> Vec<u8> {
+    let base_hash = static_translator_hash();
+    let wave32 = u8::from(pegasus_shader::emit::host_uses_wave32());
+    let diag_sensitive = u8::from(pegasus_shader::emit::differs_by_diagnostics(container));
+    let rule_hash = pegasus_shader::emit::rules_for(container);
+
+    let mut key = Vec::with_capacity(KEY_PREFIX_LEN + container.len());
+    key.extend_from_slice(base_hash);
+    key.push(wave32);
+    key.push(diag_sensitive);
+    key.extend_from_slice(&rule_hash);
+    key.extend_from_slice(container);
+    debug_assert_eq!(key.len(), KEY_PREFIX_LEN + container.len());
+    key
+}
+
+fn fetch_or_emit<F>(
     container: &[u8],
-    converter_id: &'static str,
-    emit_fn: F,
-) -> Result<HostShader, String> {
-    let Some(store) = SHADER_STORE.get() else {
-        return emit_fn(container);
+    namespace: &'static str,
+    translate: F,
+) -> Result<HostShader, String>
+where
+    F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+{
+    let Some(cache) = DISK_CACHE.get() else {
+        return translate(container);
     };
 
-    let fingerprint = translator_fingerprint();
-    let wave32_flag = u8::from(pegasus_shader::emit::host_uses_wave32());
-    let diag_flag = u8::from(pegasus_shader::emit::differs_by_diagnostics(container));
-    let rules_digest = pegasus_shader::emit::rules_for(container);
-
-    let mut payload = Vec::with_capacity(KEY_HEADER_BYTES + container.len());
-    payload.extend_from_slice(fingerprint);
-    payload.push(wave32_flag);
-    payload.push(diag_flag);
-    payload.extend_from_slice(&rules_digest);
-    payload.extend_from_slice(container);
-    debug_assert_eq!(payload.len(), KEY_HEADER_BYTES + container.len());
-
-    let adapter = ShaderConverter {
-        converter_id,
-        emit_fn,
-        invoked: AtomicBool::new(false),
+    let key_blob = assemble_cache_key(container);
+    let bridge = TranslateConverter {
+        namespace,
+        translate,
+        ran_emit: AtomicBool::new(false),
     };
 
-    for _attempt in 0..2 {
-        let entry_path = store
-            .get_or_convert(&adapter, &payload)
+    for _ in 0..2 {
+        let artifact_path = cache
+            .get_or_convert(&bridge, &key_blob)
             .map_err(|err| format!("{err:#}"))?;
-        let decoded = {
-            let _tracy = pegasus_tracy::zone!("shader_cache::read");
-            std::fs::read(&entry_path)
+        let parsed = {
+            let _zone = pegasus_tracy::zone!("shader_cache::read");
+            std::fs::read(&artifact_path)
                 .ok()
-                .and_then(|raw| decode_host_shader(&raw))
+                .and_then(|raw| decode_wire(&raw))
         };
-        if let Some(shader) = decoded {
-            if adapter.invoked.load(Ordering::Relaxed) {
-                CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-                tracing::trace!(entry = %entry_path.display(), "shader cache miss populated");
+        if let Some(shader) = parsed {
+            if bridge.ran_emit.load(Ordering::Relaxed) {
+                MISS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(entry = %artifact_path.display(), "shader cache miss populated");
             } else {
-                CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-                tracing::trace!(entry = %entry_path.display(), "shader cache hit loaded");
+                HIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(entry = %artifact_path.display(), "shader cache hit loaded");
             }
             return Ok(shader);
         }
         tracing::debug!(
-            entry = %entry_path.display(),
-            "discarding unreadable shader cache entry and re-translating"
+            entry = %artifact_path.display(),
+            "discarding corrupt shader cache artifact and regenerating"
         );
-        let _ = std::fs::remove_file(&entry_path);
+        let _ = std::fs::remove_file(&artifact_path);
     }
 
-    CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-    (adapter.emit_fn)(container)
+    MISS_COUNTER.fetch_add(1, Ordering::Relaxed);
+    (bridge.translate)(container)
 }
 
-struct ShaderConverter<F> {
-    converter_id: &'static str,
-    emit_fn: F,
-    invoked: AtomicBool,
+struct TranslateConverter<F> {
+    namespace: &'static str,
+    translate: F,
+    ran_emit: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for ShaderConverter<F> {
+impl<F> Converter for TranslateConverter<F>
+where
+    F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+{
     fn id(&self) -> &'static str {
-        self.converter_id
+        self.namespace
     }
 
     fn version(&self) -> u32 {
-        CONVERTER_VERSION
+        WIRE_VERSION
     }
 
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.invoked.store(true, Ordering::Relaxed);
-        let translated = (self.emit_fn)(&input[KEY_HEADER_BYTES..]).map_err(anyhow::Error::msg)?;
-        let _tracy = pegasus_tracy::zone!("shader_cache::encode");
-        Ok(encode_host_shader(&translated))
-    }
-}
-
-fn pack_root_type(kind: RootType) -> u32 {
-    match kind {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(tag) => 6u32.saturating_add(tag),
+    fn convert(&self, keyed_input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran_emit.store(true, Ordering::Relaxed);
+        let shader =
+            (self.translate)(&keyed_input[KEY_PREFIX_LEN..]).map_err(anyhow::Error::msg)?;
+        let _zone = pegasus_tracy::zone!("shader_cache::encode");
+        Ok(encode_wire(&shader))
     }
 }
 
-fn unpack_root_type(encoded_tag: u32) -> RootType {
-    match encoded_tag {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        other => RootType::Other(other - 6),
+fn stage_to_wire(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Ls => 0,
+        HwStage::Hs => 1,
+        HwStage::Es => 2,
+        HwStage::Gs => 3,
+        HwStage::Vs => 4,
+        HwStage::Ps => 5,
+        HwStage::Ms => 6,
+        HwStage::Cs => 7,
     }
 }
 
-struct BinaryWriter {
-    buf: Vec<u8>,
+fn wire_to_stage(tag: u32) -> Option<HwStage> {
+    Some(match tag {
+        0 => HwStage::Ls,
+        1 => HwStage::Hs,
+        2 => HwStage::Es,
+        3 => HwStage::Gs,
+        4 => HwStage::Vs,
+        5 => HwStage::Ps,
+        6 => HwStage::Ms,
+        7 => HwStage::Cs,
+        _ => return None,
+    })
 }
 
-impl BinaryWriter {
-    fn new(magic: [u8; 4]) -> Self {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(&magic);
-        Self { buf }
+const KNOWN_ROOT_KINDS: [RootType; 6] = [
+    RootType::Constants,
+    RootType::Descriptor,
+    RootType::Table,
+    RootType::ImmediateSampler,
+    RootType::ResourceHeap,
+    RootType::SamplerHeap,
+];
+
+fn root_to_wire(kind: RootType) -> u32 {
+    if let RootType::Other(extra) = kind {
+        return (KNOWN_ROOT_KINDS.len() as u32).saturating_add(extra);
+    }
+    KNOWN_ROOT_KINDS
+        .iter()
+        .position(|&candidate| candidate == kind)
+        .unwrap_or(0) as u32
+}
+
+fn wire_to_root(code: u32) -> RootType {
+    KNOWN_ROOT_KINDS
+        .get(code as usize)
+        .copied()
+        .unwrap_or_else(|| RootType::Other(code - KNOWN_ROOT_KINDS.len() as u32))
+}
+
+struct WireEncoder {
+    out: Vec<u8>,
+}
+
+impl WireEncoder {
+    fn with_magic(magic: [u8; 4]) -> Self {
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(&magic);
+        Self { out }
     }
 
-    fn put_u32(&mut self, value: u32) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+    fn u32(&mut self, v: u32) {
+        self.out.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn put_f32(&mut self, value: f32) {
-        self.put_u32(value.to_bits());
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
     }
 
-    fn put_bytes(&mut self, data: &[u8]) {
-        self.put_u32(data.len() as u32);
-        self.buf.extend_from_slice(data);
+    fn byte_vec(&mut self, slice: &[u8]) {
+        self.u32(slice.len() as u32);
+        self.out.extend_from_slice(slice);
     }
 
-    fn finish(self) -> Vec<u8> {
-        self.buf
+    fn into_bytes(self) -> Vec<u8> {
+        self.out
     }
 }
 
-struct BinaryReader<'a> {
-    cursor: &'a [u8],
+struct WireDecoder<'a> {
+    rest: &'a [u8],
 }
 
-impl<'a> BinaryReader<'a> {
-    fn new(raw: &'a [u8]) -> Self {
-        Self { cursor: raw }
+impl<'a> WireDecoder<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { rest: input }
     }
 
-    fn read_slice(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (chunk, tail) = self.cursor.split_at_checked(len)?;
-        self.cursor = tail;
-        Some(chunk)
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.rest.split_at_checked(n)?;
+        self.rest = tail;
+        Some(head)
     }
 
-    fn read_u32(&mut self) -> Option<u32> {
-        let raw: [u8; 4] = self.read_slice(4)?.try_into().ok()?;
+    fn u32(&mut self) -> Option<u32> {
+        let raw: [u8; 4] = self.take(4)?.try_into().ok()?;
         Some(u32::from_le_bytes(raw))
     }
 
-    fn read_u8_from_u32(&mut self) -> Option<u8> {
-        u8::try_from(self.read_u32()?).ok()
+    fn u8_word(&mut self) -> Option<u8> {
+        u8::try_from(self.u32()?).ok()
     }
 
-    fn read_f32(&mut self) -> Option<f32> {
-        Some(f32::from_bits(self.read_u32()?))
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_bits(self.u32()?))
     }
 
-    fn read_bytes_vec(&mut self) -> Option<Vec<u8>> {
-        let byte_len = self.read_u32()? as usize;
-        Some(self.read_slice(byte_len)?.to_vec())
+    fn byte_vec(&mut self) -> Option<Vec<u8>> {
+        let len = self.u32()? as usize;
+        Some(self.take(len)?.to_vec())
     }
 
-    fn is_exhausted(&self) -> bool {
-        self.cursor.is_empty()
+    fn decode_list<T>(
+        &mut self,
+        mut read_one: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Option<Vec<T>> {
+        let count = self.u32()? as usize;
+        let mut items = Vec::with_capacity(count.min(VEC_RESERVE_CAP));
+        for _ in 0..count {
+            items.push(read_one(self)?);
+        }
+        Some(items)
+    }
+
+    fn at_eof(&self) -> bool {
+        self.rest.is_empty()
     }
 }
 
-fn encode_host_shader(shader: &HostShader) -> Vec<u8> {
-    let mut w = BinaryWriter::new(CODEC_MAGIC);
-    let stage_idx = STAGE_TABLE
-        .iter()
-        .position(|&entry| entry == shader.stage)
-        .unwrap_or(0) as u32;
-    w.put_u32(stage_idx);
-    w.put_bytes(&shader.dxil);
+fn encode_wire(shader: &HostShader) -> Vec<u8> {
+    let mut enc = WireEncoder::with_magic(WIRE_MAGIC);
+    enc.u32(stage_to_wire(shader.stage));
+    enc.byte_vec(&shader.dxil);
 
-    w.put_u32(shader.user_data.len() as u32);
+    enc.u32(shader.user_data.len() as u32);
     for ud in &shader.user_data {
-        w.put_u32(ud.index);
-        w.put_u32(u32::from(ud.slot));
-        w.put_u32(pack_root_type(ud.root));
-        w.put_u32(ud.dword);
+        enc.u32(ud.index);
+        enc.u32(u32::from(ud.slot));
+        enc.u32(root_to_wire(ud.root));
+        enc.u32(ud.dword);
     }
 
-    w.put_u32(shader.samplers.len() as u32);
-    for raw_words in &shader.samplers {
-        for &word in raw_words {
-            w.put_u32(word);
+    enc.u32(shader.samplers.len() as u32);
+    for words in &shader.samplers {
+        for &w in words {
+            enc.u32(w);
         }
     }
 
-    w.put_u32(shader.static_samplers.len() as u32);
-    for samp in &shader.static_samplers {
-        w.put_u32(samp.filter);
-        w.put_u32(samp.address[0]);
-        w.put_u32(samp.address[1]);
-        w.put_u32(samp.address[2]);
-        w.put_f32(samp.mip_lod_bias);
-        w.put_u32(samp.max_anisotropy);
-        w.put_u32(samp.comparison);
-        w.put_u32(samp.border);
-        w.put_f32(samp.min_lod);
-        w.put_f32(samp.max_lod);
+    enc.u32(shader.static_samplers.len() as u32);
+    for s in &shader.static_samplers {
+        enc.u32(s.filter);
+        enc.u32(s.address[0]);
+        enc.u32(s.address[1]);
+        enc.u32(s.address[2]);
+        enc.f32(s.mip_lod_bias);
+        enc.u32(s.max_anisotropy);
+        enc.u32(s.comparison);
+        enc.u32(s.border);
+        enc.f32(s.min_lod);
+        enc.f32(s.max_lod);
     }
 
-    w.put_bytes(&shader.root_cbvs);
-    w.put_bytes(&shader.root_srvs);
-    w.put_bytes(&shader.root_uavs);
+    enc.byte_vec(&shader.root_cbvs);
+    enc.byte_vec(&shader.root_srvs);
+    enc.byte_vec(&shader.root_uavs);
 
-    w.put_u32(shader.root_indexed_views.len() as u32);
-    for riv in &shader.root_indexed_views {
-        w.put_u32(u32::from(riv.table_slot));
-        w.put_u32(u32::from(riv.constant_slot));
-        w.put_u32(riv.constant_dword);
-        w.put_u32(riv.byte_offset);
-        w.put_u32(u32::from(riv.shift));
+    enc.u32(shader.root_indexed_views.len() as u32);
+    for v in &shader.root_indexed_views {
+        enc.u32(u32::from(v.table_slot));
+        enc.u32(u32::from(v.constant_slot));
+        enc.u32(v.constant_dword);
+        enc.u32(v.byte_offset);
+        enc.u32(u32::from(v.shift));
     }
 
-    w.put_u32(shader.half_views.len() as u32);
+    enc.u32(shader.half_views.len() as u32);
     for &(slot, dword) in &shader.half_views {
-        w.put_u32(u32::from(slot));
-        w.put_u32(dword);
+        enc.u32(u32::from(slot));
+        enc.u32(dword);
     }
-    w.put_u32(shader.half_accesses);
-    w.put_u32(shader.lds_meetings[0]);
-    w.put_u32(shader.lds_meetings[1]);
+    enc.u32(shader.half_accesses);
+    enc.u32(shader.lds_meetings[0]);
+    enc.u32(shader.lds_meetings[1]);
 
-    w.put_u32(shader.constant_reads.len() as u32);
+    enc.u32(shader.constant_reads.len() as u32);
     for &(slot, dword, end, computed) in &shader.constant_reads {
-        w.put_u32(u32::from(slot));
-        w.put_u32(dword);
-        w.put_u32(end);
-        w.put_u32(computed);
+        enc.u32(u32::from(slot));
+        enc.u32(dword);
+        enc.u32(end);
+        enc.u32(computed);
     }
 
-    w.put_u32(shader.slot_views.len() as u32);
-    for &(slot, entry_idx) in &shader.slot_views {
-        w.put_u32(u32::from(slot));
-        w.put_u32(entry_idx);
+    enc.u32(shader.slot_views.len() as u32);
+    for &(slot, entry) in &shader.slot_views {
+        enc.u32(u32::from(slot));
+        enc.u32(entry);
     }
 
-    w.put_u32(shader.promoted.len() as u32);
-    for binding in &shader.promoted {
-        w.put_u32(u32::from(binding.table_slot));
-        w.put_u32(binding.table_dword);
-        w.put_u32(binding.kind as u32);
-        w.put_u32(binding.register);
-        w.put_u32(binding.dxil_shape);
-        w.put_u32(binding.comp_ty);
-        w.put_u32(binding.cbv_bytes);
+    enc.u32(shader.promoted.len() as u32);
+    for p in &shader.promoted {
+        enc.u32(u32::from(p.table_slot));
+        enc.u32(p.table_dword);
+        enc.u32(p.kind as u32);
+        enc.u32(p.register);
+        enc.u32(p.dxil_shape);
+        enc.u32(p.comp_ty);
+        enc.u32(p.cbv_bytes);
     }
-    w.put_u32(u32::from(shader.writes_resource_heap));
+    enc.u32(u32::from(shader.writes_resource_heap));
 
-    w.finish()
+    enc.into_bytes()
 }
 
-fn decode_host_shader(bytes: &[u8]) -> Option<HostShader> {
-    let mut r = BinaryReader::new(bytes);
-    if r.read_slice(4)? != CODEC_MAGIC {
+fn decode_wire(blob: &[u8]) -> Option<HostShader> {
+    let mut dec = WireDecoder::new(blob);
+    if dec.take(4)? != WIRE_MAGIC {
         return None;
     }
 
-    let stage = *STAGE_TABLE.get(r.read_u32()? as usize)?;
-    let dxil = r.read_bytes_vec()?;
+    let hw_stage = wire_to_stage(dec.u32()?)?;
+    let dxil_bytes = dec.byte_vec()?;
+    let ud_entries = dec.decode_list(|d| {
+        Some(UserData {
+            index: d.u32()?,
+            slot: d.u8_word()?,
+            root: wire_to_root(d.u32()?),
+            dword: d.u32()?,
+        })
+    })?;
+    let raw_samplers = dec.decode_list(|d| Some([d.u32()?, d.u32()?, d.u32()?, d.u32()?]))?;
+    let statics = dec.decode_list(|d| {
+        Some(StaticSampler {
+            filter: d.u32()?,
+            address: [d.u32()?, d.u32()?, d.u32()?],
+            mip_lod_bias: d.f32()?,
+            max_anisotropy: d.u32()?,
+            comparison: d.u32()?,
+            border: d.u32()?,
+            min_lod: d.f32()?,
+            max_lod: d.f32()?,
+        })
+    })?;
 
-    let ud_count = r.read_u32()? as usize;
-    let mut user_data = Vec::with_capacity(ud_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..ud_count {
-        user_data.push(UserData {
-            index: r.read_u32()?,
-            slot: r.read_u8_from_u32()?,
-            root: unpack_root_type(r.read_u32()?),
-            dword: r.read_u32()?,
-        });
-    }
+    let cbvs = dec.byte_vec()?;
+    let srvs = dec.byte_vec()?;
+    let uavs = dec.byte_vec()?;
 
-    let samp_count = r.read_u32()? as usize;
-    let mut samplers = Vec::with_capacity(samp_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..samp_count {
-        samplers.push([r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?]);
-    }
-
-    let static_count = r.read_u32()? as usize;
-    let mut static_samplers = Vec::with_capacity(static_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..static_count {
-        static_samplers.push(StaticSampler {
-            filter: r.read_u32()?,
-            address: [r.read_u32()?, r.read_u32()?, r.read_u32()?],
-            mip_lod_bias: r.read_f32()?,
-            max_anisotropy: r.read_u32()?,
-            comparison: r.read_u32()?,
-            border: r.read_u32()?,
-            min_lod: r.read_f32()?,
-            max_lod: r.read_f32()?,
-        });
-    }
-
-    let root_cbvs = r.read_bytes_vec()?;
-    let root_srvs = r.read_bytes_vec()?;
-    let root_uavs = r.read_bytes_vec()?;
-
-    let riv_count = r.read_u32()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(riv_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..riv_count {
-        let table_slot = r.read_u8_from_u32()?;
-        let constant_slot = r.read_u8_from_u32()?;
-        let constant_dword = r.read_u32()?;
-        let byte_offset = r.read_u32()?;
-        let shift = r.read_u8_from_u32().filter(|&bits| bits < 32)?;
-        root_indexed_views.push(RootIndexedView {
+    let indexed_views = dec.decode_list(|d| {
+        let table_slot = d.u8_word()?;
+        let constant_slot = d.u8_word()?;
+        let constant_dword = d.u32()?;
+        let byte_offset = d.u32()?;
+        let shift = d.u8_word().filter(|&s| s < 32)?;
+        Some(RootIndexedView {
             table_slot,
             constant_slot,
             constant_dword,
             byte_offset,
             shift,
-        });
-    }
+        })
+    })?;
 
-    let half_count = r.read_u32()? as usize;
-    let mut half_views_out = Vec::with_capacity(half_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..half_count {
-        half_views_out.push((r.read_u8_from_u32()?, r.read_u32()?));
-    }
+    let half_list = dec.decode_list(|d| Some((d.u8_word()?, d.u32()?)))?;
+    let half_hits = dec.u32()?;
+    let lds_pair = [dec.u32()?, dec.u32()?];
+    let const_list = dec.decode_list(|d| Some((d.u8_word()?, d.u32()?, d.u32()?, d.u32()?)))?;
+    let slot_list = dec.decode_list(|d| Some((d.u8_word()?, d.u32()?)))?;
 
-    let half_access_count = r.read_u32()?;
-    let lds_meetings = [r.read_u32()?, r.read_u32()?];
-
-    let const_count = r.read_u32()? as usize;
-    let mut const_reads_out = Vec::with_capacity(const_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..const_count {
-        const_reads_out.push((
-            r.read_u8_from_u32()?,
-            r.read_u32()?,
-            r.read_u32()?,
-            r.read_u32()?,
-        ));
-    }
-
-    let slot_view_count = r.read_u32()? as usize;
-    let mut slot_views_out = Vec::with_capacity(slot_view_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..slot_view_count {
-        slot_views_out.push((r.read_u8_from_u32()?, r.read_u32()?));
-    }
-
-    let promoted_count = r.read_u32()? as usize;
-    let mut promoted_out = Vec::with_capacity(promoted_count.min(MAX_PREALLOC_ITEMS));
-    for _ in 0..promoted_count {
-        let table_slot = r.read_u8_from_u32()?;
-        let table_dword = r.read_u32()?;
+    let promo_list = dec.decode_list(|d| {
+        let table_slot = d.u8_word()?;
+        let table_dword = d.u32()?;
         if table_dword % 8 != 0 {
             return None;
         }
-        let kind = match r.read_u32()? {
+        let kind = match d.u32()? {
             0 => PromotedKind::Cbv,
             1 => PromotedKind::Srv,
             2 => PromotedKind::Uav,
             3 => PromotedKind::RawCbvSrv,
             _ => return None,
         };
-        let register = r.read_u32()?;
-        let dxil_shape = r.read_u32()?;
-        let comp_ty = r.read_u32()?;
-        let cbv_bytes = r.read_u32()?;
-        promoted_out.push(PromotedBinding {
+        Some(PromotedBinding {
             table_slot,
             table_dword,
             kind,
-            register,
-            dxil_shape,
-            comp_ty,
-            cbv_bytes,
-        });
-    }
+            register: d.u32()?,
+            dxil_shape: d.u32()?,
+            comp_ty: d.u32()?,
+            cbv_bytes: d.u32()?,
+        })
+    })?;
 
-    let writes_resource_heap = match r.read_u32()? {
+    let heap_writes = match dec.u32()? {
         0 => false,
         1 => true,
         _ => return None,
     };
 
-    if !r.is_exhausted() {
+    if !dec.at_eof() {
         return None;
     }
 
     Some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views: half_views_out,
-        half_accesses: half_access_count,
-        lds_meetings,
-        constant_reads: const_reads_out,
-        slot_views: slot_views_out,
-        promoted: promoted_out,
-        writes_resource_heap,
+        stage: hw_stage,
+        dxil: dxil_bytes,
+        user_data: ud_entries,
+        samplers: raw_samplers,
+        static_samplers: statics,
+        root_cbvs: cbvs,
+        root_srvs: srvs,
+        root_uavs: uavs,
+        root_indexed_views: indexed_views,
+        half_views: half_list,
+        half_accesses: half_hits,
+        lds_meetings: lds_pair,
+        constant_reads: const_list,
+        slot_views: slot_list,
+        promoted: promo_list,
+        writes_resource_heap: heap_writes,
     })
 }
 
+// Codec roundtrip and corruption rejection checks.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod unit_tests {
+    use super::{
+        HostShader, HwStage, PromotedBinding, PromotedKind, RootIndexedView, RootType,
+        StaticSampler, UserData, decode_wire, encode_wire,
+    };
 
-    fn sample_shader() -> HostShader {
+    fn build_fixture() -> HostShader {
+        let compute_stage = HwStage::Cs;
+        let table_root = RootType::Table;
         HostShader {
-            stage: HwStage::Cs,
+            stage: compute_stage,
             dxil: vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3, 4],
             user_data: vec![
                 UserData {
                     index: 0,
                     slot: 2,
-                    root: RootType::Table,
+                    root: table_root,
                     dword: 0,
                 },
                 UserData {
@@ -618,48 +622,43 @@ mod tests {
     }
 
     #[test]
-    fn binary_codec_round_trips_and_rejects_corruption() {
-        let original = sample_shader();
-        let encoded = encode_host_shader(&original);
-        let decoded = decode_host_shader(&encoded).expect("valid PSH4 blob decodes");
+    fn wire_codec_roundtrips_and_rejects_malformed_blobs() {
+        let src = build_fixture();
+        let raw = encode_wire(&src);
+        let parsed = decode_wire(&raw).expect("valid PSH4 payload decodes");
 
-        assert_eq!(decoded.stage, original.stage);
-        assert_eq!(decoded.dxil, original.dxil);
-        assert_eq!(decoded.user_data.len(), original.user_data.len());
-        assert_eq!(decoded.user_data[1].root, RootType::Other(9));
-        assert_eq!(decoded.samplers, original.samplers);
-        assert_eq!(decoded.static_samplers.len(), 1);
-        assert_eq!(decoded.static_samplers[0].mip_lod_bias, -0.25);
-        assert_eq!(decoded.root_cbvs, original.root_cbvs);
-        assert_eq!(decoded.root_srvs, original.root_srvs);
-        assert_eq!(decoded.root_uavs, original.root_uavs);
-        assert_eq!(decoded.root_indexed_views.len(), 1);
-        assert_eq!(decoded.root_indexed_views[0].shift, 5);
-        assert_eq!(decoded.half_views, original.half_views);
-        assert_eq!(decoded.half_accesses, original.half_accesses);
-        assert_eq!(decoded.lds_meetings, original.lds_meetings);
-        assert_eq!(decoded.constant_reads, original.constant_reads);
-        assert_eq!(decoded.slot_views, original.slot_views);
-        assert_eq!(decoded.promoted, original.promoted);
-        assert_eq!(decoded.writes_resource_heap, original.writes_resource_heap);
+        assert_eq!(parsed.stage, src.stage);
+        assert_eq!(parsed.dxil, src.dxil);
+        assert_eq!(parsed.user_data.len(), src.user_data.len());
+        assert_eq!(parsed.user_data[1].root, RootType::Other(9));
+        assert_eq!(parsed.samplers, src.samplers);
+        assert_eq!(parsed.static_samplers.len(), 1);
+        assert_eq!(parsed.static_samplers[0].mip_lod_bias, -0.25);
+        assert_eq!(parsed.root_cbvs, src.root_cbvs);
+        assert_eq!(parsed.root_srvs, src.root_srvs);
+        assert_eq!(parsed.root_uavs, src.root_uavs);
+        assert_eq!(parsed.root_indexed_views.len(), 1);
+        assert_eq!(parsed.root_indexed_views[0].shift, 5);
+        assert_eq!(parsed.half_views, src.half_views);
+        assert_eq!(parsed.half_accesses, src.half_accesses);
+        assert_eq!(parsed.lds_meetings, src.lds_meetings);
+        assert_eq!(parsed.constant_reads, src.constant_reads);
+        assert_eq!(parsed.slot_views, src.slot_views);
+        assert_eq!(parsed.promoted, src.promoted);
+        assert_eq!(parsed.writes_resource_heap, src.writes_resource_heap);
 
-        // Unaligned table_dword in promoted binding rejected
-        let mut bad_align = original.clone();
-        bad_align.promoted[0].table_dword = 4;
-        let bad_align_bytes = encode_host_shader(&bad_align);
-        assert!(decode_host_shader(&bad_align_bytes).is_none());
+        let mut unaligned = src.clone();
+        unaligned.promoted[0].table_dword = 4;
+        assert!(decode_wire(&encode_wire(&unaligned)).is_none());
 
-        // Bad magic rejected
-        let mut bad_magic = encoded.clone();
-        bad_magic[0] ^= 0xff;
-        assert!(decode_host_shader(&bad_magic).is_none());
+        let mut wrong_magic = raw.clone();
+        wrong_magic[0] ^= 0xff;
+        assert!(decode_wire(&wrong_magic).is_none());
 
-        // Truncation rejected
-        assert!(decode_host_shader(&encoded[..encoded.len() - 1]).is_none());
+        assert!(decode_wire(&raw[..raw.len() - 1]).is_none());
 
-        // Trailing garbage rejected
-        let mut with_tail = encoded;
-        with_tail.push(0xaa);
-        assert!(decode_host_shader(&with_tail).is_none());
+        let mut extra = raw;
+        extra.push(0xaa);
+        assert!(decode_wire(&extra).is_none());
     }
 }

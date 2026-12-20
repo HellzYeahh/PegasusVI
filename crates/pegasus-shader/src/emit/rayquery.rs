@@ -8,12 +8,14 @@
 //! shader's own loop CFG so non-opaque alpha-test bodies run natively, with
 //! optional diagnostics telemetry counters and hit-sample capture.
 
+use super::super::shader::Shader;
 use super::super::sites::{
     self, Kind, RTAS_VIEWS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES,
-    SLOT_RT_COUNTS, SLOT_RTAS, SPARES, Synthetic, USER_RTAS,
+    SLOT_RT_COUNTS, SLOT_RTAS, Synthetic, USER_RTAS,
 };
 use super::{Attr, Bin, Cast, Inst, Lower};
 use super::{Reg, Term, V, Why, pred};
+use crate::emit::b2_chain;
 use crate::native;
 
 /// DXIL RayQuery intrinsic opcodes and architectural constants (SM 6.5/6.6).
@@ -21,6 +23,7 @@ mod dxil_rq {
     pub const ALLOCATE_RAY_QUERY: u32 = 178;
     pub const TRACE_RAY_INLINE: u32 = 179;
     pub const PROCEED: u32 = 180;
+    pub const ABORT: u32 = 181;
     pub const COMMIT_NON_OPAQUE_TRIANGLE: u32 = 182;
     pub const COMMITTED_STATUS: u32 = 184;
 
@@ -68,14 +71,20 @@ enum DiagSlot {
 }
 
 #[inline]
-fn diag_counting_enabled() -> bool {
-    sites::counted()
+fn diag_counting_enabled(active: Option<&sites::ActiveSites>) -> bool {
+    sites::counted() && active.is_none_or(|rs| rs.is_cataloged)
 }
 
-/// Result values emitted by an opaque single-shot `Kind::Query`.
+/// Result values emitted by an opaque/body-less single-shot `Kind::Query`.
 struct SingleShotResult {
     did_hit: V,
     ray_t: Option<V>,
+    front: Option<V>,
+    bary: Option<[V; 2]>,
+    raw_fields: Vec<V>,
+    pos_words: Option<Vec<V>>,
+    pass_count: V,
+    cap_flag: V,
 }
 
 /// Decoded TLAS handle and ray inputs read at the trace entry site.
@@ -108,11 +117,184 @@ impl RayDescriptor {
     }
 }
 
+/// Committed-hit values merged in `join_hit_blk` behind `status == COMMITTED_TRIANGLE_HIT`.
+struct CommittedQueryValues {
+    join_hit_blk: usize,
+    hit_cond: V,
+    comm_t: V,
+    comm_front: V,
+    unshifted_geom: V,
+    bary: Option<[V; 2]>,
+    raw_fields: Vec<V>,
+}
+
+fn emit_geometry_fields(
+    s: &mut Shader,
+    target_blk: usize,
+    rq_handle: V,
+    phase: QueryPhase,
+) -> Vec<V> {
+    let i32_ty = s.t.i32;
+    let mut vals = Vec::with_capacity(dxil_rq::FIELD_OPS.len());
+    for (slot_idx, &(cand_op, comm_op)) in dxil_rq::FIELD_OPS.iter().enumerate() {
+        let opcode = match phase {
+            QueryPhase::CandidateStep => cand_op,
+            QueryPhase::CommittedStep => comm_op,
+        };
+        let mut word = s.op(
+            target_blk,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            i32_ty,
+            opcode,
+            &[rq_handle],
+        );
+        if slot_idx == dxil_rq::GEOMETRY_FIELD_SLOT {
+            // Console ABI packs GeometryIndex starting at bit 8.
+            let shift8 = s.m.i32(8);
+            word = s.m.bin(target_blk, Bin::Shl, word, shift8);
+        }
+        vals.push(word);
+    }
+    vals
+}
+
+fn emit_barycentrics(s: &mut Shader, target_blk: usize, rq_handle: V, phase: QueryPhase) -> [V; 2] {
+    let f32_ty = s.t.f32;
+    let opcode = match phase {
+        QueryPhase::CandidateStep => dxil_rq::CANDIDATE_BARYCENTRICS,
+        QueryPhase::CommittedStep => dxil_rq::COMMITTED_BARYCENTRICS,
+    };
+    let comp0 = s.m.i8(0);
+    let comp1 = s.m.i8(1);
+    let b_u = s.op(
+        target_blk,
+        "rayQuery_StateVector.f32",
+        Attr::ReadOnly,
+        f32_ty,
+        opcode,
+        &[rq_handle, comp0],
+    );
+    let b_v = s.op(
+        target_blk,
+        "rayQuery_StateVector.f32",
+        Attr::ReadOnly,
+        f32_ty,
+        opcode,
+        &[rq_handle, comp1],
+    );
+    [b_u, b_v]
+}
+
+/// Emits the DXR 1.1 / AMD RDNA 4 spec-compliant committed-hit query sequence starting in
+/// `query_blk`: `COMMITTED_STATUS` and `COMMITTED_RAY_T` execute in `query_blk`, while all
+/// committed triangle-hit getters execute strictly inside `hit_blk` behind
+/// `status == COMMITTED_TRIANGLE_HIT` and merge with zero/false defaults in `join_hit_blk`.
+fn emit_committed_query_guarded(
+    s: &mut Shader,
+    query_blk: usize,
+    rq_handle: V,
+    want_bary: bool,
+) -> CommittedQueryValues {
+    let i1_ty = s.t.i1;
+    let i32_ty = s.t.i32;
+    let f32_ty = s.t.f32;
+
+    let status = s.op(
+        query_blk,
+        "rayQuery_StateScalar.i32",
+        Attr::ReadOnly,
+        i32_ty,
+        dxil_rq::COMMITTED_STATUS,
+        &[rq_handle],
+    );
+    let one = s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
+    let hit_cond = s.m.cmp(query_blk, pred::EQ, status, one);
+    // DXR 1.1 spec defines `CommittedRayT` on miss (`TMax`).
+    let comm_t = s.op(
+        query_blk,
+        "rayQuery_StateScalar.f32",
+        Attr::ReadOnly,
+        f32_ty,
+        dxil_rq::COMMITTED_RAY_T,
+        &[rq_handle],
+    );
+
+    let hit_blk = s.m.new_block();
+    let join_hit_blk = s.m.new_block();
+    s.m.terminate(query_blk, Term::CondBr(hit_cond, hit_blk, join_hit_blk));
+
+    let comm_front_hit = s.op(
+        hit_blk,
+        "rayQuery_StateScalar.i1",
+        Attr::ReadOnly,
+        i1_ty,
+        dxil_rq::COMMITTED_FRONT_FACE,
+        &[rq_handle],
+    );
+    let bary_hit =
+        want_bary.then(|| emit_barycentrics(s, hit_blk, rq_handle, QueryPhase::CommittedStep));
+    let raw_fields_hit = emit_geometry_fields(s, hit_blk, rq_handle, QueryPhase::CommittedStep);
+    let unshifted_geom_hit = s.op(
+        hit_blk,
+        "rayQuery_StateScalar.i32",
+        Attr::ReadOnly,
+        i32_ty,
+        dxil_rq::COMMITTED_GEOMETRY_INDEX,
+        &[rq_handle],
+    );
+    s.m.terminate(hit_blk, Term::Br(join_hit_blk));
+
+    let const_false = s.m.bool(false);
+    let zero = s.m.i32(0);
+    let zero_f = s.m.f32(0);
+
+    let comm_front = s.m.phi(join_hit_blk, i1_ty);
+    s.m.set_phi(
+        comm_front,
+        vec![(comm_front_hit, hit_blk), (const_false, query_blk)],
+    );
+    let unshifted_geom = s.m.phi(join_hit_blk, i32_ty);
+    s.m.set_phi(
+        unshifted_geom,
+        vec![(unshifted_geom_hit, hit_blk), (zero, query_blk)],
+    );
+    let bary = bary_hit.map(|[bu_hit, bv_hit]| {
+        let bu = s.m.phi(join_hit_blk, f32_ty);
+        s.m.set_phi(bu, vec![(bu_hit, hit_blk), (zero_f, query_blk)]);
+        let bv = s.m.phi(join_hit_blk, f32_ty);
+        s.m.set_phi(bv, vec![(bv_hit, hit_blk), (zero_f, query_blk)]);
+        [bu, bv]
+    });
+    let raw_fields: Vec<V> = raw_fields_hit
+        .into_iter()
+        .map(|fval_hit| {
+            let phi = s.m.phi(join_hit_blk, i32_ty);
+            s.m.set_phi(phi, vec![(fval_hit, hit_blk), (zero, query_blk)]);
+            phi
+        })
+        .collect();
+
+    CommittedQueryValues {
+        join_hit_blk,
+        hit_cond,
+        comm_t,
+        comm_front,
+        unshifted_geom,
+        bary,
+        raw_fields,
+    }
+}
+
 /// Live state for a split candidate-loop ray query tracked across synthetic ops.
 pub(in crate::emit::lower) struct OpenQuery {
     rq_handle: V,
     active_lane: V,
     ray_dwords: [V; 8],
+    /// Per-lane `Proceed()` result from the dominating loop header (`emit_rq_proceed`).
+    last_proceed: Option<V>,
+    /// Optional pass-cap limit resolved at `Trace` (which dominates `Proceed`).
+    cap_limit: Option<V>,
 }
 
 impl<'a> Lower<'a> {
@@ -124,22 +306,157 @@ impl<'a> Lower<'a> {
         inst_pos: usize,
         syn: Synthetic,
     ) -> Result<(), Why> {
-        let meta = sites::site(syn.site).ok_or("ray-query site missing from table")?;
+        let meta = self
+            .x
+            .p
+            .ray_sites
+            .as_deref()
+            .and_then(|rs| rs.site(syn.site))
+            .or_else(|| sites::site(syn.site))
+            .ok_or("ray-query site missing from table")?;
         match syn.kind {
             Kind::Init => self.emit_rq_init(inst, syn),
+            Kind::PosInit => self.emit_rq_pos_init(inst, syn),
             Kind::Query => self.emit_rq_opaque(inst, blk_id, inst_pos, syn, meta),
             Kind::Trace => self.emit_rq_trace(inst, blk_id, inst_pos, syn, meta),
-            Kind::Proceed => self.emit_rq_proceed(inst, syn),
+            Kind::Proceed => self.emit_rq_proceed(inst, syn, meta),
             Kind::Candidate => self.emit_rq_candidate(inst, blk_id, inst_pos, syn, meta),
             Kind::Commit => self.emit_rq_commit(inst, blk_id, inst_pos, syn, meta),
             Kind::Committed => self.emit_rq_committed(inst, blk_id, inst_pos, syn, meta),
         }
     }
 
+    fn resolve_val_src(&mut self, inst: &Inst, src: sites::ValSrc) -> Result<V, Why> {
+        match src {
+            sites::ValSrc::Const(k) => Ok(self.s.m.i32(k)),
+            sites::ValSrc::Vgpr(v) => {
+                let ssa = inst
+                    .read(Reg::V(v))
+                    .ok_or("dynamic ray-query VGPR operand unread")?;
+                self.i32_of(ssa)
+            }
+            sites::ValSrc::Sgpr(s) => {
+                let ssa = inst
+                    .read(Reg::S(s))
+                    .ok_or("dynamic ray-query SGPR operand unread")?;
+                self.i32_of(ssa)
+            }
+        }
+    }
+
+    fn resolve_flags(&mut self, inst: &Inst, flags: sites::FlagsSpec) -> Result<(V, V), Why> {
+        let alloc_flags = self
+            .s
+            .m
+            .i32(flags.static_flags | dxil_rq::FLAG_SKIP_PROCEDURAL);
+        let trace_flags = match flags.dynamic {
+            Some(src) => self.resolve_val_src(inst, src)?,
+            None => alloc_flags,
+        };
+        Ok((alloc_flags, trace_flags))
+    }
+
     fn emit_rq_init(&mut self, inst: &Inst, syn: Synthetic) -> Result<(), Why> {
         let zero = self.s.m.i32(0);
-        for offset in 0..SPARES {
-            self.write_placed(inst, Reg::V(syn.spare + offset), zero, None);
+        for reg in syn.init_regs() {
+            self.write_placed(inst, reg, zero, None);
+        }
+        Ok(())
+    }
+
+    fn emit_rq_pos_init(&mut self, inst: &Inst, syn: Synthetic) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        for reg in Synthetic::pos_regs(syn.spare) {
+            self.write_placed(inst, reg, zero, None);
+        }
+        Ok(())
+    }
+
+    fn site_view_slot(&self, site_ord: u32) -> Result<u32, Why> {
+        let view_idx = self
+            .x
+            .p
+            .ray_sites
+            .as_deref()
+            .and_then(|rs| rs.view_slot(site_ord))
+            .or_else(|| sites::view_slot(site_ord))
+            .ok_or("ray-query site missing view slot")?;
+        if view_idx >= u32::from(RTAS_VIEWS) {
+            return Err("program exceeds available RTAS binding slots");
+        }
+        Ok(view_idx)
+    }
+
+    fn write_pos_bank(
+        &mut self,
+        inst: &Inst,
+        join_blk: usize,
+        p_base: u8,
+        hit: V,
+        words: &[V],
+    ) -> Result<(), Why> {
+        if words.len() != sites::POS_REGS as usize {
+            return Err("invalid position word count");
+        }
+        for (idx, &new_w) in words.iter().enumerate() {
+            let reg = Reg::V(p_base + idx as u8);
+            let old_w = self.i32_of(inst.read(reg).ok_or("missing position bank state")?)?;
+            let chosen = self.s.m.select(join_blk, hit, new_w, old_w);
+            self.write_placed(inst, reg, chosen, None);
+        }
+        Ok(())
+    }
+
+    fn write_chain_result(
+        &mut self,
+        inst: &Inst,
+        syn: Synthetic,
+        meta: &sites::Site,
+        guard: Option<V>,
+        hit: V,
+        cap: V,
+        result: b2_chain::Hit<V>,
+    ) -> Result<(), Why> {
+        // These are true SSA operands, including fields for which this site
+        // has no consumer. Missing state must fail closed, never become zero.
+        let mut old = Vec::new();
+        for reg in syn.state() {
+            old.push(self.i32_of(inst.read(reg).ok_or("missing chain state")?)?);
+        }
+        let prior = b2_chain::Snapshot(old.try_into().map_err(|_| "invalid chain state")?);
+        let active = self.x.p.ray_sites.as_deref().ok_or("missing chain sites")?;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
+        let local = b2_chain::Local {
+            status: self.s.m.select(self.cur, hit, one, zero),
+            count: result.count,
+            intermediate: b2_chain::intermediate(&active.sites, meta),
+        };
+        let sticky_cap = self.s.m.bin(self.cur, Bin::Or, prior.cap(), cap);
+        let next = prior.update(result, one, sticky_cap, |when, new, old| {
+            let condition = match when {
+                b2_chain::WriteWhen::Hit => Some(hit),
+                b2_chain::WriteWhen::Active => guard,
+            };
+            condition.map_or(new, |g| self.s.m.select(self.cur, g, new, old))
+        });
+        let valid = self.s.m.cmp(self.cur, pred::NE, next.valid(), zero);
+        for &(v, role) in &meta.outputs {
+            let entry = if role.keeps_entry_on_miss() {
+                self.read_entry_vgpr(inst, v)?
+            } else {
+                zero
+            };
+            let val = next
+                .output(role, local, entry, |saved, fallback| {
+                    self.s.m.select(self.cur, valid, saved, fallback)
+                })
+                .ok_or("invalid chain output role")?;
+            self.write_placed(inst, Reg::V(v), val, guard);
+        }
+        // The state already selects its prior value for every inactive lane.
+        for (reg, val) in syn.state().zip(next.0) {
+            self.write_placed(inst, reg, val, None);
         }
         Ok(())
     }
@@ -154,36 +471,80 @@ impl<'a> Lower<'a> {
     ) -> Result<(), Why> {
         let guard = self.guard(blk_id, inst_pos)?;
         let res = self.lower_opaque_traversal(inst, syn, meta, guard)?;
-        for &(reg, meaning) in meta.outputs {
-            let out_val =
-                self.materialize_opaque_output(inst, reg, meaning, res.did_hit, res.ray_t)?;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
+        let cur_blk = self.cur;
+        let hit_kind = res.front.map(|f| self.encode_hit_kind(cur_blk, f));
+        if let Some(p_base) = meta.pos_bank {
+            let words = res.pos_words.as_deref().ok_or("missing position words")?;
+            self.write_pos_bank(inst, cur_blk, p_base, res.did_hit, words)?;
+        }
+        if syn.chained() {
+            let result = b2_chain::Hit {
+                fields: res
+                    .raw_fields
+                    .try_into()
+                    .map_err(|_| "missing chain fields")?,
+                t: self.as_int(res.ray_t.ok_or("missing chain t")?),
+                kind: hit_kind.ok_or("missing chain hit kind")?,
+                bary: res
+                    .bary
+                    .ok_or("missing chain barycentrics")?
+                    .map(|b| self.as_int(b)),
+                count: res.pass_count,
+            };
+            return self.write_chain_result(
+                inst,
+                syn,
+                meta,
+                guard,
+                res.did_hit,
+                res.cap_flag,
+                result,
+            );
+        }
+        for &(reg, meaning) in &meta.outputs {
+            let out_val = match meaning {
+                sites::Meaning::Hit | sites::Meaning::Instance => {
+                    self.s.m.select(cur_blk, res.did_hit, one, zero)
+                }
+                sites::Meaning::Zero => zero,
+                sites::Meaning::Count => res.pass_count,
+                sites::Meaning::CapFlag => res.cap_flag,
+                sites::Meaning::CommittedTOrEntry => {
+                    let prev = self.read_entry_vgpr(inst, reg)?;
+                    let t_f32 = res.ray_t.ok_or("committed-t requested without ray t")?;
+                    let t_i32 = self.as_int(t_f32);
+                    self.s.m.select(cur_blk, res.did_hit, t_i32, prev)
+                }
+                sites::Meaning::HitKind => {
+                    let prev = self.read_entry_vgpr(inst, reg)?;
+                    let hk = hit_kind.ok_or("hit-kind requested without front-face")?;
+                    self.s.m.select(cur_blk, res.did_hit, hk, prev)
+                }
+                sites::Meaning::BaryI | sites::Meaning::BaryJ => {
+                    let prev = self.read_entry_vgpr(inst, reg)?;
+                    let [bu, bv] = res.bary.ok_or("barycentrics requested without query")?;
+                    let picked = self.as_int(if meaning == sites::Meaning::BaryJ {
+                        bv
+                    } else {
+                        bu
+                    });
+                    self.s.m.select(cur_blk, res.did_hit, picked, prev)
+                }
+                sites::Meaning::T | sites::Meaning::Const(_) => {
+                    return Err("unsupported output kind for opaque ray query");
+                }
+            };
             self.write_placed(inst, Reg::V(reg), out_val, guard);
         }
-        Ok(())
-    }
-
-    fn materialize_opaque_output(
-        &mut self,
-        inst: &Inst,
-        reg: u8,
-        meaning: sites::Meaning,
-        did_hit: V,
-        ray_t: Option<V>,
-    ) -> Result<V, Why> {
-        let one = self.s.m.i32(1);
-        let zero = self.s.m.i32(0);
-        match meaning {
-            sites::Meaning::Hit => Ok(self.s.m.select(self.cur, did_hit, one, zero)),
-            sites::Meaning::Zero => Ok(zero),
-            sites::Meaning::CommittedTOrEntry => {
-                let entry_val = inst.read(Reg::V(reg)).ok_or("unread committed-t output")?;
-                let entry_i32 = self.i32_of(entry_val)?;
-                let t_f32 = ray_t.ok_or("committed-t requested without ray t")?;
-                let t_i32 = self.as_int(t_f32);
-                Ok(self.s.m.select(self.cur, did_hit, t_i32, entry_i32))
+        if !meta.loads.is_empty() {
+            for (reg, fval) in syn.committed_fields().into_iter().zip(res.raw_fields) {
+                let masked = self.s.m.select(self.cur, res.did_hit, fval, zero);
+                self.write_placed(inst, reg, masked, guard);
             }
-            _ => Err("unsupported output kind for opaque ray query"),
         }
+        Ok(())
     }
 
     fn lower_opaque_traversal(
@@ -194,11 +555,27 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
     ) -> Result<SingleShotResult, Why> {
         let ray = self.load_ray_descriptor(inst, syn, meta)?;
+        let (alloc_flags, trace_flags) = self.resolve_flags(inst, meta.flags)?;
+        let mask_val = self.resolve_val_src(inst, meta.mask)?;
+        let cap_limit = match meta.pass_cap {
+            Some(cap) => Some(self.resolve_val_src(inst, cap.limit)?),
+            None => None,
+        };
+        let rich = syn.chained() || meta.needs_rich_committed();
+        let want_bary = syn.chained()
+            || meta
+                .outputs
+                .iter()
+                .any(|&(_, m)| matches!(m, sites::Meaning::BaryI | sites::Meaning::BaryJ));
+        let want_t = rich || meta.needs_t();
+
         let i1_ty = self.s.t.i1;
         let i32_ty = self.s.t.i32;
         let f32_ty = self.s.t.f32;
         let void_ty = self.s.t.void;
         let const_false = self.s.m.bool(false);
+        let const_zero = self.s.m.i32(0);
+        let const_all_ones = self.s.m.i32(u32::MAX);
         let const_zero_f = self.s.m.f32(0);
 
         let guard_frame = self.begin_guarded(guard);
@@ -214,17 +591,15 @@ impl<'a> Lower<'a> {
             .m
             .terminate(entry_blk, Term::CondBr(is_valid, trace_blk, merge_blk));
 
-        let flags_val = self.s.m.i32(meta.flags | dxil_rq::FLAG_SKIP_PROCEDURAL);
         let rq_handle = self.s.op(
             trace_blk,
             "allocateRayQuery",
             Attr::NoUnwind,
             i32_ty,
             dxil_rq::ALLOCATE_RAY_QUERY,
-            &[flags_val],
+            &[alloc_flags],
         );
-        let mask_val = self.s.m.i32(meta.mask);
-        let trace_args = ray.trace_args(rq_handle, flags_val, mask_val);
+        let trace_args = ray.trace_args(rq_handle, trace_flags, mask_val);
         self.s.op(
             trace_blk,
             "rayQuery_TraceRayInline",
@@ -235,64 +610,270 @@ impl<'a> Lower<'a> {
         );
         self.s.m.terminate(trace_blk, Term::Br(proceed_blk));
 
-        let has_more = self.s.op(
-            proceed_blk,
-            "rayQuery_Proceed.i1",
-            Attr::NoUnwind,
-            i1_ty,
-            dxil_rq::PROCEED,
-            &[rq_handle],
-        );
-        self.s.m.terminate(
-            proceed_blk,
-            Term::CondBr(has_more, proceed_blk, resolve_blk),
-        );
+        let (res_count, res_cap) = if meta.commit_all_candidates {
+            if let Some(limit_v) = cap_limit {
+                let count_phi = self.s.m.phi(proceed_blk, i32_ty);
+                let has_more = self.s.op(
+                    proceed_blk,
+                    "rayQuery_Proceed.i1",
+                    Attr::NoUnwind,
+                    i1_ty,
+                    dxil_rq::PROCEED,
+                    &[rq_handle],
+                );
+                let cand_blk = self.s.m.new_block();
+                let abort_blk = self.s.m.new_block();
+                let commit_blk = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(proceed_blk, Term::CondBr(has_more, cand_blk, resolve_blk));
 
-        let status = self.s.op(
-            resolve_blk,
-            "rayQuery_StateScalar.i32",
-            Attr::ReadOnly,
-            i32_ty,
-            dxil_rq::COMMITTED_STATUS,
-            &[rq_handle],
-        );
-        let tri_hit_const = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
-        let hit_flag = self.s.m.cmp(resolve_blk, pred::EQ, status, tri_hit_const);
+                let one = self.s.m.i32(1);
+                let next_count = self.s.m.bin(cand_blk, Bin::Add, count_phi, one);
+                let capped = self.s.m.cmp(cand_blk, pred::IUGE, next_count, limit_v);
+                self.s
+                    .m
+                    .terminate(cand_blk, Term::CondBr(capped, abort_blk, commit_blk));
 
-        let committed_t = if meta.needs_t() {
-            Some(self.s.op(
-                resolve_blk,
-                "rayQuery_StateScalar.f32",
-                Attr::ReadOnly,
-                f32_ty,
-                dxil_rq::COMMITTED_RAY_T,
-                &[rq_handle],
-            ))
+                self.s.op(
+                    abort_blk,
+                    "rayQuery_Abort",
+                    Attr::NoUnwind,
+                    void_ty,
+                    dxil_rq::ABORT,
+                    &[rq_handle],
+                );
+                self.s.m.terminate(abort_blk, Term::Br(resolve_blk));
+
+                self.s.op(
+                    commit_blk,
+                    "rayQuery_CommitNonOpaqueTriangleHit",
+                    Attr::NoUnwind,
+                    void_ty,
+                    dxil_rq::COMMIT_NON_OPAQUE_TRIANGLE,
+                    &[rq_handle],
+                );
+                self.s.m.terminate(commit_blk, Term::Br(proceed_blk));
+
+                self.s.m.set_phi(
+                    count_phi,
+                    vec![(const_zero, trace_blk), (next_count, commit_blk)],
+                );
+                let out_cnt = self.s.m.phi(resolve_blk, i32_ty);
+                self.s.m.set_phi(
+                    out_cnt,
+                    vec![(count_phi, proceed_blk), (next_count, abort_blk)],
+                );
+                let out_cap = self.s.m.phi(resolve_blk, i32_ty);
+                self.s.m.set_phi(
+                    out_cap,
+                    vec![(const_zero, proceed_blk), (const_all_ones, abort_blk)],
+                );
+                (out_cnt, out_cap)
+            } else {
+                let has_more = self.s.op(
+                    proceed_blk,
+                    "rayQuery_Proceed.i1",
+                    Attr::NoUnwind,
+                    i1_ty,
+                    dxil_rq::PROCEED,
+                    &[rq_handle],
+                );
+                let commit_blk = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(proceed_blk, Term::CondBr(has_more, commit_blk, resolve_blk));
+                self.s.op(
+                    commit_blk,
+                    "rayQuery_CommitNonOpaqueTriangleHit",
+                    Attr::NoUnwind,
+                    void_ty,
+                    dxil_rq::COMMIT_NON_OPAQUE_TRIANGLE,
+                    &[rq_handle],
+                );
+                self.s.m.terminate(commit_blk, Term::Br(proceed_blk));
+                (const_zero, const_zero)
+            }
         } else {
-            None
+            let has_more = self.s.op(
+                proceed_blk,
+                "rayQuery_Proceed.i1",
+                Attr::NoUnwind,
+                i1_ty,
+                dxil_rq::PROCEED,
+                &[rq_handle],
+            );
+            self.s.m.terminate(
+                proceed_blk,
+                Term::CondBr(has_more, proceed_blk, resolve_blk),
+            );
+            (const_zero, const_zero)
         };
-        self.s.m.terminate(resolve_blk, Term::Br(merge_blk));
+
+        let (resolve_done_blk, hit_flag, committed_t, comm_front, comm_bary, comm_fields) = if rich
+        {
+            let q = emit_committed_query_guarded(&mut self.s, resolve_blk, rq_handle, want_bary);
+            (
+                q.join_hit_blk,
+                q.hit_cond,
+                Some(q.comm_t),
+                Some(q.comm_front),
+                q.bary,
+                q.raw_fields,
+            )
+        } else {
+            let status = self.s.op(
+                resolve_blk,
+                "rayQuery_StateScalar.i32",
+                Attr::ReadOnly,
+                i32_ty,
+                dxil_rq::COMMITTED_STATUS,
+                &[rq_handle],
+            );
+            let tri_hit_const = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
+            let hit_cond = self.s.m.cmp(resolve_blk, pred::EQ, status, tri_hit_const);
+            let t_opt = want_t.then(|| {
+                self.s.op(
+                    resolve_blk,
+                    "rayQuery_StateScalar.f32",
+                    Attr::ReadOnly,
+                    f32_ty,
+                    dxil_rq::COMMITTED_RAY_T,
+                    &[rq_handle],
+                )
+            });
+            (resolve_blk, hit_cond, t_opt, None, None, Vec::new())
+        };
+        let (resolve_done_blk, pos_words) = if meta.pos_bank.is_some() {
+            let view_idx = self.site_view_slot(syn.site)?;
+            let pos = crate::emit::positions_gadget::emit_triangle_positions(
+                &mut self.s,
+                resolve_done_blk,
+                rq_handle,
+                view_idx,
+            )?;
+            let valid_i32 = self.s.m.cast(pos.join, Cast::ZExt, pos.valid, i32_ty);
+            let mut words = Vec::with_capacity(sites::POS_REGS as usize);
+            words.push(valid_i32);
+            for v in pos.vertices {
+                words.extend(v);
+            }
+            for row in pos.object_to_world {
+                words.extend(row);
+            }
+            (pos.join, Some(words))
+        } else {
+            (resolve_done_blk, None)
+        };
+        self.s.m.terminate(resolve_done_blk, Term::Br(merge_blk));
 
         self.cur = merge_blk;
         let hit_phi = self.s.m.phi(merge_blk, i1_ty);
         self.s.m.set_phi(
             hit_phi,
-            vec![(hit_flag, resolve_blk), (const_false, entry_blk)],
+            vec![(hit_flag, resolve_done_blk), (const_false, entry_blk)],
+        );
+        let cnt_phi = self.s.m.phi(merge_blk, i32_ty);
+        self.s.m.set_phi(
+            cnt_phi,
+            vec![(res_count, resolve_done_blk), (const_zero, entry_blk)],
+        );
+        let cap_phi = self.s.m.phi(merge_blk, i32_ty);
+        self.s.m.set_phi(
+            cap_phi,
+            vec![(res_cap, resolve_done_blk), (const_zero, entry_blk)],
         );
 
-        let mut guarded_outs = vec![(hit_phi, const_false)];
+        let mut guarded_outs = vec![
+            (hit_phi, const_false),
+            (cnt_phi, const_zero),
+            (cap_phi, const_zero),
+        ];
         if let Some(t_val) = committed_t {
             let t_phi = self.s.m.phi(merge_blk, f32_ty);
+            self.s.m.set_phi(
+                t_phi,
+                vec![(t_val, resolve_done_blk), (const_zero_f, entry_blk)],
+            );
+            guarded_outs.push((t_phi, const_zero_f));
+        }
+        if let Some(front_val) = comm_front {
+            let f_phi = self.s.m.phi(merge_blk, i1_ty);
+            self.s.m.set_phi(
+                f_phi,
+                vec![(front_val, resolve_done_blk), (const_false, entry_blk)],
+            );
+            guarded_outs.push((f_phi, const_false));
+        }
+        if let Some([bu_val, bv_val]) = comm_bary {
+            let bu_phi = self.s.m.phi(merge_blk, f32_ty);
+            self.s.m.set_phi(
+                bu_phi,
+                vec![(bu_val, resolve_done_blk), (const_zero_f, entry_blk)],
+            );
+            let bv_phi = self.s.m.phi(merge_blk, f32_ty);
+            self.s.m.set_phi(
+                bv_phi,
+                vec![(bv_val, resolve_done_blk), (const_zero_f, entry_blk)],
+            );
+            guarded_outs.push((bu_phi, const_zero_f));
+            guarded_outs.push((bv_phi, const_zero_f));
+        }
+        let n_fields = comm_fields.len();
+        for fval in comm_fields {
+            let phi = self.s.m.phi(merge_blk, i32_ty);
             self.s
                 .m
-                .set_phi(t_phi, vec![(t_val, resolve_blk), (const_zero_f, entry_blk)]);
-            guarded_outs.push((t_phi, const_zero_f));
+                .set_phi(phi, vec![(fval, resolve_done_blk), (const_zero, entry_blk)]);
+            guarded_outs.push((phi, const_zero));
+        }
+        let n_pos = pos_words.as_ref().map_or(0, Vec::len);
+        if let Some(words) = pos_words {
+            for w in words {
+                let phi = self.s.m.phi(merge_blk, i32_ty);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(w, resolve_done_blk), (const_zero, entry_blk)]);
+                guarded_outs.push((phi, const_zero));
+            }
         }
 
         let merged = self.end_guarded(guard_frame, &guarded_outs);
+        let mut cursor = 0usize;
+        let did_hit = merged[cursor];
+        cursor += 1;
+        let pass_count = merged[cursor];
+        cursor += 1;
+        let cap_flag = merged[cursor];
+        cursor += 1;
+        let ray_t = committed_t.map(|_| {
+            let v = merged[cursor];
+            cursor += 1;
+            v
+        });
+        let front = comm_front.map(|_| {
+            let v = merged[cursor];
+            cursor += 1;
+            v
+        });
+        let bary = comm_bary.map(|_| {
+            let bu = merged[cursor];
+            let bv = merged[cursor + 1];
+            cursor += 2;
+            [bu, bv]
+        });
+        let raw_fields = merged[cursor..cursor + n_fields].to_vec();
+        cursor += n_fields;
+        let pos_words = (n_pos > 0).then(|| merged[cursor..cursor + n_pos].to_vec());
         Ok(SingleShotResult {
-            did_hit: merged[0],
-            ray_t: committed_t.map(|_| merged[1]),
+            did_hit,
+            ray_t,
+            front,
+            bary,
+            raw_fields,
+            pos_words,
+            pass_count,
+            cap_flag,
         })
     }
 
@@ -302,15 +883,24 @@ impl<'a> Lower<'a> {
         syn: Synthetic,
         meta: &sites::Site,
     ) -> Result<RayDescriptor, Why> {
-        let view_idx = sites::view_slot(syn.site).ok_or("ray-query site missing view slot")?;
-        if view_idx >= u32::from(RTAS_VIEWS) {
-            return Err("program exceeds available RTAS binding slots");
+        let view_idx = self.site_view_slot(syn.site)?;
+        let view = self.resolve_tlas_table_slot(meta.view)?;
+        if let Some(active) = self.x.p.ray_sites.as_deref()
+            && !active.view_bindings.is_empty()
+        {
+            let i = active
+                .distinct_views
+                .iter()
+                .position(|&off| off == meta.view)
+                .ok_or("missing audited TLAS view")?;
+            if active.view_bindings.get(i) != Some(&(view, view_idx)) {
+                return Err("TLAS descriptor identity changed after substitution");
+            }
         }
-        let (root_slot, table_dword) = self.resolve_tlas_table_slot(meta.view)?;
         self.host_word(
             native::RootType::Other(USER_RTAS + view_idx),
-            root_slot,
-            table_dword,
+            view.base.slot,
+            view.dword,
         );
         let tlas = self.s.rtas_handle(SLOT_RTAS + view_idx as u8);
 
@@ -352,7 +942,10 @@ impl<'a> Lower<'a> {
         ok
     }
 
-    fn resolve_tlas_table_slot(&mut self, load_offset: usize) -> Result<(u8, u32), Why> {
+    fn resolve_tlas_table_slot(
+        &mut self,
+        load_offset: usize,
+    ) -> Result<crate::emit::b2_chain::ViewKey, Why> {
         let load_site = self
             .x
             .p
@@ -373,19 +966,7 @@ impl<'a> Lower<'a> {
             .get(&load_site)
             .copied()
             .ok_or("TLAS descriptor load not tracked")?;
-        let param = *self
-            .x
-            .native
-            .layout
-            .get(addr.param)
-            .ok_or("TLAS root parameter out of range")?;
-        if param.root != native::RootType::Table
-            || addr.dynamic.is_some()
-            || !addr.offset.is_multiple_of(32)
-        {
-            return Err("TLAS descriptor not at static 32-byte table offset");
-        }
-        Ok((param.slot, addr.offset / 4))
+        crate::emit::b2_chain::ViewKey::resolve(&self.x.native.layout, addr)
     }
 
     fn emit_rq_trace(
@@ -398,16 +979,21 @@ impl<'a> Lower<'a> {
     ) -> Result<(), Why> {
         let guard = self.guard(blk_id, inst_pos)?;
         let ray = self.load_ray_descriptor(inst, syn, meta)?;
+        let (alloc_flags, trace_flags) = self.resolve_flags(inst, meta.flags)?;
+        let mask_val = self.resolve_val_src(inst, meta.mask)?;
+        let cap_limit = match meta.pass_cap {
+            Some(cap) => Some(self.resolve_val_src(inst, cap.limit)?),
+            None => None,
+        };
         let cur_blk = self.cur;
 
-        let flags_val = self.s.m.i32(meta.flags | dxil_rq::FLAG_SKIP_PROCEDURAL);
         let rq_handle = self.s.op(
             cur_blk,
             "allocateRayQuery",
             Attr::NoUnwind,
             self.s.t.i32,
             dxil_rq::ALLOCATE_RAY_QUERY,
-            &[flags_val],
+            &[alloc_flags],
         );
         let valid = self.build_ray_validity(&ray);
         let active_lane = guard.map_or(valid, |g| self.s.m.bin(cur_blk, Bin::And, g, valid));
@@ -418,8 +1004,7 @@ impl<'a> Lower<'a> {
             .m
             .terminate(cur_blk, Term::CondBr(active_lane, trace_blk, after_blk));
 
-        let mask_val = self.s.m.i32(meta.mask);
-        let trace_args = ray.trace_args(rq_handle, flags_val, mask_val);
+        let trace_args = ray.trace_args(rq_handle, trace_flags, mask_val);
         self.s.op(
             trace_blk,
             "rayQuery_TraceRayInline",
@@ -428,11 +1013,17 @@ impl<'a> Lower<'a> {
             dxil_rq::TRACE_RAY_INLINE,
             &trace_args,
         );
-        if diag_counting_enabled() {
+        if diag_counting_enabled(self.x.p.ray_sites.as_deref()) {
             self.bump_diag_counter(trace_blk, syn.site, DiagSlot::Traced);
         }
         self.s.m.terminate(trace_blk, Term::Br(after_blk));
         self.cur = after_blk;
+
+        if meta.pass_cap.is_some() {
+            let zero = self.s.m.i32(0);
+            self.write_placed(inst, syn.pass_count(), zero, None);
+            self.write_placed(inst, syn.cap_flag(), zero, None);
+        }
 
         self.ray_queries.insert(
             syn.site,
@@ -440,23 +1031,138 @@ impl<'a> Lower<'a> {
                 rq_handle,
                 active_lane,
                 ray_dwords: ray.raw_dwords,
+                last_proceed: None,
+                cap_limit,
             },
         );
         Ok(())
     }
 
-    fn lookup_open_query(&self, site_id: u32) -> Result<(V, V, [V; 8]), Why> {
+    fn lookup_open_query(&self, site_id: u32) -> Result<(V, V, [V; 8], Option<V>, Option<V>), Why> {
         let open = self
             .ray_queries
             .get(&site_id)
             .ok_or("ray-query op encountered prior to Trace")?;
-        Ok((open.rq_handle, open.active_lane, open.ray_dwords))
+        Ok((
+            open.rq_handle,
+            open.active_lane,
+            open.ray_dwords,
+            open.last_proceed,
+            open.cap_limit,
+        ))
     }
 
-    fn emit_rq_proceed(&mut self, inst: &Inst, syn: Synthetic) -> Result<(), Why> {
-        let (rq_handle, active_lane, _) = self.lookup_open_query(syn.site)?;
+    fn emit_rq_proceed(
+        &mut self,
+        inst: &Inst,
+        syn: Synthetic,
+        meta: &sites::Site,
+    ) -> Result<(), Why> {
+        let (rq_handle, active_lane, _, _, cap_limit) = self.lookup_open_query(syn.site)?;
         let i1_ty = self.s.t.i1;
         let i32_ty = self.s.t.i32;
+        let void_ty = self.s.t.void;
+        let const_false = self.s.m.bool(false);
+        let const_true = self.s.m.bool(true);
+
+        if let Some(limit_v) = cap_limit {
+            let prev_count = self.i32_of(
+                inst.read(syn.pass_count())
+                    .ok_or("pass_count register unread in Proceed")?,
+            )?;
+            let prev_cap = self.i32_of(
+                inst.read(syn.cap_flag())
+                    .ok_or("cap_flag register unread in Proceed")?,
+            )?;
+            let entry_blk = self.cur;
+            let step_blk = self.s.m.new_block();
+            let cap_blk = self.s.m.new_block();
+            let abort_blk = self.s.m.new_block();
+            let pass_blk = self.s.m.new_block();
+            let merge_blk = self.s.m.new_block();
+
+            self.s
+                .m
+                .terminate(entry_blk, Term::CondBr(active_lane, step_blk, merge_blk));
+
+            let has_cand = self.s.op(
+                step_blk,
+                "rayQuery_Proceed.i1",
+                Attr::NoUnwind,
+                i1_ty,
+                dxil_rq::PROCEED,
+                &[rq_handle],
+            );
+            self.s
+                .m
+                .terminate(step_blk, Term::CondBr(has_cand, cap_blk, merge_blk));
+
+            let one = self.s.m.i32(1);
+            let all_ones = self.s.m.i32(u32::MAX);
+            let next_count = self.s.m.bin(cap_blk, Bin::Add, prev_count, one);
+            let hit_cap = self.s.m.cmp(cap_blk, pred::IUGE, next_count, limit_v);
+            self.s
+                .m
+                .terminate(cap_blk, Term::CondBr(hit_cap, abort_blk, pass_blk));
+
+            self.s.op(
+                abort_blk,
+                "rayQuery_Abort",
+                Attr::NoUnwind,
+                void_ty,
+                dxil_rq::ABORT,
+                &[rq_handle],
+            );
+            self.s.m.terminate(abort_blk, Term::Br(merge_blk));
+
+            if diag_counting_enabled(self.x.p.ray_sites.as_deref()) {
+                self.bump_diag_counter(pass_blk, syn.site, DiagSlot::CandidateSeen);
+            }
+            self.s.m.terminate(pass_blk, Term::Br(merge_blk));
+
+            self.cur = merge_blk;
+            let proceed_phi = self.s.m.phi(merge_blk, i1_ty);
+            self.s.m.set_phi(
+                proceed_phi,
+                vec![
+                    (const_false, entry_blk),
+                    (const_false, step_blk),
+                    (const_false, abort_blk),
+                    (const_true, pass_blk),
+                ],
+            );
+            let count_phi = self.s.m.phi(merge_blk, i32_ty);
+            self.s.m.set_phi(
+                count_phi,
+                vec![
+                    (prev_count, entry_blk),
+                    (prev_count, step_blk),
+                    (next_count, abort_blk),
+                    (next_count, pass_blk),
+                ],
+            );
+            let cap_phi = self.s.m.phi(merge_blk, i32_ty);
+            self.s.m.set_phi(
+                cap_phi,
+                vec![
+                    (prev_cap, entry_blk),
+                    (prev_cap, step_blk),
+                    (all_ones, abort_blk),
+                    (prev_cap, pass_blk),
+                ],
+            );
+            if let Some(open) = self.ray_queries.get_mut(&syn.site) {
+                open.last_proceed = Some(proceed_phi);
+            }
+            let flag_i32 = self.s.m.cast(merge_blk, Cast::ZExt, proceed_phi, i32_ty);
+            self.write_placed(inst, syn.proceed(), flag_i32, None);
+            if meta.pass_cap.is_some() {
+                self.write_placed(inst, syn.pass_count(), count_phi, None);
+                self.write_placed(inst, syn.cap_flag(), cap_phi, None);
+            }
+            return Ok(());
+        }
+
         let entry_blk = self.cur;
         let step_blk = self.s.m.new_block();
         let merge_blk = self.s.m.new_block();
@@ -473,10 +1179,9 @@ impl<'a> Lower<'a> {
             dxil_rq::PROCEED,
             &[rq_handle],
         );
-        let const_false = self.s.m.bool(false);
         let mut phi_inputs = vec![(const_false, entry_blk), (has_cand, step_blk)];
 
-        if diag_counting_enabled() {
+        if diag_counting_enabled(self.x.p.ray_sites.as_deref()) {
             let count_blk = self.s.m.new_block();
             self.s
                 .m
@@ -491,6 +1196,9 @@ impl<'a> Lower<'a> {
         self.cur = merge_blk;
         let proceed_phi = self.s.m.phi(merge_blk, i1_ty);
         self.s.m.set_phi(proceed_phi, phi_inputs);
+        if let Some(open) = self.ray_queries.get_mut(&syn.site) {
+            open.last_proceed = Some(proceed_phi);
+        }
         let flag_i32 = self.s.m.cast(merge_blk, Cast::ZExt, proceed_phi, i32_ty);
         self.write_placed(inst, syn.proceed(), flag_i32, None);
         Ok(())
@@ -502,56 +1210,11 @@ impl<'a> Lower<'a> {
         rq_handle: V,
         phase: QueryPhase,
     ) -> Vec<V> {
-        let i32_ty = self.s.t.i32;
-        let mut vals = Vec::with_capacity(dxil_rq::FIELD_OPS.len());
-        for (slot_idx, &(cand_op, comm_op)) in dxil_rq::FIELD_OPS.iter().enumerate() {
-            let opcode = match phase {
-                QueryPhase::CandidateStep => cand_op,
-                QueryPhase::CommittedStep => comm_op,
-            };
-            let mut word = self.s.op(
-                target_blk,
-                "rayQuery_StateScalar.i32",
-                Attr::ReadOnly,
-                i32_ty,
-                opcode,
-                &[rq_handle],
-            );
-            if slot_idx == dxil_rq::GEOMETRY_FIELD_SLOT {
-                // Console ABI packs GeometryIndex starting at bit 8.
-                let shift8 = self.s.m.i32(8);
-                word = self.s.m.bin(target_blk, Bin::Shl, word, shift8);
-            }
-            vals.push(word);
-        }
-        vals
+        emit_geometry_fields(&mut self.s, target_blk, rq_handle, phase)
     }
 
     fn fetch_barycentrics(&mut self, target_blk: usize, rq_handle: V, phase: QueryPhase) -> [V; 2] {
-        let f32_ty = self.s.t.f32;
-        let opcode = match phase {
-            QueryPhase::CandidateStep => dxil_rq::CANDIDATE_BARYCENTRICS,
-            QueryPhase::CommittedStep => dxil_rq::COMMITTED_BARYCENTRICS,
-        };
-        let comp0 = self.s.m.i8(0);
-        let comp1 = self.s.m.i8(1);
-        let b_u = self.s.op(
-            target_blk,
-            "rayQuery_StateVector.f32",
-            Attr::ReadOnly,
-            f32_ty,
-            opcode,
-            &[rq_handle, comp0],
-        );
-        let b_v = self.s.op(
-            target_blk,
-            "rayQuery_StateVector.f32",
-            Attr::ReadOnly,
-            f32_ty,
-            opcode,
-            &[rq_handle, comp1],
-        );
-        [b_u, b_v]
+        emit_barycentrics(&mut self.s, target_blk, rq_handle, phase)
     }
 
     fn encode_hit_kind(&mut self, target_blk: usize, front_face: V) -> V {
@@ -569,9 +1232,15 @@ impl<'a> Lower<'a> {
         meta: &sites::Site,
     ) -> Result<(), Why> {
         let body = meta.body.as_ref().ok_or("candidate op on opaque site")?;
-        let (rq_handle, _, _) = self.lookup_open_query(syn.site)?;
+        let (rq_handle, _, _, last_proceed, _) = self.lookup_open_query(syn.site)?;
         let guard = self.guard(blk_id, inst_pos)?;
-        let guard_frame = self.begin_guarded(guard);
+        let cand_guard = match (guard, last_proceed) {
+            (Some(g), Some(p)) => Some(self.s.m.bin(self.cur, Bin::And, g, p)),
+            (Some(g), None) => Some(g),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        let guard_frame = self.begin_guarded(cand_guard);
         let body_blk = self.cur;
 
         let zero = self.s.m.i32(0);
@@ -591,7 +1260,7 @@ impl<'a> Lower<'a> {
             dxil_rq::CANDIDATE_FRONT_FACE,
             &[rq_handle],
         );
-        let cand_list = body.candidates;
+        let cand_list = &body.candidates;
         let want_bary = cand_list
             .iter()
             .any(|&(_, m)| matches!(m, sites::Meaning::BaryI | sites::Meaning::BaryJ));
@@ -600,7 +1269,7 @@ impl<'a> Lower<'a> {
 
         let mut dst_regs = Vec::new();
         let mut guarded_pairs = Vec::new();
-        for &(vreg, meaning) in cand_list {
+        for &(reg, meaning) in cand_list {
             let val = match meaning {
                 sites::Meaning::T => self.as_int(cand_t),
                 sites::Meaning::HitKind => self.encode_hit_kind(body_blk, cand_front),
@@ -614,11 +1283,14 @@ impl<'a> Lower<'a> {
                     })
                 }
                 sites::Meaning::Zero => zero,
-                sites::Meaning::CommittedTOrEntry => {
+                sites::Meaning::Const(k) => self.s.m.i32(k),
+                sites::Meaning::CommittedTOrEntry
+                | sites::Meaning::Count
+                | sites::Meaning::CapFlag => {
                     return Err("committed-only meaning in candidate op");
                 }
             };
-            dst_regs.push(Reg::V(vreg));
+            dst_regs.push(reg);
             guarded_pairs.push((val, zero));
         }
 
@@ -644,7 +1316,7 @@ impl<'a> Lower<'a> {
         meta: &sites::Site,
     ) -> Result<(), Why> {
         let body = meta.body.as_ref().ok_or("commit op on opaque site")?;
-        let (rq_handle, _, _) = self.lookup_open_query(syn.site)?;
+        let (rq_handle, _, _, last_proceed, _) = self.lookup_open_query(syn.site)?;
         let guard = self.guard(blk_id, inst_pos)?;
 
         let decision_ssa = inst
@@ -662,6 +1334,9 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             do_commit = self.s.m.bin(cur_blk, Bin::And, g, do_commit);
         }
+        if let Some(p) = last_proceed {
+            do_commit = self.s.m.bin(cur_blk, Bin::And, p, do_commit);
+        }
 
         let commit_blk = self.s.m.new_block();
         let merge_blk = self.s.m.new_block();
@@ -676,7 +1351,17 @@ impl<'a> Lower<'a> {
             dxil_rq::COMMIT_NON_OPAQUE_TRIANGLE,
             &[rq_handle],
         );
-        if diag_counting_enabled() {
+        if body.abort_on_commit {
+            self.s.op(
+                commit_blk,
+                "rayQuery_Abort",
+                Attr::NoUnwind,
+                self.s.t.void,
+                dxil_rq::ABORT,
+                &[rq_handle],
+            );
+        }
+        if diag_counting_enabled(self.x.p.ray_sites.as_deref()) {
             self.bump_diag_counter(commit_blk, syn.site, DiagSlot::CommitIssued);
         }
         self.s.m.terminate(commit_blk, Term::Br(merge_blk));
@@ -692,11 +1377,25 @@ impl<'a> Lower<'a> {
         syn: Synthetic,
         meta: &sites::Site,
     ) -> Result<(), Why> {
-        let (rq_handle, active_lane, ray_dwords) = self.lookup_open_query(syn.site)?;
-        let i1_ty = self.s.t.i1;
+        let (rq_handle, active_lane, ray_dwords, _, _) = self.lookup_open_query(syn.site)?;
         let i32_ty = self.s.t.i32;
-        let f32_ty = self.s.t.f32;
         let guard = self.guard(blk_id, inst_pos)?;
+        let pass_count_val = if meta.pass_cap.is_some() {
+            self.i32_of(
+                inst.read(syn.pass_count())
+                    .ok_or("pass_count unread in Committed")?,
+            )?
+        } else {
+            self.s.m.i32(0)
+        };
+        let cap_flag_val = if meta.pass_cap.is_some() {
+            self.i32_of(
+                inst.read(syn.cap_flag())
+                    .ok_or("cap_flag unread in Committed")?,
+            )?
+        } else {
+            self.s.m.i32(0)
+        };
 
         let entry_blk = self.cur;
         let effective_run = guard.map_or(active_lane, |g| {
@@ -706,64 +1405,59 @@ impl<'a> Lower<'a> {
         let guard_frame = self.begin_guarded(Some(effective_run));
         let query_blk = self.cur;
 
-        let status = self.s.op(
-            query_blk,
-            "rayQuery_StateScalar.i32",
-            Attr::ReadOnly,
-            i32_ty,
-            dxil_rq::COMMITTED_STATUS,
-            &[rq_handle],
-        );
-        let one = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
-        let hit_cond = self.s.m.cmp(query_blk, pred::EQ, status, one);
-        let comm_t = self.s.op(
-            query_blk,
-            "rayQuery_StateScalar.f32",
-            Attr::ReadOnly,
-            f32_ty,
-            dxil_rq::COMMITTED_RAY_T,
-            &[rq_handle],
-        );
-        let comm_front = self.s.op(
-            query_blk,
-            "rayQuery_StateScalar.i1",
-            Attr::ReadOnly,
-            i1_ty,
-            dxil_rq::COMMITTED_FRONT_FACE,
-            &[rq_handle],
-        );
-        let want_bary = meta
-            .outputs
-            .iter()
-            .any(|&(_, m)| matches!(m, sites::Meaning::BaryI | sites::Meaning::BaryJ));
-        let bary = want_bary
-            .then(|| self.fetch_barycentrics(query_blk, rq_handle, QueryPhase::CommittedStep));
-        let raw_fields =
-            self.fetch_geometry_fields(query_blk, rq_handle, QueryPhase::CommittedStep);
-        let unshifted_geom = self.s.op(
-            query_blk,
-            "rayQuery_StateScalar.i32",
-            Attr::ReadOnly,
-            i32_ty,
-            dxil_rq::COMMITTED_GEOMETRY_INDEX,
-            &[rq_handle],
-        );
+        let want_bary = syn.chained()
+            || meta
+                .outputs
+                .iter()
+                .any(|&(_, m)| matches!(m, sites::Meaning::BaryI | sites::Meaning::BaryJ));
+        let committed = emit_committed_query_guarded(&mut self.s, query_blk, rq_handle, want_bary);
+        self.cur = committed.join_hit_blk;
+        let pos_words = if meta.pos_bank.is_some() {
+            let view_idx = self.site_view_slot(syn.site)?;
+            let pos = crate::emit::positions_gadget::emit_triangle_positions(
+                &mut self.s,
+                self.cur,
+                rq_handle,
+                view_idx,
+            )?;
+            self.cur = pos.join;
+            let valid_i32 = self.s.m.cast(self.cur, Cast::ZExt, pos.valid, i32_ty);
+            let mut words = Vec::with_capacity(sites::POS_REGS as usize);
+            words.push(valid_i32);
+            for v in pos.vertices {
+                words.extend(v);
+            }
+            for row in pos.object_to_world {
+                words.extend(row);
+            }
+            Some(words)
+        } else {
+            None
+        };
 
+        let one = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
         let const_false = self.s.m.bool(false);
         let zero = self.s.m.i32(0);
         let zero_f = self.s.m.f32(0);
         let mut pack = vec![
-            (hit_cond, const_false),
-            (comm_t, zero_f),
-            (comm_front, const_false),
-            (unshifted_geom, zero),
+            (committed.hit_cond, const_false),
+            (committed.comm_t, zero_f),
+            (committed.comm_front, const_false),
+            (committed.unshifted_geom, zero),
         ];
-        if let Some([bu, bv]) = bary {
+        if let Some([bu, bv]) = committed.bary {
             pack.push((bu, zero_f));
             pack.push((bv, zero_f));
         }
-        for fval in raw_fields {
+        let n_fields = committed.raw_fields.len();
+        for fval in committed.raw_fields {
             pack.push((fval, zero));
+        }
+        let n_pos = pos_words.as_ref().map_or(0, Vec::len);
+        if let Some(words) = pos_words {
+            for w in words {
+                pack.push((w, zero));
+            }
         }
 
         let merged = self.end_guarded(guard_frame, &pack);
@@ -777,20 +1471,41 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|&v| self.as_int(v))
             .collect();
-        let masked_fields: Vec<V> = merged[4 + bary_count..]
+        let field_end = 4 + bary_count + n_fields;
+        let masked_fields: Vec<V> = merged[4 + bary_count..field_end]
             .iter()
             .map(|&v| self.s.m.select(join_blk, hit, v, zero))
             .collect();
         let hit_kind = self.encode_hit_kind(join_blk, front);
+        if let Some(p_base) = meta.pos_bank {
+            let pos_slice = &merged[field_end..field_end + n_pos];
+            self.write_pos_bank(inst, join_blk, p_base, hit, pos_slice)?;
+        }
+        if syn.chained() {
+            let result = b2_chain::Hit {
+                fields: masked_fields
+                    .try_into()
+                    .map_err(|_| "missing chain fields")?,
+                t: t_bits,
+                kind: hit_kind,
+                bary: bary_bits
+                    .try_into()
+                    .map_err(|_| "missing chain barycentrics")?,
+                count: pass_count_val,
+            };
+            return self.write_chain_result(inst, syn, meta, guard, hit, cap_flag_val, result);
+        }
 
         let mut dst_regs = Vec::new();
         let mut dst_vals = Vec::new();
-        for &(vreg, meaning) in meta.outputs {
+        for &(vreg, meaning) in &meta.outputs {
             let val = match meaning {
                 sites::Meaning::Hit | sites::Meaning::Instance => {
                     self.s.m.select(join_blk, hit, one, zero)
                 }
                 sites::Meaning::Zero => zero,
+                sites::Meaning::Count => pass_count_val,
+                sites::Meaning::CapFlag => cap_flag_val,
                 sites::Meaning::CommittedTOrEntry => {
                     let prev = self.read_entry_vgpr(inst, vreg)?;
                     self.s.m.select(join_blk, hit, t_bits, prev)
@@ -804,7 +1519,9 @@ impl<'a> Lower<'a> {
                     let picked = bary_bits[usize::from(meaning == sites::Meaning::BaryJ)];
                     self.s.m.select(join_blk, hit, picked, prev)
                 }
-                sites::Meaning::T => return Err("candidate-only T meaning in committed op"),
+                sites::Meaning::T | sites::Meaning::Const(_) => {
+                    return Err("candidate-only meaning in committed op");
+                }
             };
             dst_regs.push(Reg::V(vreg));
             dst_vals.push(val);
@@ -812,7 +1529,7 @@ impl<'a> Lower<'a> {
         dst_regs.extend(syn.committed_fields());
         dst_vals.extend(masked_fields.iter().copied());
 
-        if diag_counting_enabled() {
+        if diag_counting_enabled(self.x.p.ray_sites.as_deref()) {
             let count_blk = self.s.m.new_block();
             let post_blk = self.s.m.new_block();
             self.s
@@ -938,5 +1655,312 @@ impl<'a> Lower<'a> {
 
         self.s.m.terminate(write_blk, Term::Br(exit_blk));
         self.cur = exit_blk;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::opt;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn committed_triangle_hit_getters_stay_strictly_inside_hit_branch_and_validate() {
+        let mut sh = Shader::new(false);
+        sh.threads = Some([64, 1, 1]);
+        let entry_blk = sh.entry;
+        let i1_ty = sh.t.i1;
+        let i32_ty = sh.t.i32;
+        let void_ty = sh.t.void;
+
+        let tlas = sh.rtas_handle(SLOT_RTAS);
+        let flags = sh.m.i32(dxil_rq::FLAG_SKIP_PROCEDURAL);
+        let mask = sh.m.i32(0xFF);
+        let zero_f = sh.m.f32(0);
+        let one_f = sh.m.f32(1.0f32.to_bits());
+        let tmax_f = sh.m.f32(100.0f32.to_bits());
+
+        let rq_handle = sh.op(
+            entry_blk,
+            "allocateRayQuery",
+            Attr::NoUnwind,
+            i32_ty,
+            dxil_rq::ALLOCATE_RAY_QUERY,
+            &[flags],
+        );
+        sh.op(
+            entry_blk,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void_ty,
+            dxil_rq::TRACE_RAY_INLINE,
+            &[
+                rq_handle, tlas, flags, mask, zero_f, zero_f, zero_f, zero_f, zero_f, zero_f,
+                one_f, tmax_f,
+            ],
+        );
+        let proceed_blk = sh.m.new_block();
+        let query_blk = sh.m.new_block();
+        sh.m.terminate(entry_blk, Term::Br(proceed_blk));
+        let has_more = sh.op(
+            proceed_blk,
+            "rayQuery_Proceed.i1",
+            Attr::NoUnwind,
+            i1_ty,
+            dxil_rq::PROCEED,
+            &[rq_handle],
+        );
+        sh.m.terminate(proceed_blk, Term::CondBr(has_more, proceed_blk, query_blk));
+
+        let committed = emit_committed_query_guarded(&mut sh, query_blk, rq_handle, true);
+        let join = committed.join_hit_blk;
+
+        // Combine every committed result into a live UAV store so DCE keeps all getters.
+        let mut acc = sh.m.cast(join, Cast::ZExt, committed.hit_cond, i32_ty);
+        let t_bits = sh.m.cast(join, Cast::Bitcast, committed.comm_t, i32_ty);
+        acc = sh.m.bin(join, Bin::Xor, acc, t_bits);
+        let front_i32 = sh.m.cast(join, Cast::ZExt, committed.comm_front, i32_ty);
+        acc = sh.m.bin(join, Bin::Xor, acc, front_i32);
+        acc = sh.m.bin(join, Bin::Xor, acc, committed.unshifted_geom);
+        let [bu, bv] = committed.bary.expect("barycentrics requested");
+        let bu_bits = sh.m.cast(join, Cast::Bitcast, bu, i32_ty);
+        let bv_bits = sh.m.cast(join, Cast::Bitcast, bv, i32_ty);
+        acc = sh.m.bin(join, Bin::Xor, acc, bu_bits);
+        acc = sh.m.bin(join, Bin::Xor, acc, bv_bits);
+        for fval in committed.raw_fields {
+            acc = sh.m.bin(join, Bin::Xor, acc, fval);
+        }
+
+        let uav = sh.root_uav_handle(0);
+        let zero = sh.m.i32(0);
+        let undef = sh.m.undef(i32_ty);
+        let write_mask = sh.m.i8(0x1);
+        let align4 = sh.m.i32(4);
+        sh.op(
+            join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void_ty,
+            dxil_rq::RAW_BUFFER_STORE,
+            &[
+                uav, zero, undef, acc, undef, undef, undef, write_mask, align4,
+            ],
+        );
+        sh.m.terminate(join, Term::Ret);
+
+        let verify_guarded = |m: &crate::emit::bitcode::Module, phase: &str| {
+            let committed_hit_only: [i64; 7] = [
+                i64::from(dxil_rq::COMMITTED_FRONT_FACE),
+                i64::from(dxil_rq::COMMITTED_BARYCENTRICS),
+                i64::from(dxil_rq::FIELD_OPS[0].1),
+                i64::from(dxil_rq::FIELD_OPS[1].1),
+                i64::from(dxil_rq::FIELD_OPS[2].1),
+                i64::from(dxil_rq::FIELD_OPS[3].1),
+                i64::from(dxil_rq::FIELD_OPS[4].1),
+            ];
+            let mut status_blk = None;
+            let mut status_val = None;
+            for b in 0..m.block_count() {
+                for (val, op) in m.block_dx_ops(b) {
+                    if op == i64::from(dxil_rq::COMMITTED_STATUS) {
+                        status_blk = Some(b);
+                        status_val = Some(val);
+                    }
+                }
+            }
+            let qblk = status_blk.expect("COMMITTED_STATUS block missing");
+            let sval = status_val.expect("COMMITTED_STATUS value missing");
+            let Term::CondBr(cond, hit_blk, miss_blk) =
+                m.block_term(qblk).expect("query_blk must end in CondBr")
+            else {
+                panic!("{phase}: query_blk must end in CondBr on COMMITTED_TRIANGLE_HIT");
+            };
+            assert_eq!(
+                m.cmp_eq_const_lhs(cond, i64::from(dxil_rq::COMMITTED_TRIANGLE_HIT)),
+                Some(sval),
+                "{phase}: CondBr must test COMMITTED_STATUS == COMMITTED_TRIANGLE_HIT"
+            );
+            assert_ne!(
+                hit_blk, miss_blk,
+                "{phase}: hit_blk and join_hit_blk must differ"
+            );
+            assert!(
+                matches!(m.block_term(hit_blk), Some(Term::Br(dst)) if dst == miss_blk),
+                "{phase}: hit_blk must branch to join_hit_blk"
+            );
+
+            let mut seen_in_hit = Vec::new();
+            for b in 0..m.block_count() {
+                for (_, op) in m.block_dx_ops(b) {
+                    if committed_hit_only.contains(&op) {
+                        assert_eq!(
+                            b, hit_blk,
+                            "{phase}: committed triangle-hit opcode {op} emitted in block {b}, expected hit_blk {hit_blk}"
+                        );
+                        seen_in_hit.push(op);
+                    }
+                }
+            }
+            for req in committed_hit_only {
+                assert!(
+                    seen_in_hit.contains(&req),
+                    "{phase}: committed triangle-hit opcode {req} missing from hit_blk ({seen_in_hit:?})"
+                );
+            }
+        };
+
+        // Check IR strictly before AND after full DXIL bitcode optimization.
+        verify_guarded(&sh.m, "pre-opt");
+        sh.m.optimise(opt::ALL);
+        verify_guarded(&sh.m, "post-opt");
+
+        let (mut dxil, _) = sh.finish_with_root_srvs();
+        let val_path = crate::emit::validator::Validator::default_path()
+            .expect("dxil.dll default_path must resolve for RayQuery validation");
+        let mut v = crate::emit::validator::Validator::load(Some(&val_path))
+            .expect("dxil.dll must load for RayQuery validation");
+        v.validate(&mut dxil)
+            .unwrap_or_else(|e| panic!("dxil.dll rejected guarded RayQuery shader: {e:?}"));
+    }
+
+    #[test]
+    fn stage_b1_dynamic_flags_mask_pass_cap_abort_and_opaque_guard_validate_fail_closed() {
+        let mut sh = Shader::new(false);
+        sh.threads = Some([64, 1, 1]);
+        let entry_blk = sh.entry;
+        let i1_ty = sh.t.i1;
+        let i32_ty = sh.t.i32;
+        let void_ty = sh.t.void;
+
+        // Per-lane dynamic flags & dynamic instance mask driven by SV_GroupIndex.
+        let k0 = sh.m.i32(0);
+        let k1 = sh.m.i32(1);
+        let k16 = sh.m.i32(16);
+        let k_ff = sh.m.i32(0xFF);
+        let k_neg1 = sh.m.i32(u32::MAX);
+        let f_odd = sh.m.i32(dxil_rq::FLAG_SKIP_PROCEDURAL | 0x20);
+        let f_even = sh.m.i32(dxil_rq::FLAG_SKIP_PROCEDURAL | 0xA0);
+
+        let tid_x = sh.op(
+            entry_blk,
+            "threadIdInGroup.i32",
+            Attr::ReadNone,
+            i32_ty,
+            95,
+            &[k0],
+        );
+        let bit0 = sh.m.bin(entry_blk, Bin::And, tid_x, k1);
+        let is_odd = sh.m.cmp(entry_blk, pred::NE, bit0, k0);
+        let dyn_flags = sh.m.select(entry_blk, is_odd, f_odd, f_even);
+        let dyn_mask = sh.m.bin(entry_blk, Bin::And, tid_x, k_ff);
+
+        let tlas = sh.rtas_handle(SLOT_RTAS);
+        let static_alloc_flags = sh.m.i32(dxil_rq::FLAG_SKIP_PROCEDURAL);
+        let zero_f = sh.m.f32(0);
+        let one_f = sh.m.f32(1.0f32.to_bits());
+        let tmax_f = sh.m.f32(100.0f32.to_bits());
+
+        let rq_handle = sh.op(
+            entry_blk,
+            "allocateRayQuery",
+            Attr::NoUnwind,
+            i32_ty,
+            dxil_rq::ALLOCATE_RAY_QUERY,
+            &[static_alloc_flags],
+        );
+        sh.op(
+            entry_blk,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void_ty,
+            dxil_rq::TRACE_RAY_INLINE,
+            &[
+                rq_handle, tlas, dyn_flags, dyn_mask, zero_f, zero_f, zero_f, zero_f, zero_f,
+                zero_f, one_f, tmax_f,
+            ],
+        );
+
+        // Pass-cap loop emitting `dx.op.rayQuery_Abort` (opcode 181), `Count`, and `CapFlag`.
+        let proceed_blk = sh.m.new_block();
+        let body_blk = sh.m.new_block();
+        let abort_blk = sh.m.new_block();
+        let query_blk = sh.m.new_block();
+        sh.m.terminate(entry_blk, Term::Br(proceed_blk));
+
+        let count_phi = sh.m.phi(proceed_blk, i32_ty);
+        let has_more = sh.op(
+            proceed_blk,
+            "rayQuery_Proceed.i1",
+            Attr::NoUnwind,
+            i1_ty,
+            dxil_rq::PROCEED,
+            &[rq_handle],
+        );
+        sh.m.terminate(proceed_blk, Term::CondBr(has_more, body_blk, query_blk));
+
+        let next_count = sh.m.bin(body_blk, Bin::Add, count_phi, k1);
+        let hit_cap = sh.m.cmp(body_blk, pred::IUGE, next_count, k16);
+        sh.m.terminate(body_blk, Term::CondBr(hit_cap, abort_blk, proceed_blk));
+
+        sh.op(
+            abort_blk,
+            "rayQuery_Abort",
+            Attr::NoUnwind,
+            void_ty,
+            dxil_rq::ABORT,
+            &[rq_handle],
+        );
+        sh.m.terminate(abort_blk, Term::Br(query_blk));
+
+        sh.m.set_phi(count_phi, vec![(k0, entry_blk), (next_count, body_blk)]);
+
+        let final_count = sh.m.phi(query_blk, i32_ty);
+        sh.m.set_phi(
+            final_count,
+            vec![(count_phi, proceed_blk), (next_count, abort_blk)],
+        );
+        let cap_flag = sh.m.phi(query_blk, i32_ty);
+        sh.m.set_phi(cap_flag, vec![(k0, proceed_blk), (k_neg1, abort_blk)]);
+
+        let committed = emit_committed_query_guarded(&mut sh, query_blk, rq_handle, false);
+        let join = committed.join_hit_blk;
+        let mut acc = sh.m.bin(join, Bin::Xor, final_count, cap_flag);
+        acc = sh.m.bin(join, Bin::Xor, acc, committed.unshifted_geom);
+        for fval in committed.raw_fields {
+            acc = sh.m.bin(join, Bin::Xor, acc, fval);
+        }
+
+        let uav = sh.root_uav_handle(0);
+        let zero = sh.m.i32(0);
+        let undef = sh.m.undef(i32_ty);
+        let write_mask = sh.m.i8(0x1);
+        let align4 = sh.m.i32(4);
+        sh.op(
+            join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void_ty,
+            dxil_rq::RAW_BUFFER_STORE,
+            &[
+                uav, zero, undef, acc, undef, undef, undef, write_mask, align4,
+            ],
+        );
+        sh.m.terminate(join, Term::Ret);
+
+        let has_abort = (0..sh.m.block_count()).any(|b| {
+            sh.m.block_dx_ops(b)
+                .iter()
+                .any(|&(_, op)| op == i64::from(dxil_rq::ABORT))
+        });
+        assert!(has_abort, "dx.op.rayQuery_Abort (181) must be emitted");
+
+        let (mut dxil, _) = sh.finish_with_root_srvs();
+        let val_path = crate::emit::validator::Validator::default_path()
+            .expect("dxil.dll default_path must resolve for Stage B-1 validation");
+        let mut v = crate::emit::validator::Validator::load(Some(&val_path))
+            .expect("dxil.dll must load for Stage B-1 validation");
+        v.validate(&mut dxil).unwrap_or_else(|e| {
+            panic!("dxil.dll rejected dynamic flags/mask + rayQuery_Abort shader: {e:?}")
+        });
     }
 }

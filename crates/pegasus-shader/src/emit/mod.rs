@@ -83,7 +83,9 @@
 
 #[path = "alike.rs"]
 mod alike;
+pub(crate) mod b2_chain;
 mod bitcode;
+pub(crate) mod bvh_auto;
 #[path = "by_hash.rs"]
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, full_rt_stretches, rules_for, set_full_rt};
@@ -99,6 +101,7 @@ mod lower;
 mod made;
 mod own_bits;
 mod pegasus_lower;
+pub(crate) mod positions_gadget;
 pub mod promote;
 mod rect;
 mod sampler;
@@ -311,6 +314,9 @@ pub struct HostShader {
     /// statically enumerated `RootType::Table` / `RootType::Descriptor` (e.g.
     /// `RootType::ResourceHeap` dynamic heap index).
     pub writes_resource_heap: bool,
+    /// Exact emitted `[lds_dwords x i32]` global size in bytes (`0` when no LDS global emitted).
+    #[cfg(test)]
+    pub lds_allocated_bytes: u32,
 }
 
 /// Wildcard entry index inside [`HostShader::slot_views`] denoting all entries
@@ -321,13 +327,10 @@ impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
-        let n = self
-            .user_data
+        self.user_data
             .iter()
-            .map(|u| u.index + 1)
-            .max()
-            .unwrap_or(0);
-        n.next_multiple_of(4)
+            .fold(0, |width, word| width.max(word.index + 1))
+            .next_multiple_of(4)
     }
 }
 
@@ -382,11 +385,7 @@ pub fn translate_quad_masked(bytes: &[u8]) -> Result<HostShader, ShaderError> {
 /// matching the upstream stage's `OSG1` layout and discards masked-out quad pixels.
 pub fn quad_mask_ps(upstream_dxbc: &[u8]) -> Result<HostShader, ShaderError> {
     let parsed = Container::parse(upstream_dxbc)?;
-    let upstream_outs = match parsed.part(FourCC::OSG1) {
-        Some(chunk) => signature(chunk.data)?,
-        None => Vec::new(),
-    };
-    let mut pos_elem = upstream_outs
+    let mut pos_elem = part_signature(&parsed, FourCC::OSG1)?
         .into_iter()
         .find(|elem| elem.kind == 3)
         .ok_or(ShaderError::Malformed(
@@ -436,6 +435,8 @@ pub fn quad_mask_ps(upstream_dxbc: &[u8]) -> Result<HostShader, ShaderError> {
         lds_meetings: [0, 0],
         promoted: Vec::new(),
         writes_resource_heap: false,
+        #[cfg(test)]
+        lds_allocated_bytes: 0,
     })
 }
 
@@ -444,19 +445,17 @@ pub(super) fn extract_stage_program(dxbc: &Container) -> Result<NativeProgram, S
     let dxil = dxbc
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let programs = crate::native_programs(dxil.data)?;
-    programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
-        })
+    // Keep container order when several supported stages are present.
+    for program in crate::native_programs(dxil.data)? {
+        match program.stage {
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs => continue,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs => return Ok(program),
+        }
+    }
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: "a container without a vertex, pixel, compute or mesh program",
+    })
 }
 
 /// Reports whether translating `bytes` produces diagnostics-specific DXIL
@@ -475,7 +474,7 @@ thread_local! {
 
 /// Translates built IR, falling back to eager-kill mode if whole-quad kill
 /// structuring fails for a pixel shader.
-fn translate_ir(
+pub(crate) fn translate_ir(
     dxbc: &Container,
     native: &NativeProgram,
     prog: &ir::Program,
@@ -1043,6 +1042,81 @@ fn mesh_corner_bits() -> u32 {
     if strip { 0x01FF } else { 0x03FF }
 }
 
+/// A missing signature is empty. Propagate parse failures for a present part.
+fn part_signature(c: &Container, part: FourCC) -> Result<Vec<container::SigElement>, ShaderError> {
+    c.part(part)
+        .map_or_else(|| Ok(Vec::new()), |chunk| signature(chunk.data))
+}
+
+/// Modes shared by vertex outputs and rectangle geometry inputs.
+fn varying_mode(e: &container::SigElement) -> u8 {
+    match (e.kind, e.comp) {
+        (3, _) => 4,
+        (0 | 6 | 7, 9) => 2,
+        (0, _) => 1,
+        _ => 0,
+    }
+}
+
+fn interpolate(
+    elements: &mut [container::SigElement],
+    psv: Option<&[u8]>,
+    pixel: bool,
+    conservative_depth: bool,
+) {
+    let modes = psv.and_then(|bytes| read_psv_interp_modes(bytes, pixel));
+    for e in elements {
+        let declared = modes
+            .as_ref()
+            .and_then(|table| table.get(&PsvSigKey::from_sig_element(e)))
+            .copied()
+            .filter(|&mode| mode != 0);
+        let mode = declared.unwrap_or_else(|| match e.kind {
+            13 => 1, // Front face must be constant, including on AMD.
+            28 => 2, // Barycentrics can be refined by a read in lower.
+            _ => varying_mode(e),
+        });
+        // Conservative depth requires centroid or sample position.
+        e.interp = if conservative_depth && e.kind == 3 && mode != 7 {
+            5
+        } else {
+            mode
+        };
+    }
+}
+
+/// PSV runtime info v2 records the original X size. Without it the lane
+/// count already includes padding, so use that value directly.
+fn mesh_stride(io: &StageIo, psv: Option<&[u8]>) -> u32 {
+    use crate::dxbc::u32_at;
+    let StageIo::Ms(mesh) = io else { return 0 };
+    let x = psv.and_then(|bytes| {
+        if u32_at(bytes, 0).ok()? < 48 {
+            return None;
+        }
+        u32_at(bytes, 40).ok()
+    });
+    match x {
+        Some(threads) => threads.max(mesh.max_vertices).max(mesh.max_primitives),
+        None => mesh.threads,
+    }
+}
+
+/// Lowering assigns one comparison bit per slot, low bit first. Identical
+/// words can occupy distinct slots for regular and comparison sampling.
+fn static_samplers(words: &[[u32; 4]], mut comparisons: u64) -> Vec<StaticSampler> {
+    let mut descriptors = Vec::with_capacity(words.len());
+    for &raw in words {
+        let mut sampler = StaticSampler::from_words(raw);
+        if comparisons & 1 != 0 {
+            sampler.filter |= 0x80;
+        }
+        descriptors.push(sampler);
+        comparisons >>= 1;
+    }
+    descriptors
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1051,72 +1125,23 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
-        match c.part(fourcc) {
-            Some(part) => signature(part.data),
-            None => Ok(Vec::new()),
-        }
-    };
-    let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
-    // Prefer PSV0-declared interpolation modes when present; fall back to DXC defaults.
-    let psv_part = c.part(FourCC::PSV0);
-    let psv_table = psv_part.and_then(|chunk| read_psv_interp_modes(chunk.data, pixel));
-    let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
-        let psv_override = psv_table.as_ref().and_then(|tbl| {
-            let lookup = PsvSigKey::from_sig_element(e);
-            tbl.get(&lookup).copied().filter(|&m| m != 0)
-        });
-        let default_mode = match (e.kind, e.comp) {
-            (3, _) => 4,
-            // Constant, as DXC declares it (the AMD compiler crashed on a
-            // front face without a mode).
-            (13, _) => 1,
-            // Until a read says which mode (`lower`).
-            (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
-        e.interp = psv_override.unwrap_or(default_mode);
+) -> EmitOutcome {
+    let mut inputs = part_signature(c, FourCC::ISG1)?;
+    let mut outputs = part_signature(c, FourCC::OSG1)?;
+    let psv = c.part(FourCC::PSV0).map(|part| part.data);
+    if native.stage == HwStage::Ps {
+        let conservative = outputs.iter().any(|e| matches!(e.kind, 18 | 19));
+        interpolate(&mut inputs, psv, true, conservative);
+    } else {
+        interpolate(&mut outputs, psv, false, false);
     }
-    // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
-    // wants the position centroid (or per sample), as DXC declares it then.
-    if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
-        for e in inputs.iter_mut().filter(|e| e.kind == 3) {
-            if e.interp != 5 && e.interp != 7 {
-                e.interp = 5;
-            }
-        }
-    }
-    // Per-primitive outputs are constant. The console never exports a
-    // primitive id or cull flag a mesh shader writes (it culls with the
-    // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
-    prims.retain(|e| !matches!(e.kind, 10 | 30));
-    for e in &mut prims {
+
+    // Primitive ID and culling are implicit in the console primitive export.
+    let mut prims = part_signature(c, FourCC::PSG1)?;
+    prims.retain_mut(|e| {
         e.interp = 1;
-    }
-    // A mesh group's id arrives multiplied by max(threads, vertices,
-    // primitives) (the code divides by that); the thread count is in PSV0
-    // from runtime info version 2 on.
-    // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (the title's do).
-    let mesh_stride = match &native.io {
-        crate::native::StageIo::Ms(ms) => {
-            let psv = c.part(FourCC::PSV0).map(|p| p.data);
-            let threads = psv
-                .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
-                .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
-                t.max(ms.max_vertices).max(ms.max_primitives)
-            })
-        }
-        _ => 0,
-    };
+        !matches!(e.kind, 10 | 30)
+    });
     let lower_inputs = lower::Parts {
         native,
         p,
@@ -1126,7 +1151,7 @@ fn emit_program(
         inputs,
         outputs,
         prims,
-        mesh_stride,
+        mesh_stride: mesh_stride(&native.io, psv),
     };
     let lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_unwritten_lds(by_hash::unwritten_lds(c), || lower::lower(&lower_inputs))
@@ -1136,18 +1161,7 @@ fn emit_program(
         stage: native.stage,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
-        static_samplers: lowered
-            .samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if lowered.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect(),
+        static_samplers: static_samplers(&lowered.samplers, lowered.cmp_samplers),
         samplers: lowered.samplers,
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
@@ -1160,6 +1174,8 @@ fn emit_program(
         slot_views: lowered.slot_views,
         promoted: lowered.promoted,
         writes_resource_heap: lowered.writes_resource_heap,
+        #[cfg(test)]
+        lds_allocated_bytes: lowered.lds_allocated_bytes,
     };
     Ok((shader, wave_size))
 }
@@ -1274,94 +1290,136 @@ fn read_psv_interp_modes(bytes: &[u8], want_inputs: bool) -> Option<HashMap<PsvS
     Some(modes)
 }
 
-/// The rows of an `ISG1`/`OSG1` part.
+/// Signature rows are fixed width, but names are offsets into the entire
+/// part. Decode one row at a time so the first bad field wins even when
+/// a later row is missing.
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = base + 32 * i;
-        let name_at = u32_at(part, at + 4)? as usize;
+    let mut rows = part.get(base..).unwrap_or_default();
+    let mut elements = Vec::with_capacity(count.min(rows.len() / 32));
+    for _ in 0..count {
+        let name_at = u32_at(rows, 4)? as usize;
         let name = part
             .get(name_at..)
-            .and_then(|s| s.split(|&b| b == 0).next())
             .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
-        let mask = *part
-            .get(at + 24)
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let (row, rest) = rows
+            .split_at_checked(32)
             .ok_or(ShaderError::Malformed("truncated"))?;
-        if u32_at(part, at + 28)? != 0 {
-            return Err(ShaderError::Unsupported {
+        elements.push(decode_element(row, &name[..end])?);
+        rows = rest;
+    }
+    Ok(elements)
+}
+
+fn decode_element(row: &[u8], name: &[u8]) -> Result<container::SigElement, ShaderError> {
+    use crate::dxbc::u32_at;
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    if u32_at(row, 28)? != 0 {
+        return Err(unsupported("a minimum-precision signature element"));
+    }
+    if u32_at(row, 0)? != 0 {
+        return Err(unsupported("a signature element of another stream"));
+    }
+    let kind = match u32_at(row, 12)? {
+        0 => 0,
+        1 => 3,
+        2 => 6,
+        3 => 7,
+        4 => 4,
+        5 => 5,
+        6 => 1,
+        7 => 10,
+        8 => 2,
+        9 => 13,
+        10 => 12,
+        64 => 16,
+        65 => 17,
+        66 => 14,
+        67 => 19,
+        68 => 18,
+        69 => 20,
+        70 => 15,
+        23 => 28, // barycentrics
+        25 => 30, // cull primitive
+        _ => return Err(unsupported("a system value in the signature")),
+    };
+
+    // Packed halves use a 32-bit component at the stage boundary. Front
+    // face always travels as uint, even for an unspecified source type.
+    let raw = u32_at(row, 16)?;
+    let comp = if kind == 13 {
+        5
+    } else {
+        match raw {
+            1 | 4 => 5,
+            2 | 5 => 4,
+            3 | 6 => 9,
+            0 => return Err(unsupported("a signature element of unknown type")),
+            _ => return Err(unsupported("a 64-bit signature element")),
+        }
+    };
+    let register = u32_at(row, 20)?;
+    let mask = row[24];
+    Ok(container::SigElement {
+        name: String::from_utf8_lossy(name).into_owned(),
+        index: u32_at(row, 8)?,
+        kind,
+        comp,
+        interp: 0,
+        row: (register != u32::MAX).then_some(register),
+        col: mask.trailing_zeros().min(3) as u8,
+        cols: mask.count_ones().max(1) as u8,
+        usage: 0,
+        half: (4..=6).contains(&raw),
+    })
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn first_row_errors_precede_missing_rows() {
+        let mut part = [0u8; 40];
+        part[..4].copy_from_slice(&2u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        part[8] = 1; // stream
+        part[12] = 41; // name beyond the part
+        part[36] = 1; // minimum precision
+        assert_eq!(
+            signature(&part),
+            Err(ShaderError::Malformed("signature name out of bounds"))
+        );
+        part[12] = 40; // empty name
+        assert_eq!(
+            signature(&part),
+            Err(ShaderError::Unsupported {
                 offset: 0,
                 what: "a minimum-precision signature element",
-            });
-        }
-        if u32_at(part, at)? != 0 {
-            return Err(ShaderError::Unsupported {
+            })
+        );
+        part[36] = 0;
+        assert_eq!(
+            signature(&part),
+            Err(ShaderError::Unsupported {
                 offset: 0,
                 what: "a signature element of another stream",
-            });
-        }
-        let kind = match u32_at(part, at + 12)? {
-            0 => 0,
-            1 => 3,
-            2 => 6,
-            3 => 7,
-            4 => 4,
-            5 => 5,
-            6 => 1,
-            7 => 10,
-            8 => 2,
-            9 => 13,
-            10 => 12,
-            64 => 16,
-            65 => 17,
-            66 => 14,
-            67 => 19,
-            68 => 18,
-            69 => 20,
-            70 => 15,
-            23 => 28, // barycentrics
-            25 => 30, // cull primitive
-            _ => {
-                return Err(ShaderError::Unsupported {
-                    offset: 0,
-                    what: "a system value in the signature",
-                });
-            }
-        };
-        // 16-bit elements are declared 32-bit; reading or writing one
-        // converts (16-bit values travel packed on the console).
-        let raw = u32_at(part, at + 16)?;
-        let comp = match (kind, raw) {
-            // DXIL declares the front face a uint (the validator insists).
-            (13, _) => 5,
-            (_, 1 | 4) => 5,
-            (_, 2 | 5) => 4,
-            (_, 3 | 6) => 9,
-            (_, c) => {
-                return Err(ShaderError::Unsupported {
-                    offset: 0,
-                    what: match c {
-                        0 => "a signature element of unknown type",
-                        _ => "a 64-bit signature element",
-                    },
-                });
-            }
-        };
-        let register = u32_at(part, at + 20)?;
-        out.push(container::SigElement {
-            name: String::from_utf8_lossy(name).into_owned(),
-            index: u32_at(part, at + 8)?,
-            kind,
-            comp,
-            interp: 0,
-            row: (register != u32::MAX).then_some(register),
-            col: mask.trailing_zeros().min(3) as u8,
-            cols: mask.count_ones().max(1) as u8,
-            usage: 0,
-            half: (4..=6).contains(&raw),
-        });
+            })
+        );
+        part[8] = 0;
+        part[24] = 3;
+        assert_eq!(signature(&part), Err(ShaderError::Malformed("truncated")));
     }
-    Ok(out)
+}
+
+#[test]
+fn comparison_filter_follows_sampler_slots_even_for_identical_words() {
+    let words = [1 << 29, 0, 0, 0];
+    let mut expected = [StaticSampler::from_words(words); 64];
+    expected[0].filter |= 0x80;
+    expected[63].filter |= 0x80;
+    assert_eq!(static_samplers(&[words; 64], 1 | (1 << 63)), expected);
 }

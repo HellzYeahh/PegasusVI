@@ -647,43 +647,43 @@ fn acquire_guards() -> MutexGuard<'static, GuardTable> {
 }
 
 fn acquire_journal_read() -> RwLockReadGuard<'static, DirtyJournal> {
-    let guard = match JOURNAL.try_read() {
-        Ok(g) => g,
-        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+    let lock_guard = match JOURNAL.try_read() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
         Err(TryLockError::WouldBlock) => {
-            let t0 = Instant::now();
+            let started = Instant::now();
             let _stall = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.read().unwrap_or_else(|p| p.into_inner());
-            let waited_us = t0.elapsed().as_micros() as u64;
+            let guard = JOURNAL.read().unwrap_or_else(|err| err.into_inner());
+            let waited_us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(waited_us, Ordering::Relaxed);
             if waited_us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
             }
-            g
+            guard
         }
     };
     crate::stall::took(1);
-    guard
+    lock_guard
 }
 
 fn acquire_journal_write() -> RwLockWriteGuard<'static, DirtyJournal> {
-    let guard = match JOURNAL.try_write() {
-        Ok(g) => g,
-        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+    let lock_guard = match JOURNAL.try_write() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
         Err(TryLockError::WouldBlock) => {
-            let t0 = Instant::now();
+            let started = Instant::now();
             let _stall = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.write().unwrap_or_else(|p| p.into_inner());
-            let waited_us = t0.elapsed().as_micros() as u64;
+            let guard = JOURNAL.write().unwrap_or_else(|err| err.into_inner());
+            let waited_us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(waited_us, Ordering::Relaxed);
             if waited_us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
             }
-            g
+            guard
         }
     };
     crate::stall::took(1);
-    guard
+    lock_guard
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1382,12 +1382,12 @@ fn unlock_range_locked(table: &mut GuardTable, start: usize, end: usize) -> bool
     let lo_blk = start / GUARD_BLOCK_BYTES;
     let hi_blk = end.div_ceil(GUARD_BLOCK_BYTES);
     if lo_blk + 1 == hi_blk && table.alias_to_owners.is_empty() {
-        if table.guarded.remove(&lo_blk) {
+        let removed = table.guarded.remove(&lo_blk);
+        if removed {
             table.clean.remove(&lo_blk);
             vprotect_blocks(lo_blk, lo_blk + 1, PAGE_READWRITE);
-            return true;
         }
-        return false;
+        return removed;
     }
     let mut to_open: Vec<usize> = Vec::new();
     let changed = collect_blocks_to_unlock(table, start, end, &mut to_open);
@@ -1409,13 +1409,13 @@ fn collect_blocks_to_unlock(
     if lo_blk + 1 == hi_blk
         && (table.alias_to_owners.is_empty() || !table.alias_to_owners.contains_key(&lo_blk))
     {
-        if table.guarded.remove(&lo_blk) {
+        let removed = table.guarded.remove(&lo_blk);
+        if removed {
             table.clean.remove(&lo_blk);
             out_blocks.push(lo_blk);
             let _ = detach_aliases_of(table, lo_blk);
-            return true;
         }
-        return false;
+        return removed;
     }
 
     let mut direct: Vec<usize> = Vec::new();
@@ -1860,14 +1860,13 @@ fn clear_guards_for_remap(base: usize, size: usize) {
             #[cfg(feature = "diagnostics")]
             vmcalls::aliases_released(_opened);
         }
-        if let Some(owners) = table.alias_to_owners.remove(&lo_blk) {
-            for owner in owners {
-                if let Some(set) = table.owner_to_aliases.get_mut(&owner) {
-                    set.remove(&lo_blk);
-                    if set.is_empty() {
-                        table.owner_to_aliases.remove(&owner);
-                    }
-                }
+        for owner in table.alias_to_owners.remove(&lo_blk).unwrap_or_default() {
+            let empty_after = table.owner_to_aliases.get_mut(&owner).is_some_and(|set| {
+                set.remove(&lo_blk);
+                set.is_empty()
+            });
+            if empty_after {
+                table.owner_to_aliases.remove(&owner);
             }
         }
         return;
@@ -2180,8 +2179,9 @@ pub(crate) mod calls {
     }
 }
 
+// Unit coverage for PageSpanSet, prefetch skipping, gap scans, and guard-table unlocks.
 #[cfg(test)]
-mod tests {
+mod watch_unit_tests {
     use super::*;
 
     /// Small xorshift generator so the randomized cases repeat exactly.
@@ -2477,6 +2477,7 @@ mod tests {
         }
     }
 
+    /// Verifies single-block fast-path unlocking alongside alias owner detachment.
     #[test]
     fn unlocking_takes_single_blocks_and_their_alias_owners() {
         let block = GUARD_BLOCK_BYTES;

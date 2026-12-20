@@ -1,612 +1,840 @@
-//! `xg_xs.dll`: the console's texture layout library. Titles ask it which
-//! swizzle mode a texture should use, how large it is, where each mip and
-//! slice lies, and to copy linear data into tiled memory and back. Served
-//! from `pegasus_formats::texture`.
+//! Xbox Graphics (`xg_xs.dll`) texture layout and CPU tile/detile computer.
 //!
-//! The title imports `XGCreateTextureComputer` and
-//! `XGSuggestSwizzleMode` and calls these computer methods: Release (0x08),
-//! the layout (0x10), copies into (0x40) and out of (0x48) a subresource,
-//! and the 64 KiB tiling (0x50). The other slots log and fail.
+//! Translates console `D3D12_RESOURCE_DESC` inputs (`0x100 | swizzle_mode` in
+//! `layout`) into [`pegasus_formats::texture::Texture`] geometry, serves
+//! `XG_RESOURCE_LAYOUT` descriptors, computes CPU texel byte offsets, copies
+//! between linear and swizzled subresources, and reports 64 KiB tiled-resource
+//! mip packings.
 #![allow(non_snake_case)]
-// Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::slice;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pegasus_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
+use pegasus_formats::texture::{
+    Dimension, Error, Layout, Mip, Plane, Swizzle, Texture, TextureDesc,
+};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
-use super::xgameruntime::{HRESULT, S_OK};
+use super::xgameruntime::{HRESULT, S_OK, put};
 use crate::{HleModule, hle_export};
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
-/// `D3D12_RESOURCE_DESC`, whose layout field carries `0x100 | swizzle
-/// mode` on the console (1 row major, 0 "pick one").
-#[repr(C)]
+const MAX_MIP_LEVELS: usize = 15;
+const TILE_BYTES_64K: u64 = 64 * 1024;
+
+const LAYOUT_UNKNOWN: u32 = 0;
+const LAYOUT_ROW_MAJOR: u32 = 1;
+const LAYOUT_SWIZZLE_FLAG: u32 = 0x100;
+const LAYOUT_SWIZZLE_MAX: u32 = 0x1ff;
+
+const RESOURCE_FLAG_RT: u32 = 1;
+const RESOURCE_FLAG_DS: u32 = 2;
+
+const DIM_TEXTURE_1D: u32 = 2;
+const DIM_TEXTURE_2D: u32 = 3;
+const DIM_TEXTURE_3D: u32 = 4;
+
+const PLANE_USAGE_DEFAULT: u32 = 1;
+const PLANE_USAGE_DEPTH: u32 = 7;
+const PLANE_USAGE_STENCIL: u32 = 8;
+
+/// Binary-compatible Xbox `D3D12_RESOURCE_DESC` (`0x38` bytes).
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 pub struct ResourceDesc {
-    pub dimension: u32,
-    pub alignment: u64,
-    pub width: u64,
-    pub height: u32,
-    pub depth_or_array: u16,
-    pub mips: u16,
-    pub format: u32,
-    pub samples: u32,
-    pub quality: u32,
-    pub layout: u32,
-    pub flags: u32,
+    pub resource_dim: u32,
+    pub align_bytes: u64,
+    pub width_texels: u64,
+    pub height_texels: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub dxgi_format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub tile_layout: u32,
+    pub resource_flags: u32,
 }
 const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
-const SWIZZLED: u32 = 0x100;
-const ROW_MAJOR: u32 = 1;
-const ALLOW_RENDER_TARGET: u32 = 1;
-const ALLOW_DEPTH_STENCIL: u32 = 2;
-const TEXTURE_1D: u32 = 2;
-const TEXTURE_3D: u32 = 4;
+impl ResourceDesc {
+    /// Selects the console's optimal swizzle mode: 1D stays linear, depth-stencil
+    /// wins over render-target, render-target selects 64 KiB `R_X`, and regular
+    /// sampled textures default to 4 KiB standard swizzle.
+    fn pick_swizzle(&self) -> Swizzle {
+        if self.resource_dim == DIM_TEXTURE_1D {
+            return Swizzle::LINEAR;
+        }
+        if (self.resource_flags & RESOURCE_FLAG_DS) != 0 {
+            Swizzle::SW_64KB_Z_X
+        } else if (self.resource_flags & RESOURCE_FLAG_RT) != 0 {
+            Swizzle::SW_64KB_R_X
+        } else {
+            Swizzle::SW_4KB_S
+        }
+    }
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
-fn suggested(desc: &ResourceDesc) -> Swizzle {
-    if desc.dimension == TEXTURE_1D {
-        Swizzle::LINEAR
-    } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
-        Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
-        Swizzle::SW_64KB_R_X
-    } else {
-        Swizzle::SW_4KB_S
+    fn decode_swizzle(&self) -> Result<Swizzle, Error> {
+        match self.tile_layout {
+            LAYOUT_UNKNOWN => Ok(self.pick_swizzle()),
+            LAYOUT_ROW_MAJOR => Ok(Swizzle::LINEAR),
+            code if (LAYOUT_SWIZZLE_FLAG..=LAYOUT_SWIZZLE_MAX).contains(&code) => {
+                Ok(Swizzle(code - LAYOUT_SWIZZLE_FLAG))
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    fn to_texture_desc(&self) -> Result<TextureDesc, Error> {
+        let dimension = match self.resource_dim {
+            DIM_TEXTURE_1D => Dimension::Tex1d,
+            DIM_TEXTURE_2D => Dimension::Tex2d,
+            DIM_TEXTURE_3D => Dimension::Tex3d,
+            _ => return Err(Error::Invalid),
+        };
+        let width = u32::try_from(self.width_texels).map_err(|_| Error::Invalid)?;
+        let swizzle = self.decode_swizzle()?;
+        Ok(TextureDesc {
+            dimension,
+            width,
+            height: self.height_texels,
+            depth_or_array: u32::from(self.depth_or_array_size),
+            mips: u32::from(self.mip_levels),
+            format: self.dxgi_format,
+            samples: self.sample_count.max(1),
+            swizzle,
+        })
     }
 }
 
-/// `(desc, flags, out layout)`; the title passes flags 0 and puts the
-/// result in the description's layout field.
-pub extern "system" fn XGSuggestSwizzleMode(
-    desc: *const ResourceDesc,
-    _flags: u32,
-    out: *mut u32,
-) -> HRESULT {
-    // SAFETY: the title passes a description and room for the layout
-    // (either may be null).
-    match unsafe { (desc.as_ref(), out.as_mut()) } {
-        (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+/// Binary-compatible `XG_MIPLEVEL_LAYOUT` (`0x70` bytes).
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+pub struct MipOut {
+    pub size_bytes: u64,
+    pub offset_bytes: u64,
+    pub slice_size_bytes: u64,
+    pub pitch_in_texels: u32,
+    pub pitch_in_bytes: u32,
+    pub align_bytes: u32,
+    pub padded_dims: [u32; 3],
+    pub element_dims: [u32; 2],
+    pub texel_dims: [u32; 2],
+    pub depth_or_array_size: u32,
+    pub sample_count: u32,
+    pub swizzle_mode: u32,
+    pub bank_rot: [u64; 2],
+    pub slice_depth_tiles: u32,
+    pub is_in_tail: u32,
+    pub tail_offset_xy: u32,
+}
+const _: () = assert!(size_of::<MipOut>() == 0x70);
+
+/// Binary-compatible `XG_PLANE_LAYOUT` (`0x6c8` bytes).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct PlaneOut {
+    pub plane_usage: u32,
+    pub size_bytes: u64,
+    pub slice_size_bytes: u64,
+    pub offset_bytes: u64,
+    pub align_bytes: u64,
+    pub bytes_per_element: u32,
+    pub num_standard_mips: u32,
+    pub num_tail_mips: u32,
+    pub mip_layouts: [MipOut; MAX_MIP_LEVELS],
+}
+const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
+
+/// Binary-compatible `XG_RESOURCE_LAYOUT` (`0x1b40` bytes).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct LayoutOut {
+    pub size_bytes: u64,
+    pub align_bytes: u64,
+    pub mip_count: u32,
+    pub plane_count: u32,
+    pub plane_layouts: [PlaneOut; 4],
+    pub resource_dim: u32,
+}
+const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
+
+/// Binary-compatible `D3D12_PACKED_MIP_INFO` (`12` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PackedMips {
+    pub num_standard_mips: u8,
+    pub num_packed_mips: u8,
+    pub num_tiles_for_packed: u32,
+    pub start_tile_index: u32,
+}
+const _: () = assert!(size_of::<PackedMips>() == 12);
+
+/// Binary-compatible `D3D12_SUBRESOURCE_TILING` (`12` bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct SubresourceTiling {
+    pub width_in_tiles: u32,
+    pub height_in_tiles: u16,
+    pub depth_in_tiles: u16,
+    pub start_tile_index: u32,
+}
+const _: () = assert!(size_of::<SubresourceTiling>() == 12);
+
+/// Maps a base swizzle mode to its 256-byte mip-tail swizzle identifier.
+fn mip_tail_swizzle_mode(mode: Swizzle) -> u32 {
+    match mode.0 {
+        2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
+        23 | 27 => 3,
+        24 => mode.0,
+        _ => Swizzle::SW_256B_S.0,
     }
+}
+
+fn build_mip_out(layout: &Layout, level: usize, mip: &Mip) -> MipOut {
+    let desc = &layout.desc;
+    let is_volume = matches!(desc.dimension, Dimension::Tex3d);
+    let depth_or_array = if is_volume { mip.depth } else { desc.depth };
+    let padded_depth = if is_volume {
+        mip.depth_pitch
+    } else {
+        desc.depth
+    };
+    let layer_multiplier = if is_volume { mip.depth_pitch } else { 1 };
+
+    let pitch_bytes = mip.pitch * desc.element_bytes;
+    let slice_area = u64::from(pitch_bytes) * u64::from(mip.rows);
+    let in_tail = mip.tail.is_some();
+
+    let (offset, slice_size, tail_position) = match mip.tail {
+        None => (mip.offset, slice_area * u64::from(desc.samples), 0),
+        Some(tail) if layout.thick => (
+            0,
+            layout.alignment / u64::from(layout.block[2]),
+            tail.x | (tail.y << 11),
+        ),
+        Some(tail) => (u64::from(tail.offset), slice_area, 0),
+    };
+
+    MipOut {
+        size_bytes: slice_size * u64::from(layer_multiplier),
+        offset_bytes: offset,
+        slice_size_bytes: slice_size,
+        pitch_in_texels: mip.pitch * desc.block,
+        pitch_in_bytes: pitch_bytes,
+        align_bytes: if in_tail {
+            256
+        } else {
+            layout.alignment as u32
+        },
+        padded_dims: [mip.pitch, mip.rows, padded_depth],
+        element_dims: [mip.width, mip.height],
+        texel_dims: [(desc.width >> level).max(1), (desc.height >> level).max(1)],
+        depth_or_array_size: depth_or_array,
+        sample_count: desc.samples,
+        swizzle_mode: if in_tail {
+            mip_tail_swizzle_mode(desc.swizzle)
+        } else {
+            desc.swizzle.0
+        },
+        bank_rot: [0; 2],
+        slice_depth_tiles: layout.block[2],
+        is_in_tail: u32::from(in_tail),
+        tail_offset_xy: tail_position,
+    }
+}
+
+fn fill_plane_out(dst: &mut PlaneOut, plane: &Plane, report_depth_usage: bool) {
+    let layout = &plane.layout;
+    dst.plane_usage = if plane.stencil {
+        PLANE_USAGE_STENCIL
+    } else if report_depth_usage {
+        PLANE_USAGE_DEPTH
+    } else {
+        PLANE_USAGE_DEFAULT
+    };
+    dst.offset_bytes = plane.offset;
+    dst.size_bytes = layout.size;
+    dst.slice_size_bytes = layout.slice_size;
+    dst.align_bytes = layout.alignment;
+    dst.bytes_per_element = layout.desc.element_bytes;
+    dst.num_standard_mips = layout.first_tail_mip;
+    dst.num_tail_mips = layout.desc.mips - layout.first_tail_mip;
+    for (level, mip) in layout.mips.iter().enumerate() {
+        dst.mip_layouts[level] = build_mip_out(layout, level, mip);
+    }
+}
+
+fn build_packed_mip_info(layout: &Layout) -> PackedMips {
+    let standard = layout.first_tail_mip;
+    let packed = layout.desc.mips - standard;
+    let tail_bytes = if packed == 0 {
+        0
+    } else if standard == 0 {
+        layout.slice_size
+    } else {
+        layout.mips[(standard - 1) as usize].offset
+    };
+    PackedMips {
+        num_standard_mips: standard as u8,
+        num_packed_mips: packed as u8,
+        num_tiles_for_packed: (tail_bytes / TILE_BYTES_64K) as u32,
+        start_tile_index: 0,
+    }
+}
+
+/// Computes `D3D12_SUBRESOURCE_TILING` entries starting at `first` up to `capacity`.
+///
+/// Mirrors console XG behavior: when a mip tail is present, at most 2 slices are
+/// emitted and all entries past slice 0 are zeroed.
+fn collect_subresource_tilings(
+    layout: &Layout,
+    first: u32,
+    capacity: u32,
+) -> Vec<SubresourceTiling> {
+    let std_levels = layout.first_tail_mip;
+    if std_levels == 0 || capacity == 0 {
+        return Vec::new();
+    }
+    let has_tail = std_levels < layout.desc.mips;
+    let exposed_slices = if has_tail {
+        layout.slices.min(2)
+    } else {
+        layout.slices
+    };
+    let total_entries = std_levels.saturating_mul(exposed_slices);
+    if first >= total_entries {
+        return Vec::new();
+    }
+    let emit_count = (total_entries - first).min(capacity) as usize;
+    let mut result = Vec::with_capacity(emit_count);
+
+    for idx in first..first + emit_count as u32 {
+        if has_tail && idx >= std_levels {
+            result.push(SubresourceTiling::default());
+            continue;
+        }
+        let level = (idx % std_levels) as usize;
+        let slice_index = u64::from(idx / std_levels);
+        let mip = &layout.mips[level];
+        let tile_offset = (slice_index * layout.slice_size + mip.offset) / TILE_BYTES_64K;
+        result.push(SubresourceTiling {
+            width_in_tiles: mip.pitch / layout.block[0],
+            height_in_tiles: (mip.rows / layout.block[1]) as u16,
+            depth_in_tiles: 1,
+            start_tile_index: tile_offset as u32,
+        });
+    }
+    result
 }
 
 #[repr(C)]
+struct ComputerVtable([*const (); 13]);
+
+// SAFETY: Static table containing function addresses only.
+unsafe impl Sync for ComputerVtable {}
+
+/// Reference-counted COM texture layout computer (`XGTextureAddressComputer`).
+#[repr(C)]
 pub struct Computer {
-    vtable: &'static Vtable,
-    refs: AtomicU32,
-    desc: ResourceDesc,
-    mips: u32,
-    texture: Texture,
+    vtable_ptr: &'static ComputerVtable,
+    ref_count: AtomicU32,
+    resource_desc: ResourceDesc,
+    resolved_mips: u32,
+    compiled_texture: Texture,
 }
 
 type This = *mut Computer;
 
-fn computer<'a>(this: This) -> &'a Computer {
-    // SAFETY: called from computer methods only.
+impl Computer {
+    fn create(desc: ResourceDesc) -> Result<Self, Error> {
+        let parsed = desc.to_texture_desc()?;
+        let texture = Texture::new(&parsed)?;
+        let level_count = texture.planes[0].layout.mips.len();
+        if level_count > MAX_MIP_LEVELS {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            vtable_ptr: &COMPUTER_VTABLE,
+            ref_count: AtomicU32::new(1),
+            resource_desc: desc,
+            resolved_mips: level_count as u32,
+            compiled_texture: texture,
+        })
+    }
+
+    fn copy_subresource(
+        &self,
+        into_tiled: bool,
+        dst: *mut u8,
+        plane_index: u32,
+        subresource: u32,
+        src: *const u8,
+        row_pitch: u32,
+        depth_pitch: u32,
+    ) -> HRESULT {
+        if dst.is_null() || src.is_null() {
+            return E_INVALIDARG;
+        }
+        let Some(plane) = self.compiled_texture.planes.get(plane_index as usize) else {
+            return E_INVALIDARG;
+        };
+        let layout = &plane.layout;
+        let level = subresource % self.resolved_mips;
+        let slice_idx = subresource / self.resolved_mips;
+        let mip = &layout.mips[level as usize];
+
+        let row_bytes = row_pitch as usize;
+        let slice_bytes = depth_pitch as usize;
+        let active_row_bytes = mip.width as usize * layout.desc.element_bytes as usize;
+
+        let outcome = if slice_idx >= layout.slices
+            || (self.resource_desc.resource_dim == DIM_TEXTURE_3D && slice_idx != 0)
+        {
+            Err(Error::Invalid)
+        } else if !layout.addressable() {
+            Err(Error::Unsupported)
+        } else if row_bytes < active_row_bytes {
+            Err(Error::TooSmall)
+        } else {
+            let plane_base = plane.offset as usize;
+            let tiled_span = layout.bytes_from(level) as usize;
+            let linear_span = (mip.depth - 1) as usize * slice_bytes
+                + (mip.height - 1) as usize * row_bytes
+                + active_row_bytes;
+
+            // SAFETY: Title supplies disjoint valid buffers covering `tiled_span`
+            // from `plane_base` and `linear_span` for the requested subresource.
+            unsafe {
+                if into_tiled {
+                    let tiled_dst = slice::from_raw_parts_mut(dst.add(plane_base), tiled_span);
+                    let linear_src = slice::from_raw_parts(src, linear_span);
+                    layout.tile(
+                        tiled_dst,
+                        level,
+                        slice_idx,
+                        linear_src,
+                        row_bytes,
+                        slice_bytes,
+                    )
+                } else {
+                    let tiled_src = slice::from_raw_parts(src.add(plane_base), tiled_span);
+                    let linear_dst = slice::from_raw_parts_mut(dst, linear_span);
+                    layout.detile(
+                        tiled_src,
+                        level,
+                        slice_idx,
+                        linear_dst,
+                        row_bytes,
+                        slice_bytes,
+                    )
+                }
+            }
+        };
+
+        match outcome {
+            Ok(()) => S_OK,
+            Err(err) => {
+                let direction = if into_tiled { "tile" } else { "detile" };
+                tracing::warn!(
+                    ?err,
+                    direction,
+                    desc = ?self.resource_desc,
+                    subresource,
+                    "xg subresource copy failed"
+                );
+                if matches!(err, Error::Unsupported) {
+                    E_NOTIMPL
+                } else {
+                    E_INVALIDARG
+                }
+            }
+        }
+    }
+}
+
+fn deref_computer<'a>(this: This) -> &'a Computer {
+    // SAFETY: Vtable methods are invoked exclusively on live `Computer` allocations.
     unsafe { &*this }
+}
+
+pub extern "system" fn XGSuggestSwizzleMode(
+    desc: *const ResourceDesc,
+    _flags: u32,
+    out_layout: *mut u32,
+) -> HRESULT {
+    // SAFETY: Caller supplies readable `ResourceDesc` or null.
+    let Some(resource) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    put(out_layout, LAYOUT_SWIZZLE_FLAG | resource.pick_swizzle().0)
 }
 
 pub extern "system" fn XGCreateTextureComputer(
     desc: *const ResourceDesc,
-    out: *mut This,
+    out_computer: *mut This,
 ) -> HRESULT {
-    // SAFETY: the title passes a description and room for a pointer.
-    let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
+    if desc.is_null() || out_computer.is_null() {
         return E_INVALIDARG;
-    };
-    let Some(texture) = texture(&desc) else {
+    }
+    // SAFETY: Non-null `desc` checked above.
+    let resource = unsafe { desc.read() };
+    let Ok(computer) = Computer::create(resource) else {
         tracing::warn!(
-            ?desc,
+            desc = ?resource,
             "xg texture computer: unsupported resource descriptor"
         );
         return E_INVALIDARG;
     };
     tracing::trace!(
-        width = desc.width,
-        height = desc.height,
-        format = desc.format,
-        layout = format_args!("{:#x}", desc.layout),
-        size = texture.size,
+        width = resource.width_texels,
+        height = resource.height_texels,
+        format = resource.dxgi_format,
+        layout = format_args!("{:#x}", resource.tile_layout),
+        size = computer.compiled_texture.size,
         "xg texture computer created"
     );
-    let mips = texture.planes[0].layout.mips.len() as u32;
-    let computer = Box::new(Computer {
-        vtable: &VTABLE,
-        refs: AtomicU32::new(1),
-        desc,
-        mips,
-        texture,
-    });
-    // SAFETY: checked non-null.
-    unsafe { out.write(Box::into_raw(computer)) };
-    S_OK
+    put(out_computer, Box::into_raw(Box::new(computer)))
 }
 
-fn texture(desc: &ResourceDesc) -> Option<Texture> {
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 => suggested(desc),
-        ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
-    };
-    let texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
-    .ok()?;
-    // The layout struct has room for 15 mips.
-    (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
+extern "system" fn computer_add_ref(this: This) -> u32 {
+    deref_computer(this)
+        .ref_count
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
 }
 
-const MIPS: usize = 15;
-
-/// One mip in the layout the title reads (offsets 0x00, 0x08, 0x10 and
-/// 0x1c are read by the title; the rest follow the library's
-/// older public shape).
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct MipOut {
-    pub size: u64,
-    pub offset: u64,
-    pub slice_size: u64,
-    pub pitch_texels: u32,
-    pub pitch_bytes: u32,
-    pub alignment: u32,
-    /// Width, height in elements, depth or array size.
-    pub padded: [u32; 3],
-    pub elements: [u32; 2],
-    pub texels: [u32; 2],
-    pub depth_or_array: u32,
-    pub samples: u32,
-    pub swizzle: u32,
-    pub bank_rotation: [u64; 2],
-    pub slice_depth: u32,
-    pub in_tail: u32,
-    /// Where a tail mip starts in elements: x bits 0-10, y 11-21.
-    pub tail_position: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct PlaneOut {
-    /// 1 data, 7 depth, 8 stencil (metadata planes are not made).
-    pub usage: u32,
-    pub size: u64,
-    pub slice_size: u64,
-    pub offset: u64,
-    pub alignment: u64,
-    pub element_bytes: u32,
-    pub standard_mips: u32,
-    pub tail_mips: u32,
-    pub mips: [MipOut; MIPS],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct LayoutOut {
-    pub size: u64,
-    pub alignment: u64,
-    pub mips: u32,
-    pub planes: u32,
-    pub plane: [PlaneOut; 4],
-    pub dimension: u32,
-}
-const _: () = assert!(size_of::<MipOut>() == 0x70);
-const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
-const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
-
-/// The mode a tail mip is reported in: the 256-byte one of its kind (3 for
-/// the render kind, which GFX10 lacks), the depth mode itself.
-fn tail_swizzle(swizzle: Swizzle) -> u32 {
-    match swizzle.0 {
-        2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
-        23 | 27 => 3,
-        24 => swizzle.0,
-        _ => Swizzle::SW_256B_S.0,
-    }
-}
-
-fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
-    let m = &l.mips[i];
-    let bpe = u64::from(l.desc.element_bytes);
-    let block = l.desc.block;
-    let three_d = desc.dimension == TEXTURE_3D;
-    let array = u32::from(desc.depth_or_array).max(1);
-    let mut out = MipOut {
-        pitch_texels: m.pitch * block,
-        pitch_bytes: m.pitch * l.desc.element_bytes,
-        padded: [m.pitch, m.rows, if three_d { m.depth_pitch } else { array }],
-        elements: [m.width, m.height],
-        texels: [((desc.width >> i) as u32).max(1), (desc.height >> i).max(1)],
-        depth_or_array: if three_d { m.depth } else { array },
-        samples: l.desc.samples,
-        slice_depth: l.block[2],
-        ..MipOut::default()
-    };
-    let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
-    let depth = u64::from(if three_d { m.depth_pitch } else { 1 });
-    match m.tail {
-        None => {
-            out.offset = m.offset;
-            out.slice_size = slice * u64::from(l.desc.samples);
-            out.size = out.slice_size * depth;
-            out.alignment = l.alignment as u32;
-            out.swizzle = l.desc.swizzle.0;
-        }
-        Some(t) => {
-            out.in_tail = 1;
-            out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
-            if l.thick {
-                // A 3D tail mip is placed by position, not by offset.
-                out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
-            } else {
-                out.offset = u64::from(t.offset);
-                out.slice_size = slice;
-            }
-            out.size = out.slice_size * depth;
-        }
-    }
-    out
-}
-
-extern "system" fn add_ref(this: This) -> u32 {
-    computer(this).refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-extern "system" fn release(this: This) -> u32 {
-    let left = computer(this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left == 0 {
-        // SAFETY: made by `Box::into_raw` in `XGCreateTextureComputer`; the
-        // last reference is gone.
+extern "system" fn computer_release(this: This) -> u32 {
+    let remaining = deref_computer(this)
+        .ref_count
+        .fetch_sub(1, Ordering::AcqRel)
+        - 1;
+    if remaining == 0 {
+        // SAFETY: Reference count reached zero on allocation created by `Box::into_raw`.
         drop(unsafe { Box::from_raw(this) });
     }
-    left
+    remaining
 }
 
-extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
-    if out.is_null() {
+extern "system" fn computer_get_layout(this: This, out_layout: *mut LayoutOut) -> HRESULT {
+    if out_layout.is_null() {
         return E_INVALIDARG;
     }
-    let c = computer(this);
-    // SAFETY: the title passes room for the layout; every field is plain
-    // data, so zeroes are a valid start.
-    let out = unsafe {
-        out.write_bytes(0, 1);
-        &mut *out
+    let comp = deref_computer(this);
+    let tex = &comp.compiled_texture;
+    // SAFETY: Non-null caller-owned `LayoutOut`; all-zero bit pattern is valid.
+    let target = unsafe {
+        out_layout.write_bytes(0, 1);
+        &mut *out_layout
     };
-    out.size = c.texture.size;
-    out.alignment = c.texture.alignment;
-    out.mips = c.mips;
-    out.planes = c.texture.planes.len() as u32;
-    out.dimension = c.desc.dimension;
-    // The library calls a depth plane "depth" only beside stencil or
-    // without mips.
-    let depth =
-        c.desc.flags & ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
-    for (plane, p) in out.plane.iter_mut().zip(&c.texture.planes) {
-        let l = &p.layout;
-        plane.usage = match (p.stencil, depth) {
-            (true, _) => 8,
-            (false, true) => 7,
-            (false, false) => 1,
-        };
-        plane.size = l.size;
-        plane.slice_size = l.slice_size;
-        plane.offset = p.offset;
-        plane.alignment = l.alignment;
-        plane.element_bytes = l.desc.element_bytes;
-        plane.standard_mips = l.first_tail_mip;
-        plane.tail_mips = c.mips - l.first_tail_mip;
-        for (i, mip) in plane.mips.iter_mut().take(l.mips.len()).enumerate() {
-            *mip = mip_out(&c.desc, l, i);
-        }
+    target.resource_dim = comp.resource_desc.resource_dim;
+    target.mip_count = comp.resolved_mips;
+    target.size_bytes = tex.size;
+    target.align_bytes = tex.alignment;
+    target.plane_count = tex.planes.len() as u32;
+
+    let report_depth = (comp.resource_desc.resource_flags & RESOURCE_FLAG_DS) != 0
+        && (target.plane_count > 1 || comp.resolved_mips == 1);
+    for (slot, plane) in target.plane_layouts.iter_mut().zip(&tex.planes) {
+        fill_plane_out(slot, plane, report_depth);
     }
     S_OK
 }
 
-/// The plane, its mip and array slice for a subresource index, and the
-/// tiled bytes and the linear bytes the copy touches.
-struct CopyArgs<'a> {
-    layout: &'a Layout,
-    mip: u32,
-    slice: u32,
-    tiled: usize,
-    linear: usize,
-}
-
-fn copy_args(
-    c: &Computer,
-    plane: u32,
-    subresource: u32,
-    row: u32,
-    depth: u32,
-) -> Option<CopyArgs<'_>> {
-    let p = c.texture.planes.get(plane as usize)?;
-    let l = &p.layout;
-    let (mip, slice) = (subresource % c.mips, subresource / c.mips);
-    let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
-    let depths = l.subresource_depth(mip) as usize;
-    let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
-    Some(CopyArgs {
-        layout: l,
-        mip,
-        slice,
-        tiled: (p.offset + l.size) as usize,
-        linear,
-    })
-}
-
-fn result(r: Result<(), Error>) -> HRESULT {
-    match r {
-        Ok(()) => S_OK,
-        Err(Error::Unsupported) => E_NOTIMPL,
-        Err(_) => E_INVALIDARG,
-    }
-}
-
-/// `(tiled base, plane, subresource, linear, row pitch, depth pitch)`.
-extern "system" fn copy_into(
+extern "system" fn computer_element_offset(
     this: This,
-    tiled: *mut u8,
-    plane: u32,
-    subresource: u32,
-    linear: *const u8,
-    row: u32,
-    depth: u32,
-) -> HRESULT {
-    let c = computer(this);
-    let Some(a) = copy_args(c, plane, subresource, row, depth) else {
-        return E_INVALIDARG;
-    };
-    if tiled.is_null() || linear.is_null() {
-        return E_INVALIDARG;
-    }
-    let offset = c.texture.planes[plane as usize].offset as usize;
-    // SAFETY: the title's memory holds the whole texture and its rows.
-    let (tiled, linear) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(tiled.add(offset), a.tiled - offset),
-            std::slice::from_raw_parts(linear, a.linear),
-        )
-    };
-    let r = a
-        .layout
-        .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
-    if r.is_err() {
-        tracing::warn!(err = ?r, desc = ?c.desc, subresource, "xg texture tile copy failed");
-    }
-    result(r)
-}
-
-/// `(linear, plane, subresource, sample, tiled base, row pitch, depth
-/// pitch)`.
-#[allow(clippy::too_many_arguments)]
-extern "system" fn copy_from(
-    this: This,
-    linear: *mut u8,
-    plane: u32,
-    subresource: u32,
-    _sample: u32,
-    tiled: *const u8,
-    row: u32,
-    depth: u32,
-) -> HRESULT {
-    let c = computer(this);
-    let Some(a) = copy_args(c, plane, subresource, row, depth) else {
-        return E_INVALIDARG;
-    };
-    if tiled.is_null() || linear.is_null() {
-        return E_INVALIDARG;
-    }
-    let offset = c.texture.planes[plane as usize].offset as usize;
-    // SAFETY: the title's memory holds the whole texture and its rows.
-    let (tiled, linear) = unsafe {
-        (
-            std::slice::from_raw_parts(tiled.add(offset), a.tiled - offset),
-            std::slice::from_raw_parts_mut(linear, a.linear),
-        )
-    };
-    let r = a
-        .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
-    if r.is_err() {
-        tracing::warn!(err = ?r, desc = ?c.desc, subresource, "xg texture detile copy failed");
-    }
-    result(r)
-}
-
-#[repr(C)]
-pub struct PackedMips {
-    pub standard: u8,
-    pub packed: u8,
-    pub tiles: u32,
-    pub start: u32,
-}
-
-#[repr(C)]
-pub struct SubresourceTiling {
-    pub width: u32,
-    pub height: u16,
-    pub depth: u16,
-    pub start: u32,
-}
-
-const TILE: u64 = 64 << 10;
-
-/// `(total tiles, packed mips, tile shape in texels, in: room / out:
-/// count, first, subresource tilings)`, in 64 KiB tiles of plane 0, for 2D
-/// 64 KiB modes only (others fail, as on the console). The mip tail is the
-/// packed part, tile 0 of each slice; tilings list the standard mips of
-/// every slice in turn. With a tail the console's library lists two slices
-/// at most and zeroes all but the first; so do we (the title reads slice 0
-/// only).
-extern "system" fn tiling(
-    this: This,
-    tiles: *mut u32,
-    packed: *mut PackedMips,
-    shape: *mut [u32; 3],
-    count: *mut u32,
-    first: u32,
-    out: *mut SubresourceTiling,
-) -> HRESULT {
-    let c = computer(this);
-    let l = &c.texture.planes[0].layout;
-    if l.alignment != TILE {
-        return E_FAIL;
-    }
-    if l.thick {
-        return E_NOTIMPL;
-    }
-    let standard = l.first_tail_mip;
-    let tail = standard < c.mips;
-    let tail_tiles = match standard {
-        0 => l.slice_size / TILE,
-        s if s < c.mips => l.mips[s as usize - 1].offset / TILE,
-        _ => 0,
-    };
-    let block = l.desc.block;
-    // SAFETY: each output is null or room for its value; `out` has room
-    // for `*count` entries.
-    unsafe {
-        if let Some(t) = tiles.as_mut() {
-            *t = (l.size / TILE) as u32;
-        }
-        if let Some(p) = packed.as_mut() {
-            *p = PackedMips {
-                standard: standard as u8,
-                packed: (c.mips - standard) as u8,
-                tiles: tail_tiles as u32,
-                start: 0,
-            };
-        }
-        if let Some(s) = shape.as_mut() {
-            *s = [l.block[0] * block, l.block[1] * block, l.block[2]];
-        }
-        if let Some(n) = count.as_mut() {
-            let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
-            for i in 0..wanted {
-                let (slice, mip) = ((first + i) / standard, (first + i) % standard);
-                let m = &l.mips[mip as usize];
-                let entry = if tail && slice > 0 {
-                    SubresourceTiling {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                        start: 0,
-                    }
-                } else {
-                    SubresourceTiling {
-                        width: m.pitch / l.block[0],
-                        height: (m.rows / l.block[1]) as u16,
-                        depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
-                    }
-                };
-                out.add(i as usize).write(entry);
-            }
-            *n = wanted;
-        }
-    }
-    S_OK
-}
-
-/// Slot 0x30 `(plane, mip, x, y, z or slice, sample, bit position)`: an
-/// element's byte offset from the texture's start. The title reads
-/// texels of a 128x4 `4KB_S` texture on the CPU through it (title+0x5151c90);
-/// an error returned as an offset made it read wild memory. 0 if outside.
-extern "system" fn element_offset(
-    this: This,
-    plane: u32,
-    mip: u32,
+    plane_index: u32,
+    mip_level: u32,
     x: u64,
     y: u32,
-    z: u32,
+    z_or_slice: u32,
     _sample: u32,
-    bit: *mut u32,
+    out_bit_pos: *mut u32,
 ) -> u64 {
-    if !bit.is_null() {
-        // SAFETY: the caller passes room for the bit position or null.
-        unsafe { bit.write(0) };
+    if !out_bit_pos.is_null() {
+        // SAFETY: Caller supplies optional writable `u32` bit-position slot.
+        unsafe { out_bit_pos.write(0) };
     }
-    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+    let Some(plane) = deref_computer(this)
+        .compiled_texture
+        .planes
+        .get(plane_index as usize)
+    else {
         return 0;
     };
-    let x = u32::try_from(x).unwrap_or(u32::MAX);
-    match p.layout.offset(mip, x, y, z) {
-        Ok(at) => p.offset + at,
+    let x_u32 = u32::try_from(x).unwrap_or(u32::MAX);
+    match plane.layout.offset(mip_level, x_u32, y, z_or_slice) {
+        Ok(rel) => plane.offset + rel,
         Err(err) => {
-            tracing::warn!(?err, mip, x, y, z, "xg element_offset out of bounds");
+            tracing::warn!(
+                ?err,
+                mip = mip_level,
+                x = x_u32,
+                y,
+                z = z_or_slice,
+                "xg element_offset out of bounds"
+            );
             0
         }
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
-/// view descriptor, tiled-resource query.
-extern "system" fn unused(this: This) -> HRESULT {
-    tracing::warn!(desc = ?computer(this).desc, "xg texture computer unimplemented vtable slot");
+extern "system" fn computer_copy_into(
+    this: This,
+    tiled_base: *mut u8,
+    plane_index: u32,
+    subresource: u32,
+    linear_src: *const u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+) -> HRESULT {
+    deref_computer(this).copy_subresource(
+        true,
+        tiled_base,
+        plane_index,
+        subresource,
+        linear_src,
+        row_pitch,
+        depth_pitch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "system" fn computer_copy_from(
+    this: This,
+    linear_dst: *mut u8,
+    plane_index: u32,
+    subresource: u32,
+    _sample: u32,
+    tiled_base: *const u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+) -> HRESULT {
+    deref_computer(this).copy_subresource(
+        false,
+        linear_dst,
+        plane_index,
+        subresource,
+        tiled_base,
+        row_pitch,
+        depth_pitch,
+    )
+}
+
+extern "system" fn computer_get_tiling(
+    this: This,
+    out_tiles: *mut u32,
+    out_packed: *mut PackedMips,
+    out_shape: *mut [u32; 3],
+    in_out_count: *mut u32,
+    first_subresource: u32,
+    out_tilings: *mut SubresourceTiling,
+) -> HRESULT {
+    let layout = &deref_computer(this).compiled_texture.planes[0].layout;
+    if layout.alignment != TILE_BYTES_64K {
+        return E_FAIL;
+    }
+    if layout.thick {
+        return E_NOTIMPL;
+    }
+    // SAFETY: Non-null output pointers have storage matching their ABI types.
+    unsafe {
+        if !out_tiles.is_null() {
+            out_tiles.write((layout.size / TILE_BYTES_64K) as u32);
+        }
+        if !out_packed.is_null() {
+            out_packed.write(build_packed_mip_info(layout));
+        }
+        if !out_shape.is_null() {
+            let [bx, by, bz] = layout.block;
+            let texel_block = layout.desc.block;
+            out_shape.write([bx * texel_block, by * texel_block, bz]);
+        }
+        if !in_out_count.is_null() {
+            let room = in_out_count.read();
+            let entries = collect_subresource_tilings(layout, first_subresource, room);
+            for (idx, entry) in entries.iter().enumerate() {
+                out_tilings.add(idx).write(*entry);
+            }
+            in_out_count.write(entries.len() as u32);
+        }
+    }
+    S_OK
+}
+
+extern "system" fn computer_unimplemented(this: This) -> HRESULT {
+    tracing::warn!(
+        desc = ?deref_computer(this).resource_desc,
+        "xg texture computer unimplemented vtable slot"
+    );
     E_NOTIMPL
 }
 
-#[repr(C)]
-struct Vtable([*const (); 13]);
-// SAFETY: function addresses only.
-unsafe impl Sync for Vtable {}
+const fn build_computer_vtable() -> ComputerVtable {
+    let mut slots = [computer_unimplemented as *const (); 13];
+    slots[0x00 / 8] = computer_add_ref as *const ();
+    slots[0x08 / 8] = computer_release as *const ();
+    slots[0x10 / 8] = computer_get_layout as *const ();
+    slots[0x30 / 8] = computer_element_offset as *const ();
+    slots[0x40 / 8] = computer_copy_into as *const ();
+    slots[0x48 / 8] = computer_copy_from as *const ();
+    slots[0x50 / 8] = computer_get_tiling as *const ();
+    ComputerVtable(slots)
+}
 
-static VTABLE: Vtable = Vtable([
-    add_ref as *const (),        // 0x00
-    release as *const (),        // 0x08
-    layout as *const (),         // 0x10
-    unused as *const (),         // 0x18 size
-    unused as *const (),         // 0x20 alignment
-    unused as *const (),         // 0x28 mip offset
-    element_offset as *const (), // 0x30
-    unused as *const (),         // 0x38 element coordinate
-    copy_into as *const (),      // 0x40
-    copy_from as *const (),      // 0x48
-    tiling as *const (),         // 0x50
-    unused as *const (),         // 0x58 view descriptor
-    unused as *const (),         // 0x60 tiled resource?
-]);
+static COMPUTER_VTABLE: ComputerVtable = build_computer_vtable();
 
 pub(crate) fn module() -> HleModule {
+    let xg_exports = [
+        hle_export!(XGCreateTextureComputer),
+        hle_export!(XGSuggestSwizzleMode),
+    ];
     HleModule {
         name: "xg",
         dlls: &["xg_xs.dll"],
-        exports: vec![
-            hle_export!(XGCreateTextureComputer),
-            hle_export!(XGSuggestSwizzleMode),
-        ],
+        exports: xg_exports.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod xg_layout_tests {
+    use super::*;
+    use std::ptr;
+
+    const SAMPLE_ARRAY_2D: ResourceDesc = ResourceDesc {
+        resource_dim: DIM_TEXTURE_2D,
+        align_bytes: 0,
+        width_texels: 257,
+        height_texels: 129,
+        depth_or_array_size: 3,
+        mip_levels: 0,
+        dxgi_format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        tile_layout: LAYOUT_SWIZZLE_FLAG | Swizzle::SW_64KB_S.0,
+        resource_flags: 0,
+    };
+
+    #[test]
+    fn swizzle_suggestion_prioritizes_1d_linear_then_depth_then_rt() {
+        let cases = [
+            (
+                ResourceDesc {
+                    resource_dim: DIM_TEXTURE_1D,
+                    resource_flags: RESOURCE_FLAG_DS | RESOURCE_FLAG_RT,
+                    ..SAMPLE_ARRAY_2D
+                },
+                Swizzle::LINEAR,
+            ),
+            (
+                ResourceDesc {
+                    resource_flags: RESOURCE_FLAG_DS | RESOURCE_FLAG_RT,
+                    ..SAMPLE_ARRAY_2D
+                },
+                Swizzle::SW_64KB_Z_X,
+            ),
+            (
+                ResourceDesc {
+                    resource_flags: RESOURCE_FLAG_RT,
+                    ..SAMPLE_ARRAY_2D
+                },
+                Swizzle::SW_64KB_R_X,
+            ),
+            (SAMPLE_ARRAY_2D, Swizzle::SW_4KB_S),
+        ];
+        for (desc, expected) in cases {
+            let mut suggested = 0u32;
+            assert_eq!(XGSuggestSwizzleMode(&desc, 0, &mut suggested), S_OK);
+            assert_eq!(suggested, LAYOUT_SWIZZLE_FLAG | expected.0);
+        }
+    }
+
+    #[test]
+    fn packed_array_tiling_caps_slices_and_zeroes_slice_one() {
+        let comp = Computer::create(SAMPLE_ARRAY_2D).unwrap();
+        let layout = &comp.compiled_texture.planes[0].layout;
+        let packed = build_packed_mip_info(layout);
+        assert!(packed.num_packed_mips > 0 && packed.num_standard_mips > 0);
+
+        let last_std = u32::from(packed.num_standard_mips) - 1;
+        let window = collect_subresource_tilings(layout, last_std, 2);
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].start_tile_index, packed.num_tiles_for_packed);
+        assert_eq!(window[1], SubresourceTiling::default());
+
+        let all = collect_subresource_tilings(layout, 0, u32::MAX);
+        assert_eq!(all.len(), 2 * usize::from(packed.num_standard_mips));
+        assert!(collect_subresource_tilings(layout, u32::MAX, 4).is_empty());
+    }
+
+    #[test]
+    fn invalid_descriptors_never_publish_computer_handle() {
+        let mut handle = ptr::null_mut();
+        for bad in [
+            ResourceDesc {
+                mip_levels: 16,
+                ..SAMPLE_ARRAY_2D
+            },
+            ResourceDesc {
+                tile_layout: 0x209,
+                ..SAMPLE_ARRAY_2D
+            },
+            ResourceDesc {
+                width_texels: 1 << 32,
+                ..SAMPLE_ARRAY_2D
+            },
+        ] {
+            assert_eq!(XGCreateTextureComputer(&bad, &mut handle), E_INVALIDARG);
+            assert!(handle.is_null());
+        }
+    }
+
+    #[test]
+    fn stencil_plane_round_trip_honors_plane_offset_and_row_padding() {
+        let mut comp = Computer::create(ResourceDesc {
+            width_texels: 3,
+            height_texels: 2,
+            dxgi_format: 45,
+            tile_layout: LAYOUT_ROW_MAJOR,
+            mip_levels: 1,
+            ..SAMPLE_ARRAY_2D
+        })
+        .unwrap();
+        let mut tiled = vec![0u8; comp.compiled_texture.size as usize];
+        let src = [1u8, 2, 3, 0xff, 4, 5, 6];
+        let mut dst = [0u8; 7];
+        let tiled_ptr = tiled.as_mut_ptr();
+
+        assert_eq!(
+            computer_copy_into(&mut comp, tiled_ptr, 1, 2, src.as_ptr(), 4, 0),
+            S_OK
+        );
+        let offset = computer_element_offset(&mut comp, 1, 0, 0, 0, 2, 0, ptr::null_mut()) as usize;
+        assert!(tiled[..offset].iter().all(|&b| b == 0));
+        assert_eq!(tiled[offset], 1);
+
+        assert_eq!(
+            computer_copy_from(&mut comp, dst.as_mut_ptr(), 1, 2, 0, tiled_ptr, 4, 0),
+            S_OK
+        );
+        assert_eq!(dst, [1, 2, 3, 0, 4, 5, 6]);
+        assert_eq!(
+            computer_copy_into(&mut comp, tiled_ptr, 1, 3, src.as_ptr(), 4, 0),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn create_addref_and_release_manage_reference_count() {
+        let mut ptr_out = ptr::null_mut();
+        assert_eq!(
+            XGCreateTextureComputer(&SAMPLE_ARRAY_2D, &mut ptr_out),
+            S_OK
+        );
+        assert!(!ptr_out.is_null());
+        assert_eq!(computer_add_ref(ptr_out), 2);
+        assert_eq!(computer_release(ptr_out), 1);
+        assert_eq!(computer_release(ptr_out), 0);
     }
 }

@@ -1,0 +1,581 @@
+//! Prepare Game has no loader or title execution path. All output counts
+//! describe this invocation, never a persistent promise about future draws.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use pegasus_core::Config;
+use pegasus_gpu::pipeline::prepare::{BUILD_BLAKE3, Catalog, Failure, Plan, Progress, Sources};
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Absolute path to the installed game_scarlett_master.exe (read as data only).
+    exe: PathBuf,
+    #[arg(long, value_enum)]
+    console: Option<crate::Console>,
+    /// Portable recipe file. Defaults to prepare.recipes next to pegasus.exe.
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+    /// Limit worker threads (1-64). Defaults to the runtime preload policy.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    jobs: Option<u8>,
+    /// Only verify build, sources and queue. No device, cache writes or ready state.
+    #[arg(long)]
+    check: bool,
+    /// Device smoke test of up to two real recipes per pipeline kind. Never reports ready.
+    #[arg(long, conflicts_with = "check", requires = "catalog")]
+    smoke: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Complete,
+    Checked,
+    Partial(&'static str),
+    Cancelled,
+    Error(&'static str),
+}
+
+impl End {
+    fn status(self) -> (&'static str, &'static str, i32) {
+        match self {
+            Self::Complete => ("complete", "ok", 0),
+            Self::Checked => ("checked", "ok", 0),
+            Self::Partial(why) => ("partial", why, 3),
+            Self::Cancelled => ("cancelled", "cancelled", 4),
+            Self::Error(why) => ("error", why, 1),
+        }
+    }
+}
+
+impl From<Failure> for End {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Cancelled => Self::Cancelled,
+            Failure::NoDevice => Self::Error("device_unavailable"),
+            Failure::Worker => Self::Error("worker_failed"),
+            Failure::Write => Self::Error("write_failed"),
+            Failure::Build => Self::Partial("build_failed"),
+            Failure::Excluded => Self::Partial("runtime_excluded"),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, End>;
+
+enum Control {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+fn controls(input: impl BufRead, tx: mpsc::SyncSender<Control>) {
+    for line in input.lines().map_while(std::result::Result::ok) {
+        let command = match line.trim() {
+            "pause" => Control::Pause,
+            "resume" => Control::Resume,
+            "cancel" => Control::Cancel,
+            _ => continue,
+        };
+        if tx.send(command).is_err() || line.trim() == "cancel" {
+            break;
+        }
+    }
+}
+
+struct Session<W> {
+    output: W,
+    controls: mpsc::Receiver<Control>,
+    progress: Progress,
+    sent: Option<Instant>,
+    cancelled: bool,
+}
+
+impl<W: Write> Session<W> {
+    fn emit(&mut self, state: &str, reason: &str) -> io::Result<()> {
+        let Progress {
+            phase,
+            done,
+            total,
+            failed,
+        } = self.progress;
+        writeln!(
+            self.output,
+            "PEGASUS_PREPARE_V1 {state} {phase} {done} {total} {failed} {reason}"
+        )?;
+        self.output.flush()?;
+        self.sent = Some(Instant::now());
+        Ok(())
+    }
+
+    fn poll(&mut self, progress: Progress) -> bool {
+        let update = progress.phase != self.progress.phase
+            || (progress != self.progress && progress.done == progress.total)
+            || self
+                .sent
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+        self.progress = progress;
+        if self.cancelled {
+            return false;
+        }
+        if update && self.emit("running", "ok").is_err() {
+            self.cancelled = true;
+            return false;
+        }
+        while let Ok(command) = self.controls.try_recv() {
+            match command {
+                Control::Pause => {
+                    if self.emit("paused", "ok").is_err() {
+                        self.cancelled = true;
+                        break;
+                    }
+                    loop {
+                        match self.controls.recv() {
+                            Ok(Control::Pause) => (),
+                            Ok(Control::Resume) => {
+                                self.cancelled = self.emit("running", "ok").is_err();
+                                break;
+                            }
+                            Ok(Control::Cancel) | Err(_) => {
+                                self.cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Control::Cancel => self.cancelled = true,
+                Control::Resume => (),
+            }
+            if self.cancelled {
+                break;
+            }
+        }
+        !self.cancelled
+    }
+
+    fn advance(&mut self, phase: &'static str, done: usize, total: usize) -> Result<()> {
+        if self.poll(Progress {
+            phase,
+            done,
+            total,
+            failed: 0,
+        }) {
+            Ok(())
+        } else {
+            Err(End::Cancelled)
+        }
+    }
+
+    fn finish(&mut self, outcome: End) -> i32 {
+        let (state, reason, exit) = outcome.status();
+        if self.emit(state, reason).is_ok() {
+            exit
+        } else {
+            1
+        }
+    }
+}
+
+pub fn run(options: Options) -> i32 {
+    let (tx, rx) = mpsc::sync_channel(16);
+    let mut session = Session {
+        output: io::stdout(),
+        controls: rx,
+        progress: Progress {
+            phase: "validate",
+            ..Progress::default()
+        },
+        sent: None,
+        cancelled: false,
+    };
+    if std::thread::Builder::new()
+        .name("prepare-input".into())
+        .spawn(move || controls(io::stdin().lock(), tx))
+        .is_err()
+    {
+        return session.finish(End::Error("worker_failed"));
+    }
+    let outcome = match prepare(&options, &mut session) {
+        Ok(()) => End::Complete,
+        Err(end) => end,
+    };
+    session.finish(outcome)
+}
+
+fn install(exe: &Path, session: &mut Session<impl Write>) -> Result<PathBuf> {
+    let invalid = End::Error("invalid_install");
+    if !exe.is_absolute()
+        || !exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("game_scarlett_master.exe"))
+    {
+        return Err(invalid);
+    }
+    let mut file = fs::File::open(exe).map_err(|_| invalid)?;
+    let meta = file.metadata().map_err(|_| invalid)?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 256 << 20 {
+        return Err(invalid);
+    }
+    let mut hash = blake3::Hasher::new();
+    let mut block = vec![0; 1 << 20];
+    let mut size = 0;
+    loop {
+        session.advance("validate", size, meta.len() as usize)?;
+        let n = file.read(&mut block).map_err(|_| invalid)?;
+        if n == 0 {
+            break;
+        }
+        size += n;
+        if size > meta.len() as usize {
+            return Err(invalid);
+        }
+        hash.update(&block[..n]);
+    }
+    let digest = hash.finalize().to_hex();
+    if digest.as_str() != BUILD_BLAKE3 || pegasus_game::identify(&digest).is_none() {
+        return Err(End::Error("unsupported_build"));
+    }
+    Ok(exe.parent().ok_or(invalid)?.to_owned())
+}
+
+fn portable(path: Option<&Path>) -> Result<Option<Catalog>> {
+    let bad = End::Error("invalid_catalog");
+    let sibling;
+    let file = match path {
+        Some(file) if file.is_absolute() => file,
+        Some(_) => return Err(bad),
+        None => {
+            sibling = std::env::current_exe()
+                .map_err(|_| bad)?
+                .with_file_name("prepare.recipes");
+            if !sibling.try_exists().map_err(|_| bad)? {
+                return Ok(None);
+            }
+            &sibling
+        }
+    };
+    Catalog::read(file).map(Some).map_err(|_| bad)
+}
+
+fn local(dir: &Path) -> Result<Option<(Catalog, Sources)>> {
+    let partial = End::Partial("incomplete_catalog");
+    let list = dir
+        .join("created-pipelines.bin")
+        .try_exists()
+        .map_err(|_| partial)?;
+    let store = dir
+        .join("created-shaders.bin")
+        .try_exists()
+        .map_err(|_| partial)?;
+    match (list, store) {
+        (false, false) => Ok(None),
+        (true, true) => Catalog::from_created(dir).map(Some).map_err(|_| partial),
+        _ => Err(partial),
+    }
+}
+
+fn discover(
+    root: &Path,
+    recipes: Option<&Catalog>,
+    plan: &mut Plan,
+    session: &mut Session<impl Write>,
+) -> Result<()> {
+    let wanted: HashSet<_> = recipes
+        .into_iter()
+        .flat_map(|c| c.shaders().map(|(_, hash)| hash))
+        .collect();
+    let mut found = Sources::new();
+    let mut count = 0;
+    session.advance("scan", 0, wanted.len())?;
+    let report = pegasus_game::prepare_sources::visit(root, |bytes| {
+        if session.advance("scan", count, wanted.len()).is_err() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if recipes.is_some() {
+            let hash = *blake3::hash(bytes).as_bytes();
+            if wanted.contains(&hash) {
+                found.entry(hash).or_insert_with(|| bytes.to_vec());
+                count = found.len();
+            }
+        } else {
+            plan.include_unlisted(bytes);
+            count = plan.counts().0;
+        }
+        Ok(())
+    })
+    .map_err(|_| {
+        if session.cancelled {
+            End::Cancelled
+        } else {
+            End::Error("scan_failed")
+        }
+    })?;
+    session.advance("scan", count, wanted.len())?;
+    if let Some(catalog) = recipes {
+        let complete = plan.include(catalog, &found, || session.poll(session.progress))?;
+        if count != wanted.len() {
+            return Err(End::Partial("missing_shaders"));
+        }
+        if !complete || plan.counts().0 != wanted.len() {
+            return Err(End::Partial("incomplete_catalog"));
+        }
+    }
+    if report.rejected != 0 {
+        return Err(End::Partial("scan_rejected"));
+    }
+    Ok(())
+}
+
+// Use Run's title ID and profile precedence, reading settings without creating
+// data directories, mapping a PE, binding HLE modules or mounting the title.
+fn configure(root: &Path, config: &Config, options: &Options) -> Result<()> {
+    let xml = fs::read_to_string(root.join("MicrosoftGame.config")).unwrap_or_default();
+    let mut title = pegasus_hle::runtime::Title::from_manifest(&xml);
+    title.storage = config.data_dir.join(format!("{:08X}/storage", title.id));
+    let settings = title.settings_file();
+    let console = crate::run::select_console_profile(options.console, &settings);
+    pegasus_hle::modules::d3d12x::shader_replace::load_title_overrides(
+        pegasus_hle::settings::local_exposure_disabled(&settings),
+    )
+    .map_err(|_| End::Error("overrides_failed"))?;
+    pegasus_hle::console::set(console);
+
+    let cache = End::Error("cache_unavailable");
+    config.cache_subdir("pipelines").map_err(|_| cache)?;
+    let shaders = config.cache_subdir("shaders").map_err(|_| cache)?;
+    pegasus_hle::modules::d3d12x::use_shader_cache(shaders);
+    Ok(())
+}
+
+/// A shared Run handle can coexist with other Run handles. Prepare must
+/// obtain exclusive access. The marker's existence never implies ownership:
+/// Windows releases the handle even on a killed process. No delete sharing.
+fn cache_access(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(if exclusive { 0 } else { FILE_SHARE_READ_WRITE })
+        .open(dir.join(".pegasus-cache.lock"))
+}
+
+pub(crate) fn run_access(config: &Config) -> anyhow::Result<fs::File> {
+    use anyhow::Context;
+    cache_access(&config.cache_subdir("pipelines")?, false)
+        .context("Pipeline cache unavailable. Close Prepare Game before starting the title.")
+}
+
+fn prepare(options: &Options, session: &mut Session<impl Write>) -> Result<()> {
+    session.advance("validate", 0, 0)?;
+    if options.check && !pegasus_gpu::pipeline::prepare::disable_device_for_check() {
+        return Err(End::Error("unexpected_device"));
+    }
+    let root = install(&options.exe, session)?;
+    let config = Config::load().map_err(|_| End::Error("cache_unavailable"))?;
+    let catalog = portable(options.catalog.as_deref())?;
+    // Graphics state replay can query adapter format support. Configure
+    // caches and the requested console before replay. A check has no writes.
+    let _access = if options.check {
+        None
+    } else {
+        let dir = config
+            .cache_subdir("pipelines")
+            .map_err(|_| End::Error("cache_unavailable"))?;
+        let file = cache_access(&dir, true).map_err(|err| match err.raw_os_error() {
+            Some(32) => End::Error("busy"), // ERROR_SHARING_VIOLATION
+            _ => End::Error("cache_unavailable"),
+        })?;
+        configure(&root, &config, options)?;
+        pegasus_gpu::pipeline::prepare::open_device()?;
+        Some(file)
+    };
+    let mut plan = Plan::default();
+    let mut incomplete = None;
+    if let Some(ref recipes) = catalog {
+        match discover(&root, Some(recipes), &mut plan, session) {
+            Err(end @ End::Partial(_)) => incomplete = Some(end),
+            other => other?,
+        }
+    }
+    match local(&config.cache_dir.join("pipelines")) {
+        Ok(Some((local, sources))) => {
+            if !plan.include(&local, &sources, || session.poll(session.progress))? {
+                incomplete = Some(End::Partial("incomplete_catalog"));
+            }
+            if catalog.is_none() {
+                incomplete.get_or_insert(End::Partial("local_only"));
+            }
+        }
+        Ok(None) if catalog.is_none() => {
+            discover(&root, None, &mut plan, session)?;
+            incomplete = Some(End::Partial("no_catalog"));
+        }
+        Ok(None) => (),
+        Err(end) => incomplete = Some(end),
+    }
+    let (shaders, pipelines) = plan.counts();
+    if shaders == 0 {
+        return Err(incomplete.unwrap_or(End::Partial("no_shaders")));
+    }
+    if options.check {
+        session.advance("shaders", shaders, shaders)?;
+        session.advance("pipelines", pipelines, pipelines)?;
+        return Err(incomplete.unwrap_or(End::Checked));
+    }
+    if options.smoke {
+        if let Some(end) = incomplete {
+            return Err(end);
+        }
+        plan = plan.smoke_sample();
+        incomplete = Some(End::Partial("smoke_only"));
+    }
+    session.advance("shaders", 0, plan.counts().0)?;
+    plan.build(options.jobs.map(usize::from), &mut |progress| {
+        session.poll(progress)
+    })?;
+    if !session.poll(session.progress) {
+        return Err(End::Cancelled);
+    }
+    match incomplete {
+        Some(end) => Err(end),
+        None if pipelines == 0 => Err(End::Partial("no_catalog")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn protocol(lines: &[u8]) -> Session<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel(16);
+        controls(lines, tx);
+        Session {
+            output: Vec::new(),
+            controls: rx,
+            progress: Progress::default(),
+            sent: None,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn prepare_protocol_pauses_resumes_and_cancels_without_a_ready_event() {
+        let mut s = protocol(b"pause\r\nunknown\nresume\ncancel\nresume\n");
+        assert_eq!(s.advance("scan", 3, 7), Err(End::Cancelled));
+        assert_eq!(s.finish(End::Cancelled), 4);
+        assert_eq!(
+            String::from_utf8(s.output).unwrap(),
+            "PEGASUS_PREPARE_V1 running scan 3 7 0 ok\nPEGASUS_PREPARE_V1 paused scan 3 7 0 ok\nPEGASUS_PREPARE_V1 running scan 3 7 0 ok\nPEGASUS_PREPARE_V1 cancelled scan 3 7 0 cancelled\n"
+        );
+        assert_eq!(
+            protocol(b"pause\n").advance("validate", 0, 0),
+            Err(End::Cancelled)
+        );
+    }
+
+    #[test]
+    fn prepare_failure_and_check_never_report_complete() {
+        for (end, code, expected) in [
+            (End::from(Failure::Write), 1, "error"),
+            (End::from(Failure::Excluded), 3, "partial"),
+            (End::from(Failure::Build), 3, "partial"),
+            (End::Checked, 0, "checked"),
+            (End::Partial("smoke_only"), 3, "partial"),
+        ] {
+            let mut s = protocol(b"");
+            s.advance("flush", 2, 2).unwrap();
+            assert_eq!(s.finish(end), code);
+            let lines = String::from_utf8(s.output).unwrap();
+            let words: Vec<_> = lines.lines().last().unwrap().split_whitespace().collect();
+            assert_eq!(words.len(), 7);
+            assert_eq!(words[1], expected);
+            assert_ne!(words[1], "complete");
+        }
+    }
+
+    #[test]
+    fn prepare_requires_a_known_install_and_rejects_execution_flags() {
+        let mut s = protocol(b"");
+        assert_eq!(
+            install(Path::new("game_scarlett_master.exe"), &mut s),
+            Err(End::Error("invalid_install"))
+        );
+        for bad in ["--execute", "--jobs=0", "--jobs=65", "--smoke"] {
+            assert!(crate::Cli::try_parse_from(["pegasus", "prepare", "title.exe", bad]).is_err());
+        }
+        for profile in ["series-x", "series-s", "ps5-pro"] {
+            let cli = crate::Cli::try_parse_from([
+                "pegasus",
+                "prepare",
+                "title.exe",
+                "--console",
+                profile,
+                "--check",
+            ])
+            .unwrap();
+            assert!(matches!(
+                cli.command,
+                crate::Command::Prepare(Options {
+                    check: true,
+                    console: Some(_),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn prepare_lock_is_exclusive_per_cache_and_released_on_close() {
+        let root = std::env::temp_dir().join(format!("prepare-access-{}", std::process::id()));
+        let other = root.join("other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        let first = cache_access(&root, false).unwrap();
+        let second = cache_access(&root, false).unwrap();
+        assert_eq!(
+            cache_access(&root, true).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop((first, second));
+        let owner = cache_access(&root, true).unwrap();
+        assert!(cache_access(&root, true).is_err());
+        assert!(cache_access(&root, false).is_err());
+        drop(cache_access(&other, true).unwrap());
+        drop(owner);
+        drop(cache_access(&root, false).unwrap());
+        for folder in [other, root] {
+            fs::remove_file(folder.join(".pegasus-cache.lock")).unwrap();
+            fs::remove_dir(folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn prepare_never_repairs_or_truncates_a_partial_created_pair() {
+        let root = std::env::temp_dir().join(format!("prepare-pair-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("created-pipelines.bin");
+        assert!(local(&root).unwrap().is_none());
+        fs::write(&path, b"cut").unwrap();
+        assert!(matches!(
+            local(&root),
+            Err(End::Partial("incomplete_catalog"))
+        ));
+        assert!(matches!(
+            portable(Some(&path)),
+            Err(End::Error("invalid_catalog"))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"cut");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

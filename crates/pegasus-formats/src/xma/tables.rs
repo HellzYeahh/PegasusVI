@@ -1,13 +1,18 @@
-//! Huffman and level tables of the WMA Pro bitstream that XMA2 frames use,
-//! converted from FFmpeg's `libavcodec/wmaprodata.h` (LGPL-2.1-or-later,
-//! used here under GPL-3.0-or-later as that licence allows). Pairs are
-//! (symbol, code length) in canonical code order.
+//! Standard WMA Pro Huffman, run-level, and critical-band numeric lookup tables
+//! used by Xbox XMA2 audio frames.
+//!
+//! Table constants derive from FFmpeg `libavcodec/wmaprodata.h`
+//! (licensed under LGPL-2.1-or-later; used here under GPL-3.0-or-later as
+//! permitted by LGPL-2.1). Tuple entries store `(symbol, code_bit_length)`
+//! ordered by canonical prefix code.
 
+/// Critical frequency band cutoffs in Hz used to partition scale-factor bands.
 pub(super) const CRITICAL_FREQ: [u16; 28] = [
     100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000, 2320, 2700, 3150, 3700,
     4400, 5300, 6400, 7700, 9500, 12000, 15500, 20675, 28575, 41375, 63875,
 ];
 
+/// Canonical Huffman `(symbol, bit_length)` table for differential scale factors.
 pub(super) const SCALE: [(u16, u8); 121] = [
     (58, 5),
     (64, 6),
@@ -132,6 +137,7 @@ pub(super) const SCALE: [(u16, u8); 121] = [
     (60, 1),
 ];
 
+/// Canonical Huffman `(symbol, bit_length)` table for run-length coded scale factors.
 pub(super) const SCALE_RL: [(u16, u8); 120] = [
     (103, 7),
     (80, 11),
@@ -255,6 +261,7 @@ pub(super) const SCALE_RL: [(u16, u8); 120] = [
     (3, 2),
 ];
 
+/// Zero-run lengths indexed by decoded `SCALE_RL` symbol.
 pub(super) const SCALE_RL_RUN: [u8; 120] = [
     0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
     24, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
@@ -263,6 +270,7 @@ pub(super) const SCALE_RL_RUN: [u8; 120] = [
     4, 5, 6, 7, 8, 9, 10, 0, 1, 0, 1, 0, 1,
 ];
 
+/// Scale-factor delta magnitudes indexed by decoded `SCALE_RL` symbol.
 pub(super) const SCALE_RL_LEVEL: [u8; 120] = [
     0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3,
     3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
@@ -270,6 +278,7 @@ pub(super) const SCALE_RL_LEVEL: [u8; 120] = [
     5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 8, 8, 9, 9,
 ];
 
+/// Canonical Huffman bit lengths for primary spectral coefficient table 0.
 pub(super) const COEF0_LENS: [u8; 272] = [
     2, 9, 14, 14, 13, 12, 13, 14, 15, 15, 12, 10, 10, 10, 13, 14, 15, 15, 12, 11, 13, 14, 14, 13,
     15, 15, 14, 12, 12, 8, 10, 10, 15, 15, 14, 13, 14, 14, 13, 15, 20, 20, 19, 21, 21, 20, 19, 17,
@@ -285,6 +294,7 @@ pub(super) const COEF0_LENS: [u8; 272] = [
     4,
 ];
 
+/// Canonical Huffman symbol ordering paired with `COEF0_LENS`.
 pub(super) const COEF0_SYMS: [u16; 272] = [
     2, 25, 111, 94, 69, 58, 87, 93, 136, 135, 59, 37, 34, 36, 82, 182, 120, 138, 195, 45, 168, 216,
     178, 86, 140, 219, 186, 162, 239, 18, 156, 35, 127, 236, 109, 85, 180, 253, 88, 147, 268, 264,
@@ -302,6 +312,7 @@ pub(super) const COEF0_SYMS: [u16; 272] = [
     229, 17, 12, 4, 152, 6,
 ];
 
+/// Canonical Huffman `(symbol, bit_length)` pairs for secondary spectral coefficient table 1.
 pub(super) const COEF1: [(u16, u8); 244] = [
     (2, 2),
     (3, 3),
@@ -549,6 +560,7 @@ pub(super) const COEF1: [(u16, u8); 244] = [
     (1, 7),
 ];
 
+/// Zero-run lengths indexed by decoded `COEF0` symbol.
 pub(super) const COEF0_RUN: [u16; 272] = [
     0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
     25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
@@ -563,6 +575,7 @@ pub(super) const COEF0_RUN: [u16; 272] = [
     1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
 ];
 
+/// Spectral coefficient magnitudes indexed by decoded `COEF0` symbol.
 pub(super) const COEF0_LEVEL: [f32; 272] = [
     0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
@@ -581,6 +594,7 @@ pub(super) const COEF0_LEVEL: [f32; 272] = [
     23.0, 23.0, 24.0, 24.0, 25.0, 25.0, 26.0, 26.0, 27.0, 27.0, 28.0,
 ];
 
+/// Zero-run lengths indexed by decoded `COEF1` symbol.
 pub(super) const COEF1_RUN: [u16; 244] = [
     0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
     25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
@@ -593,6 +607,7 @@ pub(super) const COEF1_RUN: [u16; 244] = [
     1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0,
 ];
 
+/// Spectral coefficient magnitudes indexed by decoded `COEF1` symbol.
 pub(super) const COEF1_LEVEL: [f32; 244] = [
     0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
@@ -610,6 +625,7 @@ pub(super) const COEF1_LEVEL: [f32; 244] = [
     46.0, 46.0, 47.0, 47.0, 48.0, 48.0, 49.0, 49.0, 50.0, 51.0, 52.0,
 ];
 
+/// Canonical Huffman bit lengths for 4-coefficient vector quantization table.
 pub(super) const VEC4_LENS: [u8; 127] = [
     1, 6, 8, 10, 10, 10, 10, 8, 8, 10, 10, 9, 8, 8, 9, 12, 12, 11, 12, 12, 11, 9, 9, 8, 8, 9, 9, 8,
     8, 9, 9, 12, 12, 12, 14, 14, 13, 11, 11, 9, 8, 9, 9, 11, 11, 10, 9, 8, 6, 6, 6, 6, 6, 6, 11,
@@ -618,6 +634,7 @@ pub(super) const VEC4_LENS: [u8; 127] = [
     8, 8, 8, 9, 9, 10, 11, 12, 12, 9, 9, 9, 8, 8, 7, 7, 7,
 ];
 
+/// Canonical Huffman symbol values paired with `VEC4_LENS`.
 pub(super) const VEC4_SYMS: [u16; 127] = [
     0, 4370, 275, 8195, 4146, 12545, 8225, 290, 4625, 515, 20, 8706, 8210, 4355, 4131, 16385, 5121,
     8961, 321, 1041, 51, 4641, 546, 4610, 530, 513, 8451, 4385, 4130, 33, 8211, 5, 66, 4161, 1281,
@@ -629,6 +646,7 @@ pub(super) const VEC4_SYMS: [u16; 127] = [
     4866, 8721, 291, 8450, 8465, 4115,
 ];
 
+/// Canonical Huffman `(symbol, bit_length)` table for 2-coefficient vector quantization.
 pub(super) const VEC2: [(u16, u8); 137] = [
     (19, 5),
     (165, 10),
@@ -769,6 +787,7 @@ pub(super) const VEC2: [(u16, u8); 137] = [
     (34, 4),
 ];
 
+/// Canonical Huffman `(symbol, bit_length)` table for 1-coefficient vector quantization.
 pub(super) const VEC1: [(u16, u8); 101] = [
     (7, 5),
     (32, 8),
@@ -872,3 +891,50 @@ pub(super) const VEC1: [(u16, u8); 101] = [
     (24, 6),
     (12, 4),
 ];
+
+#[cfg(test)]
+mod wma_table_integrity {
+    use super::*;
+
+    fn verify_complete_prefix_code(lengths: impl Iterator<Item = u8>, label: &str) {
+        let lens: Vec<u8> = lengths.collect();
+        let max_len = *lens.iter().max().expect("non-empty huffman table");
+        assert!(max_len <= 24, "{label}: unexpected code length {max_len}");
+        let mut kraft_sum: u64 = 0;
+        for &bits in &lens {
+            assert!(bits > 0, "{label}: zero bit-length entry");
+            kraft_sum += 1u64 << (max_len - bits);
+        }
+        assert_eq!(
+            kraft_sum,
+            1u64 << max_len,
+            "{label}: canonical Huffman table must satisfy exact Kraft equality"
+        );
+    }
+
+    #[test]
+    fn critical_frequencies_are_strictly_increasing() {
+        assert_eq!(CRITICAL_FREQ.len(), 28);
+        assert!(CRITICAL_FREQ.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn huffman_tables_satisfy_exact_kraft_equality_and_lengths() {
+        verify_complete_prefix_code(SCALE.iter().map(|&(_, b)| b), "SCALE");
+        verify_complete_prefix_code(SCALE_RL.iter().map(|&(_, b)| b), "SCALE_RL");
+        verify_complete_prefix_code(COEF0_LENS.iter().copied(), "COEF0");
+        verify_complete_prefix_code(COEF1.iter().map(|&(_, b)| b), "COEF1");
+        verify_complete_prefix_code(VEC4_LENS.iter().copied(), "VEC4");
+        verify_complete_prefix_code(VEC2.iter().map(|&(_, b)| b), "VEC2");
+        verify_complete_prefix_code(VEC1.iter().map(|&(_, b)| b), "VEC1");
+
+        assert_eq!(SCALE_RL.len(), SCALE_RL_RUN.len());
+        assert_eq!(SCALE_RL.len(), SCALE_RL_LEVEL.len());
+        assert_eq!(COEF0_LENS.len(), COEF0_SYMS.len());
+        assert_eq!(COEF0_LENS.len(), COEF0_RUN.len());
+        assert_eq!(COEF0_LENS.len(), COEF0_LEVEL.len());
+        assert_eq!(COEF1.len(), COEF1_RUN.len());
+        assert_eq!(COEF1.len(), COEF1_LEVEL.len());
+        assert_eq!(VEC4_LENS.len(), VEC4_SYMS.len());
+    }
+}

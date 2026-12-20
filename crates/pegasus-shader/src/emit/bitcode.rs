@@ -1,9 +1,8 @@
-//! A DXIL module and its LLVM 3.7 bitcode, written with unabbreviated
-//! records only (the format DXIL fixes; codes from LLVM's `LLVMBitCodes.h`).
-//!
-//! Values are symbolic while the module is built ([`V`]) and numbered when
-//! it is written: functions, then constants (all at module level), then the
-//! instructions of `main` in block order.
+//! DXIL uses LLVM 3.7 unabbreviated records (codes from LLVM's
+//! `LLVMBitCodes.h`). The builder keeps type handles in first-use order.
+//! A [`V`] indexes one IR table, independent of its eventual bitcode ID.
+//! [`Module::write`] resolves globals, functions, constants, then non-void
+//! results in the serialized block order.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -378,17 +377,32 @@ pub(crate) struct Module {
     pub(crate) opt_vgpr_diet_off: bool,
 }
 
+/// IDs are offsets in append-only tables during construction. A lookup hit
+/// must never append, and map iteration must never determine emission order.
+#[inline]
+fn append_indexed<T>(table: &mut Vec<T>, item: T) -> u32 {
+    let id = u32::try_from(table.len()).expect("bitcode table exceeds 32-bit index range");
+    table.push(item);
+    id
+}
+
+impl V {
+    fn constant_id(self) -> Option<u32> {
+        match self {
+            Self::Const(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
-        if let Some(&t) = self.type_ids.get(&def) {
-            return Ty(t);
-        }
-        let id = self.types.len() as u32;
-        let ty = Ty(id);
-        self.scalars.latch(&def, ty);
-        self.types.push(def.clone());
-        self.type_ids.insert(def, id);
-        ty
+        let id = self.type_ids.entry(def).or_insert_with_key(|key| {
+            let index = append_indexed(&mut self.types, key.clone());
+            self.scalars.latch(key, Ty(index));
+            index
+        });
+        Ty(*id)
     }
 
     pub fn void(&mut self) -> Ty {
@@ -418,7 +432,7 @@ impl Module {
         self.ty(TypeDef::Double)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
-        self.ty(TypeDef::Ptr(to, 0))
+        self.ptr_in(to, 0)
     }
     pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
         self.ty(TypeDef::Ptr(to, space))
@@ -437,38 +451,42 @@ impl Module {
     }
 
     fn is_void(&self, t: Ty) -> bool {
-        self.types[t.0 as usize] == TypeDef::Void
+        self.scalars.get(ScalarTypeCache::VOID) == Some(t)
     }
 
     fn constant(&mut self, ty: Ty, c: Const) -> V {
-        let entry = (ty, c);
-        if let Some(&cid) = self.const_ids.get(&entry) {
-            return V::Const(cid);
-        }
-        let cid = self.consts.len() as u32;
-        self.consts.push(entry.clone());
-        self.const_ids.insert(entry, cid);
-        V::Const(cid)
+        let id = self
+            .const_ids
+            .entry((ty, c))
+            .or_insert_with_key(|key| append_indexed(&mut self.consts, key.clone()));
+        V::Const(*id)
     }
 
     pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
         self.constant(ty, Const::Int(v))
     }
+
+    // Sign-extend the source bit pattern before interning. The same rule
+    // makes true an i1 with payload -1 and keeps differently sized -1s apart.
+    #[inline]
+    fn integer_bits<const WIDTH: u32>(&mut self, raw: u32) -> V {
+        let shift = u32::BITS - WIDTH;
+        let extended = ((raw << shift) as i32) >> shift;
+        let ty = self.int(WIDTH);
+        self.int_const(ty, i64::from(extended))
+    }
+
     pub fn i32(&mut self, v: u32) -> V {
-        let t = self.int(32);
-        self.int_const(t, i64::from(v as i32))
+        self.integer_bits::<32>(v)
     }
     pub fn i16(&mut self, v: u16) -> V {
-        let t = self.int(16);
-        self.int_const(t, i64::from(v as i16))
+        self.integer_bits::<16>(u32::from(v))
     }
     pub fn i8(&mut self, v: u8) -> V {
-        let t = self.int(8);
-        self.int_const(t, i64::from(v as i8))
+        self.integer_bits::<8>(u32::from(v))
     }
     pub fn bool(&mut self, v: bool) -> V {
-        let t = self.int(1);
-        self.int_const(t, -i64::from(v))
+        self.integer_bits::<1>(u32::from(v))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -481,27 +499,20 @@ impl Module {
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
-    /// A constant struct or array of constants.
+    /// Aggregate operands are local constant indices until serialization.
     pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
         let ids = fields
             .iter()
-            .map(|f| match f {
-                V::Const(i) => *i,
-                _ => panic!("aggregate of a non-constant"),
-            })
-            .collect();
-        self.constant(ty, Const::Aggregate(ids))
+            .map(|value| value.constant_id().expect("aggregate of a non-constant"));
+        self.constant(ty, Const::Aggregate(ids.collect()))
     }
 
-    /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
-        match v {
-            V::Const(i) => match self.consts[i as usize].1 {
-                Const::Int(x) => Some(x),
-                _ => None,
-            },
-            _ => None,
+        let (_, value) = &self.consts[v.constant_id()? as usize];
+        if let Const::Int(n) = value {
+            return Some(*n);
         }
+        None
     }
 
     /// Resolves an `f32` constant, peeling through any `bitcast` chain from `i32`.
@@ -575,10 +586,56 @@ impl Module {
             .filter_map(move |inst| self.decode_typed_buffer_call(inst))
     }
 
-    /// Gives constant `old` the content of `new` (both stay valid).
+    #[cfg(test)]
+    pub(super) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn block_term(&self, blk: usize) -> Option<Term> {
+        self.blocks.get(blk).and_then(|b| b.term)
+    }
+
+    #[cfg(test)]
+    pub(super) fn block_dx_ops(&self, blk: usize) -> Vec<(V, i64)> {
+        let Some(block) = self.blocks.get(blk) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &inst_id in &block.body {
+            if let Op::Call(fn_id, ref args) = self.insts[inst_id as usize].op
+                && self.funcs[fn_id as usize].name.starts_with("dx.op.")
+                && let Some(&first_arg) = args.first()
+                && let Some(opcode) = self.int_value(first_arg)
+            {
+                out.push((V::Inst(inst_id), opcode));
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn cmp_eq_const_lhs(&self, cond: V, rhs_val: i64) -> Option<V> {
+        let V::Inst(id) = cond else {
+            return None;
+        };
+        let Op::Cmp(pred::EQ, lhs, rhs) = self.insts[id as usize].op else {
+            return None;
+        };
+        if self.int_value(rhs) == Some(rhs_val) {
+            Some(lhs)
+        } else if self.int_value(lhs) == Some(rhs_val) {
+            Some(rhs)
+        } else {
+            None
+        }
+    }
+
+    /// Late annotation fixups replace a payload in place. Keep both original
+    /// lookup keys bound to their own slots, including the placeholder key.
     pub fn replace_const(&mut self, old: V, new: V) {
-        if let (V::Const(o), V::Const(n)) = (old, new) {
-            self.consts[o as usize] = self.consts[n as usize].clone();
+        if let Some((dest, src)) = old.constant_id().zip(new.constant_id()) {
+            self.consts[dest as usize] = self.consts[src as usize].clone();
         }
     }
 
@@ -613,159 +670,176 @@ impl Module {
         sig_ok.then_some(V::Func(fn_idx))
     }
 
-    /// A function declaration (or `main` with `body`), found by name.
+    /// Function identity is the symbol. On a repeat request the original
+    /// type, attributes and definition status all continue to apply.
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
-        if let Some(&i) = self.func_ids.get(name) {
-            return V::Func(i);
-        }
-        let i = self.funcs.len() as u32;
-        self.funcs.push(Func {
-            name: name.into(),
-            ty,
-            attr,
-            body,
+        // Borrow the name on the common hit path to avoid allocating a key.
+        let id = self.func_ids.get(name).copied().unwrap_or_else(|| {
+            let decl = Func {
+                name: name.into(),
+                ty,
+                attr,
+                body,
+            };
+            let id = append_indexed(&mut self.funcs, decl);
+            self.func_ids.insert(name.into(), id);
+            id
         });
-        self.func_ids.insert(name.into(), i);
-        V::Func(i)
+        V::Func(id)
     }
 
-    /// An external global of type `ty` in address space `space` (DXIL
-    /// declares thread-group shared memory this way).
-    pub fn global(&mut self, name: &str, ty: Ty, space: u32) -> V {
+    fn declare_global(&mut self, name: &str, ty: Ty, space: u32, init: Option<u32>) -> V {
         let ptr = self.ptr_in(ty, space);
-        self.globals.push(Global {
+        let global = Global {
             name: name.into(),
             ty,
-            ptr,
             space,
-            init: None,
-        });
-        V::Global(self.globals.len() as u32 - 1)
+            ptr,
+            init,
+        };
+        V::Global(append_indexed(&mut self.globals, global))
     }
 
-    /// An internal constant global initialised with the constant `init`.
+    /// External storage, including thread-group shared memory.
+    pub fn global(&mut self, name: &str, ty: Ty, space: u32) -> V {
+        self.declare_global(name, ty, space, None)
+    }
+
     pub fn constant_global(&mut self, name: &str, init: V) -> V {
-        let V::Const(i) = init else {
-            panic!("a global initialised with a non-constant")
-        };
-        let ty = self.consts[i as usize].0;
-        let g = self.global(name, ty, 0);
-        if let V::Global(n) = g {
-            self.globals[n as usize].init = Some(i);
-        }
-        g
+        let id = init
+            .constant_id()
+            .expect("a global initialised with a non-constant");
+        self.declare_global(name, self.consts[id as usize].0, 0, Some(id))
     }
 
     pub fn new_block(&mut self) -> usize {
+        let id = self.blocks.len();
         self.blocks.push(Block::default());
-        self.blocks.len() - 1
+        id
     }
 
     pub fn type_of(&self, v: V) -> Ty {
         match v {
-            V::Global(i) => self.globals[i as usize].ptr,
-            V::Const(i) => self.consts[i as usize].0,
-            V::Inst(i) => self.insts[i as usize].ty,
-            V::Func(i) => {
-                let t = self.funcs[i as usize].ty;
-                *self
-                    .type_ids
-                    .get(&TypeDef::Ptr(t, 0))
-                    .map(|t| Ty(*t))
-                    .as_ref()
-                    .expect("function pointer type")
+            V::Func(id) => {
+                // A declaration carries the function type. As a value it has
+                // pointer type, which the builder must already have interned.
+                let signature = self.funcs[id as usize].ty;
+                let pointer = TypeDef::Ptr(signature, 0);
+                Ty(*self.type_ids.get(&pointer).expect("function pointer type"))
             }
+            V::Const(i) => self.consts[i as usize].0,
+            V::Global(i) => self.globals[i as usize].ptr,
+            V::Inst(i) => self.insts[i as usize].ty,
         }
     }
 
+    fn value_def(&self, value: V) -> &TypeDef {
+        &self.types[self.type_of(value).0 as usize]
+    }
+
+    /// Keep insertion order within each part of a block. The terminator
+    /// remains separate so callers can still append instructions after it.
+    #[inline]
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
-        let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
-        // Terminators are kept apart, so a block can still grow at its end.
-        self.blocks[block].body.push(i);
-        V::Inst(i)
+        let block = &mut self.blocks[block];
+        let order = if matches!(op, Op::Phi(_)) {
+            &mut block.phis
+        } else {
+            &mut block.body
+        };
+        let id = append_indexed(&mut self.insts, Inst { ty, op });
+        order.push(id);
+        V::Inst(id)
     }
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
-        let ty = self.type_of(a);
-        self.push(block, ty, Op::Bin(op, a, b))
+        self.push(block, self.type_of(a), Op::Bin(op, a, b))
     }
+
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
     }
+
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
-        let t = self.int(1);
-        self.push(block, t, Op::Cmp(pred, a, b))
+        let boolean = self.int(1);
+        self.push(block, boolean, Op::Cmp(pred, a, b))
     }
+
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
-        let ty = self.type_of(t);
-        self.push(block, ty, Op::Select(c, t, f))
+        self.push(block, self.type_of(t), Op::Select(c, t, f))
     }
+
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
-        let ty = match &self.types[self.type_of(agg).0 as usize] {
-            TypeDef::Struct(_, f) => f[index as usize],
-            TypeDef::Array(_, t) => *t,
-            t => panic!("extractvalue from {t:?}"),
+        let field = match self.value_def(agg) {
+            TypeDef::Array(_, element) => *element,
+            TypeDef::Struct(_, fields) => fields[index as usize],
+            other => panic!("extractvalue from {other:?}"),
         };
-        self.push(block, ty, Op::Extract(agg, index))
+        self.push(block, field, Op::Extract(agg, index))
     }
+
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
-        let V::Func(i) = f else {
+        let V::Func(id) = f else {
             panic!("call of a non-function")
         };
-        let TypeDef::Func(ret, _) = self.types[self.funcs[i as usize].ty.0 as usize] else {
+        let signature = self.funcs[id as usize].ty;
+        let TypeDef::Func(result, _) = self.types[signature.0 as usize] else {
             unreachable!()
         };
-        self.push(block, ret, Op::Call(i, args))
+        self.push(block, result, Op::Call(id, args))
     }
-    /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
+
+    /// Reserve the result before any incoming back-edge values exist.
     pub fn phi(&mut self, block: usize, ty: Ty) -> V {
-        let i = self.insts.len() as u32;
-        self.insts.push(Inst {
-            ty,
-            op: Op::Phi(Vec::new()),
-        });
-        self.blocks[block].phis.push(i);
-        V::Inst(i)
-    }
-    /// The address of element `index` of the array `ptr` points to.
-    pub fn element(&mut self, block: usize, ptr: V, index: V) -> V {
-        let TypeDef::Ptr(arr, space) = self.types[self.type_of(ptr).0 as usize] else {
-            panic!("element of a non-pointer")
-        };
-        let TypeDef::Array(_, elem) = self.types[arr.0 as usize] else {
-            panic!("element of a non-array")
-        };
-        let ty = self.ptr_in(elem, space);
-        let zero = self.i32(0);
-        self.push(block, ty, Op::Gep(arr, ptr, vec![zero, index]))
-    }
-    pub fn load(&mut self, block: usize, ptr: V) -> V {
-        let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
-            panic!("load from a non-pointer")
-        };
-        self.push(block, ty, Op::Load(ptr))
-    }
-    pub fn store(&mut self, block: usize, ptr: V, value: V) {
-        let void = self.void();
-        self.push(block, void, Op::Store(ptr, value));
-    }
-    pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
-        let ty = self.type_of(value);
-        self.push(block, ty, Op::AtomicRmw(op, ptr, value))
-    }
-    /// The old value of a compare-exchange.
-    pub fn cmpxchg(&mut self, block: usize, ptr: V, expected: V, new: V) -> V {
-        let (i32t, i1) = (self.type_of(new), self.int(1));
-        let pair = self.ty(TypeDef::Struct(None, vec![i32t, i1]));
-        let r = self.push(block, pair, Op::CmpXchg(ptr, expected, new));
-        self.extract(block, r, 0)
+        self.push(block, ty, Op::Phi(Vec::new()))
     }
 
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+
+    fn pointee(&self, ptr: V, operation: &str) -> (Ty, u32) {
+        match *self.value_def(ptr) {
+            TypeDef::Ptr(target, space) => (target, space),
+            _ => panic!("{operation} a non-pointer"),
+        }
+    }
+
+    /// Index the array through its original address space. The leading GEP
+    /// index always selects the array itself.
+    pub fn element(&mut self, block: usize, ptr: V, index: V) -> V {
+        let (array, space) = self.pointee(ptr, "element of");
+        let TypeDef::Array(_, element) = self.types[array.0 as usize] else {
+            panic!("element of a non-array")
+        };
+        let result = self.ptr_in(element, space);
+        let indices = vec![self.i32(0), index];
+        self.push(block, result, Op::Gep(array, ptr, indices))
+    }
+
+    pub fn load(&mut self, block: usize, ptr: V) -> V {
+        let (value, _) = self.pointee(ptr, "load from");
+        self.push(block, value, Op::Load(ptr))
+    }
+
+    pub fn store(&mut self, block: usize, ptr: V, value: V) {
+        let no_result = self.void();
+        self.push(block, no_result, Op::Store(ptr, value));
+    }
+
+    pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
+        self.push(block, self.type_of(value), Op::AtomicRmw(op, ptr, value))
+    }
+
+    /// LLVM returns {old value, success}. The shader only consumes field 0.
+    pub fn cmpxchg(&mut self, block: usize, ptr: V, expected: V, new: V) -> V {
+        let fields = vec![self.type_of(new), self.int(1)];
+        let result = self.ty(TypeDef::Struct(None, fields));
+        let pair = self.push(block, result, Op::CmpXchg(ptr, expected, new));
+        self.extract(block, pair, 0)
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -776,52 +850,52 @@ impl Module {
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
-        self.mds.push(MdDef::Str(s.into()));
-        Md(self.mds.len() as u32 - 1)
+        Md(append_indexed(&mut self.mds, MdDef::Str(s.into())))
     }
+
     pub fn md_value(&mut self, v: V) -> Md {
-        let ty = self.type_of(v);
-        self.mds.push(MdDef::Value(ty, v));
-        Md(self.mds.len() as u32 - 1)
+        let node = MdDef::Value(self.type_of(v), v);
+        Md(append_indexed(&mut self.mds, node))
     }
+
     pub fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
-        self.mds.push(MdDef::Node(ops));
-        Md(self.mds.len() as u32 - 1)
+        Md(append_indexed(&mut self.mds, MdDef::Node(ops)))
     }
+
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
     }
 
-    /// The module as bitcode.
-    /// Which instructions are written: every body instruction, the branch
-    /// conditions, and whatever they read, transitively (a phi nothing reads
-    /// is dropped). A worklist visits each instruction once, so a long chain
-    /// of merges costs one pass, not one pass per merge.
-    fn live(&self) -> Vec<bool> {
-        let mut live = vec![false; self.insts.len()];
-        let mut work: Vec<u32> = Vec::new();
-        let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
-            if let V::Inst(i) = v
-                && !live[i as usize]
+    /// Only phi lists consult this mask. Visit the dependencies of each
+    /// body instruction and branch condition, including roots outside the
+    /// final layout. Drain each root immediately so straight-line code does
+    /// not need a worklist as long as the entire function.
+    fn live_phis(&self) -> Vec<bool> {
+        if self.blocks.iter().all(|b| b.phis.is_empty()) {
+            return Vec::new();
+        }
+        let mut seen = vec![false; self.insts.len()];
+        let mut pending = Vec::new();
+        let mut enqueue = |value: V, pending: &mut Vec<u32>| {
+            if let V::Inst(id) = value
+                && !std::mem::replace(&mut seen[id as usize], true)
             {
-                live[i as usize] = true;
-                work.push(i);
+                pending.push(id);
             }
         };
-        for b in &self.blocks {
-            for &i in &b.body {
-                mark(&mut live, &mut work, V::Inst(i));
-            }
-            if let Some(Term::CondBr(c, ..)) = b.term {
-                mark(&mut live, &mut work, c);
+        for block in &self.blocks {
+            let condition = match block.term {
+                Some(Term::CondBr(v, ..)) => Some(v),
+                _ => None,
+            };
+            for root in block.body.iter().copied().map(V::Inst).chain(condition) {
+                enqueue(root, &mut pending);
+                while let Some(id) = pending.pop() {
+                    for_each_operand(&self.insts[id as usize].op, |v| enqueue(v, &mut pending));
+                }
             }
         }
-        while let Some(i) = work.pop() {
-            for_each_operand(&self.insts[i as usize].op, |v| {
-                mark(&mut live, &mut work, v)
-            });
-        }
-        live
+        seen
     }
 
     /// Ensures every natural loop header owns a single dedicated back-edge latch
@@ -1249,7 +1323,9 @@ impl Module {
         }
     }
 
+    /// Emit the LLVM 3.7 module without renumbering or mutating the IR.
     pub fn write(&self) -> Vec<u8> {
+        let plan = Bitcode::plan(self);
         let inst_words = self.insts.len().saturating_mul(4);
         let const_words = self.consts.len().saturating_mul(2);
         let md_words = self.mds.len().saturating_mul(4);
@@ -1258,280 +1334,326 @@ impl Module {
             .saturating_add(const_words)
             .saturating_add(md_words);
         let mut w = Writer::preallocated(word_budget);
-        let mut rec_buf: Vec<u64> = Vec::with_capacity(24);
-        w.bytes(b"BC\xC0\xDE");
-        w.enter(MODULE_BLOCK, 3);
-        w.record(1, &[1]); // VERSION: relative value ids
-
-        // Attribute groups 1-4 (and 5 for entry-point `"fp32-denorm-mode"="ftz"` when enabled).
-        w.enter(PARAMATTR_GROUP_BLOCK, 3);
-        for (id, kinds) in [
-            (1, &[18u64, 20][..]),
-            (2, &[18]),
-            (3, &[18, 21]),
-            (4, &[12, 18]),
-        ] {
-            rec_buf.clear();
-            rec_buf.push(id);
-            rec_buf.push(0xFFFF_FFFF);
-            for &k in kinds {
-                rec_buf.extend([0, k]);
-            }
-            w.record(3, &rec_buf);
-        }
-        if self.fp32_ftz {
-            rec_buf.clear();
-            rec_buf.extend([5, 0xFFFF_FFFF, 4]);
-            rec_buf.extend(b"fp32-denorm-mode\0ftz\0".iter().map(|&b| u64::from(b)));
-            w.record(3, &rec_buf);
-        }
-        w.exit();
-        w.enter(PARAMATTR_BLOCK, 3);
-        let group_count = if self.fp32_ftz { 5 } else { 4 };
-        for id in 1..=group_count {
-            w.record(2, &[id]);
-        }
-        w.exit();
-
-        w.enter(TYPE_BLOCK, 4);
-        w.record(1, &[self.types.len() as u64]);
-        for t in &self.types {
-            match t {
-                TypeDef::Void => w.record(2, &[]),
-                TypeDef::Half => w.record(10, &[]),
-                TypeDef::Float => w.record(3, &[]),
-                TypeDef::Double => w.record(4, &[]),
-                TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
-                TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
-                TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
-                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
-                TypeDef::Struct(name, fields) => {
-                    rec_buf.clear();
-                    rec_buf.push(0u64);
-                    rec_buf.extend(fields.iter().map(|f| u64::from(f.0)));
-                    match name {
-                        Some(n) => {
-                            w.emit_byte_record(19, &[], n.as_bytes());
-                            w.record(20, &rec_buf);
-                        }
-                        None => w.record(18, &rec_buf),
-                    }
+        w.bytes.extend_from_slice(b"BC\xC0\xDE");
+        w.block(MODULE_BLOCK, 3, |w| {
+            w.record(1, &[1]); // VERSION 1 uses relative instruction operands.
+            plan.attributes(w);
+            w.block(TYPE_BLOCK, 4, |w| {
+                w.record(1, &[self.types.len() as u64]);
+                for def in &self.types {
+                    def.encode(w);
                 }
-                TypeDef::Func(ret, params) => {
-                    rec_buf.clear();
-                    rec_buf.push(0u64);
-                    rec_buf.push(u64::from(ret.0));
-                    rec_buf.extend(params.iter().map(|p| u64::from(p.0)));
-                    w.record(21, &rec_buf);
-                }
-            }
-        }
-        w.exit();
-
-        w.emit_byte_record(2, &[], b"dxil-ms-dx");
-        let datalayout: &[u8] = if self.native_16bit {
-            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
-        } else {
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
-        };
-        w.emit_byte_record(3, &[], datalayout);
-        let first_const = (self.globals.len() + self.funcs.len()) as u64;
-        for g in &self.globals {
-            // [type, address space << 2 | explicit type | constant, init id
-            // + 1, linkage (external 0, internal 3), log2 alignment + 1,
-            // section]
-            let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
-                None => (0, 0, 0),
-            };
-            w.record(
-                7,
-                &[
-                    u64::from(g.ty.0),
-                    u64::from(g.space) << 2 | 2 | constant,
-                    init,
-                    linkage,
-                    3,
-                    0,
-                ],
-            );
-        }
-        for f in &self.funcs {
-            // [type, cc, isproto, linkage, paramattr, align, section,
-            // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = if f.body && self.fp32_ftz {
-                5
+            });
+            w.emit_byte_record(2, &[], b"dxil-ms-dx");
+            let datalayout: &[u8] = if self.native_16bit {
+                b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
             } else {
-                f.attr.map_or(0, |a| a as u64)
+                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
             };
-            w.record(
-                8,
-                &[
-                    u64::from(f.ty.0),
-                    0,
-                    u64::from(!f.body),
-                    0,
-                    attr,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            );
+            w.emit_byte_record(3, &[], datalayout);
+            plan.declarations(w);
+            w.block(CONSTANTS_BLOCK, 4, |w| plan.constants(w));
+            w.block(METADATA_BLOCK, 3, |w| plan.metadata(w));
+            w.block(METADATA_BLOCK, 3, Bitcode::metadata_kinds);
+            w.block(VALUE_SYMTAB_BLOCK, 4, |w| plan.symbols(w));
+            w.block(FUNCTION_BLOCK, 4, |w| plan.function_body(w));
+        });
+        w.finish()
+    }
+}
+
+impl Ty {
+    #[inline]
+    fn number(self) -> u64 {
+        u64::from(self.0)
+    }
+}
+
+impl TypeDef {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Struct(name, fields) => {
+                let code = if let Some(name) = name {
+                    w.emit_byte_record(19, &[], name.as_bytes());
+                    20 // STRUCT_NAMED
+                } else {
+                    18 // STRUCT_ANON
+                };
+                w.sequence(code, &[0], fields, |ty| ty.number()); // unpacked
+            }
+            Self::Func(result, params) => {
+                w.sequence(21, &[0, result.number()], params, |ty| ty.number()); // fixed arity
+            }
+            Self::Ptr(to, space) => w.record(8, &[to.number(), u64::from(*space)]),
+            Self::Array(len, elem) | Self::Vector(len, elem) => {
+                let code = if matches!(self, Self::Array(..)) {
+                    11
+                } else {
+                    12
+                };
+                w.record(code, &[u64::from(*len), elem.number()]);
+            }
+            Self::Int(width) => w.record(7, &[u64::from(*width)]),
+            Self::Void => w.record(2, &[]),
+            Self::Float => w.record(3, &[]),
+            Self::Double => w.record(4, &[]),
+            Self::Half => w.record(10, &[]),
+        }
+    }
+}
+
+impl Block {
+    /// The numbering pass and the encoder must agree even for a phi added
+    /// after the body, or a block which contains only void instructions.
+    fn instructions<'a>(&'a self, live: &'a [bool]) -> impl Iterator<Item = u32> + 'a {
+        self.phis
+            .iter()
+            .filter(|&&id| live[id as usize])
+            .chain(&self.body)
+            .copied()
+    }
+}
+
+/// Edges can refer to a folded latch from either side. A branch goes to
+/// the header while a phi must name the predecessor which now branches.
+#[derive(Clone, Copy)]
+struct Labels {
+    target: u64,
+    source: u64,
+}
+
+struct Layout {
+    order: Vec<usize>,
+    labels: Vec<Labels>,
+}
+
+impl Layout {
+    fn build(blocks: &[Block]) -> Self {
+        let edges = |id: usize| successors(blocks[id].term);
+        let mut order = CfgGraph::reverse_postorder(blocks.len(), 0, edges);
+
+        // A full predecessor list is unnecessary. Two identical branch
+        // arms still count as two incoming edges and prevent folding.
+        #[derive(Clone, Copy)]
+        enum Incoming {
+            None,
+            One(usize),
+            Multiple,
+        }
+        let mut incoming = vec![Incoming::None; blocks.len()];
+        let mut rank = vec![usize::MAX; blocks.len()];
+        for (i, &src) in order.iter().enumerate() {
+            rank[src] = i;
+            for &dst in edges(src).iter() {
+                incoming[dst] = match incoming[dst] {
+                    Incoming::None => Incoming::One(src),
+                    _ => Incoming::Multiple,
+                };
+            }
         }
 
-        // Value ids: globals, functions, constants, instructions.
-        let globals = self.globals.len() as u32;
-        let funcs = globals + self.funcs.len() as u32;
-        let const_id = |i: u32| u64::from(funcs + i);
-        w.enter(CONSTANTS_BLOCK, 4);
-        let mut current = None;
-        for (ty, c) in &self.consts {
-            if current != Some(*ty) {
-                w.record(1, &[u64::from(ty.0)]);
-                current = Some(*ty);
+        // Determine eligibility in the original graph. DXC folds empty
+        // latches for divergent loops, but a predecessor which also closes
+        // an enclosing loop must retain a dedicated latch.
+        let mut redirects = Vec::new();
+        order.retain(|&id| {
+            let block = &blocks[id];
+            let (Some(Term::Br(header)), Incoming::One(pred)) = (block.term, incoming[id]) else {
+                return true;
+            };
+            if rank[header] >= rank[id] || !block.body.is_empty() || !block.phis.is_empty() {
+                return true;
             }
-            match c {
-                Const::Undef => w.record(3, &[]),
-                Const::Int(v) => w.record(4, &[signed(*v)]),
-                Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
-                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
-                Const::Aggregate(ids) => {
-                    rec_buf.clear();
-                    for &cid in ids {
-                        rec_buf.push(const_id(cid));
-                    }
-                    w.record(7, &rec_buf);
-                }
-            }
-        }
-        w.exit();
-
-        // Phis nothing reads are left out (one register per phi makes many).
-        let live = self.live();
-
-        // Blocks are laid out in reverse postorder, so every block follows
-        // its forward predecessors (drivers take a branch to an earlier
-        // block for a loop's back edge).
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
-        for (n, &b) in post.iter().enumerate() {
-            pos[b] = n as u64;
-        }
-        // An empty latch (only a branch back to its loop header) is folded
-        // into its one predecessor, so the exiting block is the latch as in
-        // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
-        for &b in &post {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        let mut fold = vec![None; self.blocks.len()];
-        for &b in &post {
-            let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
-                blk.term,
-                blk.phis.is_empty() && blk.body.is_empty(),
-                &preds[b][..],
-            ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
+            if edges(pred)
+                .iter()
+                .any(|&dst| dst == header || (dst != id && rank[dst] <= rank[pred]))
             {
-                // Preserve dedicated latches: never merge into a predecessor
-                // that already carries a back-edge to an enclosing loop.
-                let pred_already_latches = succs(*p)
-                    .iter()
-                    .any(|&other| other != b && pos[other] <= pos[*p]);
-                if !pred_already_latches {
-                    fold[b] = Some((*p, h));
-                }
+                return true;
             }
-        }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
-        for (n, &b) in layout.iter().enumerate() {
-            pos[b] = n as u64;
-        }
-        // Branch targets and phi blocks through folded latches.
-        let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
-        let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
+            redirects.push((id, pred, header));
+            false
+        });
 
-        // Instruction value ids, in layout order.
-        let base = funcs + self.consts.len() as u32;
-        let mut ids = vec![u32::MAX; self.insts.len()];
-        let mut next = base;
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
-            for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
-                if !self.is_void(self.insts[i as usize].ty) {
-                    ids[i as usize] = next;
+        let mut labels = vec![
+            Labels {
+                target: u64::MAX,
+                source: u64::MAX
+            };
+            blocks.len()
+        ];
+        for (i, &id) in order.iter().enumerate() {
+            labels[id] = Labels {
+                target: i as u64,
+                source: i as u64,
+            };
+        }
+        for (id, pred, header) in redirects {
+            labels[id] = Labels {
+                target: labels[header].target,
+                source: labels[pred].source,
+            };
+        }
+        Self { order, labels }
+    }
+}
+
+/// An immutable emission plan. Module records use absolute IDs, instruction
+/// records use distances from the next result, and only phis may look ahead.
+struct Bitcode<'a> {
+    module: &'a Module,
+    layout: Layout,
+    live: Vec<bool>,
+    first_function: u32,
+    first_constant: u32,
+    first_result: u32,
+    results: Vec<u32>,
+}
+
+impl<'a> Bitcode<'a> {
+    const NO_RESULT: u32 = u32::MAX;
+
+    fn plan(module: &'a Module) -> Self {
+        let layout = Layout::build(&module.blocks);
+        let live = module.live_phis();
+        let first_function = module.globals.len() as u32;
+        let first_constant = first_function + module.funcs.len() as u32;
+        let first_result = first_constant + module.consts.len() as u32;
+        let mut results = vec![Self::NO_RESULT; module.insts.len()];
+        let mut next = first_result;
+        for &block in &layout.order {
+            for id in module.blocks[block].instructions(&live) {
+                let i = id as usize;
+                if !module.is_void(module.insts[i].ty) {
+                    results[i] = next;
                     next += 1;
                 }
             }
         }
-        let abs = |v: V| -> u32 {
-            match v {
-                V::Global(i) => i,
-                V::Func(i) => globals + i,
-                V::Const(i) => funcs + i,
-                V::Inst(i) => {
-                    let id = ids[i as usize];
-                    assert_ne!(id, u32::MAX, "use of a void value");
-                    id
-                }
-            }
-        };
+        Self {
+            module,
+            layout,
+            live,
+            first_function,
+            first_constant,
+            first_result,
+            results,
+        }
+    }
 
-        w.enter(METADATA_BLOCK, 3);
-        for m in &self.mds {
-            match m {
-                MdDef::Str(s) => w.emit_byte_record(1, &[], s.as_bytes()),
-                MdDef::Value(ty, v) => w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]),
-                MdDef::Node(ops) => {
-                    rec_buf.clear();
-                    for opt_md in ops {
-                        rec_buf.push(opt_md.map_or(0, |md| u64::from(md.0) + 1));
+    #[inline]
+    fn absolute(&self, value: V) -> u32 {
+        match value {
+            V::Global(n) => n,
+            V::Func(n) => self.first_function + n,
+            V::Const(n) => self.first_constant + n,
+            V::Inst(n) => {
+                let id = self.results[n as usize];
+                assert_ne!(id, Self::NO_RESULT, "use of a void value");
+                id
+            }
+        }
+    }
+
+    const FTZ_GROUP: u64 = 5;
+
+    fn attributes(&self, w: &mut Writer) {
+        // One group per attribute list. Index -1 denotes function scope,
+        // tag 0 is an enum attribute, tag 4 a NUL-terminated key/value pair.
+        const FUNCTION: u64 = u32::MAX as u64;
+        const GROUPS: &[(Attr, &[u64])] = &[
+            (Attr::ReadNone, &[0, 18, 0, 20]),
+            (Attr::NoUnwind, &[0, 18]),
+            (Attr::ReadOnly, &[0, 18, 0, 21]),
+            (Attr::NoDuplicate, &[0, 12, 0, 18]),
+        ];
+        w.block(PARAMATTR_GROUP_BLOCK, 3, |w| {
+            for &(attr, fields) in GROUPS {
+                w.sequence(3, &[attr as u64, FUNCTION], fields, |&kind| kind);
+            }
+            if self.module.fp32_ftz {
+                w.emit_byte_record(
+                    3,
+                    &[Self::FTZ_GROUP, FUNCTION, 4],
+                    b"fp32-denorm-mode\0ftz\0",
+                );
+            }
+        });
+        w.block(PARAMATTR_BLOCK, 3, |w| {
+            let count = GROUPS.len() as u64 + u64::from(self.module.fp32_ftz);
+            for id in 1..=count {
+                w.record(2, &[id]);
+            }
+        });
+    }
+
+    fn declarations(&self, w: &mut Writer) {
+        for global in &self.module.globals {
+            // Explicit type, optional constant bit, then address space.
+            let flags = (u64::from(global.space) << 2) | 2 | u64::from(global.init.is_some());
+            // Zero means no initializer. Constant tables have internal linkage.
+            let init = global
+                .init
+                .map_or(0, |i| u64::from(self.absolute(V::Const(i))) + 1);
+            let linkage = if global.init.is_some() { 3 } else { 0 };
+            w.record(7, &[global.ty.number(), flags, init, linkage, 3, 0]);
+        }
+        for func in &self.module.funcs {
+            // LLVM 3.7 FUNCTION has fourteen fields. Keep the default calling
+            // convention, linkage and all optional fields explicitly zero.
+            let mut fields = [0; 14];
+            fields[0] = func.ty.number();
+            fields[2] = u64::from(!func.body);
+            fields[4] = match (func.body && self.module.fp32_ftz, func.attr) {
+                (true, _) => Self::FTZ_GROUP,
+                (_, Some(attr)) => attr as u64,
+                _ => 0,
+            };
+            w.record(8, &fields);
+        }
+    }
+
+    fn constants(&self, w: &mut Writer) {
+        // SETTYPE applies until the next run. Regrouping by type would
+        // invalidate references to constants already made by global records.
+        for run in self.module.consts.chunk_by(|a, b| a.0 == b.0) {
+            w.record(1, &[run[0].0.number()]);
+            for (_, value) in run {
+                match value {
+                    Const::Aggregate(items) => {
+                        w.sequence(7, &[], items, |&i| u64::from(self.absolute(V::Const(i))));
                     }
-                    w.record(3, &rec_buf);
+                    Const::Undef => w.record(3, &[]),
+                    Const::Int(n) => w.record(4, &[signed(*n)]),
+                    Const::Half(raw) => w.record(6, &[u64::from(*raw)]),
+                    Const::Float(raw) => w.record(6, &[u64::from(*raw)]),
                 }
             }
         }
-        for (name, nodes) in &self.named {
-            w.emit_byte_record(4, &[], name.as_bytes());
-            rec_buf.clear();
-            for md in nodes {
-                rec_buf.push(u64::from(md.0));
+    }
+
+    fn metadata(&self, w: &mut Writer) {
+        // Only nullable operands of NODE are one-based. NAMED_NODE and
+        // VALUE each refer to a different, zero-based numbering space.
+        for node in &self.module.mds {
+            match node {
+                MdDef::Node(items) => w.sequence(3, &[], items, |item| {
+                    item.map_or(0, |Md(id)| u64::from(id) + 1)
+                }),
+                MdDef::Value(ty, value) => {
+                    w.record(2, &[ty.number(), u64::from(self.absolute(*value))])
+                }
+                MdDef::Str(text) => w.emit_byte_record(1, &[], text.as_bytes()),
             }
-            w.record(10, &rec_buf);
         }
-        w.exit();
-        // The metadata kinds an LLVM 3.7 module declares, as DXC writes them.
-        w.enter(METADATA_BLOCK, 3);
-        for (id, kind) in [
+        for (name, items) in &self.module.named {
+            w.emit_byte_record(4, &[], name.as_bytes());
+            w.sequence(10, &[], items, |&Md(id)| u64::from(id));
+        }
+    }
+
+    fn metadata_kinds(w: &mut Writer) {
+        // LLVM 3.7 kind IDs in DXC registration order.
+        const KINDS: &[&str] = &[
             "dbg",
             "tbaa",
             "prof",
@@ -1546,99 +1668,107 @@ impl Module {
             "nonnull",
             "dereferenceable",
             "dereferenceable_or_null",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (id, kind) in KINDS.iter().enumerate() {
             w.emit_byte_record(6, &[id as u64], kind.as_bytes());
         }
-        w.exit();
+    }
 
-        w.enter(VALUE_SYMTAB_BLOCK, 4);
-        let names = self.globals.iter().map(|g| &g.name);
-        for (i, name) in names.chain(self.funcs.iter().map(|f| &f.name)).enumerate() {
-            w.emit_byte_record(1, &[i as u64], name.as_bytes());
+    fn symbols(&self, w: &mut Writer) {
+        for (id, global) in self.module.globals.iter().enumerate() {
+            w.emit_byte_record(1, &[id as u64], global.name.as_bytes());
         }
-        w.exit();
+        for (id, func) in self.module.funcs.iter().enumerate() {
+            let number = self.absolute(V::Func(id as u32));
+            w.emit_byte_record(1, &[u64::from(number)], func.name.as_bytes());
+        }
+    }
 
-        w.enter(FUNCTION_BLOCK, 4);
-        w.record(1, &[layout.len() as u64]);
-        let mut inst_id = base;
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
-            for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
-                let inst = &self.insts[i as usize];
-                let rel = |v: V| {
-                    let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
-                    u64::from(inst_id - a)
-                };
-                match &inst.op {
-                    Op::Bin(op, a, b) => {
-                        if self.fast_math != 0
-                            && matches!(
-                                self.types[inst.ty.0 as usize],
-                                TypeDef::Float | TypeDef::Half
-                            )
-                        {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math]);
-                        } else {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
-                        }
-                    }
-                    Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
-                    Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
-                    Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
-                    Op::Call(f, args) => {
-                        rec_buf.clear();
-                        rec_buf.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
-                        rec_buf.push(rel(V::Func(*f)));
-                        rec_buf.extend(args.iter().map(|&a| rel(a)));
-                        w.record(34, &rec_buf);
-                    }
-                    Op::Phi(incoming) => {
-                        rec_buf.clear();
-                        rec_buf.push(u64::from(inst.ty.0));
-                        for &(v, b) in incoming {
-                            rec_buf.push(signed(i64::from(inst_id) - i64::from(abs(v))));
-                            rec_buf.push(from(b));
-                        }
-                        w.record(16, &rec_buf);
-                    }
-                    Op::Gep(ty, p, idx) => {
-                        rec_buf.clear();
-                        rec_buf.extend([0, u64::from(ty.0), rel(*p)]);
-                        rec_buf.extend(idx.iter().map(|&i| rel(i)));
-                        w.record(43, &rec_buf);
-                    }
-                    // Alignment 4 (log2 + 1), not volatile.
-                    Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
-                    Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
-                    // Sequentially consistent, across threads.
-                    Op::AtomicRmw(op, p, v) => {
-                        w.record(38, &[rel(*p), rel(*v), *op as u64, 0, 6, 1])
-                    }
-                    Op::CmpXchg(p, c, n) => {
-                        w.record(46, &[rel(*p), rel(*c), rel(*n), 0, 6, 1, 6, 0]);
-                    }
-                }
-                if !self.is_void(inst.ty) {
-                    inst_id += 1;
+    fn function_body(&self, w: &mut Writer) {
+        w.record(1, &[self.layout.order.len() as u64]);
+        let mut cursor = self.first_result;
+        for &id in &self.layout.order {
+            let block = &self.module.blocks[id];
+            for slot in block.instructions(&self.live) {
+                let i = slot as usize;
+                self.instruction(w, cursor, &self.module.insts[i]);
+                if self.results[i] != Self::NO_RESULT {
+                    debug_assert_eq!(self.results[i], cursor);
+                    cursor += 1;
                 }
             }
-            match b.term.expect("unterminated block") {
+
+            let label = |block: usize| self.layout.labels[block].target;
+            match block.term.expect("unterminated block") {
+                Term::Br(dst) => w.record(11, &[label(dst)]),
+                Term::CondBr(condition, yes, no) => {
+                    let id = self.absolute(condition);
+                    assert!(id < cursor);
+                    w.record(11, &[label(yes), label(no), u64::from(cursor - id)]);
+                }
                 Term::Ret => w.record(10, &[]),
-                Term::Br(t) => w.record(11, &[target(t)]),
-                Term::CondBr(c, t, f) => {
-                    let a = abs(c);
-                    assert!(a < inst_id);
-                    w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
-                }
             }
         }
-        w.exit();
-        w.exit();
-        w.finish()
+    }
+
+    fn instruction(&self, w: &mut Writer, cursor: u32, inst: &Inst) {
+        let distance = |&value: &V| {
+            let id = self.absolute(value);
+            assert!(id < cursor, "forward reference outside a phi");
+            u64::from(cursor - id)
+        };
+        let ty = inst.ty.number();
+        match &inst.op {
+            Op::Phi(edges) => {
+                w.header(16, 1 + 2 * edges.len());
+                w.vbr::<6>(ty);
+                for &(value, src) in edges {
+                    let delta = i64::from(cursor) - i64::from(self.absolute(value));
+                    w.vbr::<6>(signed(delta));
+                    w.vbr::<6>(self.layout.labels[src].source);
+                }
+            }
+            Op::Call(callee, args) => {
+                // Explicit function type flag. The callee itself is relative.
+                let signature = self.module.funcs[*callee as usize].ty;
+                let head = [0, 1 << 15, signature.number(), distance(&V::Func(*callee))];
+                w.sequence(34, &head, args, distance);
+            }
+            Op::Gep(array, base, indices) => {
+                w.sequence(43, &[0, array.number(), distance(base)], indices, distance);
+            }
+            Op::Bin(op, lhs, rhs) => {
+                let flags = self.module.fast_math;
+                let fields = [distance(lhs), distance(rhs), *op as u64, flags];
+                let flagged = flags != 0
+                    && matches!(
+                        self.module.types[inst.ty.0 as usize],
+                        TypeDef::Float | TypeDef::Half
+                    );
+                w.record(2, &fields[..3 + usize::from(flagged)]);
+            }
+            Op::Cast(kind, src) => w.record(3, &[distance(src), ty, *kind as u64]),
+            Op::Extract(agg, field) => w.record(26, &[distance(agg), u64::from(*field)]),
+            Op::Cmp(pred, lhs, rhs) => {
+                w.record(28, &[distance(lhs), distance(rhs), u64::from(*pred)])
+            }
+            Op::Select(cond, yes, no) => {
+                w.record(29, &[distance(yes), distance(no), distance(cond)])
+            }
+            // Non-volatile, four-byte alignment (log2 + 1).
+            Op::Load(ptr) => w.record(20, &[distance(ptr), ty, 3, 0]),
+            Op::Store(ptr, value) => w.record(44, &[distance(ptr), distance(value), 3, 0]),
+            // Both atomic forms use sequential consistency and cross-thread scope.
+            Op::AtomicRmw(kind, ptr, value) => {
+                w.record(38, &[distance(ptr), distance(value), *kind as u64, 0, 6, 1]);
+            }
+            Op::CmpXchg(ptr, old, new) => {
+                w.record(
+                    46,
+                    &[distance(ptr), distance(old), distance(new), 0, 6, 1, 6, 0],
+                );
+            }
+        }
     }
 }
 
@@ -1651,26 +1781,50 @@ const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
-/// Calls `f` with every value `op` reads, in operand order.
+// Match ergonomics bind each operand as either &V or &mut V depending
+// on the input borrow. Keep a single exhaustive walk so optimizer rewrites
+// and liveness cannot disagree about which slots are values or their order.
+// Call targets, phi labels and GEP types belong to separate index spaces.
+macro_rules! visit_operand_slots {
+    ($op:expr, $visit:expr) => {{
+        let mut visit = $visit;
+        match $op {
+            Op::Phi(edges) => {
+                for (value, _) in edges {
+                    visit(value);
+                }
+            }
+            Op::Gep(_, pointer, indices) => {
+                visit(pointer);
+                for index in indices {
+                    visit(index);
+                }
+            }
+            Op::Call(_, args) => {
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            Op::Select(x, y, z) | Op::CmpXchg(x, y, z) => {
+                visit(x);
+                visit(y);
+                visit(z);
+            }
+            Op::Store(x, y) | Op::AtomicRmw(_, x, y) | Op::Bin(_, x, y) | Op::Cmp(_, x, y) => {
+                visit(x);
+                visit(y);
+            }
+            Op::Load(x) | Op::Extract(x, _) | Op::Cast(_, x) => visit(x),
+        }
+    }};
+}
+
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
-    match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
-            f(*a);
-            f(*b);
-        }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
-        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
-            f(*a);
-            f(*b);
-            f(*c);
-        }
-        Op::Call(_, args) => args.iter().copied().for_each(f),
-        Op::Phi(inc) => inc.iter().for_each(|x| f(x.0)),
-        Op::Gep(_, p, idx) => {
-            f(*p);
-            idx.iter().copied().for_each(f);
-        }
-    }
+    visit_operand_slots!(op, |slot: &V| f(*slot));
+}
+
+fn rewrite_operands(op: &mut Op, mut transform: impl FnMut(V) -> V) {
+    visit_operand_slots!(op, |slot: &mut V| *slot = transform(*slot));
 }
 
 /// Shared control-flow & Cooper-Harvey-Kennedy immediate-dominator analysis
@@ -1682,18 +1836,13 @@ pub(super) struct CfgGraph {
 }
 
 impl CfgGraph {
-    pub(super) fn build<S: AsRef<[usize]>>(
+    // The writer needs the same traversal order as dominator analysis, but
+    // neither immediate dominators nor a vector per predecessor list.
+    fn reverse_postorder<S: AsRef<[usize]>>(
         node_count: usize,
         root: usize,
         succ_fn: impl Fn(usize) -> S,
-    ) -> CfgGraph {
-        if node_count == 0 {
-            return CfgGraph {
-                rpo: Vec::new(),
-                preds: Vec::new(),
-                idom: Vec::new(),
-            };
-        }
+    ) -> Vec<usize> {
         let mut visited = vec![false; node_count];
         let mut rpo = Vec::with_capacity(node_count);
         let mut dfs: Vec<(usize, usize)> = vec![(root, 0)];
@@ -1716,6 +1865,22 @@ impl CfgGraph {
             }
         }
         rpo.reverse();
+        rpo
+    }
+
+    pub(super) fn build<S: AsRef<[usize]>>(
+        node_count: usize,
+        root: usize,
+        succ_fn: impl Fn(usize) -> S,
+    ) -> CfgGraph {
+        if node_count == 0 {
+            return CfgGraph {
+                rpo: Vec::new(),
+                preds: Vec::new(),
+                idom: Vec::new(),
+            };
+        }
+        let rpo = Self::reverse_postorder(node_count, root, &succ_fn);
 
         let mut rank = vec![usize::MAX; node_count];
         for (pos, &node) in rpo.iter().enumerate() {
@@ -1787,195 +1952,471 @@ impl CfgGraph {
     }
 }
 
-/// Rewrites every value operand read by `op` in place using `transform`.
-fn rewrite_operands(op: &mut Op, mut transform: impl FnMut(V) -> V) {
-    match op {
-        Op::Bin(_, lhs, rhs)
-        | Op::Cmp(_, lhs, rhs)
-        | Op::Store(lhs, rhs)
-        | Op::AtomicRmw(_, lhs, rhs) => {
-            *lhs = transform(*lhs);
-            *rhs = transform(*rhs);
-        }
-        Op::Cast(_, src) | Op::Extract(src, _) | Op::Load(src) => *src = transform(*src),
-        Op::Select(x, y, z) | Op::CmpXchg(x, y, z) => {
-            *x = transform(*x);
-            *y = transform(*y);
-            *z = transform(*z);
-        }
-        Op::Call(_, call_args) => {
-            for slot in call_args {
-                *slot = transform(*slot);
-            }
-        }
-        Op::Phi(edges) => {
-            for (val, _) in edges {
-                *val = transform(*val);
-            }
-        }
-        Op::Gep(_, base, indices) => {
-            *base = transform(*base);
-            for slot in indices {
-                *slot = transform(*slot);
-            }
-        }
-    }
-}
-
-/// A block's successors (at most two), without allocating.
-pub(super) struct Succs {
-    to: [usize; 2],
-    len: usize,
+/// An owned, allocation-free successor slice. Its shape encodes the arity
+/// so an absent edge can never appear as a spurious branch to block zero.
+pub(super) enum Succs {
+    Exit,
+    Jump(usize),
+    Branch([usize; 2]),
 }
 
 impl std::ops::Deref for Succs {
     type Target = [usize];
-    fn deref(&self) -> &[usize] {
-        &self.to[..self.len]
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Exit => &[],
+            Self::Jump(dst) => std::slice::from_ref(dst),
+            Self::Branch(pair) => pair,
+        }
     }
 }
 
 impl AsRef<[usize]> for Succs {
     fn as_ref(&self) -> &[usize] {
-        &self.to[..self.len]
+        self
     }
 }
 
 fn successors(term: Option<Term>) -> Succs {
     match term {
-        Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
-        Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
-        _ => Succs { to: [0, 0], len: 0 },
+        None | Some(Term::Ret) => Succs::Exit,
+        Some(Term::CondBr(_, yes, no)) => Succs::Branch([yes, no]),
+        Some(Term::Br(dst)) => Succs::Jump(dst),
     }
 }
 
-/// LLVM's signed VBR operand: magnitude shifted left, sign in bit 0.
-fn signed(v: i64) -> u64 {
-    if v >= 0 {
-        (v as u64) << 1
-    } else {
-        (v.unsigned_abs() << 1) | 1
-    }
+/// LLVM rotates the sign into bit zero after taking the magnitude. The
+/// magnitude of i64::MIN loses its high bit, giving the reserved code 1.
+fn signed(value: i64) -> u64 {
+    (value.unsigned_abs() << 1) | u64::from(value.is_negative())
 }
 
-/// The bitstream: little-endian 32-bit words filled from bit 0.
-#[derive(Default)]
+/// The output buffer is also the destination for block-length fixups. Only
+/// the uncommitted suffix (0..63 bits) lives outside the final allocation.
 struct Writer {
-    words: Vec<u32>,
-    cur: u64,
-    bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
-    stack: Vec<(u32, usize)>,
+    bytes: Vec<u8>,
+    lane: u64,
+    used: u32,
+    code_width: u32,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self::preallocated(0)
+    }
 }
 
 impl Writer {
     fn preallocated(word_hint: usize) -> Self {
         Self {
-            words: Vec::with_capacity(word_hint),
-            cur: 0,
-            bits: 0,
-            stack: Vec::with_capacity(8),
+            bytes: Vec::with_capacity(word_hint.saturating_mul(4)),
+            lane: 0,
+            used: 0,
+            code_width: 2,
         }
     }
 
     #[inline]
-    fn width(&self) -> u32 {
-        self.stack.last().map_or(2, |b| b.0)
+    fn bits(&mut self, field: u64, count: u32) {
+        debug_assert!((1..64).contains(&count) && field >> count == 0);
+        let filled = self.used + count;
+        let low = self.lane | (field << self.used);
+        self.used = filled % 64;
+        self.lane = if filled < 64 {
+            low
+        } else {
+            self.bytes.extend_from_slice(&low.to_le_bytes());
+            // Only the new field can straddle the boundary. Shifting it by
+            // its full width on an exact fit produces an empty next lane.
+            field >> (count - self.used)
+        };
     }
 
+    /// Pack two groups per iteration for multi-group operands. In particular
+    /// every byte in a string takes a single append, even above 0x1f.
     #[inline]
-    fn emit(&mut self, val: u64, width: u32) {
-        debug_assert!(width > 0 && width <= 32 && (val >> width) == 0);
-        self.cur |= val << self.bits;
-        self.bits += width;
-        if self.bits > 31 {
-            self.words.push(self.cur as u32);
-            self.cur >>= 32;
-            self.bits -= 32;
-        }
-    }
-
-    #[inline]
-    fn vbr(&mut self, mut val: u64, width: u32) {
-        let cont_bit = 1u64 << (width - 1);
-        let chunk_mask = cont_bit - 1;
-        loop {
-            if val < cont_bit {
-                self.emit(val, width);
-                break;
+    fn vbr<const WIDTH: u32>(&mut self, mut value: u64) {
+        let payload = WIDTH - 1;
+        let more = 1 << payload;
+        let mask = more - 1;
+        while value >= more {
+            let lo = (value & mask) | more;
+            let hi = (value >> payload) & mask;
+            value >>= 2 * payload;
+            let pair = lo | (hi << WIDTH);
+            if value == 0 {
+                self.bits(pair, 2 * WIDTH);
+                return;
             }
-            self.emit((val & chunk_mask) | cont_bit, width);
-            val >>= width - 1;
+            self.bits(pair | (more << WIDTH), 2 * WIDTH);
         }
+        self.bits(value, WIDTH);
     }
 
     fn align(&mut self) {
-        if self.bits > 0 {
-            self.words.push(self.cur as u32);
-            self.cur = 0;
-            self.bits = 0;
+        let n = self.used.div_ceil(32) as usize * 4;
+        if n != 0 {
+            self.bytes.extend_from_slice(&self.lane.to_le_bytes()[..n]);
+            self.lane = 0;
+            self.used = 0;
         }
     }
 
-    fn bytes(&mut self, b: &[u8]) {
-        for &x in b {
-            self.emit(u64::from(x), 8);
-        }
-    }
-
-    fn enter(&mut self, id: u64, width: u32) {
-        self.emit(1, self.width()); // ENTER_SUBBLOCK
-        self.vbr(id, 8);
-        self.vbr(u64::from(width), 4);
+    /// ENTER_SUBBLOCK uses the parent's code width. The length counts only
+    /// the child's word-aligned body, including its END_BLOCK marker.
+    fn block(&mut self, id: u64, width: u32, body: impl FnOnce(&mut Self)) {
+        self.bits(1, self.code_width);
+        self.vbr::<8>(id);
+        self.vbr::<4>(u64::from(width));
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
-    }
-
-    fn exit(&mut self) {
-        self.emit(0, self.width()); // END_BLOCK
+        let offset = self.bytes.len();
+        self.bytes.extend_from_slice(&[0; 4]);
+        let parent = std::mem::replace(&mut self.code_width, width);
+        body(self);
+        self.bits(0, width);
+        self.code_width = parent;
         self.align();
-        let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = (self.bytes.len() - offset - 4) / 4;
+        self.bytes[offset..offset + 4].copy_from_slice(&(words as u32).to_le_bytes());
     }
 
-    /// An unabbreviated record.
-    fn record(&mut self, code: u64, ops: &[u64]) {
-        self.emit(3, self.width());
-        self.vbr(code, 6);
-        self.vbr(ops.len() as u64, 6);
-        for &o in ops {
-            self.vbr(o, 6);
+    #[inline]
+    fn header(&mut self, code: u64, count: usize) {
+        const UNABBREV_RECORD: u64 = 3;
+        // Both header fields normally fit one VBR6 group.
+        if code < 32 && count < 32 {
+            let fields = code | ((count as u64) << 6);
+            self.bits(
+                UNABBREV_RECORD | (fields << self.code_width),
+                self.code_width + 12,
+            );
+        } else {
+            self.bits(UNABBREV_RECORD, self.code_width);
+            self.vbr::<6>(code);
+            self.vbr::<6>(count as u64);
         }
     }
 
-    /// Streams an unabbreviated record whose operands are `head` followed by each
-    /// raw byte of `payload` encoded as VBR6 without allocating an intermediate buffer.
+    #[inline]
+    fn record(&mut self, code: u64, fields: &[u64]) {
+        self.header(code, fields.len());
+        for &value in fields {
+            self.vbr::<6>(value);
+        }
+    }
+
+    /// Encode a fixed prefix followed by a mapped slice, without building a
+    /// separate list of u64 operands for calls, aggregates or long strings.
+    fn sequence<T>(&mut self, code: u64, prefix: &[u64], tail: &[T], map: impl Fn(&T) -> u64) {
+        self.header(code, prefix.len() + tail.len());
+        for &value in prefix {
+            self.vbr::<6>(value);
+        }
+        for item in tail {
+            self.vbr::<6>(map(item));
+        }
+    }
+
     fn emit_byte_record(&mut self, code: u64, head: &[u64], payload: &[u8]) {
-        self.emit(3, self.width());
-        self.vbr(code, 6);
-        self.vbr((head.len() + payload.len()) as u64, 6);
-        for &word in head {
-            self.vbr(word, 6);
-        }
-        for &byte in payload {
-            self.vbr(u64::from(byte), 6);
-        }
+        self.sequence(code, head, payload, |&b| u64::from(b));
     }
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut bytes = Vec::with_capacity(self.words.len() * 4);
-        for word in self.words {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        bytes
+        self.bytes
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // One module exercises all instruction forms. Deliberately build blocks
+    // out of layout order, with both an unused phi and a folded loop latch.
+    fn writer_fixture(native: bool) -> Module {
+        let mut m = Module {
+            fp32_ftz: native,
+            native_16bit: native,
+            fast_math: if native { 0x1f } else { 0 },
+            ..Module::default()
+        };
+        let entry = m.new_block();
+        let exit = m.new_block();
+        let header = m.new_block();
+        let latch = m.new_block();
+        let step = m.new_block();
+        let _unreachable = m.new_block();
+
+        let i = m.int(32);
+        let void = m.void();
+        let main_sig = m.func_ty(void, vec![]);
+        m.ptr(main_sig);
+        let main = m.function("main", main_sig, None, true);
+        let f = m.float();
+        let pair = m.named_struct("pair", vec![i, f]);
+        let sig = m.func_ty(pair, vec![i, f]);
+        let read = m.function("read", sig, Some(Attr::ReadOnly), false);
+        let sink_sig = m.func_ty(void, vec![i]);
+        let sink = m.function("sink", sink_sig, Some(Attr::NoDuplicate), false);
+
+        let arr = m.array(2, i);
+        let shared = m.global("shared", arr, 3);
+        let neg = m.i32(u32::MAX);
+        let one = m.i32(1);
+        let table = m.aggregate(arr, &[neg, one]);
+        let data = m.constant_global("data", table);
+        let wide = m.int(64);
+        m.int_const(wide, i64::MIN);
+        m.int_const(wide, i64::MAX);
+        m.i16(0x8000);
+        m.i8(0x80);
+        m.bool(true);
+        let double = m.double();
+        let vector = m.vector(2, double);
+        m.undef(vector);
+        let half = m.f16(0x8000);
+        let payload = m.f32(0x7fc0_1234);
+        let begin = m.element(entry, data, one);
+        let initial = m.load(entry, begin);
+        m.terminate(entry, Term::Br(header));
+
+        let phi = m.phi(header, i);
+        let unused = m.phi(header, i);
+        m.set_phi(unused, vec![(initial, entry), (unused, latch)]);
+        let cond = m.cmp(header, pred::SLT, phi, one);
+        m.terminate(header, Term::CondBr(cond, step, exit));
+        let addr = m.element(step, shared, phi);
+        m.store(step, addr, phi);
+        let old = m.atomic(step, Rmw::Xor, addr, one);
+        let seen = m.cmpxchg(step, addr, old, neg);
+        let pick = m.select(step, cond, seen, phi);
+        let h = m.bin(step, Bin::Mul, half, half);
+        let promoted = m.cast(step, Cast::FpExt, h, f);
+        let sum = m.bin(step, Bin::Add, promoted, payload);
+        let result = m.call(step, read, vec![pick, sum]);
+        let part = m.extract(step, result, 0);
+        m.call(step, sink, vec![part]);
+        let next = m.bin(step, Bin::Add, part, one);
+        m.terminate(step, Term::Br(latch));
+        m.terminate(latch, Term::Br(header));
+        m.set_phi(phi, vec![(initial, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+
+        let label = m.md_str("test\0\u{03b1}");
+        let function = m.md_value(main);
+        let constant = m.md_value(table);
+        let global = m.md_value(shared);
+        let node = m.md_node(vec![
+            Some(label),
+            None,
+            Some(function),
+            Some(constant),
+            Some(global),
+        ]);
+        m.named_md("dx.test", vec![node]);
+        m
+    }
+
+    #[test]
+    fn complete_module_matches_golden_bitcode() {
+        let streams = [false, true].map(|native| {
+            let module = writer_fixture(native);
+            let bytes = module.write();
+            assert_eq!(bytes, module.write());
+            (bytes.len(), blake3::hash(&bytes).to_hex().to_string())
+        });
+        // Complete byte-stream lengths and BLAKE3 digests from faa740e.
+        assert_eq!(
+            streams,
+            [
+                (
+                    960,
+                    "ba34e64eff0a20deb25fd0d547b06a92703a12f23cc4b92b9ff050a6041c0424".into()
+                ),
+                (
+                    1008,
+                    "e2482ce68a0c0af3114e95f6cc18ad3f3a17640dce42055c43eca5d2baed25b7".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_length_words_and_vbr_boundaries() {
+        // Packed independently as a sequence of low-bit-first fields. The
+        // child header straddles two words and the END markers pad separately.
+        let expected: [u32; 11] = [
+            0x0000_0c21,
+            0x0000_0009,
+            0x0830_02fb,
+            0x0001_0060,
+            0x0000_0005,
+            0xf006_0603,
+            0x81ff_c181,
+            0xffff_f060,
+            0xffff_ffff,
+            0x00ff_ffff,
+            0x0000_000b,
+        ];
+        let mut w = Writer::default();
+        w.block(MODULE_BLOCK, 3, |w| {
+            w.record(31, &[32]);
+            w.block(128, 4, |w| w.record(32, &[0, 31, 32, 1023, 1024, u64::MAX]));
+            w.record(1, &[]);
+        });
+        assert_eq!(w.finish(), expected.map(u32::to_le_bytes).concat());
+    }
+
+    #[test]
+    fn signed_encoding_includes_the_minimum_integer_escape() {
+        assert_eq!(
+            [i64::MIN, -2, -1, 0, 1, 2, i64::MAX].map(signed),
+            [1, 5, 3, 0, 2, 4, u64::MAX - 1]
+        );
+    }
+
+    #[test]
+    fn unused_phi_cycles_do_not_change_the_stream() {
+        let mut module = writer_fixture(false);
+        let stream = module.write();
+        let i = module.int(32);
+        let first = module.phi(2, i);
+        let second = module.phi(2, i);
+        module.set_phi(first, vec![(second, 3)]);
+        module.set_phi(second, vec![(first, 3)]);
+        assert_eq!(module.write(), stream);
+    }
+
+    #[test]
+    fn vbr_round_trips_at_every_bit_offset_with_minimal_groups() {
+        // Decode individual bits independently of the writer's lane size.
+        fn check<const W: u32>(value: u64) {
+            let payload = W - 1;
+            let groups = (64 - value.leading_zeros()).max(1).div_ceil(payload);
+            for prefix in 0..64 {
+                let mut writer = Writer::default();
+                if prefix != 0 {
+                    writer.bits((1u64 << prefix) - 1, prefix);
+                }
+                writer.vbr::<W>(value);
+                let bytes = writer.finish();
+                let bit = |i: u32| (bytes[(i / 8) as usize] >> (i % 8)) & 1;
+                assert!((0..prefix).all(|i| bit(i) == 1));
+                let mut decoded = 0u128;
+                for group in 0..groups {
+                    let base = prefix + group * W;
+                    for j in 0..payload {
+                        decoded |= u128::from(bit(base + j)) << (group * payload + j);
+                    }
+                    assert_eq!(bit(base + payload), u8::from(group + 1 < groups));
+                }
+                assert_eq!(decoded, u128::from(value));
+                let end = prefix + groups * W;
+                let padded = end.next_multiple_of(32);
+                assert_eq!(bytes.len(), (padded / 8) as usize);
+                assert!((end..padded).all(|i| bit(i) == 0));
+            }
+        }
+        for value in [0, 1, 7, 8, 31, 32, 127, 128, 1023, 1024, 1 << 63, u64::MAX] {
+            check::<4>(value);
+            check::<6>(value);
+            check::<8>(value);
+        }
+    }
+
+    #[test]
+    fn interning_respects_width_sign_and_late_payload_fixups() {
+        let mut m = Module::default();
+        let values = [
+            m.bool(true),
+            m.i8(0xff),
+            m.i16(0xffff),
+            m.i32(u32::MAX),
+            m.i8(0x80),
+            m.i16(0x8000),
+            m.i32(0x8000_0000),
+        ];
+        for (i, value) in values.into_iter().enumerate() {
+            let expected = [-1, -1, -1, -1, -128, -32768, -2147483648][i];
+            assert_eq!(value, V::Const(i as u32));
+            assert_eq!(m.int_value(value), Some(expected));
+            assert_eq!(m.int_const(m.type_of(value), expected), value);
+        }
+        let i32_ty = m.int(32);
+        let array = m.array(1, i32_ty);
+        let placeholder = m.aggregate(array, &values[3..4]);
+        let actual = m.aggregate(array, &values[6..]);
+        let table = m.constant_global("table", placeholder);
+        m.replace_const(placeholder, actual);
+        assert_ne!(placeholder, actual);
+        assert_eq!(placeholder, m.aggregate(array, &values[3..4]));
+        assert_eq!(actual, m.aggregate(array, &values[6..]));
+        assert_eq!(m.consts[7], m.consts[8]);
+        assert_eq!(m.globals[0].init, placeholder.constant_id());
+        assert_eq!(m.type_of(table), m.ptr(array));
+    }
+
+    #[test]
+    fn branch_only_phi_survives_and_folded_edges_use_opposite_labels() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let header = m.new_block();
+        let step = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        let flag = m.phi(header, m.type_of(yes));
+        m.set_phi(flag, vec![(yes, entry), (no, latch)]);
+        m.terminate(entry, Term::Br(header));
+        m.terminate(header, Term::CondBr(flag, step, exit));
+        m.terminate(step, Term::Br(latch));
+        m.terminate(latch, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        let plan = Bitcode::plan(&m);
+        assert_eq!(plan.absolute(flag), plan.first_result);
+        assert_eq!(plan.layout.order, [entry, header, exit, step]);
+        assert_eq!(plan.layout.labels[latch].target, 1);
+        assert_eq!(plan.layout.labels[latch].source, 3);
+
+        // Identical branch arms are still two edges, not a unique predecessor.
+        m.terminate(step, Term::CondBr(yes, latch, latch));
+        assert_eq!(
+            Layout::build(&m.blocks).order,
+            [entry, header, exit, step, latch]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "forward reference outside a phi")]
+    fn result_cannot_be_used_before_its_block() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let later = m.new_block();
+        let one = m.i32(1);
+        let future = m.bin(later, Bin::Add, one, one);
+        m.bin(entry, Bin::Mul, future, one);
+        m.terminate(entry, Term::Br(later));
+        m.terminate(later, Term::Ret);
+        m.write();
+    }
+
+    #[test]
+    #[should_panic(expected = "use of a void value")]
+    fn void_call_has_no_serialized_result() {
+        let mut m = Module::default();
+        let block = m.new_block();
+        let void = m.void();
+        let signature = m.func_ty(void, Vec::new());
+        let callee = m.function("barrier", signature, Some(Attr::NoDuplicate), false);
+        let value = m.call(block, callee, Vec::new());
+        let i = m.int(32);
+        m.cast(block, Cast::Bitcast, value, i);
+        m.terminate(block, Term::Ret);
+        m.write();
+    }
 
     struct ByteRecordCase {
         head: &'static [u64],
@@ -1996,24 +2437,18 @@ mod tests {
         ];
         for case in &cases {
             let mut fast_writer = Writer::preallocated(32);
-            fast_writer.enter(MODULE_BLOCK, 3);
-            fast_writer.emit_byte_record(6, case.head, case.payload);
-            fast_writer.exit();
+            fast_writer.block(MODULE_BLOCK, 3, |w| {
+                w.emit_byte_record(6, case.head, case.payload)
+            });
             let actual = fast_writer.finish();
 
             let mut baseline = Writer::default();
-            baseline.enter(MODULE_BLOCK, 3);
             let mut flat = Vec::with_capacity(case.head.len() + case.payload.len());
             flat.extend_from_slice(case.head);
             flat.extend(case.payload.iter().map(|&byte| u64::from(byte)));
-            baseline.record(6, &flat);
-            baseline.exit();
+            baseline.block(MODULE_BLOCK, 3, |w| w.record(6, &flat));
             baseline.align();
-            let reference: Vec<u8> = baseline
-                .words
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect();
+            let reference = baseline.bytes;
             assert_eq!(actual, reference);
         }
     }

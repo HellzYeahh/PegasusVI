@@ -122,23 +122,29 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let mut index = DisasmIndex::new(code.len());
-    let mut pending = vec![0usize];
-    while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || !index.visited(offset) {
-            let inst = instruction(code, offset)?;
-            let next = offset + 4 * inst.words.len();
-            let flow = control(&inst, code.len(), |at| index.nearest_before(at))?;
-            index.record(offset, inst);
-            match flow {
-                Flow::Next => offset = next,
-                Flow::Stop => break,
-                Flow::Jump(target) => offset = target,
-                Flow::Branch(target) => {
-                    pending.push(target);
-                    offset = next;
-                }
-            }
+    // Follow one path directly. Only a distinct taken edge needs stack space.
+    // Fallthrough first, then LIFO, determines both far-jump history and errors.
+    let mut deferred = Vec::new();
+    let mut cursor = Some(0);
+    while let Some(offset) = cursor.take().or_else(|| deferred.pop()) {
+        if index.visited(offset) {
+            continue;
         }
+        let inst = instruction(code, offset)?;
+        let next = offset + 4 * inst.words.len();
+        let flow = control(&inst, code.len(), |at| index.nearest_before(at))?;
+        index.record(offset, inst);
+        cursor = match flow {
+            Flow::Stop => None,
+            Flow::Jump(target) => Some(target),
+            Flow::Next => Some(next),
+            Flow::Branch(target) => {
+                if target != next {
+                    deferred.push(target);
+                }
+                Some(next)
+            }
+        };
     }
     index.finish()
 }
@@ -161,34 +167,30 @@ pub(crate) fn control<'a>(
     len: usize,
     before: impl Fn(usize) -> Option<&'a Instruction>,
 ) -> Result<Flow, ShaderError> {
-    Ok(match flow(inst, inst.offset + 4 * inst.words.len(), len)? {
-        Flow::Stop if inst.name() == Some("s_setpc_b64") => {
-            far_jump(before, inst, len)?.map_or(Flow::Stop, Flow::Jump)
+    // Only scalar instructions redirect control. Resolve a relative
+    // displacement only after identifying a direct transfer.
+    let branch = match inst.encoding {
+        Encoding::Sopp => match inst.name() {
+            Some("s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end") => {
+                return Ok(Flow::Stop);
+            }
+            Some("s_branch") => Flow::Jump,
+            Some(op) if op.starts_with("s_cbranch_") => Flow::Branch,
+            _ => return Ok(Flow::Next),
+        },
+        Encoding::Sopk if inst.name() == Some("s_call_b64") => Flow::Branch,
+        Encoding::Sop1 if inst.name() == Some("s_setpc_b64") => {
+            return Ok(far_jump(before, inst, len)?.map_or(Flow::Stop, Flow::Jump));
         }
-        flow => flow,
-    })
-}
-
-fn flow(inst: &Instruction, next: usize, len: usize) -> Result<Flow, ShaderError> {
-    let target = || {
-        let delta = 4 * i64::from(inst.words[0] as u16 as i16);
-        usize::try_from(next as i64 + delta)
-            .ok()
-            .filter(|&t| t < len)
-            .ok_or(isa(inst.offset, "branch target outside the code"))
+        _ => return Ok(Flow::Next),
     };
-    Ok(match (inst.encoding, inst.name().unwrap_or("")) {
-        (
-            Encoding::Sopp,
-            "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end",
-        ) => Flow::Stop,
-        (Encoding::Sopp, "s_branch") => Flow::Jump(target()?),
-        (Encoding::Sopp, name) if name.starts_with("s_cbranch_") => Flow::Branch(target()?),
-        (Encoding::Sopk, "s_call_b64") => Flow::Branch(target()?),
-        // Indirect jump; `decode` resolves the compiler's far-jump form.
-        (Encoding::Sop1, "s_setpc_b64") => Flow::Stop,
-        _ => Flow::Next,
-    })
+    let displacement = isize::from(inst.words[0] as i16) * 4;
+    inst.offset
+        .checked_add(inst.words.len() * 4)
+        .and_then(|pc| pc.checked_add_signed(displacement))
+        .filter(|&pc| pc < len)
+        .map(branch)
+        .ok_or(isa(inst.offset, "branch target outside the code"))
 }
 
 /// Resolves the far jump compilers emit beyond the reach of a branch offset:
@@ -201,134 +203,143 @@ fn far_jump<'a>(
     setpc: &Instruction,
     len: usize,
 ) -> Result<Option<usize>, ShaderError> {
-    let n = setpc.words[0] & 0xFF;
-    let mut delta = None;
+    let pair = setpc.words[0] & 0xff;
     let mut at = setpc.offset;
+    let mut delta = None;
     for _ in 0..4 {
-        let Some(prev) = before(at) else {
+        let Some(prev) = before(at) else { break };
+        if at.checked_sub(prev.words.len() * 4) != Some(prev.offset) {
             break;
-        };
-        if prev.offset + 4 * prev.words.len() != at {
-            break;
-        }
-        let w = prev.words[0];
-        let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
-        match (prev.encoding, prev.name()) {
-            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
-                if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
-            {
-                // The low dword of a signed 64-bit offset: a backward jump
-                // adds a negative one (its high dword is -1).
-                let literal = i64::from(prev.words[1] as i32);
-                delta = Some(if op == "s_add_u32" { literal } else { -literal });
-            }
-            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
-                let Some(delta) = delta else { break };
-                // s_getpc_b64 yields the address of the instruction after it.
-                return usize::try_from(prev.offset as i64 + 4 + delta)
-                    .ok()
-                    .filter(|&t| t < len)
-                    .map(Some)
-                    .ok_or(isa(setpc.offset, "far jump target outside the code"));
-            }
-            _ => {}
         }
         at = prev.offset;
+        let word = prev.words[0];
+        if (word >> 16) & 0x7f != pair {
+            continue;
+        }
+        if prev.encoding == Encoding::Sop1 && prev.name() == Some("s_getpc_b64") {
+            let Some(bytes) = delta else { break };
+            // GETPC returns the address immediately after itself.
+            let target = at as i64 + 4 + bytes;
+            return usize::try_from(target)
+                .ok()
+                .filter(|&pc| pc < len)
+                .map(Some)
+                .ok_or(isa(setpc.offset, "far jump target outside the code"));
+        }
+        if delta.is_none() && prev.encoding == Encoding::Sop2 && word & 0xffff == (0xff00 | pair) {
+            // The closest adjustment of the low half supplies the signed displacement.
+            let imm = i64::from(prev.words[1] as i32);
+            delta = match prev.name() {
+                Some("s_add_u32") => Some(imm),
+                Some("s_sub_u32") => Some(-imm),
+                _ => None,
+            };
+        }
     }
     Ok(None)
 }
 
+// Short ALU forms may consume one extension dword. Multiple literal
+// selectors in one operation still refer to the same word.
+fn scalar(w: u32) -> (Encoding, u32, usize) {
+    let literal = w as u8 == 0xff;
+    let pair = literal || (w >> 8) as u8 == 0xff;
+    let (encoding, op, extra) = match w >> 23 {
+        0x17f => (Encoding::Sopp, w >> 16 & 127, false),
+        0x17e => (Encoding::Sopc, w >> 16 & 127, pair),
+        0x17d => (Encoding::Sop1, w >> 8 & 255, literal),
+        0x160.. => {
+            let op = w >> 23 & 31;
+            let extra = name(Encoding::Sopk, op as u16) == Some("s_setreg_imm32_b32");
+            (Encoding::Sopk, op, extra)
+        }
+        _ => (Encoding::Sop2, w >> 23 & 127, pair),
+    };
+    (encoding, op, 1 + usize::from(extra))
+}
+
+fn vector(w: u32) -> (Encoding, u32, usize) {
+    let (encoding, op) = match w >> 25 {
+        0x3f => (Encoding::Vop1, w >> 9 & 255),
+        0x3e => (Encoding::Vopc, w >> 17 & 255),
+        op => (Encoding::Vop2, op),
+    };
+    // SDWA, DPP16, DPP8 (including fetch-inactive), and literal.
+    let extended = matches!(w & 0x1ff, 0xf9 | 0xfa | 0xe9 | 0xea | 0xff)
+        || (encoding == Encoding::Vop2
+            && matches!(
+                name(encoding, op as u16),
+                Some(
+                    "v_madmk_f32"
+                        | "v_madak_f32"
+                        | "v_fmamk_f32"
+                        | "v_fmaak_f32"
+                        | "v_madmk_f16"
+                        | "v_madak_f16"
+                        | "v_fmamk_f16"
+                        | "v_fmaak_f16"
+                )
+            ));
+    (encoding, op, 1 + usize::from(extended))
+}
+
 fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
-    let word = |i: usize| {
-        code.get(offset + 4 * i..offset + 4 * i + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-            .ok_or(isa(offset, "instruction runs past the end of the code"))
+    let truncated = || isa(offset, "instruction runs past the end of the code");
+    let (available, _) = code.get(offset..).ok_or_else(truncated)?.as_chunks::<4>();
+    let w = u32::from_le_bytes(*available.first().ok_or_else(truncated)?);
+    let second = || {
+        available
+            .get(1)
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(truncated)
     };
-    let w = word(0)?;
-    let (encoding, opcode, len) = if w >> 31 == 0 {
-        let src0 = w & 0x1FF;
-        // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
-        let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
-        match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
-            0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
-            op => {
-                let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
-                    matches!(
-                        n,
-                        "v_madmk_f32"
-                            | "v_madak_f32"
-                            | "v_fmamk_f32"
-                            | "v_fmaak_f32"
-                            | "v_madmk_f16"
-                            | "v_madak_f16"
-                            | "v_fmamk_f16"
-                            | "v_fmaak_f16"
-                    )
-                });
-                (Encoding::Vop2, op, 1 + extra.max(usize::from(mk_ak)))
+    let op = (w >> 18) & 0x7f;
+    let (encoding, opcode, len) = match w >> 26 {
+        0..=0x1f => vector(w),
+        0x20..=0x2f => scalar(w),
+        0x32 => (Encoding::Vintrp, w >> 16 & 3, 1),
+        0x33 | 0x35 => {
+            let src = second()?;
+            let literal = (0..3).any(|i| (src >> (9 * i)) & 0x1ff == 0xff);
+            let len = 2 + usize::from(literal);
+            if w >> 26 == 0x33 {
+                (Encoding::Vop3p, w >> 16 & 0x7f, len)
+            } else {
+                (Encoding::Vop3, w >> 16 & 0x3ff, len)
             }
         }
-    } else if w >> 30 == 0b10 {
-        let literal = |srcs: &[u32]| 1 + usize::from(srcs.contains(&0xFF));
-        match w >> 23 {
-            0x17D => (Encoding::Sop1, (w >> 8) & 0xFF, literal(&[w & 0xFF])),
-            0x17E => (
-                Encoding::Sopc,
-                (w >> 16) & 0x7F,
-                literal(&[w & 0xFF, (w >> 8) & 0xFF]),
-            ),
-            0x17F => (Encoding::Sopp, (w >> 16) & 0x7F, 1),
-            _ if w >> 28 == 0b1011 => {
-                let op = (w >> 23) & 0x1F;
-                let imm32 = name(Encoding::Sopk, op as u16) == Some("s_setreg_imm32_b32");
-                (Encoding::Sopk, op, 1 + usize::from(imm32))
-            }
-            _ => (
-                Encoding::Sop2,
-                (w >> 23) & 0x7F,
-                literal(&[w & 0xFF, (w >> 8) & 0xFF]),
-            ),
+        0x36 => (Encoding::Ds, w >> 18 & 0xff, 2),
+        0x37 => {
+            let segment = match w >> 14 & 3 {
+                0 => Encoding::Flat,
+                1 => Encoding::Scratch,
+                2 => Encoding::Global,
+                _ => return Err(isa(offset, "reserved FLAT segment")),
+            };
+            (segment, op, 2)
         }
-    } else {
-        let vop3 =
-            |w1: u32| 2 + usize::from([w1, w1 >> 9, w1 >> 18].iter().any(|s| s & 0x1FF == 0xFF));
-        match w >> 26 {
-            0x32 => (Encoding::Vintrp, (w >> 16) & 0x3, 1),
-            0x33 => (Encoding::Vop3p, (w >> 16) & 0x7F, vop3(word(1)?)),
-            0x35 => (Encoding::Vop3, (w >> 16) & 0x3FF, vop3(word(1)?)),
-            0x36 => (Encoding::Ds, (w >> 18) & 0xFF, 2),
-            0x37 => {
-                let encoding = match (w >> 14) & 3 {
-                    0 => Encoding::Flat,
-                    1 => Encoding::Scratch,
-                    2 => Encoding::Global,
-                    _ => return Err(isa(offset, "reserved FLAT segment")),
-                };
-                (encoding, (w >> 18) & 0x7F, 2)
-            }
-            0x38 => (Encoding::Mubuf, (w >> 18) & 0x7F | (w >> 25 & 1) << 7, 2),
-            0x3A => (
-                Encoding::Mtbuf,
-                (w >> 16) & 0x7 | (word(1)? >> 21 & 1) << 3,
-                2,
-            ),
-            // Bits 2:1 count extra dwords of non-sequential address registers.
-            0x3C => (
+        0x38 => (Encoding::Mubuf, w >> 18 & 0xff, 2),
+        0x3a => (Encoding::Mtbuf, (w >> 16 & 7) | (second()? >> 18 & 8), 2),
+        0x3c => {
+            let address_words = (w >> 1) & 3;
+            (
                 Encoding::Mimg,
-                (w >> 18) & 0x7F | (w & 1) << 7,
-                2 + (w as usize >> 1 & 3),
-            ),
-            0x3D => (Encoding::Smem, (w >> 18) & 0xFF, 2),
-            0x3E => (Encoding::Exp, 0, 2),
-            _ => return Err(isa(offset, "unknown encoding")),
+                op | ((w & 1) << 7),
+                2 + address_words as usize,
+            )
         }
+        0x3d => (Encoding::Smem, w >> 18 & 0xff, 2),
+        0x3e => (Encoding::Exp, 0, 2),
+        _ => return Err(isa(offset, "unknown encoding")),
     };
+    // Reject short payloads before allocating or decoding their operands.
+    let words = available.get(..len).ok_or_else(truncated)?;
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words: words.iter().copied().map(u32::from_le_bytes).collect(),
     })
 }
 
@@ -538,6 +549,18 @@ mod tests {
     }
 
     #[test]
+    fn branch_errors_follow_fallthrough_then_newest_target() {
+        // The outer target precedes the inner one in memory. Turn each
+        // failing path into a self-loop to force resumption of the next.
+        let mut words = [0xbf85_0002, 0xbf85_0002, u32::MAX, u32::MAX, u32::MAX];
+        for slot in [2, 4, 3] {
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            assert_eq!(decode(&bytes), Err(isa(slot * 4, "unknown encoding")));
+            words[slot] = 0xbf82_ffff;
+        }
+    }
+
+    #[test]
     fn decoded_branches_come_out_in_offset_order() {
         // Branch over v_add_f32 + s_endpgm to v_mul_f32 + s_endpgm.
         let program_words = [
@@ -593,4 +616,39 @@ mod tests {
             elapsed.as_secs_f64() * 1e6 / runs as f64,
         );
     }
+}
+
+#[test]
+fn instruction_boundaries_and_far_targets() {
+    let decode_words = |words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        decode(&bytes)
+    };
+    let end = 0xbf81_0000;
+    let load = [0xf000_0007, 1, 2, 3, 4, end];
+    for n in 0..5 {
+        assert_eq!(
+            decode_words(&load[..n]),
+            Err(isa(0, "instruction runs past the end of the code"))
+        );
+    }
+    let decoded = decode_words(&load).unwrap();
+    assert_eq!(decoded[0].words, load[..5]);
+    assert_eq!(decoded[0].opcode, 128);
+    assert_eq!(
+        decode_words(&[0xbf85_0001, 0xbe80_03ff, end, end]),
+        Err(isa(8, "a branch lands inside an instruction"))
+    );
+    // GETPC s[2:3], ADD s2, s2, literal, SETPC s[2:3].
+    let mut jump = [0xbe82_1f00, 0x8002_ff02, 16, 0xbe80_2002, 0xffff_ffff, end];
+    let forward = decode_words(&jump).unwrap();
+    assert_eq!(forward.last().unwrap().offset, 20);
+    assert_eq!(forward[1].text(false), "s_add_u32 s2, s2, lit(0x00000010)");
+    jump[2] = (-4i32) as u32;
+    assert_eq!(decode_words(&jump).unwrap().len(), 3);
+    jump[2] = 20;
+    assert_eq!(
+        decode_words(&jump),
+        Err(isa(12, "far jump target outside the code"))
+    );
 }

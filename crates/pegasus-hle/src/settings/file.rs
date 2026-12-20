@@ -1,8 +1,8 @@
 //! Comment-preserving INI parser and serializer for PegasusVI `settings.ini`.
 //!
-//! Stores raw source lines so F1 Settings Menu updates replace individual
-//! `key = value` assignments in place while preserving user comments, section
-//! ordering, and blank lines.
+//! Keeps raw source lines intact so F1 Settings Menu writes update individual
+//! `key = value` assignments in place without discarding comments, blank lines,
+//! or user section layout.
 
 use std::fmt::Write as FmtWrite;
 
@@ -10,7 +10,7 @@ use pegasus_game::settings::{
     Page as TabPage, SETTINGS as ALL_SETTINGS, Setting as SettingSpec, When as ApplyWhen,
 };
 
-/// Parsed `key = value` record with its 1-based line number.
+/// Parsed `key = value` record tagged with its 1-based line number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IniEntry<'a> {
     pub(super) line_no: usize,
@@ -18,13 +18,13 @@ pub(super) struct IniEntry<'a> {
     pub(super) val: &'a str,
 }
 
-/// Line-oriented INI document backing `settings.ini`.
+/// Editable line-oriented INI buffer backing `settings.ini`.
 #[derive(Clone, Debug, Default)]
 pub(super) struct IniDoc {
     rows: Vec<String>,
 }
 
-/// Maps a settings page to its canonical `[section]` header name.
+/// Canonical `[section]` header name for a settings page.
 pub(super) fn section_name(tab: TabPage) -> &'static str {
     match tab {
         TabPage::Display => "display",
@@ -34,133 +34,123 @@ pub(super) fn section_name(tab: TabPage) -> &'static str {
     }
 }
 
-/// Parses a single INI line into `(key, value)` if it is an assignment, stripping
-/// trailing `;` or `#` inline comments.
-fn split_assignment(raw: &str) -> Option<(&str, &str)> {
+/// Extracts `(key, value)` from a non-comment assignment line, stripping any
+/// trailing `;` or `#` inline comment.
+fn parse_key_value(raw: &str) -> Option<(&str, &str)> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || matches!(trimmed.as_bytes()[0], b';' | b'#' | b'[') {
+    let first = *trimmed.as_bytes().first()?;
+    if matches!(first, b';' | b'#' | b'[') {
         return None;
     }
     let (lhs, rhs) = trimmed.split_once('=')?;
-    let val = rhs.split([';', '#']).next().unwrap_or_default().trim();
-    Some((lhs.trim(), val))
+    let clean_val = rhs.split([';', '#']).next().unwrap_or_default().trim();
+    Some((lhs.trim(), clean_val))
 }
 
-fn is_structural_line(raw: &str) -> bool {
+fn is_non_assignment_valid_line(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
+    match trimmed.as_bytes().first().copied() {
+        None | Some(b';' | b'#') => true,
+        Some(b'[') => trimmed.ends_with(']'),
+        _ => false,
     }
-    let first = trimmed.as_bytes()[0];
-    if first == b';' || first == b'#' {
-        return true;
-    }
-    first == b'[' && trimmed.ends_with(']')
 }
 
 impl IniDoc {
-    /// Splits `src` into editable lines without altering user comments or formatting.
+    /// Parses `src` into editable raw lines while keeping all formatting untouched.
     pub(super) fn from_str(src: &str) -> Self {
         Self {
-            rows: src.lines().map(ToOwned::to_owned).collect(),
+            rows: src.lines().map(String::from).collect(),
         }
     }
 
-    /// Yields 1-based line numbers that are neither blank, comments, section headers,
-    /// nor valid `key = value` assignments.
+    /// Yields 1-based line indices that are malformed (not blank, comment,
+    /// closed `[section]` header, or `key = value` assignment).
     pub(super) fn invalid_lines(&self) -> impl Iterator<Item = usize> + '_ {
-        self.rows.iter().enumerate().filter_map(|(idx, row)| {
-            if is_structural_line(row) || split_assignment(row).is_some() {
-                None
-            } else {
-                Some(idx + 1)
-            }
+        self.rows.iter().enumerate().filter_map(|(idx, line)| {
+            let valid = is_non_assignment_valid_line(line) || parse_key_value(line).is_some();
+            (!valid).then_some(idx + 1)
         })
     }
 
     /// Iterates every valid `key = value` entry in file order.
     pub(super) fn pairs(&self) -> impl Iterator<Item = IniEntry<'_>> {
-        self.rows.iter().enumerate().filter_map(|(idx, row)| {
-            let (key, val) = split_assignment(row)?;
+        self.rows.iter().enumerate().filter_map(|(idx, line)| {
+            let (name, val) = parse_key_value(line)?;
             Some(IniEntry {
                 line_no: idx + 1,
-                name: key,
+                name,
                 val,
             })
         })
     }
 
-    /// Updates the last occurrence of `key` in place, or appends `key = value` to
-    /// the end of `tab`'s `[section]` (creating that section if absent).
+    /// Replaces the last existing assignment for `key` in place, or inserts a new
+    /// line at the end of `tab`'s `[section]` (appending that section if missing).
     pub(super) fn upsert(&mut self, key: &str, value: &str, tab: TabPage) {
-        let formatted = format!("{key} = {value}");
-        if let Some(existing_idx) = self
+        let entry_line = format!("{key} = {value}");
+        if let Some(pos) = self
             .rows
             .iter()
-            .rposition(|row| split_assignment(row).is_some_and(|(k, _)| k == key))
+            .rposition(|row| parse_key_value(row).is_some_and(|(k, _)| k == key))
         {
-            self.rows[existing_idx] = formatted;
+            self.rows[pos] = entry_line;
             return;
         }
 
-        let target_hdr = format!("[{}]", section_name(tab));
-        if let Some(hdr_idx) = self.rows.iter().position(|row| row.trim() == target_hdr) {
-            let next_hdr = self.rows[hdr_idx + 1..]
+        let header = format!("[{}]", section_name(tab));
+        if let Some(sec_start) = self.rows.iter().position(|row| row.trim() == header) {
+            let sec_end = self.rows[sec_start + 1..]
                 .iter()
                 .position(|row| row.trim().starts_with('['))
-                .map_or(self.rows.len(), |rel| hdr_idx + 1 + rel);
-            let insert_after = (hdr_idx + 1..next_hdr)
+                .map_or(self.rows.len(), |delta| sec_start + 1 + delta);
+            let anchor = (sec_start + 1..sec_end)
                 .rev()
-                .find(|&idx| split_assignment(&self.rows[idx]).is_some())
-                .unwrap_or(hdr_idx);
-            self.rows.insert(insert_after + 1, formatted);
+                .find(|&row_idx| parse_key_value(&self.rows[row_idx]).is_some())
+                .unwrap_or(sec_start);
+            self.rows.insert(anchor + 1, entry_line);
         } else {
-            self.rows.push(String::new());
-            self.rows.push(target_hdr);
-            self.rows.push(formatted);
+            self.rows.extend([String::new(), header, entry_line]);
         }
     }
 
-    /// Serializes the document back to LF-terminated INI text.
+    /// Serializes the document to LF-terminated INI text.
     pub(super) fn to_ini_string(&self) -> String {
-        let mut rendered = self.rows.join("\n");
-        rendered.push('\n');
-        rendered
+        let mut out = self.rows.join("\n");
+        out.push('\n');
+        out
     }
 }
 
-/// Formats the human-readable allowed values list for comments and diagnostics.
+/// Summarizes allowed values for comments and validation diagnostics.
 pub(super) fn describe_choices(spec: &SettingSpec) -> String {
-    let choices = spec.choices;
-    let ints: Option<Vec<i64>> = choices
+    let opts = spec.choices;
+    let sequential_ints: Option<Vec<i64>> = opts
         .iter()
-        .map(|choice| {
-            choice
-                .text
+        .map(|opt| {
+            opt.text
                 .parse::<i64>()
                 .ok()
-                .filter(|&num| (num as f64) == choice.value)
+                .filter(|&n| (n as f64) == opt.value)
         })
         .collect();
 
-    if let Some(nums) = ints
+    if let Some(nums) = sequential_ints
         && nums.len() > 4
-        && nums.windows(2).all(|pair| pair[1] == pair[0] + 1)
+        && nums.windows(2).all(|w| w[1] == w[0] + 1)
     {
-        let first = choices[0].text;
-        let last = choices[choices.len() - 1].text;
-        return format!("default, {first} to {last}");
+        return format!("default, {} to {}", opts[0].text, opts[opts.len() - 1].text);
     }
 
     let mut summary = String::from("default");
-    for choice in choices {
+    for opt in opts {
         summary.push_str(", ");
-        summary.push_str(choice.text);
+        summary.push_str(opt.text);
     }
     summary
 }
 
-/// Formats English activation timing text for generated `settings.ini` comments.
+/// Formats English activation timing notes for generated `settings.ini` comments.
 pub(super) fn format_timing_en(timing: ApplyWhen) -> String {
     match timing {
         ApplyWhen::Now => String::from("Takes effect immediately."),
@@ -171,42 +161,9 @@ pub(super) fn format_timing_en(timing: ApplyWhen) -> String {
     }
 }
 
-/// Localized activation timing string for the F1 Settings Menu footer.
-pub(super) fn when_localized(timing: ApplyWhen) -> String {
-    match timing {
-        ApplyWhen::Now => pegasus_core::i18n::text("menu.effect.now").to_owned(),
-        ApplyWhen::Reset => pegasus_core::i18n::text("menu.effect.reset").to_owned(),
-        ApplyWhen::Start(reason) => {
-            let localized = localize_start_reason(reason);
-            pegasus_core::i18n::format("menu.effect.start", &[&localized])
-        }
-    }
-}
-
-fn localize_start_reason(reason: &str) -> &str {
-    let i18n_key = match reason {
-        "the title makes its window and back buffers at this size once, at start" => {
-            "setting.start_reason.resolution"
-        }
-        "the title sets its console memory pools and base rendering profile once, at start" => {
-            "setting.start_reason.console_profile"
-        }
-        "no hook of the condition of the settings manager's update" => {
-            "setting.start_reason.no_update_hook"
-        }
-        "no compatible upscaler or frame reset hook" => "setting.start_reason.no_upscaler_or_reset",
-        "the title reads this setting once, at start" => "setting.start_reason.boot_only",
-        "the title rebuilds these resources only on launch" => {
-            "setting.start_reason.boot_resources"
-        }
-        _ => return reason,
-    };
-    pegasus_core::i18n::text(i18n_key)
-}
-
-/// Generates a fresh commented `settings.ini` with every setting initialized to `default`.
+/// Generates a fresh commented `settings.ini` with all entries set to `default`.
 pub(super) fn generate_default_ini() -> String {
-    let mut doc = String::from(
+    let mut out = String::from(
         "; PegasusVI settings file: graphics options for the title and PegasusVI layer controls.\n\
 ; \n\
 ; `default` leaves the title's own value (or PegasusVI's default for layer options).\n\
@@ -215,40 +172,82 @@ pub(super) fn generate_default_ini() -> String {
     );
 
     for tab in TabPage::ALL {
-        doc.push('\n');
-        let banner = match tab {
+        out.push('\n');
+        let heading = match tab {
             TabPage::Display => "; Display, resolution, upscaling, frame generation, and pacing.\n",
             TabPage::Overlay => "; Performance HUD (F2) and UI display language.\n",
             TabPage::Graphics => "; Core visual quality settings (low, medium, high, ultra).\n",
             TabPage::Advanced => "; Fine-grained engine, ray-tracing, shadow, and LOD tunables.\n",
         };
-        doc.push_str(banner);
-        let _ = writeln!(doc, "[{}]", section_name(tab));
+        out.push_str(heading);
+        let _ = writeln!(out, "[{}]", section_name(tab));
 
         for spec in ALL_SETTINGS.iter().filter(|item| item.page == tab) {
-            let _ = writeln!(doc, "\n; {}. {}", spec.label, spec.about);
+            let _ = writeln!(out, "\n; {}. {}", spec.label, spec.about);
             let allowed = describe_choices(spec);
             let timing = format_timing_en(spec.when);
-            match spec.env {
-                Some(env_var) => {
-                    let _ = writeln!(
-                        doc,
-                        "; Values: {allowed}. {timing} {env_var} overrides this entry."
-                    );
-                }
-                None => {
-                    let _ = writeln!(doc, "; Values: {allowed}. {timing}");
-                }
+            if let Some(env_var) = spec.env {
+                let _ = writeln!(
+                    out,
+                    "; Values: {allowed}. {timing} {env_var} overrides this entry."
+                );
+            } else {
+                let _ = writeln!(out, "; Values: {allowed}. {timing}");
             }
-            let _ = writeln!(doc, "{} = default", spec.key);
+            let _ = writeln!(out, "{} = default", spec.key);
         }
     }
-    doc
+    out
 }
 
+const START_REASON_KEYS: &[(&str, &str)] = &[
+    (
+        "the title makes its window and back buffers at this size once, at start",
+        "setting.start_reason.resolution",
+    ),
+    (
+        "the title sets its console memory pools and base rendering profile once, at start",
+        "setting.start_reason.console_profile",
+    ),
+    (
+        "no hook of the condition of the settings manager's update",
+        "setting.start_reason.no_update_hook",
+    ),
+    (
+        "no compatible upscaler or frame reset hook",
+        "setting.start_reason.no_upscaler_or_reset",
+    ),
+    (
+        "the title reads this setting once, at start",
+        "setting.start_reason.boot_only",
+    ),
+    (
+        "the title rebuilds these resources only on launch",
+        "setting.start_reason.boot_resources",
+    ),
+];
+
+/// Localized activation timing footer text for the F1 Settings Menu.
+pub(super) fn when_localized(timing: ApplyWhen) -> String {
+    let ApplyWhen::Start(reason) = timing else {
+        let key = match timing {
+            ApplyWhen::Now => "menu.effect.now",
+            ApplyWhen::Reset => "menu.effect.reset",
+            ApplyWhen::Start(_) => unreachable!(),
+        };
+        return String::from(pegasus_core::i18n::text(key));
+    };
+    let text = START_REASON_KEYS
+        .iter()
+        .find_map(|&(msg, key)| (msg == reason).then(|| pegasus_core::i18n::text(key)))
+        .unwrap_or(reason);
+    pegasus_core::i18n::format("menu.effect.start", &[&text])
+}
+
+// Unit tests covering comment-preserving INI parsing and in-place serialization.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod ini_file_tests {
+    use super::{IniDoc, TabPage};
 
     #[test]
     fn ini_preserves_comments_and_inserts_into_matching_section() {

@@ -1,276 +1,377 @@
-//! Process-wide state the implementations need.
+//! Process-wide runtime context shared across HLE modules.
+//!
+//! Tracks mapped title PE images and original paths, dynamic title-DLL loading,
+//! parsed `MicrosoftGame.config` metadata, and console millisecond timer / EcoQoS
+//! host configuration.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
-static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Base address of the mapped title executable (`GetModuleHandle(NULL)` target).
+static PRIMARY_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Records where the title's main image is mapped. The title expects
-/// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
+/// Records the mapped base address of the title's main executable.
 pub fn set_main_image(base: usize) {
-    MAIN_IMAGE_BASE.store(base, Ordering::Release);
+    PRIMARY_IMAGE_BASE.store(base, Ordering::Release);
 }
 
+/// Returns the mapped base address of the title's main executable, if registered.
 pub fn main_image() -> Option<usize> {
-    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
-        0 => None,
-        base => Some(base),
-    }
+    let base = PRIMARY_IMAGE_BASE.load(Ordering::Acquire);
+    (base != 0).then_some(base)
 }
 
-/// Reads the PE64 optional header `SizeOfImage` field for a mapped module at `base`.
+/// Reads `OptionalHeader.SizeOfImage` from a mapped PE64 image header at `image_base`.
 pub(crate) fn image_size(image_base: usize) -> usize {
-    const DOS_LFANEW_OFF: usize = 0x3C;
-    const NT64_SIZE_OF_IMAGE_OFF: usize = 0x50;
-    // SAFETY: Caller supplies a mapped PE64 image base whose DOS/NT headers remain resident.
+    const DOS_E_LFANEW_OFFSET: usize = 0x3C;
+    const PE64_SIZE_OF_IMAGE_OFFSET: usize = 0x50;
+    // SAFETY: Caller provides the base of a resident PE64 image mapped in this process.
     unsafe {
-        let lfanew =
-            (image_base.wrapping_add(DOS_LFANEW_OFF) as *const u32).read_unaligned() as usize;
-        let nt_hdr = image_base.wrapping_add(lfanew);
-        (nt_hdr.wrapping_add(NT64_SIZE_OF_IMAGE_OFF) as *const u32).read_unaligned() as usize
+        let pe_off =
+            (image_base.wrapping_add(DOS_E_LFANEW_OFFSET) as *const u32).read_unaligned() as usize;
+        let nt_headers = image_base.wrapping_add(pe_off);
+        (nt_headers.wrapping_add(PE64_SIZE_OF_IMAGE_OFFSET) as *const u32).read_unaligned() as usize
     }
 }
 
-/// Original file of each title image we mapped, by base address.
-static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+struct MappedImageRecord {
+    base: usize,
+    disk_path: PathBuf,
+}
 
-/// Records the file a title image was mapped from: the title asks for its
-/// own path (`GetModuleFileName`) to find its data, and must not get our
-/// cache copy.
+static MAPPED_IMAGES: RwLock<Vec<MappedImageRecord>> = RwLock::new(Vec::new());
+
+/// Registers the original on-disk file path for a mapped title PE image so
+/// `GetModuleFileName` reports the title package path rather than any cache copy.
 pub fn set_image_path(base: usize, path: &Path) {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    paths.retain(|(b, _)| *b != base);
-    paths.push((base, path));
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut records = MAPPED_IMAGES.write().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = records.iter_mut().find(|rec| rec.base == base) {
+        existing.disk_path = resolved;
+    } else {
+        records.push(MappedImageRecord {
+            base,
+            disk_path: resolved,
+        });
+    }
 }
 
-/// Forgets a title image that was unmapped again.
+/// Removes a previously registered title PE image upon unmapping.
 pub fn forget_image(base: usize) {
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    paths.retain(|(b, _)| *b != base);
+    let mut records = MAPPED_IMAGES.write().unwrap_or_else(|p| p.into_inner());
+    records.retain(|rec| rec.base != base);
 }
 
+/// Returns the original disk path recorded for the title image mapped at `base`.
 pub fn image_path(base: usize) -> Option<PathBuf> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    paths
+    let records = MAPPED_IMAGES.read().unwrap_or_else(|p| p.into_inner());
+    records
         .iter()
-        .find(|(b, _)| *b == base)
-        .map(|(_, p)| p.clone())
+        .find(|rec| rec.base == base)
+        .map(|rec| rec.disk_path.clone())
 }
 
-/// The title image whose original file is called `file` (any case).
-pub fn image_named(file: &str) -> Option<usize> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    paths
+/// Finds a mapped title image base address by case-insensitive file basename.
+pub fn image_named(file_name: &str) -> Option<usize> {
+    let records = MAPPED_IMAGES.read().unwrap_or_else(|p| p.into_inner());
+    records
         .iter()
-        .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
-        .map(|(b, _)| *b)
+        .find(|rec| {
+            rec.disk_path
+                .file_name()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(file_name))
+        })
+        .map(|rec| rec.base)
 }
 
-/// Maps a title DLL the title loads itself (`LoadLibrary`) and returns its
-/// base; `Ok(None)` if `file` is not one of the title's DLLs.
+/// Callback that dynamically maps a companion DLL from the title package.
+///
+/// Returns `Ok(Some(base))` when mapped, `Ok(None)` when the requested file is not
+/// a title DLL, or `Err(reason)` if mapping failed.
 pub type TitleDllLoader = Box<dyn Fn(&str) -> Result<Option<usize>, String> + Send + Sync>;
 
-static TITLE_DLL_LOADER: std::sync::OnceLock<TitleDllLoader> = std::sync::OnceLock::new();
+static DLL_LOADER_HOOK: OnceLock<TitleDllLoader> = OnceLock::new();
 
-/// Set once, by whoever mapped the title (it knows the folders and the
-/// resolver); later calls are ignored.
+/// Installs the one-shot callback used by `LoadLibrary` shims to map title DLLs.
 pub fn set_title_dll_loader(loader: TitleDllLoader) {
-    let _ = TITLE_DLL_LOADER.set(loader);
+    let _ = DLL_LOADER_HOOK.set(loader);
 }
 
+/// Attempts to map `file` as a title-packaged DLL via the registered loader hook.
 pub fn load_title_dll(file: &str) -> Result<Option<usize>, String> {
-    TITLE_DLL_LOADER.get().map_or(Ok(None), |load| load(file))
+    match DLL_LOADER_HOOK.get() {
+        Some(loader) => loader(file),
+        None => Ok(None),
+    }
 }
 
-/// What the title's manifest (`MicrosoftGame.config` beside its executable)
-/// says about it, and where its persistent local storage lives.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Metadata extracted from the title's `MicrosoftGame.config` manifest plus host storage paths.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Title {
-    pub id: u32,
-    /// The store's product id (empty if the manifest has none).
-    pub store_id: String,
-    /// Persistent local storage: our folder for it and the title's quota.
-    /// Game saves live beside it ([`Title::saves`]).
+    /// Host folder backing persistent local storage (`saves` and `settings.ini` sit beside it).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    pub id: u32,
+    /// Store product identifier (empty when absent from the manifest).
+    pub store_id: String,
 }
 
 impl Title {
-    /// Id, store id and storage quota from the manifest (zero or empty
-    /// where it has none); the storage folder is left for the caller.
-    pub fn from_manifest(text: &str) -> Title {
-        let elements = elements(text);
-        let get = |path: &str| {
-            elements
+    /// Parses TitleId (hex), StoreId, and PersistentLocalStorage SizeMB from manifest XML.
+    pub fn from_manifest(manifest_xml: &str) -> Self {
+        let fields = parse_manifest_fields(manifest_xml);
+        let lookup = |key: &str| -> Option<&str> {
+            fields
                 .iter()
-                .find(|(p, _)| p == path)
-                .map(|(_, text)| text.as_str())
+                .find(|(path, _)| path == key)
+                .map(|(_, val)| val.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
-        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
-        Title {
-            id: id.unwrap_or(0),
-            store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
+        let id = lookup("Game/TitleId")
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .unwrap_or(0);
+        let store_id = lookup("Game/StoreId").unwrap_or_default().to_owned();
+        let storage_mb = lookup("Game/PersistentLocalStorage/SizeMB")
+            .and_then(|mb| mb.parse::<u64>().ok())
+            .unwrap_or(0);
+        Self {
+            id,
+            store_id,
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: storage_mb.saturating_mul(1 << 20),
         }
     }
 
-    /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
+    /// Returns the persistent saves directory positioned beside persistent local storage.
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
 
-    /// Path to PegasusVI's per-title `settings.ini`, located beside persistent storage and saves.
-    pub fn settings_file(&self) -> std::path::PathBuf {
-        let mut path = self.storage.clone();
-        path.set_file_name("settings.ini");
-        path
+    /// Returns the per-title `settings.ini` file path beside persistent local storage.
+    pub fn settings_file(&self) -> PathBuf {
+        self.storage.with_file_name("settings.ini")
     }
 }
 
-/// Each element of an XML text as its path from the root (`Game/TitleId`)
-/// and its trimmed text up to the first child, the predefined entities
-/// decoded; comments, CDATA sections, declarations and attributes are
-/// skipped.
-fn elements(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut path: Vec<&str> = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        rest = &rest[open..];
-        let end = if rest.starts_with("<!--") {
-            rest.find("-->").map(|e| e + 3)
-        } else if rest.starts_with("<![CDATA[") {
-            rest.find("]]>").map(|e| e + 3)
+/// Decodes standard XML entities (`&lt;`, `&gt;`, `&quot;`, `&apos;`, `&amp;`) in a single pass.
+fn unescape_xml_entities(input: &str) -> String {
+    let mut decoded = String::with_capacity(input.len());
+    let mut cursor = input;
+    while let Some(amp_pos) = cursor.find('&') {
+        decoded.push_str(&cursor[..amp_pos]);
+        let tail = &cursor[amp_pos..];
+        let matched = [
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+            ("&amp;", '&'),
+        ]
+        .into_iter()
+        .find_map(|(entity, ch)| tail.strip_prefix(entity).map(|after| (ch, after)));
+        if let Some((ch, after)) = matched {
+            decoded.push(ch);
+            cursor = after;
         } else {
-            rest.find('>').map(|e| e + 1)
+            decoded.push('&');
+            cursor = &tail[1..];
+        }
+    }
+    decoded.push_str(cursor);
+    decoded
+}
+
+/// Lightweight forward XML element scanner producing `(slash_path, trimmed_text)` pairs.
+///
+/// Ignores comments, CDATA blocks, processing instructions, declarations, and attributes.
+fn parse_manifest_fields(xml: &str) -> Vec<(String, String)> {
+    let mut collected = Vec::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            break;
         };
-        let Some(end) = end else { break };
-        let tag = &rest[1..end - 1];
-        rest = &rest[end..];
-        if tag.starts_with(['!', '?']) {
+        pos += rel_lt;
+        let slice = &xml[pos..];
+
+        if slice.starts_with("<!--") {
+            let Some(end) = slice.find("-->") else { break };
+            pos += end + 3;
             continue;
         }
-        if let Some(name) = tag.strip_prefix('/') {
-            if let Some(at) = path.iter().rposition(|n| *n == name.trim()) {
-                path.truncate(at);
+        if slice.starts_with("<![CDATA[") {
+            let Some(end) = slice.find("]]>") else { break };
+            pos += end + 3;
+            continue;
+        }
+
+        let Some(rel_gt) = slice.find('>') else { break };
+        let inner = &slice[1..rel_gt];
+        pos += rel_gt + 1;
+
+        if inner.starts_with('?') || inner.starts_with('!') {
+            continue;
+        }
+        if let Some(closing) = inner.strip_prefix('/') {
+            let target = closing.trim();
+            if let Some(depth) = stack.iter().rposition(|&tag| tag == target) {
+                stack.truncate(depth);
             }
             continue;
         }
-        let closed = tag.ends_with('/');
-        let name = tag
+
+        let self_closing = inner.ends_with('/');
+        let tag_name = inner
             .trim_end_matches('/')
             .split_whitespace()
             .next()
             .unwrap_or("");
-        path.push(name);
-        let body = rest[..rest.find('<').unwrap_or(rest.len())].trim();
-        let body = [
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&quot;", "\""),
-            ("&apos;", "'"),
-            ("&amp;", "&"),
-        ]
-        .iter()
-        .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
-        out.push((path.join("/"), body));
-        if closed {
-            path.pop();
+        stack.push(tag_name);
+
+        let text_end = xml[pos..].find('<').map_or(xml.len(), |n| pos + n);
+        let raw_text = xml[pos..text_end].trim();
+        collected.push((stack.join("/"), unescape_xml_entities(raw_text)));
+
+        if self_closing {
+            stack.pop();
         }
     }
-    out
+    collected
 }
 
-static TITLE: Mutex<Option<Title>> = Mutex::new(None);
+static ACTIVE_TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
-pub fn set_title(title: Title) {
-    *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
+/// Stores the active title metadata for process-wide HLE queries.
+pub fn set_title(meta: Title) {
+    let mut guard = ACTIVE_TITLE.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some(meta);
 }
 
-/// The running title; the default (id 0, no storage) until set.
+/// Returns a clone of the active title metadata, or defaults if not yet initialized.
 pub fn title() -> Title {
-    TITLE
+    ACTIVE_TITLE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|p| p.into_inner())
         .clone()
         .unwrap_or_default()
 }
 
-fn parse_ecoqos_allowed(raw: Option<&std::ffi::OsStr>) -> bool {
+fn ecoqos_opt_in(raw: Option<&OsStr>) -> bool {
     let Some(val) = raw else {
         return false;
     };
-    let s = val.to_string_lossy();
+    let text = val.to_string_lossy();
     matches!(
-        s.trim().to_ascii_lowercase().as_str(),
+        text.trim().to_ascii_lowercase().as_str(),
         "1" | "on" | "true" | "yes"
     )
 }
 
-/// Gives the process the console's millisecond timers and disables Windows 11
-/// EcoQoS execution-speed throttling by default (`PEGASUS_ECOQOS=1` opts back in).
+/// Configures console-like 1 ms host timer resolution and opts out of Windows 11
+/// EcoQoS execution-speed throttling by default (`PEGASUS_ECOQOS=1` re-enables EcoQoS).
 ///
-/// The two `SetProcessInformation(ProcessPowerThrottling)` requests are issued
-/// independently so an OS or Wine/Proton build that rejects one flag never
-/// silently drops the high-resolution timer opt-out needed by the 5.3 ms audio
-/// mixer. Process-wide, for the whole run.
+/// Both `ProcessPowerThrottling` flags are submitted in separate calls so OS builds
+/// or Wine/Proton layers rejecting one mask cannot invalidate the timer opt-out
+/// required by the 5.3 ms audio mixer.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::Threading as thr;
-    let keep_timer = thr::PROCESS_POWER_THROTTLING_STATE {
-        Version: thr::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: thr::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
-    // SAFETY: plain process settings; `keep_timer` outlives the call.
-    unsafe {
-        thr::SetProcessInformation(
-            thr::GetCurrentProcess(),
-            thr::ProcessPowerThrottling,
-            (&raw const keep_timer).cast(),
-            size_of_val(&keep_timer) as u32,
-        );
-    }
-    if !parse_ecoqos_allowed(pegasus_core::env::var_os("PEGASUS_ECOQOS").as_deref()) {
-        let disable_ecoqos = thr::PROCESS_POWER_THROTTLING_STATE {
-            Version: thr::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: thr::PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+
+    let apply_power_flag = |control_mask: u32| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: control_mask,
             StateMask: 0,
         };
-        // SAFETY: independent call clearing EcoQoS execution throttling.
+        let state_bytes = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+        // SAFETY: `state` is stack-allocated and lives for the full `SetProcessInformation` call.
+        let current_proc = unsafe { GetCurrentProcess() };
         unsafe {
-            thr::SetProcessInformation(
-                thr::GetCurrentProcess(),
-                thr::ProcessPowerThrottling,
-                (&raw const disable_ecoqos).cast(),
-                size_of_val(&disable_ecoqos) as u32,
+            SetProcessInformation(
+                current_proc,
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                state_bytes,
             );
         }
+    };
+
+    apply_power_flag(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    if !ecoqos_opt_in(pegasus_core::env::var_os("PEGASUS_ECOQOS").as_deref()) {
+        apply_power_flag(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
     }
-    // SAFETY: process-wide 1 ms timer resolution for audio mixer pacing.
+
+    // SAFETY: Process-wide 1 ms multimedia timer granularity for console audio pacing.
     unsafe {
         timeBeginPeriod(1);
     }
 }
 
 #[cfg(test)]
-mod ecoqos_tests {
-    use super::parse_ecoqos_allowed;
+mod runtime_tests {
+    use super::{Title, ecoqos_opt_in, forget_image, image_named, image_path, set_image_path};
     use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn ecoqos_disabled_by_default_and_opt_in_via_env() {
-        assert!(!parse_ecoqos_allowed(None));
-        for off in ["", "0", "off", "false", "no", "invalid"] {
-            assert!(!parse_ecoqos_allowed(Some(OsStr::new(off))), "{off:?}");
+        assert!(!ecoqos_opt_in(None));
+        for disabled in ["", "0", "off", "false", "no", "invalid"] {
+            assert!(!ecoqos_opt_in(Some(OsStr::new(disabled))), "{disabled:?}");
         }
-        for on in ["1", "on", "ON", "true", "TRUE", " yes "] {
-            assert!(parse_ecoqos_allowed(Some(OsStr::new(on))), "{on:?}");
+        for enabled in ["1", "on", "ON", "true", "TRUE", " yes "] {
+            assert!(ecoqos_opt_in(Some(OsStr::new(enabled))), "{enabled:?}");
         }
+    }
+
+    #[test]
+    fn manifest_parser_extracts_title_id_store_id_and_storage_quota() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <Game configVersion="1">
+          <!-- comment with <TitleId>DEADBEEF</TitleId> -->
+          <Identity Name="Test" />
+          <TitleId>1A2B3C4D</TitleId>
+          <StoreId>9NBLGGH4&amp;amp;X</StoreId>
+          <PersistentLocalStorage>
+            <SizeMB>256</SizeMB>
+          </PersistentLocalStorage>
+        </Game>"#;
+        let parsed = Title::from_manifest(xml);
+        assert_eq!(parsed.id, 0x1A2B_3C4D);
+        assert_eq!(parsed.store_id, "9NBLGGH4&amp;X");
+        assert_eq!(parsed.storage_bytes, 256 << 20);
+
+        let with_dir = Title {
+            storage: PathBuf::from(r"C:\Data\pls"),
+            ..parsed
+        };
+        assert_eq!(with_dir.saves(), PathBuf::from(r"C:\Data\saves"));
+        assert_eq!(
+            with_dir.settings_file(),
+            PathBuf::from(r"C:\Data\settings.ini")
+        );
+    }
+
+    #[test]
+    fn mapped_image_table_registers_queries_and_forgets() {
+        const FAKE_BASE: usize = 0x7FFF_0012_0000;
+        set_image_path(FAKE_BASE, Path::new(r"C:\Temp\PegasusProbe.dll"));
+        assert!(
+            image_path(FAKE_BASE)
+                .expect("registered base")
+                .ends_with("PegasusProbe.dll")
+        );
+        assert_eq!(image_named("pegasusprobe.dll"), Some(FAKE_BASE));
+        forget_image(FAKE_BASE);
+        assert_eq!(image_path(FAKE_BASE), None);
+        assert_eq!(image_named("pegasusprobe.dll"), None);
     }
 }

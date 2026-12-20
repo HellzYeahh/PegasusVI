@@ -290,7 +290,7 @@ fn compare_whole_object(
     empty.close();
     let behind = copyback::copy_list_behind(rig.layer, &[&empty], nth, &mut Vec::new())
         .expect("a copy-back list for the compare");
-    rig.run(&[Some(empty.list.cast().unwrap()), Some(behind)]);
+    rig.run(&[Some(empty.d3d_list().cast().unwrap()), Some(behind)]);
     empty.land_readbacks_now_for_test();
     // SAFETY: as above, after the landing, through the same pointer.
     assert_eq!(

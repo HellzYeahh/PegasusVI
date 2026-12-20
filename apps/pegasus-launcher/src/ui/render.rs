@@ -15,6 +15,7 @@ use crate::health::{HealthStatus, XessFiles};
 use crate::runtime::format_bytes;
 use crate::settings_io::{ConsoleProfile, FrameGenPreset, HudMode, Provider, SCALE_PRESETS};
 use crate::shaders::CacheFreshness;
+use crate::shaders::prepare::{Control, Outcome};
 use crate::theme;
 use crate::ui::widgets::{DrawCtx, TextStyles, rect, rect_wh};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
@@ -70,11 +71,18 @@ pub(super) fn draw_launcher_with_generator(
         brush,
         logo,
         hovered: state.hovered_action.as_ref(),
+        state,
         hits,
     };
 
     // Background obsidian canvas
     ctx.fill_rect(rect_wh(0.0, 0.0, width, height), theme::BG_OBSIDIAN);
+
+    // Modal surfaces own the entire hit list, including the keyboard launch shortcut.
+    if state.setup.visible() {
+        super::setup::draw(&mut ctx, state, width, height);
+        return 0.0;
+    }
 
     // 1. Left navigation sidebar (fixed)
     draw_sidebar(&mut ctx, state, height);
@@ -100,6 +108,7 @@ pub(super) fn draw_launcher_with_generator(
             .PushAxisAlignedClip(&vp_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
 
+    let first_content_hit = ctx.hits.len();
     let content_bottom = match state.active_tab {
         Tab::Play => draw_play_tab(
             &mut ctx,
@@ -142,19 +151,14 @@ pub(super) fn draw_launcher_with_generator(
         ctx.rt.PopAxisAlignedClip();
     }
 
-    // Clamp hitboxes inside the scrollable content viewport so off-screen items cannot capture clicks.
-    // (Sidebar, topbar, and toast hits are registered outside the clipped region.)
-    for hit in ctx.hits.iter_mut() {
-        let in_content_x = hit.rect.left >= vp_left && hit.rect.top >= vp_top - 4000.0;
-        let is_topbar = hit.rect.bottom <= vp_top + 1.0 && hit.rect.left >= vp_left;
-        let is_toast = hit.rect.top >= vp_bottom - 1.0 && hit.rect.left >= vp_left;
-        if in_content_x && !is_topbar && !is_toast {
-            if hit.rect.bottom <= vp_top || hit.rect.top >= vp_bottom {
-                hit.enabled = false;
-            } else {
-                hit.rect.top = hit.rect.top.max(vp_top);
-                hit.rect.bottom = hit.rect.bottom.min(vp_bottom);
-            }
+    // Clip exactly the hits registered inside the viewport. An item scrolled
+    // completely behind the fixed header or footer must not accept clicks.
+    for hit in &mut ctx.hits[first_content_hit..] {
+        if hit.rect.bottom <= vp_top || hit.rect.top >= vp_bottom {
+            hit.enabled = false;
+        } else {
+            hit.rect.top = hit.rect.top.max(vp_top);
+            hit.rect.bottom = hit.rect.bottom.min(vp_bottom);
         }
     }
 
@@ -268,6 +272,15 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
         y += 50.0;
     }
 
+    ctx.draw_button(
+        rect_wh(14.0, y + 8.0, w - 28.0, 38.0),
+        "Easy Setup",
+        ActionId::EasySetup,
+        state.can_open_setup(),
+        false,
+    );
+    y += 46.0;
+
     // Bottom Hardware Identity Card inside Sidebar
     let foot_h = 98.0;
     let foot_r = rect_wh(
@@ -350,7 +363,13 @@ fn draw_topbar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32) {
     let launch_w = 132.0;
     let launch_r = rect_wh(width - 24.0 - launch_w, 15.0, launch_w, 38.0);
     let can_launch = state.config.title_exe().is_some() && !state.prewarm.running;
-    ctx.draw_gold_button(launch_r, "LAUNCH", ActionId::LaunchGame, can_launch, true);
+    if state.game_running {
+        ctx.draw_button(launch_r, "Playing", ActionId::LaunchGame, false, false);
+    } else if state.active_tab != Tab::Play && state.prefer_play() {
+        ctx.draw_gold_button(launch_r, "PLAY", ActionId::LaunchGame, can_launch, true);
+    } else {
+        ctx.draw_button(launch_r, "Play", ActionId::LaunchGame, can_launch, false);
+    }
 
     // Hardware badge pill left of Quick Launch
     let hw_text = format!(
@@ -401,9 +420,10 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
         ToastTone::Error => theme::CRIMSON,
     };
     ctx.fill_circle(x0 + 26.0, y0 + theme::TOAST_H * 0.5, 4.5, dot_col);
+    let status = state.prepare.active().then(|| state.prepare_status());
     ctx.draw_text(
-        &state.toast_text,
-        rect_wh(x0 + 40.0, y0, width - x0 - 200.0, theme::TOAST_H),
+        status.as_deref().unwrap_or(&state.toast_text),
+        rect_wh(x0 + 40.0, y0, width - x0 - 282.0, theme::TOAST_H),
         &ctx.text.caption,
         theme::TEXT_SECONDARY,
     );
@@ -434,6 +454,7 @@ fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, 
     ConsoleProfile::ALL.map(|p| (p.label(), ActionId::SetConsoleProfile(p), p == selected))
 }
 
+const PLAY_HERO_HEIGHT: f32 = 158.0;
 const QUICK_HEIGHT: f32 = 470.0;
 const PROVIDER_HEIGHT: f32 = 100.0;
 const PRESET_LABEL_WIDTH: f32 = 70.0;
@@ -622,6 +643,39 @@ fn draw_provider_rows(
     }
 }
 
+fn prepare_controls(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, y: f32, width: f32) {
+    if state.prepare.active() {
+        let half = (width - 8.0) * 0.5;
+        let (label, command) = if state.prepare.progress.is_some_and(|p| p.paused) {
+            ("Resume", Control::Resume)
+        } else {
+            ("Pause", Control::Pause)
+        };
+        ctx.draw_button(
+            rect_wh(x, y, half, 38.0),
+            label,
+            ActionId::PrepareControl(command),
+            true,
+            false,
+        );
+        ctx.draw_button(
+            rect_wh(x + half + 8.0, y, half, 38.0),
+            "Cancel",
+            ActionId::PrepareControl(Control::Cancel),
+            true,
+            true,
+        );
+    } else {
+        ctx.draw_gold_button(
+            rect_wh(x, y, width, 38.0),
+            "PREPARE GAME",
+            ActionId::PrepareGame,
+            state.config.title_exe().is_some(),
+            false,
+        );
+    }
+}
+
 fn draw_play_tab(
     ctx: &mut DrawCtx<'_>,
     state: &LauncherState,
@@ -631,7 +685,7 @@ fn draw_play_tab(
     w: f32,
 ) -> f32 {
     // Hero Launch Card
-    let hero_h = 122.0;
+    let hero_h = PLAY_HERO_HEIGHT;
     let hero_r = rect_wh(x, y, w, hero_h);
     ctx.draw_card(hero_r, true);
 
@@ -652,8 +706,11 @@ fn draw_play_tab(
         theme::TEXT_PRIMARY,
     );
 
-    let title_str = match state.config.title_exe() {
-        Some(p) => format!("Title: {}", p.display()),
+    let title_str = match state
+        .displayed_game_dir()
+        .filter(|_| state.config.title_exe().is_some())
+    {
+        Some(dir) => format!("Title: {}", dir.join("game_scarlett_master.exe").display()),
         None => "Title binary not located yet — click Locate Game to pick game_scarlett_master.exe"
             .to_owned(),
     };
@@ -692,15 +749,31 @@ fn draw_play_tab(
         false,
     );
 
-    // Primary Hero Launch CTA
-    let can_launch = state.config.title_exe().is_some() && !state.prewarm.running;
-    ctx.draw_gold_button(
-        rect_wh(cta_x, hero_r.top + 26.0, cta_w, 50.0),
-        "LAUNCH PEGASUS VI",
-        ActionId::LaunchGame,
-        can_launch,
-        true,
+    let play = state.prefer_play();
+    let cta = rect_wh(cta_x, hero_r.top + 28.0, cta_w, 38.0);
+    if play {
+        ctx.draw_gold_button(cta, "PLAY", ActionId::LaunchGame, true, true);
+    } else if state.game_running {
+        ctx.draw_button(cta, "Playing", ActionId::LaunchGame, false, false);
+    } else {
+        prepare_controls(ctx, state, cta_x, cta.top, cta_w);
+    }
+    ctx.draw_text(
+        &state.prepare_status(),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 122.0, w - 44.0, 20.0),
+        &ctx.text.body_semi,
+        match state.prepare.outcome {
+            _ if play => theme::EMERALD,
+            Some(Outcome::Partial(_)) => theme::AMBER,
+            Some(Outcome::Failed(_)) => theme::CRIMSON,
+            _ => theme::GOLD_BRIGHT,
+        },
     );
+    if state.prepare.active()
+        && let Some(fraction) = state.prepare.progress.and_then(|p| p.fraction())
+    {
+        ctx.draw_progress_bar(rect_wh(cta_x, hero_r.top + 108.0, cta_w, 6.0), fraction);
+    }
     let qs = &state.quick_settings;
     let summary_sub = format!(
         "{} · {} · FG {} {}{}",
@@ -941,6 +1014,10 @@ fn draw_play_tab(
     );
     hy += 26.0;
     let (sh_txt, sh_col) = match state.shaders.freshness {
+        _ if state.prepare.active() => ("In progress".to_owned(), theme::GOLD_BRIGHT),
+        _ if play && state.prepare.outcome == Some(Outcome::Ready) => {
+            ("Prepared".to_owned(), theme::EMERALD)
+        }
         CacheFreshness::WarmAndFresh => (
             format!(
                 "Warm ({} pipelines)",
@@ -948,8 +1025,8 @@ fn draw_play_tab(
             ),
             theme::EMERALD,
         ),
-        CacheFreshness::StaleExeNewer => ("Stale — Re-Warm Recommended".to_owned(), theme::AMBER),
-        CacheFreshness::ColdMissing => ("Cold — Pre-Warm Recommended".to_owned(), theme::AMBER),
+        CacheFreshness::StaleExeNewer => ("Stale · Prepare again".to_owned(), theme::AMBER),
+        CacheFreshness::ColdMissing => ("Cold · Prepare Game".to_owned(), theme::AMBER),
     };
     draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
     hy += 26.0;
@@ -985,7 +1062,7 @@ fn draw_play_tab(
     );
     ctx.draw_button(
         rect_wh(hw_r.left + 18.0 + half_w + 10.0, btn_y, half_w, 30.0),
-        "Pre-Warm Shaders",
+        "Preparation details",
         ActionId::SelectTab(Tab::Shaders),
         true,
         false,
@@ -1012,7 +1089,7 @@ fn draw_play_tab(
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
-        "Jump straight to landing / world load",
+        "Go straight to the loading screen",
         rect_wh(opt_r.left + 18.0, f1_y + 19.0, row_w - 64.0, 16.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
@@ -1033,7 +1110,7 @@ fn draw_play_tab(
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
-        "Enables PEGASUS_D3D12_DEBUG=1 validation",
+        "Enable D3D12 validation",
         rect_wh(opt_r.left + 18.0, f2_y + 19.0, row_w - 64.0, 16.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
@@ -1044,13 +1121,6 @@ fn draw_play_tab(
         state.config.d3d12_debug,
         ActionId::ToggleD3d12Debug,
         true,
-    );
-
-    ctx.draw_text(
-        "Choose the upscaler and frame generator separately. PC Health checks XeSS files only. Check F1 in game for runtime status.",
-        rect_wh(opt_r.left + 18.0, opt_r.bottom - 76.0, row_w, 60.0),
-        &ctx.text.caption_wrap,
-        theme::TEXT_MUTED,
     );
 
     y + qs_h
@@ -1241,7 +1311,7 @@ fn draw_health_tab(
 }
 
 // =================================================================================================
-// TAB 3: OFFLINE SHADER PRE-WARMER
+// TAB 3: PREPARE GAME
 // =================================================================================================
 fn draw_shaders_tab(
     ctx: &mut DrawCtx<'_>,
@@ -1314,7 +1384,7 @@ fn draw_shaders_tab(
             match state.shaders.freshness {
                 CacheFreshness::WarmAndFresh => "Matches current pegasus.exe",
                 CacheFreshness::StaleExeNewer => "pegasus.exe is newer than manifest",
-                CacheFreshness::ColdMissing => "Run Pre-Warm before first launch",
+                CacheFreshness::ColdMissing => "No saved pipeline manifest",
             }
             .to_owned(),
             theme::TEXT_PRIMARY,
@@ -1352,145 +1422,126 @@ fn draw_shaders_tab(
 
     y += ov_h + 18.0;
 
-    // Offline Pre-Warmer Card
-    let pw_h = 264.0;
+    let pw_h = 304.0;
     let pw_r = rect_wh(x, y, w, pw_h);
     ctx.draw_card(pw_r, false);
-
+    let left = x + 20.0;
+    let width = w - 40.0;
     ctx.draw_text(
-        "SILENT OFFLINE PIPELINE PRE-WARMER",
-        rect_wh(pw_r.left + 20.0, pw_r.top + 18.0, w - 40.0, 16.0),
+        "PREPARE GAME",
+        rect_wh(left, y + 18.0, width, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
     ctx.draw_text(
-        "Compiles all queued D3D12 pipelines silently in the background (PEGASUS_PRELOAD=1 + hidden window, zero desktop popups) so subsequent boots reach the title in ~11-13s with zero shader stutter.",
-        rect_wh(pw_r.left + 20.0, pw_r.top + 40.0, w - 40.0, 38.0),
+        "Translate installed shaders and build known pipelines without starting the game. Running again reuses valid cache entries. New scenes may still compile pipelines.",
+        rect_wh(left, y + 40.0, width, 38.0),
         &ctx.text.body_wrap,
         theme::TEXT_SECONDARY,
     );
+    let progress = rect_wh(left, y + 86.0, width, 94.0);
+    ctx.fill_rounded(progress, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(progress, 8.0, theme::BORDER_SUBTLE, 1.0);
 
-    // Progress Box
-    let prog_box = rect_wh(pw_r.left + 20.0, pw_r.top + 88.0, w - 40.0, 96.0);
-    ctx.fill_rounded(prog_box, 8.0, theme::CARD_INSET);
-    ctx.stroke_rounded(prog_box, 8.0, theme::BORDER_SUBTLE, 1.0);
-
-    let phase_text = if state.prewarm.phase.is_empty() {
-        match state.shaders.freshness {
-            CacheFreshness::WarmAndFresh => {
-                "Cache is already warm and fresh. Re-warming will skip valid pipelines via warm-manifest."
-            }
-            CacheFreshness::StaleExeNewer => {
-                "pegasus.exe was updated since your last warm pass. Pre-warm to refresh any modified shaders."
-            }
-            CacheFreshness::ColdMissing => "Ready to pre-warm D3D12 shader pipelines silently.",
-        }
+    let (status, fraction, detail) = if state.prewarm.running {
+        (
+            "Legacy warm-up · Game running in background".to_owned(),
+            Some(state.prewarm.fraction()),
+            format!(
+                "{} / {} pipelines",
+                state.prewarm.compiled, state.prewarm.total
+            ),
+        )
     } else {
-        state.prewarm.phase.as_str()
+        let current = state.prepare.progress;
+        let detail = if state.prepare.outcome.is_some() {
+            current.map(|p| p.counts()).unwrap_or_default()
+        } else if state.game_running {
+            "Close the game to prepare shaders.".into()
+        } else if state.config.title_exe().is_none() {
+            "Choose Locate Game on the Play tab first.".into()
+        } else if state.prepare.active() {
+            "Pause and cancel take effect after the current work finishes.".into()
+        } else {
+            "Keep your existing cache. You can pause or cancel at any time.".into()
+        };
+        (
+            state.prepare_status(),
+            current.and_then(|p| p.fraction()),
+            detail,
+        )
     };
     ctx.draw_text(
-        phase_text,
-        rect_wh(
-            prog_box.left + 16.0,
-            prog_box.top + 12.0,
-            prog_box.right - prog_box.left - 110.0,
-            20.0,
-        ),
+        &status,
+        rect_wh(left + 16.0, y + 98.0, width - 110.0, 20.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
-    let pct_str = format!("{:.0}%", state.prewarm.fraction() * 100.0);
-    ctx.draw_text(
-        &pct_str,
-        rect_wh(prog_box.right - 92.0, prog_box.top + 12.0, 76.0, 20.0),
-        &ctx.text.body_right,
-        theme::GOLD_BRIGHT,
-    );
-
+    if let Some(fraction) = fraction {
+        ctx.draw_text(
+            &format!("{:.0}%", (fraction * 100.0).floor()),
+            rect_wh(progress.right - 92.0, y + 98.0, 76.0, 20.0),
+            &ctx.text.body_right,
+            theme::GOLD_BRIGHT,
+        );
+    }
     ctx.draw_progress_bar(
-        rect_wh(
-            prog_box.left + 16.0,
-            prog_box.top + 42.0,
-            prog_box.right - prog_box.left - 32.0,
-            14.0,
-        ),
-        state.prewarm.fraction(),
+        rect_wh(left + 16.0, y + 128.0, width - 32.0, 12.0),
+        fraction.unwrap_or_default(),
     );
-
-    let detail_line = if state.prewarm.running || state.prewarm.completed_ok.is_some() {
-        let eta = state
-            .prewarm
-            .eta_secs
-            .map(|s| format!(" · ETA {:.0}s", s))
-            .unwrap_or_default();
-        format!(
-            "Pipelines: {} / {} · Manifest skips: {} · Elapsed: {:.1}s{eta}",
-            format_thousands(state.prewarm.compiled),
-            format_thousands(state.prewarm.total),
-            format_thousands(state.prewarm.manifest_skipped),
-            state.prewarm.elapsed_secs
-        )
-    } else {
-        format!("Cache directory: {}", state.shaders.cache_dir.display())
-    };
     ctx.draw_text(
-        &detail_line,
-        rect_wh(
-            prog_box.left + 16.0,
-            prog_box.top + 66.0,
-            prog_box.right - prog_box.left - 32.0,
-            18.0,
-        ),
+        &detail,
+        rect_wh(left + 16.0, y + 150.0, width - 32.0, 18.0),
         &ctx.text.caption,
         theme::TEXT_SECONDARY,
     );
 
-    // Buttons row
-    let by = pw_r.bottom - 56.0;
-    if state.prewarm.running {
-        ctx.draw_button(
-            rect_wh(pw_r.left + 20.0, by, 188.0, 38.0),
-            "Cancel Pre-Warm",
-            ActionId::CancelPrewarm,
-            true,
-            true,
-        );
-    } else {
-        let can_warm = state.config.title_exe().is_some();
-        ctx.draw_gold_button(
-            rect_wh(pw_r.left + 20.0, by, 210.0, 38.0),
-            "PRE-WARM SHADERS",
-            ActionId::StartPrewarm,
-            can_warm,
-            false,
-        );
-    }
+    let by = y + 196.0;
+    prepare_controls(ctx, state, left, by, 220.0);
     ctx.draw_button(
-        rect_wh(pw_r.left + 242.0, by, 152.0, 38.0),
+        rect_wh(left + 232.0, by, 126.0, 38.0),
         "Refresh Stats",
         ActionId::RefreshShaderStats,
         !state.prewarm.running,
         false,
     );
     ctx.draw_button(
-        rect_wh(pw_r.left + 406.0, by, 158.0, 38.0),
-        "Open Cache Folder",
+        rect_wh(left + 370.0, by, 140.0, 38.0),
+        "Open Cache",
         ActionId::OpenCacheFolder,
         true,
         false,
     );
-
-    let clear_label = if state.confirm_clear_cache {
-        "Confirm Clear Cache?"
-    } else {
-        "Clear Shader Cache"
-    };
     ctx.draw_button(
-        rect_wh(pw_r.right - 196.0, by, 176.0, 38.0),
-        clear_label,
+        rect_wh(progress.right - 184.0, by, 184.0, 38.0),
+        if state.confirm_clear_cache {
+            "Confirm Clear Cache?"
+        } else {
+            "Clear Shader Cache"
+        },
         ActionId::ClearShaderCache,
         !state.prewarm.running,
         true,
+    );
+
+    // Legacy compatibility is opt-in only. A failed preparation never calls Play.
+    let (label, action) = if state.prewarm.running {
+        ("Cancel legacy warm-up", ActionId::CancelPrewarm)
+    } else {
+        ("Legacy warm-up", ActionId::StartPrewarm)
+    };
+    ctx.draw_button(
+        rect_wh(left, by + 54.0, 220.0, 32.0),
+        label,
+        action,
+        state.prewarm.running || state.config.title_exe().is_some(),
+        state.prewarm.running,
+    );
+    ctx.draw_text(
+        "Legacy mode starts the game in the background.",
+        rect_wh(left + 232.0, by + 54.0, width - 232.0, 32.0),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
     );
 
     y + pw_h
@@ -1513,7 +1564,7 @@ fn draw_mods_saves_tab(
     ctx.draw_card(sr, true);
 
     ctx.draw_text(
-        "1-CLICK BACKUP-SAFE SAVE MIGRATOR (SHA-256 VERIFIED)",
+        "SAVE IMPORT  /  PREVIEW & VERIFIED BACKUP",
         rect_wh(sr.left + 20.0, sr.top + 16.0, w - 180.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
@@ -1553,9 +1604,9 @@ fn draw_mods_saves_tab(
     let btn_y = sr.top + 112.0;
     ctx.draw_gold_button(
         rect_wh(sr.left + 20.0, btn_y, 226.0, 36.0),
-        "IMPORT SAVES FOLDER...",
+        "CHOOSE OLD BUILD OR SAVES",
         ActionId::PickAndMigrateSaves,
-        true,
+        state.can_open_setup(),
         false,
     );
     ctx.draw_button(
@@ -1588,9 +1639,9 @@ fn draw_mods_saves_tab(
             );
             ctx.draw_button(
                 rect_wh(row.right - 114.0, row.top + 4.0, 106.0, 24.0),
-                "Migrate Here",
+                "Review import",
                 ActionId::MigrateDetectedSource(idx),
-                true,
+                state.can_open_setup(),
                 false,
             );
             dy += 40.0;
@@ -2344,11 +2395,11 @@ fn draw_updates_tab(
     y + lower_h
 }
 
-fn format_thousands(n: u64) -> String {
+pub(super) fn format_thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -2454,7 +2505,7 @@ mod tests {
         assert!(inner / FrameGenPreset::ALL.len() as f32 >= 56.0);
         assert!(116.0 + 2.0 * PROVIDER_HEIGHT + 134.0 <= QUICK_HEIGHT);
         let viewport = theme::DEFAULT_HEIGHT - theme::TOPBAR_H - theme::TOAST_H;
-        assert!(36.0 + 122.0 + 18.0 + QUICK_HEIGHT <= viewport);
+        assert!(36.0 + PLAY_HERO_HEIGHT + 18.0 + QUICK_HEIGHT <= viewport);
         assert!(36.0 + 88.0 + 54.0 + 7.0 * 74.0 <= viewport);
     }
 

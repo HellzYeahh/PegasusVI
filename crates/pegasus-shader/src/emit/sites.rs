@@ -18,11 +18,20 @@ pub use layout::{
 };
 pub use rewrite::substituted;
 
+#[cfg(test)]
+pub(crate) use audit::validate_sites;
 pub(crate) use catalog::site;
-pub(crate) use layout::SPARES;
+pub(crate) use layout::{
+    COMMITTED_FIELDS, FIELD_REGS, POS_REGS, RF_ACCEPT_FIRST_HIT, RF_CULL_BACK, RF_CULL_FRONT,
+    RF_CULL_NON_OPAQUE, RF_FORCE_NON_OPAQUE, RF_FORCE_OPAQUE, SPARES,
+};
 pub(crate) use marker::{Kind, Synthetic};
+#[cfg(test)]
+pub(crate) use rewrite::apply;
 pub(crate) use rewrite::note;
-pub(crate) use schema::{Commit, Meaning, Site, Tmin};
+pub(crate) use schema::{
+    ActiveSites, Body, Commit, Field, FlagsSpec, LdsInit, Meaning, PassCap, Site, Tmin, ValSrc,
+};
 
 pub(super) use catalog::feed;
 
@@ -74,6 +83,10 @@ mod layout {
     /// Spare VGPR budget reserved above shader VGPRs per candidate-body site.
     pub const SPARES: u8 = 16u8;
 
+    /// VGPRs reserved per live triangle-position gadget bank:
+    /// `valid` (`1`), object-space `v0..v2` (`9`), and `CommittedObjectToWorld3x4` (`12`).
+    pub const POS_REGS: u8 = 22u8;
+
     /// Spare-bank index of the per-lane `Proceed` continuation flag.
     pub const PROCEED: u8 = 0u8;
 
@@ -83,18 +96,25 @@ mod layout {
     /// Spare-bank start index of committed-hit field VGPRs.
     pub const COMMITTED_FIELDS: u8 = CANDIDATE_FIELDS + FIELD_REGS;
 
+    /// Spare-bank index of the per-lane candidate pass counter (`PassCap`).
+    pub const PASS_COUNT: u8 = COMMITTED_FIELDS + FIELD_REGS;
+
+    /// Spare-bank index of the per-lane pass-cap hit flag (`0xFFFF_FFFF` when capped, else `0`).
+    pub const CAP_FLAG: u8 = PASS_COUNT + 1;
+
     /// Checks whether root SRV `srv_slot` lies inside the host TLAS slot range.
     #[inline]
     pub fn is_rtas_slot(srv_slot: u8) -> bool {
         (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(&srv_slot)
     }
 
-    // D3D12 ray-flag bits used inside `sites/table.rs`.
-    pub(super) const RF_FORCE_OPAQUE: u32 = 0x01;
-    pub(super) const RF_FORCE_NON_OPAQUE: u32 = 0x02;
-    pub(super) const RF_ACCEPT_FIRST_HIT: u32 = 0x04;
-    pub(super) const RF_CULL_BACK: u32 = 0x10;
-    pub(super) const RF_CULL_FRONT: u32 = 0x20;
+    // D3D12 ray-flag bits used inside `sites/table.rs` and `bvh_auto.rs`.
+    pub(crate) const RF_FORCE_OPAQUE: u32 = 0x01;
+    pub(crate) const RF_FORCE_NON_OPAQUE: u32 = 0x02;
+    pub(crate) const RF_ACCEPT_FIRST_HIT: u32 = 0x04;
+    pub(crate) const RF_CULL_BACK: u32 = 0x10;
+    pub(crate) const RF_CULL_FRONT: u32 = 0x20;
+    pub(crate) const RF_CULL_NON_OPAQUE: u32 = 0x80;
 }
 
 /// Core descriptor schema representing cataloged BVH walk sites, register roles,
@@ -114,30 +134,86 @@ mod schema {
     pub type RegRoleSlice = &'static [(Vgpr, Meaning)];
     pub type FieldLoadSlice = &'static [(ByteOffset, Field)];
 
-    /// Semantic meaning of a VGPR read after `X` (committed) or entered at `C` (candidate).
-    #[repr(u8)]
+    /// Static or per-lane/uniform register operand for dynamic ray flags, instance mask, or pass cap.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ValSrc {
+        Const(u32),
+        Vgpr(Vgpr),
+        Sgpr(u8),
+    }
+
+    impl ValSrc {
+        #[inline]
+        pub fn reg(self) -> Option<IrReg> {
+            match self {
+                Self::Const(_) => None,
+                Self::Vgpr(v) => Some(IrReg::V(v)),
+                Self::Sgpr(s) => Some(IrReg::S(s)),
+            }
+        }
+    }
+
+    /// Static `RayQuery<constFlags>` template bits plus optional runtime per-lane `TraceRayInline` flags.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FlagsSpec {
+        pub static_flags: u32,
+        pub dynamic: Option<ValSrc>,
+    }
+
+    impl FlagsSpec {
+        #[inline]
+        pub const fn fixed(static_flags: u32) -> Self {
+            Self {
+                static_flags,
+                dynamic: None,
+            }
+        }
+    }
+
+    /// Pass-count termination limit: `Abort()` when candidate pass counter reaches `limit`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PassCap {
+        pub limit: ValSrc,
+    }
+
+    /// Entry-time LDS initialization needed when a substituted walk previously wrote LDS words
+    /// still read outside the walk (e.g. `559d9f01`'s checkerboard depth-fill border `509..=512`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LdsInit {
+        pub start_dword: u32,
+        pub count_dwords: u32,
+        pub value: u32,
+    }
+
+    /// Semantic meaning of a register read after `X` (committed) or entered at `C` (candidate).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Meaning {
         /// Triangle BVH node pointer (`0` miss, non-zero bit-2-clear hit; host emits `1/0`).
-        Hit = 0,
+        Hit,
         /// Instance BVH node pointer (status-test and address-only contract).
-        Instance = 1,
+        Instance,
         /// Constant zero (iteration-cap flag after `X` or instance CCW XOR bit at `C`).
-        Zero = 2,
+        Zero,
         /// Committed `t` on hit, retaining the entry-time `t_max` value on miss.
-        CommittedTOrEntry = 3,
+        CommittedTOrEntry,
         /// Candidate intersection distance `t` supplied into a candidate body.
-        T = 4,
+        T,
         /// D3D12 hit kind (`0xFE` front face, `0xFF` back face); preserved on miss.
-        HitKind = 5,
+        HitKind,
         /// Triangle barycentric coordinate `x`; preserved on miss.
-        BaryI = 6,
+        BaryI,
         /// Triangle barycentric coordinate `y`; preserved on miss.
-        BaryJ = 7,
+        BaryJ,
+        /// Candidate-loop pass counter (`0` when no pass cap or opaque).
+        Count,
+        /// Pass-cap hit sentinel (`0xFFFF_FFFF` when pass cap triggered `Abort()`, else `0`).
+        CapFlag,
+        /// Constant 32-bit immediate supplied into a candidate body (e.g. scalar mask constant).
+        Const(u32),
     }
 
     impl self::Meaning {
-        pub(super) fn keeps_entry_on_miss(self) -> bool {
+        pub(in crate::emit) fn keeps_entry_on_miss(self) -> bool {
             matches!(
                 self,
                 Self::CommittedTOrEntry | Self::HitKind | Self::BaryI | Self::BaryJ
@@ -149,7 +225,19 @@ mod schema {
         }
 
         pub(super) const fn cache_tag(self) -> u64 {
-            self as u64
+            match self {
+                Self::Hit => 0,
+                Self::Instance => 1,
+                Self::Zero => 2,
+                Self::CommittedTOrEntry => 3,
+                Self::T => 4,
+                Self::HitKind => 5,
+                Self::BaryI => 6,
+                Self::BaryJ => 7,
+                Self::Count => 8,
+                Self::CapFlag => 9,
+                Self::Const(k) => (10u64 << 32) | (k as u64),
+            }
         }
     }
 
@@ -207,14 +295,50 @@ mod schema {
     }
 
     /// Candidate evaluation body kept verbatim inside the spliced `Proceed` loop.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Body {
+        pub c: ByteOffset,
+        pub j: ByteOffset,
+        pub decision: Vgpr,
+        pub commit: CommitRule,
+        pub abort_on_commit: bool,
+        pub prelude: Vec<ByteOffset>,
+        pub candidates: Vec<(IrReg, Meaning)>,
+        pub loads: Vec<(ByteOffset, Field)>,
+        pub descalarized_reads: Vec<ByteOffset>,
+        pub nonuniform_loads: Vec<ByteOffset>,
+    }
+
+    /// Static table representation of [`Body`] for `sites/table.rs` const macros.
+    #[derive(Debug)]
+    pub(super) struct StaticBody {
         pub c: ByteOffset,
         pub j: ByteOffset,
         pub decision: Vgpr,
         pub commit: CommitRule,
         pub candidates: RegRoleSlice,
         pub loads: FieldLoadSlice,
+    }
+
+    impl StaticBody {
+        pub(super) fn to_owned(&self) -> Body {
+            Body {
+                c: self.c,
+                j: self.j,
+                decision: self.decision,
+                commit: self.commit,
+                abort_on_commit: false,
+                prelude: Vec::new(),
+                candidates: self
+                    .candidates
+                    .iter()
+                    .map(|&(v, m)| (IrReg::V(v), m))
+                    .collect(),
+                loads: self.loads.to_vec(),
+                descalarized_reads: Vec::new(),
+                nonuniform_loads: Vec::new(),
+            }
+        }
     }
 
     /// Source of the ray query's `t_min` bound.
@@ -226,10 +350,48 @@ mod schema {
         Reg { reg: Vgpr, test: ByteOffset },
     }
 
-    /// Complete static descriptor of one replaceable BVH walk site.
-    #[derive(Debug)]
+    impl PartialEq for Tmin {
+        fn eq(&self, other: &Self) -> bool {
+            match (*self, *other) {
+                (Self::Const(a), Self::Const(b)) => a.to_bits() == b.to_bits(),
+                (Self::Reg { reg: ra, test: ta }, Self::Reg { reg: rb, test: tb }) => {
+                    ra == rb && ta == tb
+                }
+                _ => false,
+            }
+        }
+    }
+
+    impl Eq for Tmin {}
+
+    /// Complete descriptor of one replaceable BVH walk site (catalog or `bvh_auto`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Site {
-        // static descriptor for one replaceable BVH walk
+        pub entry: ByteOffset,
+        pub exit: ByteOffset,
+        pub test: ByteOffset,
+        pub bottom: Option<ByteOffset>,
+        pub ray: [Vgpr; 7],
+        pub view: ByteOffset,
+        pub roots: Vec<ByteOffset>,
+        pub flags: FlagsSpec,
+        pub mask: ValSrc,
+        pub tmin: TminSpec,
+        pub pass_cap: Option<PassCap>,
+        pub commit_all_candidates: bool,
+        pub outputs: Vec<(Vgpr, Meaning)>,
+        pub loads: Vec<(ByteOffset, Field)>,
+        pub body: Option<CandidateBody>,
+        /// Symmetric legacy mate, or self-linked leader shared by all chain members.
+        pub pair: Option<SiteIndex>,
+        /// Base VGPR of the 22-VGPR triangle-position bank (`valid`, `v0..v2`, `3x4` matrix)
+        /// populated when this site feeds a recognized [`super::positions_gadget::PositionGadget`].
+        pub pos_bank: Option<Vgpr>,
+    }
+
+    /// Static table representation of [`Site`] for `sites/table.rs` const macros.
+    #[derive(Debug)]
+    pub(super) struct StaticSite {
         pub entry: ByteOffset,
         pub exit: ByteOffset,
         pub test: ByteOffset,
@@ -242,18 +404,11 @@ mod schema {
         pub tmin: TminSpec,
         pub outputs: RegRoleSlice,
         pub loads: FieldLoadSlice,
-        pub body: Option<CandidateBody>,
+        pub body: Option<StaticBody>,
         pub pair: Option<SiteIndex>,
     }
 
-    impl self::Site {
-        /// True when the site exposes `CommittedRayT` through an output VGPR.
-        pub fn needs_t(&self) -> bool {
-            self.outputs
-                .iter()
-                .any(|&(_, role)| role == Meaning::CommittedTOrEntry)
-        }
-
+    impl StaticSite {
         #[allow(clippy::too_many_arguments)]
         pub(super) const fn build(
             entry: ByteOffset,
@@ -268,10 +423,9 @@ mod schema {
             tmin: TminSpec,
             outputs: RegRoleSlice,
             loads: FieldLoadSlice,
-            body: Option<CandidateBody>,
+            body: Option<StaticBody>,
             pair: Option<SiteIndex>,
         ) -> Self {
-            // const constructor for static catalog macros
             Self {
                 entry,
                 exit,
@@ -290,6 +444,45 @@ mod schema {
             }
         }
 
+        pub(super) fn to_owned(&self) -> Site {
+            Site {
+                entry: self.entry,
+                exit: self.exit,
+                test: self.test,
+                bottom: self.bottom,
+                ray: self.ray,
+                view: self.view,
+                roots: self.roots.to_vec(),
+                flags: FlagsSpec::fixed(self.flags),
+                mask: ValSrc::Const(self.mask),
+                tmin: self.tmin,
+                pass_cap: None,
+                commit_all_candidates: false,
+                outputs: self.outputs.to_vec(),
+                loads: self.loads.to_vec(),
+                body: self.body.as_ref().map(StaticBody::to_owned),
+                pair: self.pair,
+                pos_bank: None,
+            }
+        }
+    }
+
+    impl self::Site {
+        /// True when the site exposes `CommittedRayT` through an output VGPR.
+        pub fn needs_t(&self) -> bool {
+            self.outputs
+                .iter()
+                .any(|&(_, role)| role == Meaning::CommittedTOrEntry)
+        }
+
+        /// True when an opaque site needs full guarded committed triangle-hit getters.
+        pub fn needs_rich_committed(&self) -> bool {
+            !self.loads.is_empty()
+                || self.outputs.iter().any(|&(_, role)| {
+                    matches!(role, Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ)
+                })
+        }
+
         pub(super) fn output_role(&self, reg: IrReg) -> Option<Meaning> {
             let IrReg::V(vgpr) = reg else {
                 return None;
@@ -304,16 +497,25 @@ mod schema {
         }
 
         pub(super) fn has_candidate(&self, reg: IrReg) -> bool {
-            let (IrReg::V(vgpr), Some(body)) = (reg, &self.body) else {
+            let Some(body) = &self.body else {
                 return false;
             };
-            body.candidates.iter().any(|&(r, _)| r == vgpr)
+            body.candidates.iter().any(|&(r, _)| r == reg)
         }
 
-        pub(super) fn ray_vgprs(&self) -> Vec<IrReg> {
+        pub(super) fn ray_inputs(&self) -> Vec<IrReg> {
             let mut out: Vec<IrReg> = self.ray.iter().map(|&v| IrReg::V(v)).collect();
             if let Tmin::Reg { reg: tmin_v, .. } = self.tmin {
                 out.push(IrReg::V(tmin_v));
+            }
+            if let Some(reg) = self.flags.dynamic.and_then(ValSrc::reg) {
+                out.push(reg);
+            }
+            if let Some(reg) = self.mask.reg() {
+                out.push(reg);
+            }
+            if let Some(reg) = self.pass_cap.and_then(|c| c.limit.reg()) {
+                out.push(reg);
             }
             dedup_regs(out)
         }
@@ -325,16 +527,102 @@ mod schema {
                 .collect()
         }
 
-        pub(super) fn query_vgpr_inputs(&self) -> Vec<IrReg> {
-            let mut combined = self.ray_vgprs();
+        pub(super) fn query_inputs(&self) -> Vec<IrReg> {
+            let mut combined = self.ray_inputs();
             combined.extend(self.preserved_outputs());
             dedup_regs(combined)
         }
     }
 
+    /// Active ray-query site metadata attached to a substituted [`crate::ir::Program`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ActiveSites {
+        pub base_ordinal: u32,
+        pub is_cataloged: bool,
+        pub sites: Vec<Site>,
+        pub distinct_views: Vec<ByteOffset>,
+        pub(in crate::emit) view_bindings: Vec<(crate::emit::b2_chain::ViewKey, u32)>,
+        pub descalarized_reads: Vec<ByteOffset>,
+        pub nonuniform_loads: Vec<ByteOffset>,
+        pub lds_init: Option<LdsInit>,
+    }
+
+    impl ActiveSites {
+        pub fn new(
+            base_ordinal: u32,
+            is_cataloged: bool,
+            sites: Vec<Site>,
+            lds_init: Option<LdsInit>,
+        ) -> Self {
+            let mut distinct_views = Vec::new();
+            let mut descalarized_reads = Vec::new();
+            let mut nonuniform_loads = Vec::new();
+            for s in &sites {
+                if !distinct_views.contains(&s.view) {
+                    distinct_views.push(s.view);
+                }
+                if let Some(cb) = &s.body {
+                    for &off in &cb.descalarized_reads {
+                        if !descalarized_reads.contains(&off) {
+                            descalarized_reads.push(off);
+                        }
+                    }
+                    for &off in &cb.nonuniform_loads {
+                        if !nonuniform_loads.contains(&off) {
+                            nonuniform_loads.push(off);
+                        }
+                    }
+                }
+            }
+            Self {
+                base_ordinal,
+                is_cataloged,
+                sites,
+                distinct_views,
+                view_bindings: Vec::new(),
+                descalarized_reads,
+                nonuniform_loads,
+                lds_init,
+            }
+        }
+
+        pub fn site(&self, ordinal: u32) -> Option<&Site> {
+            let idx = ordinal.checked_sub(self.base_ordinal)? as usize;
+            self.sites.get(idx)
+        }
+
+        pub fn view_slot(&self, ordinal: u32) -> Option<u32> {
+            let desc = self.site(ordinal)?;
+            let i = self
+                .distinct_views
+                .iter()
+                .position(|&off| off == desc.view)?;
+            if self.view_bindings.is_empty() {
+                Some(i as u32)
+            } else {
+                self.view_bindings.get(i).map(|&(_, slot)| slot)
+            }
+        }
+
+        #[inline]
+        pub fn is_tlas_view(&self, offset: usize) -> bool {
+            self.distinct_views.contains(&offset)
+        }
+
+        #[inline]
+        pub fn is_descalarized_read(&self, offset: usize) -> bool {
+            self.descalarized_reads.contains(&offset)
+        }
+
+        #[inline]
+        pub fn is_nonuniform_load(&self, offset: usize) -> bool {
+            self.nonuniform_loads.contains(&offset)
+        }
+    }
+
     pub(super) struct ProgramEntry {
         pub shader_hash: u64,
-        pub trace_sites: &'static [Site],
+        pub trace_sites: &'static [StaticSite],
     }
 
     /// Deduplicates `regs` while preserving first-seen order.
@@ -352,10 +640,12 @@ mod schema {
 /// Static catalog inclusion (`sites/table.rs`), declarative site-entry macros,
 /// host lookup functions, and canonical cache-digest encoding.
 mod catalog {
+    use std::sync::OnceLock;
+
     use super::layout::{
         RF_ACCEPT_FIRST_HIT, RF_CULL_BACK, RF_CULL_FRONT, RF_FORCE_NON_OPAQUE, RF_FORCE_OPAQUE,
     };
-    use super::schema::{Body, Commit, Field, Meaning, ProgramEntry, Site, Tmin};
+    use super::schema::{Commit, Field, Meaning, ProgramEntry, Site, StaticBody, StaticSite, Tmin};
 
     macro_rules! rt_role {
         (Hit) => {
@@ -443,7 +733,7 @@ mod catalog {
             flags: $flags:expr, mask: $mask:expr, tmin: $tk:ident( $( $ta:expr ),+ ),
             out: [ $( $or:expr => $om:ident ),* $(,)? ] $(,)?
         ) => {
-            Site::build(
+            StaticSite::build(
                 $entry, $exit, $test, None,
                 [$rt, $ox, $oy, $oz, $dx, $dy, $dz],
                 $view, &[ $( $root ),* ],
@@ -462,7 +752,7 @@ mod catalog {
             flags: $flags:expr, mask: $mask:expr, tmin: $tk:ident( $( $ta:expr ),+ ),
             out: [ $( $or:expr => $om:ident ),* $(,)? ] $(,)?
         ) => {
-            Site::build(
+            StaticSite::build(
                 $entry, $exit, $test, Some($bottom),
                 [$rt, $ox, $oy, $oz, $dx, $dy, $dz],
                 $view, &[ $( $root ),* ],
@@ -486,14 +776,14 @@ mod catalog {
             cand_loads: [ $( $blo:expr => $blf:ident ),* $(,)? ],
             link: $lk:ident $( ( $li:expr ) )? $(,)?
         ) => {
-            Site::build(
+            StaticSite::build(
                 $entry, $exit, $test, None,
                 [$rt, $ox, $oy, $oz, $dx, $dy, $dz],
                 $view, &[ $( $root ),* ],
                 $flags, $mask, Tmin::Const(0.0),
                 &[ $( ($or, rt_role!($om)) ),* ],
                 &[ $( ($lo, rt_field!($lf)) ),* ],
-                Some(Body {
+                Some(StaticBody {
                     c: $c, j: $j, decision: $dec,
                     commit: rt_commit!($ck, $cval),
                     candidates: &[ $( ($cr, rt_role!($cm)) ),* ],
@@ -565,17 +855,20 @@ mod catalog {
         SITE_CATALOG.get(table_idx).map(|entry| entry.shader_hash)
     }
 
+    /// Owned copy of [`SITE_CATALOG`] sites flattened in global ordinal order.
+    fn owned_catalog_sites() -> &'static [Site] {
+        static CACHE: OnceLock<Vec<Site>> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            SITE_CATALOG
+                .iter()
+                .flat_map(|entry| entry.trace_sites.iter().map(StaticSite::to_owned))
+                .collect()
+        })
+    }
+
     /// Resolves global site ordinal `ordinal` to its static descriptor.
     pub fn site(ordinal: u32) -> Option<&'static Site> {
-        let mut cursor = ordinal as usize;
-        for entry in SITE_CATALOG {
-            let count = entry.trace_sites.len();
-            if cursor < count {
-                return Some(&entry.trace_sites[cursor]);
-            }
-            cursor -= count;
-        }
-        None
+        owned_catalog_sites().get(ordinal as usize)
     }
 
     /// Host TLAS view slot index (`0..RTAS_VIEWS`) for global site ordinal `ordinal`.
@@ -585,7 +878,7 @@ mod catalog {
             let len = entry.trace_sites.len() as u32;
             if ordinal < base + len {
                 let local_idx = (ordinal - base) as usize;
-                let views = distinct_view_offsets(entry.trace_sites);
+                let views = distinct_static_view_offsets(entry.trace_sites);
                 let view_off = entry.trace_sites[local_idx].view;
                 return views
                     .iter()
@@ -601,6 +894,16 @@ mod catalog {
         SITE_CATALOG
             .iter()
             .find(|entry| entry.shader_hash == shader_hash)
+    }
+
+    fn distinct_static_view_offsets(trace_sites: &[StaticSite]) -> Vec<usize> {
+        let mut distinct_views = Vec::new();
+        for desc in trace_sites {
+            if !distinct_views.contains(&desc.view) {
+                distinct_views.push(desc.view);
+            }
+        }
+        distinct_views
     }
 
     pub(super) fn distinct_view_offsets(trace_sites: &[Site]) -> Vec<usize> {
@@ -653,7 +956,7 @@ mod catalog {
         sink.u32(payload);
     }
 
-    fn encode_site_entry(sink: &mut crate::emit::by_hash::Feed, desc: &Site) {
+    fn encode_site_entry(sink: &mut crate::emit::by_hash::Feed, desc: &StaticSite) {
         sink.usize(desc.entry);
         sink.usize(desc.exit);
         sink.usize(desc.test);
@@ -714,8 +1017,8 @@ mod marker {
     use crate::ir::{EXEC, Inst, NONE, Reg};
 
     use super::catalog::site;
-    use super::layout::{CANDIDATE_FIELDS, FIELD_REGS, PROCEED, SPARES};
-    use super::schema::{Vgpr, dedup_regs};
+    use super::layout::{CANDIDATE_FIELDS, CAP_FLAG, FIELD_REGS, PASS_COUNT, POS_REGS, PROCEED};
+    use super::schema::{ActiveSites, Site, Vgpr, dedup_regs};
 
     pub type PhaseKind = Kind;
     pub type SiteOrdinal = u32;
@@ -732,10 +1035,11 @@ mod marker {
         Candidate = 4,
         Commit = 5,
         Committed = 6,
+        PosInit = 7,
     }
 
     impl Kind {
-        const TABLE: [Self; 7] = [
+        const TABLE: [Self; 8] = [
             Self::Query,
             Self::Init,
             Self::Trace,
@@ -743,6 +1047,7 @@ mod marker {
             Self::Candidate,
             Self::Commit,
             Self::Committed,
+            Self::PosInit,
         ];
 
         const fn tag(self) -> u32 {
@@ -788,9 +1093,19 @@ mod marker {
             })
         }
 
-        /// VGPR holding the per-lane `Proceed` loop continuation flag.
+        /// VGPR holding the per-lane `Proceed` continuation flag.
         pub fn proceed(self) -> Reg {
             Reg::V(self.spare + PROCEED)
+        }
+
+        /// VGPR holding the per-lane candidate pass counter (`PassCap`).
+        pub fn pass_count(self) -> Reg {
+            Reg::V(self.spare + PASS_COUNT)
+        }
+
+        /// VGPR holding the per-lane pass-cap hit flag (`0xFFFF_FFFF` or `0`).
+        pub fn cap_flag(self) -> Reg {
+            Reg::V(self.spare + CAP_FLAG)
         }
 
         /// VGPR bank holding the 5 candidate-hit BVH fields in `Field::slot` order.
@@ -807,28 +1122,49 @@ mod marker {
                 .collect()
         }
 
-        fn spare_bank(self) -> Vec<Reg> {
-            (0..SPARES).map(|slot| Reg::V(self.spare + slot)).collect()
+        /// VGPR bank holding the 22 triangle-position words (`valid`, `v0..v2`, `3x4` matrix).
+        pub fn pos_regs(base: u8) -> impl Iterator<Item = Reg> {
+            (0..POS_REGS).map(move |slot| Reg::V(base + slot))
         }
 
         /// True operand reads excluding old-value preservation of destination VGPRs.
-        pub fn operand_reads(self, lane_dwords: u8) -> Vec<Reg> {
-            let Some(desc) = site(self.site) else {
+        pub fn operand_reads_in(self, active: Option<&ActiveSites>, lane_dwords: u8) -> Vec<Reg> {
+            let Some(desc) = active
+                .and_then(|a| a.site(self.site))
+                .or_else(|| site(self.site))
+            else {
                 return Vec::new();
             };
+            self.operand_reads_for(desc, lane_dwords)
+        }
+
+        pub fn operand_reads_for(self, desc: &Site, lane_dwords: u8) -> Vec<Reg> {
             let exec_dwords = (0..lane_dwords).map(|w| Reg::S(EXEC + w));
+            let has_cap = desc.pass_cap.is_some();
             match self.kind {
-                Kind::Query => dedup_regs(
-                    desc.query_vgpr_inputs()
-                        .into_iter()
-                        .chain(exec_dwords)
-                        .collect(),
-                ),
-                Kind::Init => Vec::with_capacity(0),
-                Kind::Trace => {
-                    dedup_regs(desc.ray_vgprs().into_iter().chain(exec_dwords).collect())
+                Kind::Query => {
+                    let mut out = desc.query_inputs();
+                    if self.chained() {
+                        out.extend(self.state());
+                    }
+                    if let Some(pos) = desc.pos_bank {
+                        out.extend(Self::pos_regs(pos));
+                    }
+                    dedup_regs(out.into_iter().chain(exec_dwords).collect())
                 }
-                Kind::Proceed | Kind::Candidate => exec_dwords.collect(),
+                Kind::Init | Kind::PosInit => Vec::with_capacity(0),
+                Kind::Trace => {
+                    dedup_regs(desc.ray_inputs().into_iter().chain(exec_dwords).collect())
+                }
+                Kind::Proceed => {
+                    let mut out: Vec<Reg> = exec_dwords.collect();
+                    if has_cap {
+                        out.push(self.pass_count());
+                        out.push(self.cap_flag());
+                    }
+                    dedup_regs(out)
+                }
+                Kind::Candidate => exec_dwords.collect(),
                 Kind::Commit => dedup_regs(
                     desc.body
                         .as_ref()
@@ -837,54 +1173,88 @@ mod marker {
                         .chain(exec_dwords)
                         .collect(),
                 ),
-                Kind::Committed => dedup_regs(
-                    desc.preserved_outputs()
+                Kind::Committed => {
+                    let mut out: Vec<Reg> = desc
+                        .preserved_outputs()
                         .into_iter()
                         .chain(exec_dwords)
-                        .collect(),
-                ),
+                        .collect();
+                    if self.chained() {
+                        out.extend(self.state());
+                    }
+                    if let Some(pos) = desc.pos_bank {
+                        out.extend(Self::pos_regs(pos));
+                    }
+                    if has_cap {
+                        out.push(self.pass_count());
+                        out.push(self.cap_flag());
+                    }
+                    dedup_regs(out)
+                }
             }
         }
 
         /// Full IR `(reads, writes)` sets, including old-value reads on predicated VGPR writes.
-        pub fn effects(self, lane_dwords: u8) -> (Vec<Reg>, Vec<Reg>) {
-            let Some(desc) = site(self.site) else {
-                return (Vec::new(), Vec::new());
-            };
+        pub fn effects_for(self, desc: &Site, lane_dwords: u8) -> (Vec<Reg>, Vec<Reg>) {
             let out_regs: Vec<Reg> = desc.outputs.iter().map(|&(v, _)| Reg::V(v)).collect();
-            let with_dst_reads = |dst: &[Reg]| -> Vec<Reg> {
-                let mut combined = self.operand_reads(lane_dwords);
-                combined.extend_from_slice(dst);
+            let with_vgpr_dst_reads = |dst: &[Reg]| -> Vec<Reg> {
+                let mut combined = self.operand_reads_for(desc, lane_dwords);
+                combined.extend(dst.iter().copied().filter(|r| matches!(r, Reg::V(_))));
                 combined
             };
+            let has_cap = desc.pass_cap.is_some();
             let (read_list, write_list) = match self.kind {
-                Kind::Query => (with_dst_reads(&out_regs), out_regs),
-                Kind::Init => (Vec::new(), self.spare_bank()),
-                Kind::Trace => (self.operand_reads(lane_dwords), Vec::new()),
-                Kind::Commit => (self.operand_reads(lane_dwords), Vec::new()),
+                Kind::Query => {
+                    let mut dst = out_regs;
+                    if self.chained() || !desc.loads.is_empty() {
+                        dst.extend(self.state());
+                    }
+                    if let Some(pos) = desc.pos_bank {
+                        dst.extend(Self::pos_regs(pos));
+                    }
+                    (with_vgpr_dst_reads(&dst), dst)
+                }
+                Kind::Init => (Vec::new(), self.init_regs().collect()),
+                Kind::PosInit => (Vec::new(), Self::pos_regs(self.spare).collect()),
+                Kind::Trace => {
+                    if has_cap {
+                        let dst = vec![self.pass_count(), self.cap_flag()];
+                        (with_vgpr_dst_reads(&dst), dst)
+                    } else {
+                        (self.operand_reads_for(desc, lane_dwords), Vec::new())
+                    }
+                }
+                Kind::Commit => (self.operand_reads_for(desc, lane_dwords), Vec::new()),
                 Kind::Proceed => {
-                    let dst = vec![self.proceed()];
-                    (with_dst_reads(&dst), dst)
+                    let mut dst = vec![self.proceed()];
+                    if has_cap {
+                        dst.push(self.pass_count());
+                        dst.push(self.cap_flag());
+                    }
+                    (with_vgpr_dst_reads(&dst), dst)
                 }
                 Kind::Candidate => {
                     let mut dst: Vec<Reg> = desc
                         .body
                         .iter()
-                        .flat_map(|cb| cb.candidates.iter().map(|&(v, _)| Reg::V(v)))
+                        .flat_map(|cb| cb.candidates.iter().map(|&(r, _)| r))
                         .collect();
                     dst.extend(self.candidate_fields());
-                    (with_dst_reads(&dst), dst)
+                    (with_vgpr_dst_reads(&dst), dst)
                 }
                 Kind::Committed => {
                     let mut dst = out_regs;
-                    dst.extend(self.committed_fields());
-                    (with_dst_reads(&dst), dst)
+                    dst.extend(self.state());
+                    if let Some(pos) = desc.pos_bank {
+                        dst.extend(Self::pos_regs(pos));
+                    }
+                    (with_vgpr_dst_reads(&dst), dst)
                 }
             };
             (dedup_regs(read_list), write_list)
         }
 
-        pub(super) fn into_ir_inst(self, offset: usize, wave64: bool) -> Inst {
+        pub(super) fn into_ir_inst_for(self, desc: &Site, offset: usize, wave64: bool) -> Inst {
             let payload = vec![
                 MARKER_VNOP,
                 MARKER_MAGIC,
@@ -901,7 +1271,7 @@ mod marker {
             };
             let decoded_fields = machine.fields(wave64);
             let lane_dwords = 1 + u8::from(wave64);
-            let (read_regs, write_regs) = self.effects(lane_dwords);
+            let (read_regs, write_regs) = self.effects_for(desc, lane_dwords);
             let reads = read_regs.into_iter().map(|r| (r, NONE)).collect();
             let writes = write_regs.into_iter().map(|r| (r, NONE)).collect();
             Inst {
@@ -925,9 +1295,24 @@ mod lane_bdd {
     use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
 
     pub(super) const BDD_OVERFLOW_MSG: &str = "lane-condition BDD capacity exceeded";
-    pub(super) const CROSS_LANE_SITE: usize = usize::MAX;
+    /// A shuffle ignores the reader's lane guard, but still has a real
+    /// originating block. Do not conflate reads from unrelated walk bodies.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct ReadAt {
+        pub block: usize,
+        pub cross_lane: bool,
+    }
 
-    pub(super) type ReadMap = BTreeMap<usize, Bool>;
+    impl ReadAt {
+        pub(super) fn local(block: usize) -> Self {
+            Self {
+                block,
+                cross_lane: false,
+            }
+        }
+    }
+
+    pub(super) type ReadMap = BTreeMap<ReadAt, Bool>;
     pub(super) type LiveMap = BTreeMap<Reg, ReadMap>;
 
     /// Returns destination VGPRs whose pre-existing lane bits survive inside `inst`
@@ -984,7 +1369,7 @@ mod lane_bdd {
 
     pub(super) struct LaneTracker<'a> {
         prog: &'a Program,
-        bdd: Bools,
+        pub(super) bdd: Bools,
         pub rpo_pos: Vec<usize>,
         pub in_edges: Vec<Vec<(usize, bool)>>,
         loop_rpo_sets: HashMap<usize, Vec<bool>>,
@@ -995,6 +1380,7 @@ mod lane_bdd {
         branch_cond: Vec<Option<Bool>>,
         pub val_def_blk: HashMap<Value, usize>,
         pub proven_own_reads: HashSet<Value>,
+        pub fresh_broadcasts: HashSet<(usize, usize)>,
         pub blk_walk_owner: Vec<Option<usize>>,
         walk_rpo_sets: Vec<Vec<bool>>,
     }
@@ -1004,10 +1390,12 @@ mod lane_bdd {
             prog: &'a Program,
             st: &Structured,
             res: Option<&Resources>,
+            extra_own_reads: &HashSet<Value>,
+            pos_gadgets: &[crate::emit::positions_gadget::PositionGadget],
         ) -> Result<Self, String> {
             let mut bdd = st.bools.clone();
-            let mut proven_vars = Vec::new();
-            let mut proven_own_reads = HashSet::new();
+            let mut proven_vars = HashSet::new();
+            let mut proven_own_reads = extra_own_reads.clone();
 
             if let Some(resources) = res {
                 proven_own_reads.extend(resources.waterfall.reads.iter().copied());
@@ -1021,16 +1409,15 @@ mod lane_bdd {
                             .iter()
                             .find_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
                     };
-                    if let Some(var) = mask_val.and_then(|v| bdd.var(Atom::Lane(v))) {
-                        proven_vars.push(var);
+                    if let Some(v) = mask_val {
+                        proven_vars.insert(Atom::Lane(v));
                     }
                 }
             }
 
-            let fold_proven = |table: &mut Bools, cond: Bool| -> Bool {
-                proven_vars
-                    .iter()
-                    .fold(cond, |acc, &var| table.compose(acc, var, Bool::TRUE))
+            let mut memo = HashMap::new();
+            let mut fold_proven = |table: &mut Bools, cond: Bool| -> Bool {
+                crate::emit::b2_chain::fold_proven(table, cond, &proven_vars, &mut memo)
             };
 
             let inst_guards = st
@@ -1055,7 +1442,16 @@ mod lane_bdd {
 
             let block_count = prog.blocks.len();
             let mut val_def_blk = HashMap::new();
+            let mut fresh_broadcasts = HashSet::new();
             for (b_idx, block) in prog.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if inst.name() == "v_readlane_b32"
+                        && crate::emit::b2_chain::fresh_broadcast(prog, st, &mut bdd, b_idx, i)
+                            .is_some()
+                    {
+                        fresh_broadcasts.insert((b_idx, i));
+                    }
+                }
                 for phi in &block.phis {
                     val_def_blk.insert(phi.value, b_idx);
                 }
@@ -1093,6 +1489,31 @@ mod lane_bdd {
                 }
             }
 
+            // Each verified `PositionGadget` proves `bb[block + 6]` has preds `[b-2, b-1, b+5]`
+            // with `flags = 0` on `b-2`/`b-1` and `flags = -1` on `b+5`, followed by
+            // `v_cmpx_eq_u32 -1, flags` guarding `bb[block + 7]`. Record that exact edge-fact
+            // so BDD liveness/taint does not chase phantom `b-2`/`b-1 -> b+6 -> b+7` paths.
+            for g in pos_gadgets {
+                let gate_b = g.block + 6;
+                let gate_insts = &prog.blocks[gate_b].insts;
+                if gate_insts.len() >= 2
+                    && let Some(exec_val) = gate_insts[gate_insts.len() - 2].write(Reg::S(EXEC))
+                    && let Some(var) = bdd.var(Atom::Lane(exec_val))
+                {
+                    let incoming = in_edges[gate_b]
+                        .iter()
+                        .map(|&(pred_b, _)| {
+                            if pred_b == g.block + 5 {
+                                Bool::TRUE
+                            } else {
+                                Bool::FALSE
+                            }
+                        })
+                        .collect();
+                    mask_joins[gate_b].push((var, incoming));
+                }
+            }
+
             let mut loop_rpo_sets: HashMap<usize, Vec<bool>> = HashMap::new();
             for &tail in &rpo {
                 for hdr in prog.blocks[tail].exit.successors() {
@@ -1127,7 +1548,7 @@ mod lane_bdd {
                 .collect();
 
             if bdd.overflowed() {
-                return Err(BDD_OVERFLOW_MSG.into());
+                return Err(format!("guard folding: {BDD_OVERFLOW_MSG}"));
             }
 
             let tracker = Self {
@@ -1143,6 +1564,7 @@ mod lane_bdd {
                 branch_cond,
                 val_def_blk,
                 proven_own_reads,
+                fresh_broadcasts,
                 blk_walk_owner: vec![None; block_count],
                 walk_rpo_sets: Vec::new(),
             };
@@ -1294,6 +1716,35 @@ mod lane_bdd {
             };
             let edge_cond = self.edge_predicate(pred_b, is_taken);
             self.bdd.and(carried, edge_cond)
+        }
+
+        pub(super) fn transport_backward_cross_lane(
+            &mut self,
+            cond: Bool,
+            dst_b: usize,
+            edge_k: usize,
+        ) -> Bool {
+            if cond == Bool::FALSE || cond == Bool::TRUE {
+                return cond;
+            }
+            let (pred_b, _) = self.in_edges[dst_b][edge_k];
+            if self.rpo_pos[dst_b] <= self.rpo_pos[pred_b] {
+                self.forget_loops(cond, &[dst_b])
+            } else {
+                let mut acc = cond;
+                for m_idx in 0..self.mask_joins[dst_b].len() {
+                    let (var, incoming) = (
+                        self.mask_joins[dst_b][m_idx].0,
+                        self.mask_joins[dst_b][m_idx].1[edge_k],
+                    );
+                    acc = self.bdd.compose(acc, var, incoming);
+                }
+                if self.loop_rpo_sets.contains_key(&dst_b) {
+                    self.forget_loops(acc, &[dst_b])
+                } else {
+                    acc
+                }
+            }
         }
 
         pub(super) fn transport_forward(
@@ -1471,8 +1922,10 @@ mod lane_bdd {
 
         pub(super) fn reads_may_observe(&mut self, exit_reach: Bool, sites: &ReadMap) -> bool {
             sites.iter().any(|(&at_b, &cond)| {
-                at_b == CROSS_LANE_SITE || {
-                    let reach = self.blk_reach[at_b];
+                if at_b.cross_lane {
+                    self.bdd.meet(&[(exit_reach, true), (cond, true)])
+                } else {
+                    let reach = self.blk_reach[at_b.block];
                     self.bdd
                         .meet(&[(exit_reach, true), (reach, true), (cond, true)])
                 }
@@ -1502,7 +1955,7 @@ mod lane_bdd {
         lanes: &mut LaneTracker<'_>,
         live: &mut LiveMap,
         reg: Reg,
-        at_b: usize,
+        at_b: ReadAt,
         cond: Bool,
     ) {
         if cond == Bool::FALSE {
@@ -1517,10 +1970,12 @@ mod lane_bdd {
     }
 }
 
-/// Soundness verifier that audits every cataloged walk site before producing a [`Plan`].
+/// Soundness verifier that audits every cataloged or auto-recognized walk site
+/// before producing a [`Plan`].
 mod audit {
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::ops::Range as InstSpan;
+    use std::sync::Arc;
 
     use crate::gfx10::{Fields, Operand, Valu};
     use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, VCC, Value};
@@ -1528,27 +1983,36 @@ mod audit {
 
     use super::catalog::{distinct_view_offsets, find_program, program_base_ordinal};
     use super::lane_bdd::{
-        BDD_OVERFLOW_MSG, CROSS_LANE_SITE, LaneTracker, LiveMap, join_taint, preserved_prior_vgprs,
+        BDD_OVERFLOW_MSG, LaneTracker, LiveMap, ReadAt, join_taint, preserved_prior_vgprs,
         reads_other_lanes, record_live_read,
     };
-    use super::layout::{COMMITTED_FIELDS, RTAS_VIEWS, SPARES, counted};
+    use super::layout::{RTAS_VIEWS, counted};
     use super::marker::{Kind, Synthetic};
-    use super::schema::{Body, Commit, Field, Meaning, ProgramEntry, Site, Tmin};
+    use super::schema::{ActiveSites, Body, Commit, Field, LdsInit, Meaning, Site, Tmin};
+    use crate::emit::b2_chain;
+    use crate::emit::positions_gadget::PositionGadget;
 
     type AuditResult<T = ()> = Result<T, String>;
+
+    #[inline]
+    fn is_exec_reg(reg: Reg, wave64: bool) -> bool {
+        matches!(reg, Reg::S(c) if c == EXEC || (wave64 && c == EXEC + 1))
+    }
 
     #[derive(Debug, Clone)]
     pub(super) struct BodyRegion {
         pub start: (usize, usize),
         pub rejoin: (usize, usize),
+        pub prelude: Vec<usize>,
         pub block_mask: Vec<bool>,
     }
 
     impl BodyRegion {
         fn contains_inst(&self, b_idx: usize, i_idx: usize) -> bool {
-            self.block_mask[b_idx]
-                && (b_idx != self.start.0 || i_idx >= self.start.1)
-                && (b_idx != self.rejoin.0 || i_idx < self.rejoin.1)
+            (b_idx == self.start.0 && self.prelude.contains(&i_idx))
+                || (self.block_mask[b_idx]
+                    && (b_idx != self.start.0 || i_idx >= self.start.1)
+                    && (b_idx != self.rejoin.0 || i_idx < self.rejoin.1))
         }
 
         fn owns_phis(&self, b_idx: usize) -> bool {
@@ -1556,6 +2020,13 @@ mod audit {
         }
 
         fn iter_insts<'a>(&'a self, prog: &'a Program) -> impl Iterator<Item = &'a Inst> + 'a {
+            self.iter_coords(prog).map(|(_, _, inst)| inst)
+        }
+
+        fn iter_coords<'a>(
+            &'a self,
+            prog: &'a Program,
+        ) -> impl Iterator<Item = (usize, usize, &'a Inst)> + 'a {
             prog.blocks
                 .iter()
                 .enumerate()
@@ -1565,7 +2036,7 @@ mod audit {
                         .iter()
                         .enumerate()
                         .filter(move |(i_idx, _)| self.contains_inst(b_idx, *i_idx))
-                        .map(|(_, inst)| inst)
+                        .map(move |(i_idx, inst)| (b_idx, i_idx, inst))
                 })
         }
     }
@@ -1573,9 +2044,8 @@ mod audit {
     #[derive(Debug)]
     pub(super) struct PlannedSite {
         pub ordinal: u32,
-        pub desc: &'static Site,
-        pub spare_base: u8,
-        pub field_base: u8,
+        pub site_idx: usize,
+        pub bank: b2_chain::Bank,
         pub entry_blk: usize,
         pub exit_blk: usize,
         pub body: Option<BodyRegion>,
@@ -1587,16 +2057,26 @@ mod audit {
             Synthetic {
                 kind,
                 site: self.ordinal,
-                spare: self.spare_base,
-                fields: self.field_base,
+                spare: self.bank.spare,
+                fields: self.bank.fields,
             }
         }
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct PlannedGadget {
+        pub gadget: PositionGadget,
+        pub site_indices: Vec<usize>,
+        pub pos_bank: u8,
+        pub init_blk: usize,
     }
 
     /// Verified substitution plan ready to be applied by [`super::rewrite::apply`].
     #[derive(Debug)]
     pub struct Plan {
+        pub(super) active: Arc<ActiveSites>,
         pub(super) planned_sites: Vec<PlannedSite>,
+        pub(super) planned_gadgets: Vec<PlannedGadget>,
     }
 
     impl self::Plan {
@@ -1605,9 +2085,15 @@ mod audit {
             self.planned_sites.len()
         }
 
+        #[allow(dead_code)]
+        pub fn is_empty(&self) -> bool {
+            self.planned_sites.is_empty()
+        }
+
         pub(super) fn mode_description(&self) -> &'static str {
-            let has_counted_body =
-                counted() && self.planned_sites.iter().any(|ps| ps.desc.body.is_some());
+            let has_counted_body = counted()
+                && self.active.is_cataloged
+                && self.active.sites.iter().any(|desc| desc.body.is_some());
             if has_counted_body {
                 "replacing walks (candidate bodies, counted)"
             } else {
@@ -1625,11 +2111,12 @@ mod audit {
     }
 
     struct AuditCtx<'a> {
-        entry: &'a ProgramEntry,
+        trace_sites: &'a [Site],
         prog: &'a Program,
         walk_masks: Vec<Vec<bool>>,
         bounds: Vec<SiteBoundary<'a>>,
         regions: Vec<Option<BodyRegion>>,
+        gadgets: &'a [PlannedGadget],
     }
 
     /// Audits all cataloged sites for `shader_hash` against SSA program `prog`.
@@ -1639,51 +2126,89 @@ mod audit {
         prog: &Program,
     ) -> Option<AuditResult<Plan>> {
         let entry = find_program(shader_hash)?;
-        Some(validate_program(entry, native, prog))
+        let owned: Vec<Site> = entry
+            .trace_sites
+            .iter()
+            .map(super::schema::StaticSite::to_owned)
+            .collect();
+        let base_ord = program_base_ordinal(entry.shader_hash);
+        Some(validate_sites_inner(
+            base_ord,
+            true,
+            owned,
+            None,
+            Vec::new(),
+            native,
+            prog,
+        ))
     }
 
-    fn validate_program(
-        entry: &ProgramEntry,
+    /// Audits an arbitrary list of proposed BVH walk sites (`table.rs` or `bvh_auto.rs`)
+    /// through the full CFG, EXEC/VCC, BDD lane-liveness, pointer-confinement,
+    /// structure-memory provenance, and unpopulated-bit soundness proofs.
+    pub(crate) fn validate_sites(
+        base_ord: u32,
+        trace_sites: Vec<Site>,
+        lds_init: Option<LdsInit>,
+        pos_gadgets: Vec<PositionGadget>,
         native: &crate::NativeProgram,
         prog: &Program,
     ) -> AuditResult<Plan> {
-        if prog.wave64 {
-            return Err("wave64 program unsupported by wave32 site catalog".into());
+        validate_sites_inner(
+            base_ord,
+            false,
+            trace_sites,
+            lds_init,
+            pos_gadgets,
+            native,
+            prog,
+        )
+    }
+
+    fn validate_sites_inner(
+        base_ord: u32,
+        is_cataloged: bool,
+        mut trace_sites: Vec<Site>,
+        lds_init: Option<LdsInit>,
+        pos_gadgets: Vec<PositionGadget>,
+        native: &crate::NativeProgram,
+        prog: &Program,
+    ) -> AuditResult<Plan> {
+        if trace_sites.is_empty() {
+            return Err("no BVH walk sites proposed".into());
         }
         let structured = crate::structure::structure(prog)
             .map_err(|e| format!("structurisation failed: {e}"))?;
         let tracked =
             crate::resource::track(prog, &native.layout, native.stage, Some(&structured)).ok();
 
-        let base_ord = program_base_ordinal(entry.shader_hash);
-        let mut next_spare = prog
+        let first_spare = prog
             .vgprs
             .max(max_vgpr_in_program(prog).map_or(0, |v| u16::from(v) + 1));
 
-        let site_count = entry.trace_sites.len();
+        let site_count = trace_sites.len();
         let mut planned_sites: Vec<PlannedSite> = Vec::with_capacity(site_count);
         let mut walk_masks = Vec::with_capacity(site_count);
         let mut regions = Vec::with_capacity(site_count);
+        let mut extra_own_reads: HashSet<Value> = HashSet::new();
 
-        for (site_k, desc) in entry.trace_sites.iter().enumerate() {
+        for (site_k, desc) in trace_sites.iter().enumerate() {
             let tag_err = |msg: String| format!("site {site_k} (E {:#x}): {msg}", desc.entry);
             let walk_mask = verify_walk_cfg_and_effects(desc, prog).map_err(tag_err)?;
             verify_site_meanings(desc).map_err(tag_err)?;
 
-            if let Some(mate) = desc.pair
-                && (mate == site_k
-                    || entry
-                        .trace_sites
-                        .get(mate)
-                        .is_none_or(|other| other.pair != Some(site_k)))
-            {
-                return Err(tag_err("pair index is asymmetric or invalid".into()));
-            }
-
             let region = match &desc.body {
-                Some(cb) => {
-                    Some(verify_candidate_body(desc, cb, prog, &walk_mask).map_err(tag_err)?)
-                }
+                Some(cb) => Some(
+                    verify_candidate_body(
+                        desc,
+                        cb,
+                        prog,
+                        &walk_mask,
+                        tracked.as_ref(),
+                        &mut extra_own_reads,
+                    )
+                    .map_err(tag_err)?,
+                ),
                 None => None,
             };
             let vcc_backup = match &region {
@@ -1691,14 +2216,6 @@ mod audit {
                 None => None,
             };
 
-            if desc.body.is_some() && next_spare + u16::from(SPARES) > 256 {
-                return Err("insufficient spare VGPR headroom for host ray queries".into());
-            }
-
-            let field_base = match desc.pair {
-                Some(mate) if mate < site_k => planned_sites[mate].field_base,
-                _ => next_spare as u8 + COMMITTED_FIELDS,
-            };
             let entry_blk = unique_block_at(prog, desc.entry).unwrap_or(0);
             let exit_blk = unique_block_at(prog, desc.exit).unwrap_or(0);
 
@@ -1706,15 +2223,13 @@ mod audit {
             regions.push(region.clone());
             planned_sites.push(PlannedSite {
                 ordinal: base_ord + site_k as u32,
-                desc,
-                spare_base: next_spare as u8,
-                field_base,
+                site_idx: site_k,
+                bank: b2_chain::Bank::default(),
                 entry_blk,
                 exit_blk,
                 body: region,
                 vcc_backup,
             });
-            next_spare += u16::from(SPARES);
         }
 
         for a in 0..walk_masks.len() {
@@ -1729,18 +2244,114 @@ mod audit {
             }
         }
 
-        if distinct_view_offsets(entry.trace_sites).len() > usize::from(RTAS_VIEWS) {
-            return Err(format!(
-                "shader requires more than {RTAS_VIEWS} distinct TLAS view slots"
-            ));
+        let entries: Vec<_> = planned_sites.iter().map(|s| s.entry_blk).collect();
+        let (banks, next_free_vgpr) = b2_chain::allocate(
+            prog,
+            &trace_sites,
+            &entries,
+            &walk_masks,
+            first_spare,
+            is_cataloged,
+            !pos_gadgets.is_empty(),
+        )?;
+        for (site, bank) in planned_sites.iter_mut().zip(banks) {
+            site.bank = bank;
         }
+
+        // Match verified position gadgets by first-BVH anchor offset and allocate
+        // reusable 22-VGPR position banks above the walk spare banks.
+        let mut gadget_site_lists: Vec<Vec<usize>> = Vec::with_capacity(pos_gadgets.len());
+        let mut claimed_pos_sites: HashSet<usize> = HashSet::new();
+        for (gi, g) in pos_gadgets.iter().enumerate() {
+            if g.anchors.is_empty() || g.anchors.len() != g.sites.len() {
+                return Err(format!("position gadget {gi}: missing walk anchors"));
+            }
+            let mut matched = Vec::with_capacity(g.anchors.len());
+            for &anchor_off in &g.anchors {
+                let mut found = trace_sites
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| (s.test == anchor_off).then_some(k));
+                let Some(site_idx) = found.next() else {
+                    return Err(format!(
+                        "position gadget {gi}: anchor {anchor_off:#x} matched no recognized walk"
+                    ));
+                };
+                if found.next().is_some() {
+                    return Err(format!(
+                        "position gadget {gi}: anchor {anchor_off:#x} matched multiple walks"
+                    ));
+                }
+                if !claimed_pos_sites.insert(site_idx) {
+                    return Err(format!(
+                        "position gadget {gi}: walk {site_idx} claimed by multiple position gadgets"
+                    ));
+                }
+                let s = &trace_sites[site_idx];
+                if s.output_role(Reg::V(g.node)) != Some(Meaning::Hit)
+                    || s.output_role(Reg::V(g.instance)) != Some(Meaning::Instance)
+                {
+                    return Err(format!(
+                        "position gadget {gi}: walk {site_idx} outputs do not match node v{} / instance v{}",
+                        g.node, g.instance
+                    ));
+                }
+                matched.push(site_idx);
+            }
+            matched.sort_by_key(|&k| trace_sites[k].entry);
+            gadget_site_lists.push(matched);
+        }
+        let pos_specs: Vec<(&[usize], [usize; 3])> = pos_gadgets
+            .iter()
+            .zip(&gadget_site_lists)
+            .map(|(g, s)| (s.as_slice(), [g.block - 1, g.block, g.block + 7]))
+            .collect();
+        let pos_allocs =
+            b2_chain::allocate_positions(prog, &entries, &walk_masks, &pos_specs, next_free_vgpr)?;
+        let mut planned_gadgets = Vec::with_capacity(pos_gadgets.len());
+        for ((g, site_indices), (pos_bank, init_blk)) in pos_gadgets
+            .into_iter()
+            .zip(gadget_site_lists)
+            .zip(pos_allocs)
+        {
+            for &k in &site_indices {
+                trace_sites[k].pos_bank = Some(pos_bank);
+            }
+            planned_gadgets.push(PlannedGadget {
+                gadget: g,
+                site_indices,
+                pos_bank,
+                init_blk,
+            });
+        }
+
+        // Keep the original load offsets for all ownership and taint proofs.
+        // Only the binding index can be shared. Every load is independently
+        // resolved here and checked again after rewriting, on either wave size.
+        let views = distinct_view_offsets(&trace_sites);
+        let view_bindings = if views.len() > usize::from(RTAS_VIEWS) {
+            let resources = tracked.as_ref().ok_or("TLAS view addresses not tracked")?;
+            let mut keys = Vec::new();
+            for off in views {
+                let coord = unique_inst_at(prog, off).ok_or("ambiguous TLAS view load")?;
+                let mut matches = resources.scalar.iter().filter(|(at, _)| *at == coord);
+                let &(_, addr) = matches.next().ok_or("TLAS descriptor load not tracked")?;
+                if matches.next().is_some() {
+                    return Err("ambiguous TLAS descriptor source".into());
+                }
+                keys.push(b2_chain::ViewKey::resolve(&native.layout, addr)?);
+            }
+            b2_chain::view_slots(&keys)?
+        } else {
+            Vec::new()
+        };
 
         let bounds: Vec<SiteBoundary<'_>> = planned_sites
             .iter()
             .map(|ps| SiteBoundary {
                 entry_blk: ps.entry_blk,
                 exit_blk: ps.exit_blk,
-                desc: ps.desc,
+                desc: &trace_sites[ps.site_idx],
                 body: ps.body.clone(),
                 preserves_vcc: ps.vcc_backup.is_some(),
             })
@@ -1755,23 +2366,38 @@ mod audit {
             }
         }
 
-        let mut lanes = LaneTracker::build(prog, &structured, tracked.as_ref())?;
+        let raw_gadgets: Vec<PositionGadget> =
+            planned_gadgets.iter().map(|pg| pg.gadget.clone()).collect();
+        let mut lanes = LaneTracker::build(
+            prog,
+            &structured,
+            tracked.as_ref(),
+            &extra_own_reads,
+            &raw_gadgets,
+        )?;
         lanes.attach_walks(&walk_masks);
 
         let ctx = AuditCtx {
-            entry,
+            trace_sites: &trace_sites,
             prog,
             walk_masks,
             bounds,
             regions,
+            gadgets: &planned_gadgets,
         };
-        let res = audit_lanes_and_memory(&ctx, &mut lanes);
+        audit_lanes_and_memory(&ctx, &mut lanes)?;
         if lanes.overflowed() {
             return Err(BDD_OVERFLOW_MSG.into());
         }
-        res?;
 
-        Ok(Plan { planned_sites })
+        let mut active = ActiveSites::new(base_ord, is_cataloged, trace_sites, lds_init);
+        active.view_bindings = view_bindings;
+        let active = Arc::new(active);
+        Ok(Plan {
+            active,
+            planned_sites,
+            planned_gadgets,
+        })
     }
 
     fn max_vgpr_in_program(prog: &Program) -> Option<u8> {
@@ -2015,47 +2641,51 @@ mod audit {
     }
 
     fn verify_site_meanings(desc: &Site) -> AuditResult {
-        let has_dup = |pairs: &[(u8, Meaning)]| -> bool {
+        let has_dup_v = |pairs: &[(u8, Meaning)]| -> bool {
             pairs
                 .iter()
                 .enumerate()
                 .any(|(i, &(r, _))| pairs[..i].iter().any(|&(prev, _)| prev == r))
         };
-        if has_dup(desc.outputs) {
+        if has_dup_v(&desc.outputs) {
             return Err("duplicate VGPR in output specification".into());
         }
-        match &desc.body {
-            None => {
-                if let Some(&(_, bad)) = desc.outputs.iter().find(|&&(_, m)| {
-                    !matches!(m, Meaning::Hit | Meaning::Zero | Meaning::CommittedTOrEntry)
-                }) {
-                    return Err(format!("opaque site cannot provide role {bad:?}"));
-                }
-                if !desc.loads.is_empty() {
-                    return Err("opaque site lists committed field loads".into());
-                }
+        if let Some(&(_, bad)) = desc
+            .outputs
+            .iter()
+            .find(|&&(_, m)| matches!(m, Meaning::T | Meaning::Const(_)))
+        {
+            return Err(format!("invalid committed output role {bad:?}"));
+        }
+        if let Some(cb) = &desc.body {
+            let cands = &cb.candidates;
+            if let Some(&(_, bad)) = cands.iter().find(|&&(_, m)| {
+                matches!(
+                    m,
+                    Meaning::CommittedTOrEntry | Meaning::Count | Meaning::CapFlag
+                )
+            }) {
+                return Err(format!("invalid candidate role {bad:?}"));
             }
-            Some(cb) => {
-                if desc.outputs.iter().any(|&(_, m)| m == Meaning::T) {
-                    return Err("Meaning::T is invalid as a committed output".into());
-                }
-                let cands = cb.candidates;
-                if cands.iter().any(|&(_, m)| m == Meaning::CommittedTOrEntry) {
-                    return Err("Meaning::CommittedTOrEntry is invalid as a candidate".into());
-                }
-                if has_dup(cands) {
-                    return Err("duplicate VGPR in candidate specification".into());
-                }
-                if let Some(&(dup_v, _)) = cands.iter().find(|&&(v, _)| desc.has_output(Reg::V(v)))
-                {
-                    return Err(format!("v{dup_v} listed as both output and candidate"));
-                }
-                if desc.has_output(Reg::V(cb.decision)) {
-                    return Err("decision VGPR collides with a committed output".into());
-                }
-                if cands.iter().filter(|&&(_, m)| m == Meaning::Hit).count() != 1 {
-                    return Err("candidate body must declare exactly one Hit pointer".into());
-                }
+            if cands
+                .iter()
+                .enumerate()
+                .any(|(i, &(r, _))| cands[..i].iter().any(|&(prev, _)| prev == r))
+            {
+                return Err("duplicate register in candidate specification".into());
+            }
+            if let Some(&(dup_r, _)) = cands.iter().find(|&&(r, _)| desc.has_output(r)) {
+                return Err(format!("{dup_r:?} listed as both output and candidate"));
+            }
+            if desc.has_output(Reg::V(cb.decision)) {
+                return Err("decision VGPR collides with a committed output".into());
+            }
+            let hit_cands: Vec<Reg> = cands
+                .iter()
+                .filter_map(|&(r, m)| (m == Meaning::Hit).then_some(r))
+                .collect();
+            if hit_cands.len() != 1 || !matches!(hit_cands[0], Reg::V(_)) {
+                return Err("candidate body must declare exactly one VGPR Hit pointer".into());
             }
         }
         Ok(())
@@ -2066,6 +2696,8 @@ mod audit {
         cb: &Body,
         prog: &Program,
         in_walk: &[bool],
+        tracked: Option<&crate::resource::Resources>,
+        extra_own_reads: &mut HashSet<Value>,
     ) -> AuditResult<BodyRegion> {
         let resolve = |off: usize| {
             unique_inst_at(prog, off).or_else(|| unique_block_at(prog, off).map(|b| (b, 0)))
@@ -2115,14 +2747,74 @@ mod audit {
             }
         }
 
+        let mut prelude = Vec::with_capacity(cb.prelude.len());
+        let start_insts = &prog.blocks[start.0].insts;
+        for &p_off in &cb.prelude {
+            let p_idx = start_insts
+                .iter()
+                .position(|inst| inst.machine.offset == p_off)
+                .ok_or_else(|| format!("candidate prelude {p_off:#x} not found in C block"))?;
+            if p_idx >= start.1 {
+                return Err(format!("candidate prelude {p_off:#x} is not before C"));
+            }
+            if prelude.last().is_some_and(|&prev| p_idx <= prev) {
+                return Err(format!("candidate prelude {p_off:#x} is out of order"));
+            }
+            let p_inst = &start_insts[p_idx];
+            if !matches!(&p_inst.fields, Fields::Valu(_))
+                || p_inst.name().starts_with("v_cmp")
+                || is_wave_coupled_op(p_inst)
+                || !preserved_prior_vgprs(p_inst).is_empty()
+                || p_inst.writes.iter().any(|&(r, _)| !matches!(r, Reg::V(_)))
+            {
+                return Err(format!(
+                    "candidate prelude {p_off:#x} ({}) is not a pure VALU",
+                    p_inst.name()
+                ));
+            }
+            let p_reads = effective_reads(prog, p_inst);
+            for mid in (p_idx + 1)..start.1 {
+                if prelude.contains(&mid) {
+                    continue;
+                }
+                let m_inst = &start_insts[mid];
+                let m_reads = effective_reads(prog, m_inst);
+                if p_inst.writes.iter().any(|&(r, _)| m_reads.contains(&r)) {
+                    return Err(format!(
+                        "candidate prelude {p_off:#x} destination is read before C"
+                    ));
+                }
+                if m_inst.writes.iter().any(|&(r, _)| p_reads.contains(&r)) {
+                    return Err(format!(
+                        "candidate prelude {p_off:#x} source is overwritten before C"
+                    ));
+                }
+            }
+            prelude.push(p_idx);
+        }
+
         let region = BodyRegion {
             start,
             rejoin,
+            prelude,
             block_mask,
         };
+        let scalar_addr: HashMap<(usize, usize), crate::resource::Address> = tracked
+            .map(|t| t.scalar.iter().copied().collect())
+            .unwrap_or_default();
+        let waterfall_reads: HashSet<Value> = tracked
+            .map(|t| t.waterfall.reads.iter().copied().collect())
+            .unwrap_or_default();
+        let waterfall_loads: HashSet<(usize, usize)> = tracked
+            .map(|t| t.waterfall.loads.iter().copied().collect())
+            .unwrap_or_default();
+        let descal_reads: HashSet<usize> = cb.descalarized_reads.iter().copied().collect();
+        let nonuni_loads: HashSet<usize> = cb.nonuniform_loads.iter().copied().collect();
+        let mut seen_descal: HashSet<usize> = HashSet::new();
+        let mut seen_nonuni: HashSet<usize> = HashSet::new();
         let mut writes_decision = false;
 
-        for inst in region.iter_insts(prog) {
+        for (b_idx, i_idx, inst) in region.iter_coords(prog) {
             let off = inst.machine.offset;
             let op = inst.name();
             if op.starts_with("image_bvh") {
@@ -2132,9 +2824,56 @@ mod audit {
                 return Err(format!("candidate body accesses LDS at {off:#x}"));
             }
             if matches!(&inst.fields, Fields::Smem { .. }) {
-                return Err(format!("candidate body performs scalar load at {off:#x}"));
+                if op.starts_with("s_buffer_load_") {
+                    // `s_buffer_load_*` lowers per-lane in `lower.rs`.
+                } else if op.starts_with("s_load_") {
+                    let Some(addr) = scalar_addr.get(&(b_idx, i_idx)) else {
+                        return Err(format!(
+                            "candidate body has untracked scalar load {op} at {off:#x}"
+                        ));
+                    };
+                    if addr.param == crate::resource::MEMORY {
+                        return Err(format!(
+                            "candidate body performs raw memory scalar load at {off:#x}"
+                        ));
+                    }
+                    if addr.dynamic.is_some() {
+                        if waterfall_loads.contains(&(b_idx, i_idx)) {
+                            // Proven waterfall loop load.
+                        } else if nonuni_loads.contains(&off) {
+                            seen_nonuni.insert(off);
+                        } else {
+                            return Err(format!(
+                                "candidate body has un-descalarized dynamic scalar load {op} at {off:#x}"
+                            ));
+                        }
+                    } else if nonuni_loads.contains(&off) {
+                        seen_nonuni.insert(off);
+                    }
+                } else {
+                    return Err(format!(
+                        "candidate body performs disallowed scalar memory op {op} at {off:#x}"
+                    ));
+                }
             }
-            if is_wave_coupled_op(inst) {
+            if op == "v_readfirstlane_b32" {
+                let is_waterfall = inst
+                    .writes
+                    .iter()
+                    .any(|&(_, val)| waterfall_reads.contains(&val));
+                if is_waterfall {
+                    // Proven waterfall read.
+                } else if descal_reads.contains(&off) {
+                    seen_descal.insert(off);
+                    for &(_, val) in &inst.writes {
+                        extra_own_reads.insert(val);
+                    }
+                } else {
+                    return Err(format!(
+                        "candidate body has un-descalarized v_readfirstlane_b32 at {off:#x}"
+                    ));
+                }
+            } else if is_wave_coupled_op(inst) {
                 return Err(format!(
                     "candidate body executes cross-lane op {op} at {off:#x}"
                 ));
@@ -2147,6 +2886,12 @@ mod audit {
             if inst.write(Reg::V(cb.decision)).is_some() {
                 writes_decision = true;
             }
+        }
+        if seen_descal.len() != descal_reads.len() {
+            return Err("listed descalarized v_readfirstlane missing from candidate body".into());
+        }
+        if seen_nonuni.len() != nonuni_loads.len() {
+            return Err("listed nonuniform scalar load missing from candidate body".into());
         }
         if !writes_decision {
             return Err("candidate body does not write its decision VGPR".into());
@@ -2200,7 +2945,10 @@ mod audit {
     }
 
     fn verify_commit_branch(cb: &Body, prog: &Program, region: &BodyRegion) -> AuditResult {
-        let Some(&(cand_v, _)) = cb.candidates.iter().find(|&&(_, m)| m == Meaning::Hit) else {
+        let Some(cand_v) = cb.candidates.iter().find_map(|&(r, m)| match (r, m) {
+            (Reg::V(v), Meaning::Hit) => Some(v),
+            _ => None,
+        }) else {
             return Err("commit check: missing candidate Hit pointer".into());
         };
         let cand_op = Operand::Vector {
@@ -2220,7 +2968,12 @@ mod audit {
                 select_hit = Some((idx, inst, valu));
                 break;
             }
-            if inst.write(Reg::V(cand_v)).is_some() || inst.write(Reg::S(EXEC)).is_some() {
+            if inst.write(Reg::V(cand_v)).is_some()
+                || inst
+                    .writes
+                    .iter()
+                    .any(|&(r, _)| is_exec_reg(r, prog.wave64))
+            {
                 return Err(format!(
                     "commit check: clobber of candidate pointer or EXEC at {:#x} prior to select",
                     inst.machine.offset
@@ -2417,37 +3170,41 @@ mod audit {
             })
     }
 
-    fn step_exec_equiv(held: &mut BTreeSet<Reg>, inst: &Inst, exec_reg: Reg) {
+    fn step_exec_equiv(held: &mut BTreeSet<u8>, inst: &Inst, wave64: bool) {
+        let lanes = 1 + u8::from(wave64);
         let op = inst.name();
-        let src_lists: Vec<Vec<Reg>> = match &inst.fields {
-            Fields::Sop { src, .. } => src.iter().map(operand_regs).collect(),
-            _ => Vec::new(),
-        };
-        let solo_src = |pos: usize| -> Option<Reg> {
-            let slice = src_lists.get(pos)?.as_slice();
-            (slice.len() == 1).then(|| slice[0])
-        };
-        let solo_dst = match &inst.fields {
-            Fields::Sop { dst: Some(d), .. } => {
-                let regs = operand_regs(d);
-                (regs.len() == 1).then(|| regs[0])
+        let lane_scalar_base = |operand: &Operand| -> Option<u8> {
+            match *operand {
+                Operand::Scalar { code, dwords } if dwords == lanes => Some(code),
+                _ => None,
             }
-            _ => None,
         };
-        let preserves = if op == "s_mov_b32" {
-            solo_src(0).is_some_and(|r| held.contains(&r))
-        } else if matches!(op, "s_and_b32" | "s_or_b32") {
-            solo_src(0).is_some_and(|r| held.contains(&r))
-                && solo_src(1).is_some_and(|r| held.contains(&r))
+        let (src0, src1, dst_base) = match &inst.fields {
+            Fields::Sop { dst, src, .. } => (
+                src.first().and_then(lane_scalar_base),
+                src.get(1).and_then(lane_scalar_base),
+                dst.as_ref().and_then(lane_scalar_base),
+            ),
+            _ => (None, None, None),
+        };
+        let mov_op = if wave64 { "s_mov_b64" } else { "s_mov_b32" };
+        let and_op = if wave64 { "s_and_b64" } else { "s_and_b32" };
+        let or_op = if wave64 { "s_or_b64" } else { "s_or_b32" };
+        let preserves = if op == mov_op {
+            src0.is_some_and(|c| held.contains(&c))
+        } else if op == and_op || op == or_op {
+            src0.is_some_and(|c| held.contains(&c)) && src1.is_some_and(|c| held.contains(&c))
         } else if op.contains("saveexec") {
-            held.contains(&exec_reg)
+            held.contains(&EXEC)
         } else {
             false
         };
         for &(written, _) in &inst.writes {
-            held.remove(&written);
+            if let Reg::S(w) = written {
+                held.retain(|&base| w < base || w >= base.saturating_add(lanes));
+            }
         }
-        if preserves && let Some(dst) = solo_dst {
+        if preserves && let Some(dst) = dst_base {
             held.insert(dst);
         }
     }
@@ -2458,24 +3215,26 @@ mod audit {
         entry_b: usize,
         exit_b: usize,
     ) -> bool {
-        let exec_reg = Reg::S(EXEC);
+        let wave64 = prog.wave64;
+        let mov_op = if wave64 { "s_mov_b64" } else { "s_mov_b32" };
         if let Some(head_inst) = prog.blocks[exit_b].insts.first() {
-            let sets_exec_fresh = head_inst.name() == "s_mov_b32"
-                && head_inst.write(exec_reg).is_some()
-                && head_inst.read(exec_reg).is_none();
+            let sets_exec_fresh = head_inst.name() == mov_op
+                && head_inst.write(Reg::S(EXEC)).is_some()
+                && (!wave64 || head_inst.write(Reg::S(EXEC + 1)).is_some())
+                && !head_inst.reads.iter().any(|&(r, _)| is_exec_reg(r, wave64));
             if sets_exec_fresh {
                 return true;
             }
         }
 
         let rpo = crate::ir::reverse_postorder(&prog.blocks);
-        let mut out_sets: Vec<Option<BTreeSet<Reg>>> = vec![None; prog.blocks.len()];
+        let mut out_sets: Vec<Option<BTreeSet<u8>>> = vec![None; prog.blocks.len()];
         let mut progressing = true;
         while progressing {
             progressing = false;
             for &b_idx in rpo.iter().filter(|&&b| in_walk[b]) {
-                let mut current: Option<BTreeSet<Reg>> =
-                    (b_idx == entry_b).then(|| BTreeSet::from([exec_reg]));
+                let mut current: Option<BTreeSet<u8>> =
+                    (b_idx == entry_b).then(|| BTreeSet::from([EXEC]));
                 for &pred in prog.blocks[b_idx].preds.iter().filter(|&&q| in_walk[q]) {
                     if let Some(pred_held) = &out_sets[pred] {
                         current = Some(match current {
@@ -2488,7 +3247,7 @@ mod audit {
                     continue;
                 };
                 for inst in &prog.blocks[b_idx].insts {
-                    step_exec_equiv(&mut held, inst, exec_reg);
+                    step_exec_equiv(&mut held, inst, wave64);
                 }
                 if out_sets[b_idx].as_ref() != Some(&held) {
                     out_sets[b_idx] = Some(held);
@@ -2501,32 +3260,44 @@ mod audit {
             .preds
             .iter()
             .filter(|&&pred| in_walk[pred])
-            .all(|&pred| {
-                out_sets[pred]
-                    .as_ref()
-                    .is_some_and(|s| s.contains(&exec_reg))
-            })
+            .all(|&pred| out_sets[pred].as_ref().is_some_and(|s| s.contains(&EXEC)))
     }
 
     fn is_status_test(inst: &Inst, reg: Reg) -> bool {
-        let (Reg::V(vgpr), Fields::Valu(valu)) = (reg, &inst.fields) else {
-            return false;
-        };
-        if !is_plain_valu(valu) {
-            return false;
+        match (reg, &inst.fields) {
+            (Reg::V(vgpr), Fields::Valu(valu)) => {
+                if !is_plain_valu(valu) {
+                    return false;
+                }
+                let expected_imm = match inst.name() {
+                    "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32"
+                    | "v_cmp_eq_i32" | "v_cmp_ne_i32" | "v_cmpx_eq_i32" | "v_cmpx_ne_i32" => 128u8,
+                    "v_and_b32" => 132u8,
+                    _ => return false,
+                };
+                let target = Operand::Vector {
+                    reg: vgpr,
+                    dwords: 1,
+                };
+                let imm = Operand::Const(expected_imm);
+                valu.src.as_slice() == [imm, target] || valu.src.as_slice() == [target, imm]
+            }
+            (Reg::S(sgpr), Fields::Sop { src, .. }) => {
+                if !matches!(
+                    inst.name(),
+                    "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+                ) {
+                    return false;
+                }
+                let target = Operand::Scalar {
+                    code: sgpr,
+                    dwords: 1,
+                };
+                let zero = Operand::Const(128u8);
+                src.as_slice() == [zero, target] || src.as_slice() == [target, zero]
+            }
+            _ => false,
         }
-        let expected_imm = match inst.name() {
-            "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32"
-            | "v_cmp_eq_i32" | "v_cmp_ne_i32" | "v_cmpx_eq_i32" | "v_cmpx_ne_i32" => 128u8,
-            "v_and_b32" => 132u8,
-            _ => return false,
-        };
-        let target = Operand::Vector {
-            reg: vgpr,
-            dwords: 1,
-        };
-        let imm = Operand::Const(expected_imm);
-        valu.src.as_slice() == [imm, target] || valu.src.as_slice() == [target, imm]
     }
 
     fn audit_lanes_and_memory(ctx: &AuditCtx<'_>, lanes: &mut LaneTracker<'_>) -> AuditResult {
@@ -2546,47 +3317,72 @@ mod audit {
             }
         }
 
-        let (live_in, live_at_c) = compute_substituted_liveness(ctx, lanes, &|_, _| false)?;
-        for (site_k, (walk, bound)) in ctx.walk_masks.iter().zip(&ctx.bounds).enumerate() {
-            let defined =
-                walk_defined_regs(ctx.prog, walk, bound.body.as_ref(), bound.preserves_vcc);
-            let exit_reach = lanes.site_exit_reach(site_k, bound.exit_blk);
-            if let Some((&reg, _)) = live_in[bound.exit_blk].iter().find(|&(&reg, reads)| {
-                reg != Reg::S(EXEC)
-                    && defined.contains(&reg)
-                    && !bound.desc.has_output(reg)
-                    && lanes.reads_may_observe(exit_reach, reads)
-            }) {
-                return Err(format!(
-                    "site {site_k} (E {:#x}): walk-defined {reg:?} may be read after X and is unlisted",
-                    bound.desc.entry
-                ));
-            }
-
-            if let Some(region) = &bound.body
-                && let Some((&reg, _)) = live_at_c[site_k].iter().find(|&(&reg, reads)| {
-                    reg != Reg::S(EXEC)
+        // Every transfer in backwards liveness is pointwise in Reg. Only
+        // walk-defined registers are queried here. Prove their complete set
+        // in batches so temporary cofactors do not accumulate across proofs.
+        // Only the BDD table grows during a pass. No live map crosses a reset.
+        let definitions: Vec<_> = ctx
+            .walk_masks
+            .iter()
+            .zip(&ctx.bounds)
+            .map(|(walk, b)| walk_defined_regs(ctx.prog, walk, b.body.as_ref(), b.preserves_vcc))
+            .collect();
+        let regs: Vec<_> = definitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if lanes.overflowed() {
+            return Err(BDD_OVERFLOW_MSG.into());
+        }
+        let snapshot = lanes.bdd.clone();
+        for batch in regs.chunks(32) {
+            let tracked = batch.iter().copied().collect();
+            let (live_in, live_at_c) =
+                compute_substituted_liveness(ctx, lanes, &tracked, &|_, _| false)
+                    .map_err(|e| format!("walk liveness {:?}: {e}", batch[0]))?;
+            for (site_k, bound) in ctx.bounds.iter().enumerate() {
+                let defined = &definitions[site_k];
+                let exit_reach = lanes.site_exit_reach(site_k, bound.exit_blk);
+                if let Some((&reg, _)) = live_in[bound.exit_blk].iter().find(|&(&reg, reads)| {
+                    !is_exec_reg(reg, ctx.prog.wave64)
                         && defined.contains(&reg)
-                        && !bound.desc.has_candidate(reg)
-                        && reads
-                            .keys()
-                            .any(|&b| b == CROSS_LANE_SITE || region.block_mask[b])
-                })
-            {
-                return Err(format!(
-                    "site {site_k} (E {:#x}): walk-defined {reg:?} is read in body and unlisted",
-                    bound.desc.entry
-                ));
+                        && !bound.desc.has_output(reg)
+                        && lanes.reads_may_observe(exit_reach, reads)
+                }) {
+                    return Err(format!(
+                        "site {site_k} (E {:#x}): walk-defined {reg:?} may be read after X and is unlisted",
+                        bound.desc.entry
+                    ));
+                }
+
+                if let Some(region) = &bound.body
+                    && let Some((&reg, _)) = live_at_c[site_k].iter().find(|&(&reg, reads)| {
+                        !is_exec_reg(reg, ctx.prog.wave64)
+                            && defined.contains(&reg)
+                            && !bound.desc.has_candidate(reg)
+                            && reads.keys().any(|at| region.block_mask[at.block])
+                    })
+                {
+                    return Err(format!(
+                        "site {site_k} (E {:#x}): walk-defined {reg:?} is read in body and unlisted",
+                        bound.desc.entry
+                    ));
+                }
             }
+            if lanes.overflowed() {
+                return Err(BDD_OVERFLOW_MSG.into());
+            }
+            lanes.bdd.clone_from(&snapshot);
         }
 
         let has_field_loads = ctx
-            .entry
             .trace_sites
             .iter()
             .any(|desc| !desc.loads.is_empty() || desc.body.is_some());
         let ptr_regs: HashSet<Reg> = ctx
-            .entry
             .trace_sites
             .iter()
             .flat_map(|desc| {
@@ -2601,7 +3397,9 @@ mod audit {
                     || (has_field_loads
                         && alu_data_operands(inst).is_some_and(|src| src.contains(&reg))))
         };
-        let (escaped_live, _) = compute_substituted_liveness(ctx, lanes, &skip_permitted_ptr)?;
+        let (escaped_live, _) =
+            compute_substituted_liveness(ctx, lanes, &ptr_regs, &skip_permitted_ptr)
+                .map_err(|e| format!("pointer liveness: {e}"))?;
 
         for (site_k, bound) in ctx.bounds.iter().enumerate() {
             let desc = bound.desc;
@@ -2649,6 +3447,11 @@ mod audit {
             }
         }
 
+        if lanes.overflowed() {
+            return Err(BDD_OVERFLOW_MSG.into());
+        }
+        drop(escaped_live);
+        lanes.bdd = snapshot;
         audit_structure_memory(ctx, lanes).map_err(|msg| format!("structure memory: {msg}"))
     }
 
@@ -2675,13 +3478,21 @@ mod audit {
         }
         if body.is_some() && !preserves_vcc {
             defs.insert(Reg::S(VCC));
+            if prog.wave64 {
+                defs.insert(Reg::S(VCC + 1));
+            }
         }
         defs
     }
 
     fn is_entry_predicated(prog: &Program, guards: &[Vec<Option<Bool>>], entry_b: usize) -> bool {
         for (i_idx, inst) in prog.blocks[entry_b].insts.iter().enumerate() {
-            if inst.write(Reg::S(EXEC)).is_some() || guards[entry_b][i_idx].is_some() {
+            if inst
+                .writes
+                .iter()
+                .any(|&(r, _)| is_exec_reg(r, prog.wave64))
+                || guards[entry_b][i_idx].is_some()
+            {
                 return true;
             }
             let scalar_only = matches!(
@@ -2698,8 +3509,10 @@ mod audit {
     fn compute_substituted_liveness(
         ctx: &AuditCtx<'_>,
         lanes: &mut LaneTracker<'_>,
+        tracked: &HashSet<Reg>,
         skip_read: &dyn Fn(&Inst, Reg) -> bool,
     ) -> AuditResult<(Vec<LiveMap>, Vec<LiveMap>)> {
+        let skip_read = &|inst: &Inst, reg: Reg| !tracked.contains(&reg) || skip_read(inst, reg);
         let prog = ctx.prog;
         let bounds = &ctx.bounds;
         let predicated: Vec<bool> = bounds
@@ -2729,8 +3542,8 @@ mod audit {
                     .expect("successor edge present in in_edges");
                 for (&reg, sites) in &live[succ] {
                     for (&at_b, &cond) in sites {
-                        let carried = if at_b == CROSS_LANE_SITE {
-                            Bool::TRUE
+                        let carried = if at_b.cross_lane {
+                            lanes.transport_backward_cross_lane(cond, succ, edge_k)
                         } else {
                             lanes.transport_backward(cond, succ, edge_k)
                         };
@@ -2762,10 +3575,8 @@ mod audit {
                 }
             }
             for sites in head.values_mut() {
-                for (&at_b, cond) in sites.iter_mut() {
-                    if at_b != CROSS_LANE_SITE {
-                        *cond = lanes.forget_walk_and_loops(*cond, site_k, &[]);
-                    }
+                for (&_at_b, cond) in sites.iter_mut() {
+                    *cond = lanes.forget_walk_and_loops(*cond, site_k, &[]);
                 }
             }
             head
@@ -2783,13 +3594,16 @@ mod audit {
             for b_idx in (0..prog.blocks.len()).rev() {
                 if let Some(site_k) = bounds.iter().position(|b| b.entry_blk == b_idx) {
                     let mut cur = loop_head_live(lanes, &live_in, &live_at_c, site_k);
+                    let lane_dwords = 1 + u8::from(prog.wave64);
+                    let exec_regs = (0..lane_dwords).map(|w| Reg::S(EXEC + w));
                     for reg in bounds[site_k]
                         .desc
-                        .query_vgpr_inputs()
+                        .query_inputs()
                         .into_iter()
-                        .chain(std::iter::once(Reg::S(EXEC)))
+                        .chain(exec_regs)
+                        .filter(|r| tracked.contains(r))
                     {
-                        record_live_read(lanes, &mut cur, reg, b_idx, Bool::TRUE);
+                        record_live_read(lanes, &mut cur, reg, ReadAt::local(b_idx), Bool::TRUE);
                     }
                     if cur != live_in[b_idx] {
                         live_in[b_idx] = cur;
@@ -2816,7 +3630,15 @@ mod audit {
                             .body
                             .as_ref()
                             .map_or(0, |cb| cb.decision);
-                        record_live_read(lanes, &mut after, Reg::V(dec), b_idx, Bool::TRUE);
+                        if tracked.contains(&Reg::V(dec)) {
+                            record_live_read(
+                                lanes,
+                                &mut after,
+                                Reg::V(dec),
+                                ReadAt::local(b_idx),
+                                Bool::TRUE,
+                            );
+                        }
                         (region.rejoin.1, after)
                     } else {
                         (
@@ -2825,6 +3647,18 @@ mod audit {
                         )
                     };
                     step_block_backward(prog, lanes, b_idx, lo..hi, &mut cur, skip_read);
+                    if b_idx == region.start.0 && !region.prelude.is_empty() {
+                        for &p_idx in region.prelude.iter().rev() {
+                            step_block_backward(
+                                prog,
+                                lanes,
+                                b_idx,
+                                p_idx..(p_idx + 1),
+                                &mut cur,
+                                skip_read,
+                            );
+                        }
+                    }
                     let target = if b_idx == region.start.0 {
                         &mut live_at_c[site_k]
                     } else {
@@ -2866,7 +3700,21 @@ mod audit {
         for i_idx in span.rev() {
             let inst = &insts[i_idx];
             let guard = lanes.inst_guards[b_idx][i_idx];
+            let preserved = preserved_prior_vgprs(inst);
+            let mut inverse = None;
+            let mut not_exec_here = |lanes: &mut LaneTracker<'_>| {
+                *inverse.get_or_insert_with(|| {
+                    let exec_here = match guard {
+                        Some(g) => lanes.and(lanes.blk_reach[b_idx], g),
+                        None => lanes.blk_reach[b_idx],
+                    };
+                    lanes.not(exec_here)
+                })
+            };
             for &(reg, _) in &inst.writes {
+                if preserved.contains(&reg) {
+                    continue;
+                }
                 let Some(read_sites) = state.get_mut(&reg) else {
                     continue;
                 };
@@ -2874,28 +3722,61 @@ mod audit {
                     Some(g) if matches!(reg, Reg::V(_)) => {
                         let inv = lanes.not(g);
                         for (&at_b, cond) in read_sites.iter_mut() {
-                            if at_b != CROSS_LANE_SITE {
+                            if at_b.cross_lane {
+                                let inv_exec = not_exec_here(lanes);
+                                *cond = lanes.and(*cond, inv_exec);
+                            } else {
                                 *cond = lanes.and(*cond, inv);
                             }
                         }
                         read_sites.retain(|_, cond| *cond != Bool::FALSE);
                     }
-                    _ => read_sites.retain(|&at_b, _| at_b == CROSS_LANE_SITE),
+                    _ if matches!(reg, Reg::V(_)) => {
+                        read_sites.retain(|&at_b, cond| {
+                            if at_b.cross_lane {
+                                let inv_exec = not_exec_here(lanes);
+                                *cond = lanes.and(*cond, inv_exec);
+                                *cond != Bool::FALSE
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                    _ => read_sites.retain(|&at_b, _| at_b.cross_lane),
                 }
                 if read_sites.is_empty() {
                     state.remove(&reg);
                 }
             }
 
-            let cross = reads_other_lanes(inst, &lanes.proven_own_reads);
+            let broadcast = lanes.blk_walk_owner[b_idx].is_none()
+                && lanes.fresh_broadcasts.contains(&(b_idx, i_idx));
+            let cross = reads_other_lanes(inst, &lanes.proven_own_reads)
+                && !inst.name().starts_with("v_readfirstlane")
+                && !broadcast;
             for reg in effective_reads(prog, inst) {
                 if skip_read(inst, reg) {
                     continue;
                 }
                 if cross && matches!(reg, Reg::V(_)) {
-                    record_live_read(lanes, state, reg, CROSS_LANE_SITE, Bool::TRUE);
+                    record_live_read(
+                        lanes,
+                        state,
+                        reg,
+                        ReadAt {
+                            block: b_idx,
+                            cross_lane: true,
+                        },
+                        Bool::TRUE,
+                    );
                 } else {
-                    record_live_read(lanes, state, reg, b_idx, guard.unwrap_or(Bool::TRUE));
+                    record_live_read(
+                        lanes,
+                        state,
+                        reg,
+                        ReadAt::local(b_idx),
+                        guard.unwrap_or(Bool::TRUE),
+                    );
                 }
             }
         }
@@ -2911,7 +3792,11 @@ mod audit {
             Fields::Sop { src, .. } => src.as_slice(),
             _ => return None,
         };
-        Some(src_slice.iter().flat_map(operand_regs).collect())
+        let mut out: Vec<Reg> = src_slice.iter().flat_map(operand_regs).collect();
+        if op.starts_with("s_addc") || op.starts_with("s_subb") {
+            out.push(Reg::Scc);
+        }
+        Some(out)
     }
 
     fn propagate_plain_taint(block: &Block, tainted: &mut HashSet<Value>) -> bool {
@@ -2953,12 +3838,13 @@ mod audit {
         RootPtr,
         CommittedField(Field),
         CandidateField(Field),
+        PositionMatrix(usize),
     }
 
     impl LoadTag {
         fn into_field(self) -> Option<Field> {
             match self {
-                Self::RootPtr => None,
+                Self::RootPtr | Self::PositionMatrix(_) => None,
                 Self::CommittedField(f) | Self::CandidateField(f) => Some(f),
             }
         }
@@ -2972,19 +3858,28 @@ mod audit {
         inst_pos: usize,
     }
 
-    fn gather_listed_loads(trace_sites: &[Site]) -> Vec<(usize, usize, LoadTag)> {
+    fn gather_listed_loads(
+        trace_sites: &[Site],
+        gadgets: &[PlannedGadget],
+    ) -> Vec<(usize, usize, LoadTag)> {
         let mut out = Vec::new();
         for (site_k, desc) in trace_sites.iter().enumerate() {
-            for &off in desc.roots {
+            for &off in &desc.roots {
                 out.push((off, site_k, LoadTag::RootPtr));
             }
-            for &(off, fld) in desc.loads {
+            for &(off, fld) in &desc.loads {
                 out.push((off, site_k, LoadTag::CommittedField(fld)));
             }
             if let Some(cb) = &desc.body {
-                for &(off, fld) in cb.loads {
+                for &(off, fld) in &cb.loads {
                     out.push((off, site_k, LoadTag::CandidateField(fld)));
                 }
+            }
+        }
+        for (gi, pg) in gadgets.iter().enumerate() {
+            let head = pg.site_indices[0];
+            for &(off, _) in &pg.gadget.matrix {
+                out.push((off, head, LoadTag::PositionMatrix(gi)));
             }
         }
         out
@@ -2997,6 +3892,14 @@ mod audit {
 
     impl SubstitutedView<'_> {
         fn keeps_inst(&self, b_idx: usize, i_idx: usize) -> bool {
+            if self
+                .ctx
+                .gadgets
+                .iter()
+                .any(|pg| pg.gadget.block == b_idx && pg.gadget.span.contains(&i_idx))
+            {
+                return false;
+            }
             !self.ctx.walk_masks.iter().any(|w| w[b_idx])
                 || self
                     .ctx
@@ -3037,7 +3940,6 @@ mod audit {
             let mut out = Vec::new();
             for (site_k, (desc, walk)) in self
                 .ctx
-                .entry
                 .trace_sites
                 .iter()
                 .zip(&self.ctx.walk_masks)
@@ -3157,21 +4059,20 @@ mod audit {
         }
     }
 
-    fn collect_walk_vgpr_defs(
+    fn collect_walk_reg_defs(
         prog: &Program,
         in_walk: &[bool],
         body: Option<&BodyRegion>,
-        vgprs: &[u8],
+        regs: &[Reg],
     ) -> HashSet<Value> {
         let mut vals = HashSet::new();
-        let is_target = |reg: Reg| matches!(reg, Reg::V(v) if vgprs.contains(&v));
         for (b_idx, block) in prog.blocks.iter().enumerate() {
             if !in_walk[b_idx] {
                 continue;
             }
             if body.is_none_or(|reg| !reg.owns_phis(b_idx)) {
                 for phi in &block.phis {
-                    if is_target(phi.reg) {
+                    if regs.contains(&phi.reg) {
                         vals.insert(phi.value);
                     }
                 }
@@ -3179,7 +4080,7 @@ mod audit {
             for (i_idx, inst) in block.insts.iter().enumerate() {
                 if body.is_none_or(|reg| !reg.contains_inst(b_idx, i_idx)) {
                     for &(reg, val) in &inst.writes {
-                        if is_target(reg) {
+                        if regs.contains(&reg) {
                             vals.insert(val);
                         }
                     }
@@ -3204,7 +4105,7 @@ mod audit {
 
     fn audit_structure_memory(ctx: &AuditCtx<'_>, lanes: &mut LaneTracker<'_>) -> AuditResult {
         let prog = ctx.prog;
-        let trace_sites = ctx.entry.trace_sites;
+        let trace_sites = ctx.trace_sites;
         let in_any_walk = |b_idx: usize| ctx.walk_masks.iter().any(|w| w[b_idx]);
         let rpo = crate::ir::reverse_postorder(&prog.blocks);
         let view = SubstitutedView {
@@ -3241,7 +4142,7 @@ mod audit {
         }
 
         let mut load_map: HashMap<usize, LoadRecord> = HashMap::new();
-        for (off, site_k, tag) in gather_listed_loads(trace_sites) {
+        for (off, site_k, tag) in gather_listed_loads(trace_sites, ctx.gadgets) {
             let (block_id, inst_pos) = unique_inst_at(prog, off)
                 .ok_or_else(|| format!("listed load at {off:#x} not unique"))?;
             let inst = &prog.blocks[block_id].insts[inst_pos];
@@ -3257,13 +4158,21 @@ mod audit {
                         .is_some_and(|reg| reg.contains_inst(block_id, inst_pos))
                         && op == "global_load_dword"
                 }
+                LoadTag::PositionMatrix(_) => !in_any_walk(block_id) && op == "global_load_dwordx4",
             };
             if !loc_ok {
                 return Err(format!(
                     "listed load {tag:?} at {off:#x} ({op}) has invalid location/opcode"
                 ));
             }
-            if tag != LoadTag::RootPtr && !matches!(inst.writes.as_slice(), [(Reg::V(_), _)]) {
+            if matches!(tag, LoadTag::PositionMatrix(_)) {
+                if inst.writes.len() != 4
+                    || !inst.writes.iter().all(|&(r, _)| matches!(r, Reg::V(_)))
+                {
+                    return Err(format!("matrix load at {off:#x} does not write four VGPRs"));
+                }
+            } else if tag != LoadTag::RootPtr && !matches!(inst.writes.as_slice(), [(Reg::V(_), _)])
+            {
                 return Err(format!(
                     "field load at {off:#x} does not write a single VGPR"
                 ));
@@ -3287,21 +4196,27 @@ mod audit {
                 .collect()
         };
 
-        let ptr_vgprs = |pairs: &[(u8, Meaning)]| -> Vec<u8> {
+        let out_ptr_regs = |pairs: &[(u8, Meaning)]| -> Vec<Reg> {
             pairs
                 .iter()
-                .filter_map(|&(v, role)| role.is_bvh_pointer().then_some(v))
+                .filter_map(|&(v, role)| role.is_bvh_pointer().then_some(Reg::V(v)))
+                .collect()
+        };
+        let cand_ptr_regs = |pairs: &[(Reg, Meaning)]| -> Vec<Reg> {
+            pairs
+                .iter()
+                .filter_map(|&(r, role)| role.is_bvh_pointer().then_some(r))
                 .collect()
         };
         let committed_ptrs: Vec<HashSet<Value>> = trace_sites
             .iter()
             .enumerate()
             .map(|(k, desc)| {
-                collect_walk_vgpr_defs(
+                collect_walk_reg_defs(
                     prog,
                     &ctx.walk_masks[k],
                     ctx.regions[k].as_ref(),
-                    &ptr_vgprs(desc.outputs),
+                    &out_ptr_regs(&desc.outputs),
                 )
             })
             .collect();
@@ -3312,8 +4227,8 @@ mod audit {
                 let regs = desc
                     .body
                     .as_ref()
-                    .map_or_else(Vec::new, |cb| ptr_vgprs(cb.candidates));
-                collect_walk_vgpr_defs(prog, &ctx.walk_masks[k], ctx.regions[k].as_ref(), &regs)
+                    .map_or_else(Vec::new, |cb| cand_ptr_regs(&cb.candidates));
+                collect_walk_reg_defs(prog, &ctx.walk_masks[k], ctx.regions[k].as_ref(), &regs)
             })
             .collect();
         let base_vals = loaded_matching(&|_, tag| tag.into_field() == Some(Field::Base));
@@ -3323,6 +4238,9 @@ mod audit {
         all_seeds.extend(candidate_ptrs.iter().flatten().copied());
         all_seeds.extend(base_vals.iter().copied());
 
+        // Keep the common masks immutable across independent proofs. No
+        // derived taint or temporary BDD node ID may cross a table reset.
+        let start = lanes.bdd.clone();
         let tainted = view.derive_lane_taint(lanes, &all_seeds);
         if lanes.overflowed() {
             return Err(BDD_OVERFLOW_MSG.into());
@@ -3357,59 +4275,81 @@ mod audit {
             }
         }
 
-        for (&off, rec) in &load_map {
-            let (seeds, label) = match rec.tag {
-                LoadTag::RootPtr => (view_vals[rec.site_k].clone(), "view descriptor"),
-                LoadTag::CommittedField(_) => {
-                    let group: Vec<usize> = std::iter::once(rec.site_k)
-                        .chain(trace_sites[rec.site_k].pair)
-                        .collect();
-                    let mut set: HashSet<Value> = group
-                        .iter()
-                        .flat_map(|&m| committed_ptrs[m].iter().copied())
-                        .collect();
-                    set.extend(loaded_matching(&|s, t| {
-                        group.contains(&s) && t == LoadTag::CommittedField(Field::Base)
-                    }));
-                    (set, "committed node pointers")
-                }
-                LoadTag::CandidateField(_) => {
-                    let mut set = candidate_ptrs[rec.site_k].clone();
-                    set.extend(loaded_matching(&|s, t| {
-                        s == rec.site_k && t == LoadTag::CandidateField(Field::Base)
-                    }));
-                    (set, "candidate node pointers")
-                }
-            };
+        if lanes.overflowed() {
+            return Err(BDD_OVERFLOW_MSG.into());
+        }
+        drop(tainted);
+        let mut records = load_map.iter().collect::<Vec<_>>();
+        records.sort_unstable_by_key(|&(&off, _)| off);
+        for slice in records.chunks(32) {
+            lanes.bdd.clone_from(&start);
+            for &(&off, rec) in slice {
+                let (seeds, label) = match rec.tag {
+                    LoadTag::RootPtr => (view_vals[rec.site_k].clone(), "view descriptor"),
+                    LoadTag::CommittedField(_) => {
+                        let group = b2_chain::owners(trace_sites, rec.site_k);
+                        let mut set: HashSet<Value> = group
+                            .iter()
+                            .flat_map(|&m| committed_ptrs[m].iter().copied())
+                            .collect();
+                        set.extend(loaded_matching(&|s, t| {
+                            group.contains(&s) && t == LoadTag::CommittedField(Field::Base)
+                        }));
+                        (set, "committed node pointers")
+                    }
+                    LoadTag::CandidateField(_) => {
+                        let mut set = candidate_ptrs[rec.site_k].clone();
+                        set.extend(loaded_matching(&|s, t| {
+                            s == rec.site_k && t == LoadTag::CandidateField(Field::Base)
+                        }));
+                        (set, "candidate node pointers")
+                    }
+                    LoadTag::PositionMatrix(gi) => {
+                        let set: HashSet<Value> = ctx.gadgets[gi]
+                            .site_indices
+                            .iter()
+                            .flat_map(|&m| committed_ptrs[m].iter().copied())
+                            .collect();
+                        (set, "position gadget instance pointers")
+                    }
+                };
 
-            let owned = if rec.tag == LoadTag::RootPtr {
-                let mut reach = seeds;
-                while rpo
-                    .iter()
-                    .filter(|&&b| !in_any_walk(b))
-                    .fold(false, |dirty, &b| {
-                        propagate_plain_taint(&prog.blocks[b], &mut reach) | dirty
-                    })
-                {}
-                inst_reads_any(prog, &prog.blocks[rec.block_id].insts[rec.inst_pos], &reach)
-            } else {
-                let derived = view.derive_lane_taint(lanes, &seeds);
-                view.reads_tainted_operand(lanes, &derived, (rec.block_id, rec.inst_pos))
-            };
-            if !owned {
-                return Err(format!(
-                    "listed load at {off:#x} does not derive from site {}'s {label}",
-                    rec.site_k
-                ));
+                let owned = if rec.tag == LoadTag::RootPtr {
+                    let mut reach = seeds;
+                    while rpo
+                        .iter()
+                        .filter(|&&b| !in_any_walk(b))
+                        .fold(false, |dirty, &b| {
+                            propagate_plain_taint(&prog.blocks[b], &mut reach) | dirty
+                        })
+                    {}
+                    inst_reads_any(prog, &prog.blocks[rec.block_id].insts[rec.inst_pos], &reach)
+                } else {
+                    let derived = view.derive_lane_taint(lanes, &seeds);
+                    view.reads_tainted_operand(lanes, &derived, (rec.block_id, rec.inst_pos))
+                };
+                if lanes.overflowed() {
+                    return Err(format!("ownership {off:#x}: {BDD_OVERFLOW_MSG}"));
+                }
+                if !owned {
+                    return Err(format!(
+                        "listed load at {off:#x} does not derive from site {}'s {label}",
+                        rec.site_k
+                    ));
+                }
             }
         }
-
+        lanes.bdd.clone_from(&start);
         let ptr_seeds = PointerSeeds {
             committed: &committed_ptrs,
             candidate: &candidate_ptrs,
             bases: &base_vals,
         };
         audit_pointer_uses(&view, lanes, &load_map, &kept_coords, &ptr_seeds)?;
+        if lanes.overflowed() {
+            return Err(BDD_OVERFLOW_MSG.into());
+        }
+        lanes.bdd = start;
         audit_unpopulated_bits(&view, lanes, &load_map, &kept_coords)
     }
 
@@ -3437,6 +4377,14 @@ mod audit {
             let op = inst.name();
             op.starts_with("v_cmp") || op.starts_with("s_cmp") || op.starts_with("s_bitcmp")
         };
+        // Verified `PositionGadget` triangle-kind guards (`bb[g.block - 1][3]`:
+        // `v_cmpx_gt_u32 4, (node & 7)`) are exact for host committed triangle hits (`1`).
+        let tri_kind_guards: HashSet<(usize, usize)> = view
+            .ctx
+            .gadgets
+            .iter()
+            .map(|pg| (pg.gadget.block - 1, 3))
+            .collect();
         let is_select_cond = |inst: &Inst, reg: Reg| -> bool {
             inst.name() == "v_cndmask_b32"
                 && alu_data_operands(inst).is_some_and(|data| !data.contains(&reg))
@@ -3485,16 +4433,19 @@ mod audit {
                         && is_cmp(inst)
                         && !ptr_reads.iter().all(|&(r, _)| is_status_test(inst, r))
                     {
-                        let mut c = fold_or(lanes, &ptr_reads);
-                        if let Some(guard) = lanes.inst_guards[b_idx][i_idx] {
-                            c = lanes.and(guard, c);
-                        }
-                        for &(_, w) in &inst.writes {
-                            progressing |= join_taint(lanes, &mut sel_masks, w, c);
+                        if !tri_kind_guards.contains(&(b_idx, i_idx)) {
+                            let mut c = fold_or(lanes, &ptr_reads);
+                            if let Some(guard) = lanes.inst_guards[b_idx][i_idx] {
+                                c = lanes.and(guard, c);
+                            }
+                            for &(_, w) in &inst.writes {
+                                progressing |= join_taint(lanes, &mut sel_masks, w, c);
+                            }
                         }
                     } else if propagates_alu || chosen != Bool::FALSE {
-                        let is_plain_mov = inst.name() == "v_mov_b32"
-                            && matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_none() && v.dpp.is_none());
+                        let is_plain_mov = (inst.name() == "v_mov_b32"
+                            && matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_none() && v.dpp.is_none()))
+                            || inst.name() == "s_mov_b32";
                         let all_ptr = fold_or(lanes, &ptr_reads);
                         next_d = lanes.or(all_ptr, chosen);
                         let alt_part = if is_plain_mov {
@@ -3580,7 +4531,6 @@ mod audit {
         load_map: &HashMap<usize, LoadRecord>,
         kept_coords: &[(usize, usize)],
     ) -> AuditResult {
-        let prog = view.ctx.prog;
         let mut sorted_loads: Vec<(usize, LoadRecord)> =
             load_map.iter().map(|(&off, &rec)| (off, rec)).collect();
         sorted_loads.sort_unstable_by_key(|&(off, _)| off);
@@ -3593,77 +4543,170 @@ mod audit {
             if unpop == 0 {
                 continue;
             }
+            audit_unpopulated_mask(
+                view,
+                lanes,
+                kept_coords,
+                load_off,
+                field,
+                (rec.block_id, rec.inst_pos),
+                unpop,
+                0,
+            )?;
+        }
 
-            let mut held_vals = HashMap::<Value, Bool>::new();
-            let mut progressing = true;
-            while progressing && !lanes.overflowed() {
-                progressing = false;
-                for &b_idx in &view.rpo {
-                    let blk_ref = &prog.blocks[b_idx];
-                    if view.keeps_phis(b_idx) {
-                        for phi in &blk_ref.phis {
-                            let c = lanes.eval_phi_taint(&held_vals, b_idx, phi);
-                            progressing |= join_taint(lanes, &mut held_vals, phi.value, c);
-                        }
-                    }
-                    for (i_idx, inst) in blk_ref.insts.iter().enumerate() {
-                        if !view.keeps_inst(b_idx, i_idx) {
-                            continue;
-                        }
-                        let born = if (b_idx, i_idx) == (rec.block_id, rec.inst_pos) {
-                            Bool::TRUE
-                        } else {
-                            Bool::FALSE
-                        };
-                        for &(reg, val) in &inst.writes {
-                            let out = lanes.merge_write_taint(
-                                &held_vals,
-                                inst,
-                                (b_idx, i_idx),
-                                reg,
-                                born,
-                            );
-                            progressing |= join_taint(lanes, &mut held_vals, val, out);
-                        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_unpopulated_mask(
+        view: &SubstitutedView<'_>,
+        lanes: &mut LaneTracker<'_>,
+        kept_coords: &[(usize, usize)],
+        load_off: usize,
+        field: Field,
+        seed_coord: (usize, usize),
+        unpop: u32,
+        depth: u8,
+    ) -> AuditResult {
+        let prog = view.ctx.prog;
+        let high_suffix_unpop = (!unpop).wrapping_add(1).is_power_of_two();
+        let propagates_unpop = |inst: &Inst| -> bool {
+            let Fields::Valu(ref valu) = inst.fields else {
+                return false;
+            };
+            let clean_mods = valu.abs == 0
+                && valu.neg == 0
+                && valu.opsel == 0
+                && valu.sdwa.is_none()
+                && valu.dpp.is_none();
+            if !clean_mods {
+                return false;
+            }
+            if inst.name() == "v_mov_b32" {
+                return true;
+            }
+            high_suffix_unpop
+                && matches!(
+                    inst.name(),
+                    "v_add_nc_u32" | "v_sub_nc_u32" | "v_or_b32" | "v_xor_b32"
+                )
+        };
+
+        let mut held_vals = HashMap::<Value, Bool>::new();
+        let mut progressing = true;
+        while progressing && !lanes.overflowed() {
+            progressing = false;
+            for &b_idx in &view.rpo {
+                let blk_ref = &prog.blocks[b_idx];
+                if view.keeps_phis(b_idx) {
+                    for phi in &blk_ref.phis {
+                        let c = lanes.eval_phi_taint(&held_vals, b_idx, phi);
+                        progressing |= join_taint(lanes, &mut held_vals, phi.value, c);
                     }
                 }
-                for (val, cond) in view.pass_through_walks(lanes, &held_vals) {
-                    progressing |= join_taint(lanes, &mut held_vals, val, cond);
-                }
-            }
-
-            if lanes.overflowed() {
-                return Err(BDD_OVERFLOW_MSG.into());
-            }
-
-            for &(b_idx, i_idx) in kept_coords {
-                let inst = &prog.blocks[b_idx].insts[i_idx];
-                let ops = effective_reads(prog, inst);
-                let live_regs: Vec<Reg> = lanes
-                    .collect_tainted_reads(&held_vals, inst, b_idx, &ops)
-                    .into_iter()
-                    .filter_map(|(reg, cond)| lanes.can_execute(b_idx, i_idx, cond).then_some(reg))
-                    .collect();
-
-                for reg in live_regs {
-                    let op = inst.name();
-                    let Fields::Valu(ref valu) = inst.fields else {
-                        return Err(format!(
-                            "field load {load_off:#x} ({field:?}) read by non-VALU op {op} at {:#x}",
-                            inst.machine.offset
-                        ));
+                for (i_idx, inst) in blk_ref.insts.iter().enumerate() {
+                    if !view.keeps_inst(b_idx, i_idx) {
+                        continue;
+                    }
+                    let born = if (b_idx, i_idx) == seed_coord {
+                        Bool::TRUE
+                    } else if propagates_unpop(inst) {
+                        let ops = effective_reads(prog, inst);
+                        lanes.union_source_taint(&held_vals, inst, b_idx, &ops)
+                    } else {
+                        Bool::FALSE
                     };
-                    if !valu_drops_unpopulated_bits(op, valu, reg, unpop) {
-                        return Err(format!(
-                            "field load {load_off:#x} ({field:?}) at {:#x} ({op}) may keep unpopulated bits",
-                            inst.machine.offset
-                        ));
+                    for &(reg, val) in &inst.writes {
+                        let out =
+                            lanes.merge_write_taint(&held_vals, inst, (b_idx, i_idx), reg, born);
+                        progressing |= join_taint(lanes, &mut held_vals, val, out);
                     }
                 }
+            }
+            for (val, cond) in view.pass_through_walks(lanes, &held_vals) {
+                progressing |= join_taint(lanes, &mut held_vals, val, cond);
+            }
+        }
+
+        if lanes.overflowed() {
+            return Err(BDD_OVERFLOW_MSG.into());
+        }
+
+        for &(b_idx, i_idx) in kept_coords {
+            let inst = &prog.blocks[b_idx].insts[i_idx];
+            if (b_idx, i_idx) == seed_coord || propagates_unpop(inst) {
+                continue;
+            }
+            let ops = effective_reads(prog, inst);
+            let live_regs: Vec<Reg> = lanes
+                .collect_tainted_reads(&held_vals, inst, b_idx, &ops)
+                .into_iter()
+                .filter_map(|(reg, cond)| lanes.can_execute(b_idx, i_idx, cond).then_some(reg))
+                .collect();
+
+            for reg in live_regs {
+                let op = inst.name();
+                let Fields::Valu(ref valu) = inst.fields else {
+                    return Err(format!(
+                        "field load {load_off:#x} ({field:?}) read by non-VALU op {op} at {:#x}",
+                        inst.machine.offset
+                    ));
+                };
+                if valu_drops_unpopulated_bits(op, valu, reg, unpop) {
+                    continue;
+                }
+                if depth < 4
+                    && let Some(next_unpop) = valu_residual_unpopulated_bits(op, valu, reg, unpop)
+                {
+                    audit_unpopulated_mask(
+                        view,
+                        lanes,
+                        kept_coords,
+                        load_off,
+                        field,
+                        (b_idx, i_idx),
+                        next_unpop,
+                        depth + 1,
+                    )?;
+                    continue;
+                }
+                return Err(format!(
+                    "field load {load_off:#x} ({field:?}) at {:#x} ({op}) may keep unpopulated bits",
+                    inst.machine.offset
+                ));
             }
         }
 
         Ok(())
+    }
+
+    fn valu_residual_unpopulated_bits(op: &str, valu: &Valu, reg: Reg, unpop: u32) -> Option<u32> {
+        let clean_mods = valu.abs == 0
+            && valu.neg == 0
+            && valu.opsel == 0
+            && valu.sdwa.is_none()
+            && valu.dpp.is_none();
+        if !clean_mods {
+            return None;
+        }
+        let is_reg = |operand: &Operand| operand_regs(operand).first() == Some(&reg);
+        let imm_at = |slot: usize| valu.src.get(slot).and_then(decode_int_const);
+        match (op, valu.src.as_slice()) {
+            ("v_lshrrev_b32", [_, src]) if is_reg(src) => imm_at(0)
+                .filter(|&s| (1..32).contains(&s))
+                .map(|s| unpop >> s),
+            ("v_lshlrev_b32", [_, src]) if is_reg(src) => imm_at(0)
+                .filter(|&s| (1..32).contains(&s))
+                .map(|s| unpop << s),
+            ("v_and_b32", [lhs, rhs]) if is_reg(lhs) => decode_int_const(rhs)
+                .map(|m| unpop & m)
+                .filter(|&r| r != unpop),
+            ("v_and_b32", [lhs, rhs]) if is_reg(rhs) => decode_int_const(lhs)
+                .map(|m| unpop & m)
+                .filter(|&r| r != unpop),
+            _ => None,
+        }
     }
 
     fn valu_drops_unpopulated_bits(op: &str, valu: &Valu, reg: Reg, unpop: u32) -> bool {
@@ -3703,14 +4746,16 @@ mod audit {
 /// preservation check, and top-level `substituted` entry point.
 mod rewrite {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use crate::ShaderError;
     use crate::gfx10::{Encoding, Instruction};
     use crate::ir::{Block, Exit, Inst, Program, Reg, VCC};
 
-    use super::audit::{BodyRegion, Plan, PlannedSite, plan};
+    use super::audit::{BodyRegion, Plan, PlannedGadget, PlannedSite, plan, validate_sites};
     use super::layout::{CANDIDATE_FIELDS, PROCEED};
-    use super::marker::Kind;
+    use super::marker::{Kind, Synthetic};
+    use super::schema::Site;
 
     #[derive(Clone, Copy)]
     enum LoadValue {
@@ -3784,6 +4829,24 @@ mod rewrite {
             let word = 0xBF80_0000 | (6 << 16);
             self.decode_checked(Encoding::Sopp, 6, word, "s_cbranch_vccz", offset)
         }
+
+        fn encode_vmov_vgpr(&self, dst: u8, src: u8, offset: usize) -> Result<Inst, &'static str> {
+            let word = 0x7E00_0000 | (u32::from(dst) << 17) | (1 << 9) | (256 + u32::from(src));
+            self.decode_checked(Encoding::Vop1, 1, word, "v_mov_b32", offset)
+        }
+
+        fn encode_vmov_const(&self, dst: u8, k: u8, offset: usize) -> Result<Inst, &'static str> {
+            if k > 64 {
+                return Err("inline constant exceeds 0..=64");
+            }
+            let word = 0x7E00_0000 | (u32::from(dst) << 17) | (1 << 9) | (128 + u32::from(k));
+            self.decode_checked(Encoding::Vop1, 1, word, "v_mov_b32", offset)
+        }
+
+        fn encode_vcmpx_ne_zero(&self, vgpr: u8, offset: usize) -> Result<Inst, &'static str> {
+            let word = 0x7C00_0000 | (0xD5 << 17) | (u32::from(vgpr) << 9) | 128;
+            self.decode_checked(Encoding::Vopc, 0xD5, word, "v_cmpx_ne_u32", offset)
+        }
     }
 
     /// Rewrites `prog` according to a verified [`Plan`] and rebuilds SSA form.
@@ -3792,7 +4855,109 @@ mod rewrite {
             wave64: prog.wave64,
             vgprs: prog.vgprs,
         };
-        crate::ir::rebuilt(prog, |blocks| rewrite_blocks(verified, blocks, &asm))
+        let mut out = crate::ir::rebuilt(prog, |blocks| rewrite_blocks(verified, blocks, &asm))?;
+        out.ray_sites = Some(Arc::clone(&verified.active));
+        Ok(out)
+    }
+
+    fn rewrite_position_gadget(
+        pg: &PlannedGadget,
+        blocks: &mut [Block],
+        asm: &Gfx10Asm,
+    ) -> Result<(), &'static str> {
+        let g = &pg.gadget;
+        if g.block == 0 || g.block + 7 >= blocks.len() {
+            return Err("position gadget block range out of bounds");
+        }
+
+        // 1. Replace the three separate +0/+16/+32 `global_load_dwordx4` instance matrix loads
+        // in original instruction order so overlapping `W -> next X` VGPRs match guest hardware.
+        {
+            let mat_blk = &mut blocks[g.block + 7];
+            let orig = std::mem::take(&mut mat_blk.insts);
+            let mut out = Vec::with_capacity(orig.len() + 9);
+            let mut matched = [false; 3];
+            for inst in orig {
+                if let Some(row) = g
+                    .matrix
+                    .iter()
+                    .position(|&(off, _)| off == inst.machine.offset)
+                {
+                    if inst.name() != "global_load_dwordx4" || matched[row] {
+                        return Err("position gadget matrix load mismatch");
+                    }
+                    matched[row] = true;
+                    let (off, dst_v) = g.matrix[row];
+                    for col in 0..4u8 {
+                        let dst = dst_v
+                            .checked_add(col)
+                            .ok_or("position matrix dst VGPR overflow")?;
+                        let src = pg
+                            .pos_bank
+                            .checked_add(10 + (row as u8) * 4 + col)
+                            .ok_or("position matrix src VGPR overflow")?;
+                        out.push(asm.encode_vmov_vgpr(dst, src, off)?);
+                    }
+                } else {
+                    out.push(inst);
+                }
+            }
+            if matched != [true; 3] {
+                return Err("position gadget matrix load missing");
+            }
+            mat_blk.insts = out;
+        }
+
+        // 2. Replace ONLY the recognized 53-inst span in `blocks[g.block]` under original EXEC,
+        // copying vertices in logical `(v0, v1, v2)` order, setting `flags = 0`, and keeping the
+        // original `compare` instruction so `structure.rs` tracks `g.mask` identically.
+        {
+            let fetch_blk = &mut blocks[g.block];
+            if g.span.end > fetch_blk.insts.len()
+                || g.compare < g.span.start
+                || g.compare >= g.span.end
+            {
+                return Err("position gadget span out of bounds");
+            }
+            let compare_inst = fetch_blk.insts[g.compare].clone();
+            let orig = std::mem::take(&mut fetch_blk.insts);
+            let mut out = Vec::with_capacity(orig.len());
+            out.extend(orig[..g.span.start].iter().cloned());
+            for (vi, &v_base) in g.vertices.iter().enumerate() {
+                for axis in 0..3u8 {
+                    let dst = v_base
+                        .checked_add(axis)
+                        .ok_or("position vertex dst VGPR overflow")?;
+                    let src = pg
+                        .pos_bank
+                        .checked_add(1 + (vi as u8) * 3 + axis)
+                        .ok_or("position vertex src VGPR overflow")?;
+                    out.push(asm.encode_vmov_vgpr(dst, src, g.loads[vi])?);
+                }
+            }
+            out.push(asm.encode_vmov_const(g.flags, 0, g.start)?);
+            out.push(compare_inst);
+            out.extend(orig[g.span.end..].iter().cloned());
+            fetch_blk.insts = out;
+        }
+
+        // 3. Guard `blocks[g.block - 1]` against missing-copy lanes (`valid == 0` in `pos_bank + 0`)
+        // right after `v_cmpx_gt_u32 4, kind` and before `s_cbranch_execz`, so missing-copy hits
+        // leave `flags = 0`, skip normal reconstruction, and emit the guest default `(0, 0, 0)` normal.
+        {
+            let guard_blk = &mut blocks[g.block - 1];
+            if guard_blk.insts.len() != 5
+                || guard_blk.insts[3].name() != "v_cmpx_gt_u32"
+                || guard_blk.insts[4].name() != "s_cbranch_execz"
+            {
+                return Err("position gadget entry guard block shape changed");
+            }
+            let off = guard_blk.insts[4].machine.offset;
+            let valid_guard = asm.encode_vcmpx_ne_zero(pg.pos_bank, off)?;
+            guard_blk.insts.insert(4, valid_guard);
+        }
+
+        Ok(())
     }
 
     fn rewrite_blocks(
@@ -3800,8 +4965,12 @@ mod rewrite {
         blocks: &mut Vec<Block>,
         asm: &Gfx10Asm,
     ) -> Result<(), &'static str> {
+        for pg in &verified.planned_gadgets {
+            rewrite_position_gadget(pg, blocks, asm)?;
+        }
+
         for item in &verified.planned_sites {
-            let desc = item.desc;
+            let desc = &verified.active.sites[item.site_idx];
             let entry_b = blocks
                 .iter()
                 .position(|blk| blk.offset == desc.entry)
@@ -3811,24 +4980,49 @@ mod rewrite {
                 .position(|blk| blk.offset == desc.exit)
                 .ok_or("walk exit block X missing")?;
 
-            for &root_off in desc.roots {
+            for &root_off in &desc.roots {
                 replace_listed_load(blocks, root_off, LoadValue::InlineConst(1), asm)?;
             }
 
             if let Some(region) = &item.body {
-                splice_candidate_loop(item, region, blocks, asm)?;
-                let start_off = blocks[0].offset;
-                let init_inst = item.marker(Kind::Init).into_ir_inst(start_off, asm.wave64);
-                blocks[0].insts.insert(0, init_inst);
+                splice_candidate_loop(item, desc, region, blocks, asm)?;
             } else {
+                for &(off, fld) in &desc.loads {
+                    let src = fld.slot().map_or(LoadValue::InlineConst(0), |slot| {
+                        LoadValue::Vgpr(item.bank.fields + slot)
+                    });
+                    replace_listed_load(blocks, off, src, asm)?;
+                }
                 let query_inst = item
                     .marker(Kind::Query)
-                    .into_ir_inst(desc.entry, asm.wave64);
+                    .into_ir_inst_for(desc, desc.entry, asm.wave64);
                 blocks[entry_b].insts = vec![query_inst];
                 blocks[entry_b].exit = Exit::Jump(exit_b);
             }
         }
 
+        // Insert after splicing to preserve original body instruction indices.
+        for item in &verified.planned_sites {
+            if let Some(b) = item.bank.init {
+                let desc = &verified.active.sites[item.site_idx];
+                let init =
+                    item.marker(Kind::Init)
+                        .into_ir_inst_for(desc, blocks[b].offset, asm.wave64);
+                blocks[b].insts.insert(0, init);
+            }
+        }
+        for pg in &verified.planned_gadgets {
+            let head_idx = pg.site_indices[0];
+            let desc = &verified.active.sites[head_idx];
+            let pos_init = Synthetic {
+                kind: Kind::PosInit,
+                site: verified.active.base_ordinal + head_idx as u32,
+                spare: pg.pos_bank,
+                fields: 0,
+            }
+            .into_ir_inst_for(desc, blocks[pg.init_blk].offset, asm.wave64);
+            blocks[pg.init_blk].insts.insert(0, pos_init);
+        }
         prune_unreachable_blocks(blocks);
         Ok(())
     }
@@ -3874,22 +5068,22 @@ mod rewrite {
 
     fn splice_candidate_loop(
         item: &PlannedSite,
+        desc: &Site,
         region: &BodyRegion,
         blocks: &mut Vec<Block>,
         asm: &Gfx10Asm,
     ) -> Result<(), &'static str> {
-        let desc = item.desc;
         let cb = desc.body.as_ref().ok_or("candidate body missing")?;
 
-        for &(off, fld) in desc.loads {
+        for &(off, fld) in &desc.loads {
             let src = fld.slot().map_or(LoadValue::InlineConst(0), |slot| {
-                LoadValue::Vgpr(item.field_base + slot)
+                LoadValue::Vgpr(item.bank.fields + slot)
             });
             replace_listed_load(blocks, off, src, asm)?;
         }
-        for &(off, fld) in cb.loads {
+        for &(off, fld) in &cb.loads {
             let src = fld.slot().map_or(LoadValue::InlineConst(0), |slot| {
-                LoadValue::Vgpr(item.spare_base + CANDIDATE_FIELDS + slot)
+                LoadValue::Vgpr(item.bank.spare + CANDIDATE_FIELDS + slot)
             });
             replace_listed_load(blocks, off, src, asm)?;
         }
@@ -3905,7 +5099,7 @@ mod rewrite {
         };
 
         let (c_pos, j_pos) = (region.start, region.rejoin);
-        let (body_entry, split_tail) = if c_pos.1 == 0 {
+        let (body_entry, split_tail) = if c_pos.1 == 0 && region.prelude.is_empty() {
             (c_pos.0, None)
         } else {
             let slice_end = if c_pos.0 == j_pos.0 {
@@ -3913,7 +5107,12 @@ mod rewrite {
             } else {
                 blocks[c_pos.0].insts.len()
             };
-            let tail_insts = blocks[c_pos.0].insts[c_pos.1..slice_end].to_vec();
+            let mut tail_insts: Vec<Inst> = region
+                .prelude
+                .iter()
+                .map(|&p_idx| blocks[c_pos.0].insts[p_idx].clone())
+                .collect();
+            tail_insts.extend_from_slice(&blocks[c_pos.0].insts[c_pos.1..slice_end]);
             let tail_exit = if c_pos.0 == j_pos.0 {
                 Exit::Jump(commit_b)
             } else {
@@ -3938,7 +5137,7 @@ mod rewrite {
 
         let mut e_insts = vec![
             item.marker(Kind::Trace)
-                .into_ir_inst(desc.entry, asm.wave64),
+                .into_ir_inst_for(desc, desc.entry, asm.wave64),
         ];
         e_insts.extend(save_vcc);
         blocks[item.entry_blk].insts = e_insts;
@@ -3946,13 +5145,13 @@ mod rewrite {
 
         let proceed_inst = item
             .marker(Kind::Proceed)
-            .into_ir_inst(desc.entry, asm.wave64);
-        let cmp_inst = asm.encode_vcc_ne_zero(u32::from(item.spare_base + PROCEED), desc.entry)?;
+            .into_ir_inst_for(desc, desc.entry, asm.wave64);
+        let cmp_inst = asm.encode_vcc_ne_zero(u32::from(item.bank.spare + PROCEED), desc.entry)?;
         let br_inst = asm.encode_cbranch_vccz(desc.entry)?;
 
         let mut done_insts = vec![
             item.marker(Kind::Committed)
-                .into_ir_inst(desc.exit, asm.wave64),
+                .into_ir_inst_for(desc, desc.exit, asm.wave64),
         ];
         done_insts.extend(restore_vcc);
 
@@ -3966,12 +5165,18 @@ mod rewrite {
         ));
         blocks.push(new_blk(
             cb.c,
-            vec![item.marker(Kind::Candidate).into_ir_inst(cb.c, asm.wave64)],
+            vec![
+                item.marker(Kind::Candidate)
+                    .into_ir_inst_for(desc, cb.c, asm.wave64),
+            ],
             Exit::Jump(body_entry),
         ));
         blocks.push(new_blk(
             cb.j,
-            vec![item.marker(Kind::Commit).into_ir_inst(cb.j, asm.wave64)],
+            vec![
+                item.marker(Kind::Commit)
+                    .into_ir_inst_for(desc, cb.j, asm.wave64),
+            ],
             Exit::Jump(head_b),
         ));
         blocks.push(new_blk(desc.exit, done_insts, Exit::Jump(item.exit_blk)));
@@ -4021,8 +5226,8 @@ mod rewrite {
         }
     }
 
-    /// Substitutes all cataloged BVH walk sites in `prog` (decoded from `container`) with
-    /// synthetic host ray-query instructions when every audit and waterfall-preservation check passes.
+    /// Substitutes all cataloged or auto-recognized BVH walk sites in `prog` (decoded from `container`)
+    /// with synthetic host ray-query instructions when every BDD soundness and waterfall-preservation check passes.
     pub fn substituted(
         container: &crate::Container,
         native: &crate::NativeProgram,
@@ -4030,7 +5235,28 @@ mod rewrite {
     ) -> Option<Program> {
         let _tracy_span = pegasus_tracy::zone!("shader: ray-query sites");
         let shader_hash = crate::emit::by_hash::hash(container);
-        let verified = match plan(shader_hash, native, prog)? {
+        let plan_result = if let Some(catalog_res) = plan(shader_hash, native, prog) {
+            catalog_res
+        } else {
+            let has_bvh = prog.blocks.iter().any(|blk| {
+                blk.insts
+                    .iter()
+                    .any(|inst| inst.name().starts_with("image_bvh"))
+            });
+            if !has_bvh {
+                return None;
+            }
+            let recognized = crate::emit::bvh_auto::recognize(native, prog)?;
+            validate_sites(
+                0,
+                recognized.sites,
+                recognized.lds_init,
+                recognized.pos_gadgets,
+                native,
+                prog,
+            )
+        };
+        let verified = match plan_result {
             Ok(p_plan) => p_plan,
             Err(why) => {
                 note(shader_hash, &format!("translated with its walks: {why}"));

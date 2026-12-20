@@ -1,557 +1,798 @@
-//! Loading a prepared image as a real Windows module and binding it.
+//! Windows module mapping, import table binding, companion DLL loading,
+//! and runtime slot validation for prepared Xbox Series PE32+ images.
 
-use std::collections::HashSet;
-use std::ffi::{CString, c_void};
-use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::{
+    collections::HashSet,
+    ffi::{CString, c_void},
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use pegasus_pe::{ImageInfo, ImportSymbol};
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::{
+    Foundation as win_base,
+    System::{LibraryLoader as win_lib, Memory as win_mem},
+};
 
-use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
+use crate::thunks::{ImportStubArena, MissingExportRecord, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
     prepare,
 };
 
-/// A title image mapped into this process. A clone names the same mapping
-/// (no reference of its own): unload one copy only.
-#[derive(Debug, Clone)]
+const EXEC_SECTION_FLAG: u32 = 0x2000_0000;
+const MIN_MAIN_STACK_BYTES: usize = 1 << 20;
+
+type TlsCallbackFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+type DllMainFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+type ExeEntryFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+/// Handle to a title PE32+ image mapped into the host process address space.
+///
+/// Cloning shares the same underlying `HMODULE` without incrementing the OS
+/// module reference count; only one handle should call [`Self::unload`].
+#[derive(Clone, Debug)]
 pub struct LoadedImage {
-    module: HMODULE,
-    path: PathBuf,
     info: ImageInfo,
+    cached_path: PathBuf,
+    module: win_base::HMODULE,
 }
 
-// SAFETY: HMODULE is a process-wide handle (the base address); using it from
-// any thread is fine.
+/// One import entry that no resolver satisfied during [`LoadedImage::bind_imports`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingImport {
+    pub symbol: String,
+    pub dll: String,
+}
+
+// SAFETY: `HMODULE` is an immutable process-wide base address handle safe to share across threads.
 unsafe impl Send for LoadedImage {}
-// SAFETY: as above; `LoadedImage` has no interior mutability.
+
+/// Summary statistics returned by [`LoadedImage::bind_imports`].
+#[derive(Clone, Debug, Default)]
+pub struct BindReport {
+    pub missing: Vec<MissingImport>,
+    pub title: usize,
+    pub host: usize,
+    pub hle: usize,
+}
+
+impl BindReport {
+    fn tally_resolved(&mut self, origin: Provenance) {
+        match origin {
+            Provenance::Title => self.title += 1,
+            Provenance::Host => self.host += 1,
+            Provenance::Hle => self.hle += 1,
+        }
+    }
+}
+
+// SAFETY: `LoadedImage` contains no unsynchronized interior mutability.
 unsafe impl Sync for LoadedImage {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingImport {
-    pub dll: String,
-    pub symbol: String,
+/// Validation or memory-protection failure while inspecting or patching a mapped image RVA.
+#[derive(thiserror::Error, Debug)]
+pub enum SlotError {
+    #[error("VirtualProtect failed for RVA {rva:#x}: {error}")]
+    Unwritable { rva: u32, error: std::io::Error },
+    #[error("RVA {rva:#x} does not reside within an executable code section")]
+    NotCode { rva: u32 },
+    #[error("RVA {rva:#x} does not reside within a non-executable data section")]
+    NotData { rva: u32 },
+    #[error("data pointer at RVA {rva:#x} lacks 8-byte alignment")]
+    Misaligned { rva: u32 },
+    #[error("RVA {rva:#x} lies outside the mapped image bounds")]
+    OutsideImage { rva: u32 },
 }
 
-/// Outcome of [`LoadedImage::bind_imports`].
-#[derive(Debug, Default, Clone)]
-pub struct BindReport {
-    pub hle: usize,
-    pub host: usize,
-    pub title: usize,
-    pub missing: Vec<MissingImport>,
-}
-
-/// Writes the prepared copy into `dir` and maps it with the Windows loader.
+/// Writes `prepared` into the cache directory `dir` if needed and maps it into
+/// the current process via `LoadLibraryExW`.
 ///
-/// `dir` receives derived game data, so it must be outside the repository.
+/// `dir` stores derived game artifacts and must live outside the source repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     pegasus_core::ensure_outside_repo(dir)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating image cache directory {}", dir.display()))?;
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
-    // and no imports, so loading it runs no title code.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    let cached_path = dir.join(prepared.file_name());
+    sync_cached_binary(&cached_path, &prepared.bytes)?;
+
+    let wide_path: Vec<u16> = cached_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide_path` is NUL-terminated; prepared images have no active imports,
+    // TLS callbacks, or entry points so mapping runs zero title instructions.
+    let module = unsafe { win_lib::LoadLibraryExW(wide_path.as_ptr(), std::ptr::null_mut(), 0) };
     if module.is_null() {
+        let os_err = std::io::Error::last_os_error();
+        let hint = if prepared.info.has_relocations {
+            ""
+        } else {
+            " (image lacks base relocations; preferred load address may already be occupied)"
+        };
         bail!(
-            "LoadLibraryExW({}) failed: {}{}",
-            path.display(),
-            std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
-                ""
-            } else {
-                " (image has no relocations; its preferred base may be taken)"
-            }
+            "LoadLibraryExW({}) failed: {os_err}{hint}",
+            cached_path.display()
         );
     }
+
     let loaded = LoadedImage {
-        module,
-        path,
         info: prepared.info.clone(),
+        cached_path,
+        module,
     };
-    // A DLL indexes its TLS properly; only an exe assumes index 0.
+
+    // Only main executables hardcode TLS slot 0; DLLs index via `_tls_index`.
     if !loaded.info.is_dll() {
-        // SAFETY: just mapped, and no title code has run.
+        // SAFETY: freshly mapped image with zero executing title threads.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    // Statically patch AMD-only `clzero` instructions on non-CLZERO CPUs (e.g. Intel)
-    // before any title code executes, leaving native CLZERO hosts untouched in `auto` mode.
-    // SAFETY: image is freshly mapped and no threads are executing code inside it yet.
+
+    // Statically rewrite AMD-only `clzero` sites on CPUs lacking CLZERO before launch.
+    // SAFETY: freshly mapped image with zero executing title threads.
     let _ = unsafe { crate::clzero_patch::patch_image_if_needed(loaded.base(), &loaded.info) };
+
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
-        path = %loaded.path.display(),
-        "image mapped"
+        path = %loaded.cached_path.display(),
+        "mapped prepared PE image"
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
 }
 
-/// Maps the DLLs the title ships in `title_dir` that `main` imports,
-/// directly or through each other, in initialisation order (dependencies
-/// first). Only DLL names `wanted` accepts are considered, so DLLs the host
-/// or our runtime provide stay with them. Imports are not bound.
-pub fn load_title_dlls(
-    main: &ImageInfo,
-    title_dir: &Path,
-    cache_dir: &Path,
-    wanted: &dyn Fn(&str) -> bool,
-) -> Result<Vec<(String, LoadedImage)>> {
-    let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
-    Ok(loaded)
-}
-
-/// Maps the DLL `name` from `title_dir` like [`load_title_dlls`] does, with
-/// the title DLLs it imports (dependencies first, `name` last); empty if
-/// `wanted` refuses it or the folder has no such file. For DLLs a title
-/// loads itself; `wanted` must refuse those already mapped.
-pub fn load_title_dll(
-    name: &str,
-    title_dir: &Path,
-    cache_dir: &Path,
-    wanted: &dyn Fn(&str) -> bool,
-) -> Result<Vec<(String, LoadedImage)>> {
-    let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
-    Ok(loaded)
-}
-
-fn map_imports(
-    info: &ImageInfo,
-    dirs: (&Path, &Path),
-    wanted: &dyn Fn(&str) -> bool,
-    seen: &mut HashSet<String>,
-    loaded: &mut Vec<(String, LoadedImage)>,
-) -> Result<()> {
-    for module in info.imports.iter().chain(&info.delay_imports) {
-        map_dll(&module.dll, dirs, wanted, seen, loaded)?;
-    }
-    Ok(())
-}
-
-fn map_dll(
-    name: &str,
-    dirs: (&Path, &Path),
-    wanted: &dyn Fn(&str) -> bool,
-    seen: &mut HashSet<String>,
-    loaded: &mut Vec<(String, LoadedImage)>,
-) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+/// Persists `payload` at `dest` only when absent or changed, avoiding unnecessary
+/// writes to already-mapped cached DLL files.
+fn sync_cached_binary(dest: &Path, payload: &[u8]) -> Result<()> {
+    let matches_existing = std::fs::metadata(dest)
+        .ok()
+        .is_some_and(|meta| meta.len() == payload.len() as u64)
+        && std::fs::read(dest).is_ok_and(|disk| disk == payload);
+    if matches_existing {
         return Ok(());
     }
-    let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
-    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
-    map_imports(&image.info, dirs, wanted, seen, loaded)?;
-    loaded.push((name, image));
+    let staged = dest.with_extension("tmp");
+    std::fs::write(&staged, payload)
+        .with_context(|| format!("writing staged image {}", staged.display()))?;
+    std::fs::rename(&staged, dest)
+        .with_context(|| format!("committing cached image {}", dest.display()))?;
     Ok(())
 }
 
-/// Resolves through `inner`, then through the exports of the title's DLLs.
+/// Recursively maps title-shipped DLLs imported by `root_info` from `game_root`,
+/// returning them in dependency-first initialization order without binding imports.
+pub fn load_title_dlls(
+    root_info: &ImageInfo,
+    game_root: &Path,
+    staging_dir: &Path,
+    accept_dll: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, LoadedImage)>> {
+    let mut walker = TitleDllWalker::new(game_root, staging_dir, accept_dll);
+    walker.visit_image_dependencies(root_info)?;
+    Ok(walker.into_ordered())
+}
+
+struct TitleDllWalker<'a> {
+    title_dir: &'a Path,
+    cache_dir: &'a Path,
+    wanted: &'a dyn Fn(&str) -> bool,
+    visited: HashSet<String>,
+    ordered: Vec<(String, LoadedImage)>,
+}
+
+impl<'a> TitleDllWalker<'a> {
+    fn new(title_dir: &'a Path, cache_dir: &'a Path, wanted: &'a dyn Fn(&str) -> bool) -> Self {
+        Self {
+            title_dir,
+            cache_dir,
+            wanted,
+            visited: HashSet::new(),
+            ordered: Vec::new(),
+        }
+    }
+
+    fn visit_image_dependencies(&mut self, info: &ImageInfo) -> Result<()> {
+        for dep in info.imports.iter().chain(&info.delay_imports) {
+            self.visit_named_dll(&dep.dll)?;
+        }
+        Ok(())
+    }
+
+    fn visit_named_dll(&mut self, raw_name: &str) -> Result<()> {
+        let canonical = raw_name.to_ascii_lowercase();
+        if !self.visited.insert(canonical.clone()) || !(self.wanted)(&canonical) {
+            return Ok(());
+        }
+        let source_path = self.title_dir.join(&canonical);
+        if !source_path.is_file() {
+            return Ok(());
+        }
+        let raw_bytes = std::fs::read(&source_path)
+            .with_context(|| format!("reading title DLL {}", source_path.display()))?;
+        let prepared = prepare(&raw_bytes)
+            .with_context(|| format!("preparing title DLL {}", source_path.display()))?;
+        let mapped = load(&prepared, self.cache_dir)
+            .with_context(|| format!("mapping title DLL {}", source_path.display()))?;
+
+        // Post-order DFS guarantees transitive dependencies appear ahead of dependents.
+        self.visit_image_dependencies(&mapped.info)?;
+        self.ordered.push((canonical, mapped));
+        Ok(())
+    }
+
+    fn into_ordered(self) -> Vec<(String, LoadedImage)> {
+        self.ordered
+    }
+}
+
+/// Maps companion DLL `dll_name` from `game_root` along with any transitive title DLL
+/// dependencies it requires (dependencies first, `dll_name` last).
+pub fn load_title_dll(
+    dll_name: &str,
+    game_root: &Path,
+    staging_dir: &Path,
+    accept_dll: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, LoadedImage)>> {
+    let mut walker = TitleDllWalker::new(game_root, staging_dir, accept_dll);
+    walker.visit_named_dll(dll_name)?;
+    Ok(walker.into_ordered())
+}
+
+/// Composite [`ImportResolver`] that queries `inner` first and falls back to
+/// exports of mapped companion title DLLs.
 pub struct WithTitleDlls<'a> {
-    pub inner: &'a dyn ImportResolver,
     pub dlls: &'a [(String, LoadedImage)],
+    pub inner: &'a dyn ImportResolver,
+}
+
+impl WithTitleDlls<'_> {
+    fn lookup_companion_export(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
+        self.dlls
+            .iter()
+            .find(|(module_name, _)| module_name.eq_ignore_ascii_case(dll))
+            .and_then(|(_, image)| image.export_symbol(symbol))
+    }
 }
 
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        let found = self.inner.resolve(dll, symbol);
-        if found != Resolution::Missing {
-            return found;
+        match self.inner.resolve(dll, symbol) {
+            Resolution::Missing => {
+                self.lookup_companion_export(dll, symbol)
+                    .map_or(Resolution::Missing, |address| Resolution::Found {
+                        address,
+                        provenance: Provenance::Title,
+                    })
+            }
+            resolved => resolved,
         }
-        self.dlls
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(dll))
-            .and_then(|(_, image)| image.export_symbol(symbol))
-            .map_or(Resolution::Missing, |address| Resolution::Found {
-                address,
-                provenance: Provenance::Title,
-            })
     }
 }
 
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
-        return Ok(());
+/// RAII wrapper granting temporary `PAGE_READWRITE` access to a mapped address span.
+struct WritableWindow {
+    addr: *const c_void,
+    len: usize,
+    prior_prot: u32,
+}
+
+impl WritableWindow {
+    /// # Safety
+    /// `[addr, addr + len)` must belong to committed virtual memory in the current process.
+    unsafe fn acquire(addr: *const c_void, len: usize) -> std::io::Result<Self> {
+        let mut prior_prot = 0u32;
+        // SAFETY: forwarded from caller.
+        let ok =
+            unsafe { win_mem::VirtualProtect(addr, len, win_mem::PAGE_READWRITE, &mut prior_prot) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            addr,
+            len,
+            prior_prot,
+        })
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+}
+
+impl Drop for WritableWindow {
+    fn drop(&mut self) {
+        let mut discard = 0u32;
+        // SAFETY: restores the exact memory protection changed in `acquire`.
+        unsafe {
+            win_mem::VirtualProtect(self.addr, self.len, self.prior_prot, &mut discard);
+        }
+    }
+}
+
+/// Classifies RVAs against an image's section table to enforce data vs code contracts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SectionKind {
+    Code,
+    Data,
+}
+
+fn classify_rva_span(info: &ImageInfo, rva: u32, width: u32) -> Option<SectionKind> {
+    let span_end = rva.checked_add(width)?;
+    for sec in &info.sections {
+        let Some(sec_end) = sec.rva.checked_add(sec.virtual_size) else {
+            continue;
+        };
+        if rva >= sec.rva && span_end <= sec_end {
+            let kind = if (sec.characteristics & EXEC_SECTION_FLAG) != 0 {
+                SectionKind::Code
+            } else {
+                SectionKind::Data
+            };
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn validate_data_word_rva(info: &ImageInfo, rva: u32) -> Result<(), SlotError> {
+    const WORD_BYTES: u32 = size_of::<usize>() as u32;
+    let within_image = rva
+        .checked_add(WORD_BYTES)
+        .is_some_and(|end| end <= info.size_of_image);
+    if !within_image {
+        return Err(SlotError::OutsideImage { rva });
+    }
+    if !rva.is_multiple_of(WORD_BYTES) {
+        return Err(SlotError::Misaligned { rva });
+    }
+    match classify_rva_span(info, rva, WORD_BYTES) {
+        Some(SectionKind::Data) => Ok(()),
+        _ => Err(SlotError::NotData { rva }),
+    }
+}
+
+fn validate_code_rva(info: &ImageInfo, rva: u32) -> Result<(), SlotError> {
+    if rva >= info.size_of_image {
+        return Err(SlotError::OutsideImage { rva });
+    }
+    match classify_rva_span(info, rva, 1) {
+        Some(SectionKind::Code) => Ok(()),
+        _ => Err(SlotError::NotCode { rva }),
+    }
 }
 
 impl LoadedImage {
-    pub fn base(&self) -> usize {
-        self.module as usize
-    }
-
-    /// Parsed from the original image (imports, entry point, TLS callbacks).
+    /// Original PE32+ metadata parsed before preparation.
     pub fn info(&self) -> &ImageInfo {
         &self.info
     }
 
-    /// Address of an export of the image, if it has one by that name.
-    pub fn export(&self, name: &str) -> Option<usize> {
-        let name = CString::new(name).ok()?;
-        // SAFETY: valid module handle and NUL-terminated name.
-        unsafe { GetProcAddress(self.module, name.as_ptr().cast()) }
-            .map(|f| f as *const () as usize)
+    /// Validates that `rva` lies inside an executable section and returns its live VA.
+    pub fn code_address(&self, rva: u32) -> Result<usize, SlotError> {
+        validate_code_rva(&self.info, rva)?;
+        Ok(self.base().wrapping_add(rva as usize))
     }
 
-    /// Address of an export, by name or ordinal.
+    /// Base virtual address at which Windows mapped this module.
+    pub fn base(&self) -> usize {
+        self.module as usize
+    }
+
+    /// Looks up either a named or ordinal export from this mapped module.
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
-            // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
-            ImportSymbol::Ordinal(o) => unsafe { GetProcAddress(self.module, *o as usize as _) }
-                .map(|f| f as *const () as usize),
+            ImportSymbol::Ordinal(ord) => {
+                // SAFETY: `MAKEINTRESOURCEA`-style ordinal encoding on a live `HMODULE`.
+                unsafe { win_lib::GetProcAddress(self.module, usize::from(*ord) as *const u8) }
+                    .map(|proc| proc as *const () as usize)
+            }
         }
     }
 
-    /// Fills every IAT slot of the image.
+    /// Looks up a named export from this mapped module via `GetProcAddress`.
+    pub fn export(&self, export_name: &str) -> Option<usize> {
+        let c_name = CString::new(export_name).ok()?;
+        // SAFETY: `self.module` is a live `HMODULE` and `c_name` is NUL-terminated.
+        unsafe { win_lib::GetProcAddress(self.module, c_name.as_ptr().cast::<u8>()) }
+            .map(|proc| proc as *const () as usize)
+    }
+
+    /// Resolves and populates every standard and delay-load IAT slot in the image.
     ///
-    /// Each import goes to `resolver`; whatever it cannot resolve gets an
-    /// unimplemented-import stub that behaves according to `policy`.
+    /// Unresolved symbols receive executable diagnostic trampolines configured with `missing_policy`.
     pub fn bind_imports(
         &self,
-        resolver: &dyn ImportResolver,
-        policy: UnimplementedPolicy,
+        imports_resolver: &dyn ImportResolver,
+        missing_policy: UnimplementedPolicy,
     ) -> Result<BindReport> {
-        let mut report = BindReport::default();
-        let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
-        let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
+        let mut summary = BindReport::default();
+        let mut pending_writes: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
+        let mut missing_entries: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
 
-        // Delay-load slots are bound eagerly too, so the title's own
-        // delay-load helper (which would ask the host) never runs.
-        for module in self.info.imports.iter().chain(&self.info.delay_imports) {
-            for entry in &module.entries {
-                match resolver.resolve(&module.dll, &entry.symbol) {
-                    Resolution::Found {
-                        address,
-                        provenance,
-                    } => {
-                        match provenance {
-                            Provenance::Hle => report.hle += 1,
-                            Provenance::Host => report.host += 1,
-                            Provenance::Title => report.title += 1,
-                        }
-                        slots.push((entry.iat_slot_rva, address));
-                    }
+        // Bind delay-load imports eagerly alongside normal imports so the title's
+        // delay-load helper never tries to resolve console DLLs via the host OS.
+        for import_mod in self.info.imports.iter().chain(&self.info.delay_imports) {
+            for entry in &import_mod.entries {
+                match imports_resolver.resolve(&import_mod.dll, &entry.symbol) {
                     Resolution::Missing => {
-                        unresolved.push((entry.iat_slot_rva, &module.dll, &entry.symbol));
+                        missing_entries.push((entry.iat_slot_rva, &import_mod.dll, &entry.symbol));
+                    }
+                    Resolution::Found {
+                        provenance,
+                        address,
+                    } => {
+                        summary.tally_resolved(provenance);
+                        pending_writes.push((entry.iat_slot_rva, address));
                     }
                 }
             }
         }
 
-        if !unresolved.is_empty() {
-            let mut block = ThunkBlock::new(unresolved.len())?;
-            for (slot, dll, symbol) in unresolved {
-                let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
-                    dll: dll.to_owned(),
-                    symbol: symbol.to_string(),
-                    policy,
-                    calls: AtomicU64::new(0),
-                }));
-                slots.push((slot, block.emit(site)?));
-                report.missing.push(MissingImport {
-                    dll: site.dll.clone(),
-                    symbol: site.symbol.clone(),
+        if !missing_entries.is_empty() {
+            let mut arena = ImportStubArena::allocate(missing_entries.len())?;
+            for (slot_rva, dll_name, sym) in missing_entries {
+                let record = MissingExportRecord::leak_new(
+                    dll_name.to_owned(),
+                    sym.to_string(),
+                    missing_policy,
+                );
+                let stub_va = arena.append_stub(record)?;
+                pending_writes.push((slot_rva, stub_va));
+                summary.missing.push(MissingImport {
+                    dll: record.module_name().to_owned(),
+                    symbol: record.export_name().to_owned(),
                 });
             }
-            block.seal()?;
+            arena.finalize_executable()?;
         }
 
-        self.write_slots(&slots)?;
-        Ok(report)
+        self.patch_iat_slots(&pending_writes)?;
+        Ok(summary)
     }
 
-    /// Looks up the first bound IAT slot whose module name contains `dll_substr`
+    /// Finds the first standard import whose DLL name contains `dll_substr`
     /// (case-insensitive) and symbol name contains `sym_substr`, returning `(iat_rva, bound_va)`.
     pub fn bound_import(&self, dll_substr: &str, sym_substr: &str) -> Option<(u32, usize)> {
-        let needle = dll_substr.to_ascii_lowercase();
-        let imp = self
-            .info
-            .imports
-            .iter()
-            .filter(|module| module.dll.to_ascii_lowercase().contains(&needle))
-            .flat_map(|module| module.entries.iter())
-            .find(|ent| match &ent.symbol {
-                ImportSymbol::Name { name, .. } => name.contains(sym_substr),
-                ImportSymbol::Ordinal(_) => false,
-            })?;
-        let iat_ptr = (self.base() + imp.iat_slot_rva as usize) as *const u64;
-        // SAFETY: parsed IAT RVA lies inside the mapped module image.
-        let current_va = unsafe { iat_ptr.read_volatile() } as usize;
-        Some((imp.iat_slot_rva, current_va))
+        let dll_needle = dll_substr.to_ascii_lowercase();
+        for import_mod in &self.info.imports {
+            if !import_mod.dll.to_ascii_lowercase().contains(&dll_needle) {
+                continue;
+            }
+            for entry in &import_mod.entries {
+                let ImportSymbol::Name { name, .. } = &entry.symbol else {
+                    continue;
+                };
+                if name.contains(sym_substr) {
+                    let slot_ptr =
+                        self.base().wrapping_add(entry.iat_slot_rva as usize) as *const u64;
+                    // SAFETY: `iat_slot_rva` is validated inside the mapped PE image.
+                    let bound_va = unsafe { slot_ptr.read_volatile() } as usize;
+                    return Some((entry.iat_slot_rva, bound_va));
+                }
+            }
+        }
+        None
     }
 
-    /// Redirects the matched IAT slot to `hook_va` prior to title execution,
-    /// returning the previously bound target address if found.
+    /// Overwrites the first matching IAT entry with `hook_va` before title launch,
+    /// returning the previously bound address when present.
     pub fn hook_import(
         &self,
         dll_substr: &str,
         sym_substr: &str,
         hook_va: usize,
     ) -> Result<Option<usize>> {
-        let Some((slot_rva, prev_va)) = self.bound_import(dll_substr, sym_substr) else {
+        let Some((slot_rva, previous_va)) = self.bound_import(dll_substr, sym_substr) else {
             return Ok(None);
         };
-        self.write_slots(&[(slot_rva, hook_va)])?;
-        Ok(Some(prev_va))
+        self.patch_iat_slots(&[(slot_rva, hook_va)])?;
+        Ok(Some(previous_va))
     }
 
-    fn in_code(&self, rva: u32, len: u32) -> Option<bool> {
-        const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-        let end = rva.checked_add(len)?;
-        self.info
-            .sections
-            .iter()
-            .find(|section| {
-                let section_end = section.rva.checked_add(section.virtual_size);
-                rva >= section.rva && section_end.is_some_and(|section_end| end <= section_end)
-            })
-            .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
-    }
-
-    fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {
-        if !rva
-            .checked_add(8)
-            .is_some_and(|end| end <= self.info.size_of_image)
-        {
-            return Err(SlotError::OutsideImage { rva });
-        }
-        if !rva.is_multiple_of(8) {
-            return Err(SlotError::Misaligned { rva });
-        }
-        if self.in_code(rva, 8) != Some(false) {
-            return Err(SlotError::NotData { rva });
-        }
-        Ok((self.base() + rva as usize) as *mut usize)
-    }
-
-    /// The address of the code at `rva`, in a code section.
-    pub fn code_address(&self, rva: u32) -> Result<usize, SlotError> {
-        if rva >= self.info.size_of_image {
-            return Err(SlotError::OutsideImage { rva });
-        }
-        if self.in_code(rva, 1) != Some(true) {
-            return Err(SlotError::NotCode { rva });
-        }
-        Ok(self.base() + rva as usize)
-    }
-
-    /// The pointer in the slot at `rva`, read before a hook is placed there.
+    /// Reads an 8-byte aligned pointer from a mapped non-executable data section at `rva`.
     ///
     /// # Safety
-    /// No title thread runs yet, and the slot's page is readable.
+    /// Caller must ensure no concurrent title threads race on `rva` and its page is readable.
     pub unsafe fn read_pointer(&self, rva: u32) -> Result<usize, SlotError> {
-        let slot = self.pointer_slot(rva)?;
-        Ok(unsafe { slot.read_volatile() })
+        validate_data_word_rva(&self.info, rva)?;
+        let ptr = self.base().wrapping_add(rva as usize) as *const usize;
+        // SAFETY: `validate_data_word_rva` verified bounds, alignment, and data section membership.
+        Ok(unsafe { ptr.read_volatile() })
     }
 
-    /// Overwrites the data pointer slot at `rva` prior to title execution.
+    /// Writes an 8-byte aligned pointer into a mapped non-executable data section at `rva`.
     ///
     /// # Safety
-    /// No title thread runs yet.
+    /// Caller must ensure no concurrent title threads access `rva` or its page during patching.
     pub unsafe fn write_pointer(&self, rva: u32, pointer: usize) -> Result<(), SlotError> {
-        let slot = self.pointer_slot(rva)?;
-        unsafe { write_slot(slot, rva, pointer) }
+        validate_data_word_rva(&self.info, rva)?;
+        let ptr = self.base().wrapping_add(rva as usize) as *mut usize;
+        // SAFETY: verified pointer inside committed image data; restored by RAII guard.
+        let _guard = unsafe { WritableWindow::acquire(ptr.cast::<c_void>(), size_of::<usize>()) }
+            .map_err(|error| SlotError::Unwritable { rva, error })?;
+        // SAFETY: page is temporarily writable and single-threaded per caller contract.
+        unsafe { ptr.write_volatile(pointer) };
+        Ok(())
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
-    fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+    fn patch_iat_slots(&self, writes: &[(u32, usize)]) -> Result<()> {
+        for &(slot_rva, target_va) in writes {
+            let slot_ptr = self.base().wrapping_add(slot_rva as usize) as *mut u64;
+            // SAFETY: each IAT slot may reside in a differently protected section (e.g. `.didat`).
+            let _guard =
+                unsafe { WritableWindow::acquire(slot_ptr.cast::<c_void>(), size_of::<u64>()) }
+                    .with_context(|| format!("VirtualProtect failed for IAT slot {slot_rva:#x}"))?;
+            // SAFETY: slot is writable and 8-byte aligned inside the mapped image.
+            unsafe { slot_ptr.write_volatile(target_va as u64) };
         }
         Ok(())
     }
 
-    /// Calls the image's TLS callbacks with `reason` (e.g. `DLL_PROCESS_ATTACH`).
+    /// Invokes every static TLS callback recorded in the original image for `reason`.
     ///
     /// # Safety
-    /// Runs title code. Imports must be bound first.
+    /// Executes title code; imports must already be bound.
     pub unsafe fn run_tls_callbacks(&self, reason: u32) {
-        // SAFETY: forwarded from the caller.
-        unsafe { self.tls_callbacks(reason, std::ptr::null_mut()) }
+        // SAFETY: caller guarantees bound imports and valid execution state.
+        unsafe { self.invoke_tls_callbacks(reason, std::ptr::null_mut()) };
     }
 
-    /// # Safety
-    /// See [`Self::run_tls_callbacks`].
-    unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
-        let Some(tls) = &self.info.tls else { return };
-        for &rva in &tls.callback_rvas {
-            type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
-            // SAFETY: the RVA came from the image's own TLS directory.
-            let callback: TlsCallback = unsafe { std::mem::transmute(self.base() + rva as usize) };
-            // SAFETY: the caller guarantees imports are bound.
-            unsafe { callback(self.module, reason, reserved) };
+    unsafe fn invoke_tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
+        let Some(tls) = &self.info.tls else {
+            return;
+        };
+        for &cb_rva in &tls.callback_rvas {
+            let cb_va = self.base().wrapping_add(cb_rva as usize);
+            // SAFETY: callback RVA was parsed from the image's own TLS directory.
+            let cb_fn: TlsCallbackFn = unsafe { std::mem::transmute(cb_va) };
+            // SAFETY: caller guarantees imports are bound before executing title code.
+            unsafe { cb_fn(self.module, reason, reserved) };
         }
     }
 
-    /// Initialises a DLL as the Windows loader would: its TLS callbacks,
-    /// then `DllMain(DLL_PROCESS_ATTACH)`. From then on it hears of every
-    /// thread start and end (see `threads`).
+    /// Runs a companion DLL's TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)`,
+    /// then subscribes it to process-wide thread attach/detach notifications.
     ///
     /// # Safety
-    /// Runs title code. Imports must be bound first, and the DLLs this one
-    /// depends on attached.
+    /// Executes title code; imports must be bound and dependencies already attached.
     pub unsafe fn attach(&self) -> Result<()> {
-        // SAFETY: forwarded from the caller.
-        if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
-            bail!("DllMain returned FALSE");
+        // SAFETY: caller guarantees bound imports and dependency order.
+        let outcome = unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) };
+        if outcome == Some(0) {
+            bail!("DllMain(DLL_PROCESS_ATTACH) returned FALSE");
         }
         crate::threads::attached(self.base());
         Ok(())
     }
 
-    /// `DLL_PROCESS_DETACH` as `FreeLibrary` sends it (TLS callbacks, then
-    /// `DllMain`); the image hears of no more threads.
+    /// Dispatches `notify_reason` to the image's TLS callbacks and optionally its `DllMain`.
     ///
     /// # Safety
-    /// Runs title code. The image must have been attached (or its attach
-    /// failed), and no other thread may be using it.
-    pub unsafe fn detach(&self) {
-        crate::threads::detached(self.base());
-        // SAFETY: forwarded from the caller.
-        unsafe { self.notify(DLL_PROCESS_DETACH, true, std::ptr::null_mut()) };
-    }
-
-    /// Runs the image's TLS callbacks with `reason`, then, if `dll_main` and
-    /// the image is a DLL with an entry point, its `DllMain`, whose result
-    /// is returned. `reserved` is the entry points' third argument.
-    ///
-    /// # Safety
-    /// Runs title code. Imports must be bound first.
+    /// Executes title code; imports must be bound.
     pub(crate) unsafe fn notify(
         &self,
-        reason: u32,
-        dll_main: bool,
-        reserved: *mut c_void,
+        notify_reason: u32,
+        invoke_dllmain: bool,
+        reserved_arg: *mut c_void,
     ) -> Option<i32> {
-        // SAFETY: forwarded from the caller.
-        unsafe { self.tls_callbacks(reason, reserved) };
-        if !dll_main || !self.info.is_dll() || self.info.entry_rva == 0 {
+        // SAFETY: forwarded from caller.
+        unsafe { self.invoke_tls_callbacks(notify_reason, reserved_arg) };
+        if !invoke_dllmain || !self.info.is_dll() || self.info.entry_rva == 0 {
             return None;
         }
-        type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
-        // SAFETY: the entry RVA came from the original image header.
-        let main: DllMain =
-            unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
-        // SAFETY: forwarded from the caller.
-        Some(unsafe { main(self.module, reason, reserved) })
+        let entry_va = self.base().wrapping_add(self.info.entry_rva as usize);
+        // SAFETY: entry point RVA came from the original PE optional header.
+        let dll_main: DllMainFn = unsafe { std::mem::transmute(entry_va) };
+        // SAFETY: forwarded from caller.
+        Some(unsafe { dll_main(self.module, notify_reason, reserved_arg) })
     }
 
-    /// Starts the title: on a new thread with the stack size from the image
-    /// header, attaches `dlls` in order (see [`Self::attach`]), runs the
-    /// image's TLS callbacks (`DLL_PROCESS_ATTACH`), then its original entry
-    /// point. Executes `pre_entry_cb` first on the spawned thread before any
-    /// title code runs, returning the join handle.
+    /// Spawns the title's main thread using the stack reserve requested in its PE
+    /// header, runs `pre_entry_cb`, attaches companion `dlls` in order, runs the
+    /// executable's `DLL_PROCESS_ATTACH` TLS callbacks, and transfers control to
+    /// the original entry point.
     ///
     /// # Safety
-    /// Runs title code. Imports of the image and of `dlls` must be bound.
+    /// Executes title code; imports of `self` and every companion DLL must be bound.
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
         pre_entry_cb: fn(),
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
-            bail!("image has no entry point");
+            bail!("cannot launch title image with zero AddressOfEntryPoint");
         }
-        let stack = usize::try_from(self.info.stack_reserve)
+        let stack_bytes = usize::try_from(self.info.stack_reserve)
             .unwrap_or(usize::MAX)
-            .max(1 << 20);
+            .max(MIN_MAIN_STACK_BYTES);
+
         std::thread::Builder::new()
             .name("title-main".into())
-            .stack_size(stack)
+            .stack_size(stack_bytes)
             .spawn(move || {
                 pre_entry_cb();
                 #[cfg(feature = "diagnostics")]
                 crate::tls_guard::arm_current_thread();
-                for (name, dll) in &dlls {
-                    // SAFETY: forwarded from the caller of `spawn_main`.
-                    unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+
+                for (dll_name, dll_img) in &dlls {
+                    // SAFETY: forwarded from `spawn_main` caller contract.
+                    unsafe { dll_img.attach() }
+                        .with_context(|| format!("attaching companion DLL {dll_name}"))?;
                 }
-                // SAFETY: forwarded from the caller of `spawn_main`.
+                // SAFETY: forwarded from `spawn_main` caller contract.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
-                type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
-                // SAFETY: the entry RVA came from the original image header.
-                let entry: Entry =
-                    unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
-                // SAFETY: forwarded from the caller of `spawn_main`.
-                Ok(unsafe { entry(std::ptr::null_mut()) })
+
+                let entry_va = self.base().wrapping_add(self.info.entry_rva as usize);
+                // SAFETY: entry point RVA came from the original PE optional header.
+                let entry_fn: ExeEntryFn = unsafe { std::mem::transmute(entry_va) };
+                // SAFETY: forwarded from `spawn_main` caller contract.
+                Ok(unsafe { entry_fn(std::ptr::null_mut()) })
             })
-            .context("spawning title main thread")
+            .context("spawning title-main thread")
     }
 
-    /// Unmaps the image.
+    /// Unsubscribes the module from future thread notices and dispatches
+    /// `DLL_PROCESS_DETACH` to its TLS callbacks and `DllMain`.
     ///
     /// # Safety
-    /// No title code may be running or run later, and no pointer into the
-    /// image may be used afterwards.
+    /// Executes title code; no other thread may be using this module.
+    pub unsafe fn detach(&self) {
+        crate::threads::detached(self.base());
+        let null_ctx = std::ptr::null_mut();
+        // SAFETY: forwarded from caller.
+        unsafe { self.notify(DLL_PROCESS_DETACH, true, null_ctx) };
+    }
+
+    /// Removes thread-notification tracking and unmaps the Windows module.
+    ///
+    /// # Safety
+    /// No title threads may execute inside or hold pointers into this image afterwards.
     pub unsafe fn unload(self) {
         crate::threads::unmapped(self.base());
-        // SAFETY: guaranteed by the caller.
-        unsafe { FreeLibrary(self.module) };
+        // SAFETY: caller guarantees exclusive ownership and quiesced threads.
+        let _ = unsafe { win_base::FreeLibrary(self.module) };
     }
 }
 
-/// Why an address in an image could not be used for a hook.
-#[derive(Debug, thiserror::Error)]
-pub enum SlotError {
-    #[error("{rva:#x} is outside the image")]
-    OutsideImage { rva: u32 },
-    #[error("the pointer slot at {rva:#x} is not 8-byte aligned")]
-    Misaligned { rva: u32 },
-    #[error("the pointer slot at {rva:#x} is not in a data section")]
-    NotData { rva: u32 },
-    #[error("{rva:#x} is not in a code section")]
-    NotCode { rva: u32 },
-    #[error("the page of the slot at {rva:#x} could not be made writable: {error}")]
-    Unwritable { rva: u32, error: std::io::Error },
-}
+#[cfg(test)]
+mod windows_unit_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
-    let mut old = 0;
-    if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-        return Err(SlotError::Unwritable {
-            rva,
-            error: std::io::Error::last_os_error(),
-        });
+    use pegasus_pe::SectionInfo;
+
+    use super::{
+        EXEC_SECTION_FLAG, ImageInfo, ImportResolver, ImportSymbol, Provenance, Resolution,
+        SlotError, WithTitleDlls, sync_cached_binary, validate_code_rva, validate_data_word_rva,
+    };
+
+    fn dummy_image_info() -> ImageInfo {
+        ImageInfo {
+            machine: pegasus_pe::MACHINE_AMD64,
+            characteristics: 0x0022,
+            timestamp: 0,
+            subsystem: 14,
+            dll_characteristics: 0,
+            image_base: 0x1_4000_0000,
+            size_of_image: 0x4000,
+            entry_rva: 0x1000,
+            stack_reserve: 0x10_0000,
+            stack_commit: 0x1000,
+            sections: vec![
+                SectionInfo {
+                    name: ".text".into(),
+                    rva: 0x1000,
+                    virtual_size: 0x1000,
+                    file_offset: 0x200,
+                    file_size: 0x200,
+                    characteristics: EXEC_SECTION_FLAG | 0x4000_0020,
+                },
+                SectionInfo {
+                    name: ".data".into(),
+                    rva: 0x2000,
+                    virtual_size: 0x1000,
+                    file_offset: 0x400,
+                    file_size: 0x200,
+                    characteristics: 0xC000_0040,
+                },
+            ],
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: true,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
     }
-    unsafe { slot.write_volatile(value) };
-    let mut ignored = 0;
-    unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-    Ok(())
+
+    #[test]
+    fn slot_validation_enforces_section_kind_alignment_and_bounds() {
+        let info = dummy_image_info();
+
+        assert!(validate_code_rva(&info, 0x1000).is_ok());
+        assert!(matches!(
+            validate_code_rva(&info, 0x2000),
+            Err(SlotError::NotCode { rva: 0x2000 })
+        ));
+        assert!(matches!(
+            validate_code_rva(&info, 0x4000),
+            Err(SlotError::OutsideImage { rva: 0x4000 })
+        ));
+
+        assert!(validate_data_word_rva(&info, 0x2008).is_ok());
+        assert!(matches!(
+            validate_data_word_rva(&info, 0x2004),
+            Err(SlotError::Misaligned { rva: 0x2004 })
+        ));
+        assert!(matches!(
+            validate_data_word_rva(&info, 0x1000),
+            Err(SlotError::NotData { rva: 0x1000 })
+        ));
+        assert!(matches!(
+            validate_data_word_rva(&info, u32::MAX),
+            Err(SlotError::OutsideImage { rva: u32::MAX })
+        ));
+    }
+
+    #[test]
+    fn sync_cached_binary_creates_skips_unchanged_and_replaces() {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let nonce = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_loader_sync_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.dll");
+
+        sync_cached_binary(&path, b"payload-v1").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"payload-v1");
+        let mtime1 = std::fs::metadata(&path).unwrap().modified().ok();
+
+        sync_cached_binary(&path, b"payload-v1").unwrap();
+        let mtime2 = std::fs::metadata(&path).unwrap().modified().ok();
+        assert_eq!(mtime1, mtime2);
+
+        sync_cached_binary(&path, b"payload-version-2").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"payload-version-2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_title_dlls_prioritizes_inner_resolver() {
+        struct FixedInner;
+        impl ImportResolver for FixedInner {
+            fn resolve(&self, dll: &str, _symbol: &ImportSymbol) -> Resolution {
+                if dll.eq_ignore_ascii_case("hle.dll") {
+                    Resolution::Found {
+                        address: 0xCAFE,
+                        provenance: Provenance::Hle,
+                    }
+                } else {
+                    Resolution::Missing
+                }
+            }
+        }
+        let composite = WithTitleDlls {
+            inner: &FixedInner,
+            dlls: &[],
+        };
+        assert_eq!(
+            composite.resolve("HLE.DLL", &ImportSymbol::Ordinal(1)),
+            Resolution::Found {
+                address: 0xCAFE,
+                provenance: Provenance::Hle
+            }
+        );
+        assert_eq!(
+            composite.resolve("other.dll", &ImportSymbol::Ordinal(1)),
+            Resolution::Missing
+        );
+    }
 }

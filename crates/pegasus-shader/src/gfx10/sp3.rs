@@ -10,410 +10,418 @@ impl Instruction {
     /// Branch targets are written `label_<byte offset>`.
     pub fn text(&self, wave64: bool) -> String {
         let name = self.name().unwrap_or("?");
-        let ops = operands(self, name, &self.fields(wave64));
-        if ops.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{name} {ops}")
+        let mut line = String::with_capacity(name.len() + 48);
+        line.push_str(name);
+        line.push(' ');
+        self.write_fields(&mut line, name, &self.fields(wave64))
+            .expect("formatting into a String cannot fail");
+        if line.len() == name.len() + 1 {
+            line.pop();
         }
+        line
+    }
+
+    fn write_fields(&self, out: &mut String, name: &str, fields: &Fields) -> fmt::Result {
+        match fields {
+            Fields::Sop { dst, src, imm } => {
+                let regs = dst.iter().chain(src);
+                if let Some(k) = imm
+                    && matches!(name, "s_setreg_b32" | "s_setreg_imm32_b32")
+                {
+                    hwreg(out, *k)?;
+                    out.push_str(", ");
+                    return registers(out, regs);
+                }
+                registers(out, regs)?;
+                if let Some(k) = imm {
+                    if dst.is_some() || !src.is_empty() {
+                        out.push_str(", ");
+                    }
+                    match name {
+                        "s_getreg_b32" => hwreg(out, *k)?,
+                        "s_call_b64" => self.label(out, *k)?,
+                        _ => write!(out, "0x{k:04x}")?,
+                    }
+                }
+            }
+            Fields::Sopp { imm } => match name {
+                "s_barrier"
+                | "s_code_end"
+                | "s_endpgm"
+                | "s_endpgm_saved"
+                | "s_endpgm_ordered_ps_done"
+                | "s_icache_inv"
+                | "s_ttracedata"
+                | "s_wakeup" => {}
+                "s_waitcnt" => waitcnt(out, *imm)?,
+                "s_sendmsg" | "s_sendmsghalt" => sendmsg(out, *imm)?,
+                _ if name == "s_branch" || name.starts_with("s_cbranch_") => {
+                    self.label(out, *imm)?
+                }
+                _ => write!(out, "0x{imm:04x}")?,
+            },
+            Fields::Smem {
+                data,
+                base,
+                offset,
+                soffset,
+                cache,
+            } => {
+                if let Some(data) = data {
+                    write!(out, "{data}, {base}, ")?;
+                    if *offset == 0 {
+                        write!(out, "{soffset}")?;
+                    } else {
+                        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                            write!(out, "{soffset} offset:")?;
+                        }
+                        write!(out, "0x{:06x}", offset & 0x1f_ffff)?;
+                    }
+                }
+                cache_flags(out, *cache, false);
+            }
+            Fields::Valu(v) => valu(out, name, v, self.encoding)?,
+            Fields::Vintrp { dst, src, attr } => {
+                write!(out, "{dst}, ")?;
+                if let Operand::Const(param) = *src {
+                    out.push_str(match param {
+                        0 => "p10",
+                        1 => "p20",
+                        2 => "p0",
+                        _ => "p?",
+                    });
+                } else {
+                    write!(out, "{src}")?;
+                }
+                write!(out, ", {attr}")?;
+            }
+            Fields::Ds {
+                dst,
+                addr,
+                data,
+                offset0,
+                offset1,
+                gds,
+            } => {
+                registers(out, dst.iter().chain(addr).chain(data))?;
+                if super::fields::ds_pair(name) {
+                    displacement(out, "offset0", *offset0 as i32)?;
+                    displacement(out, "offset1", *offset1 as i32)?;
+                } else {
+                    displacement(
+                        out,
+                        "offset",
+                        u16::from_le_bytes([*offset0, *offset1]) as i32,
+                    )?;
+                }
+                flag(out, *gds, " gds");
+            }
+            Fields::Buffer {
+                data,
+                addr,
+                rsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                format,
+                lds,
+                tfe,
+                cache,
+            } => {
+                if let Some(data) = data {
+                    write!(out, "{data}, {addr}, {rsrc}, {soffset}")?;
+                    flag(out, *idxen, " idxen");
+                    flag(out, *offen, " offen");
+                    displacement(out, "offset", i32::from(*offset))?;
+                    if let Some(fmt) = format {
+                        buffer_format(out, *fmt)?;
+                    }
+                }
+                cache_flags(out, *cache, false);
+                flag(out, *lds, " lds");
+                flag(out, *tfe, " tfe");
+            }
+            Fields::Image {
+                data,
+                addr,
+                rsrc,
+                sampler,
+                dmask,
+                dim,
+                unorm,
+                r128,
+                a16,
+                d16,
+                tfe,
+                lwe,
+                cache,
+            } => {
+                write!(out, "{data}, ")?;
+                if let [single] = addr.as_slice() {
+                    write!(out, "{single}")?;
+                } else {
+                    out.push('[');
+                    for (i, operand) in addr.iter().enumerate() {
+                        if i != 0 {
+                            out.push(',');
+                        }
+                        write!(out, "{operand}")?;
+                    }
+                    out.push(']');
+                }
+                write!(out, ", {rsrc}")?;
+                if let Some(sampler) = sampler {
+                    write!(out, ", {sampler}")?;
+                }
+                if *dmask != 1 {
+                    write!(out, " dmask:0x{dmask:x}")?;
+                }
+                const DIMS: [&str; 8] = [
+                    "1D",
+                    "2D",
+                    "3D",
+                    "CUBE",
+                    "1D_ARRAY",
+                    "2D_ARRAY",
+                    "2D_MSAA",
+                    "2D_MSAA_ARRAY",
+                ];
+                out.push_str(" dim:SQ_RSRC_IMG_");
+                out.push_str(DIMS[usize::from(*dim & 7)]);
+                flag(out, *r128, " r128");
+                flag(out, *unorm, " unorm");
+                cache_flags(out, *cache, true);
+                flag(out, *a16, " a16");
+                flag(out, *d16, " d16");
+                flag(out, *tfe, " tfe");
+                flag(out, *lwe, " lwe");
+            }
+            Fields::Flat {
+                dst,
+                addr,
+                data,
+                saddr,
+                offset,
+                lds,
+                cache,
+            } => {
+                if let Some(dst) = dst {
+                    write!(out, "{dst}, ")?;
+                }
+                register_or_off(out, *addr)?;
+                for operand in data.iter().chain(saddr) {
+                    write!(out, ", {operand}")?;
+                }
+                displacement(out, "inst_offset", i32::from(*offset))?;
+                cache_flags(out, *cache, false);
+                flag(out, *lds, " lds");
+            }
+            Fields::Exp {
+                target,
+                src,
+                compr,
+                done,
+                vm,
+            } => {
+                match *target {
+                    0..=7 => write!(out, "mrt{target}")?,
+                    8 => out.push_str("mrtz"),
+                    9 => out.push_str("null"),
+                    12..=15 => write!(out, "pos{}", target - 12)?,
+                    20 => out.push_str("prim"),
+                    32..=63 => write!(out, "param{}", target - 32)?,
+                    _ => write!(out, "<target {target}>")?,
+                }
+                for channel in src {
+                    out.push_str(", ");
+                    register_or_off(out, *channel)?;
+                }
+                flag(out, *done, " done");
+                flag(out, *compr, " compr");
+                flag(out, *vm, " vm");
+            }
+        }
+        Ok(())
+    }
+
+    fn label(&self, out: &mut String, imm: u16) -> fmt::Result {
+        let next = self.offset as i64 + 4 * self.words.len() as i64;
+        write!(out, "label_{:04X}", next + i64::from(imm as i16) * 4)
     }
 }
 
 impl Display for Operand {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Operand::Scalar { code, dwords: 1 } => f.write_str(&scalar_name(code)),
-            Operand::Scalar {
-                code: 106,
-                dwords: 2,
-            } => f.write_str("vcc"),
-            Operand::Scalar {
-                code: 126,
-                dwords: 2,
-            } => f.write_str("exec"),
-            Operand::Scalar { code, dwords } if code < 106 => {
-                write!(f, "s[{code}:{}]", code + dwords - 1)
+            Self::Scalar { code, dwords } => match code {
+                0..=105 => scalar_register(f, "s", code, dwords),
+                106 if dwords == 2 => f.write_str("vcc"),
+                106 => f.write_str("vcc_lo"),
+                107 => f.write_str("vcc_hi"),
+                108..=123 => scalar_register(f, "ttmp", code - 108, dwords),
+                124 => f.write_str("m0"),
+                NULL => f.write_str("null"),
+                126 if dwords == 2 => f.write_str("exec"),
+                126 => f.write_str("exec_lo"),
+                _ => f.write_str("exec_hi"),
+            },
+            Self::Vector { reg, dwords: 1 } => write!(f, "v{reg}"),
+            Self::Vector { reg, dwords } => {
+                let last = u32::from(reg) + u32::from(dwords) - 1;
+                write!(f, "v[{reg}:{last}]")
             }
-            Operand::Scalar { code, dwords } if (108..124).contains(&code) => {
-                write!(f, "ttmp[{}:{}]", code - 108, code - 108 + dwords - 1)
-            }
-            Operand::Scalar { code, .. } => f.write_str(&scalar_name(code)),
-            Operand::Vector { reg, dwords: 1 } => write!(f, "v{reg}"),
-            Operand::Vector { reg, dwords } => {
-                write!(f, "v[{reg}:{}]", reg as u32 + dwords as u32 - 1)
-            }
-            Operand::Const(code) => f.write_str(&const_name(code)),
-            Operand::Literal(value) => write!(f, "lit(0x{value:08x})"),
-            Operand::Attr { index, chan, .. } => write!(
-                f,
-                "attr{index}.{}",
-                ['x', 'y', 'z', 'w'][usize::from(chan & 3)]
-            ),
-        }
-    }
-}
-
-fn scalar_name(code: u8) -> String {
-    match code {
-        0..=105 => format!("s{code}"),
-        106 => "vcc_lo".into(),
-        107 => "vcc_hi".into(),
-        108..=123 => format!("ttmp{}", code - 108),
-        124 => "m0".into(),
-        125 => "null".into(),
-        126 => "exec_lo".into(),
-        _ => "exec_hi".into(),
-    }
-}
-
-fn const_name(code: u8) -> String {
-    match code {
-        128..=192 => (i32::from(code) - 128).to_string(),
-        193..=208 => (192 - i32::from(code)).to_string(),
-        240 => "0.5".into(),
-        241 => "-0.5".into(),
-        242 => "1.0".into(),
-        243 => "-1.0".into(),
-        244 => "2.0".into(),
-        245 => "-2.0".into(),
-        246 => "4.0".into(),
-        247 => "-4.0".into(),
-        248 => "0.15915494".into(),
-        235 => "src_shared_base".into(),
-        236 => "src_shared_limit".into(),
-        237 => "src_private_base".into(),
-        238 => "src_private_limit".into(),
-        239 => "src_pops_exiting_wave_id".into(),
-        251 => "src_vccz".into(),
-        252 => "src_execz".into(),
-        253 => "src_scc".into(),
-        254 => "src_lds_direct".into(),
-        _ => format!("<src {code}>"),
-    }
-}
-
-fn join(ops: impl IntoIterator<Item = String>) -> String {
-    ops.into_iter().collect::<Vec<_>>().join(", ")
-}
-
-fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
-    let mut out = String::new();
-    match fields {
-        Fields::Sop { dst, src, imm } => {
-            let regs = join(dst.iter().chain(src).map(|o| o.to_string()));
-            out = match (name, imm) {
-                ("s_getreg_b32", Some(imm)) => format!("{regs}, {}", hwreg(*imm)),
-                ("s_setreg_b32" | "s_setreg_imm32_b32", Some(imm)) => {
-                    format!("{}, {regs}", hwreg(*imm))
-                }
-                ("s_call_b64", Some(imm)) => format!("{regs}, {}", label(inst, *imm)),
-                (_, Some(imm)) if regs.is_empty() => format!("0x{imm:04x}"),
-                (_, Some(imm)) => format!("{regs}, 0x{imm:04x}"),
-                (_, None) => regs,
-            };
-        }
-        Fields::Sopp { imm } => {
-            out = match name {
-                "s_endpgm"
-                | "s_barrier"
-                | "s_code_end"
-                | "s_endpgm_saved"
-                | "s_endpgm_ordered_ps_done"
-                | "s_wakeup"
-                | "s_icache_inv"
-                | "s_ttracedata" => String::new(),
-                "s_branch" => label(inst, *imm),
-                n if n.starts_with("s_cbranch_") => label(inst, *imm),
-                "s_waitcnt" => waitcnt(*imm),
-                "s_sendmsg" | "s_sendmsghalt" => sendmsg(*imm),
-                _ => format!("0x{imm:04x}"),
-            };
-        }
-        Fields::Smem {
-            data,
-            base,
-            offset,
-            soffset,
-            cache,
-        } => {
-            if let Some(data) = data {
-                let off = match (soffset, offset) {
-                    (Operand::Scalar { code: NULL, .. }, 0) => soffset.to_string(),
-                    (Operand::Scalar { code: NULL, .. }, _) => {
-                        format!("0x{:06x}", offset & 0x1F_FFFF)
-                    }
-                    (_, 0) => soffset.to_string(),
-                    _ => format!("{soffset} offset:0x{:06x}", offset & 0x1F_FFFF),
-                };
-                out = format!("{data}, {base}, {off}");
-            }
-            flags(&mut out, cache, false);
-        }
-        Fields::Valu(v) => out = valu(name, v, inst.encoding),
-        Fields::Vintrp { dst, src, attr } => {
-            let src = match (name, src) {
-                ("v_interp_mov_f32", Operand::Const(p)) => ["p10", "p20", "p0"]
-                    .get(usize::from(*p))
-                    .map_or("p?".into(), |p| p.to_string()),
-                _ => src.to_string(),
-            };
-            out = format!("{dst}, {src}, {attr}");
-        }
-        Fields::Ds {
-            dst,
-            addr,
-            data,
-            offset0,
-            offset1,
-            gds,
-        } => {
-            out = join(dst.iter().chain(addr).chain(data).map(|o| o.to_string()));
-            if super::fields::ds_pair(name) {
-                if *offset0 != 0 {
-                    let _ = write!(out, " offset0:{offset0}");
-                }
-                if *offset1 != 0 {
-                    let _ = write!(out, " offset1:{offset1}");
-                }
-            } else {
-                let offset = u16::from(*offset1) << 8 | u16::from(*offset0);
-                if offset != 0 {
-                    let _ = write!(out, " offset:{offset}");
-                }
-            }
-            if *gds {
-                out.push_str(" gds");
-            }
-        }
-        Fields::Buffer {
-            data,
-            addr,
-            rsrc,
-            soffset,
-            offset,
-            offen,
-            idxen,
-            format,
-            lds,
-            tfe,
-            cache,
-        } => {
-            if let Some(data) = data {
-                out = format!("{data}, {addr}, {rsrc}, {soffset}");
-                if *idxen {
-                    out.push_str(" idxen");
-                }
-                if *offen {
-                    out.push_str(" offen");
-                }
-                if *offset != 0 {
-                    let _ = write!(out, " offset:{offset}");
-                }
-                if let Some(format) = format {
-                    let _ = write!(out, " format:[{}]", buffer_format(*format));
-                }
-            }
-            flags(&mut out, cache, false);
-            if *lds {
-                out.push_str(" lds");
-            }
-            if *tfe {
-                out.push_str(" tfe");
-            }
-        }
-        Fields::Image {
-            data,
-            addr,
-            rsrc,
-            sampler,
-            dmask,
-            dim,
-            unorm,
-            r128,
-            a16,
-            d16,
-            tfe,
-            lwe,
-            cache,
-        } => {
-            let addr = match addr.as_slice() {
-                [one] => one.to_string(),
-                many => format!(
-                    "[{}]",
-                    many.iter()
-                        .map(|o| o.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            };
-            out = join(
-                [data.to_string(), addr, rsrc.to_string()]
-                    .into_iter()
-                    .chain(sampler.map(|s| s.to_string())),
-            );
-            if *dmask != 1 {
-                let _ = write!(out, " dmask:0x{dmask:x}");
-            }
-            let dims = [
-                "1D",
-                "2D",
-                "3D",
-                "CUBE",
-                "1D_ARRAY",
-                "2D_ARRAY",
-                "2D_MSAA",
-                "2D_MSAA_ARRAY",
-            ];
-            let _ = write!(out, " dim:SQ_RSRC_IMG_{}", dims[usize::from(*dim & 7)]);
-            for (on, text) in [(*r128, "r128"), (*unorm, "unorm")] {
-                if on {
-                    out.push(' ');
-                    out.push_str(text);
-                }
-            }
-            flags(&mut out, cache, true);
-            for (on, text) in [(*a16, "a16"), (*d16, "d16"), (*tfe, "tfe"), (*lwe, "lwe")] {
-                if on {
-                    out.push(' ');
-                    out.push_str(text);
-                }
-            }
-        }
-        Fields::Flat {
-            dst,
-            addr,
-            data,
-            saddr,
-            offset,
-            lds,
-            cache,
-        } => {
-            let addr = addr.map_or("off".into(), |a| a.to_string());
-            out = join(
-                dst.iter()
-                    .map(|o| o.to_string())
-                    .chain([addr])
-                    .chain(data.iter().chain(saddr).map(|o| o.to_string())),
-            );
-            if *offset != 0 {
-                let _ = write!(out, " inst_offset:{offset}");
-            }
-            flags(&mut out, cache, false);
-            if *lds {
-                out.push_str(" lds");
-            }
-        }
-        Fields::Exp {
-            target,
-            src,
-            compr,
-            done,
-            vm,
-        } => {
-            let target = match *target {
-                0..=7 => format!("mrt{target}"),
-                8 => "mrtz".into(),
-                9 => "null".into(),
-                12..=15 => format!("pos{}", target - 12),
-                20 => "prim".into(),
-                32..=63 => format!("param{}", target - 32),
-                _ => format!("<target {target}>"),
-            };
-            out = join(
-                [target].into_iter().chain(
-                    src.iter()
-                        .map(|s| s.map_or("off".into(), |o| o.to_string())),
-                ),
-            );
-            for (on, text) in [(*done, " done"), (*compr, " compr"), (*vm, " vm")] {
-                if on {
-                    out.push_str(text);
-                }
+            Self::Const(code) => inline_constant(f, code),
+            Self::Literal(bits) => write!(f, "lit(0x{bits:08x})"),
+            Self::Attr { index, chan, .. } => {
+                let channel = b"xyzw"[usize::from(chan & 3)] as char;
+                write!(f, "attr{index}.{channel}")
             }
         }
     }
-    out
 }
 
-/// Cache flags; images write `dlc` first.
-fn flags(out: &mut String, cache: &Cache, dlc_first: bool) {
-    let dlc = (cache.dlc, " dlc");
-    let (first, last) = if dlc_first {
-        (dlc, (false, ""))
+fn scalar_register(f: &mut fmt::Formatter<'_>, bank: &str, first: u8, width: u8) -> fmt::Result {
+    if width == 1 {
+        write!(f, "{bank}{first}")
     } else {
-        ((false, ""), dlc)
-    };
-    for (on, text) in [first, (cache.glc, " glc"), (cache.slc, " slc"), last] {
-        if on {
-            out.push_str(text);
+        write!(f, "{bank}[{first}:{}]", first + width - 1)
+    }
+}
+
+fn inline_constant(f: &mut fmt::Formatter<'_>, code: u8) -> fmt::Result {
+    const FLOATS: [&str; 9] = [
+        "0.5",
+        "-0.5",
+        "1.0",
+        "-1.0",
+        "2.0",
+        "-2.0",
+        "4.0",
+        "-4.0",
+        "0.15915494",
+    ];
+    f.write_str(match code {
+        128..=192 => return write!(f, "{}", code - 128),
+        193..=208 => return write!(f, "-{}", code - 192),
+        235 => "src_shared_base",
+        236 => "src_shared_limit",
+        237 => "src_private_base",
+        238 => "src_private_limit",
+        239 => "src_pops_exiting_wave_id",
+        240..=248 => FLOATS[usize::from(code - 240)],
+        251 => "src_vccz",
+        252 => "src_execz",
+        253 => "src_scc",
+        254 => "src_lds_direct",
+        _ => return write!(f, "<src {code}>"),
+    })
+}
+
+fn registers<'a>(out: &mut String, ops: impl Iterator<Item = &'a Operand>) -> fmt::Result {
+    for (i, reg) in ops.enumerate() {
+        if i != 0 {
+            out.push_str(", ");
         }
+        write!(out, "{reg}")?;
     }
-    if out.starts_with(' ') {
-        out.remove(0);
-    }
+    Ok(())
 }
 
-fn label(inst: &Instruction, imm: u16) -> String {
-    let target = inst.offset as i64 + 4 * inst.words.len() as i64 + 4 * i64::from(imm as i16);
-    format!("label_{target:04X}")
-}
-
-fn hwreg(imm: u16) -> String {
-    let (id, offset, size) = (imm & 0x3F, imm >> 6 & 0x1F, (imm >> 11 & 0x1F) + 1);
-    let name = match id {
-        1 => "HW_REG_MODE".into(),
-        20 => "HW_REG_SHADER_FLAT_SCRATCH_LO".into(),
-        21 => "HW_REG_SHADER_FLAT_SCRATCH_HI".into(),
-        25 => "HW_REG_POPS_PACKER".into(),
-        _ => id.to_string(),
-    };
-    if offset == 0 && size == 32 {
-        format!("hwreg({name})")
+fn register_or_off(out: &mut String, reg: Option<Operand>) -> fmt::Result {
+    if let Some(reg) = reg {
+        write!(out, "{reg}")?;
     } else {
-        format!("hwreg({name}, {offset}, {size})")
+        out.push_str("off");
+    }
+    Ok(())
+}
+
+fn displacement(out: &mut String, name: &str, value: i32) -> fmt::Result {
+    if value != 0 {
+        write!(out, " {name}:{value}")?;
+    }
+    Ok(())
+}
+
+fn flag(out: &mut String, enabled: bool, text: &str) {
+    if enabled {
+        out.push_str(text);
     }
 }
 
-fn waitcnt(imm: u16) -> String {
-    let vm = imm & 0xF | (imm >> 14) << 4;
-    let exp = imm >> 4 & 7;
-    let lgkm = imm >> 8 & 0x3F;
-    let mut parts = Vec::new();
-    if vm != 0x3F {
-        parts.push(format!("vmcnt({vm})"));
+fn cache_flags(out: &mut String, cache: Cache, image: bool) {
+    // A cache operation can have flags without any register operands.
+    let Cache { glc, slc, dlc } = cache;
+    if (glc || slc || dlc) && out.ends_with(' ') {
+        out.pop();
     }
-    if exp != 7 {
-        parts.push(format!("expcnt({exp})"));
-    }
-    if lgkm != 0x3F {
-        parts.push(format!("lgkmcnt({lgkm})"));
-    }
-    if matches!(parts.len(), 0 | 3) {
-        return format!("0x{imm:04x}");
-    }
-    parts.join(" & ")
+    flag(out, image && dlc, " dlc");
+    flag(out, glc, " glc");
+    flag(out, slc, " slc");
+    flag(out, !image && dlc, " dlc");
 }
 
-fn sendmsg(imm: u16) -> String {
-    let (msg, op, stream) = (imm & 0xF, imm >> 4 & 7, imm >> 8 & 3);
-    let msg_name = match msg {
-        2 => "MSG_GS".into(),
-        3 => "MSG_GS_DONE".into(),
-        7 => "MSG_ORDERED_PS_DONE".into(),
-        9 => "MSG_GS_ALLOC_REQ".into(),
-        _ => msg.to_string(),
-    };
-    let op_name = ["GS_OP_NOP", "GS_OP_CUT", "GS_OP_EMIT", "GS_OP_EMIT_CUT"]
-        .get(usize::from(op))
-        .map_or(op.to_string(), |s| s.to_string());
-    if msg == 3 && op == 0 {
-        format!("sendmsg({msg_name}, {op_name})")
-    } else {
-        format!("sendmsg({msg_name}, {op_name}, {stream})")
+fn hwreg(out: &mut String, imm: u16) -> fmt::Result {
+    out.push_str("hwreg(");
+    match imm & 63 {
+        1 => out.push_str("HW_REG_MODE"),
+        20 => out.push_str("HW_REG_SHADER_FLAT_SCRATCH_LO"),
+        21 => out.push_str("HW_REG_SHADER_FLAT_SCRATCH_HI"),
+        25 => out.push_str("HW_REG_POPS_PACKER"),
+        id => write!(out, "{id}")?,
+    }
+    let first = (imm >> 6) & 31;
+    let count = 1 + (imm >> 11);
+    if (first, count) != (0, 32) {
+        write!(out, ", {first}, {count}")?;
+    }
+    out.push(')');
+    Ok(())
+}
+
+fn waitcnt(out: &mut String, imm: u16) -> fmt::Result {
+    // The high two bits of vmcnt live above lgkmcnt.
+    let counters = [
+        ("vmcnt", (imm & 15) | ((imm >> 10) & 48), 63),
+        ("expcnt", (imm >> 4) & 7, 7),
+        ("lgkmcnt", (imm >> 8) & 63, 63),
+    ];
+    let mut active = counters.into_iter().filter(|&(_, value, max)| value != max);
+    match (active.next(), active.next(), active.next()) {
+        (Some((a, x, _)), Some((b, y, _)), None) => write!(out, "{a}({x}) & {b}({y})"),
+        (Some((a, x, _)), None, _) => write!(out, "{a}({x})"),
+        _ => write!(out, "0x{imm:04x}"),
     }
 }
 
-fn buffer_format(format: u8) -> String {
+fn sendmsg(out: &mut String, imm: u16) -> fmt::Result {
+    let message = imm & 15;
+    let op = (imm >> 4) & 7;
+    out.push_str("sendmsg(");
+    match message {
+        2 => out.push_str("MSG_GS"),
+        3 => out.push_str("MSG_GS_DONE"),
+        7 => out.push_str("MSG_ORDERED_PS_DONE"),
+        9 => out.push_str("MSG_GS_ALLOC_REQ"),
+        _ => write!(out, "{message}")?,
+    }
+    out.push_str(", ");
+    match op {
+        0 => out.push_str("GS_OP_NOP"),
+        1 => out.push_str("GS_OP_CUT"),
+        2 => out.push_str("GS_OP_EMIT"),
+        3 => out.push_str("GS_OP_EMIT_CUT"),
+        _ => write!(out, "{op}")?,
+    }
+    if (message, op) != (3, 0) {
+        write!(out, ", {}", (imm >> 8) & 3)?;
+    }
+    out.push(')');
+    Ok(())
+}
+
+fn buffer_format(out: &mut String, format: u8) -> fmt::Result {
     const NAMES: [&str; 78] = [
         "INVALID",
         "8_UNORM",
@@ -494,166 +502,307 @@ fn buffer_format(format: u8) -> String {
         "32_32_32_32_SINT",
         "32_32_32_32_FLOAT",
     ];
-    NAMES
-        .get(usize::from(format))
-        .map_or(format!("{format}"), |n| format!("BUF_FMT_{n}"))
+    match NAMES.get(usize::from(format)) {
+        Some(name) => write!(out, " format:[BUF_FMT_{name}]"),
+        None => write!(out, " format:[{format}]"),
+    }
 }
 
-fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
-    let bit = |mask: u8, i: usize| mask >> i & 1 != 0;
+fn valu(out: &mut String, name: &str, v: &Valu, encoding: Encoding) -> fmt::Result {
+    registers(out, v.dst.iter().chain(&v.carry))?;
+    let permute = name.starts_with("v_permlane");
     let mix = name.starts_with("v_fma_mix");
-    let src = |i: usize| {
-        let o = v.src[i];
-        let mut s = o.to_string();
-        if let Some(sdwa) = v.sdwa
-            && bit(sdwa.sext, i)
-        {
-            s = format!("sext({s})");
-        }
-        if encoding == Encoding::Vop3p {
-            if mix {
-                if bit(v.opsel_hi, i) {
-                    s = format!("{}({s})", if bit(v.opsel, i) { "sel_hi" } else { "sel_lo" });
-                }
-                if bit(v.neg_hi, i) {
-                    s = format!("abs({s})");
-                }
-                if bit(v.neg, i) {
-                    s = format!("-{s}");
-                }
-            } else {
-                if bit(v.neg, i) && bit(v.neg_hi, i) {
-                    s = format!("-{s}");
-                }
-                match (bit(v.opsel, i), bit(v.opsel_hi, i)) {
-                    (false, true) => {}
-                    (false, false) => s = format!("sel_lo({s})"),
-                    (true, true) => s = format!("sel_hi({s})"),
-                    (true, false) => s = format!("sel_hi_lo({s})"),
-                }
+    // Interpolation prints the parameter before the attribute. Modifier
+    // bits still index encoded slots, including the optional third input.
+    let swap = name.starts_with("v_interp_") && v.src.len() > 1;
+    for position in 0..v.src.len() {
+        let slot = if swap && position < 2 {
+            1 - position
+        } else {
+            position
+        };
+        let selected = |bits: u8| bits & (1 << slot) != 0;
+        let low = selected(v.opsel);
+        let high = selected(v.opsel_hi);
+        let neg = selected(v.neg);
+        let upper = selected(v.neg_hi);
+        out.push_str(", ");
+
+        // Write from the outermost modifier inward. Packed arithmetic
+        // selects a pair of halves, whereas MIX selects one before abs.
+        let mut close = 0;
+        if encoding == Encoding::Vop3p && mix {
+            flag(out, neg, "-");
+            if upper {
+                out.push_str("abs(");
+                close += 1;
+            }
+            if high {
+                out.push_str(if low { "sel_hi(" } else { "sel_lo(" });
+                close += 1;
             }
         } else {
-            if bit(v.abs, i) {
-                s = format!("abs({s})");
+            let packed = encoding == Encoding::Vop3p;
+            let selector = if packed {
+                match (low, high) {
+                    (false, true) => None,
+                    (false, false) => Some("sel_lo("),
+                    (true, true) => Some("sel_hi("),
+                    (true, false) => Some("sel_hi_lo("),
+                }
+            } else {
+                (low && !permute).then_some("sel_hi(")
+            };
+            if let Some(prefix) = selector {
+                out.push_str(prefix);
+                close += 1;
             }
-            if bit(v.neg, i) {
-                s = format!("-{s}");
-            }
-            // v_permlane*: the opsel bits are fi and bound_ctrl.
-            if bit(v.opsel, i) && !name.starts_with("v_permlane") {
-                s = format!("sel_hi({s})");
+            flag(out, neg && (!packed || upper), "-");
+            if selected(v.abs) {
+                out.push_str("abs(");
+                close += 1;
             }
         }
-        s
-    };
-    let mut ops: Vec<String> = v
-        .dst
-        .iter()
-        .chain(&v.carry)
-        .map(|o| o.to_string())
-        .collect();
-    let mut order: Vec<usize> = (0..v.src.len()).collect();
-    if name.starts_with("v_interp_") && order.len() > 1 {
-        // dst, i/j, attribute, then the p1 result for p2.
-        order.swap(0, 1);
-    }
-    ops.extend(order.into_iter().map(src));
-    let mut out = ops.join(", ");
-    let mut suffix = |s: &str| {
-        out.push(' ');
-        out.push_str(s);
-    };
-    if let Some(Operand::Attr { high: true, .. }) = v.src.first() {
-        suffix("high");
-    }
-    let omod = ["", "mul:2", "mul:4", "div:2"][usize::from(v.omod & 3)];
-    if name.starts_with("v_permlane") {
-        if v.opsel & 1 != 0 {
-            suffix("fi:1");
+        if v.sdwa.is_some_and(|s| selected(s.sext)) {
+            out.push_str("sext(");
+            close += 1;
         }
-        if v.opsel & 2 != 0 {
-            suffix("bound_ctrl:1");
+        write!(out, "{}", v.src[slot])?;
+        for _ in 0..close {
+            out.push(')');
         }
     }
-    if let Some(sdwa) = v.sdwa {
-        if v.clamp {
-            suffix("clamp");
+
+    flag(
+        out,
+        matches!(v.src.first(), Some(Operand::Attr { high: true, .. })),
+        " high",
+    );
+    if permute {
+        flag(out, v.opsel & 1 != 0, " fi:1");
+        flag(out, v.opsel & 2 != 0, " bound_ctrl:1");
+    }
+    // SDWA puts clamp before the output scale.
+    flag(out, v.sdwa.is_some() && v.clamp, " clamp");
+    out.push_str(["", " mul:2", " mul:4", " div:2"][usize::from(v.omod & 3)]);
+    if let Some(s) = v.sdwa {
+        let select = |code: u8| {
+            [
+                "BYTE_0", "BYTE_1", "BYTE_2", "BYTE_3", "WORD_0", "WORD_1", "DWORD", "?",
+            ][usize::from(code & 7)]
+        };
+        if s.dst_sel != 6 {
+            write!(out, " dst_sel:{}", select(s.dst_sel))?;
         }
-        if !omod.is_empty() {
-            suffix(omod);
+        if s.dst_unused != 0 {
+            let mode = ["UNUSED_PAD", "UNUSED_SEXT", "UNUSED_PRESERVE", "?"]
+                [usize::from(s.dst_unused & 3)];
+            write!(out, " dst_unused:{mode}")?;
         }
-        let sel = [
-            "BYTE_0", "BYTE_1", "BYTE_2", "BYTE_3", "WORD_0", "WORD_1", "DWORD", "?",
-        ];
-        if sdwa.dst_sel != 6 {
-            suffix(&format!("dst_sel:{}", sel[usize::from(sdwa.dst_sel & 7)]));
-        }
-        if sdwa.dst_unused != 0 {
-            let unused = ["UNUSED_PAD", "UNUSED_SEXT", "UNUSED_PRESERVE", "?"];
-            suffix(&format!(
-                "dst_unused:{}",
-                unused[usize::from(sdwa.dst_unused & 3)]
-            ));
-        }
-        for (i, s) in sdwa.src_sel.iter().enumerate() {
-            if *s != 6 {
-                suffix(&format!("src{i}_sel:{}", sel[usize::from(s & 7)]));
+        for (slot, code) in s.src_sel.into_iter().enumerate() {
+            if code != 6 {
+                write!(out, " src{slot}_sel:{}", select(code))?;
             }
         }
     } else {
-        if !omod.is_empty() {
-            suffix(omod);
-        }
-        if v.clamp {
-            suffix("clamp");
-        }
+        flag(out, v.clamp, " clamp");
     }
-    match v.dpp {
-        Some(Dpp::Row {
+    if let Some(dpp) = v.dpp {
+        permutation(out, dpp)?;
+    }
+    Ok(())
+}
+
+fn permutation(out: &mut String, dpp: Dpp) -> fmt::Result {
+    let fi = match dpp {
+        Dpp::Lanes { sel, fi } => {
+            out.push_str(" dpp8:");
+            lane_list(out, sel, 3, 8);
+            fi
+        }
+        Dpp::Row {
             ctrl,
             row_mask,
             bank_mask,
             bound_ctrl,
             fi,
-        }) => {
-            suffix(&match ctrl {
-                0x000..=0x0FF => format!(
-                    "quad_perm:[{},{},{},{}]",
-                    ctrl & 3,
-                    ctrl >> 2 & 3,
-                    ctrl >> 4 & 3,
-                    ctrl >> 6 & 3
-                ),
-                0x101..=0x10F => format!("row_shl:{}", ctrl & 0xF),
-                0x111..=0x11F => format!("row_shr:{}", ctrl & 0xF),
-                0x121..=0x12F => format!("row_ror:{}", ctrl & 0xF),
-                0x140 => "row_mirror".into(),
-                0x141 => "row_half_mirror".into(),
-                0x150..=0x15F => format!("row_share:{}", ctrl & 0xF),
-                0x160..=0x16F => format!("row_xmask:{}", ctrl & 0xF),
-                _ => format!("dpp_ctrl:0x{ctrl:x}"),
-            });
-            if row_mask != 0xF {
-                suffix(&format!("row_mask:0x{row_mask:x}"));
+        } => {
+            let amount = ctrl & 15;
+            match ctrl {
+                0..=255 => {
+                    out.push_str(" quad_perm:");
+                    lane_list(out, ctrl.into(), 2, 4);
+                }
+                0x101..=0x10f => write!(out, " row_shl:{amount}")?,
+                0x111..=0x11f => write!(out, " row_shr:{amount}")?,
+                0x121..=0x12f => write!(out, " row_ror:{amount}")?,
+                0x140 => out.push_str(" row_mirror"),
+                0x141 => out.push_str(" row_half_mirror"),
+                0x150..=0x15f => write!(out, " row_share:{amount}")?,
+                0x160..=0x16f => write!(out, " row_xmask:{amount}")?,
+                _ => write!(out, " dpp_ctrl:0x{ctrl:x}")?,
             }
-            if bank_mask != 0xF {
-                suffix(&format!("bank_mask:0x{bank_mask:x}"));
+            if row_mask != 15 {
+                write!(out, " row_mask:0x{row_mask:x}")?;
             }
-            if bound_ctrl {
-                suffix("bound_ctrl:1");
+            if bank_mask != 15 {
+                write!(out, " bank_mask:0x{bank_mask:x}")?;
             }
-            if fi {
-                suffix("fi:1");
-            }
+            flag(out, bound_ctrl, " bound_ctrl:1");
+            fi
         }
-        Some(Dpp::Lanes { sel, fi }) => {
-            let lanes: Vec<String> = (0..8).map(|i| (sel >> (3 * i) & 7).to_string()).collect();
-            suffix(&format!("dpp8:[{}]", lanes.join(",")));
-            if fi {
-                suffix("fi:1");
-            }
+    };
+    flag(out, fi, " fi:1");
+    Ok(())
+}
+
+fn lane_list(out: &mut String, mut bits: u32, width: u32, count: u8) {
+    let mask = (1 << width) - 1;
+    out.push('[');
+    for lane in 0..count {
+        if lane != 0 {
+            out.push(',');
         }
-        None => {}
+        out.push(char::from(b'0' + (bits & mask) as u8));
+        bits >>= width;
     }
-    out
+    out.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::instruction;
+    use super::*;
+    use Operand::{Literal, Scalar, Vector};
+
+    fn decode(words: &[u32]) -> Instruction {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let inst = instruction(&bytes, 0).unwrap();
+        assert_eq!(inst.words, words);
+        inst
+    }
+
+    fn vgpr(reg: u8) -> Operand {
+        Vector { reg, dwords: 1 }
+    }
+
+    #[test]
+    fn carry_and_condition_registers_follow_the_wave_size() {
+        let short = decode(&[0x500c_1303]);
+        let wide = decode(&[0xd528_1006, 0x103 | (255 << 9) | (18 << 18), 0x1234]);
+        let cmpx = decode(&[0x7c24_1303]);
+        for (wave64, dwords) in [(false, 1), (true, 2)] {
+            let mask = |code| Scalar { code, dwords };
+            let expected = |dst, carry, src| {
+                Fields::Valu(Valu {
+                    dst: Some(dst),
+                    carry,
+                    src,
+                    ..Valu::default()
+                })
+            };
+            assert_eq!(
+                short.fields(wave64),
+                expected(vgpr(6), Some(mask(106)), vec![vgpr(3), vgpr(9), mask(106)])
+            );
+            assert_eq!(
+                wide.fields(wave64),
+                expected(
+                    vgpr(6),
+                    Some(mask(16)),
+                    vec![vgpr(3), Literal(0x1234), mask(18)]
+                )
+            );
+            assert_eq!(
+                cmpx.fields(wave64),
+                expected(mask(126), None, vec![vgpr(3), vgpr(9)])
+            );
+        }
+        assert_eq!(
+            short.text(false),
+            "v_add_co_ci_u32 v6, vcc_lo, v3, v9, vcc_lo"
+        );
+        assert_eq!(short.text(true), "v_add_co_ci_u32 v6, vcc, v3, v9, vcc");
+        assert_eq!(
+            wide.text(false),
+            "v_add_co_ci_u32 v6, s16, v3, lit(0x00001234), s18"
+        );
+        assert_eq!(
+            wide.text(true),
+            "v_add_co_ci_u32 v6, s[16:17], v3, lit(0x00001234), s[18:19]"
+        );
+        assert_eq!(cmpx.text(false), "v_cmpx_eq_f32 exec_lo, v3, v9");
+        assert_eq!(cmpx.text(true), "v_cmpx_eq_f32 exec, v3, v9");
+    }
+
+    #[test]
+    fn sdwa_compare_overrides_exec_and_keeps_source_modifiers() {
+        let cmp = decode(&[0x7c24_12f9, 0x368e_8c05]);
+        for (wave64, dwords, text) in [
+            (false, 1, "v_cmpx_eq_f32 s12, sext(s5), -abs(v9)"),
+            (true, 2, "v_cmpx_eq_f32 s[12:13], sext(s5), -abs(v9)"),
+        ] {
+            let Fields::Valu(v) = cmp.fields(wave64) else {
+                panic!()
+            };
+            assert_eq!(v.dst, Some(Scalar { code: 12, dwords }));
+            assert_eq!(v.src, [Scalar { code: 5, dwords: 1 }, vgpr(9)]);
+            assert_eq!(cmp.text(wave64), text);
+        }
+    }
+
+    #[test]
+    fn literal_slots_and_lane_controls_keep_sp3_order() {
+        for (word, text) in [
+            (0x400c_1303, "v_madmk_f32 v6, v3, lit(0xdeadbeef), v9"),
+            (0x420c_1303, "v_madak_f32 v6, v3, v9, lit(0xdeadbeef)"),
+        ] {
+            assert_eq!(decode(&[word, 0xdead_beef]).text(false), text);
+        }
+        assert_eq!(
+            decode(&[0x060c_12ea, 0xfac6_8803]).text(false),
+            "v_add_f32 v6, v3, v9 dpp8:[0,1,2,3,4,5,6,7] fi:1"
+        );
+        assert_eq!(
+            decode(&[0x060c_12fa, 0x5a0c_e403]).text(true),
+            "v_add_f32 v6, v3, v9 quad_perm:[0,1,2,3] row_mask:0x5 bank_mask:0xa bound_ctrl:1 fi:1"
+        );
+        assert_eq!(
+            decode(&[0xcc20_1104, 0x3c0a_0300]).text(false),
+            "v_fma_mix_f32 v4, -abs(sel_lo(v0)), sel_hi(v1), v2"
+        );
+        assert_eq!(
+            decode(&[0xd75a_0004, 0x185 | (0x102 << 9) | (0x103 << 18)]).text(true),
+            "v_interp_p2_f16 v4, v2, attr5.z, v3 high"
+        );
+    }
+
+    #[test]
+    fn image_packing_and_segment_offsets_keep_their_distinct_widths() {
+        let image = decode(&[0xf2ef_bf94, 0xc082_0507, 0x0b0a_0908, 0x000e_0d0c]);
+        assert_eq!(
+            image.text(false),
+            concat!(
+                "image_sample_c_d_cl_o v[5:7], [v7,v8,v9,v10,v11,v12,v13,v14], ",
+                "s[8:11], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_3D r128 unorm dlc glc slc a16 d16 tfe lwe"
+            )
+        );
+        let atomic = decode(&[0xdd45_8ffc, 0x047d_0801]);
+        assert_eq!(
+            atomic.text(true),
+            "global_atomic_cmpswap_x2 v[4:5], v[1:2], v[8:11], null inst_offset:-4 glc"
+        );
+    }
+
+    #[test]
+    fn control_immediates_use_split_counters_and_signed_branch_targets() {
+        assert_eq!(
+            decode(&[0xbf8c_8f7f]).text(true),
+            "s_waitcnt vmcnt(47) & lgkmcnt(15)"
+        );
+        assert_eq!(
+            decode(&[0xbf82_fffe]).text(false),
+            "s_branch label_FFFFFFFFFFFFFFFC"
+        );
+    }
 }

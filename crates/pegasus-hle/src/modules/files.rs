@@ -1,45 +1,48 @@
-//! Virtual drives over host folders: on the console, title storage is a
-//! drive of its own, and titles build paths on that assumption.
+//! Virtual console drive mapping and Win32/UCRT/MSVCP140 filesystem interception.
 //!
-//! Every title import that takes a path is bound here. A path on a virtual
-//! drive (`X:\..`, `X:/..`, `X:`, `\\?\X:\..`) is rewritten to the host
-//! folder behind it and handed to the host's own function; any other path
-//! goes to the host unchanged. A rewritten narrow path goes to the host's
-//! wide twin, so host folders outside the ANSI code page work; never to our
-//! wide wrapper, which would rewrite the host path a second time when its
-//! drive letter is mounted too. Letters are chosen among those the host
-//! does not use, so no host drive is hidden.
-#![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
-#![allow(clippy::too_many_arguments)]
+//! Xbox Series titles address package storage, temporary space, and persistent local
+//! storage via dedicated drive letters (`G:`, `T:`, plus auto-assigned unused letters).
+//! Every path-taking Win32, UCRT, and C++ stream import is intercepted here: paths on a
+//! mounted virtual drive are rewritten to their backing host UTF-16 directory (upgrading
+//! narrow ANSI calls straight to the host wide routine so non-ANSI folders work without
+//! double-rewriting), while non-mounted host paths pass through untouched.
+//!
+//! Read-only opens of `G:\data\ttdb\*.ttpf` also support non-destructive shadowing from
+//! `mods\vfs\data\ttdb\*.ttpf` with strict traversal, ADS, device-name, and reparse guards.
+
+#![allow(
+    non_snake_case,
+    clippy::not_unsafe_ptr_arg_deref,
+    clippy::too_many_arguments
+)]
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicU32, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
-use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
-/// The host's own function: what the import would have been bound to.
+/// Lazily resolves and caches an underlying System32 host function pointer for HLE shims.
 macro_rules! host {
-    ($dll:literal, $name:literal: $ty:ty) => {{
-        static ADDRESS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let address = *ADDRESS.get_or_init(|| {
-            crate::host::function($dll, $name)
-                .unwrap_or_else(|| panic!("the host lacks {}!{}", $dll, $name))
+    ($dll_name:literal, $sym_name:expr, $sig:ty) => {{
+        static CACHED_VA: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let fn_va = *CACHED_VA.get_or_init(|| {
+            crate::host::function($dll_name, $sym_name)
+                .unwrap_or_else(|| panic!("missing host export {}!{}", $dll_name, $sym_name))
         });
-        // SAFETY: the host exports this function with this signature.
-        unsafe { std::mem::transmute::<usize, $ty>(address) }
+        // SAFETY: System32 exports `$sym_name` from `$dll_name` with calling convention `$sig`.
+        unsafe { std::mem::transmute::<usize, $sig>(fn_va) }
     }};
+    ($dll_name:literal, $sym_name:literal: $sig:ty) => {
+        $crate::modules::files::host!($dll_name, $sym_name, $sig)
+    };
 }
 pub(crate) use host;
 
@@ -335,12 +338,18 @@ fn extract_volume_root(zpath: &[u16]) -> Option<[u16; 4]> {
     }
 }
 
-/// Holds either the title's original UTF-16 pointer or an owned rewritten path.
-struct Wide(*const u16, Option<Vec<u16>>);
+/// Holds either the title's original UTF-16 pointer or an owned translated host path.
+struct ResolvedWidePath {
+    original: *const u16,
+    rewritten: Option<Vec<u16>>,
+}
 
-impl Wide {
-    fn ptr(&self) -> *const u16 {
-        self.1.as_ref().map_or(self.0, |p| p.as_ptr())
+impl ResolvedWidePath {
+    #[inline]
+    fn as_ptr(&self) -> *const u16 {
+        self.rewritten
+            .as_deref()
+            .map_or(self.original, <[u16]>::as_ptr)
     }
 }
 
@@ -408,30 +417,50 @@ fn read_only_open(access: u32, disposition: u32, flags: u32) -> bool {
     access == GENERIC_READ && disposition == OPEN_EXISTING && flags & FILE_FLAG_DELETE_ON_CLOSE == 0
 }
 
-fn wide(path: *const u16) -> Wide {
-    wide_open(path, false).0
+fn resolve_wide_path(path: *const u16) -> ResolvedWidePath {
+    resolve_wide_for_open(path, false).0
 }
 
-fn wide_open(path: *const u16, read_only: bool) -> (Wide, Option<Vec<u16>>) {
+fn resolve_wide_for_open(
+    path: *const u16,
+    read_only: bool,
+) -> (ResolvedWidePath, Option<Vec<u16>>) {
     if path.is_null() {
-        return (Wide(path, None), None);
+        return (
+            ResolvedWidePath {
+                original: path,
+                rewritten: None,
+            },
+            None,
+        );
     }
-    // SAFETY: the title passes a NUL-terminated path.
+    // SAFETY: Caller provides a NUL-terminated UTF-16 path string.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        std::slice::from_raw_parts(path, len)
+        let mut count = 0usize;
+        while *path.add(count) != 0 {
+            count += 1;
+        }
+        std::slice::from_raw_parts(path, count)
     };
     let resolved = translate(path_slice);
     log_path_translation(path_slice, resolved.as_deref());
     let alternate = if read_only && resolved.is_some() {
-        static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-        ROOT.get_or_init(|| Some(std::env::current_exe().ok()?.parent()?.parent()?.to_owned()))
+        static RUNTIME_ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> =
+            std::sync::OnceLock::new();
+        RUNTIME_ROOT
+            .get_or_init(|| Some(std::env::current_exe().ok()?.parent()?.parent()?.to_owned()))
             .as_deref()
             .and_then(|root| ttdb_override(root, path_slice))
     } else {
         None
     };
-    (Wide(path, resolved), alternate)
+    (
+        ResolvedWidePath {
+            original: path,
+            rewritten: resolved,
+        },
+        alternate,
+    )
 }
 
 fn log_path_translation(source: &[u16], rewritten: Option<&[u16]>) {
@@ -442,328 +471,319 @@ fn log_path_translation(source: &[u16], rewritten: Option<&[u16]>) {
     );
 }
 
-fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+#[inline]
+fn resolve_narrow_path(path: *const c_char) -> Option<Vec<u16>> {
     REGISTRY.resolve_ansi(path)
 }
 
-/// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
-fn widen(mode: *const c_char) -> Vec<u16> {
-    if mode.is_null() {
+/// Zero-alloc-friendly ASCII-to-UTF-16 widening for CRT open mode strings (`"rb"`, `"w"`, etc.).
+fn widen_ascii_cstr(raw: *const c_char) -> Vec<u16> {
+    if raw.is_null() {
         return vec![0];
     }
-    // SAFETY: a NUL-terminated mode string.
-    let bytes = unsafe { CStr::from_ptr(mode) }.to_bytes();
-    bytes.iter().map(|&b| u16::from(b)).chain([0]).collect()
+    // SAFETY: Caller supplies a NUL-terminated ASCII mode string.
+    let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+    let mut wide = Vec::with_capacity(bytes.len() + 1);
+    wide.extend(bytes.iter().map(|&b| u16::from(b)));
+    wide.push(0);
+    wide
 }
 
-type Handle = *mut c_void;
-type File = *mut c_void;
+type WinHandle = *mut c_void;
+type CrtStream = *mut c_void;
 
-// kernel32 and its file API sets.
+/// Generates a Win32 wide-path forwarding shim that translates the first `*const u16` argument.
+macro_rules! win32_wide_shim {
+    ($fn_name:ident ($path:ident : *const u16 $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty) => {
+        pub extern "system" fn $fn_name($path: *const u16 $(, $arg: $ty)*) -> $ret {
+            let translated = resolve_wide_path($path);
+            let target = host!(
+                "kernel32.dll",
+                stringify!($fn_name),
+                extern "system" fn(*const u16 $(, $ty)*) -> $ret
+            );
+            target(translated.as_ptr() $(, $arg)*)
+        }
+    };
+}
+
+/// Generates a Win32 ANSI-path shim that routes mounted virtual drives to the wide host routine.
+macro_rules! win32_ansi_shim {
+    ($ansi_fn:ident -> $wide_fn:literal ($path:ident : *const c_char $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty) => {
+        pub extern "system" fn $ansi_fn($path: *const c_char $(, $arg: $ty)*) -> $ret {
+            if let Some(wide_path) = resolve_narrow_path($path) {
+                let target_w = host!(
+                    "kernel32.dll",
+                    $wide_fn,
+                    extern "system" fn(*const u16 $(, $ty)*) -> $ret
+                );
+                return target_w(wide_path.as_ptr() $(, $arg)*);
+            }
+            let target_a = host!(
+                "kernel32.dll",
+                stringify!($ansi_fn),
+                extern "system" fn(*const c_char $(, $ty)*) -> $ret
+            );
+            target_a($path $(, $arg)*)
+        }
+    };
+}
+
+// === Kernel32 & File API-Set Exports ===
 
 pub extern "system" fn CreateFileW(
-    path: *const u16,
-    access: u32,
-    share: u32,
-    security: *const c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-) -> Handle {
-    open_file_w(path, access, share, security, disposition, flags, template).0
+    wide_path: *const u16,
+    desired_access: u32,
+    share_mode: u32,
+    sec_attrs: *const c_void,
+    creation_disp: u32,
+    flags_attrs: u32,
+    template_file: WinHandle,
+) -> WinHandle {
+    open_file_w(
+        wide_path,
+        desired_access,
+        share_mode,
+        sec_attrs,
+        creation_disp,
+        flags_attrs,
+        template_file,
+    )
+    .0
 }
 
-/// The second result tells DirectStorage to bypass the original file's
-/// decoded-block cache, even for an override of identical length and mtime.
+/// Opens a wide path through virtual-drive mapping and optional read-only TTDB VFS shadowing.
+///
+/// The returned boolean is `true` when satisfied from a `mods\vfs\data\ttdb\*.ttpf` shadow
+/// file so DirectStorage skips its persistent decoded-block cache for the override.
 pub(super) fn open_file_w(
-    path: *const u16,
-    access: u32,
-    share: u32,
-    security: *const c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-) -> (Handle, bool) {
-    let (p, alternate) = wide_open(path, read_only_open(access, disposition, flags));
-    let create = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle);
-    let open = |name| create(name, access, share, security, disposition, flags, template);
-    if let Some(name) = alternate {
-        let handle = open(name.as_ptr());
-        if handle as isize != -1 {
-            return (handle, true);
+    wide_path: *const u16,
+    desired_access: u32,
+    share_mode: u32,
+    sec_attrs: *const c_void,
+    creation_disp: u32,
+    flags_attrs: u32,
+    template_file: WinHandle,
+) -> (WinHandle, bool) {
+    let ro = read_only_open(desired_access, creation_disp, flags_attrs);
+    let (primary, shadow) = resolve_wide_for_open(wide_path, ro);
+    let host_create = host!(
+        "kernel32.dll",
+        "CreateFileW": extern "system" fn(
+            *const u16,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+            WinHandle,
+        ) -> WinHandle
+    );
+    if let Some(override_path) = shadow {
+        let h = host_create(
+            override_path.as_ptr(),
+            desired_access,
+            share_mode,
+            sec_attrs,
+            creation_disp,
+            flags_attrs,
+            template_file,
+        );
+        if h as isize != -1 {
+            return (h, true);
         }
     }
-    (open(p.ptr()), false)
+    let h = host_create(
+        primary.as_ptr(),
+        desired_access,
+        share_mode,
+        sec_attrs,
+        creation_disp,
+        flags_attrs,
+        template_file,
+    );
+    (h, false)
 }
 
-pub extern "system" fn CreateFileA(
-    path: *const c_char,
-    access: u32,
-    share: u32,
-    security: *const c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-) -> Handle {
-    match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
-                p.as_ptr(),
-                access,
-                share,
-                security,
-                disposition,
-                flags,
-                template,
-            )
-        }
-        None => {
-            host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
-                path,
-                access,
-                share,
-                security,
-                disposition,
-                flags,
-                template,
-            )
-        }
-    }
-}
+win32_ansi_shim!(
+    CreateFileA -> "CreateFileW"(
+        ansi_path: *const c_char,
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: *const c_void,
+        creation_disp: u32,
+        flags_attrs: u32,
+        template_file: WinHandle
+    ) -> WinHandle
+);
+win32_wide_shim!(
+    CreateFile2(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        ext_params: *const c_void,
+    ) -> WinHandle
+);
+win32_ansi_shim!(DeleteFileA -> "DeleteFileW"(path: *const c_char) -> i32);
+win32_wide_shim!(DeleteFileW(path: *const u16) -> i32);
+win32_wide_shim!(RemoveDirectoryW(path: *const u16) -> i32);
+win32_wide_shim!(SetFileAttributesW(path: *const u16, attrs: u32) -> i32);
+win32_ansi_shim!(GetFileAttributesA -> "GetFileAttributesW"(path: *const c_char) -> u32);
+win32_wide_shim!(CreateDirectoryW(path: *const u16, security: *const c_void) -> i32);
+win32_wide_shim!(
+    GetFileAttributesExW(path: *const u16, info_level: i32, out_info: *mut c_void) -> i32
+);
+win32_wide_shim!(GetFileAttributesW(path: *const u16) -> u32);
+win32_wide_shim!(
+    GetDiskFreeSpaceExW(
+        path: *const u16,
+        caller_avail: *mut u64,
+        total_bytes: *mut u64,
+        total_free: *mut u64,
+    ) -> i32
+);
 
-/// Used by Bink.
-pub extern "system" fn CreateFile2(
-    path: *const u16,
-    access: u32,
-    share: u32,
-    disposition: u32,
-    params: *const c_void,
-) -> Handle {
-    let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
-        p.ptr(),
-        access,
-        share,
-        disposition,
-        params,
-    )
-}
-
-pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
-        }
-        None => {
-            host!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32)(path)
-        }
-    }
-}
-
-pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
-}
-
-pub extern "system" fn RemoveDirectoryW(path: *const u16) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
-}
-
-pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32)(
-        p.ptr(),
-        attributes,
-    )
-}
-
-pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
-                p.as_ptr(),
-            )
-        }
-        None => {
-            host!("kernel32.dll", "GetFileAttributesA": extern "system" fn(*const c_char) -> u32)(
-                path,
-            )
-        }
-    }
-}
-
-pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
-        p.ptr(),
-        security,
-    )
-}
-
-pub extern "system" fn GetFileAttributesExW(
-    path: *const u16,
-    level: i32,
-    info: *mut c_void,
-) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
-        p.ptr(),
-        level,
-        info,
-    )
-}
-
-pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
-    let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
-}
-
-pub extern "system" fn GetDiskFreeSpaceExW(
-    path: *const u16,
-    available: *mut u64,
-    total: *mut u64,
-    free: *mut u64,
-) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
-        p.ptr(),
-        available,
-        total,
-        free,
-    )
-}
-
-/// Wants a volume root: a virtual drive answers for the host volume its
-/// folder is on.
+/// Resolves a virtual drive path to the underlying host volume root (`X:\`) for `GetDiskFreeSpaceW`.
 pub extern "system" fn GetDiskFreeSpaceW(
-    root: *const u16,
+    root_path: *const u16,
     sectors_per_cluster: *mut u32,
     bytes_per_sector: *mut u32,
     free_clusters: *mut u32,
-    clusters: *mut u32,
+    total_clusters: *mut u32,
 ) -> i32 {
-    let mut p = wide(root);
-    if let Some(rewritten) = p.1.as_mut()
-        && let Some(vol) = extract_volume_root(rewritten)
+    let mut resolved = resolve_wide_path(root_path);
+    if let Some(buf) = resolved.rewritten.as_mut()
+        && let Some(volume_root) = extract_volume_root(buf)
     {
-        rewritten.clear();
-        rewritten.extend_from_slice(&vol);
+        buf.clear();
+        buf.extend_from_slice(&volume_root);
     }
-    host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
-        p.ptr(),
+    let host_fn = host!(
+        "kernel32.dll",
+        "GetDiskFreeSpaceW": extern "system" fn(
+            *const u16,
+            *mut u32,
+            *mut u32,
+            *mut u32,
+            *mut u32,
+        ) -> i32
+    );
+    host_fn(
+        resolved.as_ptr(),
         sectors_per_cluster,
         bytes_per_sector,
         free_clusters,
-        clusters,
+        total_clusters,
     )
 }
 
-pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
-    let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
-        p.ptr(),
-        data,
-    )
+win32_wide_shim!(FindFirstFileW(pattern: *const u16, find_data: *mut c_void) -> WinHandle);
+win32_wide_shim!(
+    FindFirstFileExW(
+        pattern: *const u16,
+        info_level: i32,
+        find_data: *mut c_void,
+        search_op: i32,
+        search_filter: *mut c_void,
+        additional_flags: u32,
+    ) -> WinHandle
+);
+
+pub extern "system" fn MoveFileExW(
+    existing_path: *const u16,
+    new_path: *const u16,
+    move_flags: u32,
+) -> i32 {
+    let src = resolve_wide_path(existing_path);
+    let dst = resolve_wide_path(new_path);
+    let host_fn = host!(
+        "kernel32.dll",
+        "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32
+    );
+    host_fn(src.as_ptr(), dst.as_ptr(), move_flags)
 }
 
-pub extern "system" fn FindFirstFileExW(
-    path: *const u16,
-    level: i32,
-    data: *mut c_void,
-    search: i32,
-    filter: *mut c_void,
-    flags: u32,
-) -> Handle {
-    let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
-        p.ptr(),
-        level,
-        data,
-        search,
-        filter,
-        flags,
-    )
-}
+win32_ansi_shim!(SetCurrentDirectoryA -> "SetCurrentDirectoryW"(path: *const c_char) -> i32);
 
-pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
-    let (from, to) = (wide(from), wide(to));
-    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
-        from.ptr(),
-        to.ptr(),
-        flags,
-    )
-}
+// === UCRT Stream & Filesystem Exports ===
 
-pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32)(
-                p.as_ptr(),
-            )
+/// Generates a UCRT wide-path shim translating the first `*const u16` argument.
+macro_rules! crt_wide_shim {
+    ($fn_name:ident ($path:ident : *const u16 $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty) => {
+        pub extern "C" fn $fn_name($path: *const u16 $(, $arg: $ty)*) -> $ret {
+            let translated = resolve_wide_path($path);
+            let target = host!(
+                "ucrtbase.dll",
+                stringify!($fn_name),
+                extern "C" fn(*const u16 $(, $ty)*) -> $ret
+            );
+            target(translated.as_ptr() $(, $arg)*)
         }
-        None => {
-            host!("kernel32.dll", "SetCurrentDirectoryA": extern "system" fn(*const c_char) -> i32)(
-                path,
-            )
+    };
+}
+
+/// Generates a UCRT narrow-path shim promoting mounted virtual drives to the wide host symbol.
+macro_rules! crt_ansi_shim {
+    ($ansi_fn:ident -> $wide_fn:literal ($path:ident : *const c_char $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty) => {
+        pub extern "C" fn $ansi_fn($path: *const c_char $(, $arg: $ty)*) -> $ret {
+            if let Some(wide_path) = resolve_narrow_path($path) {
+                let target_w = host!(
+                    "ucrtbase.dll",
+                    $wide_fn,
+                    extern "C" fn(*const u16 $(, $ty)*) -> $ret
+                );
+                return target_w(wide_path.as_ptr() $(, $arg)*);
+            }
+            let target_a = host!(
+                "ucrtbase.dll",
+                stringify!($ansi_fn),
+                extern "C" fn(*const c_char $(, $ty)*) -> $ret
+            );
+            target_a($path $(, $arg)*)
         }
-    }
+    };
 }
 
-// The C runtime (ucrtbase, which the title's CRT imports bind to).
+crt_wide_shim!(_wfopen(path: *const u16, mode: *const u16) -> CrtStream);
+crt_wide_shim!(_wfsopen(path: *const u16, mode: *const u16, share_flag: i32) -> CrtStream);
 
-pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
+pub extern "C" fn _wfopen_s(out_stream: *mut CrtStream, path: *const u16, mode: *const u16) -> i32 {
+    let translated = resolve_wide_path(path);
+    let host_fn = host!(
+        "ucrtbase.dll",
+        "_wfopen_s": extern "C" fn(*mut CrtStream, *const u16, *const u16) -> i32
+    );
+    host_fn(out_stream, translated.as_ptr(), mode)
 }
 
-pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
-        out,
-        p.ptr(),
-        mode,
-    )
-}
+// === Guarded GPU-Memory File Reads (`ReadFile` & Staged `fread`) ===
 
-pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
-        p.ptr(),
-        mode,
-        share,
-    )
-}
-
-// Kernel reads into title memory. The GPU side leaves blocks of title GPU
-// buffers read-only to see the title's next write, and the kernel's writes
-// fail there instead of faulting into its handler; the title's
-// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
-// destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first. A block guarded again before the kernel writes it (the
-// guard over all the views of a page protects other views from other
-// threads) fails that `ReadFile`, and the title's retry opens it again;
-// `fread` has no such retry and reads beside instead (see there).
-
-/// Synchronous kernel reads targeting title GPU memory must lift page guards
+/// Synchronous kernel reads targeting title GPU memory lift write-watch page guards
 /// beforehand and pin virtual views against concurrent `xmem` remaps.
 pub extern "system" fn ReadFile(
-    file: *mut c_void,
-    buffer: *mut u8,
-    len: u32,
-    read: *mut u32,
-    overlapped: *mut c_void,
+    file_handle: WinHandle,
+    dst_buf: *mut u8,
+    byte_len: u32,
+    bytes_read_out: *mut u32,
+    overlapped_ptr: *mut c_void,
 ) -> i32 {
-    let dst_addr = buffer as usize;
-    let dst_len = len as usize;
+    let dst_addr = dst_buf as usize;
+    let dst_len = byte_len as usize;
     pegasus_gpu::kernel_write_begins(dst_addr, dst_len);
     let (ok, win32_err) = {
         let _pin_views = pegasus_gpu::title_memory_reading(dst_addr, dst_len);
         let host_read = host!(
             "kernel32.dll",
-            "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32
+            "ReadFile": extern "system" fn(WinHandle, *mut u8, u32, *mut u32, *mut c_void) -> i32
         );
-        let ok = host_read(file, buffer, len, read, overlapped);
+        let ok = host_read(
+            file_handle,
+            dst_buf,
+            byte_len,
+            bytes_read_out,
+            overlapped_ptr,
+        );
         // SAFETY: reads calling thread's Win32 last-error code.
         let win32_err = unsafe { GetLastError() };
         (ok, win32_err)
@@ -774,7 +794,7 @@ pub extern "system" fn ReadFile(
         if seen.is_power_of_two() {
             tracing::warn!(
                 overlapped_reads = seen,
-                len,
+                len = byte_len,
                 dst = format_args!("{dst_addr:#x}"),
                 "files: overlapped ReadFile returned ERROR_IO_PENDING; GPU dirty notification ran before completion"
             );
@@ -789,11 +809,11 @@ pub extern "system" fn ReadFile(
 const FREAD_STAGING_LIMIT: usize = 1 << 20;
 
 fn copy_staged_fread(
-    host_fread: extern "C" fn(*mut u8, usize, usize, File) -> usize,
+    host_fread: extern "C" fn(*mut u8, usize, usize, CrtStream) -> usize,
     dst: *mut u8,
     elem_size: usize,
     total_bytes: usize,
-    stream: File,
+    stream: CrtStream,
     staging: &mut Vec<u8>,
 ) -> usize {
     let chunk_cap = total_bytes.min(FREAD_STAGING_LIMIT);
@@ -830,9 +850,9 @@ fn copy_staged_fread(
 /// Routes UCRT `fread` through a reusable per-thread staging buffer so writes
 /// into guarded GPU-watched memory happen from user mode rather than failing
 /// inside kernel `ReadFile`.
-pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: CrtStream) -> usize {
     let host_fread =
-        host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+        host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, CrtStream) -> usize);
     let total_bytes = size.saturating_mul(count);
     if buffer.is_null() || total_bytes == 0 {
         return host_fread(buffer, size, count, stream);
@@ -860,196 +880,143 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
     }
 }
 
-pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
-    match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
-            p.as_ptr(),
-            widen(mode).as_ptr(),
-        ),
-        None => {
-            host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
-                path, mode,
-            )
-        }
+pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> CrtStream {
+    if let Some(wide_path) = resolve_narrow_path(path) {
+        let wide_mode = widen_ascii_cstr(mode);
+        let host_w = host!(
+            "ucrtbase.dll",
+            "_wfopen": extern "C" fn(*const u16, *const u16) -> CrtStream
+        );
+        return host_w(wide_path.as_ptr(), wide_mode.as_ptr());
     }
+    let host_a = host!(
+        "ucrtbase.dll",
+        "fopen": extern "C" fn(*const c_char, *const c_char) -> CrtStream
+    );
+    host_a(path, mode)
 }
 
-pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
-                out,
-                p.as_ptr(),
-                widen(mode).as_ptr(),
-            )
-        }
-        None => {
-            host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
-                out, path, mode,
-            )
-        }
+pub extern "C" fn fopen_s(
+    out_stream: *mut CrtStream,
+    path: *const c_char,
+    mode: *const c_char,
+) -> i32 {
+    if let Some(wide_path) = resolve_narrow_path(path) {
+        let wide_mode = widen_ascii_cstr(mode);
+        let host_w = host!(
+            "ucrtbase.dll",
+            "_wfopen_s": extern "C" fn(*mut CrtStream, *const u16, *const u16) -> i32
+        );
+        return host_w(out_stream, wide_path.as_ptr(), wide_mode.as_ptr());
     }
+    let host_a = host!(
+        "ucrtbase.dll",
+        "fopen_s": extern "C" fn(*mut CrtStream, *const c_char, *const c_char) -> i32
+    );
+    host_a(out_stream, path, mode)
 }
 
-/// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
-/// travels in the same register either way, so it is passed on as is.
-pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
-    match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-            p.as_ptr(),
-            flags,
-            mode,
-        ),
-        None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
-            path, flags, mode,
-        ),
+// `_open(path, oflag[, pmode])` passes the optional 3rd integer in r8 on Win64.
+crt_ansi_shim!(_open -> "_wopen"(path: *const c_char, oflag: i32, pmode: i32) -> i32);
+crt_wide_shim!(_wopen(path: *const u16, oflag: i32, pmode: i32) -> i32);
+crt_wide_shim!(_wstat64(path: *const u16, stat_buf: *mut c_void) -> i32);
+crt_ansi_shim!(_stat64i32 -> "_wstat64i32"(path: *const c_char, stat_buf: *mut c_void) -> i32);
+crt_ansi_shim!(remove -> "_wremove"(path: *const c_char) -> i32);
+crt_wide_shim!(_wchmod(path: *const u16, mode: i32) -> i32);
+crt_wide_shim!(_wutime64(path: *const u16, times_buf: *mut c_void) -> i32);
+
+// === MSVC C++ Standard Library (`msvcp140.dll` `std::_Fiopen`) ===
+
+const MSVCP_FIOPEN_CHAR: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
+const MSVCP_FIOPEN_WCHAR: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
+
+extern "C" fn fiopen_wchar(path: *const u16, open_mode: i32, prot_flags: i32) -> CrtStream {
+    let translated = resolve_wide_path(path);
+    let host_fn = host!(
+        "msvcp140.dll",
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> CrtStream
+    );
+    host_fn(translated.as_ptr(), open_mode, prot_flags)
+}
+
+extern "C" fn fiopen_char(path: *const c_char, open_mode: i32, prot_flags: i32) -> CrtStream {
+    if let Some(wide_path) = resolve_narrow_path(path) {
+        let host_w = host!(
+            "msvcp140.dll",
+            "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> CrtStream
+        );
+        return host_w(wide_path.as_ptr(), open_mode, prot_flags);
     }
-}
-
-/// See [`_open`]; used by libHttpClient.
-pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-        p.ptr(),
-        flags,
-        mode,
-    )
-}
-
-pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
-}
-
-pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
-                p.as_ptr(),
-                stat,
-            )
-        }
-        None => {
-            host!("ucrtbase.dll", "_stat64i32": extern "C" fn(*const c_char, *mut c_void) -> i32)(
-                path, stat,
-            )
-        }
-    }
-}
-
-pub extern "C" fn remove(path: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
-        None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
-    }
-}
-
-pub extern "C" fn _wchmod(path: *const u16, mode: i32) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32)(p.ptr(), mode)
-}
-
-pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wutime64": extern "C" fn(*const u16, *mut c_void) -> i32)(
-        p.ptr(),
-        times,
-    )
-}
-
-// The C++ library: `std::basic_filebuf::open` goes through `_Fiopen`.
-
-const FIOPEN: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
-const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
-
-/// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
-extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
-    let p = wide(path);
-    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
-        p.ptr(),
-        mode,
-        protection,
-    )
-}
-
-/// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
-extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
-    match narrow(path) {
-        Some(p) => {
-            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
-                p.as_ptr(),
-                mode,
-                protection,
-            )
-        }
-        None => {
-            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> File)(
-                path, mode, protection,
-            )
-        }
-    }
+    let host_a = host!(
+        "msvcp140.dll",
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> CrtStream
+    );
+    host_a(path, open_mode, prot_flags)
 }
 
 pub(crate) fn module() -> HleModule {
+    const FILES_DLLS: &[&str] = &[
+        "api-ms-win-core-file-*",
+        "api-ms-win-core-processenvironment-*",
+        "api-ms-win-crt-filesystem-*",
+        "api-ms-win-crt-stdio-*",
+        "api-ms-win-crt-time-*",
+        "kernel32.dll",
+        "kernelbase.dll",
+        "msvcp140.dll",
+        "ucrtbase.dll",
+    ];
+    let exports = vec![
+        hle_export!(CreateDirectoryW),
+        hle_export!(CreateFile2),
+        hle_export!(CreateFileA),
+        hle_export!(CreateFileW),
+        hle_export!(DeleteFileA),
+        hle_export!(DeleteFileW),
+        hle_export!(FindFirstFileExW),
+        hle_export!(FindFirstFileW),
+        hle_export!(GetDiskFreeSpaceExW),
+        hle_export!(GetDiskFreeSpaceW),
+        hle_export!(GetFileAttributesA),
+        hle_export!(GetFileAttributesExW),
+        hle_export!(GetFileAttributesW),
+        hle_export!(MoveFileExW),
+        hle_export!(ReadFile),
+        hle_export!(RemoveDirectoryW),
+        hle_export!(SetCurrentDirectoryA),
+        hle_export!(SetFileAttributesW),
+        hle_export!(_open),
+        hle_export!(_stat64i32),
+        hle_export!(_wchmod),
+        hle_export!(_wfopen),
+        hle_export!(_wfopen_s),
+        hle_export!(_wfsopen),
+        hle_export!(_wopen),
+        hle_export!(_wstat64),
+        hle_export!(_wutime64),
+        hle_export!(fopen),
+        hle_export!(fopen_s),
+        hle_export!(fread),
+        hle_export!(remove),
+        HleExport {
+            name: MSVCP_FIOPEN_CHAR,
+            address: fiopen_char as *const () as usize,
+        },
+        HleExport {
+            name: MSVCP_FIOPEN_WCHAR,
+            address: fiopen_wchar as *const () as usize,
+        },
+    ];
     HleModule {
         name: "files",
-        dlls: &[
-            "kernel32.dll",
-            "kernelbase.dll",
-            "api-ms-win-core-file-*",
-            "api-ms-win-core-processenvironment-*",
-            "ucrtbase.dll",
-            "api-ms-win-crt-stdio-*",
-            "api-ms-win-crt-filesystem-*",
-            "api-ms-win-crt-time-*",
-            "msvcp140.dll",
-        ],
-        exports: vec![
-            hle_export!(ReadFile),
-            hle_export!(fread),
-            hle_export!(CreateFileW),
-            hle_export!(CreateFileA),
-            hle_export!(CreateFile2),
-            hle_export!(DeleteFileA),
-            hle_export!(DeleteFileW),
-            hle_export!(RemoveDirectoryW),
-            hle_export!(SetFileAttributesW),
-            hle_export!(GetFileAttributesA),
-            hle_export!(CreateDirectoryW),
-            hle_export!(GetFileAttributesW),
-            hle_export!(GetFileAttributesExW),
-            hle_export!(GetDiskFreeSpaceExW),
-            hle_export!(GetDiskFreeSpaceW),
-            hle_export!(FindFirstFileW),
-            hle_export!(FindFirstFileExW),
-            hle_export!(MoveFileExW),
-            hle_export!(SetCurrentDirectoryA),
-            hle_export!(_wfopen),
-            hle_export!(_wfopen_s),
-            hle_export!(_wfsopen),
-            hle_export!(fopen),
-            hle_export!(fopen_s),
-            hle_export!(_open),
-            hle_export!(_wopen),
-            hle_export!(_wstat64),
-            hle_export!(_stat64i32),
-            hle_export!(remove),
-            hle_export!(_wchmod),
-            hle_export!(_wutime64),
-            HleExport {
-                name: FIOPEN,
-                address: fiopen as *const () as usize,
-            },
-            HleExport {
-                name: FIOPEN_WIDE,
-                address: fiopen_wide as *const () as usize,
-            },
-        ],
+        dlls: FILES_DLLS,
+        exports,
     }
 }
 
+// Virtual drive mounting, verbatim path normalization, and Pass 14A TTDB shadow guard tests.
 #[cfg(test)]
-mod tests {
+mod vfs_tests {
     use super::*;
 
     fn encode_wide(text: &str) -> Vec<u16> {

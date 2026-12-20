@@ -49,236 +49,229 @@ const MAX_SCALARS: u32 = 1024;
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
-    let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
-        let c = Container::parse(dxil)?;
-        match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
-            None => Ok(Vec::new()),
-        }
-    };
-    let outputs = sig(vs, FourCC::OSG1)?;
-    let wanted = match ps {
-        Some(ps) => sig(ps, FourCC::ISG1)?,
+    let outputs = super::part_signature(&Container::parse(vs)?, FourCC::OSG1)?;
+    let inputs = match ps {
+        Some(bytes) => super::part_signature(&Container::parse(bytes)?, FourCC::ISG1)?,
         None => Vec::new(),
     };
-    build(outputs, &wanted)
+    build(outputs, &inputs)
 }
 
-/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
-/// shader's inputs.
+fn unsupported(what: &'static str) -> ShaderError {
+    ShaderError::Unsupported { offset: 0, what }
+}
+
+/// Only synthesize a primitive ID when the vertex stage doesn't supply one.
+/// Sharing a register requires disjoint columns and flat interpolation.
+fn primitive_id(
+    outputs: &[SigElement],
+    inputs: &[SigElement],
+) -> Result<Option<SigElement>, ShaderError> {
+    if outputs.iter().any(|e| e.kind == 10) {
+        return Ok(None);
+    }
+    let Some(id) = inputs.iter().find(|e| e.kind == 10 && e.row.is_some()) else {
+        return Ok(None);
+    };
+    for e in outputs.iter().filter(|e| e.row == id.row) {
+        let separate = e.col >= id.col + id.cols || id.col >= e.col + e.cols;
+        if e.interp != 1 || !separate {
+            return Err(unsupported(
+                "a rectangle list whose primitive id shares a register with a vertex output",
+            ));
+        }
+    }
+    let mut extra = id.clone();
+    extra.interp = 1;
+    extra.usage = (1 << extra.cols) - 1;
+    Ok(Some(extra))
+}
+
+/// Keep the incoming triangle and its completed strip in the same flat buffer.
+/// The fourth lane initially repeats the last vertex for the triangle fallback.
+struct Column {
+    id: u32,
+    col: u8,
+    float: bool,
+    values: [V; 4],
+}
+
 fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
-    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
     }
-    let Some(position) = outputs
+    let position = outputs
         .iter()
-        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
-    else {
-        return Err(unsupported(
-            "a rectangle list without a four-component position",
-        ));
-    };
+        .position(|e| (e.kind, e.comp, e.cols) == (3, 9, 4))
+        .ok_or_else(|| unsupported("a rectangle list without a four-component position"))?;
     for e in &mut outputs {
-        // Interpolation as `emit_program` declares a vertex shader's
-        // outputs; a geometry shader's inputs carry the same modes.
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
+        e.interp = super::varying_mode(e);
         e.usage = (1 << e.cols) - 1;
     }
-    let mut s = Shader::new(false);
-    s.geometry = Some(Geometry {
-        max_vertices: VERTICES,
-    });
-    s.inputs = outputs.clone();
-    // The primitive id the pixel shader declares, as one more output.
-    let wanted = ps_inputs
+    let extra = primitive_id(&outputs, ps_inputs)?;
+    let scalars: u32 = outputs
         .iter()
-        .find(|e| e.kind == 10 && e.row.is_some())
-        .filter(|_| !outputs.iter().any(|o| o.kind == 10));
-    let primitive = match wanted {
-        Some(e) => {
-            // Alone in its columns, and in a row of constant elements.
-            let clash = outputs.iter().any(|o| {
-                let overlap = o.col < e.col + e.cols && e.col < o.col + o.cols;
-                o.row == e.row && (o.interp != 1 || overlap)
-            });
-            if clash {
-                return Err(unsupported(
-                    "a rectangle list whose primitive id shares a register with a vertex output",
-                ));
-            }
-            outputs.push(SigElement {
-                interp: 1,
-                usage: (1 << e.cols) - 1,
-                ..e.clone()
-            });
-            Some(outputs.len() - 1)
-        }
-        None => None,
-    };
-    let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+        .chain(&extra)
+        .map(|e| u32::from(e.cols))
+        .sum();
     if scalars * VERTICES > MAX_SCALARS {
         return Err(unsupported(
             "a rectangle list with more output components than a geometry shader emits",
         ));
     }
+
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry {
+        max_vertices: VERTICES,
+    });
+    s.inputs = outputs.clone();
     s.outputs = outputs;
-    let b = s.entry;
-
-    // Every input of the three vertices: [element][column][vertex].
-    let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
+    let mut columns = Vec::with_capacity(scalars as usize);
+    let mut pos = 0;
+    // Load the entire triangle in signature order before emitting any math.
     for id in 0..s.inputs.len() {
-        let mut columns = Vec::new();
-        for col in 0..s.inputs[id].cols {
-            columns.push([0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
+        if id == position {
+            pos = columns.len();
         }
-        corners.push(columns);
-    }
-
-    // One positive w, and no two vertices in one place.
-    let (x, y, w) = (
-        corners[position][0],
-        corners[position][1],
-        corners[position][3],
-    );
-    let zero = s.m.f32(0);
-    let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
-    for &other in &w[1..] {
-        let one_w = same(&mut s, other, w[0]);
-        plain = both(&mut s, plain, one_w);
-    }
-    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
-        let together = both(&mut s, same_x, same_y);
-        let apart = not(&mut s, together);
-        plain = both(&mut s, plain, apart);
-    }
-    // corner[i]: vertex i is the corner between the other two (the first
-    // that shares x with one of them and y with the other).
-    let mut corner: Vec<V> = Vec::new();
-    for i in 0..3 {
-        let (a, c) = ((i + 1) % 3, (i + 2) % 3);
-        let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
-        let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
-        let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
-        let shares = either(&mut s, one, other);
-        let mut here = both(&mut s, shares, plain);
-        for &found in &corner {
-            let earlier = not(&mut s, found);
-            here = both(&mut s, here, earlier);
-        }
-        corner.push(here);
-    }
-
-    // What the four strip vertices carry: [element][column][vertex].
-    let mut emitted: Vec<Vec<[V; 4]>> = Vec::new();
-    for (id, columns) in corners.iter().enumerate() {
         let float = s.inputs[id].comp == 9;
-        let mut out = Vec::new();
-        for &[p0, p1, p2] in columns {
-            if !float {
-                // Flat integer outputs always come from vertex 0 for both triangles.
-                out.push([p0, p0, p0, p0]);
-                continue;
-            }
-            // The fourth vertex: `a + b - corner`. Three vertices without a
-            // detected corner emit `[p0, p1, p2, p2]` so triangle 0 stays the
-            // input triangle and triangle 1 is degenerate.
-            let mut fourth = p2;
-            for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
-                .into_iter()
-                .enumerate()
-            {
-                let sum = s.m.bin(b, Bin::Add, a, c);
-                let opposite = s.m.bin(b, Bin::Sub, sum, at);
-                fourth = s.m.select(b, corner[k], opposite, fourth);
-            }
-            // Rotate the strip start to the corner vertex so both strip triangles
-            // preserve the exact winding of `(v0, v1, v2)`:
-            // - corner[0] or none: `[v0, v1, v2, v3/v2]`
-            // - corner[1]:         `[v1, v2, v0, v3]`
-            // - corner[2]:         `[v2, v0, v1, v3]`
-            let q0 = s.m.select(b, corner[2], p2, p0);
-            let q0 = s.m.select(b, corner[1], p1, q0);
-            let q1 = s.m.select(b, corner[2], p0, p1);
-            let q1 = s.m.select(b, corner[1], p2, q1);
-            let q2 = s.m.select(b, corner[2], p1, p2);
-            let q2 = s.m.select(b, corner[1], p0, q2);
-            out.push([q0, q1, q2, fourth]);
+        let (op, ty) = if float {
+            ("loadInput.f32", s.t.f32)
+        } else {
+            ("loadInput.i32", s.t.i32)
+        };
+        for col in 0..s.inputs[id].cols {
+            let id = id as u32;
+            let [a, b, c] = [0, 1, 2].map(|vertex| {
+                let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
+                s.op(s.entry, op, Attr::ReadNone, ty, 4, &args)
+            });
+            columns.push(Column {
+                id,
+                col,
+                float,
+                values: [a, b, c, c],
+            });
         }
-        emitted.push(out);
     }
 
-    // The rectangle's number: the triangle's, three vertices a rectangle.
-    let mut number = None;
-    if let Some(id) = primitive {
-        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
-        number = Some((id, n));
+    let corner = detect_corner(&mut s, &columns[pos..pos + 4]);
+    for column in &mut columns {
+        column.values = if column.float {
+            complete(&mut s, corner, column.values)
+        } else {
+            // Both triangles inherit the original provoking vertex.
+            [column.values[0]; 4]
+        };
+    }
+
+    if let Some(id) = extra {
+        let number = s.op(
+            s.entry,
+            "primitiveID.i32",
+            Attr::ReadNone,
+            s.t.i32,
+            108,
+            &[],
+        );
+        columns.push(Column {
+            id: s.outputs.len() as u32,
+            col: 0,
+            float: false,
+            values: [number; 4],
+        });
+        s.outputs.push(id);
     }
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
-        for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
+        for column in &columns {
+            let op = if column.float {
                 "storeOutput.f32"
             } else {
                 "storeOutput.i32"
             };
-            for (col, values) in columns.iter().enumerate() {
-                let args = [
-                    s.m.i32(id as u32),
-                    s.m.i32(0),
-                    s.m.i8(col as u8),
-                    values[vertex],
-                ];
-                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
-            }
+            let args = [
+                s.m.i32(column.id),
+                s.m.i32(0),
+                s.m.i8(column.col),
+                column.values[vertex],
+            ];
+            s.op(s.entry, op, Attr::NoUnwind, s.t.void, 5, &args);
         }
-        if let Some((id, n)) = number {
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
-            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
-        }
-        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+        s.op(
+            s.entry,
+            "emitStream",
+            Attr::NoUnwind,
+            s.t.void,
+            97,
+            &[stream],
+        );
     }
-    s.m.terminate(b, Term::Ret);
+    s.m.terminate(s.entry, Term::Ret);
     Ok(s.finish())
 }
 
-/// Column `col` of input `id` at vertex `vertex` of the triangle.
-fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
-    let (name, ty) = if s.inputs[id].comp == 9 {
-        ("loadInput.f32", s.t.f32)
-    } else {
-        ("loadInput.i32", s.t.i32)
-    };
-    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
-    let entry = s.entry;
-    s.op(entry, name, Attr::ReadNone, ty, 4, &args)
+/// A valid rectangle has equal positive W and three distinct XY pairs.
+/// Prefer the earliest vertex that shares an axis with each neighbour.
+fn detect_corner(s: &mut Shader, position: &[Column]) -> [V; 3] {
+    let [x, y, w] = [0, 1, 3].map(|i| position[i].values);
+    let b = s.entry;
+    let zero = s.m.f32(0);
+    let mut valid = s.m.cmp(b, pred::OGT, w[0], zero);
+    for other in [w[1], w[2]] {
+        let equal = s.m.cmp(b, pred::OEQ, other, w[0]);
+        valid = s.m.bin(b, Bin::And, valid, equal);
+    }
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        let dx = s.m.cmp(b, pred::OEQ, x[i], x[j]);
+        let dy = s.m.cmp(b, pred::OEQ, y[i], y[j]);
+        let coincident = s.m.bin(b, Bin::And, dx, dy);
+        let distinct = not(s, coincident);
+        valid = s.m.bin(b, Bin::And, valid, distinct);
+    }
+
+    let mut chosen = [valid; 3];
+    for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+        let xj = s.m.cmp(b, pred::OEQ, x[i], x[j]);
+        let yk = s.m.cmp(b, pred::OEQ, y[i], y[k]);
+        let xk = s.m.cmp(b, pred::OEQ, x[i], x[k]);
+        let yj = s.m.cmp(b, pred::OEQ, y[i], y[j]);
+        let vertical = s.m.bin(b, Bin::And, xj, yk);
+        let horizontal = s.m.bin(b, Bin::And, xk, yj);
+        let aligned = s.m.bin(b, Bin::Or, vertical, horizontal);
+        let mut take = s.m.bin(b, Bin::And, aligned, valid);
+        for &prior in &chosen[..i] {
+            let available = not(s, prior);
+            take = s.m.bin(b, Bin::And, take, available);
+        }
+        chosen[i] = take;
+    }
+    chosen
 }
 
-/// Two floats are equal.
-fn same(s: &mut Shader, a: V, b: V) -> V {
-    let entry = s.entry;
-    s.m.cmp(entry, pred::OEQ, a, b)
+fn not(s: &mut Shader, value: V) -> V {
+    let one = s.m.bool(true);
+    s.m.bin(s.entry, Bin::Xor, value, one)
 }
 
-fn both(s: &mut Shader, a: V, b: V) -> V {
-    let entry = s.entry;
-    s.m.bin(entry, Bin::And, a, b)
-}
-
-fn either(s: &mut Shader, a: V, b: V) -> V {
-    let entry = s.entry;
-    s.m.bin(entry, Bin::Or, a, b)
-}
-
-fn not(s: &mut Shader, a: V) -> V {
-    let (entry, on) = (s.entry, s.m.bool(true));
-    s.m.bin(entry, Bin::Xor, a, on)
+fn complete(s: &mut Shader, corner: [V; 3], [p0, p1, p2, fallback]: [V; 4]) -> [V; 4] {
+    let b = s.entry;
+    // Extrapolate the opposite vertex. Without a corner the second
+    // triangle degenerates and the first retains the input winding.
+    let mut fourth = fallback;
+    for (selected, (a, c, at)) in corner
+        .into_iter()
+        .zip([(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)])
+    {
+        let sum = s.m.bin(b, Bin::Add, a, c);
+        let opposite = s.m.bin(b, Bin::Sub, sum, at);
+        fourth = s.m.select(b, selected, opposite, fourth);
+    }
+    // Rotate the strip start to the detected corner without reversing it.
+    let [q0, q1, q2] = [(p0, p1, p2), (p1, p2, p0), (p2, p0, p1)].map(|(here, next, prev)| {
+        let start = s.m.select(b, corner[2], prev, here);
+        s.m.select(b, corner[1], next, start)
+    });
+    [q0, q1, q2, fourth]
 }
 
 #[cfg(test)]
@@ -316,6 +309,26 @@ mod tests {
         s.outputs = outputs;
         s.m.terminate(s.entry, Term::Ret);
         s.finish()
+    }
+
+    #[test]
+    fn primitive_id_needs_free_columns_in_a_flat_row() {
+        let pos = sig_elem("SV_Position", 0, 3, 9, 4, 0, 0, 4);
+        let flat = sig_elem("COLOR", 0, 0, 5, 1, 1, 0, 2);
+        let id = sig_elem("SV_PrimitiveID", 0, 10, 5, 1, 1, 2, 1);
+        let requested = std::slice::from_ref(&id);
+        let mut outputs = vec![pos, flat];
+        assert_eq!(primitive_id(&outputs, requested), Ok(Some(id.clone())));
+        let clash = unsupported(
+            "a rectangle list whose primitive id shares a register with a vertex output",
+        );
+        outputs[1].interp = 2;
+        assert_eq!(primitive_id(&outputs, requested), Err(clash));
+        outputs[1].interp = 1;
+        outputs[1].cols = 3;
+        assert!(primitive_id(&outputs, requested).is_err());
+        outputs.push(id.clone());
+        assert_eq!(primitive_id(&outputs, requested), Ok(None));
     }
 
     #[test]

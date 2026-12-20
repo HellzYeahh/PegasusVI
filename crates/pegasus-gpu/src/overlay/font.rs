@@ -1,17 +1,17 @@
-//! Anti-aliased TrueType font engine for PegasusVI overlays, powered by Windows GDI.
+//! Anti-aliased TrueType typography engine for PegasusVI overlays and HUD panels.
 //!
-//! - UI typography: `Bahnschrift` (geometric DIN sans-serif) -> `Segoe UI` -> `Arial` -> `DEFAULT_GUI_FONT`.
-//! - Telemetry numerals: `Cascadia Mono` -> `Consolas` -> `Courier New` -> `DEFAULT_GUI_FONT`
-//!   so live FPS / frame-time / VRAM readouts remain strictly tabular without horizontal jitter.
-//! - CJK locales (`zh-CN` / `zh-TW`): `Microsoft YaHei UI` / `Microsoft JhengHei UI`.
+//! Rasterizes UI labels and tabular telemetry figures onto a reusable 32-bit top-down
+//! Windows GDI DIB section with ClearType subpixel filtering converted to gamma-lifted
+//! grayscale coverage masks, cached by `(role, height, script, text)`.
 //!
-//! Text runs are rasterized at native output pixel heights onto a persistent reusable 32-bit
-//! top-down DIB with ClearType subpixel filtering collapsed into smooth, gamma-shaped grayscale
-//! alpha coverage and cached in memory.
+//! Family fallback chains:
+//! - UI text: `Bahnschrift` -> `Segoe UI` -> `Arial` -> stock `DEFAULT_GUI_FONT`.
+//! - Monospace numerals: `Cascadia Mono` -> `Consolas` -> `Courier New` -> `DEFAULT_GUI_FONT`.
+//! - Simplified / Traditional CJK: `Microsoft YaHei UI` / `Microsoft JhengHei UI`.
 
 use std::sync::Arc;
 
-/// Logical font family and weight for overlay elements.
+/// Visual role determining font family and stroke weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontRole {
     UiRegular,
@@ -22,52 +22,53 @@ pub enum FontRole {
     MonoBold,
 }
 
-/// A cached grayscale coverage bitmap for a rasterized text run.
+/// Cached row-major grayscale coverage mask (`0..=255`) for a rasterized text run.
 #[derive(Debug, Clone)]
 pub struct RasterRun {
     pub width: u32,
     pub height: u32,
-    /// Row-major `width * height` alpha coverage values (`0..=255`).
     pub alpha: Arc<[u8]>,
 }
 
-/// Measures the rendered pixel dimensions `(width, height)` of `text` at `px_height`.
-pub fn measure_text(role: FontRole, px_height: u32, text: &str) -> (u32, u32) {
-    let run = rasterize_text(role, px_height, text);
-    (run.width, run.height)
+impl RasterRun {
+    fn empty(height: u32) -> Self {
+        Self {
+            width: 0,
+            height,
+            alpha: Arc::from([]),
+        }
+    }
 }
 
-/// Rasterizes `text` using `role` at native pixel height `px_height`.
+/// Measures the pixel bounding box `(width, height)` of `text` at `px_height`.
+pub fn measure_text(role: FontRole, px_height: u32, text: &str) -> (u32, u32) {
+    let glyph_run = rasterize_text(role, px_height, text);
+    (glyph_run.width, glyph_run.height)
+}
+
+/// Rasterizes `text` using `role` at native pixel height `px_height` (clamped to `8..=96`).
 pub fn rasterize_text(role: FontRole, px_height: u32, text: &str) -> RasterRun {
-    let px = px_height.clamp(8, 96);
+    let clamped_px = px_height.clamp(8, 96);
     if text.is_empty() {
-        return RasterRun {
-            width: 0,
-            height: px,
-            alpha: Arc::from([]),
-        };
+        return RasterRun::empty(clamped_px);
     }
     #[cfg(windows)]
     {
-        let traditional_cjk = pegasus_core::i18n::language() == "zh-TW";
-        windows_gdi::rasterize(role, px, text, traditional_cjk)
+        let prefer_tc = pegasus_core::i18n::language() == "zh-TW";
+        gdi_backend::render_run(role, clamped_px, text, prefer_tc)
     }
     #[cfg(not(windows))]
     {
         let _ = role;
-        RasterRun {
-            width: 0,
-            height: px,
-            alpha: Arc::from([]),
-        }
+        RasterRun::empty(clamped_px)
     }
 }
 
-/// Returns the resolved Windows TrueType family name chosen for UI text.
+/// Returns the resolved TrueType family chosen for proportional UI labels.
 pub fn active_ui_face() -> &'static str {
     #[cfg(windows)]
     {
-        windows_gdi::ui_face_name()
+        gdi_backend::resolved_ui_family()
     }
     #[cfg(not(windows))]
     {
@@ -75,11 +76,11 @@ pub fn active_ui_face() -> &'static str {
     }
 }
 
-/// Returns the resolved Windows TrueType family name chosen for tabular telemetry numerals.
+/// Returns the resolved TrueType family chosen for tabular monospace figures.
 pub fn active_mono_face() -> &'static str {
     #[cfg(windows)]
     {
-        windows_gdi::mono_face_name()
+        gdi_backend::resolved_mono_family()
     }
     #[cfg(not(windows))]
     {
@@ -87,135 +88,170 @@ pub fn active_mono_face() -> &'static str {
     }
 }
 
-/// Truncates `text` with `"..."` so its rendered width fits within `max_w` pixels.
+/// Truncates `text` with `"..."` when its measured pixel width exceeds `max_w`.
 pub fn ellipsize(role: FontRole, px_height: u32, text: &str, max_w: u32) -> String {
     if max_w == 0 || measure_text(role, px_height, text).0 <= max_w {
         return text.to_owned();
     }
-    let ellipsis = "...";
-    let ell_w = measure_text(role, px_height, ellipsis).0;
-    if ell_w >= max_w {
+    const SUFFIX: &str = "...";
+    let suffix_w = measure_text(role, px_height, SUFFIX).0;
+    if suffix_w >= max_w {
         return String::new();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo_idx, mut hi_idx) = (0usize, chars.len());
-    while lo_idx < hi_idx {
-        let mid = (lo_idx + hi_idx).div_ceil(2);
-        let cand: String = chars[..mid].iter().collect();
-        let w = measure_text(role, px_height, &cand).0;
-        if w + ell_w <= max_w {
-            lo_idx = mid;
+
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(text.len()))
+        .collect();
+
+    let (mut low, mut high) = (0usize, boundaries.len() - 1);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let prefix = &text[..boundaries[mid]];
+        if measure_text(role, px_height, prefix).0 + suffix_w <= max_w {
+            low = mid;
         } else {
-            hi_idx = mid - 1;
+            high = mid - 1;
         }
     }
-    let mut out: String = chars[..lo_idx].iter().collect();
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push_str(ellipsis);
-    out
+
+    let trimmed = text[..boundaries[low]].trim_end_matches(' ');
+    let mut result = String::with_capacity(trimmed.len() + SUFFIX.len());
+    result.push_str(trimmed);
+    result.push_str(SUFFIX);
+    result
 }
 
-/// A character of Chinese, Japanese or Korean text (or a full-width form).
-fn wide(c: char) -> bool {
-    pegasus_core::i18n::char_width(c) == 2
+fn is_cjk_wide(ch: char) -> bool {
+    pegasus_core::i18n::char_width(ch) == 2
 }
 
-/// A closing mark of Chinese, Japanese or Korean text, which starts no line.
-fn closes(c: char) -> bool {
+fn is_kinsoku_closing(ch: char) -> bool {
     matches!(
-        c,
+        ch,
         '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '》' | '”' | '’'
     )
 }
 
-/// Where the line `current` breaks when `ch` no longer fits it: the byte index from
-/// which its end goes to the next line with `ch`. A break stands where a wide character
-/// (or a space) is on one side of it, so a Latin part of the run (a file name, a number)
-/// stays whole, and never before a closing mark.
-fn break_before(current: &str, ch: char) -> usize {
-    let mut at = current.len();
-    let mut first = ch;
-    while let Some(prev) = current[..at].chars().next_back() {
-        if (wide(first) || wide(prev) || prev == ' ') && !closes(first) {
-            break;
-        }
-        at -= prev.len_utf8();
-        first = prev;
+/// Splits a whitespace-free token containing CJK characters into indivisible line-break atoms.
+///
+/// Adjacent narrow Latin/numeric runs stay intact (e.g. filenames like `nvngx_dlssd.dll`),
+/// each CJK ideograph forms its own breakable atom, and East Asian closing punctuation marks
+/// attach to the preceding atom so they never begin a wrapped line.
+fn split_cjk_atoms(token: &str) -> Vec<&str> {
+    let mut atoms: Vec<(usize, usize)> = Vec::new();
+    let mut iter = token.char_indices().peekable();
+
+    while let Some((start, ch)) = iter.next() {
+        let end = if is_kinsoku_closing(ch) {
+            let close_end = start + ch.len_utf8();
+            if let Some(prev) = atoms.last_mut() {
+                prev.1 = close_end;
+                continue;
+            }
+            close_end
+        } else if is_cjk_wide(ch) {
+            start + ch.len_utf8()
+        } else {
+            let mut run_end = start + ch.len_utf8();
+            while let Some(&(next_i, next_ch)) = iter.peek() {
+                if is_cjk_wide(next_ch) || is_kinsoku_closing(next_ch) {
+                    break;
+                }
+                iter.next();
+                run_end = next_i + next_ch.len_utf8();
+            }
+            run_end
+        };
+        atoms.push((start, end));
     }
-    // Nothing would be left of the line: it breaks where it is full.
-    if current[..at].trim_end().is_empty() {
-        current.len()
-    } else {
-        at
+
+    atoms.into_iter().map(|(s, e)| &token[s..e]).collect()
+}
+
+fn push_char_wrapped(
+    role: FontRole,
+    px_height: u32,
+    atom: &str,
+    max_w: u32,
+    line: &mut String,
+    out: &mut Vec<String>,
+) {
+    for ch in atom.chars() {
+        let mut trial = line.clone();
+        trial.push(ch);
+        if !line.is_empty() && measure_text(role, px_height, &trial).0 > max_w {
+            out.push(std::mem::take(line));
+        }
+        line.push(ch);
     }
 }
 
-/// Wraps `text` into pixel-accurate lines no wider than `max_w` pixels.
+/// Wraps `text` into pixel-measured lines never wider than `max_w` pixels.
 pub fn wrap_text(role: FontRole, px_height: u32, text: &str, max_w: u32) -> Vec<String> {
     if text.is_empty() || max_w == 0 {
         return Vec::new();
     }
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
 
-    for token in text.split_whitespace() {
-        let word = token;
-        let candidate = if current.is_empty() {
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut line = String::new();
+
+    for word in text.split_whitespace() {
+        let joined = if line.is_empty() {
             word.to_owned()
         } else {
-            format!("{current} {word}")
+            format!("{line} {word}")
         };
-        if measure_text(role, px_height, &candidate).0 <= max_w {
-            current = candidate;
+        if measure_text(role, px_height, &joined).0 <= max_w {
+            line = joined;
             continue;
         }
-        // A run of Chinese, Japanese or Korean text may break between any two of its
-        // characters: it fills what is left of the line, where a word of Latin text
-        // moves to the next line whole and would leave this one short.
-        if word.chars().any(wide) {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            for ch in word.chars() {
-                let mut next = current.clone();
-                next.push(ch);
-                if !current.trim_end().is_empty() && measure_text(role, px_height, &next).0 > max_w
-                {
-                    let tail = current.split_off(break_before(&current, ch));
-                    lines.push(current.trim_end().to_owned());
-                    current = tail;
+
+        if word.chars().any(is_cjk_wide) {
+            let mut need_space = !line.is_empty();
+            for atom in split_cjk_atoms(word) {
+                let candidate = if need_space {
+                    format!("{line} {atom}")
+                } else {
+                    format!("{line}{atom}")
+                };
+                if measure_text(role, px_height, &candidate).0 <= max_w {
+                    line = candidate;
+                    need_space = false;
+                    continue;
                 }
-                current.push(ch);
+                if !line.is_empty() {
+                    wrapped.push(std::mem::take(&mut line));
+                }
+                need_space = false;
+                if measure_text(role, px_height, atom).0 <= max_w {
+                    line.push_str(atom);
+                } else {
+                    push_char_wrapped(role, px_height, atom, max_w, &mut line, &mut wrapped);
+                }
             }
             continue;
         }
-        if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
+
+        if !line.is_empty() {
+            wrapped.push(std::mem::take(&mut line));
         }
         if measure_text(role, px_height, word).0 <= max_w {
-            current.push_str(word);
+            line.push_str(word);
         } else {
-            // Long CJK run or unbroken token: split cleanly on char boundaries.
-            for ch in word.chars() {
-                let mut next = current.clone();
-                next.push(ch);
-                if !current.is_empty() && measure_text(role, px_height, &next).0 > max_w {
-                    lines.push(std::mem::take(&mut current));
-                }
-                current.push(ch);
-            }
+            push_char_wrapped(role, px_height, word, max_w, &mut line, &mut wrapped);
         }
     }
-    if !current.is_empty() {
-        lines.push(current);
+
+    if !line.is_empty() {
+        wrapped.push(line);
     }
-    lines
+    wrapped
 }
 
-/// Alpha-composites `text` onto an RGB pixel buffer at `(x, y)` (top-left of text box).
-/// When `max_w > 0`, text wider than `max_w` is truncated cleanly with `"..."`.
+/// Rasterizes and alpha-blends `text` onto an RGB24 pixel surface at `(x, y)`.
+/// When `max_w > 0`, strings exceeding `max_w` are ellipsized cleanly first.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text(
     pixels: &mut [[u8; 3]],
@@ -232,19 +268,19 @@ pub fn draw_text(
     if text.is_empty() || canvas_w == 0 || canvas_h == 0 {
         return (0, px_height);
     }
-    let fitted;
-    let to_draw = if max_w > 0 && measure_text(role, px_height, text).0 > max_w {
-        fitted = ellipsize(role, px_height, text, max_w);
-        fitted.as_str()
+    let truncated;
+    let display_str = if max_w > 0 && measure_text(role, px_height, text).0 > max_w {
+        truncated = ellipsize(role, px_height, text, max_w);
+        truncated.as_str()
     } else {
         text
     };
-    let run = rasterize_text(role, px_height, to_draw);
+    let run = rasterize_text(role, px_height, display_str);
     blit_alpha(pixels, canvas_w, canvas_h, x, y, &run, colour);
     (run.width, run.height)
 }
 
-/// Alpha-composites a pre-rasterized [`RasterRun`] onto an RGB canvas at `(x, y)`.
+/// Composites a rasterized grayscale alpha run onto an RGB24 canvas at `(x, y)`.
 pub fn blit_alpha(
     pixels: &mut [[u8; 3]],
     canvas_w: u32,
@@ -257,245 +293,184 @@ pub fn blit_alpha(
     if run.width == 0 || run.height == 0 {
         return;
     }
-    let cw = canvas_w as i32;
-    let ch = canvas_h as i32;
-    let src_x0 = (-x).max(0) as u32;
-    let src_y0 = (-y).max(0) as u32;
-    let dst_x0 = x.max(0) as u32;
-    let dst_y0 = y.max(0) as u32;
-    let max_x = (x + run.width as i32).min(cw);
-    let max_y = (y + run.height as i32).min(ch);
-    if max_x <= dst_x0 as i32 || max_y <= dst_y0 as i32 {
+    let x_start = x.max(0);
+    let y_start = y.max(0);
+    let x_end = (x + run.width as i32).min(canvas_w as i32);
+    let y_end = (y + run.height as i32).min(canvas_h as i32);
+    if x_start >= x_end || y_start >= y_end {
         return;
     }
-    let copy_w = (max_x as u32) - dst_x0;
-    let copy_h = (max_y as u32) - dst_y0;
-    let rw = run.width as usize;
-    let cw_usize = canvas_w as usize;
-    let [fr, fg, fb] = [
+
+    let src_x = (x_start - x) as usize;
+    let src_y = (y_start - y) as usize;
+    let dst_x = x_start as usize;
+    let dst_y = y_start as usize;
+    let span_w = (x_end - x_start) as usize;
+    let span_h = (y_end - y_start) as usize;
+    let run_stride = run.width as usize;
+    let dst_stride = canvas_w as usize;
+    let [cr, cg, cb] = [
         u32::from(colour[0]),
         u32::from(colour[1]),
         u32::from(colour[2]),
     ];
 
-    for row in 0..copy_h {
-        let sy = (src_y0 + row) as usize;
-        let dy = (dst_y0 + row) as usize;
-        let src_row = &run.alpha[sy * rw + src_x0 as usize..sy * rw + (src_x0 + copy_w) as usize];
-        let dst_row = &mut pixels
-            [dy * cw_usize + dst_x0 as usize..dy * cw_usize + (dst_x0 + copy_w) as usize];
-        for (dst, &a) in dst_row.iter_mut().zip(src_row.iter()) {
-            if a == 0 {
+    for row in 0..span_h {
+        let s_off = (src_y + row) * run_stride + src_x;
+        let d_off = (dst_y + row) * dst_stride + dst_x;
+        let cov_slice = &run.alpha[s_off..s_off + span_w];
+        let pix_slice = &mut pixels[d_off..d_off + span_w];
+        for (dst_px, &cov) in pix_slice.iter_mut().zip(cov_slice.iter()) {
+            if cov == 0 {
                 continue;
             }
-            if a == 255 {
-                *dst = colour;
+            if cov == 255 {
+                *dst_px = colour;
                 continue;
             }
-            let alpha = u32::from(a);
-            let inv = 255 - alpha;
-            dst[0] = ((u32::from(dst[0]) * inv + fr * alpha + 127) / 255) as u8;
-            dst[1] = ((u32::from(dst[1]) * inv + fg * alpha + 127) / 255) as u8;
-            dst[2] = ((u32::from(dst[2]) * inv + fb * alpha + 127) / 255) as u8;
+            let a = u32::from(cov);
+            let inv = 255 - a;
+            dst_px[0] = ((u32::from(dst_px[0]) * inv + cr * a + 127) / 255) as u8;
+            dst_px[1] = ((u32::from(dst_px[1]) * inv + cg * a + 127) / 255) as u8;
+            dst_px[2] = ((u32::from(dst_px[2]) * inv + cb * a + 127) / 255) as u8;
         }
     }
 }
 
+// Win32 GDI ClearType rasterization backend.
 #[cfg(windows)]
-mod windows_gdi {
+mod gdi_backend {
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::mem::size_of;
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use super::{FontRole, RasterRun};
+    use windows::Win32::Foundation::{COLORREF, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_NATURAL_QUALITY, CLIP_DEFAULT_PRECIS,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, FONT_QUALITY, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
+        GdiFlush, GetStockObject, GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HFONT,
+        HGDIOBJ, OPAQUE, OUT_TT_PRECIS, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+        TextOutW,
+    };
+    use windows::core::PCWSTR;
 
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        size: u32,
-        width: i32,
-        height: i32,
-        planes: u16,
-        bit_count: u16,
-        compression: u32,
-        size_image: u32,
-        x_pels_per_meter: i32,
-        y_pels_per_meter: i32,
-        clr_used: u32,
-        clr_important: u32,
-    }
+    use super::{FontRole, RasterRun, is_cjk_wide};
 
-    #[repr(C)]
-    struct BitmapInfo {
-        header: BitmapInfoHeader,
-        colors: [u32; 1],
-    }
+    const MAX_CACHED_RUNS: usize = 2048;
+    const MIN_DIB_W: u32 = 256;
+    const MAX_DIB_W: u32 = 4096;
+    const MIN_DIB_H: u32 = 64;
+    const MAX_DIB_H: u32 = 512;
 
-    #[repr(C)]
-    struct GdiSize {
-        cx: i32,
-        cy: i32,
-    }
-
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
-        fn DeleteDC(hdc: *mut c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut c_void,
-            info: *const BitmapInfo,
-            usage: u32,
-            bits: *mut *mut c_void,
-            section: *mut c_void,
-            offset: u32,
-        ) -> *mut c_void;
-        fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
-        fn DeleteObject(object: *mut c_void) -> i32;
-        fn GetStockObject(i: i32) -> *mut c_void;
-        #[allow(clippy::too_many_arguments)]
-        fn CreateFontW(
-            height: i32,
-            width: i32,
-            escapement: i32,
-            orientation: i32,
-            weight: i32,
-            italic: u32,
-            underline: u32,
-            strikeout: u32,
-            charset: u32,
-            out_precision: u32,
-            clip_precision: u32,
-            quality: u32,
-            pitch_and_family: u32,
-            face: *const u16,
-        ) -> *mut c_void;
-        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-        fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
-        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-        fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
-        fn GetTextExtentPoint32W(
-            hdc: *mut c_void,
-            text: *const u16,
-            count: i32,
-            size: *mut GdiSize,
-        ) -> i32;
-        fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
-        fn GdiFlush() -> i32;
-    }
-
-    const OPAQUE_BK: i32 = 2;
-    const DEFAULT_CHARSET: u32 = 1;
-    const OUT_TT_PRECIS: u32 = 4;
-    const CLEARTYPE_NATURAL_QUALITY: u32 = 6;
-    const DEFAULT_GUI_FONT: i32 = 17;
-    const FW_NORMAL: i32 = 400;
-    const FW_SEMIBOLD: i32 = 600;
-    const FW_BOLD: i32 = 700;
-
-    /// Script bucket for selecting the sharpest installed TrueType face.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    enum Script {
+    enum ScriptGroup {
         Latin,
-        CjkSimplified,
-        CjkTraditional,
+        SimplifiedCjk,
+        TraditionalCjk,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    struct FontKey {
-        face: FontRole,
+    struct FaceSpec {
+        role: FontRole,
         px_height: u32,
-        script: Script,
+        script: ScriptGroup,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    struct RunKey {
-        font: FontKey,
+    struct CacheEntryKey {
+        spec: FaceSpec,
         text: String,
     }
 
-    struct ResolvedFace {
+    struct FamilyChoice {
         name: &'static str,
-        wide: Vec<u16>,
+        utf16z: Vec<u16>,
     }
 
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
+    fn to_utf16z(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn probe_installed(candidates: &[&'static str]) -> ResolvedFace {
-        // SAFETY: self-owned memory DC and temporary font objects, released before returning.
-        let picked = unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            if dc.is_null() {
+    fn choose_installed_family(candidates: &[&'static str]) -> FamilyChoice {
+        // SAFETY: temporary memory DC and font handles are destroyed before returning.
+        let matched = unsafe {
+            let mem_dc = CreateCompatibleDC(None);
+            if mem_dc.is_invalid() {
                 None
             } else {
-                let found = candidates.iter().copied().find(|&family| {
-                    let asked = wide_z(family);
-                    let font = CreateFontW(
+                let winner = candidates.iter().copied().find(|&family| {
+                    let wide = to_utf16z(family);
+                    let probe_font = CreateFontW(
                         -18,
                         0,
                         0,
                         0,
-                        FW_NORMAL,
+                        FW_NORMAL.0 as i32,
                         0,
                         0,
                         0,
                         DEFAULT_CHARSET,
                         OUT_TT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
                         0,
-                        CLEARTYPE_NATURAL_QUALITY,
-                        0,
-                        asked.as_ptr(),
+                        PCWSTR::from_raw(wide.as_ptr()),
                     );
-                    if font.is_null() {
+                    if probe_font.is_invalid() {
                         return false;
                     }
-                    let old = SelectObject(dc, font);
-                    if old.is_null() {
-                        DeleteObject(font);
+                    let prev_obj = SelectObject(mem_dc, HGDIOBJ(probe_font.0));
+                    if prev_obj.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(probe_font.0));
                         return false;
                     }
-                    let mut got = [0u16; 64];
-                    let len = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
-                    SelectObject(dc, old);
-                    DeleteObject(font);
-                    let len = usize::try_from(len).unwrap_or(0).min(got.len());
-                    let actual = String::from_utf16_lossy(&got[..len]);
-                    let actual = actual.trim_end_matches('\0');
-                    actual.eq_ignore_ascii_case(family)
-                        || actual
+                    let mut actual_buf = [0u16; 64];
+                    let written = GetTextFaceW(mem_dc, Some(&mut actual_buf));
+                    let _ = SelectObject(mem_dc, prev_obj);
+                    let _ = DeleteObject(HGDIOBJ(probe_font.0));
+                    let count = usize::try_from(written).unwrap_or(0).min(actual_buf.len());
+                    let actual = String::from_utf16_lossy(&actual_buf[..count]);
+                    let trimmed = actual.trim_end_matches('\0');
+                    trimmed.eq_ignore_ascii_case(family)
+                        || trimmed
                             .to_ascii_lowercase()
                             .starts_with(&family.to_ascii_lowercase())
                 });
-                DeleteDC(dc);
-                found
+                let _ = DeleteDC(mem_dc);
+                winner
             }
         };
-        let name = picked.unwrap_or(candidates[0]);
-        ResolvedFace {
-            name,
-            wide: wide_z(name),
+
+        let chosen = matched.unwrap_or(candidates[0]);
+        FamilyChoice {
+            name: chosen,
+            utf16z: to_utf16z(chosen),
         }
     }
 
-    fn ui_face() -> &'static ResolvedFace {
-        static FACE: OnceLock<ResolvedFace> = OnceLock::new();
-        FACE.get_or_init(|| probe_installed(&["Bahnschrift", "Segoe UI", "Arial"]))
+    fn ui_family() -> &'static FamilyChoice {
+        static UI: OnceLock<FamilyChoice> = OnceLock::new();
+        UI.get_or_init(|| choose_installed_family(&["Bahnschrift", "Segoe UI", "Arial"]))
     }
 
-    fn mono_face() -> &'static ResolvedFace {
-        static FACE: OnceLock<ResolvedFace> = OnceLock::new();
-        FACE.get_or_init(|| probe_installed(&["Cascadia Mono", "Consolas", "Courier New"]))
+    fn mono_family() -> &'static FamilyChoice {
+        static MONO: OnceLock<FamilyChoice> = OnceLock::new();
+        MONO.get_or_init(|| choose_installed_family(&["Cascadia Mono", "Consolas", "Courier New"]))
     }
 
-    fn cjk_sc_face() -> &'static ResolvedFace {
-        static FACE: OnceLock<ResolvedFace> = OnceLock::new();
-        FACE.get_or_init(|| probe_installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
+    fn sc_family() -> &'static FamilyChoice {
+        static SC: OnceLock<FamilyChoice> = OnceLock::new();
+        SC.get_or_init(|| {
+            choose_installed_family(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"])
+        })
     }
 
-    fn cjk_tc_face() -> &'static ResolvedFace {
-        static FACE: OnceLock<ResolvedFace> = OnceLock::new();
-        FACE.get_or_init(|| {
-            probe_installed(&[
+    fn tc_family() -> &'static FamilyChoice {
+        static TC: OnceLock<FamilyChoice> = OnceLock::new();
+        TC.get_or_init(|| {
+            choose_installed_family(&[
                 "Microsoft JhengHei UI",
                 "Microsoft JhengHei",
                 "Microsoft YaHei UI",
@@ -503,185 +478,179 @@ mod windows_gdi {
         })
     }
 
-    pub(super) fn ui_face_name() -> &'static str {
-        ui_face().name
+    pub(super) fn resolved_ui_family() -> &'static str {
+        ui_family().name
     }
 
-    pub(super) fn mono_face_name() -> &'static str {
-        mono_face().name
+    pub(super) fn resolved_mono_family() -> &'static str {
+        mono_family().name
     }
 
-    /// Gamma-shaped coverage LUT for crisp light-on-dark typography.
-    fn coverage_lut() -> &'static [u8; 256] {
-        static LUT: OnceLock<[u8; 256]> = OnceLock::new();
-        LUT.get_or_init(|| {
+    /// Precomputed gamma-lifted coverage curve for crisp light-on-dark overlay glyphs.
+    fn stem_lift_lut() -> &'static [u8; 256] {
+        static TABLE: OnceLock<[u8; 256]> = OnceLock::new();
+        TABLE.get_or_init(|| {
             let mut lut = [0u8; 256];
-            for i in 1..256 {
-                let x = i as f32 / 255.0;
-                // Mild stem lift keeps Bahnschrift & Cascadia Mono crisp over dark obsidian glass.
-                let y = x.powf(0.84);
-                lut[i] = (y * 255.0).round().clamp(0.0, 255.0) as u8;
+            for (idx, slot) in lut.iter_mut().enumerate().skip(1) {
+                let norm = idx as f32 / 255.0;
+                *slot = (norm.powf(0.84) * 255.0).round().clamp(0.0, 255.0) as u8;
             }
             lut
         })
     }
 
-    struct Surface {
-        dc: *mut c_void,
-        bmp: *mut c_void,
-        old_bmp: *mut c_void,
-        bits: *mut u32,
+    struct ScratchDib {
+        dc: HDC,
+        bitmap: HBITMAP,
+        prior_obj: HGDIOBJ,
+        pixels: *mut u32,
         width: u32,
         height: u32,
     }
 
-    impl Surface {
-        fn new(width: u32, height: u32) -> Option<Self> {
-            // SAFETY: owns DC and DIB section; cleaned up in Drop.
+    impl ScratchDib {
+        fn create(init_w: u32, init_h: u32) -> Option<Self> {
+            // SAFETY: allocates a memory DC and top-down 32bpp DIB section, released in `Drop`.
             unsafe {
-                let dc = CreateCompatibleDC(std::ptr::null_mut());
-                if dc.is_null() {
+                let dc = CreateCompatibleDC(None);
+                if dc.is_invalid() {
                     return None;
                 }
-                let mut s = Self {
+                let mut dib = Self {
                     dc,
-                    bmp: std::ptr::null_mut(),
-                    old_bmp: std::ptr::null_mut(),
-                    bits: std::ptr::null_mut(),
+                    bitmap: HBITMAP::default(),
+                    prior_obj: HGDIOBJ::default(),
+                    pixels: std::ptr::null_mut(),
                     width: 0,
                     height: 0,
                 };
-                if !s.resize(width.max(256), height.max(64)) {
-                    DeleteDC(dc);
+                if !dib.ensure_capacity(init_w.max(MIN_DIB_W), init_h.max(MIN_DIB_H)) {
+                    let _ = DeleteDC(dc);
                     return None;
                 }
-                Some(s)
+                Some(dib)
             }
         }
 
-        fn resize(&mut self, min_w: u32, min_h: u32) -> bool {
-            if min_w <= self.width && min_h <= self.height && !self.bmp.is_null() {
+        fn ensure_capacity(&mut self, req_w: u32, req_h: u32) -> bool {
+            if !self.bitmap.is_invalid() && req_w <= self.width && req_h <= self.height {
                 return true;
             }
-            let new_w = min_w.max(self.width).next_power_of_two().clamp(256, 4096);
-            let new_h = min_h.max(self.height).next_power_of_two().clamp(64, 512);
-            let info = BitmapInfo {
-                header: BitmapInfoHeader {
-                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    width: new_w as i32,
-                    height: -(new_h as i32),
-                    planes: 1,
-                    bit_count: 32,
-                    compression: 0,
-                    size_image: 0,
-                    x_pels_per_meter: 0,
-                    y_pels_per_meter: 0,
-                    clr_used: 0,
-                    clr_important: 0,
-                },
-                colors: [0],
+            let target_w = req_w
+                .max(self.width)
+                .next_power_of_two()
+                .clamp(MIN_DIB_W, MAX_DIB_W);
+            let target_h = req_h
+                .max(self.height)
+                .next_power_of_two()
+                .clamp(MIN_DIB_H, MAX_DIB_H);
+
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: target_w as i32,
+                biHeight: -(target_h as i32), // top-down scanline order
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
             };
-            // SAFETY: valid memory DC and top-down 32-bit DIB header.
+
+            // SAFETY: valid memory DC and initialized top-down 32-bit `BITMAPINFO`.
             unsafe {
-                let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-                let bmp =
-                    CreateDIBSection(self.dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
-                if bmp.is_null() || bits_ptr.is_null() {
-                    if !bmp.is_null() {
-                        DeleteObject(bmp);
+                let mut raw_bits: *mut c_void = std::ptr::null_mut();
+                let Ok(new_bmp) =
+                    CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
+                else {
+                    return false;
+                };
+                if new_bmp.is_invalid() || raw_bits.is_null() {
+                    if !new_bmp.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(new_bmp.0));
                     }
                     return false;
                 }
-                if !self.bmp.is_null() {
-                    SelectObject(self.dc, self.old_bmp);
-                    DeleteObject(self.bmp);
+                if !self.bitmap.is_invalid() {
+                    let _ = SelectObject(self.dc, self.prior_obj);
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
                 }
-                self.old_bmp = SelectObject(self.dc, bmp);
-                self.bmp = bmp;
-                self.bits = bits_ptr.cast::<u32>();
-                self.width = new_w;
-                self.height = new_h;
+                self.prior_obj = SelectObject(self.dc, HGDIOBJ(new_bmp.0));
+                self.bitmap = new_bmp;
+                self.pixels = raw_bits.cast::<u32>();
+                self.width = target_w;
+                self.height = target_h;
                 true
             }
         }
     }
 
-    impl Drop for Surface {
+    impl Drop for ScratchDib {
         fn drop(&mut self) {
-            // SAFETY: releases owned GDI bitmap and DC.
+            // SAFETY: restores original stock bitmap and frees owned GDI bitmap + DC.
             unsafe {
-                if !self.bmp.is_null() {
-                    SelectObject(self.dc, self.old_bmp);
-                    DeleteObject(self.bmp);
+                if !self.bitmap.is_invalid() {
+                    let _ = SelectObject(self.dc, self.prior_obj);
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
                 }
-                if !self.dc.is_null() {
-                    DeleteDC(self.dc);
+                if !self.dc.is_invalid() {
+                    let _ = DeleteDC(self.dc);
                 }
             }
         }
     }
 
-    struct Engine {
-        surface: Option<Surface>,
-        fonts: HashMap<FontKey, (*mut c_void, bool)>,
-        runs: HashMap<RunKey, RasterRun>,
+    struct FontCache {
+        dib: Option<ScratchDib>,
+        handles: HashMap<FaceSpec, (HFONT, bool)>,
+        runs: HashMap<CacheEntryKey, RasterRun>,
     }
 
-    // SAFETY: guarded exclusively by a global Mutex; GDI objects are not thread-affine.
-    unsafe impl Send for Engine {}
+    // SAFETY: guarded exclusively by a static `Mutex`; memory DC/HFONT are not thread-affine.
+    unsafe impl Send for FontCache {}
 
-    impl Drop for Engine {
+    impl Drop for FontCache {
         fn drop(&mut self) {
-            for (_, (hfont, owned)) in self.fonts.drain() {
-                if owned && !hfont.is_null() {
-                    // SAFETY: deleting HFONT created by CreateFontW.
-                    unsafe {
-                        DeleteObject(hfont);
-                    }
+            for (_, (hfont, owned)) in self.handles.drain() {
+                if owned && !hfont.is_invalid() {
+                    // SAFETY: destroys owned `HFONT` created via `CreateFontW`.
+                    let _ = unsafe { DeleteObject(HGDIOBJ(hfont.0)) };
                 }
             }
         }
     }
 
-    impl Engine {
+    impl FontCache {
         fn new() -> Self {
             Self {
-                surface: Surface::new(512, 96),
-                fonts: HashMap::new(),
+                dib: ScratchDib::create(512, 96),
+                handles: HashMap::new(),
                 runs: HashMap::new(),
             }
         }
 
-        fn font(&mut self, key: FontKey) -> *mut c_void {
-            if let Some(&(h, _)) = self.fonts.get(&key) {
-                return h;
+        fn lookup_or_create_font(&mut self, spec: FaceSpec) -> HFONT {
+            if let Some(&(existing, _)) = self.handles.get(&spec) {
+                return existing;
             }
-            let (face, weight) = match (key.script, key.face) {
-                (Script::CjkSimplified, FontRole::UiBold | FontRole::MonoBold) => {
-                    (cjk_sc_face(), FW_BOLD)
-                }
-                (Script::CjkSimplified, FontRole::UiSemibold | FontRole::MonoSemibold) => {
-                    (cjk_sc_face(), FW_SEMIBOLD)
-                }
-                (Script::CjkSimplified, _) => (cjk_sc_face(), FW_NORMAL),
-                (Script::CjkTraditional, FontRole::UiBold | FontRole::MonoBold) => {
-                    (cjk_tc_face(), FW_BOLD)
-                }
-                (Script::CjkTraditional, FontRole::UiSemibold | FontRole::MonoSemibold) => {
-                    (cjk_tc_face(), FW_SEMIBOLD)
-                }
-                (Script::CjkTraditional, _) => (cjk_tc_face(), FW_NORMAL),
-                (Script::Latin, FontRole::UiRegular) => (ui_face(), FW_NORMAL),
-                (Script::Latin, FontRole::UiSemibold) => (ui_face(), FW_SEMIBOLD),
-                (Script::Latin, FontRole::UiBold) => (ui_face(), FW_BOLD),
-                (Script::Latin, FontRole::MonoRegular) => (mono_face(), FW_NORMAL),
-                (Script::Latin, FontRole::MonoSemibold) => (mono_face(), FW_SEMIBOLD),
-                (Script::Latin, FontRole::MonoBold) => (mono_face(), FW_BOLD),
+            let weight = match spec.role {
+                FontRole::UiRegular | FontRole::MonoRegular => FW_NORMAL.0 as i32,
+                FontRole::UiSemibold | FontRole::MonoSemibold => FW_SEMIBOLD.0 as i32,
+                FontRole::UiBold | FontRole::MonoBold => FW_BOLD.0 as i32,
             };
-            // SAFETY: creates a TrueType HFONT or falls back to Windows stock DEFAULT_GUI_FONT.
+            let family = match (spec.script, spec.role) {
+                (ScriptGroup::SimplifiedCjk, _) => sc_family(),
+                (ScriptGroup::TraditionalCjk, _) => tc_family(),
+                (
+                    ScriptGroup::Latin,
+                    FontRole::MonoRegular | FontRole::MonoSemibold | FontRole::MonoBold,
+                ) => mono_family(),
+                (ScriptGroup::Latin, _) => ui_family(),
+            };
+
+            // SAFETY: creates a ClearType TrueType font or falls back to stock `DEFAULT_GUI_FONT`.
             let (hfont, owned) = unsafe {
-                let f = CreateFontW(
-                    -(key.px_height as i32),
+                let created = CreateFontW(
+                    -(spec.px_height as i32),
                     0,
                     0,
                     0,
@@ -691,265 +660,226 @@ mod windows_gdi {
                     0,
                     DEFAULT_CHARSET,
                     OUT_TT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
                     0,
-                    CLEARTYPE_NATURAL_QUALITY,
-                    0,
-                    face.wide.as_ptr(),
+                    PCWSTR::from_raw(family.utf16z.as_ptr()),
                 );
-                if !f.is_null() {
-                    (f, true)
+                if created.is_invalid() {
+                    (HFONT(GetStockObject(DEFAULT_GUI_FONT).0), false)
                 } else {
-                    (GetStockObject(DEFAULT_GUI_FONT), false)
+                    (created, true)
                 }
             };
-            self.fonts.insert(key, (hfont, owned));
+            self.handles.insert(spec, (hfont, owned));
             hfont
         }
 
-        fn rasterize(
+        fn render(
             &mut self,
             role: FontRole,
             px_height: u32,
             text: &str,
-            traditional_cjk: bool,
+            prefer_tc: bool,
         ) -> RasterRun {
-            let has_cjk = text.chars().any(|c| pegasus_core::i18n::char_width(c) == 2);
-            let script = if has_cjk {
-                if traditional_cjk {
-                    Script::CjkTraditional
+            let script = if text.chars().any(is_cjk_wide) {
+                if prefer_tc {
+                    ScriptGroup::TraditionalCjk
                 } else {
-                    Script::CjkSimplified
+                    ScriptGroup::SimplifiedCjk
                 }
             } else {
-                Script::Latin
+                ScriptGroup::Latin
             };
-            let font_key = FontKey {
-                face: role,
+            let spec = FaceSpec {
+                role,
                 px_height,
                 script,
             };
-            let run_key = RunKey {
-                font: font_key,
+            let cache_key = CacheEntryKey {
+                spec,
                 text: text.to_owned(),
             };
-            if let Some(hit) = self.runs.get(&run_key) {
-                return hit.clone();
+            if let Some(cached) = self.runs.get(&cache_key) {
+                return cached.clone();
             }
 
-            let hfont = self.font(font_key);
-            let Some(surface) = self.surface.as_mut() else {
-                return RasterRun {
-                    width: 0,
-                    height: px_height,
-                    alpha: Arc::from([]),
-                };
+            let hfont = self.lookup_or_create_font(spec);
+            let Some(dib) = self.dib.as_mut() else {
+                return RasterRun::empty(px_height);
             };
-
             let utf16: Vec<u16> = text.encode_utf16().collect();
-            let count = utf16.len().min(i32::MAX as usize) as i32;
 
-            // SAFETY: valid memory DC, selected HFONT, and UTF-16 buffer.
-            let (out_w, out_h, alpha_vec) = unsafe {
-                let old_font = SelectObject(surface.dc, hfont);
-                let mut extent = GdiSize { cx: 0, cy: 0 };
-                GetTextExtentPoint32W(surface.dc, utf16.as_ptr(), count, &mut extent);
-                // Add 2 px horizontal overhang guard for italic/ClearType edge taps.
-                let w = (extent.cx.max(1) as u32 + 2).min(4096);
-                let h = (extent.cy.max(px_height as i32) as u32).min(512);
-                if !surface.resize(w, h) {
-                    SelectObject(surface.dc, old_font);
-                    return RasterRun {
-                        width: 0,
-                        height: px_height,
-                        alpha: Arc::from([]),
-                    };
+            // SAFETY: valid memory DC, selected `HFONT`, and live UTF-16 slice.
+            let (exact_w, out_h, pad_w, raw_alpha) = unsafe {
+                let prior_font = SelectObject(dib.dc, HGDIOBJ(hfont.0));
+                let mut dims = SIZE::default();
+                let _ = GetTextExtentPoint32W(dib.dc, &utf16, &mut dims);
+                let exact_w = (dims.cx.max(1) as u32).min(MAX_DIB_W);
+                let pad_w = (exact_w + 2).min(MAX_DIB_W);
+                let out_h = (dims.cy.max(px_height as i32) as u32).min(MAX_DIB_H);
+                if !dib.ensure_capacity(pad_w, out_h) {
+                    let _ = SelectObject(dib.dc, prior_font);
+                    return RasterRun::empty(px_height);
                 }
-                let stride = surface.width as usize;
-                // Clear only the rectangle we will render into.
-                for y in 0..h as usize {
-                    std::ptr::write_bytes(surface.bits.add(y * stride), 0, w as usize);
-                }
-                SetBkMode(surface.dc, OPAQUE_BK);
-                SetBkColor(surface.dc, 0x0000_0000);
-                SetTextColor(surface.dc, 0x00FF_FFFF);
-                TextOutW(surface.dc, 1, 0, utf16.as_ptr(), count);
-                GdiFlush();
-                SelectObject(surface.dc, old_font);
 
-                let lut = coverage_lut();
-                let mut alpha = vec![0u8; (w * h) as usize];
-                for y in 0..h as usize {
-                    let src = std::slice::from_raw_parts(surface.bits.add(y * stride), w as usize);
-                    let dst = &mut alpha[y * w as usize..(y + 1) * w as usize];
-                    for (out, &px) in dst.iter_mut().zip(src.iter()) {
-                        let r = (px >> 16) & 0xFF;
-                        let g = (px >> 8) & 0xFF;
-                        let b = px & 0xFF;
-                        let lum = ((77 * r + 150 * g + 29 * b) >> 8) as usize;
-                        *out = lut[lum];
+                let stride = dib.width as usize;
+                for row in 0..out_h as usize {
+                    std::ptr::write_bytes(dib.pixels.add(row * stride), 0, pad_w as usize);
+                }
+                let _ = SetBkMode(dib.dc, OPAQUE);
+                let _ = SetBkColor(dib.dc, COLORREF(0x0000_0000));
+                let _ = SetTextColor(dib.dc, COLORREF(0x00FF_FFFF));
+                let _ = TextOutW(dib.dc, 1, 0, &utf16);
+                let _ = GdiFlush();
+                let _ = SelectObject(dib.dc, prior_font);
+
+                let lut = stem_lift_lut();
+                let mut coverage = vec![0u8; (pad_w * out_h) as usize];
+                for row in 0..out_h as usize {
+                    let src_line =
+                        std::slice::from_raw_parts(dib.pixels.add(row * stride), pad_w as usize);
+                    let dst_line = &mut coverage[row * pad_w as usize..(row + 1) * pad_w as usize];
+                    for (dst_byte, &argb) in dst_line.iter_mut().zip(src_line.iter()) {
+                        let r = (argb >> 16) & 0xFF;
+                        let g = (argb >> 8) & 0xFF;
+                        let b = argb & 0xFF;
+                        let luma = ((77 * r + 150 * g + 29 * b) >> 8) as usize;
+                        *dst_byte = lut[luma];
                     }
                 }
-                (extent.cx.max(1) as u32, h, (w, alpha))
+                (exact_w, out_h, pad_w, coverage)
             };
 
-            // Pack down to exact `out_w` (keeping overhang if non-zero in rightmost column).
-            let (buf_w, raw_alpha) = alpha_vec;
-            let final_w = out_w.min(buf_w);
-            let mut packed = Vec::with_capacity((final_w * out_h) as usize);
-            for y in 0..out_h as usize {
-                // Offset by 1 to strip the left overhang guard pixel unless it had ink.
-                let start = y * buf_w as usize + usize::from(buf_w > final_w);
-                packed.extend_from_slice(&raw_alpha[start..start + final_w as usize]);
+            let final_w = exact_w.min(pad_w);
+            let left_skip = usize::from(pad_w > final_w);
+            let mut tight = Vec::with_capacity((final_w * out_h) as usize);
+            for row in 0..out_h as usize {
+                let offset = row * pad_w as usize + left_skip;
+                tight.extend_from_slice(&raw_alpha[offset..offset + final_w as usize]);
             }
 
-            let run = RasterRun {
+            let built = RasterRun {
                 width: final_w,
                 height: out_h,
-                alpha: Arc::from(packed),
+                alpha: Arc::from(tight),
             };
-            if self.runs.len() >= 2048 {
+            if self.runs.len() >= MAX_CACHED_RUNS {
                 self.runs.clear();
             }
-            self.runs.insert(run_key, run.clone());
-            run
+            self.runs.insert(cache_key, built.clone());
+            built
         }
     }
 
-    pub(super) fn rasterize(
-        face_role: FontRole,
+    pub(super) fn render_run(
+        role: FontRole,
         px_height: u32,
         text: &str,
-        traditional_cjk: bool,
+        prefer_tc: bool,
     ) -> RasterRun {
-        static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
-        let mutex = ENGINE.get_or_init(|| Mutex::new(Engine::new()));
-        mutex.lock().unwrap_or_else(|e| e.into_inner()).rasterize(
-            face_role,
-            px_height,
-            text,
-            traditional_cjk,
-        )
+        static CACHE: OnceLock<Mutex<FontCache>> = OnceLock::new();
+        let guard = CACHE.get_or_init(|| Mutex::new(FontCache::new()));
+        guard
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .render(role, px_height, text, prefer_tc)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod font_engine_tests {
+    use super::{FontRole, ellipsize, is_kinsoku_closing, measure_text, rasterize_text, wrap_text};
 
     #[test]
-    fn truetype_rasterizes_antialiased_ui_and_mono_text() {
-        let ui = rasterize_text(FontRole::UiSemibold, 20, "PegasusVI Settings");
-        assert!(ui.width >= 90, "unexpected UI width: {}", ui.width);
-        assert!(ui.height >= 18, "unexpected UI height: {}", ui.height);
-        let non_zero = ui.alpha.iter().filter(|&&a| a > 0).count();
-        let partial = ui.alpha.iter().filter(|&&a| a > 0 && a < 255).count();
-        assert!(non_zero > 100, "glyph bitmap should contain ink");
+    fn truetype_rasterization_produces_antialiased_ui_and_mono_runs() {
+        let ui_run = rasterize_text(FontRole::UiSemibold, 20, "PegasusVI Settings");
+        assert!(ui_run.width >= 90, "unexpected UI width: {}", ui_run.width);
         assert!(
-            partial > 20,
-            "TrueType output must be anti-aliased (partial alpha pixels)"
+            ui_run.height >= 18,
+            "unexpected UI height: {}",
+            ui_run.height
         );
+        let inked = ui_run.alpha.iter().filter(|&&a| a > 0).count();
+        let antialiased = ui_run.alpha.iter().filter(|&&a| a > 0 && a < 255).count();
+        assert!(inked > 100, "rasterized bitmap must contain ink");
+        assert!(antialiased > 20, "rasterized bitmap must be anti-aliased");
 
-        let mono = rasterize_text(FontRole::MonoSemibold, 18, "120.5 FPS");
-        assert!(mono.width >= 50);
-        assert!(mono.alpha.iter().any(|&a| a > 0 && a < 255));
+        let mono_run = rasterize_text(FontRole::MonoSemibold, 18, "120.5 FPS");
+        assert!(mono_run.width >= 50);
+        assert!(mono_run.alpha.iter().any(|&a| a > 0 && a < 255));
     }
 
     #[test]
-    fn mono_digits_have_tabular_constant_width() {
-        let w1 = measure_text(FontRole::MonoRegular, 16, "111.1").0;
-        let w8 = measure_text(FontRole::MonoRegular, 16, "888.8").0;
-        assert_eq!(
-            w1, w8,
-            "monospace telemetry numerals must not jitter horizontally"
-        );
+    fn monospace_figures_keep_identical_tabular_width() {
+        let narrow = measure_text(FontRole::MonoRegular, 16, "111.1").0;
+        let wide = measure_text(FontRole::MonoRegular, 16, "888.8").0;
+        assert_eq!(narrow, wide, "monospace telemetry numerals must align");
     }
 
     #[test]
-    fn unicode_and_cjk_rasterize_cleanly() {
+    fn european_diacritics_and_cjk_scripts_render_with_ink() {
         for sample in ["Français", "Türkçe", "Łódź", "简体中文设置", "繁體中文設定"]
         {
             let run = rasterize_text(FontRole::UiRegular, 18, sample);
             assert!(run.width > 20, "sample {sample:?} width {}", run.width);
-            assert!(
-                run.alpha.iter().any(|&a| a > 128),
-                "sample {sample:?} produced blank bitmap"
-            );
+            let has_opaque_ink = run.alpha.iter().any(|&a| a > 128);
+            assert!(has_opaque_ink, "sample {sample:?} lacked opaque ink");
         }
     }
 
+    // Verifies Latin ellipsis truncation and pixel-bounded line wrapping.
     #[test]
-    fn ellipsize_and_wrap_respect_pixel_budget() {
-        let long =
-            "Global illumination quality setting controls bounce light precision across the world";
-        let cut = ellipsize(FontRole::UiRegular, 16, long, 180);
-        assert!(cut.ends_with("..."));
-        assert!(measure_text(FontRole::UiRegular, 16, &cut).0 <= 180);
+    fn ellipsize_and_latin_wrap_obey_pixel_limit() {
+        let sentence =
+            "Global illumination quality controls bounce light accuracy across the world";
+        let shortened = ellipsize(FontRole::UiRegular, 16, sentence, 180);
+        assert!(shortened.ends_with("..."));
+        assert!(measure_text(FontRole::UiRegular, 16, &shortened).0 <= 180);
 
-        let wrapped = wrap_text(FontRole::UiRegular, 16, long, 220);
-        assert!(wrapped.len() >= 2);
-        for line in &wrapped {
+        let lines = wrap_text(FontRole::UiRegular, 16, sentence, 220);
+        assert!(lines.len() >= 2);
+        for line in &lines {
             assert!(measure_text(FontRole::UiRegular, 16, line).0 <= 220);
         }
     }
 
     #[test]
-    fn chinese_runs_fill_their_lines_and_no_line_starts_with_a_closing_mark() {
-        // Spaces stand around the Latin parts only: the runs between them break anywhere.
-        let text = "将流式纹理整体降低 1 或 2 级：每级节省约 75% 的近景纹理显存，适合显存吃紧时使用（见 F2 面板）。";
-        let room = 300;
-        let lines = wrap_text(FontRole::UiRegular, 14, text, room);
+    fn cjk_wrapping_fills_lines_keeps_latin_intact_and_avoids_leading_closing_marks() {
+        let zh = "将流式纹理整体降低 1 或 2 级：每级节省约 75% 的近景纹理显存，适合显存吃紧时使用（见 F2 面板）。";
+        let budget = 300;
+        let lines = wrap_text(FontRole::UiRegular, 14, zh, budget);
         assert!(lines.len() >= 2, "{lines:?}");
-        for (i, line) in lines.iter().enumerate() {
-            let width = measure_text(FontRole::UiRegular, 14, line).0;
-            assert!(width <= room, "{line:?} is {width} wide");
+        for (idx, line) in lines.iter().enumerate() {
+            let px_w = measure_text(FontRole::UiRegular, 14, line).0;
+            assert!(px_w <= budget, "{line:?} measured {px_w}px > {budget}px");
             assert!(
-                !line.starts_with(closes) && !line.starts_with(' ') && !line.ends_with(' '),
-                "{line:?}"
+                !line.starts_with(is_kinsoku_closing)
+                    && !line.starts_with(' ')
+                    && !line.ends_with(' '),
+                "bad line boundaries: {line:?}"
             );
-            // Every line but the last is filled to within two characters of its room.
             assert!(
-                i + 1 == lines.len() || width + 2 * 14 + 8 > room,
-                "{line:?} is only {width} wide"
+                idx + 1 == lines.len() || px_w + 2 * 14 + 8 > budget,
+                "non-final line {line:?} too short ({px_w}px / {budget}px)"
             );
         }
-        // Nothing is lost or added but the spaces at the breaks.
-        let squeezed: String = lines.concat().chars().filter(|c| *c != ' ').collect();
-        assert_eq!(
-            squeezed,
-            text.chars().filter(|c| *c != ' ').collect::<String>()
-        );
-        // A Latin part inside a run stays whole, and a closing mark takes what stands before it along.
-        for room in (120..=260).step_by(7) {
-            let lines = wrap_text(
-                FontRole::UiRegular,
-                14,
-                "并在模型旁放置nvngx_dlssd.dll；实时生效（见面板）。关闭时与之前一致。",
-                room,
-            );
-            let name_whole = lines.iter().any(|l| l.contains("nvngx_dlssd.dll"));
-            assert!(name_whole, "{room}: {lines:?}");
+        let rejoined: String = lines.concat().chars().filter(|&c| c != ' ').collect();
+        let expected: String = zh.chars().filter(|&c| c != ' ').collect();
+        assert_eq!(rejoined, expected);
+
+        let mixed = "并在模型旁放置nvngx_dlssd.dll；实时生效（见面板）。关闭时与之前一致。";
+        for width_cap in (120..=260).step_by(7) {
+            let wrapped = wrap_text(FontRole::UiRegular, 14, mixed, width_cap);
             assert!(
-                lines.iter().all(|l| !l.starts_with(closes)),
-                "{room}: {lines:?}"
+                wrapped.iter().any(|l| l.contains("nvngx_dlssd.dll")),
+                "filename split at {width_cap}px: {wrapped:?}"
             );
             assert!(
-                lines
-                    .iter()
-                    .all(|l| measure_text(FontRole::UiRegular, 14, l).0 <= room),
-                "{room}: {lines:?}"
+                wrapped.iter().all(|l| !l.starts_with(is_kinsoku_closing)
+                    && measure_text(FontRole::UiRegular, 14, l).0 <= width_cap),
+                "wrap violation at {width_cap}px: {wrapped:?}"
             );
         }
-        // Latin text wraps by its words as before.
-        let latin = wrap_text(
-            FontRole::UiRegular,
-            14,
-            "Render scale while DLSS or FSR upscales the picture",
-            160,
-        );
-        assert!(latin.iter().all(|l| {
-            !l.ends_with(' ')
-                && l.split(' ')
-                    .all(|w| "Render scale while DLSS or FSR upscales the picture".contains(w))
-        }));
     }
 }

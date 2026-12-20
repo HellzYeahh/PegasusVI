@@ -1,17 +1,17 @@
-//! Xbox Series (`D3D12.X`) pipeline state objects and shared shader translation registry.
+//! Xbox Series (`D3D12.X`) pipeline state objects and deduplicated shader
+//! translation registry.
 //!
-//! Title pipeline creations (`CreateGraphicsPipelineState`, `CreateComputePipelineState`,
-//! `CreateComputePipelineStateX`, and `CreatePipelineState` stream descriptions) intern
-//! shader containers by full BLAKE3 content hash, decode stream graphics state, record
-//! recipes for future warm starts, and enqueue asynchronous host PSO compilation via [`make`].
-//!
-//! Each COM `Pipeline` object retains the exact console object layout (`packet` at `+0x10`)
-//! with zeroed inline command packets because command-list put limits remain zeroed.
+//! Title graphics, compute, extended compute, and stream pipeline creations
+//! intern raw console shader containers by full BLAKE3 digest, record stream
+//! graphics state and warm-start recipes, and dispatch asynchronous host PSO
+//! compilation through [`make`]. Each emulated COM pipeline preserves the exact
+//! console object layout (`packet: [u32; 8]` at `+0x10`, zeroed because command
+//! list put limits remain zeroed).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -22,7 +22,6 @@ use pegasus_shader::native::StageIo;
 use pegasus_shader::{Container, FourCC, HwStage, NativeProgram, UsedResource};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
-use crate::resource::PAGEABLE_IIDS;
 
 mod blobs;
 mod created;
@@ -30,51 +29,58 @@ pub(crate) mod dxcache_trim;
 pub(crate) mod host;
 mod make;
 mod manifest;
+pub mod prepare;
 pub(crate) mod samplers;
 pub(crate) mod seh_guard;
 
+pub use created::recipes;
 pub use make::keep_pso_resident;
 pub use manifest::static_shader_abi_hex;
 
-const PIPELINE_IIDS: [Iid; 4] = [
-    guid(
-        0x765a30f3,
+const fn pipeline_interfaces() -> [Iid; 4] {
+    let pso_iid = guid(
+        0x765a_30f3,
         0xf624,
         0x4c6f,
         [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
-    ),
-    PAGEABLE_IIDS[0],
-    PAGEABLE_IIDS[1],
-    PAGEABLE_IIDS[2],
-];
+    );
+    let base = crate::resource::PAGEABLE_IIDS;
+    [pso_iid, base[0], base[1], base[2]]
+}
 
-const GRAPHICS_STAGE_NAMES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
+const PIPELINE_IIDS: [Iid; 4] = pipeline_interfaces();
 
+/// ABI match for `D3D12_SHADER_BYTECODE`.
 #[repr(C)]
 pub(crate) struct Bytecode {
-    code: *const u8,
-    size: usize,
+    pub(crate) code: *const u8,
+    pub(crate) size: usize,
 }
 
-#[repr(C)]
-pub(crate) struct GraphicsHead {
-    root: This,
-    stages: [Bytecode; 5],
-}
-
-#[repr(C)]
-pub(crate) struct ComputeHead {
-    root: This,
-    stage: Bytecode,
-}
-
+/// ABI match for `D3D12_PIPELINE_STATE_STREAM_DESC`.
 #[repr(C)]
 pub(crate) struct StreamDesc {
-    size: usize,
-    stream: *const u8,
+    byte_len: usize,
+    data_ptr: *const u8,
 }
 
-/// Content-deduplicated console shader container with lazy host DXIL translation.
+/// ABI prefix of `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
+#[repr(C)]
+pub(crate) struct GraphicsHead {
+    pub(crate) root: This,
+    pub(crate) stages: [Bytecode; 5],
+}
+
+const LEGACY_GFX_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
+
+/// ABI prefix of `D3D12_COMPUTE_PIPELINE_STATE_DESC`.
+#[repr(C)]
+pub(crate) struct ComputeHead {
+    pub(crate) root: This,
+    pub(crate) stage: Bytecode,
+}
+
+/// Content-deduplicated console shader container with lazy host DXIL variants.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     pub(crate) hash: String,
@@ -90,7 +96,7 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Translated host shader paired with static RDNA store/resource analysis.
+/// Translated host shader paired with static RDNA resource and store metadata.
 pub(crate) struct Translated {
     pub(crate) host: HostShader,
     pub(crate) used: Vec<UsedResource>,
@@ -102,172 +108,189 @@ pub(crate) struct Translated {
     pub(crate) override_variant: &'static str,
 }
 
-fn classify_override_variant(path: Option<&std::path::Path>) -> &'static str {
+fn classify_override_path(path: Option<&Path>) -> &'static str {
     let Some(p) = path else {
         return "stock";
     };
+    const TAGS: [&str; 5] = [
+        "no-local-exposure",
+        "var-lds",
+        "full-rt",
+        "nvidia-od",
+        "counts",
+    ];
     for comp in p.components() {
-        let Some(name) = comp.as_os_str().to_str() else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("no-local-exposure") {
-            return "no-local-exposure";
-        }
-        if name.eq_ignore_ascii_case("var-lds") {
-            return "var-lds";
-        }
-        if name.eq_ignore_ascii_case("full-rt") {
-            return "full-rt";
-        }
-        if name.eq_ignore_ascii_case("nvidia-od") {
-            return "nvidia-od";
-        }
-        if name.eq_ignore_ascii_case("counts") {
-            return "counts";
+        if let Some(seg) = comp.as_os_str().to_str() {
+            for &tag in &TAGS {
+                if seg.eq_ignore_ascii_case(tag) {
+                    return tag;
+                }
+            }
         }
     }
     "replace"
 }
 
-/// Cumulative translation time in nanoseconds: `[active_work_ns, contended_wait_ns]`.
+/// Cumulative translation duration in nanoseconds: `[active_ns, lock_wait_ns]`.
 pub(crate) static TRANSLATION_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-static SHADER_INTERN_TABLE: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
-/// `[containers_count, containers_bytes, translated_count, translated_dxil_bytes]`.
-static MEMORY_TALLY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static INTERN_MAP: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// `[containers, container_bytes, translated, dxil_bytes]`.
+static FOOTPRINT_COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[cfg(feature = "diagnostics")]
-static DROP_REASONS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static DROP_COUNTS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 #[cfg(feature = "diagnostics")]
-static STAT_LIVE_QUADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static QUAD_KILL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
-static STAT_LDS_MEETINGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LDS_SYNC_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 #[cfg(feature = "diagnostics")]
-static STAT_LANE_READS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CROSS_LANE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Returns `[containers, container_bytes, translations, dxil_bytes]` retained in memory.
+/// Returns `[containers, container_bytes, translations, dxil_bytes]` currently interned.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[inline]
 pub(crate) fn retained() -> [u64; 4] {
-    [
-        MEMORY_TALLY[0].load(Ordering::Relaxed),
-        MEMORY_TALLY[1].load(Ordering::Relaxed),
-        MEMORY_TALLY[2].load(Ordering::Relaxed),
-        MEMORY_TALLY[3].load(Ordering::Relaxed),
-    ]
+    std::array::from_fn(|i| FOOTPRINT_COUNTERS[i].load(Ordering::Relaxed))
 }
 
-fn shader(stage: &'static str, raw_bytes: &[u8]) -> Arc<Shader> {
-    shader_hashed(stage, raw_bytes, blake3::hash(raw_bytes))
-}
-
-fn shader_hashed(stage: &'static str, raw_bytes: &[u8], full_digest: blake3::Hash) -> Arc<Shader> {
-    let mut table = SHADER_INTERN_TABLE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let map = table.get_or_insert_with(HashMap::new);
-    map.entry(*full_digest.as_bytes())
-        .or_insert_with(|| {
-            MEMORY_TALLY[0].fetch_add(1, Ordering::Relaxed);
-            MEMORY_TALLY[1].fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full_digest.to_hex()[..16].to_owned(),
-                console_code: raw_bytes.to_vec(),
-                translated: OnceLock::new(),
-                baseline: OnceLock::new(),
-                masked: OnceLock::new(),
-            })
+fn shader_hashed(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Arc<Shader> {
+    let mut guard = INTERN_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let entry = map.entry(*digest.as_bytes()).or_insert_with(|| {
+        FOOTPRINT_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+        FOOTPRINT_COUNTERS[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Arc::new(Shader {
+            stage,
+            hash: digest.to_hex()[..16].to_owned(),
+            console_code: bytes.to_vec(),
+            translated: OnceLock::new(),
+            baseline: OnceLock::new(),
+            masked: OnceLock::new(),
         })
-        .clone()
+    });
+    Arc::clone(entry)
+}
+
+fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    let digest = blake3::hash(bytes);
+    shader_hashed(stage, bytes, digest)
 }
 
 fn resolve_full_rt_twin(
-    program_hash: &str,
-    stage_name: &'static str,
+    short_hash: &str,
+    stage: &'static str,
 ) -> Option<(&'static str, Arc<Shader>)> {
-    let twin_hash = crate::fullrt::twin(program_hash, stage_name)?;
-    let in_memory = SHADER_INTERN_TABLE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .and_then(|map| map.values().find(|entry| entry.hash == twin_hash).cloned());
-    let resolved = in_memory
-        .or_else(|| created::listed_container(twin_hash).map(|bytes| shader(stage_name, &bytes)));
-    if resolved.is_none() {
+    let twin_hash = crate::fullrt::twin(short_hash, stage)?;
+    let cached = {
+        let guard = INTERN_MAP.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|map| map.values().find(|sh| sh.hash == twin_hash).cloned())
+    };
+    let found =
+        cached.or_else(|| created::listed_container(twin_hash).map(|raw| shader(stage, &raw)));
+    if found.is_none() {
         tracing::warn!(
-            hash = program_hash,
+            hash = short_hash,
             twin = twin_hash,
             "Full RT twin shader not yet observed in container store; running original shader"
         );
     }
-    resolved.map(|sh| (twin_hash, sh))
+    found.map(|sh| (twin_hash, sh))
 }
 
-fn init_timed_slot(
-    slot: &OnceLock<Option<Translated>>,
-    build: impl FnOnce() -> Option<Translated>,
+fn get_or_translate_timed(
+    cell: &OnceLock<Option<Translated>>,
+    producer: impl FnOnce() -> Option<Translated>,
 ) -> Option<&Translated> {
-    if let Some(existing) = slot.get() {
-        return existing.as_ref();
+    if let Some(ready) = cell.get() {
+        return ready.as_ref();
     }
-    let started = Instant::now();
-    let mut built_locally = false;
-    let value = slot.get_or_init(|| {
-        built_locally = true;
-        build()
+    let start = Instant::now();
+    let mut ran_here = false;
+    let stored = cell.get_or_init(|| {
+        ran_here = true;
+        producer()
     });
-    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let bucket = usize::from(!built_locally);
-    TRANSLATION_NS[bucket].fetch_add(elapsed_ns, Ordering::Relaxed);
-    value.as_ref()
+    let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let slot = if ran_here { 0 } else { 1 };
+    TRANSLATION_NS[slot].fetch_add(elapsed_ns, Ordering::Relaxed);
+    stored.as_ref()
+}
+
+fn maybe_save_shader_artifacts(
+    short_hash: &str,
+    stage: &str,
+    console_bytes: &[u8],
+    translated: &Result<Translated, String>,
+) {
+    let Some(dir_os) = pegasus_core::env::var_os("PEGASUS_SHADER_SAVE") else {
+        return;
+    };
+    let dir = PathBuf::from(dir_os);
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = format!("{short_hash}.{stage}");
+    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), console_bytes);
+    if let Ok(tr) = translated {
+        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &tr.host.dxil);
+    }
 }
 
 impl Shader {
-    /// Returns the raw console DXBC container bytes for on-demand variant translation.
+    /// Raw console DXBC container bytes for on-demand variant generation.
     #[inline]
     pub(crate) fn console_code(&self) -> &[u8] {
         &self.console_code
     }
 
-    /// Returns the translated host shader, translating and caching it on first access.
+    /// Primary host translation, built lazily on first access.
     #[inline(always)]
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        if let Some(cached) = self.translated.get() {
-            return cached.as_ref();
+        if let Some(ready) = self.translated.get() {
+            return ready.as_ref();
         }
-        self.translate_cold()
+        self.translate_primary_cold()
     }
 
     #[cold]
     #[inline(never)]
-    fn translate_cold(&self) -> Option<&Translated> {
-        init_timed_slot(&self.translated, || self.perform_primary_translation())
+    fn translate_primary_cold(&self) -> Option<&Translated> {
+        let mut standalone = false;
+        self.translate_primary(&mut standalone)
     }
 
-    fn perform_primary_translation(&self) -> Option<Translated> {
-        let tracy =
-            pegasus_tracy::zone!("pipeline::translate_shader", "{} {}", self.stage, self.hash);
-        let twin_match = resolve_full_rt_twin(&self.hash, self.stage);
-        let (effective_hash, effective_container): (&str, &[u8]) = match &twin_match {
-            Some((twin_h, twin_shader)) => (twin_h, &twin_shader.console_code),
-            None => (&self.hash, &self.console_code),
-        };
+    fn translate_primary(&self, standalone: &mut bool) -> Option<&Translated> {
+        get_or_translate_timed(&self.translated, || {
+            self.run_primary_translation(standalone)
+        })
+    }
 
-        let allow_space2 = twin_match.is_none()
+    fn primary_promoted(&self, effective_hash: &str, has_twin: bool) -> bool {
+        !has_twin
             && !crate::shader_replace::has_candidate(effective_hash, self.stage)
             && pegasus_shader::emit::promote_enabled_for_stage(
                 self.stage,
                 &self.hash,
                 effective_hash,
-            );
-        let mut outcome = translate_container(effective_container, false, allow_space2);
-        drop(tracy);
+            )
+    }
 
-        let mut standalone_fallback = false;
+    fn run_primary_translation(&self, used_standalone: &mut bool) -> Option<Translated> {
+        let span =
+            pegasus_tracy::zone!("pipeline::translate_shader", "{} {}", self.stage, self.hash);
+        let twin = resolve_full_rt_twin(&self.hash, self.stage);
+        let (eff_hash, eff_bytes): (&str, &[u8]) = match &twin {
+            Some((h, sh)) => (h, &sh.console_code),
+            None => (&self.hash, &self.console_code),
+        };
+
+        let promote = self.primary_promoted(eff_hash, twin.is_some());
+        let mut outcome = translate_container(eff_bytes, false, promote);
+        drop(span);
+
         if let Err(err) = &outcome
-            && let Some(synthesized) =
-                build_standalone_replacement(effective_container, effective_hash, self.stage)
+            && let Some(fallback) = synthesize_standalone_override(eff_bytes, eff_hash, self.stage)
         {
             tracing::debug!(
                 stage = self.stage,
@@ -275,49 +298,40 @@ impl Shader {
                 reason = %err,
                 "shader translation failed; using standalone .interface replacement"
             );
-            outcome = Ok(synthesized);
-            standalone_fallback = true;
+            outcome = Ok(fallback);
+            *used_standalone = true;
         }
 
-        if let Some(dump_dir) = pegasus_core::env::var_os("PEGASUS_SHADER_SAVE") {
-            let out_dir = PathBuf::from(dump_dir);
-            let _ = std::fs::create_dir_all(&out_dir);
-            let stem = format!("{}.{}", self.hash, self.stage);
-            let _ = std::fs::write(out_dir.join(format!("{stem}.cdxil")), &self.console_code);
-            if let Ok(tr) = &outcome {
-                let _ = std::fs::write(out_dir.join(format!("{stem}.dxil")), &tr.host.dxil);
-            }
-        }
+        maybe_save_shader_artifacts(&self.hash, self.stage, &self.console_code, &outcome);
 
         match &mut outcome {
             Ok(tr) => {
-                let replaced_path =
-                    crate::shader_replace::apply(effective_hash, self.stage, &mut tr.host);
-                tr.from_override = replaced_path.is_some();
-                tr.override_variant = classify_override_variant(replaced_path.as_deref());
-                if standalone_fallback && !tr.from_override {
-                    outcome = Err(
-                        "untranslatable shader whose standalone replacement was refused".to_owned(),
-                    );
+                let ov_path = crate::shader_replace::apply(eff_hash, self.stage, &mut tr.host);
+                tr.from_override = ov_path.is_some();
+                tr.override_variant = classify_override_path(ov_path.as_deref());
+                if *used_standalone && !tr.from_override {
+                    outcome = Err(String::from(
+                        "untranslatable shader whose standalone replacement was refused",
+                    ));
                 }
             }
-            Err(_) => crate::shader_replace::untranslated(effective_hash, self.stage),
+            Err(_) => crate::shader_replace::untranslated(eff_hash, self.stage),
         }
 
-        if twin_match.is_some() {
+        if twin.is_some() {
             match &outcome {
                 Ok(_) => {
                     crate::fullrt::twinned();
                     tracing::info!(
                         hash = %self.hash,
-                        twin = effective_hash,
+                        twin = eff_hash,
                         "Full RT active: redirected compute program to traced twin"
                     );
                 }
                 Err(err) => {
                     tracing::warn!(
                         hash = %self.hash,
-                        twin = effective_hash,
+                        twin = eff_hash,
                         reason = %err,
                         "Full RT twin translation failed; dropping dispatches"
                     );
@@ -326,7 +340,7 @@ impl Shader {
         }
 
         if crate::fullrt::on() && outcome.is_ok() {
-            let stretches = pegasus_shader::emit::full_rt_stretches(effective_container);
+            let stretches = pegasus_shader::emit::full_rt_stretches(eff_bytes);
             if stretches > 0 {
                 crate::fullrt::twinned();
                 tracing::info!(
@@ -337,34 +351,35 @@ impl Shader {
             }
         }
 
-        if let Ok(tr) = &outcome {
-            crate::halves::translated(&self.hash, self.stage, &tr.host);
-            #[cfg(feature = "diagnostics")]
-            self.record_translation_diagnostics(tr);
-            MEMORY_TALLY[2].fetch_add(1, Ordering::Relaxed);
-            MEMORY_TALLY[3].fetch_add(tr.host.dxil.len() as u64, Ordering::Relaxed);
-        }
-
         match &outcome {
-            Ok(tr) => tracing::trace!(
-                stage = self.stage,
-                hash = %self.hash,
-                ud_entries = tr.host.user_data.len(),
-                sampler_count = tr.host.samplers.len(),
-                "shader translation succeeded"
-            ),
-            Err(err) => tracing::warn!(
-                stage = self.stage,
-                hash = %self.hash,
-                reason = %err,
-                "shader translation failed; draws using this stage will be dropped"
-            ),
+            Ok(tr) => {
+                crate::halves::translated(&self.hash, self.stage, &tr.host);
+                #[cfg(feature = "diagnostics")]
+                self.tally_diagnostics(tr);
+                FOOTPRINT_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
+                FOOTPRINT_COUNTERS[3].fetch_add(tr.host.dxil.len() as u64, Ordering::Relaxed);
+                tracing::trace!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    ud_entries = tr.host.user_data.len(),
+                    sampler_count = tr.host.samplers.len(),
+                    "shader translation succeeded"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    reason = %err,
+                    "shader translation failed; draws using this stage will be dropped"
+                );
+            }
         }
 
-        if let Some(fallback_reason) = pegasus_shader::emit::live_quads_fell_back() {
+        if let Some(reason) = pegasus_shader::emit::live_quads_fell_back() {
             tracing::debug!(
                 hash = %self.hash,
-                reason = %fallback_reason,
+                reason = %reason,
                 "live-quad kill preservation fell back to immediate discard"
             );
         }
@@ -373,43 +388,45 @@ impl Shader {
     }
 
     #[cfg(feature = "diagnostics")]
-    fn record_translation_diagnostics(&self, tr: &Translated) {
-        let [barriers_kept, barriers_elided] = tr.host.lds_meetings;
-        if barriers_kept + barriers_elided > 0 {
-            STAT_LDS_MEETINGS[0].fetch_add(1, Ordering::Relaxed);
-            STAT_LDS_MEETINGS[1].fetch_add(u64::from(barriers_kept), Ordering::Relaxed);
-            STAT_LDS_MEETINGS[2].fetch_add(u64::from(barriers_elided), Ordering::Relaxed);
+    fn tally_diagnostics(&self, tr: &Translated) {
+        let [kept, elided] = tr.host.lds_meetings;
+        if kept + elided > 0 {
+            LDS_SYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
+            LDS_SYNC_STATS[1].fetch_add(u64::from(kept), Ordering::Relaxed);
+            LDS_SYNC_STATS[2].fetch_add(u64::from(elided), Ordering::Relaxed);
             tracing::debug!(
                 hash = %self.hash,
-                barriers_kept,
-                barriers_elided,
+                barriers_kept = kept,
+                barriers_elided = elided,
                 "wave64->2xwave32 LDS sync points recorded"
             );
         }
 
-        let pixel_stage = self.stage == "pixel";
-        if pixel_stage {
-            let kill_sites = pegasus_shader::emit::live_quad_kills(&self.console_code);
-            if kill_sites > 0 {
-                STAT_LIVE_QUADS[0].fetch_add(1, Ordering::Relaxed);
-                STAT_LIVE_QUADS[1].fetch_add(kill_sites as u64, Ordering::Relaxed);
-                tracing::trace!(hash = %self.hash, kill_sites, "pixel shader preserves killed quad lanes");
+        if self.stage == "pixel" {
+            let kills = pegasus_shader::emit::live_quad_kills(&self.console_code);
+            if kills > 0 {
+                QUAD_KILL_STATS[0].fetch_add(1, Ordering::Relaxed);
+                QUAD_KILL_STATS[1].fetch_add(kills as u64, Ordering::Relaxed);
+                tracing::trace!(
+                    hash = %self.hash,
+                    kill_sites = kills,
+                    "pixel shader preserves killed quad lanes"
+                );
             }
         }
 
-        for (kind_idx, count) in pegasus_shader::emit::lane_reads(&self.console_code)
+        for (i, n) in pegasus_shader::emit::lane_reads(&self.console_code)
             .into_iter()
             .enumerate()
         {
-            if count > 0 {
-                STAT_LANE_READS[2 * kind_idx].fetch_add(1, Ordering::Relaxed);
-                STAT_LANE_READS[2 * kind_idx + 1].fetch_add(count as u64, Ordering::Relaxed);
+            if n > 0 {
+                CROSS_LANE_STATS[2 * i].fetch_add(1, Ordering::Relaxed);
+                CROSS_LANE_STATS[2 * i + 1].fetch_add(n as u64, Ordering::Relaxed);
             }
         }
     }
 
-    /// Returns the baseline (`space0`/`space1`-only) translation of this shader.
-    /// Reuses the primary translation directly when it has no promoted `space2` bindings.
+    /// Baseline (`space0`/`space1`) translation without `space2` promotion.
     #[inline]
     pub(crate) fn translated_baseline(&self) -> Option<&Translated> {
         if let Some(primary) = self.translated()
@@ -426,63 +443,61 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translate_baseline_cold(&self) -> Option<&Translated> {
-        init_timed_slot(&self.baseline, || {
-            let tracy = pegasus_tracy::zone!(
+        get_or_translate_timed(&self.baseline, || {
+            let span = pegasus_tracy::zone!(
                 "pipeline::translate_shader_baseline",
                 "{} {}",
                 self.stage,
                 self.hash
             );
-            let twin_match = resolve_full_rt_twin(&self.hash, self.stage);
-            let (effective_hash, effective_container): (&str, &[u8]) = match &twin_match {
-                Some((twin_h, twin_shader)) => (twin_h, &twin_shader.console_code),
+            let twin = resolve_full_rt_twin(&self.hash, self.stage);
+            let (eff_hash, eff_bytes): (&str, &[u8]) = match &twin {
+                Some((h, sh)) => (h, &sh.console_code),
                 None => (&self.hash, &self.console_code),
             };
-            let mut outcome = translate_container(effective_container, false, false);
-            drop(tracy);
+            let mut outcome = translate_container(eff_bytes, false, false);
+            drop(span);
             if let Ok(tr) = &mut outcome {
-                let replaced_path =
-                    crate::shader_replace::apply(effective_hash, self.stage, &mut tr.host);
-                tr.from_override = replaced_path.is_some();
-                tr.override_variant = classify_override_variant(replaced_path.as_deref());
+                let ov_path = crate::shader_replace::apply(eff_hash, self.stage, &mut tr.host);
+                tr.from_override = ov_path.is_some();
+                tr.override_variant = classify_override_path(ov_path.as_deref());
                 tr.host.promoted.clear();
             }
             outcome.ok()
         })
     }
 
-    /// Returns the quad-sample-masked pixel shader variant, built lazily on first use.
+    /// Quad-sample-masked pixel shader variant, translated lazily on first demand.
     #[inline(always)]
     pub(crate) fn masked_translated(&self) -> Option<&Translated> {
         if let Some(cached) = self.masked.get() {
             return cached.as_ref();
         }
-        self.quad_translate_cold()
+        self.translate_quad_cold()
     }
 
     #[cold]
     #[inline(never)]
-    fn quad_translate_cold(&self) -> Option<&Translated> {
-        init_timed_slot(&self.masked, || {
-            let pixel_stage = self.stage == "pixel";
-            if !pixel_stage {
+    fn translate_quad_cold(&self) -> Option<&Translated> {
+        get_or_translate_timed(&self.masked, || {
+            if self.stage != "pixel" {
                 return None;
             }
-            let tracy = pegasus_tracy::zone!("pipeline::translate_quad_variant", "{}", self.hash);
-            let result = translate_container(&self.console_code, true, false);
-            drop(tracy);
-            match result {
+            let span = pegasus_tracy::zone!("pipeline::translate_quad_variant", "{}", self.hash);
+            let res = translate_container(&self.console_code, true, false);
+            drop(span);
+            match res {
                 Ok(tr) => {
-                    let early_z = console_early_depth_enabled(&self.console_code);
-                    let has_writes = tr.writes || tr.writes_images;
+                    let early_z = has_console_early_z(&self.console_code);
+                    let writes_any = tr.writes || tr.writes_images;
                     tracing::trace!(
                         hash = %self.hash,
                         early_z,
-                        has_writes,
+                        has_writes = writes_any,
                         "quad-mask pixel variant translated"
                     );
                     #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_translated(early_z, has_writes);
+                    crate::draw::quad_variant_translated(early_z, writes_any);
                     Some(tr)
                 }
                 Err(err) => {
@@ -498,81 +513,78 @@ impl Shader {
     }
 }
 
-fn console_early_depth_enabled(container_bytes: &[u8]) -> bool {
-    let Some(progs) = Container::parse(container_bytes)
-        .ok()
-        .and_then(|parsed| pegasus_shader::native_programs(parsed.part(FourCC::DXIL)?.data).ok())
-    else {
+fn has_console_early_z(container_bytes: &[u8]) -> bool {
+    let Ok(parsed) = Container::parse(container_bytes) else {
         return false;
     };
-    progs.iter().any(|prog| {
-        matches!(
-            (prog.stage, &prog.io),
-            (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
-                if (db_shader_control & (1 << 12)) != 0
-                    && (db_shader_control & (0b111 | (1 << 8))) == 0
-        )
+    let Some(dxil_part) = parsed.part(FourCC::DXIL) else {
+        return false;
+    };
+    let Ok(programs) = pegasus_shader::native_programs(dxil_part.data) else {
+        return false;
+    };
+    programs.iter().any(|p| match (p.stage, &p.io) {
+        (
+            HwStage::Ps,
+            StageIo::Ps {
+                db_shader_control, ..
+            },
+        ) => (db_shader_control & (1 << 12)) != 0 && (db_shader_control & (0b111 | (1 << 8))) == 0,
+        _ => false,
     })
 }
 
-/// Wraps an already-translated compute shader in an ephemeral `Arc<Shader>`
-/// preserving its canonical 16-hex `hash` without touching disk caches or
-/// `SHADER_INTERN_TABLE`.
+/// Builds an ephemeral compute `Arc<Shader>` preserving `hash` without touching
+/// disk caches or `INTERN_MAP`.
 pub(crate) fn synthetic_compute_shader(hash: &str, translated: Translated) -> Arc<Shader> {
-    let translated_cell = OnceLock::new();
-    let _ = translated_cell.set(Some(translated));
+    let cell = OnceLock::new();
+    let _ = cell.set(Some(translated));
     Arc::new(Shader {
         stage: "compute",
         hash: hash.to_owned(),
         console_code: Vec::new(),
-        translated: translated_cell,
+        translated: cell,
         baseline: OnceLock::new(),
         masked: OnceLock::new(),
     })
 }
 
-/// Looks up a console shader container by 16-hex short hash: first from the
-/// in-memory `SHADER_INTERN_TABLE`, then optionally from `created-shaders.bin`
-/// on disk (read-only).
-pub(crate) fn lookup_console_container(
-    short_hash: &str,
-    search_disk_store: bool,
-) -> Option<Vec<u8>> {
-    let in_memory = SHADER_INTERN_TABLE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .and_then(|map| {
+/// Retrieves raw console shader bytes by 16-hex short hash from memory or optionally disk.
+pub(crate) fn lookup_console_container(short_hash: &str, check_disk: bool) -> Option<Vec<u8>> {
+    let hit = {
+        let guard = INTERN_MAP.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|map| {
             map.values()
-                .find(|entry| entry.hash == short_hash)
-                .map(|entry| entry.console_code.clone())
-        });
-    if in_memory.is_some() {
-        return in_memory;
+                .find(|sh| sh.hash == short_hash)
+                .map(|sh| sh.console_code.clone())
+        })
+    };
+    if hit.is_some() {
+        return hit;
     }
-    if search_disk_store {
+    if check_disk {
         created::listed_container(short_hash)
     } else {
         None
     }
 }
 
-/// Synthesizes a minimal quad-mask pixel stage for depth-only pipelines lacking a pixel shader.
-pub(crate) fn quad_mask_stage(front_stage: &Shader) -> Option<Arc<Shader>> {
-    let host_ps = match pegasus_shader::emit::quad_mask_ps(&front_stage.translated()?.host.dxil) {
+/// Synthesizes a minimal quad-mask pixel stage for depth-only pipelines.
+pub(crate) fn quad_mask_stage(front: &Shader) -> Option<Arc<Shader>> {
+    let front_dxil = &front.translated()?.host.dxil;
+    let host_ps = match pegasus_shader::emit::quad_mask_ps(front_dxil) {
         Ok(ps) => ps,
         Err(err) => {
             tracing::warn!(
-                front_hash = %front_stage.hash,
+                front_hash = %front.hash,
                 reason = %err,
                 "failed synthesizing quad-mask pixel stage"
             );
             return None;
         }
     };
-
-    let translated_cell = OnceLock::new();
-    let _ = translated_cell.set(Some(Translated {
+    let cell = OnceLock::new();
+    let _ = cell.set(Some(Translated {
         host: host_ps,
         used: Vec::new(),
         writes: false,
@@ -582,34 +594,31 @@ pub(crate) fn quad_mask_stage(front_stage: &Shader) -> Option<Arc<Shader>> {
         from_override: false,
         override_variant: "stock",
     }));
-
-    let synthesized = Shader {
+    Some(Arc::new(Shader {
         stage: "pixel",
-        hash: format!("{}-quad-mask", front_stage.hash),
+        hash: format!("{}-quad-mask", front.hash),
         console_code: Vec::new(),
-        translated: translated_cell,
+        translated: cell,
         baseline: OnceLock::new(),
         masked: OnceLock::new(),
-    };
-    Some(Arc::new(synthesized))
+    }))
 }
 
-fn build_standalone_replacement(
+fn is_primary_hw_stage(stage: HwStage) -> bool {
+    matches!(stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs)
+}
+
+fn synthesize_standalone_override(
     container_bytes: &[u8],
     hash_hex: &str,
-    stage_tag: &str,
+    stage_name: &str,
 ) -> Option<Translated> {
     let parsed = Container::parse(container_bytes).ok()?;
-    let dxil_sec = parsed.part(FourCC::DXIL)?;
-    let progs = pegasus_shader::native_programs(dxil_sec.data).ok()?;
-    let target = progs.iter().find(|p| {
-        matches!(
-            p.stage,
-            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-        )
-    })?;
-    let host = crate::shader_replace::without_translation(hash_hex, stage_tag, target)?;
-    Some(assemble_translated(host, progs))
+    let dxil = parsed.part(FourCC::DXIL)?;
+    let programs = pegasus_shader::native_programs(dxil.data).ok()?;
+    let primary = programs.iter().find(|p| is_primary_hw_stage(p.stage))?;
+    let host = crate::shader_replace::without_translation(hash_hex, stage_name, primary)?;
+    Some(assemble_translated(host, programs))
 }
 
 fn translate_container(
@@ -618,9 +627,9 @@ fn translate_container(
     allow_space2: bool,
 ) -> Result<Translated, String> {
     crate::descriptor::host::probe_view_limit();
-    let parsed = Container::parse(container_bytes).map_err(|err| err.to_string())?;
-    let progs = match parsed.part(FourCC::DXIL) {
-        Some(sec) => pegasus_shader::native_programs(sec.data).map_err(|err| err.to_string())?,
+    let parsed = Container::parse(container_bytes).map_err(|e| e.to_string())?;
+    let programs = match parsed.part(FourCC::DXIL) {
+        Some(part) => pegasus_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     let host = if quad_mask {
@@ -630,158 +639,157 @@ fn translate_container(
     } else {
         crate::shader_cache::host_shader_baseline(container_bytes)?
     };
-    Ok(assemble_translated(host, progs))
+    Ok(assemble_translated(host, programs))
 }
 
-pub(crate) fn assemble_translated(host: HostShader, progs: Vec<NativeProgram>) -> Translated {
-    let mut writes_buffers = progs.is_empty();
-    let mut writes_raw_va = progs.is_empty();
-    let mut writes_textures = progs.is_empty();
-    let mut group_threads = None;
+/// Combines a translated [`HostShader`] with static RDNA write and resource usage analysis.
+pub(crate) fn assemble_translated(host: HostShader, programs: Vec<NativeProgram>) -> Translated {
+    let unknown_empty = programs.is_empty();
+    let mut writes_buf = unknown_empty;
+    let mut writes_va = unknown_empty;
+    let mut writes_img = unknown_empty;
+    let mut cs_threads = None;
+    let mut primary_used = None;
 
-    for prog in &progs {
-        let flags = classify_rdna_writes(prog);
-        writes_buffers |= flags.buffer_or_global;
-        writes_raw_va |= flags.raw_address;
-        writes_textures |= flags.image_uav;
-        if let StageIo::Cs(cs_io) = prog.io {
-            group_threads = Some(cs_io.threads);
+    for prog in programs {
+        let access = inspect_rdna_stores(&prog);
+        writes_buf |= access.buffers;
+        writes_va |= access.raw_va;
+        writes_img |= access.images;
+        if let StageIo::Cs(io) = prog.io {
+            cs_threads = Some(io.threads);
+        }
+        if primary_used.is_none() && is_primary_hw_stage(prog.stage) {
+            primary_used = Some(prog.used);
         }
     }
 
-    let used_resources = progs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-
     Translated {
         host,
-        used: used_resources,
-        writes: writes_buffers,
-        writes_by_address: writes_raw_va,
-        writes_images: writes_textures,
-        group_size: group_threads,
+        used: primary_used.unwrap_or_default(),
+        writes: writes_buf,
+        writes_by_address: writes_va,
+        writes_images: writes_img,
+        group_size: cs_threads,
         from_override: false,
         override_variant: "stock",
     }
 }
 
-struct WriteCapabilities {
-    buffer_or_global: bool,
-    raw_address: bool,
-    image_uav: bool,
+struct StoreProfile {
+    buffers: bool,
+    raw_va: bool,
+    images: bool,
 }
 
-fn classify_rdna_writes(prog: &NativeProgram) -> WriteCapabilities {
-    let Ok(insns) = decode_rdna(&prog.code) else {
-        return WriteCapabilities {
-            buffer_or_global: true,
-            raw_address: true,
-            image_uav: true,
+fn inspect_rdna_stores(prog: &NativeProgram) -> StoreProfile {
+    let Ok(instructions) = decode_rdna(&prog.code) else {
+        return StoreProfile {
+            buffers: true,
+            raw_va: true,
+            images: true,
         };
     };
 
-    let mut caps = WriteCapabilities {
-        buffer_or_global: false,
-        raw_address: false,
-        image_uav: false,
+    let mut prof = StoreProfile {
+        buffers: false,
+        raw_va: false,
+        images: false,
     };
 
-    for insn in &insns {
-        let mnemonic = insn.name();
+    for insn in &instructions {
+        let op = insn.name();
         match insn.encoding {
             Encoding::Mubuf | Encoding::Mtbuf => {
-                if mnemonic.is_none_or(is_non_scratch_write) {
-                    caps.buffer_or_global = true;
+                if op.is_none_or(is_memory_store_op) {
+                    prof.buffers = true;
                 }
             }
             Encoding::Flat | Encoding::Global | Encoding::Smem => {
-                if mnemonic.is_none_or(is_non_scratch_write) {
-                    caps.buffer_or_global = true;
-                    caps.raw_address = true;
+                if op.is_none_or(is_memory_store_op) {
+                    prof.buffers = true;
+                    prof.raw_va = true;
                 }
             }
             Encoding::Mimg => {
-                if mnemonic.is_none_or(|m| m.contains("store") || m.contains("atomic")) {
-                    caps.image_uav = true;
+                if op.is_none_or(|m| m.contains("store") || m.contains("atomic")) {
+                    prof.images = true;
                 }
             }
             Encoding::Sop1 => {
-                if mnemonic.is_none_or(|m| matches!(m, "s_setpc_b64" | "s_swappc_b64")) {
-                    caps.buffer_or_global = true;
-                    caps.raw_address = true;
+                if op.is_none_or(|m| matches!(m, "s_setpc_b64" | "s_swappc_b64")) {
+                    prof.buffers = true;
+                    prof.raw_va = true;
                 }
             }
             _ => {}
         }
     }
-    caps
+    prof
 }
 
-fn is_non_scratch_write(mnemonic: &str) -> bool {
+fn is_memory_store_op(mnemonic: &str) -> bool {
     (mnemonic.contains("store") || mnemonic.contains("atomic")) && !mnemonic.contains("scratch")
 }
 
-/// Identifies `XboxBvhBuilder.dll` compute pipelines (spilled user-data tables), which are
-/// intercepted at the HLE BVH layer and never compiled on the host GPU.
+/// Detects `XboxBvhBuilder.dll` compute pipelines (spilled user data), intercepted at HLE BVH.
 fn is_bvh_builder_pipeline(stages: &[Arc<Shader>]) -> bool {
-    let [single] = stages else {
+    let [only] = stages else {
         return false;
     };
-    if single.stage != "compute" {
+    if only.stage != "compute" {
         return false;
     }
-    let Ok(parsed) = Container::parse(&single.console_code) else {
+    let Ok(parsed) = Container::parse(&only.console_code) else {
         return false;
     };
-    parsed
-        .part(FourCC::DXIL)
-        .and_then(|sec| pegasus_shader::native_programs(sec.data).ok())
+    let Some(dxil) = parsed.part(FourCC::DXIL) else {
+        return false;
+    };
+    pegasus_shader::native_programs(dxil.data)
+        .ok()
         .is_some_and(|progs| progs.iter().any(pegasus_shader::spill::is_spilled))
 }
 
+/// Emulated `ID3D12PipelineState` object keeping console ABI (`header` at `+0x00`,
+/// `packet` at `+0x10`).
 #[repr(C)]
-struct Pipeline {
-    object: Object,
+struct ConsolePipeline {
+    header: Object,
     packet: [u32; 8],
+    is_bvh_builder: bool,
+    bound_once: AtomicBool,
+    primary_pending: Arc<make::Pending>,
+    quad_pending: OnceLock<Arc<make::Pending>>,
     shaders: Vec<Arc<Shader>>,
-    bound: AtomicBool,
-    host: Arc<make::Pending>,
-    masked_host: OnceLock<Arc<make::Pending>>,
-    builder: bool,
 }
-const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+const _: () = assert!(offset_of!(ConsolePipeline, packet) == 0x10);
 
-fn pipeline<'a>(this: This) -> &'a Pipeline {
-    // SAFETY: caller passes a live COM pointer returned by one of our pipeline creation entrypoints.
-    unsafe { &*this.cast::<Pipeline>() }
+#[inline]
+fn pipeline<'a>(ptr: This) -> &'a ConsolePipeline {
+    // SAFETY: Internal callers pass only live pointers returned by our pipeline factories.
+    unsafe { &*ptr.cast::<ConsolePipeline>() }
 }
 
-/// Returns whether the title pipeline `this` belongs to the console BVH builder DLL.
-pub(crate) fn is_builder(this: This) -> bool {
-    !this.is_null() && pipeline(this).builder
+/// Returns whether `ptr` is an intercepted console BVH-builder compute pipeline.
+pub(crate) fn is_builder(ptr: This) -> bool {
+    !ptr.is_null() && pipeline(ptr).is_bvh_builder
 }
 
-/// Records the first command-list bind of `this` at trace level.
-pub(crate) fn bound(this: This) {
-    if this.is_null() {
+/// Logs the first command-list bind of `ptr` at TRACE level.
+pub(crate) fn bound(ptr: This) {
+    if ptr.is_null() {
         return;
     }
-    let obj = pipeline(this);
-    if obj.bound.swap(true, Ordering::Relaxed) {
+    let pso = pipeline(ptr);
+    if pso.bound_once.swap(true, Ordering::Relaxed) {
         return;
     }
-    let frame_idx = crate::frame::frame_index();
-    for sh in &obj.shaders {
+    let frame = crate::frame::frame_index();
+    for sh in &pso.shaders {
         tracing::trace!(
-            pso = ?this,
-            frame = frame_idx,
+            pso = ?ptr,
+            frame,
             stage = sh.stage,
             bytes = sh.console_code.len(),
             hash = %sh.hash,
@@ -790,33 +798,33 @@ pub(crate) fn bound(this: This) {
     }
 }
 
-/// Returns the ready host pipeline for `this`, waiting or queuing compilation as needed.
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+/// Returns the host pipeline for `ptr`, awaiting or queuing compilation if still pending.
+pub(crate) fn host_pipeline<'a>(ptr: This) -> Option<&'a host::HostPipeline> {
+    if ptr.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(&pipeline(ptr).primary_pending)
 }
 
-/// Returns the quad-sample-masked host pipeline variant for `this`, queuing it on first ask.
-pub(crate) fn masked_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+/// Returns the quad-sample-masked host pipeline variant for `ptr`, queuing it lazily.
+pub(crate) fn masked_pipeline<'a>(ptr: This) -> Option<&'a host::HostPipeline> {
+    if ptr.is_null() {
         return None;
     }
-    let obj = pipeline(this);
-    let pending = obj
-        .masked_host
-        .get_or_init(|| make::shared(make::Pending::quad_of(&obj.host)));
+    let pso = pipeline(ptr);
+    let pending = pso
+        .quad_pending
+        .get_or_init(|| make::shared(make::Pending::quad_of(&pso.primary_pending)));
     make::ready(pending)
 }
 
-/// Number of host pipelines queued and not yet finished.
+/// Count of queued host pipelines not yet finished.
 #[inline]
 pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Returns `[compiled_fresh, loaded_blob, active_making, queued_waiting]` for the perf overlay.
+/// Returns `[compiled_fresh, loaded_blob, active_workers, queued_waiting]` for overlays.
 #[inline]
 pub(crate) fn pso_counts() -> [u64; 4] {
     [
@@ -827,60 +835,61 @@ pub(crate) fn pso_counts() -> [u64; 4] {
     ]
 }
 
-fn parse_skip_list(raw: &str) -> Vec<String> {
-    let mut parsed = Vec::new();
-    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if entry.len() == 16 && entry.bytes().all(|b| b.is_ascii_hexdigit()) {
-            parsed.push(entry.to_ascii_lowercase());
+fn parse_skip_hashes(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.push(token.to_ascii_lowercase());
         } else {
             tracing::warn!(
-                token = entry,
+                token,
                 "ignoring malformed PEGASUS_SKIP_PIPELINES entry (expected 16 hex chars)"
             );
         }
     }
-    parsed
+    out
 }
 
 fn skipped_shader(stages: &[Arc<Shader>]) -> Option<&str> {
-    static SKIP_SET: OnceLock<Vec<String>> = OnceLock::new();
-    let list = SKIP_SET.get_or_init(|| {
-        let env_val = pegasus_core::env::var("PEGASUS_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_list(&env_val)
+    static SKIP_LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = SKIP_LIST.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_SKIP_PIPELINES").unwrap_or_default();
+        parse_skip_hashes(&raw)
     });
-    if list.is_empty() {
+    if hashes.is_empty() {
         return None;
     }
-    stages
-        .iter()
-        .find(|sh| list.iter().any(|h| h == &sh.hash))
-        .map(|sh| sh.hash.as_str())
+    for sh in stages {
+        if hashes.iter().any(|target| target == &sh.hash) {
+            return Some(sh.hash.as_str());
+        }
+    }
+    None
 }
 
-/// Returns whether any stage of `this` is excluded via `PEGASUS_SKIP_PIPELINES`.
-pub(crate) fn is_skipped(this: This) -> bool {
-    let listed = !this.is_null();
-    listed && skipped_shader(&pipeline(this).shaders).is_some()
+/// Reports whether any shader in `ptr` is skipped via `PEGASUS_SKIP_PIPELINES`.
+pub(crate) fn is_skipped(ptr: This) -> bool {
+    !ptr.is_null() && skipped_shader(&pipeline(ptr).shaders).is_some()
 }
 
 #[cfg(feature = "diagnostics")]
-pub(crate) fn note_drop(this: This) {
-    let reason = if this.is_null() {
-        Some("no pipeline bound".to_owned())
+pub(crate) fn note_drop(ptr: This) {
+    let why = if ptr.is_null() {
+        Some(String::from("no pipeline bound"))
     } else {
-        let obj = pipeline(this);
-        if let Some(hash_str) = skipped_shader(&obj.shaders) {
-            Some(format!("skipped shader {hash_str}"))
+        let pso = pipeline(ptr);
+        if let Some(h) = skipped_shader(&pso.shaders) {
+            Some(format!("skipped shader {h}"))
         } else {
-            let missing_why = make::missing(&obj.host);
-            if missing_why.as_deref() == Some("being made") {
-                make::note_dropped(&obj.host);
+            let missing = make::missing(&pso.primary_pending);
+            if missing.as_deref() == Some("being made") {
+                make::note_dropped(&pso.primary_pending);
             }
-            missing_why
+            missing
         }
     };
-    if let Some(text) = reason {
-        note_why_of(this, text);
+    if let Some(reason) = why {
+        note_why_of(ptr, reason);
     }
 }
 
@@ -890,301 +899,281 @@ pub(crate) fn note_why(reason: String) {
 }
 
 #[cfg(feature = "diagnostics")]
-pub(crate) fn note_why_of(this: This, reason: String) {
+pub(crate) fn note_why_of(ptr: This, reason: String) {
     crate::capture::op(0, || {
         let mut line = format!("DROPPED {reason}");
-        if !this.is_null() {
-            let obj = pipeline(this);
-            for sh in &obj.shaders {
-                line += " | ";
-                line += &sh.hash;
-                if obj.builder {
+        if !ptr.is_null() {
+            let pso = pipeline(ptr);
+            for sh in &pso.shaders {
+                line.push_str(" | ");
+                line.push_str(&sh.hash);
+                if pso.is_bvh_builder {
                     line.push_str(" (bvh-builder)");
                 }
             }
         }
         line
     });
-    let mut table = DROP_REASONS.lock().unwrap_or_else(|p| p.into_inner());
-    *table
+    let mut guard = DROP_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard
         .get_or_insert_with(HashMap::new)
         .entry(reason)
-        .or_default() += 1;
+        .or_insert(0) += 1;
 }
 
 #[cfg(feature = "diagnostics")]
 #[inline]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drained = DROP_REASONS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    let mut entries: Vec<(String, u64)> = drained.into_iter().flatten().collect();
-    entries.sort_unstable_by(|lhs, rhs| rhs.1.cmp(&lhs.1).then_with(|| lhs.0.cmp(&rhs.0)));
-    entries
+    let map = DROP_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut rows: Vec<(String, u64)> = map.into_iter().flatten().collect();
+    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows
 }
 
-fn intern_bytecode(stage: &'static str, bc: &Bytecode) -> Option<Arc<Shader>> {
+fn load_stage_bytecode(stage: &'static str, bc: &Bytecode) -> Option<Arc<Shader>> {
     if bc.code.is_null() || bc.size == 0 {
         return None;
     }
-    // SAFETY: caller supplies a valid bytecode buffer of `bc.size` bytes for the duration of the call.
-    let bytes = unsafe { std::slice::from_raw_parts(bc.code, bc.size) };
-    Some(shader(stage, bytes))
+    // SAFETY: Caller supplies a valid bytecode slice of `bc.size` bytes for this COM call.
+    let raw = unsafe { std::slice::from_raw_parts(bc.code, bc.size) };
+    Some(shader(stage, raw))
 }
 
-fn finalize_pipeline(
-    stages: Vec<Arc<Shader>>,
-    gfx_state: Option<Arc<host::TitleGraphics>>,
-    mut catalog_rec: created::PsoRecord,
+fn create_pipeline_object(
+    shaders: Vec<Arc<Shader>>,
+    gfx: Option<Arc<host::TitleGraphics>>,
+    mut record: created::PsoRecord,
     iid: *const Iid,
     out_obj: *mut This,
 ) -> HRESULT {
-    tracing::trace!(?stages, "creating title pipeline");
-    let pending = make::Pending::new(stages.clone(), gfx_state);
-    let bvh_builder = is_bvh_builder_pipeline(&stages);
+    tracing::trace!(?shaders, "creating title pipeline");
+    let pending = make::Pending::new(shaders.clone(), gfx);
+    let bvh_flag = is_bvh_builder_pipeline(&shaders);
 
-    let shared_pending = if bvh_builder || stages.is_empty() {
+    let shared_handle = if bvh_flag || shaders.is_empty() {
         Arc::new(pending)
     } else {
-        for sh in &stages {
-            catalog_rec.shader(sh);
+        for sh in &shaders {
+            record.shader(sh);
         }
-        created::note(pending.run_key(), &catalog_rec, &stages);
+        created::note(pending.run_key(), &record, &shaders);
         make::created(pending)
     };
 
-    let boxed = Box::new(Pipeline {
-        object: Object::new(&FUNCTIONS),
+    let boxed = Box::new(ConsolePipeline {
+        header: Object::new(&PSO_VTABLE),
         packet: [0; 8],
-        shaders: stages,
-        bound: AtomicBool::new(false),
-        host: shared_pending,
-        masked_host: OnceLock::new(),
-        builder: bvh_builder,
+        is_bvh_builder: bvh_flag,
+        bound_once: AtomicBool::new(false),
+        primary_pending: shared_handle,
+        quad_pending: OnceLock::new(),
+        shaders,
     });
     object::hand_out(PIPELINE, boxed, iid, &PIPELINE_IIDS, out_obj)
 }
 
 /// `ID3D12Device::CreateGraphicsPipelineState`.
 pub(crate) extern "system" fn create_graphics(
-    _: This,
+    _dev: This,
     desc_ptr: *const GraphicsHead,
     iid: *const Iid,
     out_obj: *mut This,
 ) -> HRESULT {
-    // SAFETY: title provides descriptor pointer; null returns E_INVALIDARG.
+    // SAFETY: Null pointer returns `E_INVALIDARG`.
     let Some(desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let stages: Vec<Arc<Shader>> = GRAPHICS_STAGE_NAMES
+    let stages: Vec<Arc<Shader>> = LEGACY_GFX_STAGES
         .iter()
         .zip(&desc.stages)
-        .filter_map(|(&name, bc)| intern_bytecode(name, bc))
+        .filter_map(|(&name, bc)| load_stage_bytecode(name, bc))
         .collect();
-    finalize_pipeline(stages, None, created::PsoRecord::new(false), iid, out_obj)
+    create_pipeline_object(stages, None, created::PsoRecord::new(false), iid, out_obj)
 }
 
 /// `ID3D12Device::CreateComputePipelineState`.
 pub(crate) extern "system" fn create_compute(
-    _: This,
+    _dev: This,
     desc_ptr: *const ComputeHead,
     iid: *const Iid,
     out_obj: *mut This,
 ) -> HRESULT {
-    // SAFETY: title provides descriptor pointer; null returns E_INVALIDARG.
+    // SAFETY: Null pointer returns `E_INVALIDARG`.
     let Some(desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let stages: Vec<Arc<Shader>> = intern_bytecode("compute", &desc.stage)
+    let stages: Vec<Arc<Shader>> = load_stage_bytecode("compute", &desc.stage)
         .into_iter()
         .collect();
-    finalize_pipeline(stages, None, created::PsoRecord::new(false), iid, out_obj)
+    create_pipeline_object(stages, None, created::PsoRecord::new(false), iid, out_obj)
 }
 
-/// `ID3D12Device::CreateComputePipelineStateX` (vtable offset 0x1f0).
+/// `ID3D12Device::CreateComputePipelineStateX` (vtable offset `0x1f0`).
 pub(crate) extern "system" fn create_compute_x(
-    this: This,
+    dev: This,
     desc_ptr: *const ComputeHead,
     _ext_count: u32,
-    _ext_ptr: *const u8,
+    _ext_data: *const u8,
     iid: *const Iid,
     out_obj: *mut This,
 ) -> HRESULT {
-    create_compute(this, desc_ptr, iid, out_obj)
+    create_compute(dev, desc_ptr, iid, out_obj)
 }
 
-struct SubobjectLayout {
-    byte_len: usize,
-    shader_stage: Option<&'static str>,
+struct StreamChunkInfo {
+    size: usize,
+    stage: Option<&'static str>,
 }
 
-fn subobject_layout(kind: u32) -> Option<SubobjectLayout> {
-    let shader_sub = |stage_name| {
-        Some(SubobjectLayout {
-            byte_len: 24,
-            shader_stage: Some(stage_name),
-        })
+fn describe_stream_subobject(tag: u32) -> Option<StreamChunkInfo> {
+    let (size, stage) = match tag {
+        1 => (24, Some("vertex")),
+        2 => (24, Some("pixel")),
+        3 => (24, Some("domain")),
+        4 => (24, Some("hull")),
+        5 => (24, Some("geometry")),
+        6 => (24, Some("compute")),
+        23 => (24, Some("amplification")),
+        24 => (24, Some("mesh")),
+        0 | 17 => (16, None),
+        12 | 19 => (24, None),
+        22 => (32, None),
+        7 | 15 => (40, None),
+        10 => (48, None),
+        11 => (56, None),
+        21 => (64, None),
+        8 => (336, None),
+        9 | 13 | 14 | 16 | 18 | 20 => (8, None),
+        _ => return None,
     };
-    let plain = |len| {
-        Some(SubobjectLayout {
-            byte_len: len,
-            shader_stage: None,
-        })
-    };
-    match kind {
-        1 => shader_sub("vertex"),
-        2 => shader_sub("pixel"),
-        3 => shader_sub("domain"),
-        4 => shader_sub("hull"),
-        5 => shader_sub("geometry"),
-        6 => shader_sub("compute"),
-        23 => shader_sub("amplification"),
-        24 => shader_sub("mesh"),
-        0 | 17 => plain(16),
-        12 | 19 => plain(24),
-        22 => plain(32),
-        7 | 15 => plain(40),
-        10 => plain(48),
-        11 => plain(56),
-        21 => plain(64),
-        8 => plain(336),
-        9 | 13 | 14 | 16 | 18 | 20 => plain(8),
-        _ => None,
-    }
+    Some(StreamChunkInfo { size, stage })
 }
 
-fn checked_subobject_end(offset: usize, sub_len: usize, stream_len: usize) -> Option<usize> {
-    let next = offset.checked_add(sub_len)?;
-    (next <= stream_len).then_some(next)
+fn checked_chunk_end(offset: usize, chunk_len: usize, total_len: usize) -> Option<usize> {
+    offset
+        .checked_add(chunk_len)
+        .filter(|&end| end <= total_len)
 }
 
 /// `ID3D12Device2::CreatePipelineState` (pipeline state subobject stream).
 pub(crate) extern "system" fn create_stream(
-    _: This,
+    _dev: This,
     desc_ptr: *const StreamDesc,
     iid: *const Iid,
     out_obj: *mut This,
 ) -> HRESULT {
-    // SAFETY: title passes StreamDesc pointer; null rejected.
+    // SAFETY: Null pointer returns `E_INVALIDARG`.
     let Some(desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
-    if desc.stream.is_null() {
+    if desc.data_ptr.is_null() {
         return E_INVALIDARG;
     }
 
     let mut stages = Vec::new();
-    let mut gfx_state = host::TitleGraphics::default();
-    let mut catalog_rec = created::PsoRecord::new(true);
-    let mut cursor = 0usize;
+    let mut gfx = host::TitleGraphics::default();
+    let mut rec = created::PsoRecord::new(true);
+    let mut pos = 0usize;
 
-    while desc.size.checked_sub(cursor).is_some_and(|rem| rem >= 8) {
-        // SAFETY: verified at least 8 bytes remain in the title's stream buffer.
-        let tag = unsafe { desc.stream.add(cursor).cast::<u32>().read_unaligned() };
-        let Some(layout) = subobject_layout(tag) else {
+    while desc.byte_len.saturating_sub(pos) >= 8 {
+        // SAFETY: Verified at least 8 bytes remain in stream buffer.
+        let tag = unsafe { desc.data_ptr.add(pos).cast::<u32>().read_unaligned() };
+        let Some(chunk) = describe_stream_subobject(tag) else {
             tracing::warn!(
                 subobject_tag = tag,
-                offset = cursor,
+                offset = pos,
                 "encountered unknown pipeline stream subobject; stopping stream parse"
             );
             break;
         };
-        let Some(next_cursor) = checked_subobject_end(cursor, layout.byte_len, desc.size) else {
+        let Some(next_pos) = checked_chunk_end(pos, chunk.size, desc.byte_len) else {
             tracing::warn!(
                 subobject_tag = tag,
-                offset = cursor,
-                subobject_bytes = layout.byte_len,
-                stream_bytes = desc.size,
+                offset = pos,
+                subobject_bytes = chunk.size,
+                stream_bytes = desc.byte_len,
                 "truncated pipeline stream subobject; rejecting stream"
             );
             return E_INVALIDARG;
         };
 
-        // SAFETY: verified `[cursor..next_cursor]` lies wholly inside `desc.stream`.
-        let sub_ptr = unsafe { desc.stream.add(cursor) };
-        if let Some(stage_name) = layout.shader_stage {
-            // SAFETY: shader subobject stores D3D12_SHADER_BYTECODE at +8.
+        // SAFETY: Verified `[pos..next_pos]` lies inside `desc.data_ptr`.
+        let sub_ptr = unsafe { desc.data_ptr.add(pos) };
+        if let Some(stage_label) = chunk.stage {
+            // SAFETY: Shader subobject stores `D3D12_SHADER_BYTECODE` at `+8`.
             let bc = unsafe { &*sub_ptr.add(8).cast::<Bytecode>() };
-            if let Some(interned) = intern_bytecode(stage_name, bc) {
-                stages.push(interned);
+            if let Some(sh) = load_stage_bytecode(stage_label, bc) {
+                stages.push(sh);
             }
         }
-        // SAFETY: `sub_ptr` points to a complete subobject of `tag` spanning `layout.byte_len` bytes.
+        // SAFETY: Complete stream subobject of type `tag` spanning `chunk.size` bytes.
         unsafe {
-            if gfx_state.read(tag, sub_ptr) {
-                catalog_rec.subobject(tag, sub_ptr, layout.byte_len);
+            if gfx.read(tag, sub_ptr) {
+                rec.subobject(tag, sub_ptr, chunk.size);
             }
         }
-        cursor = next_cursor;
+        pos = next_pos;
     }
 
-    finalize_pipeline(stages, Some(Arc::new(gfx_state)), catalog_rec, iid, out_obj)
+    create_pipeline_object(stages, Some(Arc::new(gfx)), rec, iid, out_obj)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
-    object::answer(PIPELINE, iid, found, out)
+extern "system" fn com_query_pso(ptr: This, riid: *const Iid, pp_out: *mut This) -> HRESULT {
+    let hit = object::is(riid, &PIPELINE_IIDS).then_some(ptr);
+    object::answer(PIPELINE, riid, hit, pp_out)
 }
 
-extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+extern "system" fn release(ptr: This) -> u32 {
+    object::release_boxed::<ConsolePipeline>(ptr)
 }
 
-static FUNCTIONS: Table<24> = {
-    let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
-    f[0] = query as *const ();
-    f[2] = release as *const ();
-    f[7] = object::parent_device as *const ();
-    Table(f)
-};
+const fn build_pso_vtable() -> Table<24> {
+    let mut slots = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
+    slots[0] = com_query_pso as *const ();
+    slots[2] = release as *const ();
+    slots[7] = object::parent_device as *const ();
+    Table(slots)
+}
 
-/// Schedules asynchronous catalog persistence via the blob writer thread.
+static PSO_VTABLE: Table<24> = build_pso_vtable();
+
 #[inline]
 pub(crate) fn schedule_catalog_save() {
     blobs::schedule_catalog_flush();
 }
 
-/// Summarizes in-flight PSO compilations for device-removal crash diagnostics.
 #[inline]
 pub(crate) fn removal_note() -> String {
     blobs::in_flight_summary()
 }
 
-/// Installs the stack-dump callback used by the stall detector.
 pub fn stacks_at_stall(dump_fn: fn()) {
     crate::stall::stacks_with(dump_fn);
 }
 
-/// Configures the on-disk pipeline cache directory.
 pub fn use_pipeline_cache(cache_dir: PathBuf) {
     blobs::use_pipeline_cache(cache_dir);
 }
 
-/// Registers the title's watchdog heartbeat address for pipeline compilation feeding.
 pub fn feed_watchdog_at(heartbeat_addr: usize) {
     make::feed_watchdog_at(heartbeat_addr);
 }
 
-/// Returns whether title menu input is held while initial pipelines compile.
 #[inline]
 pub fn input_held() -> bool {
     make::input_held()
 }
 
-/// Blocks the calling title thread until all queued pipelines finish compiling.
 #[inline]
 pub fn block_until_built() {
     make::block_until_built();
 }
 
-/// Performs pre-device pipeline cache environment setup (e.g. `VKD3D_CONFIG` on Wine).
 #[inline]
 pub(crate) fn set_up_cache_env() {
     blobs::set_up_host_cache();
 }
 
-/// Drains pending blob writes and flushes pipeline catalogs at process exit.
 #[inline]
 pub fn save_pipeline_cache() {
     blobs::settle_writes();
@@ -1201,9 +1190,9 @@ pub(crate) fn blob_totals_report() {
 #[inline]
 pub(crate) fn lds_sync_report() {
     tracing::debug!(
-        shaders = STAT_LDS_MEETINGS[0].load(Ordering::Relaxed),
-        barriers_kept = STAT_LDS_MEETINGS[1].load(Ordering::Relaxed),
-        barriers_elided = STAT_LDS_MEETINGS[2].load(Ordering::Relaxed),
+        shaders = LDS_SYNC_STATS[0].load(Ordering::Relaxed),
+        barriers_kept = LDS_SYNC_STATS[1].load(Ordering::Relaxed),
+        barriers_elided = LDS_SYNC_STATS[2].load(Ordering::Relaxed),
         "wave64->2xwave32 LDS synchronization totals"
     );
 }
@@ -1211,14 +1200,14 @@ pub(crate) fn lds_sync_report() {
 #[cfg(feature = "diagnostics")]
 #[inline]
 pub(crate) fn cross_lane_report() {
-    let val = |idx: usize| STAT_LANE_READS[idx].load(Ordering::Relaxed);
+    let read = |idx: usize| CROSS_LANE_STATS[idx].load(Ordering::Relaxed);
     tracing::debug!(
-        quad_ps_shaders = val(0),
-        quad_ps_ops = val(1),
-        cs_grad_shaders = val(2),
-        cs_grad_ops = val(3),
-        cs_bpermute_shaders = val(4),
-        cs_bpermute_ops = val(5),
+        quad_ps_shaders = read(0),
+        quad_ps_ops = read(1),
+        cs_grad_shaders = read(2),
+        cs_grad_ops = read(3),
+        cs_bpermute_shaders = read(4),
+        cs_bpermute_ops = read(5),
         "cross-lane emulation totals"
     );
 }
@@ -1227,28 +1216,29 @@ pub(crate) fn cross_lane_report() {
 #[inline]
 pub(crate) fn kill_sites_report() {
     tracing::debug!(
-        pixel_shaders = STAT_LIVE_QUADS[0].load(Ordering::Relaxed),
-        kill_sites = STAT_LIVE_QUADS[1].load(Ordering::Relaxed),
+        pixel_shaders = QUAD_KILL_STATS[0].load(Ordering::Relaxed),
+        kill_sites = QUAD_KILL_STATS[1].load(Ordering::Relaxed),
         "live-quad kill preservation totals"
     );
 }
 
+// Stream bounds checking and skip-list parsing unit tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod unit_tests {
+    use super::{checked_chunk_end, parse_skip_hashes};
 
     #[test]
-    fn subobject_bounds_reject_overflow_and_truncation() {
-        assert_eq!(checked_subobject_end(0, 8, 8), Some(8));
-        assert_eq!(checked_subobject_end(8, 8, 16), Some(16));
-        assert_eq!(checked_subobject_end(8, 9, 16), None);
-        assert_eq!(checked_subobject_end(usize::MAX, 1, usize::MAX), None);
-        assert_eq!(checked_subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    fn stream_bounds_reject_truncation_and_overflow() {
+        assert_eq!(checked_chunk_end(0, 8, 8), Some(8));
+        assert_eq!(checked_chunk_end(8, 8, 16), Some(16));
+        assert_eq!(checked_chunk_end(8, 9, 16), None);
+        assert_eq!(checked_chunk_end(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(checked_chunk_end(usize::MAX - 3, 8, usize::MAX), None);
     }
 
     #[test]
-    fn skip_hash_parser_filters_invalid_tokens() {
-        let parsed = parse_skip_list("0123456789ABCDEF, invalid , fedcba9876543210, 1234");
-        assert_eq!(parsed, vec!["0123456789abcdef", "fedcba9876543210"]);
+    fn skip_list_parser_normalizes_valid_hex_tokens() {
+        let hashes = parse_skip_hashes("0123456789ABCDEF, invalid , fedcba9876543210, 1234");
+        assert_eq!(hashes, vec!["0123456789abcdef", "fedcba9876543210"]);
     }
 }

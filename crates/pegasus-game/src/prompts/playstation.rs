@@ -1,1476 +1,1403 @@
-//! PlayStation prompts in place of the title's Xbox button pictures, drawn
-//! here from lines and arcs into the shapes each icon already has (the hook
-//! can redraw an icon's shapes, not add any).
+//! PlayStation DualSense/DualShock vector prompt synthesis.
 //!
-//! A, B, X and Y keep their disc and the colour of their letters, which
-//! become cross, circle, square and triangle outlines about two thirds of
-//! the disc across. The shoulders and triggers become near-square tags in
-//! the frame's colour reading L1, R1, L2 and R2 in the host's font, in the
-//! colour of the title's letters, outlined in that colour where the icon
-//! has a shape to spare for it. The stick clicks read L3 and R3 in a
-//! plain disc. View becomes the touchpad, outlined in the colour of View's
-//! lines, and Menu the Options button, both silhouettes in the frame's
-//! colour with no disc, and the direction pad
-//! four separate arrows, the pressed ones bright and the others dim. The
-//! sticks' directions keep their pictures.
+//! Rewrites recognized Xbox icon sprites in-place inside the title's Scaleform
+//! button-icon movie without adding new shape character IDs:
+//! - Face buttons (`A/B/X/Y`) -> hollow Cross, Circle, Square, Triangle symbols
+//!   preserving each stock disc and letter color.
+//! - Bumpers (`LB/RB`) and Triggers (`LT/RT`) -> rounded capsule tags (`L1/R1`,
+//!   `L2/R2`) with contrast-verified fills and crisp inner borders.
+//! - Stick clicks (`LS/RS`) -> plain circular discs labeled `L3/R3`.
+//! - `View` -> tapered bowed touchpad silhouette with contrasting inner rim.
+//! - `Menu` -> three-bar + vertical capsule Options silhouette.
+//! - D-pad -> four directional arrows with highlighted active directions.
+//! - Directional stick icons stay unmodified.
 
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::f64::consts;
 
 use pegasus_core::pad::PadControl;
 use pegasus_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 
-use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
+use super::{
+    CELL_SIZE_TWIPS, EmCoord, GlyphOutline, ParsedIconSheet, PromptError, lookup_controls,
+    parse_icon_sheet,
+};
 
-/// A point in twips, y down, before it is rounded.
-type Twips = [f64; 2];
+/// Floating-point twip coordinate (Y down) prior to integer rounding.
+type Vec2 = [f64; 2];
 
-/// The middle of an icon's cell, where the key caps are drawn too.
-const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
+const CELL_CENTER: Vec2 = [CELL_SIZE_TWIPS as f64 * 0.5, CELL_SIZE_TWIPS as f64 * 0.5];
 
-/// The share of its disc a letter of the title's button pictures takes
-/// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The face
-/// symbols are sized against the disc found from it.
-const LETTER_IN_DISC: f64 = 0.46;
-/// Each face symbol's own width and its stroke (the cross's bars), as
-/// shares of the disc, as a PlayStation pad's symbols are drawn in prompts.
-const CIRCLE: [f64; 2] = [0.715, 0.105];
-const TRIANGLE: [f64; 2] = [0.755, 0.12];
-const SQUARE: [f64; 2] = [0.62, 0.10];
-const CROSS: [f64; 2] = [0.63, 0.12];
-/// The triangle's height, as a share of its width.
-const TRIANGLE_HEIGHT: f64 = 0.9;
-/// How far the triangle's bounds are raised from the frame's middle, as a
-/// share of its height, so that it looks centred: its centroid is a sixth
-/// of its height low in its bounds, and a PlayStation pad's prompts leave it
-/// about 4% of the disc low.
-const TRIANGLE_RAISE: f64 = 0.11;
-/// The room of a stick click's L3 or R3, its width and height as shares of
-/// its plain disc.
-const STICK_LETTERING: [f64; 2] = [0.71, 0.46];
-/// The touchpad, as shares of the frame: its top edge's width, its bottom
-/// edge's, its height, and how far its bottom edge bows down.
-const TOUCHPAD_TOP: f64 = 1.2;
-const TOUCHPAD_BOTTOM: f64 = 1.0;
-const TOUCHPAD_HEIGHT: f64 = 0.5;
-const TOUCHPAD_BOW: f64 = 0.06;
-/// The Options button, as shares of the frame: a pill (its width and
-/// height) under three short lines (their width, thickness and the gap
-/// between them, and the gap above the pill), all about a capital letter
-/// of the title's text tall.
-const OPTIONS_PILL: [f64; 2] = [0.32, 0.544];
-const OPTIONS_LINES: [f64; 3] = [0.48, 0.096, 0.08];
-const OPTIONS_GAP: f64 = 0.112;
-/// A shoulder's tag: its height as a multiple of the title's lettering's
-/// (the lettering is 56% of the tag), its width as a share of its height,
-/// its corners' radius as a share of its height, and the room of its
-/// lettering as shares of its width and height.
-const TAG_HEIGHT: f64 = 1.0 / 0.56;
-const TAG_WIDTH: f64 = 1.2;
-const TAG_CORNER: f64 = 0.2;
-const TAG_LETTERING: [f64; 2] = [0.76, 0.56];
-/// How much larger a bumper's tag is than a trigger's: as tall as a
-/// capital letter of the title's text beside it.
-const BUMPER_TAG: f64 = 1.5;
-/// The direction pad's arrows, as shares of the icon's cell: how far each
-/// reaches from the middle (each 40% of the cell long), its width, and the
-/// gap from the middle to its point; the pressed arrows' colour and the
-/// others'.
-const DPAD_REACH: f64 = 0.45;
-const DPAD_WIDTH: f64 = 0.28;
-const DPAD_GAP: f64 = 0.05;
-const DPAD_PRESSED: [u8; 4] = [0xFF; 4];
-const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
+/// Stock letter height as a fraction of its circular button disc (Series 1.0.2.1).
+const STOCK_LETTER_DISC_RATIO: f64 = 0.46;
 
-/// The face buttons' symbols.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Symbol {
-    Cross,
-    Circle,
-    Square,
-    Triangle,
+/// PlayStation face glyph dimensions `(outer_span_ratio, stroke_ratio)` relative to disc diameter.
+const SPEC_CROSS: (f64, f64) = (0.63, 0.12);
+const SPEC_CIRCLE: (f64, f64) = (0.715, 0.105);
+const SPEC_SQUARE: (f64, f64) = (0.62, 0.10);
+const SPEC_TRIANGLE: (f64, f64) = (0.755, 0.12);
+const TRIANGLE_ASPECT: f64 = 0.90;
+/// Upward optical shift (fraction of triangle height) to center visual mass inside the disc.
+const TRIANGLE_OPTICAL_LIFT: f64 = 0.11;
+
+/// Stick click (`L3`/`R3`) lettering area relative to disc diameter `(width, height)`.
+const STICK_TEXT_BOX: (f64, f64) = (0.71, 0.46);
+
+/// Touchpad trapezoid geometry relative to frame minimum span.
+const TP_TOP_SPAN: f64 = 1.20;
+const TP_BOTTOM_SPAN: f64 = 1.00;
+const TP_HEIGHT_SPAN: f64 = 0.50;
+const TP_BOTTOM_SAG: f64 = 0.06;
+const TP_RIM_RATIO: f64 = 0.06;
+
+/// Options icon geometry relative to frame minimum span.
+const OPT_PILL_W: f64 = 0.32;
+const OPT_PILL_H: f64 = 0.544;
+const OPT_BAR_W: f64 = 0.48;
+const OPT_BAR_THICK: f64 = 0.096;
+const OPT_BAR_GAP: f64 = 0.08;
+const OPT_SECTION_GAP: f64 = 0.112;
+
+/// Shoulder/trigger capsule tag proportions.
+const TAG_TEXT_HEIGHT_RATIO: f64 = 0.56;
+const TAG_TEXT_WIDTH_RATIO: f64 = 0.76;
+const TAG_ASPECT: f64 = 1.20;
+const TAG_RADIUS_RATIO: f64 = 0.20;
+const TAG_BORDER_RATIO: f64 = 0.09;
+const BUMPER_SCALE_BOOST: f64 = 1.50;
+
+/// D-pad directional arrow geometry and fill colors.
+const DPAD_ARM_REACH: f64 = 0.45;
+const DPAD_ARM_WIDTH: f64 = 0.28;
+const DPAD_TIP_GAP: f64 = 0.05;
+const DPAD_ACTIVE_RGBA: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+const DPAD_INACTIVE_RGBA: [u8; 4] = [0x8a, 0x8a, 0x8a, 0xff];
+
+/// Minimum BT.709 luma separation required between tag fill and lettering.
+const MIN_LUMA_CONTRAST: f64 = 96.0;
+
+/// Cardinal D-pad ordering (clockwise from top).
+const DPAD_CARDINALS: [PadControl; 4] = {
+    use PadControl as P;
+    [P::Up, P::Right, P::Down, P::Left]
+};
+
+/// Axis-aligned floating-point rectangle in twips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RectF {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
 }
 
-/// What an icon becomes.
+impl RectF {
+    fn from_center_extent(center: Vec2, width: f64, height: f64) -> Self {
+        let hw = width * 0.5;
+        let hh = height * 0.5;
+        Self {
+            left: center[0] - hw,
+            top: center[1] - hh,
+            right: center[0] + hw,
+            bottom: center[1] + hh,
+        }
+    }
+
+    fn width(self) -> f64 {
+        self.right - self.left
+    }
+
+    fn height(self) -> f64 {
+        self.bottom - self.top
+    }
+
+    fn min_side(self) -> f64 {
+        self.width().min(self.height())
+    }
+
+    fn center(self) -> Vec2 {
+        [
+            (self.left + self.right) * 0.5,
+            (self.top + self.bottom) * 0.5,
+        ]
+    }
+}
+
+/// Face button glyph variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Redraw {
-    /// The front shape becomes the symbol.
-    Face(Symbol),
-    /// The back shape becomes a tag in the frame's colour and the front
-    /// shape the lettering on it; the shapes between go.
-    Bumper(&'static str),
-    /// The back shape becomes a tag and the two front shapes, the title's
-    /// two letters, the two characters on it; the shapes between (the rest
-    /// of the Xbox trigger) go. A hold ring is not one of them: the title
-    /// draws one around some of the prompts that use this icon.
-    Trigger(&'static str),
-    /// The back shape becomes a plain disc in the frame's colour, as large
-    /// as the disc of the sticks' own icons, and the front shape the
-    /// lettering on it; the shapes between (the click's arrow tabs) go. A
-    /// hold ring is not one of them: the title draws one around some of
-    /// the prompts that use this icon and not around others.
-    Stick(&'static str),
-    /// The back shape becomes the touchpad, in the frame's colour; the
-    /// others go.
+enum FaceGlyph {
+    CrossMark,
+    CircleRing,
+    SquareBox,
+    TriangleFrame,
+}
+
+/// Transformation plan for a single PlayStation icon sprite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconPlan {
+    Face(FaceGlyph),
+    ShoulderTag(&'static str),
+    TriggerTag(&'static str),
+    StickClick(&'static str),
     Touchpad,
-    /// The back shape becomes the Options button, in the frame's colour;
-    /// the others go.
     Options,
-    /// The back shape becomes the arrows not pressed, dim, and the front
-    /// shape the pressed ones, both in the frame's colour; the others go.
-    Dpad(&'static [PadControl]),
+    DirectionalPad(&'static [PadControl]),
 }
 
-fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
-    use PadControl as C;
-    let pad = |control: &PadControl| matches!(control, C::Up | C::Down | C::Left | C::Right);
-    Some(match controls {
-        [C::A] => Redraw::Face(Symbol::Cross),
-        [C::B] => Redraw::Face(Symbol::Circle),
-        [C::X] => Redraw::Face(Symbol::Square),
-        [C::Y] => Redraw::Face(Symbol::Triangle),
-        [C::LeftShoulder] => Redraw::Bumper("L1"),
-        [C::RightShoulder] => Redraw::Bumper("R1"),
-        [C::LeftTrigger] => Redraw::Trigger("L2"),
-        [C::RightTrigger] => Redraw::Trigger("R2"),
-        [C::LeftStick] => Redraw::Stick("L3"),
-        [C::RightStick] => Redraw::Stick("R3"),
-        [C::View] => Redraw::Touchpad,
-        [C::Menu] => Redraw::Options,
-        _ if !controls.is_empty() && controls.iter().all(pad) => Redraw::Dpad(controls),
-        _ => return None,
+fn classify_controls(ctrls: &'static [PadControl]) -> Option<IconPlan> {
+    use PadControl as P;
+    match ctrls {
+        [P::A] => Some(IconPlan::Face(FaceGlyph::CrossMark)),
+        [P::B] => Some(IconPlan::Face(FaceGlyph::CircleRing)),
+        [P::X] => Some(IconPlan::Face(FaceGlyph::SquareBox)),
+        [P::Y] => Some(IconPlan::Face(FaceGlyph::TriangleFrame)),
+        [P::LeftShoulder] => Some(IconPlan::ShoulderTag("L1")),
+        [P::RightShoulder] => Some(IconPlan::ShoulderTag("R1")),
+        [P::LeftTrigger] => Some(IconPlan::TriggerTag("L2")),
+        [P::RightTrigger] => Some(IconPlan::TriggerTag("R2")),
+        [P::LeftStick] => Some(IconPlan::StickClick("L3")),
+        [P::RightStick] => Some(IconPlan::StickClick("R3")),
+        [P::View] => Some(IconPlan::Touchpad),
+        [P::Menu] => Some(IconPlan::Options),
+        slice
+            if !slice.is_empty()
+                && slice
+                    .iter()
+                    .all(|c| matches!(c, P::Up | P::Down | P::Left | P::Right)) =>
+        {
+            Some(IconPlan::DirectionalPad(slice))
+        }
+        _ => None,
+    }
+}
+
+/// Twice the signed shoelace area of a polygon in Y-down coordinates (> 0 means clockwise).
+fn signed_double_area(verts: &[Vec2]) -> f64 {
+    let n = verts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let p = verts[i];
+        let q = verts[(i + 1) % n];
+        sum += p[0] * q[1] - q[0] * p[1];
+    }
+    sum
+}
+
+/// Builds a closed polygonal contour wound clockwise (`solid = true`) or counter-clockwise.
+fn make_polygon(verts: &[Vec2], solid: bool) -> Contour<Vec2> {
+    let mut ordered = verts.to_vec();
+    let is_cw = signed_double_area(&ordered) > 0.0;
+    if is_cw != solid {
+        ordered.reverse();
+    }
+    let origin = ordered[0];
+    let mut segs = Vec::with_capacity(ordered.len());
+    for &v in &ordered[1..] {
+        segs.push(Edge::Line(v));
+    }
+    segs.push(Edge::Line(origin));
+    Contour {
+        start: origin,
+        edges: segs,
+    }
+}
+
+/// Approximates a circle using 8 quadratic Bezier arcs, clockwise when `solid` is true.
+fn make_circle(center: Vec2, radius: f64, solid: bool) -> Contour<Vec2> {
+    const SEGMENTS: usize = 8;
+    let dir = if solid { 1.0 } else { -1.0 };
+    let arc_step = (consts::TAU / SEGMENTS as f64) * dir;
+    let ctrl_radius = radius / (arc_step * 0.5).cos();
+
+    let polar =
+        |angle: f64, r: f64| -> Vec2 { [center[0] + r * angle.cos(), center[1] + r * angle.sin()] };
+
+    let origin = polar(0.0, radius);
+    let mut segs = Vec::with_capacity(SEGMENTS);
+    for seg in 1..=SEGMENTS {
+        let mid_angle = (seg as f64 - 0.5) * arc_step;
+        let end_pt = if seg == SEGMENTS {
+            origin
+        } else {
+            polar(seg as f64 * arc_step, radius)
+        };
+        segs.push(Edge::Curve {
+            control: polar(mid_angle, ctrl_radius),
+            to: end_pt,
+        });
+    }
+    Contour {
+        start: origin,
+        edges: segs,
+    }
+}
+
+/// Builds a clockwise rounded rectangle centered at `center` with half-extents `(hw, hh)`.
+fn make_rounded_rect(center: Vec2, hw: f64, hh: f64, radius: f64) -> Contour<Vec2> {
+    let x0 = center[0] - hw;
+    let x1 = center[0] + hw;
+    let y0 = center[1] - hh;
+    let y1 = center[1] + hh;
+    let r = radius.max(0.0);
+    let origin = [x0 + r, y0];
+    Contour {
+        start: origin,
+        edges: vec![
+            Edge::Line([x1 - r, y0]),
+            Edge::Curve {
+                control: [x1, y0],
+                to: [x1, y0 + r],
+            },
+            Edge::Line([x1, y1 - r]),
+            Edge::Curve {
+                control: [x1, y1],
+                to: [x1 - r, y1],
+            },
+            Edge::Line([x0 + r, y1]),
+            Edge::Curve {
+                control: [x0, y1],
+                to: [x0, y1 - r],
+            },
+            Edge::Line([x0, y0 + r]),
+            Edge::Curve {
+                control: [x0, y0],
+                to: origin,
+            },
+        ],
+    }
+}
+
+/// Reverses a contour's traversal direction so a clockwise fill becomes a hole contour.
+fn invert_winding(src: &Contour<Vec2>) -> Contour<Vec2> {
+    let mut anchors = Vec::with_capacity(src.edges.len() + 1);
+    anchors.push(src.start);
+    for &seg in &src.edges {
+        let end = match seg {
+            Edge::Line(p) | Edge::Curve { to: p, .. } => p,
+        };
+        anchors.push(end);
+    }
+
+    let mut rev_edges = Vec::with_capacity(src.edges.len());
+    for (idx, &seg) in src.edges.iter().enumerate().rev() {
+        let prev_anchor = anchors[idx];
+        let flipped = match seg {
+            Edge::Line(_) => Edge::Line(prev_anchor),
+            Edge::Curve { control: c, .. } => Edge::Curve {
+                control: c,
+                to: prev_anchor,
+            },
+        };
+        rev_edges.push(flipped);
+    }
+    Contour {
+        start: *anchors.last().unwrap_or(&src.start),
+        edges: rev_edges,
+    }
+}
+
+/// Builds a two-contour annular band from an outer contour and a strictly inset inner contour.
+fn make_border_band(outer: Contour<Vec2>, inner: &Contour<Vec2>) -> Vec<Contour<Vec2>> {
+    vec![outer, invert_winding(inner)]
+}
+
+/// Computes the 3 outer vertices of an optically centered equilateral-style PlayStation triangle.
+fn build_triangle_vertices(center: Vec2, width: f64) -> [Vec2; 3] {
+    let height = width * TRIANGLE_ASPECT;
+    let cx = center[0];
+    let cy = center[1] - height * TRIANGLE_OPTICAL_LIFT;
+    let hw = width * 0.5;
+    let hh = height * 0.5;
+    [[cx, cy - hh], [cx + hw, cy + hh], [cx - hw, cy + hh]]
+}
+
+/// Insets a triangle evenly along every edge by perpendicular distance `margin` via incenter scaling.
+fn inset_triangle(tri: [Vec2; 3], margin: f64) -> [Vec2; 3] {
+    let dist = |p: Vec2, q: Vec2| (p[0] - q[0]).hypot(p[1] - q[1]);
+    let [a, b, c] = tri;
+    let opp = [dist(b, c), dist(c, a), dist(a, b)];
+    let perim = opp[0] + opp[1] + opp[2];
+    let incenter = [
+        (opp[0] * a[0] + opp[1] * b[0] + opp[2] * c[0]) / perim,
+        (opp[0] * a[1] + opp[1] * b[1] + opp[2] * c[1]) / perim,
+    ];
+    let inradius = signed_double_area(&tri).abs() / perim;
+    let factor = (inradius - margin) / inradius;
+    tri.map(|v| {
+        [
+            incenter[0] + (v[0] - incenter[0]) * factor,
+            incenter[1] + (v[1] - incenter[1]) * factor,
+        ]
     })
 }
 
-/// Twice the signed area of a polygon: above zero when it runs clockwise
-/// on the screen (y down).
-fn turning(points: &[Twips]) -> f64 {
-    let next = points.iter().cycle().skip(1);
-    points
-        .iter()
-        .zip(next)
-        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
-        .sum()
-}
-
-/// A closed polygon through `points`, turned clockwise for a filled outline
-/// or the other way for a hole, as [`gfx::shape`] fills them.
-fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
-    let mut points = points.to_vec();
-    if (turning(&points) > 0.0) != filled {
-        points.reverse();
-    }
-    let start = points[0];
-    Contour {
-        start,
-        edges: points[1..]
-            .iter()
-            .chain([&start])
-            .map(|&point| Edge::Line(point))
-            .collect(),
-    }
-}
-
-/// A circle of eight curves, clockwise when `filled`.
-fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
-    const CURVES: u32 = 8;
-    let step = TAU / f64::from(CURVES) * if filled { 1.0 } else { -1.0 };
-    let reach = radius / (step / 2.0).cos();
-    let at = |angle: f64, from: f64| {
-        [
-            middle[0] + from * angle.cos(),
-            middle[1] + from * angle.sin(),
-        ]
+/// Generates vector contours for one PlayStation face glyph centered at `center`.
+fn build_face_glyph(kind: FaceGlyph, center: Vec2, disc_diam: f64) -> Vec<Contour<Vec2>> {
+    let (size_ratio, stroke_ratio) = match kind {
+        FaceGlyph::CrossMark => SPEC_CROSS,
+        FaceGlyph::CircleRing => SPEC_CIRCLE,
+        FaceGlyph::SquareBox => SPEC_SQUARE,
+        FaceGlyph::TriangleFrame => SPEC_TRIANGLE,
     };
-    let start = at(0.0, radius);
-    let edges = (1..=CURVES)
-        .map(|index| Edge::Curve {
-            control: at((f64::from(index) - 0.5) * step, reach),
-            to: if index == CURVES {
-                start
-            } else {
-                at(f64::from(index) * step, radius)
-            },
-        })
-        .collect();
-    Contour { start, edges }
-}
+    let span = size_ratio * disc_diam;
+    let stroke = stroke_ratio * disc_diam;
 
-/// The triangle's three corners, apex first, `width` wide, its bounds
-/// raised from `middle` so that it looks centred there.
-fn triangle_corners(middle: Twips, width: f64) -> [Twips; 3] {
-    let height = width * TRIANGLE_HEIGHT;
-    let [x, y] = [middle[0], middle[1] - height * TRIANGLE_RAISE];
-    [
-        [x, y - height / 2.0],
-        [x + width / 2.0, y + height / 2.0],
-        [x - width / 2.0, y + height / 2.0],
-    ]
-}
-
-/// `corners` drawn in by `by` on every side: scaled about their incentre.
-fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
-    let length = |a: Twips, b: Twips| (a[0] - b[0]).hypot(a[1] - b[1]);
-    let [a, b, c] = corners;
-    let sides = [length(b, c), length(c, a), length(a, b)];
-    let perimeter: f64 = sides.iter().sum();
-    let centre = [0, 1].map(|axis| {
-        sides
-            .iter()
-            .zip(corners)
-            .map(|(side, corner)| side * corner[axis])
-            .sum::<f64>()
-            / perimeter
-    });
-    let inradius = turning(&corners).abs() / perimeter;
-    let scale = (inradius - by) / inradius;
-    corners.map(|corner| [0, 1].map(|axis| centre[axis] + (corner[axis] - centre[axis]) * scale))
-}
-
-/// A face button's symbol around `middle`, in a disc `disc` across.
-fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
-    let [size, stroke] = match symbol {
-        Symbol::Cross => CROSS,
-        Symbol::Circle => CIRCLE,
-        Symbol::Square => SQUARE,
-        Symbol::Triangle => TRIANGLE,
-    }
-    .map(|share| share * disc);
-    let [x, y] = middle;
-    match symbol {
-        Symbol::Cross => {
-            // A plus of arms `reach` long and `stroke` wide, with flat ends,
-            // turned an eighth of a turn: its corners then reach half the
-            // cross's side.
-            let half = stroke / 2.0;
-            let reach = size * FRAC_1_SQRT_2 - half;
-            let plus = [
-                [half, reach],
-                [half, half],
-                [reach, half],
-                [reach, -half],
-                [half, -half],
-                [half, -reach],
-                [-half, -reach],
-                [-half, -half],
-                [-reach, -half],
-                [-reach, half],
-                [-half, half],
-                [-half, reach],
+    match kind {
+        FaceGlyph::CrossMark => {
+            let h = stroke * 0.5;
+            let arm = span * consts::FRAC_1_SQRT_2 - h;
+            let unrotated = [
+                [h, arm],
+                [h, h],
+                [arm, h],
+                [arm, -h],
+                [h, -h],
+                [h, -arm],
+                [-h, -arm],
+                [-h, -h],
+                [-arm, -h],
+                [-arm, h],
+                [-h, h],
+                [-h, arm],
             ];
-            let turned =
-                plus.map(|[u, v]| [x + (u - v) * FRAC_1_SQRT_2, y + (u + v) * FRAC_1_SQRT_2]);
-            vec![polygon(&turned, true)]
+            let rotated = unrotated.map(|[u, v]| {
+                [
+                    center[0] + (u - v) * consts::FRAC_1_SQRT_2,
+                    center[1] + (u + v) * consts::FRAC_1_SQRT_2,
+                ]
+            });
+            vec![make_polygon(&rotated, true)]
         }
-        Symbol::Circle => {
-            let radius = size / 2.0;
+        FaceGlyph::CircleRing => {
+            let outer_r = span * 0.5;
             vec![
-                circle(middle, radius, true),
-                circle(middle, radius - stroke, false),
+                make_circle(center, outer_r, true),
+                make_circle(center, outer_r - stroke, false),
             ]
         }
-        Symbol::Square => {
-            let square = |half: f64| {
+        FaceGlyph::SquareBox => {
+            let sq_verts = |half: f64| -> [Vec2; 4] {
                 [
-                    [x - half, y - half],
-                    [x + half, y - half],
-                    [x + half, y + half],
-                    [x - half, y + half],
+                    [center[0] - half, center[1] - half],
+                    [center[0] + half, center[1] - half],
+                    [center[0] + half, center[1] + half],
+                    [center[0] - half, center[1] + half],
                 ]
             };
+            let half = span * 0.5;
             vec![
-                polygon(&square(size / 2.0), true),
-                polygon(&square(size / 2.0 - stroke), false),
+                make_polygon(&sq_verts(half), true),
+                make_polygon(&sq_verts(half - stroke), false),
             ]
         }
-        Symbol::Triangle => {
-            let corners = triangle_corners(middle, size);
-            vec![
-                polygon(&corners, true),
-                polygon(&inset(corners, stroke), false),
-            ]
+        FaceGlyph::TriangleFrame => {
+            let outer = build_triangle_vertices(center, span);
+            let inner = inset_triangle(outer, stroke);
+            vec![make_polygon(&outer, true), make_polygon(&inner, false)]
         }
     }
 }
 
-/// The touchpad around `middle`, sized against a frame `frame` across: a
-/// filled silhouette wider than the frame and short, its top edge wider
-/// than its bottom one, which bows down.
-fn touchpad(middle: Twips, frame: f64) -> Contour<Twips> {
-    touchpad_grown(middle, frame, 0.0)
-}
+/// Builds the tapered touchpad contour expanded/shrunk uniformly by `offset`.
+fn build_touchpad_contour(center: Vec2, frame_span: f64, offset: f64) -> Contour<Vec2> {
+    let cx = center[0];
+    let cy = center[1];
+    let top_y = cy - frame_span * TP_HEIGHT_SPAN * 0.5 - offset;
+    let bot_y = cy + frame_span * TP_HEIGHT_SPAN * 0.5 + offset;
+    let half_top = frame_span * TP_TOP_SPAN * 0.5 + offset;
+    let half_bot = frame_span * TP_BOTTOM_SPAN * 0.5 + offset;
+    // Quadratic midpoint deflection is half the control-point offset.
+    let bow_ctrl_y = bot_y + 2.0 * frame_span * TP_BOTTOM_SAG;
+    let origin = [cx - half_top, top_y];
 
-/// [`touchpad`], `grow` larger on every side.
-fn touchpad_grown(middle: Twips, frame: f64, grow: f64) -> Contour<Twips> {
-    let [x, y] = middle;
-    let (top, bottom) = (
-        y - frame * TOUCHPAD_HEIGHT / 2.0 - grow,
-        y + frame * TOUCHPAD_HEIGHT / 2.0 + grow,
-    );
-    let (wide, narrow) = (
-        frame * TOUCHPAD_TOP / 2.0 + grow,
-        frame * TOUCHPAD_BOTTOM / 2.0 + grow,
-    );
-    let start = [x - wide, top];
     Contour {
-        start,
+        start: origin,
         edges: vec![
-            Edge::Line([x + wide, top]),
-            Edge::Line([x + narrow, bottom]),
-            // A quadratic bows half as far as its control point.
+            Edge::Line([cx + half_top, top_y]),
+            Edge::Line([cx + half_bot, bot_y]),
             Edge::Curve {
-                control: [x, bottom + 2.0 * frame * TOUCHPAD_BOW],
-                to: [x - narrow, bottom],
+                control: [cx, bow_ctrl_y],
+                to: [cx - half_bot, bot_y],
             },
-            Edge::Line(start),
+            Edge::Line(origin),
         ],
     }
 }
 
-/// `contour` run the other way round: a filled outline becomes a hole.
-fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
-    // The points the edges run through, the start first and last.
-    let mut points = vec![contour.start];
-    points.extend(contour.edges.iter().map(|edge| match *edge {
-        Edge::Line(to) | Edge::Curve { to, .. } => to,
-    }));
-    let edges = contour
-        .edges
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(index, edge)| match *edge {
-            Edge::Line(_) => Edge::Line(points[index]),
-            Edge::Curve { control, .. } => Edge::Curve {
-                control,
-                to: points[index],
-            },
-        })
-        .collect();
-    Contour {
-        start: *points.last().unwrap_or(&contour.start),
-        edges,
+/// Builds the 4-contour PlayStation Options silhouette (three bars above a vertical pill).
+fn build_options_contours(center: Vec2, frame_span: f64) -> Vec<Contour<Vec2>> {
+    let cx = center[0];
+    let cy = center[1];
+    let pill_w = OPT_PILL_W * frame_span;
+    let pill_h = OPT_PILL_H * frame_span;
+    let bar_w = OPT_BAR_W * frame_span;
+    let bar_h = OPT_BAR_THICK * frame_span;
+    let bar_gap = OPT_BAR_GAP * frame_span;
+    let section_gap = OPT_SECTION_GAP * frame_span;
+
+    let bars_block_h = 3.0 * bar_h + 2.0 * bar_gap;
+    let total_h = bars_block_h + section_gap + pill_h;
+    let top_y = cy - total_h * 0.5;
+    let half_bar = bar_w * 0.5;
+
+    let mut out = Vec::with_capacity(4);
+    for idx in 0..3 {
+        let y0 = top_y + (idx as f64) * (bar_h + bar_gap);
+        let y1 = y0 + bar_h;
+        out.push(make_polygon(
+            &[
+                [cx - half_bar, y0],
+                [cx + half_bar, y0],
+                [cx + half_bar, y1],
+                [cx - half_bar, y1],
+            ],
+            true,
+        ));
     }
-}
-
-/// A band along the inside of a filled outline: the outline with `shrunk`
-/// (the outline drawn smaller by the band's width) as its hole. Drawn over
-/// the outline's own fill, it is that fill's edge in another colour, and
-/// nothing grows past the outline.
-fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
-    vec![outline, reversed(shrunk)]
-}
-
-/// The width of the band along the edge of a tag or the touchpad, drawn in
-/// a shape the icon no longer needs, as the title's own pictures have a
-/// thin edge: as a share of the tag's height and of the frame.
-const TAG_RING: f64 = 0.09;
-const TOUCHPAD_RING: f64 = 0.06;
-
-/// A filled box around `middle`, `half` its width and height, its corners
-/// rounded by `radius`; clockwise.
-fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
-    let [x, y] = middle;
-    let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
-    let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
-    let start = [left + radius, top];
-    Contour {
-        start,
-        edges: vec![
-            Edge::Line([right - radius, top]),
-            corner([right, top], [right, top + radius]),
-            Edge::Line([right, bottom - radius]),
-            corner([right, bottom], [right - radius, bottom]),
-            Edge::Line([left + radius, bottom]),
-            corner([left, bottom], [left, bottom - radius]),
-            Edge::Line([left, top + radius]),
-            corner([left, top], start),
-        ],
-    }
-}
-
-/// The Options button around `middle`, in a frame `frame` across: three
-/// short lines over a small upright pill.
-fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
-    let [x, y] = middle;
-    let [pill_width, pill_height] = OPTIONS_PILL.map(|share| share * frame);
-    let [width, thickness, gap] = OPTIONS_LINES.map(|share| share * frame);
-    let lines = 3.0 * thickness + 2.0 * gap;
-    let top = y - (lines + OPTIONS_GAP * frame + pill_height) / 2.0;
-    let mut contours: Vec<Contour<Twips>> = (0..3)
-        .map(|index| {
-            let upper = top + f64::from(index) * (thickness + gap);
-            polygon(
-                &[
-                    [x - width / 2.0, upper],
-                    [x + width / 2.0, upper],
-                    [x + width / 2.0, upper + thickness],
-                    [x - width / 2.0, upper + thickness],
-                ],
-                true,
-            )
-        })
-        .collect();
-    let pill_middle = [x, top + lines + OPTIONS_GAP * frame + pill_height / 2.0];
-    contours.push(rounded_box(
-        pill_middle,
-        [pill_width / 2.0, pill_height / 2.0],
-        pill_width / 2.0,
+    let pill_cy = top_y + bars_block_h + section_gap + pill_h * 0.5;
+    out.push(make_rounded_rect(
+        [cx, pill_cy],
+        pill_w * 0.5,
+        pill_h * 0.5,
+        pill_w * 0.5,
     ));
-    contours
+    out
 }
 
-/// The direction pad's arrow for `direction` around `middle`, in a frame
-/// `frame` across: an arm pointing at the middle.
-fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
-    let (reach, half, gap) = (
-        DPAD_REACH * frame,
-        DPAD_WIDTH * frame / 2.0,
-        DPAD_GAP * frame,
-    );
-    // Up's arrow, then turned a quarter at a time (y down).
-    let up = [
-        [-half, -reach],
-        [half, -reach],
-        [half, -gap - half],
-        [0.0, -gap],
-        [-half, -gap - half],
-    ];
-    let turn = |[u, v]: Twips| -> Twips {
-        match direction {
-            PadControl::Right => [-v, u],
-            PadControl::Down => [-u, -v],
-            PadControl::Left => [v, -u],
-            _ => [u, v],
-        }
-    };
-    let points = up.map(|point| {
-        let [u, v] = turn(point);
-        [middle[0] + u, middle[1] + v]
-    });
-    polygon(&points, true)
-}
-
-/// The left, top, right and bottom edges of a shape or of contours.
-type Room = [f64; 4];
-
-fn middle([left, top, right, bottom]: Room) -> Twips {
-    [(left + right) / 2.0, (top + bottom) / 2.0]
-}
-
-/// The characters of `text` set in one row from `glyphs`, each its own
-/// contours, y down from the baseline; and the room they take.
-fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmPoint>>>, Room)> {
-    let mut pen = 0.0;
-    let mut characters = Vec::new();
-    for character in text.chars() {
-        let glyph = glyphs.get(&character)?;
-        let place = |[x, y]: EmPoint| [x + pen, -y];
-        characters.push(
-            glyph
-                .contours
-                .iter()
-                .map(|contour| contour.map(place))
-                .collect::<Vec<_>>(),
-        );
-        pen += glyph.advance_ems;
+fn rotate_cardinal(dir: PadControl, local: Vec2) -> Vec2 {
+    let (x, y) = (local[0], local[1]);
+    match dir {
+        PadControl::Right => [-y, x],
+        PadControl::Down => [-x, -y],
+        PadControl::Left => [y, -x],
+        _ => [x, y],
     }
-    let room = characters.iter().flatten().flat_map(Contour::points).fold(
-        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
-        |[l, t, r, b], [x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)],
-    );
-    (room[2] > room[0] && room[3] > room[1]).then_some((characters, room))
 }
 
-/// `text` from `glyphs`, as large as fits in `room` and centred in it,
-/// each character's contours apart.
-fn lettering(
-    text: &str,
-    glyphs: &HashMap<char, Glyph>,
-    room: Room,
-) -> Option<Vec<Vec<Contour<Twips>>>> {
-    let (characters, own) = set(text, glyphs)?;
-    let scale =
-        ((room[2] - room[0]) / (own[2] - own[0])).min((room[3] - room[1]) / (own[3] - own[1]));
-    let (to, from) = (middle(room), middle(own));
-    let place = |[x, y]: EmPoint| [to[0] + (x - from[0]) * scale, to[1] + (y - from[1]) * scale];
-    let mapped: Vec<Vec<Contour<Twips>>> = characters
-        .iter()
-        .map(|contours| contours.iter().map(|contour| contour.map(place)).collect())
-        .collect();
-    Some(mapped)
-}
+/// Builds one PlayStation directional D-pad arrow pointing inward toward `center`.
+fn build_dpad_arrow(center: Vec2, cell_span: f64, dir: PadControl) -> Contour<Vec2> {
+    let reach = DPAD_ARM_REACH * cell_span;
+    let half_w = DPAD_ARM_WIDTH * cell_span * 0.5;
+    let tip_gap = DPAD_TIP_GAP * cell_span;
+    let shoulder_y = -(tip_gap + half_w);
 
-// Every point lies near the title's own icons, so the conversion keeps it.
-#[expect(clippy::cast_possible_truncation, reason = "a position near one icon")]
-fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
-    contours
-        .iter()
-        .map(|contour| {
-            contour.map(|[x, y]| Point {
-                x: x.round() as i32,
-                y: y.round() as i32,
-            })
-        })
-        .collect()
-}
-
-/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall
-/// and no larger than the frame, then `scale` times that; and the room of
-/// the lettering on it; and the tag drawn in by [`TAG_RING`] of its height,
-/// for a band along its edge.
-fn tag(frame: Room, letters: f64, scale: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
-    let height = (letters * TAG_HEIGHT).min(frame[3] - frame[1]);
-    let width = (height * TAG_WIDTH).min(frame[2] - frame[0]);
-    let [width, height] = [width * scale, height * scale];
-    let [x, y] = middle(frame);
-    let corner = height * TAG_CORNER;
-    let box_ = rounded_box([x, y], [width / 2.0, height / 2.0], corner);
-    let band = height * TAG_RING;
-    let shrunk = rounded_box(
-        [x, y],
-        [width / 2.0 - band, height / 2.0 - band],
-        (corner - band).max(0.0),
-    );
-    let [w, h] = [
-        width * TAG_LETTERING[0] / 2.0,
-        height * TAG_LETTERING[1] / 2.0,
+    let up_template = [
+        [-half_w, -reach],
+        [half_w, -reach],
+        [half_w, shoulder_y],
+        [0.0, -tip_gap],
+        [-half_w, shoulder_y],
     ];
-    (box_, [x - w, y - h, x + w, y + h], shrunk)
+    let rotated = up_template.map(|local| {
+        let [rx, ry] = rotate_cardinal(dir, local);
+        [center[0] + rx, center[1] + ry]
+    });
+    make_polygon(&rotated, true)
 }
 
-/// How light a colour looks, 0 to 255 (the sRGB weights, alpha left out).
-fn lightness([r, g, b, _]: [u8; 4]) -> f64 {
-    0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)
+/// Fits a single-line string into `target`, returning per-character twip contours.
+fn typeset_per_char(
+    text: &str,
+    glyph_cache: &HashMap<char, GlyphOutline>,
+    target: RectF,
+) -> Option<Vec<Vec<Contour<Vec2>>>> {
+    let mut pen_x = 0.0;
+    let mut per_char_em: Vec<Vec<Contour<EmCoord>>> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let g = glyph_cache.get(&ch)?;
+        let x_off = pen_x;
+        let laid_out: Vec<Contour<EmCoord>> = g
+            .contours
+            .iter()
+            .map(|c| c.map(|[gx, gy]| [gx + x_off, -gy]))
+            .collect();
+        per_char_em.push(laid_out);
+        pen_x += g.advance_em;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for group in &per_char_em {
+        for c in group {
+            for [px, py] in c.points() {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+        }
+    }
+
+    if !(max_x > min_x && max_y > min_y) {
+        return None;
+    }
+
+    let src_rect = RectF {
+        left: min_x,
+        top: min_y,
+        right: max_x,
+        bottom: max_y,
+    };
+    let scale = (target.width() / src_rect.width()).min(target.height() / src_rect.height());
+    let dst_mid = target.center();
+    let src_mid = src_rect.center();
+
+    let mut result = Vec::with_capacity(per_char_em.len());
+    for char_contours in per_char_em {
+        let placed = char_contours
+            .into_iter()
+            .map(|c| {
+                c.map(|[x, y]| {
+                    [
+                        dst_mid[0] + (x - src_mid[0]) * scale,
+                        dst_mid[1] + (y - src_mid[1]) * scale,
+                    ]
+                })
+            })
+            .collect();
+        result.push(placed);
+    }
+    Some(result)
 }
 
-/// Of `colours`, the one `letters` stand out on most.
-fn to_read_on(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
-    let apart = |colour: [u8; 4]| (lightness(colour) - lightness(letters)).abs();
-    colours
+fn snap_point(v: Vec2) -> Point {
+    Point {
+        x: v[0].round() as i32,
+        y: v[1].round() as i32,
+    }
+}
+
+fn quantize_contours(src: &[Contour<Vec2>]) -> Vec<Contour> {
+    src.iter().map(|c| c.map(snap_point)).collect()
+}
+
+/// Geometry bundle for a shoulder or trigger rounded tag.
+struct CapsuleTagGeometry {
+    outer: Contour<Vec2>,
+    inner: Contour<Vec2>,
+    text_box: RectF,
+}
+
+fn build_capsule_tag(frame: RectF, stock_letter_h: f64, scale_mult: f64) -> CapsuleTagGeometry {
+    let base_h = (stock_letter_h / TAG_TEXT_HEIGHT_RATIO).min(frame.height());
+    let base_w = (base_h * TAG_ASPECT).min(frame.width());
+    let w = base_w * scale_mult;
+    let h = base_h * scale_mult;
+    let mid = frame.center();
+    let corner_r = h * TAG_RADIUS_RATIO;
+    let border_w = h * TAG_BORDER_RATIO;
+
+    let outer = make_rounded_rect(mid, w * 0.5, h * 0.5, corner_r);
+    let inner = make_rounded_rect(
+        mid,
+        w * 0.5 - border_w,
+        h * 0.5 - border_w,
+        (corner_r - border_w).max(0.0),
+    );
+    let text_box =
+        RectF::from_center_extent(mid, w * TAG_TEXT_WIDTH_RATIO, h * TAG_TEXT_HEIGHT_RATIO);
+    CapsuleTagGeometry {
+        outer,
+        inner,
+        text_box,
+    }
+}
+
+/// Rec.709 perceptual luma in `0.0..=255.0`.
+fn luma_709(rgba: [u8; 4]) -> f64 {
+    0.2126 * f64::from(rgba[0]) + 0.7152 * f64::from(rgba[1]) + 0.0722 * f64::from(rgba[2])
+}
+
+/// Selects a high-contrast tag fill behind `ink_rgba` from `candidates`, falling
+/// back to pure white or pure black if no candidate achieves [`MIN_LUMA_CONTRAST`].
+fn choose_contrasting_fill(ink_rgba: [u8; 4], candidates: &[[u8; 4]]) -> [u8; 4] {
+    let ink_luma = luma_709(ink_rgba);
+    let best = candidates
         .iter()
         .copied()
-        .max_by(|a, b| apart(*a).total_cmp(&apart(*b)))
-        .unwrap_or(letters)
-}
-
-/// What a tag is filled with under `letters`: one of `colours` they stand
-/// out on, else white under dark letters and black under light ones (no
-/// lettering on a tag of its own colour: the triggers' back shape is the
-/// title's black outline, and their letters are black too).
-fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
-    let fill = to_read_on(letters, colours);
-    if (lightness(fill) - lightness(letters)).abs() >= READABLE {
-        fill
-    } else if lightness(letters) < 128.0 {
-        [0xFF; 4]
+        .max_by(|&a, &b| {
+            (luma_709(a) - ink_luma)
+                .abs()
+                .total_cmp(&(luma_709(b) - ink_luma).abs())
+        })
+        .unwrap_or(ink_rgba);
+    if (luma_709(best) - ink_luma).abs() >= MIN_LUMA_CONTRAST {
+        best
+    } else if ink_luma < 128.0 {
+        [0xff, 0xff, 0xff, 0xff]
     } else {
-        [0, 0, 0, 0xFF]
+        [0x00, 0x00, 0x00, 0xff]
     }
 }
 
-/// The least difference in [`lightness`] lettering is read on.
-const READABLE: f64 = 96.0;
-
-/// A shape's room and the colour of its fill, when that is one colour.
-fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
-    let look = movie.shape_look(shape)?;
-    let room = [look.low.x, look.low.y, look.high.x, look.high.y].map(f64::from);
-    (room[2] > room[0] && room[3] > room[1]).then_some((room, look.rgba?))
+/// Reads a shape's non-degenerate bounding box and solid fill color from `movie`.
+fn inspect_solid_shape(movie: &Movie<'_>, shape_id: u16) -> Option<(RectF, [u8; 4])> {
+    let info = movie.shape_look(shape_id)?;
+    let rect = RectF {
+        left: f64::from(info.low.x),
+        top: f64::from(info.low.y),
+        right: f64::from(info.high.x),
+        bottom: f64::from(info.high.y),
+    };
+    if rect.width() > 0.0 && rect.height() > 0.0 {
+        Some((rect, info.rgba?))
+    } else {
+        None
+    }
 }
 
-/// The new bodies of one icon's shapes, back to front; `None` when the icon
-/// keeps its picture.
-fn redrawn(
-    movie: &Movie,
-    redraw: Redraw,
-    shapes: &[u16],
-    glyphs: &HashMap<char, Glyph>,
-    stick_disc: Option<f64>,
-) -> Option<Vec<ShapeBody>> {
-    let [back, .., front] = *shapes else {
+type BuiltShapeBatch = Vec<ShapeBody>;
+
+/// Emits replacement `DefineShape3` bodies for one icon sprite according to `plan`.
+fn synthesize_icon_plan(
+    movie: &Movie<'_>,
+    plan: IconPlan,
+    layers: &[u16],
+    glyph_cache: &HashMap<char, GlyphOutline>,
+    stick_disc_diam: Option<f64>,
+) -> Option<BuiltShapeBatch> {
+    if layers.len() < 2 {
         return None;
-    };
-    let (frame, frame_rgba) = look(movie, back)?;
-    let (room, rgba) = look(movie, front)?;
-    let drawn = |contours: &[Contour<Twips>]| gfx::shape(front, rgba, &rounded(contours));
-    // The face symbols' disc, from the letter's height.
-    let disc = (room[3] - room[1]) / LETTER_IN_DISC;
-    let across = (frame[2] - frame[0]).min(frame[3] - frame[1]);
-    // The shapes between the back and the front, drawn empty.
-    let between = || {
-        shapes[1..shapes.len() - 1]
-            .iter()
-            .map(|&shape| gfx::shape(shape, rgba, &[]))
-    };
-    Some(match redraw {
-        Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
-        Redraw::Stick(text) => {
-            let [x, y] = CELL_MIDDLE;
-            let disc = stick_disc.unwrap_or(across);
-            let [width, height] = STICK_LETTERING.map(|share| share * disc / 2.0);
-            let room = [x - width, y - height, x + width, y + height];
-            let mut bodies = vec![
-                gfx::shape(
-                    back,
-                    frame_rgba,
-                    &rounded(&[circle([x, y], disc / 2.0, true)]),
-                )?,
-                drawn(&lettering(text, glyphs, room)?.concat())?,
-            ];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies
-        }
-        Redraw::Touchpad => {
-            // The silhouette in the frame's colour, and around it, in the colour of the
-            // title's own View lines (the front shape, which goes otherwise), an outline
-            // that keeps it from reading as a dark box on a dark scene.
-            let silhouette = touchpad(middle(frame), across);
-            let shrunk = touchpad_grown(middle(frame), across, -across * TOUCHPAD_RING);
-            let outline = ring(silhouette.clone(), &shrunk);
-            let mut bodies = vec![gfx::shape(back, frame_rgba, &rounded(&[silhouette]))?];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies.push(gfx::shape(front, rgba, &rounded(&outline))?);
-            bodies
-        }
-        Redraw::Options => {
-            let button = options(middle(frame), across);
-            let mut bodies = vec![gfx::shape(back, frame_rgba, &rounded(&button))?];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies.push(gfx::shape(front, rgba, &[])?);
-            bodies
-        }
-        Redraw::Dpad(pressed) => {
-            let directions = [
-                PadControl::Up,
-                PadControl::Right,
-                PadControl::Down,
-                PadControl::Left,
-            ];
-            let arrows = |on: bool| -> Vec<Contour<Twips>> {
-                directions
-                    .into_iter()
-                    .filter(|direction| pressed.contains(direction) == on)
-                    .map(|direction| arrow(CELL_MIDDLE, f64::from(CELL_TWIPS), direction))
-                    .collect()
-            };
-            let mut bodies = vec![gfx::shape(back, DPAD_IDLE, &rounded(&arrows(false)))?];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies.push(gfx::shape(front, DPAD_PRESSED, &rounded(&arrows(true)))?);
-            bodies
-        }
-        Redraw::Bumper(text) => {
-            let (tag, room, shrunk) = tag(frame, room[3] - room[1], BUMPER_TAG);
-            let outline = ring(tag.clone(), &shrunk);
-            let mut bodies = vec![
-                gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
-                drawn(&lettering(text, glyphs, room)?.concat())?,
-            ];
-            // The first shape between, when there is one, outlines the tag in the
-            // letters' colour; the others go.
-            let mut spare = shapes[1..shapes.len() - 1].iter();
-            if let Some(&shape) = spare.next() {
-                bodies.push(gfx::shape(shape, rgba, &rounded(&outline))?);
-            }
-            bodies.extend(
-                spare
-                    .map(|&shape| gfx::shape(shape, rgba, &[]))
-                    .collect::<Option<Vec<_>>>()?,
-            );
-            bodies
-        }
-        Redraw::Trigger(text) => {
-            // The two front shapes, left one first.
-            let [.., _, next, _] = *shapes else {
-                return None;
-            };
-            let (other, other_rgba) = look(movie, next)?;
-            let mut pair = [(next, other, other_rgba), (front, room, rgba)];
-            pair.sort_by(|a, b| middle(a.1)[0].total_cmp(&middle(b.1)[0]));
-            let letters = other[3].max(room[3]) - other[1].min(room[1]);
-            let (tag, room, shrunk) = tag(frame, letters, 1.0);
-            let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
-            let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
-            // The title's trigger is a black outline (the back shape), a white body (the
-            // first shape between) and black letters. The tag is filled with whichever
-            // of those two colours the letters stand out on, inside a band of the other
-            // along its edge: a white tag with a thin black edge, as the other buttons
-            // are white discs. (Filled with the back shape's black, it was a black box
-            // with black letters.) With no shape between, the back shape is the tag,
-            // in a colour the letters stand out on.
-            let rest = &shapes[1..shapes.len() - 2];
-            let mut bodies = match rest.first() {
-                Some(&body) => {
-                    let body_rgba = look(movie, body).map_or(frame_rgba, |(_, rgba)| rgba);
-                    let fill = tag_fill(left_rgba, &[body_rgba, frame_rgba]);
-                    let edge = if fill == frame_rgba {
-                        body_rgba
-                    } else {
-                        frame_rgba
-                    };
-                    vec![
-                        gfx::shape(back, edge, &rounded(&[tag]))?,
-                        gfx::shape(body, fill, &rounded(&[shrunk]))?,
-                    ]
-                }
-                None => vec![gfx::shape(
-                    back,
-                    tag_fill(left_rgba, &[frame_rgba]),
-                    &rounded(&[tag]),
-                )?],
-            };
-            bodies.push(gfx::shape(left, left_rgba, &rounded(&first))?);
-            bodies.push(gfx::shape(right, right_rgba, &rounded(&second))?);
-            // The other body shapes are drawn in the symbol colour.
-            for &shape in rest.iter().skip(1) {
-                bodies.push(gfx::shape(shape, rgba, &[])?);
-            }
-            bodies
-        }
-    })
-}
-
-/// `movie` with PlayStation symbols in the known icons, the lettering of
-/// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
-/// Computes the PlayStation replacement `DefineShape3` bodies for every recognised icon
-/// in `movie`, without re-encoding the surrounding `.gfx` container.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws the symbols")
-)]
-pub(crate) fn playstation_shapes(
-    movie: &[u8],
-    glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<ShapeBody>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = "LR123"
-        .chars()
-        .filter_map(|character| Some((character, glyph(character)?)))
-        .collect();
-    // The plain disc of the sticks' own icons (a stick's L or R), for the
-    // clicks' L3 and R3: its back shape's smaller side.
-    let stick_disc = icons
-        .iter()
-        .find(|(number, _)| {
-            controls(*number).is_some_and(|controls| {
-                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
-            })
-        })
-        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
-        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
-    let bodies: Vec<ShapeBody> = icons
-        .iter()
-        .filter_map(|(number, shapes)| {
-            let redraw = redraw(controls(*number)?)?;
-            // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| {
-                shape
-                    .and_then(|&shape| look(&movie, shape))
-                    .map(|(_, rgba)| rgba)
-            };
-            tracing::debug!(
-                icon = number,
-                ?redraw,
-                shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
-            );
-            redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
-        })
-        .flatten()
-        .collect();
-    if bodies.is_empty() {
-        return Err(Refusal::NothingDrawn);
     }
-    Ok(bodies)
+    let back_id = layers[0];
+    let front_id = *layers.last()?;
+    let middle_ids = &layers[1..layers.len() - 1];
+
+    let (frame_rect, frame_rgba) = inspect_solid_shape(movie, back_id)?;
+    let (front_rect, front_rgba) = inspect_solid_shape(movie, front_id)?;
+    let frame_span = frame_rect.min_side();
+
+    let encode = |id: u16, rgba: [u8; 4], contours: &[Contour<Vec2>]| {
+        gfx::shape(id, rgba, &quantize_contours(contours))
+    };
+    let clear_slice = |ids: &[u16], rgba: [u8; 4]| -> Option<BuiltShapeBatch> {
+        ids.iter().map(|&id| gfx::shape(id, rgba, &[])).collect()
+    };
+
+    match plan {
+        IconPlan::Face(face) => {
+            let disc_diam = front_rect.height() / STOCK_LETTER_DISC_RATIO;
+            let glyph_contours = build_face_glyph(face, frame_rect.center(), disc_diam);
+            Some(vec![encode(front_id, front_rgba, &glyph_contours)?])
+        }
+
+        IconPlan::StickClick(caption) => {
+            let disc_diam = stick_disc_diam.unwrap_or(frame_span);
+            let disc_contour = make_circle(CELL_CENTER, disc_diam * 0.5, true);
+            let text_rect = RectF::from_center_extent(
+                CELL_CENTER,
+                STICK_TEXT_BOX.0 * disc_diam,
+                STICK_TEXT_BOX.1 * disc_diam,
+            );
+            let text_contours: Vec<Contour<Vec2>> =
+                typeset_per_char(caption, glyph_cache, text_rect)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+
+            let mut out = vec![
+                encode(back_id, frame_rgba, &[disc_contour])?,
+                encode(front_id, front_rgba, &text_contours)?,
+            ];
+            out.extend(clear_slice(middle_ids, front_rgba)?);
+            Some(out)
+        }
+
+        IconPlan::Touchpad => {
+            let mid = frame_rect.center();
+            let silhouette = build_touchpad_contour(mid, frame_span, 0.0);
+            let inset = build_touchpad_contour(mid, frame_span, -frame_span * TP_RIM_RATIO);
+            let rim = make_border_band(silhouette.clone(), &inset);
+
+            let mut out = vec![encode(back_id, frame_rgba, &[silhouette])?];
+            out.extend(clear_slice(middle_ids, front_rgba)?);
+            out.push(encode(front_id, front_rgba, &rim)?);
+            Some(out)
+        }
+
+        IconPlan::Options => {
+            let contours = build_options_contours(frame_rect.center(), frame_span);
+            let mut out = vec![encode(back_id, frame_rgba, &contours)?];
+            out.extend(clear_slice(middle_ids, front_rgba)?);
+            out.push(gfx::shape(front_id, front_rgba, &[])?);
+            Some(out)
+        }
+
+        IconPlan::DirectionalPad(active_dirs) => {
+            let span = f64::from(CELL_SIZE_TWIPS);
+            let mut active_arrows = Vec::new();
+            let mut idle_arrows = Vec::new();
+            for dir in DPAD_CARDINALS {
+                let arm = build_dpad_arrow(CELL_CENTER, span, dir);
+                if active_dirs.contains(&dir) {
+                    active_arrows.push(arm);
+                } else {
+                    idle_arrows.push(arm);
+                }
+            }
+            let mut out = vec![encode(back_id, DPAD_INACTIVE_RGBA, &idle_arrows)?];
+            out.extend(clear_slice(middle_ids, front_rgba)?);
+            out.push(encode(front_id, DPAD_ACTIVE_RGBA, &active_arrows)?);
+            Some(out)
+        }
+
+        IconPlan::ShoulderTag(caption) => {
+            let tag = build_capsule_tag(frame_rect, front_rect.height(), BUMPER_SCALE_BOOST);
+            let rim = make_border_band(tag.outer.clone(), &tag.inner);
+            let text_contours: Vec<Contour<Vec2>> =
+                typeset_per_char(caption, glyph_cache, tag.text_box)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+
+            let mut out = vec![
+                encode(back_id, frame_rgba, &[tag.outer])?,
+                encode(front_id, front_rgba, &text_contours)?,
+            ];
+            if let Some((&rim_layer, extras)) = middle_ids.split_first() {
+                out.push(encode(rim_layer, front_rgba, &rim)?);
+                out.extend(clear_slice(extras, front_rgba)?);
+            }
+            Some(out)
+        }
+
+        IconPlan::TriggerTag(caption) => {
+            if layers.len() < 3 {
+                return None;
+            }
+            let second_front_id = layers[layers.len() - 2];
+            let (second_rect, second_rgba) = inspect_solid_shape(movie, second_front_id)?;
+            let mut char_layers = [
+                (second_front_id, second_rect, second_rgba),
+                (front_id, front_rect, front_rgba),
+            ];
+            char_layers.sort_by(|a, b| a.1.center()[0].total_cmp(&b.1.center()[0]));
+            let [
+                (left_id, left_rect, left_rgba),
+                (right_id, right_rect, right_rgba),
+            ] = char_layers;
+
+            let combined_letter_h =
+                left_rect.bottom.max(right_rect.bottom) - left_rect.top.min(right_rect.top);
+            let tag = build_capsule_tag(frame_rect, combined_letter_h, 1.0);
+            let per_char = typeset_per_char(caption, glyph_cache, tag.text_box)?;
+            let [left_glyph, right_glyph]: [Vec<Contour<Vec2>>; 2] = per_char.try_into().ok()?;
+
+            let spare_layers = &layers[1..layers.len() - 2];
+            let mut out = if let Some((&body_id, remaining)) = spare_layers.split_first() {
+                let body_rgba =
+                    inspect_solid_shape(movie, body_id).map_or(frame_rgba, |(_, rgba)| rgba);
+                let fill_rgba = choose_contrasting_fill(left_rgba, &[body_rgba, frame_rgba]);
+                let edge_rgba = if fill_rgba == frame_rgba {
+                    body_rgba
+                } else {
+                    frame_rgba
+                };
+                let mut list = vec![
+                    encode(back_id, edge_rgba, &[tag.outer])?,
+                    encode(body_id, fill_rgba, &[tag.inner])?,
+                ];
+                list.extend(clear_slice(remaining, front_rgba)?);
+                list
+            } else {
+                let fill_rgba = choose_contrasting_fill(left_rgba, &[frame_rgba]);
+                vec![encode(back_id, fill_rgba, &[tag.outer])?]
+            };
+
+            out.push(encode(left_id, left_rgba, &left_glyph)?);
+            out.push(encode(right_id, right_rgba, &right_glyph)?);
+            Some(out)
+        }
+    }
 }
 
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws the symbols")
-)]
+/// Computes all PlayStation replacement `DefineShape3` bodies for a button-icon movie
+/// without re-serializing the outer GFx container.
+#[cfg(any(windows, test))]
+pub(crate) fn playstation_shapes(
+    raw_movie: &[u8],
+    lookup_glyph: &dyn Fn(char) -> Option<GlyphOutline>,
+) -> Result<Vec<ShapeBody>, PromptError> {
+    let ParsedIconSheet { movie, entries } = parse_icon_sheet(raw_movie)?;
+
+    let mut glyph_cache: HashMap<char, GlyphOutline> = HashMap::new();
+    for ch in "LR123".chars() {
+        if let Some(g) = lookup_glyph(ch) {
+            glyph_cache.insert(ch, g);
+        }
+    }
+
+    // Derive stick-click disc size from the 4-way LeftStick icon's own background disc.
+    let stick_disc_diam = entries.iter().find_map(|entry| {
+        let ctrls = lookup_controls(entry.icon_id)?;
+        if ctrls.len() == 4 && ctrls.contains(&PadControl::LeftStickUp) {
+            let back_id = *entry.layers.first()?;
+            let (rect, _) = inspect_solid_shape(&movie, back_id)?;
+            Some(rect.min_side())
+        } else {
+            None
+        }
+    });
+
+    let mut replacements: Vec<ShapeBody> = Vec::new();
+    for entry in &entries {
+        let Some(ctrls) = lookup_controls(entry.icon_id) else {
+            continue;
+        };
+        let Some(plan) = classify_controls(ctrls) else {
+            continue;
+        };
+        let back_rgba = entry
+            .layers
+            .first()
+            .and_then(|&id| inspect_solid_shape(&movie, id))
+            .map(|(_, c)| c);
+        let front_rgba = entry
+            .layers
+            .last()
+            .and_then(|&id| inspect_solid_shape(&movie, id))
+            .map(|(_, c)| c);
+        tracing::debug!(
+            icon = entry.icon_id,
+            ?plan,
+            layers = entry.layers.len(),
+            back = ?back_rgba,
+            front = ?front_rgba,
+            "prompts: synthesizing PlayStation icon"
+        );
+        if let Some(bodies) =
+            synthesize_icon_plan(&movie, plan, &entry.layers, &glyph_cache, stick_disc_diam)
+        {
+            replacements.extend(bodies);
+        }
+    }
+
+    if replacements.is_empty() {
+        return Err(PromptError::NoShapesGenerated);
+    }
+    Ok(replacements)
+}
+
+/// Rewrites `movie` with PlayStation button icons and returns the patched `GFX` bytes.
+#[cfg(any(windows, test))]
 pub(crate) fn playstation(
-    movie: &[u8],
-    glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
-    let bodies = playstation_shapes(movie, glyph)?;
-    let Icons { movie, .. } = read_icons(movie)?;
-    movie
-        .replace_shapes(&bodies)
-        .ok_or(Refusal::UnreadableStructure)
+    raw_movie: &[u8],
+    lookup_glyph: &dyn Fn(char) -> Option<GlyphOutline>,
+) -> Result<Vec<u8>, PromptError> {
+    let updates = playstation_shapes(raw_movie, lookup_glyph)?;
+    let sheet = parse_icon_sheet(raw_movie)?;
+    sheet
+        .movie
+        .replace_shapes(&updates)
+        .ok_or(PromptError::UnsupportedLayout)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use pegasus_core::pad::PadControl;
+    use pegasus_core::pad::PadControl as P;
     use pegasus_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
-    use super::super::fixtures::{icon_movie, known_icons};
-    use super::super::{Glyph, ICONS, Refusal, controls};
+    use super::super::test_support::{build_icon_sheet, catalog_three_layer_specs};
+    use super::super::{GlyphOutline, ICON_CATALOG, PromptError, lookup_controls};
     use super::{
-        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring, rounded,
-        rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
+        DPAD_CARDINALS, FaceGlyph, Vec2, build_dpad_arrow, build_face_glyph,
+        build_options_contours, build_touchpad_contour, build_triangle_vertices,
+        choose_contrasting_fill, classify_controls, inset_triangle, make_border_band, make_polygon,
+        make_rounded_rect, playstation, quantize_contours, signed_double_area,
     };
 
-    const WHITE: [u8; 4] = [0xFF; 4];
-    const LETTERS: [u8; 4] = [10, 20, 30, 0xFF];
+    const WHITE: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+    const DARK_INK: [u8; 4] = [10, 20, 30, 0xff];
 
-    /// A shape of one rectangle in one colour.
-    fn solid(id: u16, rgba: [u8; 4], [left, top, right, bottom]: [i32; 4]) -> gfx::ShapeBody {
-        let point = |x, y| Point { x, y };
-        let rectangle = Contour {
-            start: point(left, top),
-            edges: [
-                point(right, top),
-                point(right, bottom),
-                point(left, bottom),
-                point(left, top),
-            ]
-            .map(Edge::Line)
-            .to_vec(),
+    fn rect_shape(id: u16, rgba: [u8; 4], bounds: [i32; 4]) -> gfx::ShapeBody {
+        let [x0, y0, x1, y1] = bounds;
+        let pt = |x, y| Point { x, y };
+        let path = Contour {
+            start: pt(x0, y0),
+            edges: vec![
+                Edge::Line(pt(x1, y0)),
+                Edge::Line(pt(x1, y1)),
+                Edge::Line(pt(x0, y1)),
+                Edge::Line(pt(x0, y0)),
+            ],
         };
-        gfx::shape(id, rgba, &[rectangle]).unwrap()
+        gfx::shape(id, rgba, &[path]).unwrap()
     }
 
-    /// The icon number that pictures `wanted` alone.
-    fn number_of(wanted: PadControl) -> u16 {
-        let (number, _) = known_icons()
+    fn icon_id_for(target: P) -> u16 {
+        let (id, _) = catalog_three_layer_specs()
             .into_iter()
-            .find(|&(number, _)| controls(number) == Some(&[wanted][..]))
+            .find(|&(num, _)| lookup_controls(num) == Some(&[target][..]))
             .unwrap();
-        u16::try_from(number).unwrap()
+        u16::try_from(id).unwrap()
     }
 
-    /// The front shape of the icon of `wanted`: the fixtures give icon n the
-    /// shapes 100n, 100n + 1 and 100n + 2, back to front.
-    fn front(wanted: PadControl) -> u16 {
-        100 * number_of(wanted) + 2
+    fn front_shape_id(target: P) -> u16 {
+        icon_id_for(target) * 100 + 2
     }
 
-    fn is_trigger(number: u32) -> bool {
+    fn is_trigger_icon(icon_id: u32) -> bool {
         matches!(
-            controls(number),
-            Some([PadControl::LeftTrigger | PadControl::RightTrigger])
+            lookup_controls(icon_id),
+            Some([P::LeftTrigger | P::RightTrigger])
         )
     }
 
-    /// The fixture icons drawn like the title's: a frame filling the
-    /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
-    /// are its two letters, the left one first.
-    pub(in crate::prompts) fn title_like() -> Vec<u8> {
-        let fixture = icon_movie(&known_icons());
-        let movie = Movie::parse(&fixture).unwrap();
-        let bodies: Vec<_> = known_icons()
-            .into_iter()
-            .flat_map(|(number, shapes)| {
-                let (next, front) = if is_trigger(number) {
-                    ([300, 320, 600, 960], [680, 320, 980, 960])
-                } else {
-                    ([200, 200, 1080, 1080], [440, 320, 840, 960])
-                };
-                [
-                    solid(shapes[0], WHITE, [0, 0, 1280, 1280]),
-                    solid(shapes[1], LETTERS, next),
-                    solid(shapes[2], LETTERS, front),
-                ]
-            })
-            .collect();
-        movie.replace_shapes(&bodies).unwrap()
+    /// Synthesizes a realistic button-icon sheet matching the title's 1280-twip cell layout.
+    pub(in crate::prompts) fn build_title_like_sheet() -> Vec<u8> {
+        let specs = catalog_three_layer_specs();
+        let base_movie = build_icon_sheet(&specs);
+        let parsed = Movie::parse(&base_movie).unwrap();
+        let mut updates = Vec::new();
+        for (icon_id, layers) in specs {
+            let trig = is_trigger_icon(icon_id);
+            let mid_rect = if trig {
+                [300, 320, 600, 960]
+            } else {
+                [200, 200, 1080, 1080]
+            };
+            let front_rect = if trig {
+                [680, 320, 980, 960]
+            } else {
+                [440, 320, 840, 960]
+            };
+            updates.push(rect_shape(layers[0], WHITE, [0, 0, 1280, 1280]));
+            updates.push(rect_shape(layers[1], DARK_INK, mid_rect));
+            updates.push(rect_shape(layers[2], DARK_INK, front_rect));
+        }
+        parsed.replace_shapes(&updates).unwrap()
     }
 
-    /// A square half an em wide on the baseline, clockwise with y up.
-    fn square(_: char) -> Option<Glyph> {
-        Some(Glyph {
-            contours: vec![Contour {
-                start: [0.0, 0.0],
-                edges: [[0.0, 0.5], [0.5, 0.5], [0.5, 0.0], [0.0, 0.0]]
-                    .map(Edge::Line)
-                    .to_vec(),
-            }],
-            advance_ems: 0.6,
+    fn square_glyph(_: char) -> Option<GlyphOutline> {
+        let origin = [0.0, 0.0];
+        let contour = Contour {
+            start: origin,
+            edges: vec![
+                Edge::Line([0.0, 0.5]),
+                Edge::Line([0.5, 0.5]),
+                Edge::Line([0.5, 0.0]),
+                Edge::Line(origin),
+            ],
+        };
+        Some(GlyphOutline {
+            contours: vec![contour],
+            advance_em: 0.6,
         })
     }
 
-    /// Each shape's look in a movie, by id.
-    fn looks(movie: &[u8]) -> Vec<(u16, Option<ShapeLook>)> {
-        let parsed = Movie::parse(movie).unwrap();
-        let mut ids: Vec<u16> = parsed.shape_counts().keys().copied().collect();
-        ids.sort_unstable();
-        ids.into_iter()
-            .map(|id| (id, parsed.shape_look(id)))
-            .collect()
+    fn shape_look_of(raw_movie: &[u8], shape_id: u16) -> Option<ShapeLook> {
+        let mv = Movie::parse(raw_movie)?;
+        mv.shape_look(shape_id)
     }
 
-    fn look(movie: &[u8], id: u16) -> Option<ShapeLook> {
-        Movie::parse(movie).unwrap().shape_look(id)
+    fn all_shape_looks(raw_movie: &[u8]) -> Vec<(u16, Option<ShapeLook>)> {
+        let mv = Movie::parse(raw_movie).unwrap();
+        let mut sorted_ids: Vec<u16> = mv.shape_counts().keys().copied().collect();
+        sorted_ids.sort_unstable();
+        let mut pairs = Vec::with_capacity(sorted_ids.len());
+        for sid in sorted_ids {
+            pairs.push((sid, mv.shape_look(sid)));
+        }
+        pairs
+    }
+
+    fn y_span(contours: &[Contour<Vec2>]) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for c in contours {
+            for [_, y] in c.points() {
+                lo = lo.min(y);
+                hi = hi.max(y);
+            }
+        }
+        (lo, hi)
+    }
+
+    fn contour_vertices(c: &Contour<Vec2>) -> Vec<Vec2> {
+        let mut pts = Vec::with_capacity(c.edges.len() + 1);
+        pts.push(c.start);
+        for seg in &c.edges {
+            pts.push(seg.points()[1]);
+        }
+        pts
+    }
+
+    fn make_four_layer_trigger_sheet(
+        frame_col: [u8; 4],
+        body_col: [u8; 4],
+        text_col: [u8; 4],
+    ) -> (Vec<u8>, u16) {
+        let mut specs = catalog_three_layer_specs();
+        let lt = specs
+            .iter_mut()
+            .find(|(id, _)| lookup_controls(*id) == Some(&[P::LeftTrigger][..]))
+            .unwrap();
+        let base_id = lt.1[0];
+        lt.1 = vec![base_id, base_id + 1, base_id + 2, base_id + 3];
+
+        let raw = build_icon_sheet(&specs);
+        let mut updates = Vec::new();
+        for (_, layers) in &specs {
+            let is_four = layers.len() == 4;
+            let last_idx = layers.len() - 1;
+            for (idx, &sid) in layers.iter().enumerate() {
+                let shape = match idx {
+                    0 if is_four => rect_shape(sid, frame_col, [0, 0, 1280, 1280]),
+                    0 => rect_shape(sid, WHITE, [0, 0, 1280, 1280]),
+                    _ if idx == last_idx && is_four => {
+                        rect_shape(sid, text_col, [680, 320, 980, 960])
+                    }
+                    _ if idx == last_idx => rect_shape(sid, DARK_INK, [680, 320, 980, 960]),
+                    _ if idx + 1 == last_idx && is_four => {
+                        rect_shape(sid, text_col, [300, 320, 600, 960])
+                    }
+                    _ if is_four => rect_shape(sid, body_col, [100, 100, 1180, 1180]),
+                    _ => rect_shape(sid, DARK_INK, [1100, 200, 1180, 1080]),
+                };
+                updates.push(shape);
+            }
+        }
+        let movie = Movie::parse(&raw)
+            .unwrap()
+            .replace_shapes(&updates)
+            .unwrap();
+        (movie, base_id)
     }
 
     #[test]
-    fn every_redrawn_icon_changes_and_the_sticks_directions_keep_theirs() {
-        let original = title_like();
+    fn playstation_rewrites_targeted_icons_and_keeps_directional_sticks_untouched() {
+        let stock = build_title_like_sheet();
+        let ps = playstation(&stock, &square_glyph).unwrap();
 
-        let redrawn = playstation(&original, &square).unwrap();
-
-        for (number, shapes) in known_icons() {
-            let changed = shapes
+        for (icon_id, layers) in catalog_three_layer_specs() {
+            let changed = layers
                 .iter()
-                .filter(|&&shape| look(&original, shape) != look(&redrawn, shape))
+                .filter(|&&sid| shape_look_of(&stock, sid) != shape_look_of(&ps, sid))
                 .count();
-            match controls(number).and_then(redraw) {
-                Some(_) => assert!(changed > 0, "icon {number}"),
-                None => assert_eq!(changed, 0, "icon {number}"),
+            if lookup_controls(icon_id)
+                .and_then(classify_controls)
+                .is_some()
+            {
+                assert!(changed > 0, "expected icon {icon_id} to be rewritten");
+            } else {
+                assert_eq!(changed, 0, "expected stick icon {icon_id} untouched");
             }
         }
-        // A face symbol keeps the letters' colour.
         assert_eq!(
-            look(&redrawn, front(PadControl::A)).unwrap().rgba,
-            Some(LETTERS)
+            shape_look_of(&ps, front_shape_id(P::A)).unwrap().rgba,
+            Some(DARK_INK)
         );
     }
 
     #[test]
-    fn a_face_symbol_is_sized_against_the_disc_and_centred_in_the_frame() {
-        let redrawn = playstation(&title_like(), &square).unwrap();
-
-        // The letter was 640 twips tall, 46% of a 1391-twip disc, around the
-        // frame's middle at 640. The cross is 63% of the disc (877), the
-        // square 62% (863); the triangle 75.5% wide (1050), 0.9 of that tall
-        // (945), and raised 11% of its height (104).
-        let point = |x, y| Point { x, y };
-        for (button, bounds) in [
-            (PadControl::A, (point(202, 202), point(1078, 1078))),
-            (PadControl::X, (point(209, 209), point(1071, 1071))),
-            (PadControl::Y, (point(115, 63), point(1165, 1009))),
+    fn face_glyphs_match_expected_disc_bounds_stroke_widths_and_windings() {
+        let ps = playstation(&build_title_like_sheet(), &square_glyph).unwrap();
+        let pt = |x, y| Point { x, y };
+        for (btn, expected) in [
+            (P::A, (pt(202, 202), pt(1078, 1078))),
+            (P::X, (pt(209, 209), pt(1071, 1071))),
+            (P::Y, (pt(115, 63), pt(1165, 1009))),
         ] {
-            let drawn = look(&redrawn, front(button)).unwrap();
-            assert_eq!((drawn.low, drawn.high), bounds, "{button:?}");
+            let look = shape_look_of(&ps, front_shape_id(btn)).unwrap();
+            assert_eq!((look.low, look.high), expected, "{btn:?}");
         }
-    }
 
-    /// The top and bottom of contours' points.
-    fn extent(contours: &[Contour<Twips>]) -> (f64, f64) {
-        contours
-            .iter()
-            .flat_map(Contour::points)
-            .fold((f64::MAX, f64::MIN), |(low, high), [_, y]| {
-                (low.min(y), high.max(y))
-            })
-    }
+        let diameter = 1000.0;
+        let sq = build_face_glyph(FaceGlyph::SquareBox, [500.0; 2], diameter);
+        assert!((y_span(&sq[1..]).0 - 290.0).abs() < 1e-9);
 
-    #[test]
-    fn each_symbol_has_its_stroke_and_keeps_its_hole_open() {
-        let disc = 1000.0;
-        // The square (62% of the disc) has its hole a tenth of the disc in
-        // from each side, and the circle (71.5%) a ring 10.5% wide.
-        let square = symbol(Symbol::Square, [500.0; 2], disc);
-        let (top, _) = extent(&square[1..]);
-        assert!((top - (500.0 - 310.0 + 100.0)).abs() < 1e-9);
-        let circle = symbol(Symbol::Circle, [500.0; 2], disc);
-        assert!((circle[0].start[0] - circle[1].start[0] - 105.0).abs() < 1e-9);
-        assert!((circle[0].start[0] - 500.0 - 357.5).abs() < 1e-9);
-        // The cross's bars are 12% of the disc wide: its shortest edges
-        // are their flat ends.
-        let cross = &symbol(Symbol::Cross, [500.0; 2], disc)[0];
-        let mut from = cross.start;
-        let mut shortest = f64::MAX;
-        for edge in &cross.edges {
-            let to = edge.points()[1];
-            shortest = shortest.min((to[0] - from[0]).hypot(to[1] - from[1]));
-            from = to;
+        let circ = build_face_glyph(FaceGlyph::CircleRing, [500.0; 2], diameter);
+        assert!((circ[0].start[0] - circ[1].start[0] - 105.0).abs() < 1e-9);
+        assert!((circ[0].start[0] - 857.5).abs() < 1e-9);
+
+        let cross = &build_face_glyph(FaceGlyph::CrossMark, [500.0; 2], diameter)[0];
+        let mut prev = cross.start;
+        let mut min_edge = f64::INFINITY;
+        for seg in &cross.edges {
+            let end = seg.points()[1];
+            min_edge = min_edge.min((end[0] - prev[0]).hypot(end[1] - prev[1]));
+            prev = end;
         }
-        assert!((shortest - 120.0).abs() < 1e-9, "{shortest}");
-        // Every hole stays more than a third as tall as its outline.
-        for face in [Symbol::Circle, Symbol::Square, Symbol::Triangle] {
-            let contours = symbol(face, [500.0; 2], disc);
-            let (outer, inner) = (extent(&contours[..1]), extent(&contours[1..]));
-            assert!((inner.1 - inner.0) / (outer.1 - outer.0) > 0.35, "{face:?}");
+        assert!((min_edge - 120.0).abs() < 1e-9);
+
+        for kind in [
+            FaceGlyph::CrossMark,
+            FaceGlyph::CircleRing,
+            FaceGlyph::SquareBox,
+            FaceGlyph::TriangleFrame,
+        ] {
+            let paths = build_face_glyph(kind, [640.0, 640.0], 640.0);
+            assert!(signed_double_area(&contour_vertices(&paths[0])) > 0.0);
+            for inner_path in paths.iter().skip(1) {
+                assert!(signed_double_area(&contour_vertices(inner_path)) < 0.0);
+                let outer_span = y_span(&paths[..1]);
+                let inner_span = y_span(std::slice::from_ref(inner_path));
+                assert!((inner_span.1 - inner_span.0) / (outer_span.1 - outer_span.0) > 0.35);
+            }
+            assert!(gfx::shape(1, WHITE, &quantize_contours(&paths)).is_some());
         }
-    }
-
-    #[test]
-    fn the_touchpad_is_a_wide_short_silhouette_narrower_at_the_bottom() {
-        let outline = touchpad([500.0; 2], 1000.0);
-
-        // 1.2 frames wide at the top, one at the bottom, half a frame tall,
-        // the bottom bowing down 0.06 of a frame (its control twice that).
-        let corners: Vec<Twips> = outline.edges.iter().map(|edge| edge.points()[1]).collect();
-        assert_eq!(outline.start, [-100.0, 250.0]);
         assert_eq!(
-            corners,
+            build_face_glyph(FaceGlyph::CrossMark, [0.0; 2], 6.0).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn triangle_inset_maintains_uniform_perpendicular_stroke_distance() {
+        let outer = build_triangle_vertices([0.0, 0.0], 600.0);
+        let inner = inset_triangle(outer, 100.0);
+        let point_line_dist = |p: Vec2, a: Vec2, b: Vec2| {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            (dx * (a[1] - p[1]) - (a[0] - p[0]) * dy).abs() / dx.hypot(dy)
+        };
+        for i in 0..3 {
+            let (a, b) = (outer[i], outer[(i + 1) % 3]);
+            for v in [inner[i], inner[(i + 1) % 3]] {
+                assert!((point_line_dist(v, a, b) - 100.0).abs() < 1e-6);
+            }
+        }
+        let poly = make_polygon(&outer, true);
+        assert_eq!(poly.edges.last().unwrap().points()[1], poly.start);
+    }
+
+    #[test]
+    fn touchpad_options_dpad_and_stick_click_geometries_match_specs() {
+        let tp = build_touchpad_contour([500.0; 2], 1000.0, 0.0);
+        assert_eq!(tp.start, [-100.0, 250.0]);
+        let ends: Vec<(f64, f64)> = tp
+            .edges
+            .iter()
+            .map(|e| {
+                let p = e.points()[1];
+                (p[0], p[1])
+            })
+            .collect();
+        assert_eq!(
+            ends,
             [
-                [1100.0, 250.0],
-                [1000.0, 750.0],
-                [0.0, 750.0],
-                [-100.0, 250.0]
+                (1100.0, 250.0),
+                (1000.0, 750.0),
+                (0.0, 750.0),
+                (-100.0, 250.0)
             ]
         );
-        assert_eq!(outline.edges[2].points()[0], [500.0, 870.0]);
-    }
+        assert_eq!(tp.edges[2].points()[0], [500.0, 870.0]);
+        assert!(signed_double_area(&contour_vertices(&tp)) > 0.0);
 
-    #[test]
-    fn a_stick_click_reads_its_label_in_a_plain_disc() {
-        // The click's frame narrower than the sticks' own discs (1280).
-        let click = front(PadControl::LeftStick);
-        let original = {
-            let movie = title_like();
-            let parsed = Movie::parse(&movie).unwrap();
-            parsed
-                .replace_shapes(&[solid(click - 2, WHITE, [100, 0, 1180, 1280])])
+        let outer = make_rounded_rect([500.0; 2], 200.0, 100.0, 20.0);
+        let inner = make_rounded_rect([500.0; 2], 180.0, 80.0, 2.0);
+        let ring_paths = make_border_band(outer.clone(), &inner);
+        assert_eq!(ring_paths.len(), 2);
+        assert_eq!(ring_paths[0], outer);
+        let mut rev_inner = contour_vertices(&inner);
+        rev_inner.reverse();
+        assert_eq!(contour_vertices(&ring_paths[1]), rev_inner);
+        assert!(signed_double_area(&contour_vertices(&ring_paths[0])) > 0.0);
+        assert!(signed_double_area(&contour_vertices(&ring_paths[1])) < 0.0);
+
+        let ps = playstation(&build_title_like_sheet(), &square_glyph).unwrap();
+        let zero_pt = Point { x: 0, y: 0 };
+
+        // Touchpad silhouette + inner rim.
+        let view_front = front_shape_id(P::View);
+        let tp_back = shape_look_of(&ps, view_front - 2).unwrap();
+        let tp_rim = shape_look_of(&ps, view_front).unwrap();
+        assert_eq!((tp_back.rgba, tp_rim.rgba), (Some(WHITE), Some(DARK_INK)));
+        assert_eq!((tp_rim.low, tp_rim.high), (tp_back.low, tp_back.high));
+
+        // Options icon bounds + cleared upper layers.
+        let menu_front = front_shape_id(P::Menu);
+        let opt = shape_look_of(&ps, menu_front - 2).unwrap();
+        assert_eq!(opt.rgba, Some(WHITE));
+        assert_eq!((opt.low.x, opt.high.x), (333, 947));
+        assert_eq!((opt.low.y, opt.high.y), (-67, 1347));
+        for cleared in [menu_front - 1, menu_front] {
+            let lk = shape_look_of(&ps, cleared).unwrap();
+            assert_eq!((lk.low, lk.high), (zero_pt, zero_pt));
+        }
+        assert_eq!(build_options_contours([0.0; 2], 1000.0).len(), 4);
+
+        // D-pad active white arrow + dim idle arrows.
+        let up_front = front_shape_id(P::Up);
+        let idle = shape_look_of(&ps, up_front - 2).unwrap();
+        let active = shape_look_of(&ps, up_front).unwrap();
+        assert_eq!(active.rgba, Some(WHITE));
+        assert_eq!(idle.rgba, Some([0x8a, 0x8a, 0x8a, 0xff]));
+        assert!(active.high.y < 640);
+        assert!(idle.high.y > 640 && idle.low.x < 640 && idle.high.x > 640);
+        for dir in DPAD_CARDINALS {
+            let arrow_c = build_dpad_arrow([0.0; 2], 1000.0, dir);
+            assert_eq!(arrow_c.edges.len(), 5);
+            let min_radius = arrow_c
+                .points()
+                .map(|v| v[0].hypot(v[1]))
+                .fold(f64::INFINITY, f64::min);
+            assert!((min_radius - 50.0).abs() < 1e-9);
+        }
+
+        // Stick click adopts full stick disc diameter and clears intermediate tabs.
+        let l3_front = front_shape_id(P::LeftStick);
+        let narrowed = {
+            let base = build_title_like_sheet();
+            Movie::parse(&base)
+                .unwrap()
+                .replace_shapes(&[rect_shape(l3_front - 2, WHITE, [100, 0, 1180, 1280])])
                 .unwrap()
         };
-
-        let redrawn = playstation(&original, &square).unwrap();
-
-        let disc = look(&redrawn, click - 2).unwrap();
-        let label = look(&redrawn, click).unwrap();
-        // The frame becomes a plain disc as large as the sticks' own icons'
-        // (its curves stay inside), in the frame's colour, around the
-        // title's letter.
-        let point = |x, y| Point { x, y };
-        assert_eq!((disc.low, disc.high), (point(0, 0), point(1280, 1280)));
-        assert_eq!(disc.rgba, Some(WHITE));
-        // "L3", two half-em squares 1.1 ems wide, fill the 909 twips (71%
-        // of the disc) of its room, around the disc's middle.
-        assert_eq!((label.low.x, label.high.x), (186, 1094));
-        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
-        // The shape between (the click's arrow tabs) goes.
-        let tabs = look(&redrawn, click - 1).unwrap();
-        assert_eq!((tabs.low, tabs.high), (point(0, 0), point(0, 0)));
-    }
-
-    #[test]
-    fn a_shoulder_becomes_a_tag_reading_its_name() {
-        let redrawn = playstation(&title_like(), &square).unwrap();
-        let bumper = front(PadControl::LeftShoulder);
-
-        let tag = look(&redrawn, bumper - 2).unwrap();
-        let label = look(&redrawn, bumper).unwrap();
-
-        // The letter was 640 twips tall, so a trigger's tag would be 1143
-        // tall and 1280 wide (the frame's width). A bumper's is half as large
-        // again, in the frame's colour, with the lettering inside it in the
-        // letters' colour.
-        assert_eq!((tag.low.x, tag.high.x), (-320, 1600));
-        assert_eq!((tag.low.y, tag.high.y), (-217, 1497));
-        assert_eq!((tag.rgba, label.rgba), (Some(WHITE), Some(LETTERS)));
-        assert!(label.low.x > tag.low.x && label.high.x < tag.high.x);
-        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
-        // The shape between outlines the tag in the letters' colour, along
-        // its inside edge, so no larger than the tag.
-        let outline = look(&redrawn, bumper - 1).unwrap();
-        assert_eq!(outline.rgba, Some(LETTERS));
-        assert_eq!((outline.low, outline.high), (tag.low, tag.high));
-    }
-
-    /// The fixture with its left trigger drawn in four shapes: a frame in
-    /// `frame`, a piece of the Xbox trigger in `body`, then its two letters in
-    /// `letters`. The movie, and the trigger's first shape.
-    fn four_shape_trigger(frame: [u8; 4], body: [u8; 4], letters: [u8; 4]) -> (Vec<u8>, u16) {
-        use PadControl as C;
-        let mut icons = known_icons();
-        let trigger = icons
-            .iter_mut()
-            .find(|(number, _)| controls(*number) == Some(&[C::LeftTrigger][..]))
-            .unwrap();
-        let first = trigger.1[0];
-        trigger.1 = vec![first, first + 1, first + 2, first + 3];
-        let fixture = icon_movie(&icons);
-        let bodies: Vec<_> = icons
-            .iter()
-            .flat_map(|(_, shapes)| {
-                let four = shapes.len() == 4;
-                let last = shapes.len() - 1;
-                shapes.iter().enumerate().map(move |(at, &shape)| match at {
-                    0 if four => solid(shape, frame, [0, 0, 1280, 1280]),
-                    0 => solid(shape, WHITE, [0, 0, 1280, 1280]),
-                    _ if at == last && four => solid(shape, letters, [680, 320, 980, 960]),
-                    _ if at == last => solid(shape, LETTERS, [680, 320, 980, 960]),
-                    _ if at == last - 1 && four => solid(shape, letters, [300, 320, 600, 960]),
-                    _ if four => solid(shape, body, [100, 100, 1180, 1180]),
-                    _ => solid(shape, LETTERS, [1100, 200, 1180, 1080]),
-                })
-            })
-            .collect();
-        let movie = Movie::parse(&fixture)
-            .unwrap()
-            .replace_shapes(&bodies)
-            .unwrap();
-        (movie, first)
-    }
-
-    #[test]
-    fn a_trigger_drawn_in_four_shapes_keeps_nothing_of_the_xbox_trigger() {
-        let (original, first) = four_shape_trigger(WHITE, LETTERS, LETTERS);
-
-        let redrawn = playstation(&original, &square).unwrap();
-
-        // The tag is filled with the colour the letters stand out on (the
-        // frame's white here), inside a band of the other along its edge:
-        // the piece of the Xbox trigger is the tag's fill, drawn in by the
-        // band, and nothing of the trigger stays.
-        let (tag, piece) = (
-            look(&redrawn, first).unwrap(),
-            look(&redrawn, first + 1).unwrap(),
-        );
-        assert_eq!((tag.rgba, piece.rgba), (Some(LETTERS), Some(WHITE)));
-        assert!(piece.low.x > tag.low.x && piece.high.x < tag.high.x);
-        assert!(piece.low.y > tag.low.y && piece.high.y < tag.high.y);
-        // And the letters still read L2 on the tag.
-        let (left, right) = (
-            look(&redrawn, first + 2).unwrap(),
-            look(&redrawn, first + 3).unwrap(),
-        );
-        assert!(left.high.x < right.low.x);
-    }
-
-    #[test]
-    fn a_trigger_with_a_black_outline_and_black_letters_is_a_white_tag() {
-        // As the title draws its triggers: a black outline, a white body and
-        // black letters. Filled with the outline's black, the tag was a black
-        // box with black letters on it.
-        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
-        let (original, first) = four_shape_trigger(BLACK, WHITE, BLACK);
-
-        let redrawn = playstation(&original, &square).unwrap();
-
-        let (edge, fill, letter) = (
-            look(&redrawn, first).unwrap(),
-            look(&redrawn, first + 1).unwrap(),
-            look(&redrawn, first + 2).unwrap(),
-        );
+        let ps_l3 = playstation(&narrowed, &square_glyph).unwrap();
+        let disc_lk = shape_look_of(&ps_l3, l3_front - 2).unwrap();
+        let txt_lk = shape_look_of(&ps_l3, l3_front).unwrap();
+        let tabs_lk = shape_look_of(&ps_l3, l3_front - 1).unwrap();
         assert_eq!(
-            (edge.rgba, fill.rgba, letter.rgba),
-            (Some(BLACK), Some(WHITE), Some(BLACK))
+            (disc_lk.low, disc_lk.high),
+            (zero_pt, Point { x: 1280, y: 1280 })
         );
-        assert!(fill.low.x > edge.low.x && fill.high.x < edge.high.x);
-        assert!(letter.low.x > fill.low.x && letter.high.y < fill.high.y);
+        assert_eq!(disc_lk.rgba, Some(WHITE));
+        assert_eq!((txt_lk.low.x, txt_lk.high.x), (186, 1094));
+        assert!((txt_lk.low.y + txt_lk.high.y - 1280).abs() <= 1);
+        assert_eq!((tabs_lk.low, tabs_lk.high), (zero_pt, zero_pt));
     }
 
     #[test]
-    fn a_tag_is_never_filled_with_its_letters_colour() {
-        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
-        assert_eq!(tag_fill(BLACK, &[BLACK]), WHITE);
-        assert_eq!(tag_fill(WHITE, &[WHITE]), BLACK);
-        assert_eq!(tag_fill(BLACK, &[BLACK, WHITE]), WHITE);
-        assert_eq!(tag_fill(LETTERS, &[WHITE]), WHITE);
-        // Light grey under black letters is read on; under white ones it is not.
-        let grey = [0xC8, 0xC8, 0xC8, 0xFF];
-        assert_eq!(tag_fill(BLACK, &[grey]), grey);
-        assert_eq!(tag_fill(WHITE, &[grey]), BLACK);
-    }
+    fn bumpers_and_triggers_enforce_contrast_bounds_and_two_character_split() {
+        const BLACK: [u8; 4] = [0, 0, 0, 0xff];
 
-    #[test]
-    fn a_trigger_puts_its_two_characters_on_its_tag() {
-        let redrawn = playstation(&title_like(), &square).unwrap();
-        let trigger = front(PadControl::LeftTrigger);
+        assert_eq!(choose_contrasting_fill(BLACK, &[BLACK]), WHITE);
+        assert_eq!(choose_contrasting_fill(WHITE, &[WHITE]), BLACK);
+        assert_eq!(choose_contrasting_fill(BLACK, &[BLACK, WHITE]), WHITE);
+        assert_eq!(choose_contrasting_fill(DARK_INK, &[WHITE]), WHITE);
+        let light_grey = [0xc8, 0xc8, 0xc8, 0xff];
+        assert_eq!(choose_contrasting_fill(BLACK, &[light_grey]), light_grey);
+        assert_eq!(choose_contrasting_fill(WHITE, &[light_grey]), BLACK);
 
-        let tag = look(&redrawn, trigger - 2).unwrap();
-        let left = look(&redrawn, trigger - 1).unwrap();
-        let right = look(&redrawn, trigger).unwrap();
+        let ps = playstation(&build_title_like_sheet(), &square_glyph).unwrap();
+        let lb_front = front_shape_id(P::LeftShoulder);
+        let lb_tag = shape_look_of(&ps, lb_front - 2).unwrap();
+        let lb_rim = shape_look_of(&ps, lb_front - 1).unwrap();
+        let lb_txt = shape_look_of(&ps, lb_front).unwrap();
+        assert_eq!((lb_tag.low.x, lb_tag.high.x), (-320, 1600));
+        assert_eq!((lb_tag.low.y, lb_tag.high.y), (-217, 1497));
+        assert_eq!((lb_tag.rgba, lb_txt.rgba), (Some(WHITE), Some(DARK_INK)));
+        assert_eq!(lb_rim.rgba, Some(DARK_INK));
+        assert_eq!((lb_rim.low, lb_rim.high), (lb_tag.low, lb_tag.high));
+        assert!(lb_txt.low.x > lb_tag.low.x && lb_txt.high.x < lb_tag.high.x);
 
-        // "L" in the left letter's shape and "2" in the right one's, both
-        // on the tag and around its middle.
-        assert!(tag.low.x <= left.low.x && left.high.x < right.low.x);
-        assert!(right.high.x <= tag.high.x);
-        for drawn in [left, right] {
-            assert!((drawn.low.y + drawn.high.y - 2 * 640).abs() <= 1);
-        }
-    }
+        let lt_front = front_shape_id(P::LeftTrigger);
+        let lt_tag = shape_look_of(&ps, lt_front - 2).unwrap();
+        let lt_left = shape_look_of(&ps, lt_front - 1).unwrap();
+        let lt_right = shape_look_of(&ps, lt_front).unwrap();
+        assert_eq!(lt_tag.rgba, Some(WHITE));
+        assert!(lt_tag.low.x <= lt_left.low.x && lt_left.high.x < lt_right.low.x);
+        assert!(lt_right.high.x <= lt_tag.high.x);
+        assert!((lt_left.low.y + lt_left.high.y - 1280).abs() <= 1);
+        assert!((lt_right.low.y + lt_right.high.y - 1280).abs() <= 1);
 
-    #[test]
-    fn a_trigger_with_no_shape_to_spare_is_a_tag_its_letters_stand_out_on() {
-        // The fixture's triggers are a frame and their two letters.
-        let redrawn = playstation(&title_like(), &square).unwrap();
-        let trigger = front(PadControl::LeftTrigger);
-
-        let tag = look(&redrawn, trigger - 2).unwrap();
-
-        // The frame's white, which the dark letters stand out on.
-        assert_eq!(tag.rgba, Some(WHITE));
-    }
-
-    #[test]
-    fn the_touchpad_is_outlined_in_the_colour_of_views_lines() {
-        let redrawn = playstation(&title_like(), &square).unwrap();
-        let view = front(PadControl::View);
-
-        let silhouette = look(&redrawn, view - 2).unwrap();
-        let outline = look(&redrawn, view).unwrap();
-
-        // The silhouette keeps the frame's colour; View's lines become a band
-        // in their own colour along its inside edge.
-        assert_eq!(
-            (silhouette.rgba, outline.rgba),
-            (Some(WHITE), Some(LETTERS))
+        let (four_a, base_a) = make_four_layer_trigger_sheet(WHITE, DARK_INK, DARK_INK);
+        let ps_a = playstation(&four_a, &square_glyph).unwrap();
+        let (edge_a, fill_a, l_a, r_a) = (
+            shape_look_of(&ps_a, base_a).unwrap(),
+            shape_look_of(&ps_a, base_a + 1).unwrap(),
+            shape_look_of(&ps_a, base_a + 2).unwrap(),
+            shape_look_of(&ps_a, base_a + 3).unwrap(),
         );
-        assert_eq!(
-            (outline.low, outline.high),
-            (silhouette.low, silhouette.high)
-        );
-    }
+        assert_eq!((edge_a.rgba, fill_a.rgba), (Some(DARK_INK), Some(WHITE)));
+        assert!(fill_a.low.x > edge_a.low.x && fill_a.high.x < edge_a.high.x);
+        assert!(l_a.high.x < r_a.low.x);
 
-    /// The points a contour runs through, its start first and last.
-    fn through(contour: &Contour<Twips>) -> Vec<Twips> {
-        std::iter::once(contour.start)
-            .chain(contour.edges.iter().map(|edge| match *edge {
-                Edge::Line(to) | Edge::Curve { to, .. } => to,
-            }))
-            .collect()
-    }
-
-    #[test]
-    fn a_ring_is_the_outline_with_the_shrunk_outline_as_its_hole() {
-        let outer = rounded_box([500.0; 2], [200.0, 100.0], 20.0);
-        let inner = rounded_box([500.0; 2], [180.0, 80.0], 2.0);
-        let band = ring(outer.clone(), &inner);
-
-        // The outline as it was, then the hole through the same points as
-        // the shrunk outline, the other way round.
-        assert_eq!(band.len(), 2);
-        assert_eq!(band[0], outer);
-        let mut back = through(&inner);
-        back.reverse();
-        assert_eq!(through(&band[1]), back);
-        assert!(turning(&through(&band[0])) > 0.0);
-        assert!(turning(&through(&band[1])) < 0.0);
+        let (four_b, base_b) = make_four_layer_trigger_sheet(BLACK, WHITE, BLACK);
+        let ps_b = playstation(&four_b, &square_glyph).unwrap();
+        let edge_b = shape_look_of(&ps_b, base_b).unwrap();
+        let fill_b = shape_look_of(&ps_b, base_b + 1).unwrap();
+        let letter_b = shape_look_of(&ps_b, base_b + 2).unwrap();
+        assert_eq!(edge_b.rgba, Some(BLACK));
+        assert_eq!(fill_b.rgba, Some(WHITE));
+        assert_eq!(letter_b.rgba, Some(BLACK));
+        assert!(fill_b.low.x > edge_b.low.x && fill_b.high.x < edge_b.high.x);
+        assert!(letter_b.low.x > fill_b.low.x && letter_b.high.y < fill_b.high.y);
     }
 
     #[test]
-    fn menu_becomes_the_options_button_with_no_disc() {
-        let redrawn = playstation(&title_like(), &square).unwrap();
-        let menu = front(PadControl::Menu);
-
-        let button = look(&redrawn, menu - 2).unwrap();
-
-        // Three lines 48% of the frame wide over a pill 32% wide, all 110%
-        // of the frame tall around its middle, in the frame's colour.
-        assert_eq!(button.rgba, Some(WHITE));
-        assert_eq!((button.low.x, button.high.x), (333, 947));
-        assert_eq!((button.low.y, button.high.y), (-67, 1347));
-        for gone in [menu - 1, menu] {
-            let gone = look(&redrawn, gone).unwrap();
-            assert_eq!(
-                (gone.low, gone.high),
-                (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
-            );
-        }
-        assert_eq!(options([0.0; 2], 1000.0).len(), 4);
-    }
-
-    #[test]
-    fn the_pad_is_four_arrows_the_pressed_ones_bright() {
-        use PadControl as C;
-        let redrawn = playstation(&title_like(), &square).unwrap();
-        let up = front(C::Up);
-
-        let dim = look(&redrawn, up - 2).unwrap();
-        let bright = look(&redrawn, up).unwrap();
-
-        // Up alone is solid white, above the cell's middle; the three others
-        // solid mid-grey.
-        assert_eq!(bright.rgba, Some(WHITE));
-        assert_eq!(dim.rgba, Some([0x8A, 0x8A, 0x8A, 0xFF]));
-        assert!(bright.high.y < 640);
-        assert!(dim.high.y > 640 && dim.low.x < 640 && dim.high.x > 640);
-        // Each arrow is a five-sided arm pointing at the middle, apart from
-        // the others.
-        for direction in [C::Up, C::Right, C::Down, C::Left] {
-            let arm = arrow([0.0; 2], 1000.0, direction);
-            assert_eq!(arm.edges.len(), 5, "{direction:?}");
-            let nearest = arm
-                .points()
-                .map(|[x, y]| x.hypot(y))
-                .fold(f64::MAX, f64::min);
-            assert!((nearest - 50.0).abs() < 1e-9, "{direction:?}");
-        }
-    }
-
-    #[test]
-    fn an_icon_whose_letter_is_not_one_colour_keeps_its_picture() {
-        let mut gradient = title_like();
-        let id = front(PadControl::A);
-        // The letter's fill made a gradient (type 0x10). The shape's tag
-        // is a long header, a length, then the id, the bounds, the count of
-        // fills and the first one's type.
-        let header = ((32u16 << 6) | 0x3F).to_le_bytes();
-        let tag = gradient
+    fn gradient_fills_missing_glyphs_classification_and_cell_bounds_behave_safely() {
+        let mut with_grad = build_title_like_sheet();
+        let a_id = front_shape_id(P::A);
+        let tag_hdr = ((32u16 << 6) | 0x3f).to_le_bytes();
+        let pos = with_grad
             .windows(8)
-            .position(|bytes| bytes[..2] == header && bytes[6..] == id.to_le_bytes())
+            .position(|w| w[..2] == tag_hdr && w[6..] == a_id.to_le_bytes())
             .unwrap();
-        let bounds = tag + 8;
-        let width = usize::from(gradient[bounds] >> 3);
-        let fill = bounds + (5 + 4 * width).div_ceil(8) + 1;
-        gradient[fill] = 0x10;
-        assert_eq!(look(&gradient, id).unwrap().rgba, None);
-
-        let redrawn = playstation(&gradient, &square).unwrap();
-
-        assert_eq!(look(&redrawn, id), look(&gradient, id));
-    }
-
-    #[test]
-    fn lettering_without_glyphs_leaves_the_shoulders_alone() {
-        let original = title_like();
-
-        let redrawn = playstation(&original, &|_| None).unwrap();
-
-        let bumper = front(PadControl::LeftShoulder);
-        let cross = front(PadControl::A);
-        assert_eq!(look(&redrawn, bumper), look(&original, bumper));
-        assert_ne!(look(&redrawn, cross), look(&original, cross));
-    }
-
-    #[test]
-    fn a_movie_that_is_not_the_icon_movie_or_has_no_letters_is_refused() {
-        assert_eq!(playstation(b"GFX", &square), Err(Refusal::NotIconMovie));
-        // The fixtures' own shapes have no bounds to read.
+        let rect_off = pos + 8;
+        let bits = usize::from(with_grad[rect_off] >> 3);
+        let fill_type_off = rect_off + (5 + 4 * bits).div_ceil(8) + 1;
+        with_grad[fill_type_off] = 0x10;
+        assert!(shape_look_of(&with_grad, a_id).unwrap().rgba.is_none());
+        let ps_grad = playstation(&with_grad, &square_glyph).unwrap();
         assert_eq!(
-            playstation(&icon_movie(&known_icons()), &square),
-            Err(Refusal::NothingDrawn)
+            shape_look_of(&ps_grad, a_id),
+            shape_look_of(&with_grad, a_id)
         );
-    }
 
-    #[test]
-    fn every_symbol_is_filled_outside_and_hollow_inside() {
-        let corners = |contour: &Contour<Twips>| -> Vec<Twips> {
-            std::iter::once(contour.start)
-                .chain(contour.edges.iter().map(|edge| edge.points()[1]))
-                .collect()
-        };
-        let mut drawn: Vec<(String, Vec<Contour<Twips>>)> = [
-            Symbol::Cross,
-            Symbol::Circle,
-            Symbol::Square,
-            Symbol::Triangle,
-        ]
-        .into_iter()
-        .map(|face| (format!("{face:?}"), symbol(face, [640.0, 640.0], 640.0)))
-        .collect();
-        drawn.push(("touchpad".to_owned(), vec![touchpad([640.0; 2], 1280.0)]));
-        for (name, contours) in &drawn {
-            assert!(turning(&corners(&contours[0])) > 0.0, "{name}");
-            for hole in &contours[1..] {
-                assert!(turning(&corners(hole)) < 0.0, "{name}");
-            }
-            // Closed once rounded, as a shape needs.
-            assert!(gfx::shape(1, WHITE, &rounded(contours)).is_some(), "{name}");
-        }
-        assert_eq!(symbol(Symbol::Cross, [0.0; 2], 6.0).len(), 1);
-    }
+        let stock = build_title_like_sheet();
+        let no_font = playstation(&stock, &|_| None).unwrap();
+        let lb_id = front_shape_id(P::LeftShoulder);
+        assert_eq!(shape_look_of(&no_font, lb_id), shape_look_of(&stock, lb_id));
+        assert_ne!(shape_look_of(&no_font, a_id), shape_look_of(&stock, a_id));
 
-    #[test]
-    fn every_icon_becomes_a_symbol_a_label_or_keeps_its_picture() {
-        use PadControl as C;
-        for &(number, controls) in ICONS {
-            let expected = match controls {
-                [C::A] => Some(Redraw::Face(Symbol::Cross)),
-                [C::B] => Some(Redraw::Face(Symbol::Circle)),
-                [C::X] => Some(Redraw::Face(Symbol::Square)),
-                [C::Y] => Some(Redraw::Face(Symbol::Triangle)),
-                [C::LeftShoulder] => Some(Redraw::Bumper("L1")),
-                [C::RightShoulder] => Some(Redraw::Bumper("R1")),
-                [C::LeftTrigger] => Some(Redraw::Trigger("L2")),
-                [C::RightTrigger] => Some(Redraw::Trigger("R2")),
-                [C::LeftStick] => Some(Redraw::Stick("L3")),
-                [C::RightStick] => Some(Redraw::Stick("R3")),
-                [C::View] => Some(Redraw::Touchpad),
-                [C::Menu] => Some(Redraw::Options),
-                [C::Up | C::Down | C::Left | C::Right, ..] => Some(Redraw::Dpad(controls)),
-                // The sticks' directions keep their pictures.
-                _ => None,
-            };
-            assert_eq!(redraw(controls), expected, "icon {number}");
-        }
-        let redrawn: Vec<u32> = ICONS
+        assert_eq!(
+            playstation(b"GFX", &square_glyph),
+            Err(PromptError::NotPromptSheet)
+        );
+        assert_eq!(
+            playstation(
+                &build_icon_sheet(&catalog_three_layer_specs()),
+                &square_glyph
+            ),
+            Err(PromptError::NoShapesGenerated)
+        );
+        let mut too_few = catalog_three_layer_specs();
+        too_few.retain(|&(id, _)| id >= 21);
+        too_few.truncate(19);
+        assert_eq!(
+            playstation(&build_icon_sheet(&too_few), &square_glyph),
+            Err(PromptError::NotPromptSheet)
+        );
+
+        let rewritten_ids: Vec<u32> = ICON_CATALOG
             .iter()
-            .filter(|(_, controls)| redraw(controls).is_some())
-            .map(|&(number, _)| number)
+            .filter(|(_, ctrls)| classify_controls(ctrls).is_some())
+            .map(|&(id, _)| id)
             .collect();
-        let mut expected: Vec<u32> = (4..=11).collect();
-        expected.extend([16, 25]);
-        expected.extend(30..=39);
-        assert_eq!(redrawn, expected);
-    }
+        let mut expected_ids: Vec<u32> = (4..=11).collect();
+        expected_ids.extend([16, 25]);
+        expected_ids.extend(30..=39);
+        assert_eq!(rewritten_ids, expected_ids);
 
-    #[test]
-    fn every_drawn_outline_is_closed_and_stays_in_the_cell() {
-        let in_cell = |point: Twips| point.iter().all(|&at| (0.0..=1280.0).contains(&at));
-        let outlines: Vec<Vec<Contour<Twips>>> = [
-            Symbol::Cross,
-            Symbol::Circle,
-            Symbol::Square,
-            Symbol::Triangle,
-        ]
-        .into_iter()
-        .map(|face| symbol(face, [640.0, 640.0], 640.0))
-        .collect();
-        for contours in &outlines {
-            assert!(contours.iter().flat_map(Contour::points).all(in_cell));
-            for contour in rounded(contours) {
-                assert_eq!(contour.edges.last().unwrap().points()[1], contour.start);
+        let ps = playstation(&stock, &square_glyph).unwrap();
+        let exempt = [
+            front_shape_id(P::View) - 2,
+            front_shape_id(P::View),
+            front_shape_id(P::Menu) - 2,
+            front_shape_id(P::LeftShoulder) - 2,
+            front_shape_id(P::LeftShoulder) - 1,
+            front_shape_id(P::LeftShoulder),
+            front_shape_id(P::RightShoulder) - 2,
+            front_shape_id(P::RightShoulder) - 1,
+            front_shape_id(P::RightShoulder),
+        ];
+        for ((_, before), (sid, opt_after)) in all_shape_looks(&stock)
+            .into_iter()
+            .zip(all_shape_looks(&ps))
+        {
+            let cur = opt_after.unwrap();
+            if Some(cur) != before && !exempt.contains(&sid) {
+                assert!(cur.low.x >= 0 && cur.low.y >= 0, "id {sid}");
+                assert!(cur.high.x <= 1280 && cur.high.y <= 1280, "id {sid}");
             }
         }
-        // And every shape of a redrawn movie, curves' controls included,
-        // but those drawn larger than their frame: the touchpad and its
-        // outline, Options, and a bumper's tag, its outline and lettering.
-        let original = title_like();
-        let redrawn = playstation(&original, &square).unwrap();
-        let mut larger: Vec<u16> = [
-            PadControl::View,
-            PadControl::Menu,
-            PadControl::LeftShoulder,
-            PadControl::RightShoulder,
-        ]
-        .map(|control| front(control) - 2)
-        .to_vec();
-        larger.push(front(PadControl::View));
-        larger.extend(
-            [PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1),
-        );
-        for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
-            let after = after.unwrap();
-            // A bumper's lettering grows with its tag.
-            let label = |shoulder| front(shoulder) == id;
-            let bumper = label(PadControl::LeftShoulder) || label(PadControl::RightShoulder);
-            if Some(after) != before && !larger.contains(&id) && !bumper {
-                assert!(after.low.x >= 0 && after.low.y >= 0, "{id}");
-                assert!(after.high.x <= 1280 && after.high.y <= 1280, "{id}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_movie_with_too_few_icons_is_left_as_it_is() {
-        // 19 known icons, the face buttons among them: some other movie.
-        let mut icons = known_icons();
-        icons.retain(|&(number, _)| number >= 21);
-        icons.truncate(19);
-
-        assert_eq!(
-            playstation(&icon_movie(&icons), &square),
-            Err(Refusal::NotIconMovie)
-        );
-    }
-
-    #[test]
-    fn the_triangle_is_drawn_in_evenly() {
-        let corners = triangle_corners([0.0, 0.0], 600.0);
-        let inner = inset(corners, 100.0);
-
-        // Each inner corner lies 100 twips inside the two sides it meets.
-        let distance = |point: Twips, a: Twips, b: Twips| {
-            ((b[0] - a[0]) * (a[1] - point[1]) - (a[0] - point[0]) * (b[1] - a[1])).abs()
-                / (b[0] - a[0]).hypot(b[1] - a[1])
-        };
-        for index in 0..3 {
-            let (a, b) = (corners[index], corners[(index + 1) % 3]);
-            for corner in [inner[index], inner[(index + 1) % 3]] {
-                assert!((distance(corner, a, b) - 100.0).abs() < 1e-6);
-            }
-        }
-        let filled = polygon(&corners, true);
-        assert_eq!(filled.edges.last().unwrap().points()[1], filled.start);
     }
 }

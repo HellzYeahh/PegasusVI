@@ -1,619 +1,618 @@
-//! PegasusVI GPU timestamp zone profiler (`PEGASUS_CARD_TIMES=1` & Tracy GPU rows).
+//! GPU hardware timestamp profiling (`PEGASUS_CARD_TIMES=1`), Tracy GPU row
+//! telemetry, and `F10` single-frame forensic pass attribution.
 //!
-//! Records hardware `D3D12_QUERY_TYPE_TIMESTAMP` brackets on graphics and compute
-//! command lists (never on copy queues, preserving Vulkan/vkd3d-proton transfer
-//! queue legality), resolves them asynchronously without stalling submissions,
-//! and aggregates per-pipeline GPU costs, inter-list queue gaps, and readback
-//! overhead upon flight landing.
+//! Brackets graphics and compute command lists with `D3D12_QUERY_TYPE_TIMESTAMP`
+//! queries (copy queues are skipped to keep Vulkan/vkd3d-proton transfer queues
+//! spec-legal), resolves readback rings asynchronously when flights land, and
+//! breaks down per-pipeline execution time, inter-submission queue gaps, and
+//! timestamp readback overhead.
 
 use std::borrow::Cow;
-use std::cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12 as d3d12;
+use windows::Win32::Graphics::Direct3D12 as d3d;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-use crate::host::{self as gpu_host};
+use crate::diag_snapshot::passes::{ForensicPassMeta, LandedPass, PassKind};
+use crate::host::{Host, HostList};
 use crate::pipeline::host::HostPipeline;
 
-/// Initial list zone label before the first draw or dispatch.
+/// Initial timestamp label written at command list open before any draw/dispatch.
 pub(crate) const LIST_OPEN_ZONE: &str = "list start, before a draw or dispatch";
 
-/// Queue fence wait bitmask flags tracking inter-submission stalls.
+/// Fence-wait bitmask bits recording inter-queue stalls preceding a submission.
 pub(crate) const WAIT_COPY: u8 = 0x01;
 pub(crate) const WAIT_OTHER: u8 = 0x02;
 pub(crate) const WAIT_FETCH: u8 = 0x04;
 
-const READBACK_SAMPLE_STRIDE: u64 = 8;
-const LATE_SUBMIT_MS: u64 = 1;
-const DRAW_PREFIX: &str = "draws: ";
-/// The name the time between lists goes under; `bench_parse.py` tells it
-/// apart from the work by this start.
-const GAP_TAG: &str = "between lists";
+const RESOLVE_PROBE_STRIDE: u64 = 8;
+const LATE_SUBMIT_THRESHOLD_MS: u64 = 1;
+const DRAW_ZONE_PREFIX: &str = "draws: ";
+/// Prefix read by `bench_parse.py` to separate inter-list idle gaps from GPU work.
+const BETWEEN_LISTS_PREFIX: &str = "between lists";
 
-static OVERFLOW_MARKS: AtomicU64 = AtomicU64::new(0);
-static PRESENTED_FRAMES: AtomicU64 = AtomicU64::new(0);
-static CLOSE_COUNTER: AtomicU64 = AtomicU64::new(0);
-static QUEUE_WAIT_BITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
-static NEXT_SUBMIT_SEQ: AtomicU64 = AtomicU64::new(0);
+static DROPPED_MARKS: AtomicU64 = AtomicU64::new(0);
+static FRAME_DENOMINATOR: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static PENDING_WAIT_FLAGS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+static SUBMISSION_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-/// Returns true when `PEGASUS_CARD_TIMES` is active (set and non-zero).
+/// Returns `true` when `PEGASUS_CARD_TIMES` is set and non-zero (untrimmed: `" 0"` enables).
 pub(crate) use card_times_enabled as times;
 
 #[inline(always)]
 pub(crate) fn card_times_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        pegasus_core::env::var("PEGASUS_CARD_TIMES")
-            .ok()
-            // Taken as written, untrimmed: " 0" switches the times on.
-            .is_some_and(|raw| !raw.is_empty() && raw != "0")
+    static CARD_TIMES_FLAG: OnceLock<bool> = OnceLock::new();
+    *CARD_TIMES_FLAG.get_or_init(|| match pegasus_core::env::var("PEGASUS_CARD_TIMES") {
+        Ok(val) => !val.is_empty() && val != "0",
+        Err(_) => false,
     })
 }
 
 #[inline(always)]
-fn profiling_active() -> bool {
+fn any_sink_enabled() -> bool {
     pegasus_tracy::ON || card_times_enabled() || crate::diag_snapshot::is_recording()
 }
 
-/// Returns true when graphics draws are split by pipeline rather than render-target set.
+/// Returns `true` when graphics draws split timing buckets by pipeline instead of render targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
     card_times_enabled() || crate::diag_snapshot::is_recording()
 }
 
-fn max_marks_per_list() -> usize {
-    if card_times_enabled() || crate::diag_snapshot::is_recording() {
-        4095
-    } else {
-        255
-    }
+#[inline]
+fn per_list_mark_limit() -> usize {
+    if draws_by_pipeline() { 4095 } else { 255 }
 }
 
-/// Increments the frame denominator used by [`report`].
+/// Increments the frame denominator consumed by [`report`].
 pub(crate) use record_presented_frame as frame;
 
 #[inline(always)]
 pub(crate) fn record_presented_frame() {
     if card_times_enabled() {
-        PRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        FRAME_DENOMINATOR.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 thread_local! {
-    static ACTIVE_TITLE_SCOPE: cell::Cell<Option<&'static str>> = const { cell::Cell::new(None) };
-    static PENDING_LAYERS: cell::RefCell<Vec<LayerRecord>> = const { cell::RefCell::new(Vec::new()) };
-    static SUBMIT_META: cell::Cell<SubmitStamp> = const { cell::Cell::new(SubmitStamp::BLANK) };
+    static THREAD_TITLE_PHASE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static THREAD_LAYER_QUEUE: RefCell<Vec<LayerRecord>> = const { RefCell::new(Vec::new()) };
+    static THREAD_SUBMIT_STAMP: Cell<SubmitStamp> = const { Cell::new(SubmitStamp::EMPTY) };
 }
 
-/// Sets the calling thread's outer title render-phase label, returning the previous label.
+/// Replaces the calling thread's outer title phase tag and returns the prior tag.
 pub fn title_records(label: Option<&'static str>) -> Option<&'static str> {
-    ACTIVE_TITLE_SCOPE.replace(label)
+    THREAD_TITLE_PHASE.replace(label)
 }
 
-struct QueryRing {
-    heap: d3d12::ID3D12QueryHeap,
-    readback: d3d12::ID3D12Resource,
-    mapped_u64: *const u64,
-    slot_cap: u32,
+/// Owned GPU timestamp query heap paired with a persistently mapped readback buffer.
+struct TimestampRing {
+    heap: d3d::ID3D12QueryHeap,
+    readback: d3d::ID3D12Resource,
+    mapped_ticks: *const u64,
+    capacity: u32,
 }
 
-struct ZoneMark {
-    outer_scope: Option<&'static str>,
-    label: Cow<'static, str>,
+impl TimestampRing {
+    fn allocate(capacity: u32) -> Option<Self> {
+        let host_ctx = crate::host::host()?;
+        let dev = &host_ctx.device;
+
+        let mut qh_desc = d3d::D3D12_QUERY_HEAP_DESC::default();
+        qh_desc.Type = d3d::D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        qh_desc.Count = capacity;
+
+        let mut rb_heap = d3d::D3D12_HEAP_PROPERTIES::default();
+        rb_heap.Type = d3d::D3D12_HEAP_TYPE_READBACK;
+
+        let mut rb_res_desc = d3d::D3D12_RESOURCE_DESC::default();
+        rb_res_desc.Dimension = d3d::D3D12_RESOURCE_DIMENSION_BUFFER;
+        rb_res_desc.Width = u64::from(capacity).saturating_mul(16);
+        rb_res_desc.Layout = d3d::D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rb_res_desc.SampleDesc = DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        };
+        rb_res_desc.MipLevels = 1;
+        rb_res_desc.DepthOrArraySize = 1;
+        rb_res_desc.Height = 1;
+
+        let mut qh_out: Option<d3d::ID3D12QueryHeap> = None;
+        let mut rb_out: Option<d3d::ID3D12Resource> = None;
+        let mut cpu_va: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        // SAFETY: Valid host D3D12 device and initialized descriptors; persistent map on readback heap.
+        unsafe {
+            dev.CreateQueryHeap(&qh_desc, &mut qh_out).ok()?;
+            dev.CreateCommittedResource(
+                &rb_heap,
+                d3d::D3D12_HEAP_FLAG_NONE,
+                &rb_res_desc,
+                d3d::D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb_out,
+            )
+            .ok()?;
+            rb_out.as_ref()?.Map(0, None, Some(&mut cpu_va)).ok()?;
+        }
+
+        let readback = rb_out?;
+        crate::hostmem::committed(crate::hostmem::HostPool::Diagnostics, &rb_heap, &readback);
+        Some(Self {
+            heap: qh_out?,
+            readback,
+            mapped_ticks: cpu_va.cast(),
+            capacity,
+        })
+    }
+}
+
+struct RecordedSpan {
+    phase: Option<&'static str>,
+    name: Cow<'static, str>,
 }
 
 #[derive(Default)]
-struct ListZoneState {
-    queries: Option<QueryRing>,
-    entries: Vec<ZoneMark>,
-    active: bool,
-    resolved_count: usize,
-    measured_resolve: bool,
-    forensic_recorded: bool,
-    forensic_meta: Vec<Option<crate::diag_snapshot::passes::ForensicPassMeta>>,
+struct RecorderInner {
+    ring: Option<TimestampRing>,
+    spans: Vec<RecordedSpan>,
+    recording: bool,
+    resolved_ticks: usize,
+    probed_readback: bool,
+    forensic_active: bool,
+    forensic_tags: Vec<Option<ForensicPassMeta>>,
 }
 
-// SAFETY: `mapped_u64` points to a persistently mapped D3D12 readback buffer owned by `QueryRing`.
-unsafe impl Send for ListZoneState {}
+// SAFETY: `TimestampRing::mapped_ticks` points into a persistently mapped D3D12 readback allocation owned by `ring`.
+unsafe impl Send for RecorderInner {}
 
-/// Per-command-list GPU timestamp zone recorder.
+/// Per-command-list hardware timestamp zone recorder.
 #[derive(Default)]
 pub(crate) struct ListZones {
-    last_key: AtomicU64,
-    inner: Mutex<ListZoneState>,
+    dedup_key: AtomicU64,
+    state: Mutex<RecorderInner>,
 }
 pub(crate) use ListZones as OnList;
 
 impl ListZones {
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ListZoneState> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    #[inline]
+    fn guard(&self) -> MutexGuard<'_, RecorderInner> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    /// True if at least one timestamp mark was recorded onto this list since last reset.
+    /// True if any timestamp mark has been recorded since the last reset.
     #[inline(always)]
     pub(crate) fn has_marks(&self) -> bool {
-        self.last_key.load(Ordering::Relaxed) != 0
+        self.dedup_key.load(Ordering::Relaxed) != 0
     }
 
-    /// Clears recorded marks so a recycled command list starts fresh.
+    /// Clears recorded spans and forensic metadata so a recycled command list starts empty.
     pub(crate) fn reset(&self) {
-        if !profiling_active() && !self.has_marks() {
+        if !any_sink_enabled() && !self.has_marks() {
             return;
         }
-        self.last_key.store(0, Ordering::Relaxed);
-        let mut st = self.lock_state();
-        st.entries.clear();
-        st.active = false;
-        st.resolved_count = 0;
-        st.measured_resolve = false;
-        st.forensic_recorded = false;
-        st.forensic_meta.clear();
+        self.dedup_key.store(0, Ordering::Relaxed);
+        let mut inner = self.guard();
+        inner.spans.clear();
+        inner.recording = false;
+        inner.resolved_ticks = 0;
+        inner.probed_readback = false;
+        inner.forensic_active = false;
+        inner.forensic_tags.clear();
     }
 
-    /// Clears only the dedup key before replaying a captured micro-stream onto its own list.
+    /// Clears only the dedup token prior to replaying a captured Coalesce stream onto its own list.
     #[inline]
     pub(crate) fn reset_last_key(&self) {
-        self.last_key.store(0, Ordering::Relaxed);
+        self.dedup_key.store(0, Ordering::Relaxed);
     }
 }
 
-/// Resets marks on an unsubmitted command list so landing never reads stale timestamps.
-pub(crate) fn discard(cmd_list: &gpu_host::HostList) {
+/// Discards marks on an unsubmitted command list so stale timestamps are never consumed.
+pub(crate) fn discard(cmd_list: &HostList) {
     cmd_list.card_zones.reset();
 }
 
-fn allocate_query_ring(slot_cap: u32) -> Option<QueryRing> {
-    let host_ref = crate::host::host()?;
-    let device = &host_ref.device;
-    let heap_desc = d3d12::D3D12_QUERY_HEAP_DESC {
-        Type: d3d12::D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-        Count: slot_cap,
-        NodeMask: 0,
-    };
-    let mut query_heap: Option<d3d12::ID3D12QueryHeap> = None;
-    let rb_props = d3d12::D3D12_HEAP_PROPERTIES {
-        Type: d3d12::D3D12_HEAP_TYPE_READBACK,
-        ..Default::default()
-    };
-    let rb_desc = d3d12::D3D12_RESOURCE_DESC {
-        Dimension: d3d12::D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(slot_cap).saturating_mul(16),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: d3d12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut rb_buf: Option<d3d12::ID3D12Resource> = None;
-    let mut mapped_ptr = std::ptr::null_mut();
-
-    // SAFETY: standard D3D12 timestamp query heap + persistently mapped readback buffer creation.
-    unsafe {
-        device.CreateQueryHeap(&heap_desc, &mut query_heap).ok()?;
-        device
-            .CreateCommittedResource(
-                &rb_props,
-                d3d12::D3D12_HEAP_FLAG_NONE,
-                &rb_desc,
-                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut rb_buf,
-            )
-            .ok()?;
-        rb_buf.as_ref()?.Map(0, None, Some(&mut mapped_ptr)).ok()?;
-    }
-    let readback = rb_buf?;
-    crate::hostmem::committed(crate::hostmem::HostPool::Diagnostics, &rb_props, &readback);
-    Some(QueryRing {
-        heap: query_heap?,
-        readback,
-        mapped_u64: mapped_ptr.cast(),
-        slot_cap,
-    })
-}
-
-/// Inserts a GPU timestamp boundary on `list` when `tag_key` or active title scope changes.
+/// Inserts a GPU timestamp boundary on `list` whenever `tag_key` or the thread's title phase changes.
 #[inline(always)]
-pub(crate) fn mark(
-    list: &gpu_host::HostList,
-    tag_key: u64,
-    label_fn: impl FnOnce() -> Cow<'static, str>,
-) {
-    if !profiling_active() {
+pub(crate) fn mark(list: &HostList, tag_key: u64, make_label: impl FnOnce() -> Cow<'static, str>) {
+    if !any_sink_enabled() {
         return;
     }
-    let scope = ACTIVE_TITLE_SCOPE.get();
-    let scope_mix = scope.map_or(0u64, |s| (s.as_ptr() as u64).rotate_left(32));
-    let combined_key = (tag_key ^ scope_mix) | 1;
-    if list.card_zones.last_key.load(Ordering::Relaxed) != combined_key {
-        if list.coalesce.is_stream_capturing() {
-            let label = label_fn();
-            let is_list_open = matches!(&label, Cow::Borrowed(s) if *s == LIST_OPEN_ZONE);
-            if list
-                .coalesce
-                .push_card_zone(list, combined_key, scope, label.clone(), is_list_open)
-            {
-                list.card_zones
-                    .last_key
-                    .store(combined_key, Ordering::Relaxed);
-                return;
-            }
-            record_mark_on(
-                list.raw_d3d_list(),
-                &list.card_zones,
-                combined_key,
-                scope,
-                label,
-            );
+    let phase = THREAD_TITLE_PHASE.get();
+    let phase_hash = phase.map_or(0u64, |s| (s.as_ptr() as u64).rotate_left(32));
+    let combined = (tag_key ^ phase_hash) | 1;
+    if list.card_zones.dedup_key.load(Ordering::Relaxed) == combined {
+        return;
+    }
+
+    if list.coalesce.is_stream_capturing() {
+        let label = make_label();
+        let opens_list = matches!(label, Cow::Borrowed(s) if s == LIST_OPEN_ZONE);
+        if list
+            .coalesce
+            .push_card_zone(list, combined, phase, label.clone(), opens_list)
+        {
+            list.card_zones.dedup_key.store(combined, Ordering::Relaxed);
             return;
         }
-        record_mark_on(
+        emit_mark(
             list.raw_d3d_list(),
             &list.card_zones,
-            combined_key,
-            scope,
-            label_fn(),
+            combined,
+            phase,
+            label,
         );
+        return;
     }
+
+    emit_mark(
+        list.raw_d3d_list(),
+        &list.card_zones,
+        combined,
+        phase,
+        make_label(),
+    );
 }
 
 /// Marks a layer-internal GPU work zone on `list`.
 #[inline(always)]
-pub(crate) fn own(list: &gpu_host::HostList, label: &'static str) {
+pub(crate) fn own(list: &HostList, label: &'static str) {
     mark(list, label.as_ptr() as u64, || Cow::Borrowed(label));
 }
 
-/// Marks a layer-internal GPU work zone on an arbitrary open command list and
-/// its dedicated `ListZones` (used by host-side async-compute RT lists).
+/// Marks a layer-internal GPU work zone on an arbitrary open command list and dedicated recorder.
 #[inline(always)]
-pub(crate) fn own_on(
-    cmd: &d3d12::ID3D12GraphicsCommandList,
-    zones: &ListZones,
-    label: &'static str,
-) {
-    if !profiling_active() {
+pub(crate) fn own_on(cmd: &d3d::ID3D12GraphicsCommandList, zones: &ListZones, label: &'static str) {
+    if !any_sink_enabled() {
         return;
     }
-    let key = (label.as_ptr() as u64) | 1;
-    if zones.last_key.load(Ordering::Relaxed) != key {
-        record_mark_on(cmd, zones, key, None, Cow::Borrowed(label));
+    let token = (label.as_ptr() as u64) | 1;
+    if zones.dedup_key.load(Ordering::Relaxed) != token {
+        emit_mark(cmd, zones, token, None, Cow::Borrowed(label));
     }
 }
 
-/// Closes and resolves timestamps on an arbitrary open command list and its
-/// dedicated `ListZones`.
-pub(crate) fn close_on(cmd: &d3d12::ID3D12GraphicsCommandList, zones: &ListZones) {
-    if !profiling_active() && !zones.has_marks() {
-        return;
+/// Closes and resolves recorded timestamps on an arbitrary open command list and dedicated recorder.
+pub(crate) fn close_on(cmd: &d3d::ID3D12GraphicsCommandList, zones: &ListZones) {
+    if any_sink_enabled() || zones.has_marks() {
+        finalize_queries(cmd, zones);
     }
-    resolve_on(cmd, zones);
 }
 
-/// Attaches or updates rich pass metadata on the most recently opened zone of `list`
-/// during a 1-frame `F10` forensic snapshot. Zero cost when not recording.
+/// Attaches or updates `F10` forensic metadata on the most recent open zone of `list`.
 pub(crate) fn set_current_forensic_meta(
-    list: &gpu_host::HostList,
-    update: impl FnOnce(&mut crate::diag_snapshot::passes::ForensicPassMeta),
+    list: &HostList,
+    mutate: impl FnOnce(&mut ForensicPassMeta),
 ) {
     if !crate::diag_snapshot::is_recording() {
         return;
     }
-    let mut st = list.card_zones.lock_state();
-    if !st.active || st.entries.is_empty() {
+    let mut inner = list.card_zones.guard();
+    if !inner.recording || inner.spans.is_empty() {
         return;
     }
-    st.forensic_recorded = true;
-    let idx = st.entries.len() - 1;
-    if st.forensic_meta.len() <= idx {
-        st.forensic_meta.resize_with(idx + 1, || None);
+    inner.forensic_active = true;
+    let slot_idx = inner.spans.len() - 1;
+    if inner.forensic_tags.len() <= slot_idx {
+        inner.forensic_tags.resize_with(slot_idx + 1, || None);
     }
-    let slot = st.forensic_meta[idx].get_or_insert_with(Default::default);
-    update(slot);
+    let entry = inner.forensic_tags[slot_idx].get_or_insert_with(ForensicPassMeta::default);
+    mutate(entry);
 }
 
-/// Replays a captured `CmdStream` timestamp mark onto `cmd` and `zones`, preserving
-/// exact GPU timestamp order across merged Coalesce 2.0 command lists.
+/// Replays a captured `CmdStream` mark onto `cmd` and `zones` while preserving Coalesce order.
 pub(crate) fn record_mark_raw(
-    cmd: &d3d12::ID3D12GraphicsCommandList,
+    cmd: &d3d::ID3D12GraphicsCommandList,
     zones: &ListZones,
     combined_key: u64,
     outer_scope: Option<&'static str>,
     label: Cow<'static, str>,
 ) {
-    if !profiling_active() {
+    if !any_sink_enabled() {
         return;
     }
-    if zones.last_key.load(Ordering::Relaxed) != combined_key {
-        record_mark_on(cmd, zones, combined_key, outer_scope, label);
+    if zones.dedup_key.load(Ordering::Relaxed) != combined_key {
+        emit_mark(cmd, zones, combined_key, outer_scope, label);
     }
 }
 
-fn record_mark_on(
-    cmd: &d3d12::ID3D12GraphicsCommandList,
+fn emit_mark(
+    cmd: &d3d::ID3D12GraphicsCommandList,
     zones: &ListZones,
-    combined_key: u64,
-    outer_scope: Option<&'static str>,
-    label: Cow<'static, str>,
+    dedup_token: u64,
+    phase: Option<&'static str>,
+    name: Cow<'static, str>,
 ) {
-    zones.last_key.store(combined_key, Ordering::Relaxed);
-    let mut st = zones.lock_state();
-    let forensic = crate::diag_snapshot::is_recording();
-    if forensic {
-        st.forensic_recorded = true;
+    zones.dedup_key.store(dedup_token, Ordering::Relaxed);
+    let mut inner = zones.guard();
+    let capturing_f10 = crate::diag_snapshot::is_recording();
+    if capturing_f10 {
+        inner.forensic_active = true;
     }
-    if st.entries.is_empty() {
-        st.active = card_times_enabled() || pegasus_tracy::connected() || forensic;
-        let needed = max_marks_per_list() as u32 + 2;
-        if st.active && st.queries.as_ref().is_none_or(|q| q.slot_cap < needed) {
-            st.queries = allocate_query_ring(needed);
-            st.active = st.queries.is_some();
+
+    if inner.spans.is_empty() {
+        let should_record = card_times_enabled() || pegasus_tracy::connected() || capturing_f10;
+        let required_slots = per_list_mark_limit() as u32 + 2;
+        if should_record {
+            let needs_alloc = inner
+                .ring
+                .as_ref()
+                .map_or(true, |r| r.capacity < required_slots);
+            if needs_alloc {
+                inner.ring = TimestampRing::allocate(required_slots);
+            }
+            inner.recording = inner.ring.is_some();
+        } else {
+            inner.recording = false;
         }
     }
-    if !st.active {
+
+    if !inner.recording {
         return;
     }
-    if st.entries.len() >= max_marks_per_list() {
-        OVERFLOW_MARKS.fetch_add(1, Ordering::Relaxed);
+    if inner.spans.len() >= per_list_mark_limit() {
+        DROPPED_MARKS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let query_idx = st.entries.len() as u32;
-    if let Some(q) = &st.queries {
-        // SAFETY: `cmd` is open and `query_idx < q.slot_cap`.
-        unsafe { cmd.EndQuery(&q.heap, d3d12::D3D12_QUERY_TYPE_TIMESTAMP, query_idx) };
+
+    let slot = inner.spans.len() as u32;
+    if let Some(ring) = inner.ring.as_ref() {
+        // SAFETY: `cmd` is open and `slot < ring.capacity`.
+        unsafe { cmd.EndQuery(&ring.heap, d3d::D3D12_QUERY_TYPE_TIMESTAMP, slot) };
     }
-    st.entries.push(ZoneMark { outer_scope, label });
-    if st.forensic_recorded {
-        st.forensic_meta.push(None);
+    inner.spans.push(RecordedSpan { phase, name });
+    if inner.forensic_active {
+        inner.forensic_tags.push(None);
     }
 }
 
-/// Writes the closing timestamp and resolves all recorded timestamps on `cmd_list`.
-pub(crate) fn close(cmd_list: &gpu_host::HostList) {
-    if !profiling_active() && !cmd_list.card_zones.has_marks() {
-        return;
+/// Writes the closing timestamp and issues query resolve commands on `cmd_list`.
+pub(crate) fn close(cmd_list: &HostList) {
+    if any_sink_enabled() || cmd_list.card_zones.has_marks() {
+        finalize_queries(cmd_list.raw_d3d_list(), &cmd_list.card_zones);
     }
-    resolve_on(cmd_list.raw_d3d_list(), &cmd_list.card_zones);
 }
 
-fn resolve_on(cmd: &d3d12::ID3D12GraphicsCommandList, zones: &ListZones) {
-    let mut st = zones.lock_state();
-    let count = st.entries.len() as u32;
-    if !st.active || count == 0 {
+fn finalize_queries(cmd: &d3d::ID3D12GraphicsCommandList, zones: &ListZones) {
+    let mut inner = zones.guard();
+    let n_marks = inner.spans.len() as u32;
+    if !inner.recording || n_marks == 0 {
         return;
     }
-    let Some(q) = &st.queries else {
+    let Some(ring) = inner.ring.as_ref() else {
         return;
     };
-    let sample_resolve = card_times_enabled()
-        && CLOSE_COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(READBACK_SAMPLE_STRIDE);
 
-    // SAFETY: `cmd` is open; query indices and readback buffer offsets stay within `q.slot_cap`.
+    let measure_rb = card_times_enabled()
+        && RESOLVE_SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(RESOLVE_PROBE_STRIDE);
+
+    // SAFETY: `cmd` is open; indices `0..n_marks + 1 + measure_rb` fit inside `ring.capacity`
+    // and both half-buffers fit inside `capacity * 16` bytes.
     unsafe {
-        cmd.EndQuery(&q.heap, d3d12::D3D12_QUERY_TYPE_TIMESTAMP, count);
-        if sample_resolve {
-            let scratch_off = u64::from(q.slot_cap) * 8;
+        cmd.EndQuery(&ring.heap, d3d::D3D12_QUERY_TYPE_TIMESTAMP, n_marks);
+        if measure_rb {
+            let probe_offset = u64::from(ring.capacity) * 8;
             cmd.ResolveQueryData(
-                &q.heap,
-                d3d12::D3D12_QUERY_TYPE_TIMESTAMP,
+                &ring.heap,
+                d3d::D3D12_QUERY_TYPE_TIMESTAMP,
                 0,
-                count + 1,
-                &q.readback,
-                scratch_off,
+                n_marks + 1,
+                &ring.readback,
+                probe_offset,
             );
-            cmd.EndQuery(&q.heap, d3d12::D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
+            cmd.EndQuery(&ring.heap, d3d::D3D12_QUERY_TYPE_TIMESTAMP, n_marks + 1);
         }
-        let total_queries = count + 1 + u32::from(sample_resolve);
+        let resolve_len = n_marks + 1 + u32::from(measure_rb);
         cmd.ResolveQueryData(
-            &q.heap,
-            d3d12::D3D12_QUERY_TYPE_TIMESTAMP,
+            &ring.heap,
+            d3d::D3D12_QUERY_TYPE_TIMESTAMP,
             0,
-            total_queries,
-            &q.readback,
+            resolve_len,
+            &ring.readback,
             0,
         );
     }
-    st.resolved_count = count as usize + 1;
-    st.measured_resolve = sample_resolve;
+
+    inner.resolved_ticks = (n_marks as usize) + 1;
+    inner.probed_readback = measure_rb;
 }
 
-/// Metadata identifying the submission that issued a command list and any prior queue waits.
+/// Submission metadata capturing serial number, host queue clock, and prior fence wait bits.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SubmitStamp {
-    seq: u64,
-    queue_clock: u64,
-    wait_mask: u8,
+    serial: u64,
+    clock_ticks: u64,
+    waits: u8,
 }
 pub(crate) use SubmitStamp as Sending;
 
 impl SubmitStamp {
-    const BLANK: Self = Self {
-        seq: 0,
-        queue_clock: 0,
-        wait_mask: 0,
+    const EMPTY: Self = Self {
+        serial: 0,
+        clock_ticks: 0,
+        waits: 0,
     };
 
-    fn capture(host: &gpu_host::Host, queue: usize) -> Self {
-        let seq = NEXT_SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        let queue_clock = host.queue_clock(queue).map_or(0, |(ticks, _)| ticks);
-        let wait_mask = QUEUE_WAIT_BITS[queue].swap(0, Ordering::Relaxed);
+    fn sample(host_ctx: &Host, queue: usize) -> Self {
+        let serial = SUBMISSION_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        let clock_ticks = host_ctx.queue_clock(queue).map_or(0, |(ticks, _)| ticks);
+        let waits = PENDING_WAIT_FLAGS[queue].swap(0, Ordering::Relaxed);
         Self {
-            seq,
-            queue_clock,
-            wait_mask,
+            serial,
+            clock_ticks,
+            waits,
         }
     }
 }
 
-/// Cross-thread handoff slot populated on the async submit thread and consumed on landing.
+/// Lock-free cross-thread handoff slot populated on submission and read on flight landing.
 pub(crate) struct AsyncSubmitSlot {
-    submit_id: AtomicU64,
-    queue_clock: AtomicU64,
-    wait_mask: AtomicU8,
+    serial: AtomicU64,
+    clock_ticks: AtomicU64,
+    waits: AtomicU8,
 }
 pub(crate) use AsyncSubmitSlot as SendingSlot;
 
 impl AsyncSubmitSlot {
     pub(crate) const fn new() -> Self {
         Self {
-            submit_id: AtomicU64::new(0),
-            queue_clock: AtomicU64::new(0),
-            wait_mask: AtomicU8::new(0),
+            serial: AtomicU64::new(0),
+            clock_ticks: AtomicU64::new(0),
+            waits: AtomicU8::new(0),
         }
     }
 
-    pub(crate) fn record(&self, host: &gpu_host::Host, queue: usize) {
+    pub(crate) fn record(&self, host_ctx: &Host, queue: usize) {
         if !card_times_enabled() {
             return;
         }
-        if self.submit_id.load(Ordering::Relaxed) == 0 {
-            let stamp = SubmitStamp::capture(host, queue);
-            self.queue_clock.store(stamp.queue_clock, Ordering::Relaxed);
-            self.wait_mask.store(stamp.wait_mask, Ordering::Relaxed);
-            self.submit_id.store(stamp.seq, Ordering::Release);
-        } else {
-            QUEUE_WAIT_BITS[queue].store(0, Ordering::Relaxed);
+        if self.serial.load(Ordering::Relaxed) != 0 {
+            PENDING_WAIT_FLAGS[queue].store(0, Ordering::Relaxed);
+            return;
         }
+        let stamp = SubmitStamp::sample(host_ctx, queue);
+        self.clock_ticks.store(stamp.clock_ticks, Ordering::Relaxed);
+        self.waits.store(stamp.waits, Ordering::Relaxed);
+        self.serial.store(stamp.serial, Ordering::Release);
     }
 
     pub(crate) fn load(&self) -> SubmitStamp {
-        let id = self.submit_id.load(Ordering::Acquire);
-        if id == 0u64 {
-            return SubmitStamp::BLANK;
+        let serial = self.serial.load(Ordering::Acquire);
+        if serial == 0 {
+            return SubmitStamp::EMPTY;
         }
         SubmitStamp {
-            seq: id,
-            queue_clock: self.queue_clock.load(Ordering::Relaxed),
-            wait_mask: self.wait_mask.load(Ordering::Relaxed),
+            serial,
+            clock_ticks: self.clock_ticks.load(Ordering::Relaxed),
+            waits: self.waits.load(Ordering::Relaxed),
         }
     }
 }
 
-/// Timestamp record for a single layer-internal command list (upload, prelude, present, etc.).
+/// Timestamp record for a layer-internal command list (upload, prelude, present, etc.).
 pub(crate) struct LayerRecord {
-    raw_list: usize,
+    list_ptr: usize,
     zones: ListZones,
-    queue_idx: usize,
-    sent_ahead: bool,
-    coalesced_pre: bool,
-    run_order: Option<usize>,
-    own_stamp: SubmitStamp,
+    queue: usize,
+    dispatched_early: bool,
+    pre_coalesced: bool,
+    before_index: Option<usize>,
+    early_stamp: SubmitStamp,
 }
 pub(crate) use LayerRecord as Layer;
 
-fn spare_layer_pool() -> &'static Mutex<Vec<LayerRecord>> {
-    static POOL: OnceLock<Mutex<Vec<LayerRecord>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::new()))
+fn recycled_layers() -> &'static Mutex<Vec<LayerRecord>> {
+    static FREELIST: OnceLock<Mutex<Vec<LayerRecord>>> = OnceLock::new();
+    FREELIST.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Opens a timestamped zone on a layer-internal command list.
-pub(crate) fn layer(cmd: &d3d12::ID3D12GraphicsCommandList, ahead: bool, label: &'static str) {
-    begin_layer(cmd, ahead, false, label);
+/// Starts a timestamp zone on a layer-internal command list.
+pub(crate) fn layer(cmd: &d3d::ID3D12GraphicsCommandList, ahead: bool, label: &'static str) {
+    start_layer_zone(cmd, ahead, false, label);
 }
 
-/// Opens a timestamped zone for a pre-submission layer list coalesced into `ExecuteCommandLists`.
-pub(crate) fn layer_coalesced_ahead(cmd: &d3d12::ID3D12GraphicsCommandList, label: &'static str) {
-    begin_layer(cmd, false, true, label);
+/// Starts a timestamp zone for a pre-submission layer list merged into `ExecuteCommandLists`.
+pub(crate) fn layer_coalesced_ahead(cmd: &d3d::ID3D12GraphicsCommandList, label: &'static str) {
+    start_layer_zone(cmd, false, true, label);
 }
 
-fn begin_layer(
-    cmd: &d3d12::ID3D12GraphicsCommandList,
-    after_send: bool,
-    pre: bool,
-    zone: &'static str,
+fn start_layer_zone(
+    cmd: &d3d::ID3D12GraphicsCommandList,
+    dispatched_early: bool,
+    pre_coalesced: bool,
+    label: &'static str,
 ) {
-    if !profiling_active()
-        || !(card_times_enabled()
-            || pegasus_tracy::connected()
-            || crate::diag_snapshot::is_recording())
-    {
+    let live =
+        card_times_enabled() || pegasus_tracy::connected() || crate::diag_snapshot::is_recording();
+    if !any_sink_enabled() || !live {
         return;
     }
-    let recycled = spare_layer_pool()
+
+    let cached = recycled_layers()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(|err| err.into_inner())
         .pop();
-    let mut rec = if let Some(reuse) = recycled {
-        reuse
-    } else {
-        let Some(queries) = allocate_query_ring(3) else {
-            return;
-        };
-        let zones = ListZones::default();
-        zones.lock_state().queries = Some(queries);
-        LayerRecord {
-            raw_list: 0,
-            zones,
-            queue_idx: 0,
-            sent_ahead: false,
-            coalesced_pre: false,
-            run_order: None,
-            own_stamp: SubmitStamp::BLANK,
+    let mut rec = match cached {
+        Some(item) => item,
+        None => {
+            let Some(ring) = TimestampRing::allocate(3) else {
+                return;
+            };
+            let zones = ListZones::default();
+            zones.guard().ring = Some(ring);
+            LayerRecord {
+                list_ptr: 0,
+                zones,
+                queue: crate::queues::MAIN,
+                dispatched_early: false,
+                pre_coalesced: false,
+                before_index: None,
+                early_stamp: SubmitStamp::EMPTY,
+            }
         }
     };
 
     rec.zones.reset();
-    rec.raw_list = cmd.as_raw() as usize;
-    rec.queue_idx = crate::queues::MAIN;
-    rec.sent_ahead = after_send;
-    rec.coalesced_pre = pre;
-    rec.run_order = pre.then_some(0);
-    rec.own_stamp = SubmitStamp::BLANK;
+    rec.list_ptr = cmd.as_raw() as usize;
+    rec.queue = crate::queues::MAIN;
+    rec.dispatched_early = dispatched_early;
+    rec.pre_coalesced = pre_coalesced;
+    rec.before_index = pre_coalesced.then_some(0);
+    rec.early_stamp = SubmitStamp::EMPTY;
 
-    record_mark_on(
+    emit_mark(
         cmd,
         &rec.zones,
-        zone.as_ptr() as u64 | 1,
+        (label.as_ptr() as u64) | 1,
         None,
-        Cow::Borrowed(zone),
+        Cow::Borrowed(label),
     );
-    PENDING_LAYERS.with(|cell| cell.borrow_mut().push(rec));
+    THREAD_LAYER_QUEUE.with(|q| q.borrow_mut().push(rec));
 }
 
 /// Closes and resolves the timestamp zone of a layer-internal command list.
-pub(crate) fn layer_close(cmd: &d3d12::ID3D12GraphicsCommandList) {
-    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
+pub(crate) fn layer_close(cmd: &d3d::ID3D12GraphicsCommandList) {
+    if !any_sink_enabled() && THREAD_LAYER_QUEUE.with(|q| q.borrow().is_empty()) {
         return;
     }
-    let key = cmd.as_raw() as usize;
-    PENDING_LAYERS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        if let Some(rec) = list
+    let ptr = cmd.as_raw() as usize;
+    THREAD_LAYER_QUEUE.with(|q| {
+        let mut queue = q.borrow_mut();
+        let found = queue
             .iter_mut()
             .rev()
-            .find(|r| r.raw_list == key && r.zones.lock_state().resolved_count == 0)
-        {
-            resolve_on(cmd, &rec.zones);
-            if rec.sent_ahead
+            .find(|item| item.list_ptr == ptr && item.zones.guard().resolved_ticks == 0);
+        if let Some(rec) = found {
+            finalize_queries(cmd, &rec.zones);
+            if rec.dispatched_early
                 && card_times_enabled()
-                && let Some(host) = crate::host::host()
+                && let Some(host_ctx) = crate::host::host()
             {
-                rec.own_stamp = SubmitStamp::capture(host, crate::queues::MAIN);
+                rec.early_stamp = SubmitStamp::sample(host_ctx, crate::queues::MAIN);
             }
         }
     });
 }
 
-/// Records a fence wait (`WAIT_*`) queued onto `queue` ahead of the next submission.
+/// Sets a fence-wait bit (`WAIT_*`) queued onto `queue` ahead of the next submission.
 pub(crate) fn behind(queue: usize, wait_bit: u8) {
     if card_times_enabled() {
-        QUEUE_WAIT_BITS[queue].fetch_or(wait_bit, Ordering::Relaxed);
+        PENDING_WAIT_FLAGS[queue].fetch_or(wait_bit, Ordering::Relaxed);
     }
 }
 
-fn describe_wait_bits(bits: u8) -> &'static str {
-    match bits {
+fn wait_reason_phrase(mask: u8) -> &'static str {
+    match mask {
         0 => "with no queue wait ahead of it",
         WAIT_COPY => "held by a queue wait on the copy queue",
         WAIT_OTHER => "held by a queue wait on the other queue",
@@ -622,416 +621,440 @@ fn describe_wait_bits(bits: u8) -> &'static str {
     }
 }
 
-/// Captures the submission timestamp for the current thread's upcoming `ExecuteCommandLists`.
-pub(crate) fn sending(host: &gpu_host::Host, queue: usize) {
+/// Captures the submission stamp for the calling thread's upcoming `ExecuteCommandLists`.
+pub(crate) fn sending(host_ctx: &Host, queue: usize) {
     if !card_times_enabled() {
         return;
     }
-    if SUBMIT_META.get().seq == 0 {
-        SUBMIT_META.set(SubmitStamp::capture(host, queue));
+    if THREAD_SUBMIT_STAMP.get().serial == 0 {
+        THREAD_SUBMIT_STAMP.set(SubmitStamp::sample(host_ctx, queue));
     } else {
-        QUEUE_WAIT_BITS[queue].store(0, Ordering::Relaxed);
+        PENDING_WAIT_FLAGS[queue].store(0, Ordering::Relaxed);
     }
 }
 
-/// Consumes and returns the current thread's submission timestamp metadata.
+/// Consumes and returns the calling thread's recorded submission stamp.
 pub(crate) fn sent_at() -> SubmitStamp {
-    SUBMIT_META.replace(SubmitStamp::BLANK)
+    THREAD_SUBMIT_STAMP.replace(SubmitStamp::EMPTY)
 }
 
-/// Assigns unplaced layer lists on this thread to run immediately before title list `run_idx`.
+/// Orders unplaced layer lists on the calling thread directly ahead of title list `run_idx`.
 pub(crate) fn layers_before(run_idx: usize, queue: usize) {
-    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
+    if !any_sink_enabled() && THREAD_LAYER_QUEUE.with(|q| q.borrow().is_empty()) {
         return;
     }
-    PENDING_LAYERS.with(|cell| {
-        for rec in cell.borrow_mut().iter_mut() {
-            if !rec.sent_ahead && rec.run_order.is_none() {
-                rec.run_order = Some(run_idx);
-                rec.queue_idx = queue;
+    THREAD_LAYER_QUEUE.with(|q| {
+        for rec in q.borrow_mut().iter_mut() {
+            if !rec.dispatched_early && rec.before_index.is_none() {
+                rec.before_index = Some(run_idx);
+                rec.queue = queue;
             }
         }
     });
 }
 
-/// Extracts all layer lists recorded for a submission, ordered by execution sequence.
+/// Extracts all layer lists attached to a submission in execution order.
 pub(crate) fn layers_sent(run_count: usize, queue: usize) -> Vec<LayerRecord> {
-    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
+    if !any_sink_enabled() && THREAD_LAYER_QUEUE.with(|q| q.borrow().is_empty()) {
         return Vec::new();
     }
     layers_before(run_count, queue);
-    let mut out = PENDING_LAYERS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    out.sort_by_key(|r| (r.run_order.unwrap_or(0), !r.sent_ahead, !r.coalesced_pre));
-    out
+    let mut taken = THREAD_LAYER_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    taken.sort_by_key(|r| {
+        (
+            r.before_index.unwrap_or(0),
+            !r.dispatched_early,
+            !r.pre_coalesced,
+        )
+    });
+    taken
 }
 
-/// Returns layer lists recorded for a synchronously waited submission straight to the recycle pool.
+/// Recycles layer lists created for a synchronously waited submission without consuming timestamps.
 pub(crate) use discard_pending_layers as layers_unread;
 
 pub(crate) fn discard_pending_layers() {
-    if !profiling_active() && PENDING_LAYERS.with(|cell| cell.borrow().is_empty()) {
+    if !any_sink_enabled() && THREAD_LAYER_QUEUE.with(|q| q.borrow().is_empty()) {
         return;
     }
-    let _ = SUBMIT_META.replace(SubmitStamp::BLANK);
-    let dropped = PENDING_LAYERS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    spare_layer_pool()
+    let _ = THREAD_SUBMIT_STAMP.replace(SubmitStamp::EMPTY);
+    let unused = THREAD_LAYER_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    recycled_layers()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .extend(dropped);
+        .unwrap_or_else(|err| err.into_inner())
+        .extend(unused);
 }
 
-/// Consumes landed layer lists scheduled at or before `run_idx` and recycles their query rings.
+/// Consumes landed layer lists ordered at or before `run_idx` and recycles their query rings.
 pub(crate) fn layers_landed(
     layers: &mut Vec<LayerRecord>,
     run_idx: usize,
     flight_stamp: SubmitStamp,
 ) {
-    if layers.len() == 0 {
+    if layers.is_empty() {
         return;
     }
-    let ready = layers
+    let split = layers
         .iter()
-        .take_while(|r| r.run_order.unwrap_or(0) <= run_idx)
-        .count();
-    let drained: Vec<LayerRecord> = layers.drain(..ready).collect();
-    for rec in &drained {
-        let stamp = if rec.sent_ahead {
-            rec.own_stamp
+        .position(|r| r.before_index.unwrap_or(0) > run_idx)
+        .unwrap_or(layers.len());
+    let completed: Vec<LayerRecord> = layers.drain(..split).collect();
+    for rec in &completed {
+        let stamp = if rec.dispatched_early {
+            rec.early_stamp
         } else {
             flight_stamp
         };
-        consume_landed_zones(rec.queue_idx, &rec.zones, stamp);
+        ingest_landed(rec.queue, &rec.zones, stamp);
     }
-    spare_layer_pool()
+    recycled_layers()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .extend(drained);
+        .unwrap_or_else(|err| err.into_inner())
+        .extend(completed);
 }
 
-struct TracyQueueRow {
-    tracy_row: pegasus_tracy::CardRow,
-    last_sync: Mutex<Instant>,
+struct TracyClockRow {
+    row: pegasus_tracy::CardRow,
+    last_calibrated: Mutex<Instant>,
 }
 
-fn tracy_row_for(queue: usize) -> Option<&'static pegasus_tracy::CardRow> {
-    static ROWS: [OnceLock<Option<TracyQueueRow>>; 2] = [const { OnceLock::new() }; 2];
-    let host = crate::host::host()?;
-    let entry = ROWS[queue]
+fn tracy_gpu_row(queue: usize) -> Option<&'static pegasus_tracy::CardRow> {
+    static GPU_ROWS: [OnceLock<Option<TracyClockRow>>; 2] = [const { OnceLock::new() }; 2];
+    let host_ctx = crate::host::host()?;
+    let holder = GPU_ROWS[queue]
         .get_or_init(|| {
-            let created = host.queue_clock(queue).and_then(|(ticks, hz)| {
-                let row_name = if queue == 0 {
-                    "card: graphics queue"
-                } else {
-                    "card: compute queue"
+            let built = host_ctx.queue_clock(queue).and_then(|(ticks, hz)| {
+                let title = match queue {
+                    0 => "card: graphics queue",
+                    _ => "card: compute queue",
                 };
-                pegasus_tracy::CardRow::new(row_name, ticks as i64, (1e9 / hz.max(1) as f64) as f32)
+                let ns_per_tick = (1e9 / hz.max(1) as f64) as f32;
+                pegasus_tracy::CardRow::new(title, ticks as i64, ns_per_tick)
             });
-            if created.is_none() {
+            if built.is_none() {
                 tracing::warn!(
                     queue,
                     "cardzones: failed to calibrate Tracy GPU clock for queue"
                 );
             }
-            created.map(|tracy_row| TracyQueueRow {
-                tracy_row,
-                last_sync: Mutex::new(Instant::now()),
+            built.map(|row| TracyClockRow {
+                row,
+                last_calibrated: Mutex::new(Instant::now()),
             })
         })
         .as_ref()?;
 
-    let mut sync_at = entry.last_sync.lock().unwrap_or_else(|p| p.into_inner());
-    if sync_at.elapsed().as_secs() >= 1
-        && let Some((ticks, _)) = host.queue_clock(queue)
+    let mut last = holder
+        .last_calibrated
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if last.elapsed().as_secs() >= 1
+        && let Some((ticks, _)) = host_ctx.queue_clock(queue)
     {
-        entry.tracy_row.sync(ticks as i64);
-        *sync_at = Instant::now();
+        holder.row.sync(ticks as i64);
+        *last = Instant::now();
     }
-    Some(&entry.tracy_row)
+    Some(&holder.row)
 }
 
-/// Captures a timestamp metadata stamp directly from `queue` (for dedicated
-/// host-side async-compute queues outside `Host::queues`).
-pub(crate) fn stamp_for_queue(queue: &d3d12::ID3D12CommandQueue) -> SubmitStamp {
+/// Samples a submission stamp directly from a standalone D3D12 command queue.
+pub(crate) fn stamp_for_queue(queue: &d3d::ID3D12CommandQueue) -> SubmitStamp {
     if !card_times_enabled() {
-        return SubmitStamp::BLANK;
+        return SubmitStamp::EMPTY;
     }
-    let seq = NEXT_SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut gpu_ticks = 0u64;
-    let mut cpu_ticks = 0u64;
-    // SAFETY: valid D3D12 command queue; out pointers are stack locals.
-    let queue_clock =
-        if unsafe { queue.GetClockCalibration(&mut gpu_ticks, &mut cpu_ticks) }.is_ok() {
-            gpu_ticks
-        } else {
-            0
-        };
+    let serial = SUBMISSION_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut gpu_ts = 0u64;
+    let mut cpu_ts = 0u64;
+    // SAFETY: Valid D3D12 command queue and stack output pointers.
+    let ok = unsafe { queue.GetClockCalibration(&mut gpu_ts, &mut cpu_ts) }.is_ok();
     SubmitStamp {
-        seq,
-        queue_clock,
-        wait_mask: 0,
+        serial,
+        clock_ticks: if ok { gpu_ts } else { 0 },
+        waits: 0,
     }
 }
 
-/// Processes resolved GPU timestamps from a completed host-side async-compute
-/// command list into the compute queue's `PEGASUS_CARD_TIMES` / Tracy telemetry.
+/// Ingests resolved GPU timestamps from a completed host-side async-compute list.
 pub(crate) fn land_compute_zones(zones: &ListZones, stamp: SubmitStamp) {
-    if !profiling_active() && !zones.has_marks() {
-        return;
+    if any_sink_enabled() || zones.has_marks() {
+        ingest_landed(crate::queues::COMPUTE, zones, stamp);
     }
-    consume_landed_zones(crate::queues::COMPUTE, zones, stamp);
 }
 
-/// Processes resolved GPU timestamps for `list` after its flight completes on `queue`.
-pub(crate) fn landed(queue: usize, list: &gpu_host::HostList, stamp: SubmitStamp) {
+/// Ingests resolved GPU timestamps for `list` once its flight completes on `queue`.
+pub(crate) fn landed(queue: usize, list: &HostList, stamp: SubmitStamp) {
     crate::diag_snapshot::targets::mark_list_landed(list.id());
-    if !profiling_active() && !list.card_zones.has_marks() {
-        return;
+    if any_sink_enabled() || list.card_zones.has_marks() {
+        ingest_landed(queue, &list.card_zones, stamp);
     }
-    consume_landed_zones(queue, &list.card_zones, stamp);
 }
 
 #[derive(Default, Clone, Copy)]
-struct TickStat {
-    spans: u64,
-    total_ticks: u64,
-    peak: u64,
+struct SpanAccumulator {
+    count: u64,
+    sum_ticks: u64,
+    max_ticks: u64,
 }
 
-impl TickStat {
-    fn accumulate(&mut self, delta: u64) {
-        if delta > 0 {
-            self.spans += 1;
-            self.total_ticks += delta;
-            self.peak = self.peak.max(delta);
+impl SpanAccumulator {
+    #[inline]
+    fn add_nonzero(&mut self, ticks: u64) {
+        if ticks == 0 {
+            return;
+        }
+        self.count += 1;
+        self.sum_ticks += ticks;
+        if ticks > self.max_ticks {
+            self.max_ticks = ticks;
+        }
+    }
+
+    #[inline]
+    fn add_any(&mut self, ticks: u64) {
+        self.count += 1;
+        self.sum_ticks += ticks;
+        if ticks > self.max_ticks {
+            self.max_ticks = ticks;
         }
     }
 }
 
-struct LandedInterval {
-    begin_tick: u64,
-    end_tick: u64,
-    submit_meta: SubmitStamp,
-    tail_label: Cow<'static, str>,
+struct CompletedSpanWindow {
+    start_tick: u64,
+    finish_tick: u64,
+    stamp: SubmitStamp,
+    final_label: Cow<'static, str>,
 }
 
-struct QueueTelemetry {
-    zone_totals: HashMap<String, TickStat>,
-    resolve_overhead: TickStat,
-    spans_buf: Vec<LandedInterval>,
-    high_water_tick: u64,
-    high_water_label: Cow<'static, str>,
-    high_water_seq: u64,
+struct QueueAggregator {
+    zones: HashMap<String, SpanAccumulator>,
+    readback_cost: SpanAccumulator,
+    windows: Vec<CompletedSpanWindow>,
+    frontier_tick: u64,
+    frontier_label: Cow<'static, str>,
+    frontier_serial: u64,
 }
 
-impl QueueTelemetry {
-    fn new() -> Self {
+impl QueueAggregator {
+    fn empty() -> Self {
         Self {
-            zone_totals: HashMap::new(),
-            resolve_overhead: TickStat::default(),
-            spans_buf: Vec::new(),
-            high_water_tick: 0,
-            high_water_label: Cow::Borrowed(""),
-            high_water_seq: 0,
+            zones: HashMap::new(),
+            readback_cost: SpanAccumulator::default(),
+            windows: Vec::new(),
+            frontier_tick: 0,
+            frontier_label: Cow::Borrowed(""),
+            frontier_serial: 0,
         }
     }
 }
 
-fn queue_telemetry(queue: usize) -> &'static Mutex<QueueTelemetry> {
-    static TELEM: [OnceLock<Mutex<QueueTelemetry>>; 2] = [const { OnceLock::new() }; 2];
-    TELEM[queue].get_or_init(|| Mutex::new(QueueTelemetry::new()))
+fn queue_aggregator(queue: usize) -> &'static Mutex<QueueAggregator> {
+    static AGGREGATORS: [OnceLock<Mutex<QueueAggregator>>; 2] = [const { OnceLock::new() }; 2];
+    AGGREGATORS[queue].get_or_init(|| Mutex::new(QueueAggregator::empty()))
 }
 
-fn consume_landed_zones(queue: usize, zones: &ListZones, stamp: SubmitStamp) {
-    let mut st = zones.lock_state();
-    let Some(q) = st
-        .queries
+fn ingest_landed(queue: usize, zones: &ListZones, stamp: SubmitStamp) {
+    let mut inner = zones.guard();
+    let expected = inner.spans.len() + 1;
+    let Some(ring) = inner
+        .ring
         .as_ref()
-        .filter(|_| st.resolved_count == st.entries.len() + 1)
+        .filter(|_| inner.resolved_ticks == expected)
     else {
         return;
     };
-    let sample_len = st.resolved_count + usize::from(st.measured_resolve);
-    // SAFETY: flight has completed so D3D12 wrote all `sample_len` u64 timestamps into `q.mapped_u64`.
-    let ticks = unsafe { std::slice::from_raw_parts(q.mapped_u64, sample_len) };
+    let read_len = inner.resolved_ticks + usize::from(inner.probed_readback);
+    // SAFETY: The flight has landed, so D3D12 finished writing all `read_len` resolved timestamps.
+    let timestamps = unsafe { std::slice::from_raw_parts(ring.mapped_ticks, read_len) };
 
-    if st.forensic_recorded {
-        st.forensic_recorded = false;
-        let freq = crate::host::host()
-            .and_then(|h| h.queue_clock(queue))
-            .map(|(_, hz)| hz)
-            .filter(|&hz| hz > 0);
-        let q_name = if queue == crate::queues::MAIN {
-            "graphics"
-        } else {
-            "compute"
-        };
-        let mut forensic_metas = std::mem::take(&mut st.forensic_meta);
-        if forensic_metas.len() < st.entries.len() {
-            forensic_metas.resize_with(st.entries.len(), || None);
-        }
-        let mut batch = Vec::with_capacity(st.entries.len());
-        for (idx, mark) in st.entries.iter().enumerate() {
-            let delta = ticks[idx + 1].saturating_sub(ticks[idx]);
-            let gpu_ms = freq.map_or(0.0, |hz| (delta as f64) * 1000.0 / (hz as f64));
-            let mut meta = forensic_metas[idx].take().unwrap_or_default();
-            if meta.kind == crate::diag_snapshot::passes::PassKind::Other {
-                if mark.label.as_ref() == LIST_OPEN_ZONE {
-                    meta.kind = crate::diag_snapshot::passes::PassKind::ListOpen;
-                } else if mark.label.starts_with("layer:") {
-                    meta.kind = crate::diag_snapshot::passes::PassKind::Layer;
-                }
-            }
-            batch.push(crate::diag_snapshot::passes::LandedPass {
-                queue: q_name,
-                outer_scope: mark.outer_scope,
-                label: mark.label.as_ref().to_owned(),
-                gpu_ms,
-                begin_tick: ticks[idx],
-                end_tick: ticks[idx + 1],
-                meta,
-            });
-        }
-        crate::diag_snapshot::passes::push_landed(batch);
+    if inner.forensic_active {
+        inner.forensic_active = false;
+        push_forensic_batch(queue, &mut inner, timestamps);
     }
 
     if card_times_enabled() {
-        let mut tel = queue_telemetry(queue)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        for (idx, mark) in st.entries.iter().enumerate() {
-            let delta = ticks[idx + 1].saturating_sub(ticks[idx]);
-            if let Some(stat) = tel.zone_totals.get_mut(mark.label.as_ref()) {
-                stat.spans += 1;
-                stat.total_ticks += delta;
-                stat.peak = stat.peak.max(delta);
-            } else {
-                let mut stat = TickStat::default();
-                stat.spans = 1;
-                stat.total_ticks = delta;
-                stat.peak = delta;
-                tel.zone_totals.insert(mark.label.as_ref().to_owned(), stat);
+        record_card_times_samples(queue, &inner, timestamps, stamp);
+    }
+
+    if pegasus_tracy::ON && pegasus_tracy::connected() {
+        if let Some(row) = tracy_gpu_row(queue) {
+            emit_tracy_spans(row, &inner.spans, timestamps);
+        }
+    }
+}
+
+fn push_forensic_batch(queue: usize, inner: &mut RecorderInner, timestamps: &[u64]) {
+    let hz_opt = crate::host::host()
+        .and_then(|h| h.queue_clock(queue))
+        .map(|(_, hz)| hz)
+        .filter(|&hz| hz > 0);
+    let queue_label = if queue == crate::queues::MAIN {
+        "graphics"
+    } else {
+        "compute"
+    };
+    let mut tags = std::mem::take(&mut inner.forensic_tags);
+    if tags.len() < inner.spans.len() {
+        tags.resize_with(inner.spans.len(), || None);
+    }
+
+    let mut landed_batch = Vec::with_capacity(inner.spans.len());
+    for (i, span) in inner.spans.iter().enumerate() {
+        let begin_tick = timestamps[i];
+        let end_tick = timestamps[i + 1];
+        let elapsed = end_tick.saturating_sub(begin_tick);
+        let gpu_ms = hz_opt.map_or(0.0, |hz| (elapsed as f64) * 1000.0 / (hz as f64));
+        let mut meta = tags[i].take().unwrap_or_default();
+        if meta.kind == PassKind::Other {
+            if span.name.as_ref() == LIST_OPEN_ZONE {
+                meta.kind = PassKind::ListOpen;
+            } else if span.name.starts_with("layer:") {
+                meta.kind = PassKind::Layer;
             }
         }
-        let mut list_end = ticks[st.resolved_count - 1];
-        if st.measured_resolve {
-            let rb_delta = ticks[st.resolved_count].saturating_sub(list_end);
-            tel.resolve_overhead.accumulate(rb_delta);
-            list_end = list_end.max(ticks[st.resolved_count]);
-        }
-        if let Some(last_mark) = st.entries.last() {
-            tel.spans_buf.push(LandedInterval {
-                begin_tick: ticks[0],
-                end_tick: list_end,
-                submit_meta: stamp,
-                tail_label: last_mark.label.clone(),
-            });
+        landed_batch.push(LandedPass {
+            queue: queue_label,
+            outer_scope: span.phase,
+            label: span.name.as_ref().to_owned(),
+            gpu_ms,
+            begin_tick,
+            end_tick,
+            meta,
+        });
+    }
+    crate::diag_snapshot::passes::push_landed(landed_batch);
+}
+
+fn record_card_times_samples(
+    queue: usize,
+    inner: &RecorderInner,
+    timestamps: &[u64],
+    stamp: SubmitStamp,
+) {
+    let mut agg = queue_aggregator(queue)
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    for (i, span) in inner.spans.iter().enumerate() {
+        let delta = timestamps[i + 1].saturating_sub(timestamps[i]);
+        if let Some(acc) = agg.zones.get_mut(span.name.as_ref()) {
+            acc.add_any(delta);
+        } else {
+            let mut acc = SpanAccumulator::default();
+            acc.add_any(delta);
+            agg.zones.insert(span.name.as_ref().to_owned(), acc);
         }
     }
 
-    let tracy_ready = pegasus_tracy::ON && pegasus_tracy::connected();
-    if !tracy_ready {
-        return;
+    let mut list_finish = timestamps[inner.resolved_ticks - 1];
+    if inner.probed_readback {
+        let probe_end = timestamps[inner.resolved_ticks];
+        agg.readback_cost
+            .add_nonzero(probe_end.saturating_sub(list_finish));
+        if probe_end > list_finish {
+            list_finish = probe_end;
+        }
     }
-    let Some(row) = tracy_row_for(queue) else {
-        return;
-    };
+    if let Some(tail) = inner.spans.last() {
+        agg.windows.push(CompletedSpanWindow {
+            start_tick: timestamps[0],
+            finish_tick: list_finish,
+            stamp,
+            final_label: tail.name.clone(),
+        });
+    }
+}
 
-    let same_scope = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
-    let mut idx = 0usize;
-    while idx < st.entries.len() {
-        let scope = st.entries[idx].outer_scope;
-        let group_end = (idx + 1..st.entries.len())
-            .find(|&j| !same_scope(st.entries[j].outer_scope, scope))
-            .unwrap_or(st.entries.len());
-        if let Some(scope_name) = scope {
-            row.begin(scope_name, ticks[idx] as i64);
+fn emit_tracy_spans(row: &pegasus_tracy::CardRow, spans: &[RecordedSpan], timestamps: &[u64]) {
+    let total = spans.len();
+    let mut cursor = 0usize;
+    while cursor < total {
+        let active_phase = spans[cursor].phase;
+        let phase_ptr = active_phase.map(str::as_ptr);
+        let run_end = (cursor + 1..total)
+            .find(|&j| spans[j].phase.map(str::as_ptr) != phase_ptr)
+            .unwrap_or(total);
+        if let Some(scope_title) = active_phase {
+            row.begin(scope_title, timestamps[cursor] as i64);
         }
-        for k in idx..group_end {
-            row.begin(&st.entries[k].label, ticks[k] as i64);
-            row.end(ticks[k + 1] as i64);
+        for pos in cursor..run_end {
+            row.begin(&spans[pos].name, timestamps[pos] as i64);
+            row.end(timestamps[pos + 1] as i64);
         }
-        if let Some(_) = scope {
-            row.end(ticks[group_end] as i64);
+        if active_phase.is_some() {
+            row.end(timestamps[run_end] as i64);
         }
-        idx = group_end;
+        cursor = run_end;
     }
 }
 
 #[derive(Default)]
-struct GapSummary {
-    total: TickStat,
-    intra_submit: TickStat,
-    before_submit: TickStat,
-    after_submit: TickStat,
-    by_wait_mask: [TickStat; 8],
-    late_by_wait: [TickStat; 8],
-    lead_by_wait: [TickStat; 8],
-    unmeasured: TickStat,
-    following_zone: HashMap<String, TickStat>,
+struct QueueGapReport {
+    all_gaps: SpanAccumulator,
+    same_submit: SpanAccumulator,
+    unsent_idle: SpanAccumulator,
+    queued_wait: SpanAccumulator,
+    wait_buckets: [SpanAccumulator; 8],
+    late_buckets: [SpanAccumulator; 8],
+    lead_buckets: [SpanAccumulator; 8],
+    unknown_clock: SpanAccumulator,
+    after_zone: HashMap<String, SpanAccumulator>,
 }
 
-fn analyze_gaps(tel: &mut QueueTelemetry, late_ticks: u64) -> GapSummary {
-    let mut sorted = std::mem::take(&mut tel.spans_buf);
-    sorted.sort_unstable_by_key(|iv| iv.begin_tick);
-    let mut summary = GapSummary::default();
+fn compute_queue_gaps(agg: &mut QueueAggregator, late_window_ticks: u64) -> QueueGapReport {
+    let mut ordered = std::mem::take(&mut agg.windows);
+    ordered.sort_unstable_by_key(|win| win.start_tick);
+    let mut report = QueueGapReport::default();
 
-    for iv in sorted {
-        if tel.high_water_tick != 0 && iv.begin_tick > tel.high_water_tick {
-            let gap = iv.begin_tick - tel.high_water_tick;
-            summary.total.accumulate(gap);
+    for win in ordered {
+        if agg.frontier_tick != 0 && win.start_tick > agg.frontier_tick {
+            let gap = win.start_tick - agg.frontier_tick;
+            report.all_gaps.add_nonzero(gap);
 
-            let queued_gap = if iv.submit_meta.seq != 0 && iv.submit_meta.seq == tel.high_water_seq
-            {
-                summary.intra_submit.accumulate(gap);
+            let attributable = if win.stamp.serial != 0 && win.stamp.serial == agg.frontier_serial {
+                report.same_submit.add_nonzero(gap);
                 gap
-            } else if iv.submit_meta.queue_clock == 0 {
-                summary.unmeasured.accumulate(gap);
+            } else if win.stamp.clock_ticks == 0 {
+                report.unknown_clock.add_nonzero(gap);
                 0
             } else {
-                let split = iv
-                    .submit_meta
-                    .queue_clock
-                    .clamp(tel.high_water_tick, iv.begin_tick);
-                let idle_part = split - tel.high_water_tick;
-                let wait_part = iv.begin_tick - split;
-                summary.before_submit.accumulate(idle_part);
-                summary.after_submit.accumulate(wait_part);
+                let midpoint = win
+                    .stamp
+                    .clock_ticks
+                    .clamp(agg.frontier_tick, win.start_tick);
+                let pre_submit = midpoint - agg.frontier_tick;
+                let post_submit = win.start_tick - midpoint;
+                report.unsent_idle.add_nonzero(pre_submit);
+                report.queued_wait.add_nonzero(post_submit);
 
-                let bucket = usize::from(iv.submit_meta.wait_mask & 7);
-                summary.by_wait_mask[bucket].accumulate(wait_part);
-                let lead = tel
-                    .high_water_tick
-                    .saturating_sub(iv.submit_meta.queue_clock);
-                summary.lead_by_wait[bucket].accumulate(lead);
-                if lead < late_ticks {
-                    summary.late_by_wait[bucket].accumulate(wait_part);
+                let mask_idx = usize::from(win.stamp.waits & 7);
+                report.wait_buckets[mask_idx].add_nonzero(post_submit);
+                let lead_ticks = agg.frontier_tick.saturating_sub(win.stamp.clock_ticks);
+                report.lead_buckets[mask_idx].add_nonzero(lead_ticks);
+                if lead_ticks < late_window_ticks {
+                    report.late_buckets[mask_idx].add_nonzero(post_submit);
                 }
-                wait_part
+                post_submit
             };
 
-            if queued_gap > 0 {
-                if let Some(entry) = summary
-                    .following_zone
-                    .get_mut(tel.high_water_label.as_ref())
-                {
-                    entry.accumulate(queued_gap);
+            if attributable > 0 {
+                let key = agg.frontier_label.as_ref();
+                if let Some(entry) = report.after_zone.get_mut(key) {
+                    entry.add_nonzero(attributable);
                 } else {
-                    let mut st = TickStat::default();
-                    st.accumulate(queued_gap);
-                    summary
-                        .following_zone
-                        .insert(tel.high_water_label.as_ref().to_owned(), st);
+                    let mut acc = SpanAccumulator::default();
+                    acc.add_nonzero(attributable);
+                    report.after_zone.insert(key.to_owned(), acc);
                 }
             }
         }
 
-        if iv.end_tick >= tel.high_water_tick {
-            tel.high_water_tick = iv.end_tick;
-            tel.high_water_label = iv.tail_label;
-            tel.high_water_seq = iv.submit_meta.seq;
+        if win.finish_tick >= agg.frontier_tick {
+            agg.frontier_tick = win.finish_tick;
+            agg.frontier_label = win.final_label;
+            agg.frontier_serial = win.stamp.serial;
         }
     }
-    summary
+    report
 }
 
 /// Logs the `PEGASUS_CARD_TIMES` breakdown across graphics and compute queues.
@@ -1041,296 +1064,303 @@ pub(crate) fn emit_card_times_report() {
     if !card_times_enabled() {
         return;
     }
-    let denom = PRESENTED_FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
-    let mut ranked_zones: Vec<(f64, f64, f64, String)> = Vec::new();
-    let mut queue_totals = [(0.0f64, 0usize); 2];
-    let mut pixel_stage_ms: HashMap<String, f64> = HashMap::new();
-    let mut wait_breakdowns: Vec<String> = Vec::new();
+    let frames = FRAME_DENOMINATOR.swap(0, Ordering::Relaxed).max(1) as f64;
+    let mut zone_rows: Vec<(f64, f64, f64, String)> = Vec::new();
+    let mut queue_sums = [(0.0f64, 0usize); 2];
+    let mut tail_stage_ms: HashMap<String, f64> = HashMap::new();
+    let mut wait_lines: Vec<String> = Vec::new();
 
-    for q_idx in [0usize, 1usize] {
-        let freq = crate::host::host()
-            .and_then(|h| h.queue_clock(q_idx))
+    for queue_idx in [0usize, 1usize] {
+        let clock_hz = crate::host::host()
+            .and_then(|h| h.queue_clock(queue_idx))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz > 0);
-        let late_ticks = freq.map_or(0, |hz| hz * LATE_SUBMIT_MS / 1000);
+        let late_ticks = clock_hz.map_or(0, |hz| hz * LATE_SUBMIT_THRESHOLD_MS / 1000);
 
-        let (zone_map, gaps) = {
-            let mut tel = queue_telemetry(q_idx)
+        let (taken_zones, gaps) = {
+            let mut agg = queue_aggregator(queue_idx)
                 .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let gaps = analyze_gaps(&mut tel, late_ticks);
-            (std::mem::take(&mut tel.zone_totals), gaps)
+                .unwrap_or_else(|err| err.into_inner());
+            let gaps = compute_queue_gaps(&mut agg, late_ticks);
+            (std::mem::take(&mut agg.zones), gaps)
         };
 
-        // Without sums or a clock the queue is left out, and its read-back
-        // times carry over to the next report.
-        if zone_map.is_empty() {
+        // Leave queue out (and carry readback stats forward) if it has no samples or no clock.
+        if taken_zones.is_empty() {
             continue;
         }
-        let Some(hz) = freq else { continue };
-        let resolve_stat = std::mem::take(
-            &mut queue_telemetry(q_idx)
+        let Some(hz) = clock_hz else {
+            continue;
+        };
+        let rb_stat = std::mem::take(
+            &mut queue_aggregator(queue_idx)
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .resolve_overhead,
+                .unwrap_or_else(|err| err.into_inner())
+                .readback_cost,
         );
-        let ticks_to_ms = |ticks: u64| (ticks as f64) * 1000.0 / (hz as f64);
-        let q_suffix = if q_idx == 0 { "" } else { " (compute queue)" };
 
-        let q_ms: f64 = zone_map
+        let to_ms = |ticks: u64| (ticks as f64) * 1000.0 / (hz as f64);
+        let suffix = if queue_idx == 0 {
+            ""
+        } else {
+            " (compute queue)"
+        };
+
+        let queue_total_ms = taken_zones
             .values()
-            .map(|s| ticks_to_ms(s.total_ticks))
+            .map(|acc| to_ms(acc.sum_ticks))
             .sum::<f64>()
-            / denom;
-        queue_totals[q_idx] = (q_ms, zone_map.len());
+            / frames;
+        queue_sums[queue_idx] = (queue_total_ms, taken_zones.len());
 
-        for (label, stat) in &zone_map {
-            if let Some(stages) = label.strip_prefix(DRAW_PREFIX) {
-                let tail_stage = stages.rsplit(" + ").next().unwrap_or(stages);
-                *pixel_stage_ms.entry(tail_stage.to_owned()).or_default() +=
-                    ticks_to_ms(stat.total_ticks) / denom;
+        for (label, acc) in &taken_zones {
+            if let Some(chain) = label.strip_prefix(DRAW_ZONE_PREFIX) {
+                let last_stage = chain.rsplit(" + ").next().unwrap_or(chain);
+                *tail_stage_ms.entry(last_stage.to_owned()).or_default() +=
+                    to_ms(acc.sum_ticks) / frames;
             }
         }
 
-        for (label, stat) in zone_map {
-            ranked_zones.push((
-                ticks_to_ms(stat.total_ticks) / denom,
-                stat.spans as f64 / denom,
-                ticks_to_ms(stat.peak),
-                format!("{label}{q_suffix}"),
+        for (label, acc) in taken_zones {
+            zone_rows.push((
+                to_ms(acc.sum_ticks) / frames,
+                acc.count as f64 / frames,
+                to_ms(acc.max_ticks),
+                format!("{label}{suffix}"),
             ));
         }
 
-        let mut push_gap = |stat: TickStat, label: String| {
-            if stat.spans > 0 {
-                ranked_zones.push((
-                    ticks_to_ms(stat.total_ticks) / denom,
-                    stat.spans as f64 / denom,
-                    ticks_to_ms(stat.peak),
-                    label,
+        let mut add_gap_row = |acc: SpanAccumulator, title: String| {
+            if acc.count > 0 {
+                zone_rows.push((
+                    to_ms(acc.sum_ticks) / frames,
+                    acc.count as f64 / frames,
+                    to_ms(acc.max_ticks),
+                    title,
                 ));
             }
         };
 
-        push_gap(gaps.total, format!("{GAP_TAG}{q_suffix}"));
-        push_gap(
-            gaps.intra_submit,
-            format!("{GAP_TAG}: lists of one submission{q_suffix}"),
+        add_gap_row(gaps.all_gaps, format!("{BETWEEN_LISTS_PREFIX}{suffix}"));
+        add_gap_row(
+            gaps.same_submit,
+            format!("{BETWEEN_LISTS_PREFIX}: lists of one submission{suffix}"),
         );
-        push_gap(
-            gaps.before_submit,
-            format!("{GAP_TAG}: a submission not yet sent{q_suffix}"),
+        add_gap_row(
+            gaps.unsent_idle,
+            format!("{BETWEEN_LISTS_PREFIX}: a submission not yet sent{suffix}"),
         );
-        push_gap(
-            gaps.after_submit,
-            format!("{GAP_TAG}: a submission sent and not begun{q_suffix}"),
+        add_gap_row(
+            gaps.queued_wait,
+            format!("{BETWEEN_LISTS_PREFIX}: a submission sent and not begun{suffix}"),
         );
 
-        for (mask, stat) in gaps.by_wait_mask.into_iter().enumerate() {
-            if stat.spans > 0 {
-                let late = gaps.late_by_wait[mask];
-                let lead = gaps.lead_by_wait[mask];
-                wait_breakdowns.push(format!(
-                    "{}{q_suffix} {:.3} ms in {:.1} stretches, {:.3} ms of them in {:.1} behind a submission \
-                     sent less than {LATE_SUBMIT_MS} ms before the list ahead of it ended, or later; {:.1} were \
+        for (bucket, acc) in gaps.wait_buckets.into_iter().enumerate() {
+            let reason = wait_reason_phrase(bucket as u8);
+            if acc.count > 0 {
+                let late = gaps.late_buckets[bucket];
+                let lead = gaps.lead_buckets[bucket];
+                wait_lines.push(format!(
+                    "{reason}{suffix} {:.3} ms in {:.1} stretches, {:.3} ms of them in {:.1} behind a submission \
+                     sent less than {LATE_SUBMIT_THRESHOLD_MS} ms before the list ahead of it ended, or later; {:.1} were \
                      sent earlier than that, by {:.2} ms on average and {:.2} at most",
-                    describe_wait_bits(mask as u8),
-                    ticks_to_ms(stat.total_ticks) / denom,
-                    stat.spans as f64 / denom,
-                    ticks_to_ms(late.total_ticks) / denom,
-                    late.spans as f64 / denom,
-                    lead.spans as f64 / denom,
-                    ticks_to_ms(lead.total_ticks) / lead.spans.max(1) as f64,
-                    ticks_to_ms(lead.peak),
+                    to_ms(acc.sum_ticks) / frames,
+                    acc.count as f64 / frames,
+                    to_ms(late.sum_ticks) / frames,
+                    late.count as f64 / frames,
+                    lead.count as f64 / frames,
+                    to_ms(lead.sum_ticks) / lead.count.max(1) as f64,
+                    to_ms(lead.max_ticks),
                 ));
             }
-            push_gap(
-                stat,
+            add_gap_row(
+                acc,
                 format!(
-                    "{GAP_TAG}: a submission sent and not begun, {}{q_suffix}",
-                    describe_wait_bits(mask as u8)
+                    "{BETWEEN_LISTS_PREFIX}: a submission sent and not begun, {reason}{suffix}"
                 ),
             );
         }
 
-        push_gap(
-            gaps.unmeasured,
-            format!("{GAP_TAG}: when a submission was sent not read{q_suffix}"),
+        add_gap_row(
+            gaps.unknown_clock,
+            format!("{BETWEEN_LISTS_PREFIX}: when a submission was sent not read{suffix}"),
         );
 
-        let scaled_rb = TickStat {
-            spans: resolve_stat.spans.saturating_mul(READBACK_SAMPLE_STRIDE),
-            total_ticks: resolve_stat
-                .total_ticks
-                .saturating_mul(READBACK_SAMPLE_STRIDE),
-            peak: resolve_stat.peak,
+        let extrapolated_rb = SpanAccumulator {
+            count: rb_stat.count.saturating_mul(RESOLVE_PROBE_STRIDE),
+            sum_ticks: rb_stat.sum_ticks.saturating_mul(RESOLVE_PROBE_STRIDE),
+            max_ticks: rb_stat.max_ticks,
         };
-        push_gap(
-            scaled_rb,
+        add_gap_row(
+            extrapolated_rb,
             format!(
-                "{GAP_TAG}: the lists' read-backs of their timestamps, by one in {READBACK_SAMPLE_STRIDE} measured{q_suffix}"
+                "{BETWEEN_LISTS_PREFIX}: the lists' read-backs of their timestamps, by one in {RESOLVE_PROBE_STRIDE} measured{suffix}"
             ),
         );
 
-        if q_idx == crate::queues::MAIN {
-            let mut after_list: Vec<(String, TickStat)> = gaps.following_zone.into_iter().collect();
-            after_list.sort_by_key(|(_, st)| Reverse(st.total_ticks));
-            for (prev_label, st) in after_list.into_iter().take(3) {
-                push_gap(
-                    st,
-                    format!("{GAP_TAG}: a list the queue had and not begun, after {prev_label}"),
+        if queue_idx == crate::queues::MAIN {
+            let mut predecessors: Vec<(String, SpanAccumulator)> =
+                gaps.after_zone.into_iter().collect();
+            predecessors.sort_by_key(|(_, acc)| Reverse(acc.sum_ticks));
+            for (prev_name, acc) in predecessors.into_iter().take(3) {
+                add_gap_row(
+                    acc,
+                    format!(
+                        "{BETWEEN_LISTS_PREFIX}: a list the queue had and not begun, after {prev_name}"
+                    ),
                 );
             }
         }
     }
 
-    ranked_zones.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let top_zones: Vec<String> = ranked_zones
+    zone_rows.sort_by(|lhs, rhs| rhs.0.total_cmp(&lhs.0));
+    let heaviest_zones: Vec<String> = zone_rows
         .iter()
         .take(40)
-        // "<name> <ms> (<stretches>, <longest ms>)": bench_parse.py reads each part so.
-        .map(|(ms, cnt, peak, lbl)| format!("{lbl} {ms:.3} ({cnt:.1}, {peak:.3})"))
+        // Format "<name> <ms> (<stretches>, <longest ms>)" is parsed by bench_parse.py.
+        .map(|(ms, cnt, peak, title)| format!("{title} {ms:.3} ({cnt:.1}, {peak:.3})"))
         .collect();
 
-    let mut ranked_stages: Vec<(String, f64)> = pixel_stage_ms.into_iter().collect();
-    ranked_stages.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let top_stages: Vec<String> = ranked_stages
+    let mut stage_rows: Vec<(String, f64)> = tail_stage_ms.into_iter().collect();
+    stage_rows.sort_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1));
+    let heaviest_stages: Vec<String> = stage_rows
         .iter()
         .take(30)
-        .map(|(lbl, ms)| format!("{lbl} {ms:.3}"))
+        .map(|(title, ms)| format!("{title} {ms:.3}"))
         .collect();
 
-    let marks_lost = OVERFLOW_MARKS.swap(0, Ordering::Relaxed) as f64 / denom;
+    let lost_per_frame = DROPPED_MARKS.swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::info!(
         "{}",
-        card_time_text(
-            denom,
-            queue_totals,
-            marks_lost,
-            &top_zones,
-            ranked_stages.len(),
-            &top_stages
+        format_card_time_summary(
+            frames,
+            queue_sums,
+            lost_per_frame,
+            &heaviest_zones,
+            stage_rows.len(),
+            &heaviest_stages,
         )
     );
 
-    crate::framewaits::report(denom);
-    crate::host::report_present_breakdown(denom);
-    crate::tablefill::report(denom);
-    crate::descriptor::stage::carry_ways::report(denom);
+    crate::framewaits::report(frames);
+    crate::host::report_present_breakdown(frames);
+    crate::tablefill::report(frames);
+    crate::descriptor::stage::carry_ways::report(frames);
 
-    if !wait_breakdowns.is_empty() {
+    if !wait_lines.is_empty() {
         tracing::info!(
-            "the time submissions stood sent and not begun (PEGASUS_CARD_TIMES), per frame over {denom:.0} \
+            "the time submissions stood sent and not begun (PEGASUS_CARD_TIMES), per frame over {frames:.0} \
              frames, by the waits put on their queue ahead of them: {}",
-            wait_breakdowns.join("; ")
+            wait_lines.join("; ")
         );
     }
 }
 
-/// The card's time line. Parsed by `tools/bench_gate/bench_parse.py`: the
-/// fixed words around the queue sums, "the heaviest as ms a frame ...: " and
-/// "; the draws of all pipelines" must stay, and each heaviest part reads
-/// "<name> <ms> (<stretches>, <longest ms>)".
-fn card_time_text(
-    denom: f64,
-    queue_totals: [(f64, usize); 2],
-    marks_lost: f64,
-    heaviest: &[String],
-    stage_count: usize,
-    stages: &[String],
+/// Formats the `PEGASUS_CARD_TIMES` summary line consumed by `tools/bench_gate/bench_parse.py`.
+fn format_card_time_summary(
+    frames: f64,
+    queue_sums: [(f64, usize); 2],
+    lost_per_frame: f64,
+    heaviest_zones: &[String],
+    total_stages: usize,
+    heaviest_stages: &[String],
 ) -> String {
-    let [(graphics_ms, graphics_kinds), (compute_ms, compute_kinds)] = queue_totals;
-    let (heavy_text, stage_text) = (heaviest.join("; "), stages.join("; "));
+    let [(gfx_ms, gfx_kinds), (cmp_ms, cmp_kinds)] = queue_sums;
+    let zones_joined = heaviest_zones.join("; ");
+    let stages_joined = heaviest_stages.join("; ");
     format!(
-        "the card's time by what ran (PEGASUS_CARD_TIMES), per frame over {denom:.0} frames: graphics queue \
-         {graphics_ms:.2} ms in {graphics_kinds} kinds, compute queue {compute_ms:.2} ms in {compute_kinds} kinds, \
-         {marks_lost:.1} marks not taken (list full); the heaviest as ms a frame (stretches a frame, the longest \
-         stretch in ms): {heavy_text}; the draws of all pipelines by the program of their last stage (the pixel program \
-         where there is one), the heaviest thirty of {stage_count} as ms a frame: {stage_text}",
+        "the card's time by what ran (PEGASUS_CARD_TIMES), per frame over {frames:.0} frames: graphics queue \
+         {gfx_ms:.2} ms in {gfx_kinds} kinds, compute queue {cmp_ms:.2} ms in {cmp_kinds} kinds, \
+         {lost_per_frame:.1} marks not taken (list full); the heaviest as ms a frame (stretches a frame, the longest \
+         stretch in ms): {zones_joined}; the draws of all pipelines by the program of their last stage (the pixel program \
+         where there is one), the heaviest thirty of {total_stages} as ms a frame: {stages_joined}",
     )
 }
 
-/// Builds and caches the GPU timing label for a host pipeline.
+/// Builds and permanently caches the GPU zone label for a host pipeline.
 pub(crate) fn pipeline(pso: &HostPipeline) -> Cow<'static, str> {
-    let cached: &'static str = pso.zone_name.get_or_init(|| {
-        let parts: Vec<Cow<'static, str>> = pso
+    let text: &'static str = pso.zone_name.get_or_init(|| {
+        let stage_labels: Vec<Cow<'static, str>> = pso
             .stages
             .iter()
             .map(|st| program(st.shader.stage, &st.shader.hash))
             .collect();
-        let joined = parts.join(" + ");
-        let label = match (pso.compute, joined.is_empty()) {
+        let combined = stage_labels.join(" + ");
+        let owned = match (pso.compute, combined.is_empty()) {
             (true, true) => String::from("dispatches"),
-            (true, false) => joined,
+            (true, false) => combined,
             (false, true) => String::from("draws"),
-            (false, false) => format!("{DRAW_PREFIX}{joined}"),
+            (false, false) => format!("{DRAW_ZONE_PREFIX}{combined}"),
         };
-        Box::leak(label.into_boxed_str())
+        Box::leak(owned.into_boxed_str())
     });
-    Cow::Borrowed(cached)
+    Cow::Borrowed(text)
 }
 
-fn shader_symbol_table() -> &'static HashMap<String, String> {
-    static SYMBOL_TABLE: OnceLock<HashMap<String, String>> = OnceLock::new();
-    SYMBOL_TABLE.get_or_init(|| {
-        let mut map = HashMap::new();
-        if let Some(path) = pegasus_core::env::var_os("PEGASUS_SHADER_NAMES")
-            && let Ok(contents) = std::fs::read_to_string(path)
-        {
-            for line in contents.lines() {
-                // The second column is the name; more columns may follow.
-                let mut fields = line.split('\t');
-                if let (Some(h), Some(friendly)) = (fields.next(), fields.next())
-                    && !friendly.is_empty()
-                {
-                    map.insert(h.to_owned(), friendly.to_owned());
-                }
+fn friendly_shader_map() -> &'static HashMap<String, String> {
+    static SHADER_NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    SHADER_NAMES.get_or_init(|| {
+        let mut table = HashMap::new();
+        let Some(path) = pegasus_core::env::var_os("PEGASUS_SHADER_NAMES") else {
+            return table;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return table;
+        };
+        for row in raw.lines() {
+            let mut cols = row.split('\t');
+            let (Some(hash_key), Some(friendly)) = (cols.next(), cols.next()) else {
+                continue;
+            };
+            if !friendly.is_empty() {
+                table.insert(hash_key.to_owned(), friendly.to_owned());
             }
         }
-        map
+        table
     })
 }
 
-/// Looks up a user-supplied friendly shader name from `PEGASUS_SHADER_NAMES`, if configured.
+/// Returns a friendly shader label from `PEGASUS_SHADER_NAMES`, if configured.
 pub(crate) fn external_shader_name(shader_hash: &str) -> Option<String> {
-    shader_symbol_table().get(shader_hash).cloned()
+    friendly_shader_map().get(shader_hash).cloned()
 }
 
-/// Resolves a shader `(stage, hash)` to its friendly name from `PEGASUS_SHADER_NAMES`, if provided.
+/// Formats a shader `(stage, hash)` using `PEGASUS_SHADER_NAMES` when available.
 pub(crate) fn program(shader_stage: &str, shader_hash: &str) -> Cow<'static, str> {
-    let table = shader_symbol_table();
-    match table.get(shader_hash) {
-        Some(friendly) if card_times_enabled() => {
-            Cow::Owned(format!("{friendly} [{shader_stage} {shader_hash}]"))
+    match friendly_shader_map().get(shader_hash) {
+        Some(label) if card_times_enabled() => {
+            Cow::Owned(format!("{label} [{shader_stage} {shader_hash}]"))
         }
-        Some(friendly) => Cow::Owned(friendly.clone()),
+        Some(label) => Cow::Owned(label.clone()),
         None => Cow::Owned(format!("{shader_stage} {shader_hash}")),
     }
 }
 
 #[cfg(test)]
-mod report_text_tests {
-    use super::card_time_text;
+mod card_times_summary_tests {
+    use super::format_card_time_summary;
 
     #[test]
-    fn card_time_line_keeps_the_bench_wording() {
-        let heaviest = [
+    fn card_time_summary_preserves_bench_parse_markers() {
+        let zones = [
             "draws: vertex 01 + pixel 02 1.250 (3.0, 0.700)".to_owned(),
             "between lists: lists of one submission 0.400 (12.0, 0.100)".to_owned(),
         ];
-        let line = card_time_text(
+        let summary = format_card_time_summary(
             2.0,
             [(5.5, 40), (1.25, 7)],
             0.0,
-            &heaviest,
+            &zones,
             1,
             &["pixel 02 1.250".to_owned()],
         );
-        println!("BENCHLINE:INFO {line}");
-        assert!(line.contains(
+        println!("BENCHLINE:INFO {summary}");
+        assert!(summary.contains(
             "graphics queue 5.50 ms in 40 kinds, compute queue 1.25 ms in 7 kinds, 0.0 marks not taken"
         ));
-        assert!(line.contains("(stretches a frame, the longest stretch in ms): draws: vertex 01"));
-        assert!(line.contains("0.100); the draws of all pipelines"));
+        assert!(
+            summary.contains("(stretches a frame, the longest stretch in ms): draws: vertex 01")
+        );
+        assert!(summary.contains("0.100); the draws of all pipelines"));
     }
 }

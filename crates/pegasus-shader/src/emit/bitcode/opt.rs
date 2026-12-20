@@ -1,39 +1,18 @@
-//! Clean-up of a finished module before it is written: the lowering emits
-//! one instruction after another as the console code names them, and
-//! nothing stands between it and the driver's compiler. Every pass here is
-//! exact: the module computes the same values and has the same effects for
-//! every input.
+//! Optimization of the symbolic DXIL module before LLVM numbering.
 //!
-//! - [`DEAD`]: instructions without an effect whose result nothing reads
-//!   are left out (the lowering computes every dword of every register a
-//!   console instruction writes; a guarded write reads the register's old
-//!   value whether anything reads the new one or not).
-//! - [`FOLD`]: integer arithmetic on constants is done here, and identities
-//!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
-//!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
-//! - [`REUSE`]: an instruction without an effect whose operands are those
-//!   of an earlier one that every path to it has run gives that one's
-//!   result (a descriptor handle made again in each block, an index clamped
-//!   again, a register read as a float again).
-//! - [`FACTS`]: in the blocks only one side of a branch leads to, the
-//!   branch's condition is that side's constant, and so is what the
-//!   condition was made of (both terms of an `and` that held, the opposite
-//!   comparison). The lowering branches on a lane's condition and then
-//!   guards each instruction behind the branch with the same condition.
-//! - [`LOADS`]: within a block, a read of the same place as an earlier read
-//!   gives that one's result while no store, atomic, barrier or other call
-//!   with an effect stands between them (another thread's unsynchronised
-//!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
-//! - [`FIXED`]: cross-block value numbering for immutable buffer reads across
-//!   dominating blocks. When the shader contains no buffer stores or atomics,
-//!   every buffer read is immutable; otherwise only reads from host-managed
-//!   descriptor/shift/stride tables qualify (since title UAVs cannot alias
-//!   them). Hoisting never moves a read out of a narrower branch or loop.
+//! The cache key includes the pass mask. Within a round, choose representatives
+//! in dominator preorder, run the Pegasus transforms, then update control flow.
+//! Even the order of interning folded constants affects the serialized module.
 //!
-//! Which passes run is `emit::shader_opt()` (`PEGASUS_SHADER_OPT`), part of
-//! the translation and so of the shader cache's key.
+//! Value numbering has two lifetimes. A pure expression is available throughout
+//! its dominator subtree. A mutable read or lane operation expires at the next
+//! write or block boundary. [`FIXED`] lets qualifying reads use the longer lifetime.
+//! Branch facts follow dominance too, but apply only after a unique incoming
+//! edge establishes the condition. Phi inputs belong to their incoming edges.
+//!
+//! Arithmetic folding is restricted to integers. Preserve floating-point
+//! operand order, signed zeros and NaN payloads, including through bitcasts.
+//! Only comparisons of two literal f32 values use floating-point evaluation.
 
 use std::hash::{Hash, Hasher};
 
@@ -43,48 +22,49 @@ use super::{
 };
 use crate::emit::shader;
 
-/// Dead-code elimination.
-pub const DEAD: u32 = 1;
-/// Constants folded, identities removed.
-pub const FOLD: u32 = 2;
-/// One instruction for one value.
-pub const REUSE: u32 = 4;
-/// What a branch taken says about its condition.
-pub const FACTS: u32 = 8;
-/// One read for one place within a block, while nothing is stored.
-pub const LOADS: u32 = 16;
+// Public bit positions are also the PEGASUS_SHADER_OPT setting.
+/// Trace live SSA dependencies and discard unused declarations.
+pub const DEAD: u32 = 1 << 0;
+/// Fold constants, trivial joins and branches with a known outcome.
+pub const FOLD: u32 = 1 << 1;
+/// Number pure expressions across dominated blocks.
+pub const REUSE: u32 = 1 << 2;
+/// Propagate facts established by a unique incoming branch.
+pub const FACTS: u32 = 1 << 3;
+/// Reuse reads and lane operations in a block until the next write.
+pub const LOADS: u32 = 1 << 4;
+/// Lowering can skip the cross-wave first-lane election with full EXEC.
+pub const FIRST: u32 = 1 << 5;
 /// Dominator-scoped CSE for reads from immutable buffers and host tables.
 pub const FIXED: u32 = 1 << 6;
-/// Not a pass over the module: the lowering of a first-lane read in a
-/// wave64 program run as two host waves skips the exchange that asks which
-/// half has a lane where every lane is in EXEC (`lower.rs`,
-/// `v_readfirstlane_b32`).
-pub const FIRST: u32 = 32;
-/// The passes over the module.
-pub const MODULE: u32 = (DEAD | FOLD) | (REUSE | FACTS) | (LOADS | FIXED);
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
 
-/// What the instructions a module writes use, of the features a shader
-/// declares by flag (the validator's "flags must match usage").
+const VALUE_PASSES: u32 = FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = VALUE_PASSES | DEAD;
+pub const ALL: u32 = FIRST | MODULE;
+
+/// Shader flags required by the reachable IR, including operand-only types.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Usage {
-    /// A wave or quad operation.
     pub wave_ops: bool,
-    /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
-    /// A native 16-bit type (`half` or `i16`), as a result or an operand.
     pub native_16bit: bool,
-    /// A typed load of several components from a UAV.
+    /// Includes typed reads whose handle properties could not be decoded.
     pub typed_uav_loads: bool,
-    /// A handle from the view heap.
     pub heap_views: bool,
-    /// A handle from the sampler heap.
     pub heap_samplers: bool,
-    /// A 64-bit atomic.
     pub atomic64: bool,
     /// A raw, structured, or RTAS buffer handle annotation (`shape == 11 | 12 | 16`).
     pub raw_buffers: bool,
+}
+
+impl Usage {
+    fn include_type(&mut self, ty: &TypeDef) {
+        match ty {
+            TypeDef::Int(64) => self.int64 = true,
+            TypeDef::Int(16) | TypeDef::Half => self.native_16bit = true,
+            _ => {}
+        }
+    }
 }
 
 /// Single slot inside [`ExprTable`]; `inst == u32::MAX` denotes an unoccupied bucket.
@@ -356,32 +336,53 @@ enum OpFeatureTag {
     TypedRead,
 }
 
-/// The blocks reached from the entry, each after the blocks that dominate
-/// it, and each block's children in the dominator tree.
+/// Optimizer view of the same forward CFG used for loop normalization.
 pub(super) struct Tree {
     pub(super) order: Vec<usize>,
     pub(super) children: Vec<Vec<usize>>,
-    /// Per block: the reached blocks that branch to it, once per edge.
+    /// Parallel edges count separately when establishing branch facts.
     pub(super) preds: Vec<Vec<usize>>,
-    /// Immediate dominator of each block (`usize::MAX` if unreachable; `0` for entry).
+    /// Immediate dominator of each block (`usize::MAX` if unreachable, 0 for entry).
     pub(super) idom: Vec<usize>,
 }
 
-/// The comparison that holds exactly when `p` does not (floats 0-15,
-/// integers 32-41).
-fn opposite(p: u8) -> u8 {
-    match p {
-        0..=15 => 15 - p,
-        pred::EQ => pred::NE,
-        pred::NE => pred::EQ,
-        pred::IUGT => pred::IULE,
-        pred::IULE => pred::IUGT,
-        pred::IUGE => pred::IULT,
-        pred::IULT => pred::IUGE,
-        pred::SGT => pred::SLE,
-        pred::SLE => pred::SGT,
-        pred::SGE => pred::SLT,
+// Use LLVM's fcmp bit assignments for all four comparison outcomes. Integer
+// predicates use just the three ordered bits, even for signed comparisons.
+const EQUAL: u8 = 1;
+const GREATER: u8 = 2;
+const LESS: u8 = 4;
+const UNORDERED: u8 = 8;
+
+fn integer_outcomes(code: u8) -> Option<u8> {
+    Some(match code {
+        pred::EQ => EQUAL,
+        pred::NE => LESS | GREATER,
+        pred::IUGT | pred::SGT => GREATER,
+        pred::IUGE | pred::SGE => GREATER | EQUAL,
+        pred::IULT | pred::SLT => LESS,
+        pred::IULE | pred::SLE => LESS | EQUAL,
+        _ => return None,
+    })
+}
+
+fn opposite(code: u8) -> u8 {
+    // LLVM numbers each four-predicate group GT, GE, LT, LE.
+    match code {
+        0..=pred::TRUE => code ^ pred::TRUE,
+        pred::EQ | pred::NE => code ^ 1,
+        pred::IUGT..=pred::IULE => pred::IUGT + (pred::IULE - code),
+        pred::SGT..=pred::SLE => pred::SGT + (pred::SLE - code),
         _ => pred::SGE,
+    }
+}
+
+fn outcome<T: PartialOrd>(a: T, b: T) -> u8 {
+    use std::cmp::Ordering;
+    match a.partial_cmp(&b) {
+        Some(Ordering::Less) => LESS,
+        Some(Ordering::Equal) => EQUAL,
+        Some(Ordering::Greater) => GREATER,
+        None => UNORDERED,
     }
 }
 
@@ -463,215 +464,286 @@ impl BranchFacts {
     }
 }
 
-fn mask(bits: u32) -> u64 {
-    if bits >= 64 { !0 } else { (1 << bits) - 1 }
+/// Independent scopes for expressions that survive a write and for those
+/// valid only in the current uninterrupted part of a block.
+struct Available {
+    passes: u32,
+    effects: Vec<Effect>,
+    fixed: Option<ReadonlyBufferCatalog>,
+    dominating: ExprTable,
+    trail: Vec<(u64, u32)>,
+    local: ExprTable,
 }
 
-/// `x` of `bits` bits as a signed number.
-fn signed(bits: u32, x: u64) -> i64 {
-    if bits < 64 && x >> (bits - 1) & 1 != 0 {
-        (x | !mask(bits)) as i64
-    } else {
-        x as i64
+impl Available {
+    fn new(module: &Module, passes: u32) -> Self {
+        Self {
+            passes,
+            effects: module.effects(),
+            fixed: (passes & FIXED != 0).then(|| module.build_readonly_catalog()),
+            dominating: ExprTable::default(),
+            trail: Vec::new(),
+            local: ExprTable::default(),
+        }
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        for (sig, id) in self.trail.drain(mark..) {
+            self.dominating.remove(sig, id);
+        }
+    }
+
+    /// Identical reads have identical immutability evidence. When FIXED
+    /// covers a read, the wider table subsumes LOADS even within a block.
+    fn lookup(&mut self, module: &Module, id: u32) -> Option<V> {
+        let across_blocks = match module.class(&self.effects, id) {
+            Effect::Writes => {
+                self.local.reset();
+                return None;
+            }
+            Effect::Pure if self.passes & REUSE == 0 => return None,
+            Effect::Pure => true,
+            Effect::Reads => self
+                .fixed
+                .as_ref()
+                .is_some_and(|cat| module.is_readonly_buf_load(id, cat)),
+            Effect::Lanes => false,
+        };
+        let table = if across_blocks {
+            &mut self.dominating
+        } else if self.passes & LOADS != 0 {
+            &mut self.local
+        } else {
+            return None;
+        };
+        match table.probe_or_insert(&module.insts, &module.types, id) {
+            ExprLookup::Matched(value) => Some(value),
+            ExprLookup::Stored(sig) if across_blocks => {
+                self.trail.push((sig, id));
+                None
+            }
+            _ => None,
+        }
     }
 }
 
-/// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
-    while let V::Inst(i) = v {
-        match repl[i as usize] {
-            Some(r) => v = r,
-            None => break,
+/// Integer constants are interned sign-extended, while arithmetic and logical
+/// shifts operate on the low `bits` bits. Keep that conversion at the boundary.
+#[derive(Clone, Copy)]
+struct Width(u32);
+
+impl Width {
+    fn mask(self) -> u64 {
+        u64::MAX
+            .checked_shr(64u32.saturating_sub(self.0))
+            .unwrap_or(0)
+    }
+
+    fn signed(self, raw: u64) -> i64 {
+        let shift = 64u32.saturating_sub(self.0);
+        ((raw << shift) as i64) >> shift
+    }
+
+    fn intern(self, module: &mut Module, ty: Ty, raw: u64) -> V {
+        module.int_const(ty, self.signed(raw))
+    }
+
+    fn evaluate(self, op: Bin, x: u64, y: u64) -> Option<u64> {
+        use Bin::*;
+        match op {
+            Add => Some(x.wrapping_add(y)),
+            Sub => Some(x.wrapping_sub(y)),
+            Mul => Some(x.wrapping_mul(y)),
+            UDiv => x.checked_div(y),
+            URem => x.checked_rem(y),
+            SDiv => None,
+            And => Some(x & y),
+            Or => Some(x | y),
+            Xor => Some(x ^ y),
+            Shl | LShr | AShr if y >= u64::from(self.0) => None,
+            Shl => x.checked_shl(y as u32),
+            LShr => x.checked_shr(y as u32),
+            AShr => self.signed(x).checked_shr(y as u32).map(|n| n as u64),
         }
     }
-    v
-}
 
-/// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
-    match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
-            *a = f(*a);
-            *b = f(*b);
-        }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => *v = f(*v),
-        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
-            *a = f(*a);
-            *b = f(*b);
-            *c = f(*c);
-        }
-        Op::Call(_, args) => args.iter_mut().for_each(|a| *a = f(*a)),
-        Op::Phi(inc) => inc.iter_mut().for_each(|x| x.0 = f(x.0)),
-        Op::Gep(_, p, idx) => {
-            *p = f(*p);
-            idx.iter_mut().for_each(|i| *i = f(*i));
+    /// The caller orients a lone literal to the right for commutative ops.
+    fn with_literal(self, op: Bin, input: V, literal: V, bits: u64) -> Option<V> {
+        use Bin::*;
+        match bits {
+            0 if matches!(op, Mul | And) => Some(literal),
+            0 if matches!(op, Add | Sub | Or | Xor | Shl | LShr | AShr) => Some(input),
+            1 if matches!(op, Mul | UDiv) => Some(input),
+            n if n == self.mask() && op == And => Some(input),
+            n if n == self.mask() && op == Or => Some(literal),
+            _ => None,
         }
     }
 }
 
-/// What a call does besides returning its result.
+/// A replacement may itself fold later (notably at a loop header). Compress
+/// paths on lookup without choosing a different SSA representative.
+struct Replacements {
+    links: Vec<Option<V>>,
+    changed: bool,
+}
+
+impl Replacements {
+    fn new(count: usize) -> Self {
+        Self {
+            links: vec![None; count],
+            changed: false,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, id: u32, value: V) -> bool {
+        // A malformed loop can feed a definition back to itself after phi
+        // folding. Only link to a different root, keeping resolve acyclic.
+        let root = self.resolve(value);
+        if root == V::Inst(id) {
+            return false;
+        }
+        self.links[id as usize] = Some(root);
+        self.changed = true;
+        true
+    }
+
+    #[inline]
+    fn resolve(&mut self, mut value: V) -> V {
+        // Path halving also shortens the walk for intermediate phis.
+        while let V::Inst(id) = value {
+            let Some(parent) = self.links[id as usize] else {
+                break;
+            };
+            let V::Inst(next) = parent else { return parent };
+            let Some(grandparent) = self.links[next as usize] else {
+                return parent;
+            };
+            self.links[id as usize] = Some(grandparent);
+            value = grandparent;
+        }
+        value
+    }
+
+    /// A phi can use a backedge whose definition was processed after it.
+    /// Revisit every retained operand, including those in unreachable blocks.
+    fn finish(mut self, module: &mut Module) -> bool {
+        if self.changed {
+            for block in &mut module.blocks {
+                block.phis.retain(|&id| self.links[id as usize].is_none());
+                if let Some(Term::CondBr(cond, ..)) = &mut block.term {
+                    *cond = self.resolve(*cond);
+                }
+                for &id in block.phis.iter().chain(&block.body) {
+                    rewrite_operands(&mut module.insts[id as usize].op, |v| self.resolve(v));
+                }
+            }
+        }
+        self.changed
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
-    /// Nothing, and the result depends on the arguments alone for the whole
-    /// run of the shader (arithmetic, handles, inputs, constant buffers,
-    /// resource sizes).
+    /// Depends only on operands and shader-invariant state.
     Pure,
-    /// Nothing, but the result depends on memory a store may change
-    /// (buffer and texture reads).
+    /// May change after a write.
     Reads,
-    /// Nothing, but the result depends on which lanes run the instruction
-    /// (wave and quad operations).
+    /// Depends on the set of active lanes.
     Lanes,
-    /// Stores, atomics, barriers, outputs, discards: always kept.
+    /// Observable even without users.
     Writes,
 }
 
+fn intrinsic_name(f: &Func) -> &str {
+    f.name.strip_prefix("dx.op.").unwrap_or(&f.name)
+}
+
 pub(super) fn effect(f: &Func) -> Effect {
-    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
-    match f.attr {
-        Some(Attr::ReadNone) => Effect::Pure,
-        // A shader cannot write a constant buffer or resize a resource.
-        Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
-        {
+    if f.attr == Some(Attr::ReadNone) {
+        return Effect::Pure;
+    }
+    let op = intrinsic_name(f);
+    if op.starts_with("wave") {
+        return Effect::Lanes;
+    }
+    // Keep the attribute distinction for quad intrinsics. A ReadOnly quad
+    // uses the read policy, whereas an unannotated quad uses lane scope.
+    if f.attr == Some(Attr::ReadOnly) {
+        let invariant = op.starts_with("getDimensions") || op.starts_with("cbufferLoadLegacy");
+        return if invariant {
             Effect::Pure
-        }
-        Some(Attr::ReadOnly) if name.starts_with("wave") => Effect::Lanes,
-        Some(Attr::ReadOnly) => Effect::Reads,
-        // Declared with the attribute of calls that have effects, and have
-        // none: they read the other lanes' values.
-        _ if name.starts_with("wave") || name.starts_with("quad") => Effect::Lanes,
-        _ => Effect::Writes,
+        } else {
+            Effect::Reads
+        };
+    }
+    if op.starts_with("quad") {
+        Effect::Lanes
+    } else {
+        Effect::Writes
     }
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if (passes & (MODULE & !DEAD)) != 0 {
-            // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                changed |= self.pegasus_optimise_round(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
-                if !changed {
+        // A later round can see merges through a loop or a newly single
+        // predecessor. All enabled transforms get a turn even on a change.
+        const ROUND_LIMIT: usize = 4;
+        if passes & VALUE_PASSES != 0 {
+            for _ in 0..ROUND_LIMIT {
+                let merged = self.merge(passes);
+                let transformed = self.pegasus_optimise_round(passes);
+                let pruned = passes & FOLD != 0 && self.prune();
+                if !(merged || transformed || pruned) {
                     break;
                 }
             }
         }
-        if passes & DEAD != 0 {
+        if passes & DEAD == 0 {
+            return;
+        }
+        self.drop_dead();
+        if self.pegasus_optimise_post_dce(passes) {
             self.drop_dead();
-            if self.pegasus_optimise_post_dce(passes) {
-                self.drop_dead();
-            }
         }
     }
 
-    /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
     }
 
-    /// The blocks reached from the entry.
+    /// Only the visited set is needed outside dominance-sensitive passes.
     pub(super) fn reached(&self) -> Vec<bool> {
-        let mut seen = vec![false; self.blocks.len()];
-        if self.blocks.is_empty() {
-            return seen;
+        let mut reached = vec![false; self.blocks.len()];
+        let mut pending = Vec::new();
+        if let Some(entry) = reached.first_mut() {
+            *entry = true;
+            pending.push(0);
         }
-        let mut stack = vec![0usize];
-        seen[0] = true;
-        while let Some(b) = stack.pop() {
-            for &s in successors(self.blocks[b].term).iter() {
-                if !seen[s] {
-                    seen[s] = true;
-                    stack.push(s);
+        while let Some(block) = pending.pop() {
+            for &dst in successors(self.blocks[block].term).iter() {
+                if !std::mem::replace(&mut reached[dst], true) {
+                    pending.push(dst);
                 }
             }
         }
-        seen
+        reached
     }
 
     pub(super) fn dominator_tree(&self) -> Tree {
-        let n = self.blocks.len();
-        let succs = |b: usize| successors(self.blocks[b].term);
-        // Reverse postorder, as `write` lays the blocks out.
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let order = post;
-        let mut number = vec![usize::MAX; n];
-        for (k, &b) in order.iter().enumerate() {
-            number[b] = k;
-        }
-        let mut preds = vec![Vec::new(); n];
-        for &b in &order {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        // Immediate dominators (Cooper, Harvey and Kennedy's iteration).
-        let mut idom = vec![usize::MAX; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in &order[1..] {
-                let mut new = usize::MAX;
-                for &p in &preds[b] {
-                    if idom[p] == usize::MAX {
-                        continue;
-                    }
-                    if new == usize::MAX {
-                        new = p;
-                        continue;
-                    }
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while number[x] > number[y] {
-                            x = idom[x];
-                        }
-                        while number[y] > number[x] {
-                            y = idom[y];
-                        }
-                    }
-                    new = x;
-                }
-                if idom[b] != new {
-                    idom[b] = new;
-                    changed = true;
-                }
-            }
-        }
-        let mut children = vec![Vec::new(); n];
-        for &b in &order[1..] {
-            children[idom[b]].push(b);
+        let cfg = self.forward_cfg();
+        let mut children = vec![Vec::new(); self.blocks.len()];
+        // RPO insertion order fixes both DFS order and the first available
+        // definition when two values compare equal.
+        for &node in cfg.rpo.iter().skip(1) {
+            children[cfg.idom[node]].push(node);
         }
         Tree {
-            order,
+            order: cfg.rpo,
             children,
-            preds,
-            idom,
+            preds: cfg.preds,
+            idom: cfg.idom,
         }
     }
 
@@ -709,26 +781,17 @@ impl Module {
     }
 
     fn int_bits(&self, ty: Ty) -> Option<u32> {
-        match self.types[ty.0 as usize] {
-            TypeDef::Int(bits) => Some(bits),
-            _ => None,
-        }
-    }
-
-    /// An integer constant's width and value (the bits of that width).
-    pub(crate) fn int_k(&self, val: V) -> Option<(u32, u64)> {
-        let V::Const(i) = val else { return None };
-        let (ty, Const::Int(x)) = &self.consts[i as usize] else {
+        let TypeDef::Int(width) = self.types[ty.0 as usize] else {
             return None;
         };
-        let bits = self.int_bits(*ty)?;
-        Some((bits, *x as u64 & mask(bits)))
+        Some(width)
     }
 
-    /// The constant `x` of the integer type `ty`, kept sign-extended as
-    /// [`Module::i32`] and [`Module::bool`] keep theirs.
-    fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
-        self.int_const(ty, signed(bits, x & mask(bits)))
+    /// Return the unsigned bit pattern at the declared width.
+    pub(crate) fn int_k(&self, val: V) -> Option<(u32, u64)> {
+        let raw = self.int_value(val)? as u64;
+        let bits = self.int_bits(self.type_of(val))?;
+        Some((bits, raw & Width(bits).mask()))
     }
 
     /// Sound unsigned upper bound on a 32-bit integer value (`u32::MAX` when unknown).
@@ -795,210 +858,169 @@ impl Module {
         }
     }
 
-    /// The value instruction `i` is known to have without it, if any: a
-    /// constant or an earlier value. May instead give `i` simpler operands
-    /// (`changed` says so).
+    fn fold_binary(&mut self, ty: Ty, op: Bin, lhs: V, rhs: V) -> Option<V> {
+        let width = Width(self.int_bits(ty)?);
+        match (self.int_k(lhs), self.int_k(rhs)) {
+            (Some((_, x)), Some((_, y))) => {
+                let raw = width.evaluate(op, x, y)?;
+                Some(width.intern(self, ty, raw))
+            }
+            (_, Some((_, k))) => width.with_literal(op, lhs, rhs, k),
+            (Some((_, k)), _) if commutes_as_int(op, &self.types[ty.0 as usize]) => {
+                width.with_literal(op, rhs, lhs, k)
+            }
+            _ if lhs == rhs && matches!(op, Bin::And | Bin::Or) => Some(lhs),
+            _ => None,
+        }
+    }
+
+    fn literal_f32(&self, value: V) -> Option<f32> {
+        let V::Const(id) = value else { return None };
+        if let Const::Float(raw) = self.consts[id as usize].1 {
+            return Some(f32::from_bits(raw));
+        }
+        None
+    }
+
+    fn cast_source(&self, value: V) -> Option<(Cast, V)> {
+        let V::Inst(id) = value else { return None };
+        let Op::Cast(kind, arg) = self.insts[id as usize].op else {
+            return None;
+        };
+        Some((kind, arg))
+    }
+
+    fn fold_compare(&mut self, ty: Ty, code: u8, lhs: V, rhs: V) -> Option<V> {
+        // Even x == x is conditional on orderedness for floats.
+        if code <= pred::TRUE {
+            let bit = outcome(self.literal_f32(lhs)?, self.literal_f32(rhs)?);
+            return Some(self.bool(code & bit != 0));
+        }
+
+        let accepted = integer_outcomes(code)?;
+        if lhs == rhs {
+            return Some(self.bool(accepted & EQUAL != 0));
+        }
+        let (_, y) = self.int_k(rhs)?;
+        if let Some((bits, x)) = self.int_k(lhs) {
+            let bit = if code >= pred::SGT {
+                let w = Width(bits);
+                outcome(w.signed(x), w.signed(y))
+            } else {
+                outcome(x, y)
+            };
+            return Some(self.bool(accepted & bit != 0));
+        }
+
+        // icmp ne (zext i1 %flag), 0
+        if code == pred::NE
+            && y == 0
+            && let Some((Cast::ZExt, flag)) = self.cast_source(lhs)
+            && self.type_of(flag) == ty
+        {
+            return Some(flag);
+        }
+        None
+    }
+
+    /// Follow the known arm while nested guards test precisely the same value.
+    fn select_arm(&self, guard: V, mut arm: V, taken: bool) -> V {
+        // Acyclic SSA can visit each instruction at most once. Keep the
+        // original arm on a cycle, including a select exposed by phi folding.
+        let original = arm;
+        for _ in 0..self.insts.len() {
+            let V::Inst(id) = arm else { return arm };
+            let Op::Select(test, yes, no) = self.insts[id as usize].op else {
+                return arm;
+            };
+            if test != guard {
+                return arm;
+            }
+            let next = if taken { yes } else { no };
+            if next == arm || next == original {
+                return original;
+            }
+            arm = next;
+        }
+        if matches!(arm, V::Inst(_)) {
+            original
+        } else {
+            arm
+        }
+    }
+
+    fn fold_select(&mut self, id: usize, guard: V, yes: V, no: V, changed: &mut bool) -> Option<V> {
+        if let Some((_, bit)) = self.int_k(guard) {
+            return Some(if bit == 0 { no } else { yes });
+        }
+        let t = self.select_arm(guard, yes, true);
+        let f = self.select_arm(guard, no, false);
+        if t == f {
+            return Some(t);
+        }
+        if self.int_bits(self.insts[id].ty) == Some(1)
+            && matches!(self.int_k(t), Some((_, 1)))
+            && matches!(self.int_k(f), Some((_, 0)))
+        {
+            return Some(guard);
+        }
+        if (t, f) != (yes, no) {
+            self.insts[id].op = Op::Select(guard, t, f);
+            *changed = true;
+        }
+        None
+    }
+
+    fn fold_cast(&mut self, dest: Ty, kind: Cast, value: V) -> Option<V> {
+        use Cast::*;
+        if kind == Bitcast && self.type_of(value) == dest {
+            return Some(value);
+        }
+        if let Some((inner, original)) = self.cast_source(value) {
+            let round_trip = matches!((kind, inner), (Trunc, ZExt | SExt) | (Bitcast, Bitcast));
+            return (round_trip && self.type_of(original) == dest).then_some(original);
+        }
+        if matches!(kind, ZExt | SExt | Trunc) {
+            let width = Width(self.int_bits(dest)?);
+            let (bits, raw) = self.int_k(value)?;
+            let expanded = match kind {
+                SExt => Width(bits).signed(raw) as u64,
+                _ => raw,
+            };
+            return Some(width.intern(self, dest, expanded));
+        }
+
+        // Reinterpret the stored payload directly. A numeric conversion here
+        // could quiet an sNaN, canonicalize a NaN, or lose the sign of zero.
+        let (Bitcast, V::Const(id)) = (kind, value) else {
+            return None;
+        };
+        let (src, data) = &self.consts[id as usize];
+        match (&self.types[dest.0 as usize], data) {
+            (TypeDef::Int(16), Const::Half(h)) => Some(Width(16).intern(self, dest, u64::from(*h))),
+            (TypeDef::Int(32), Const::Float(f)) => {
+                Some(Width(32).intern(self, dest, u64::from(*f)))
+            }
+            (TypeDef::Half, Const::Int(n)) if self.int_bits(*src) == Some(16) => {
+                Some(self.f16(*n as u16))
+            }
+            (TypeDef::Float, Const::Int(n)) if self.int_bits(*src) == Some(32) => {
+                Some(self.f32(*n as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Only the select transformation can simplify the instruction in place
+    /// without returning a replacement.
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
-        let ty = self.insts[i as usize].ty;
-        match self.insts[i as usize].op {
-            Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
-                let bits = self.int_bits(ty)?;
-                let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
-                let all = mask(bits);
-                if let (Some(x), Some(y)) = (ka, kb) {
-                    // A shift by the width or more and a division by zero
-                    // have no defined result: left as they are.
-                    let amount = u32::try_from(y).ok().filter(|&y| y < bits);
-                    let r = match op {
-                        Bin::Add => x.wrapping_add(y),
-                        Bin::Sub => x.wrapping_sub(y),
-                        Bin::Mul => x.wrapping_mul(y),
-                        Bin::And => x & y,
-                        Bin::Or => x | y,
-                        Bin::Xor => x ^ y,
-                        Bin::Shl => x << amount?,
-                        Bin::LShr => x >> amount?,
-                        Bin::AShr => (signed(bits, x) >> amount?) as u64,
-                        Bin::UDiv if y != 0 => x / y,
-                        Bin::URem if y != 0 => x % y,
-                        _ => return None,
-                    };
-                    return Some(self.k(ty, bits, r));
-                }
-                match (op, ka, kb) {
-                    (
-                        Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
-                        _,
-                        Some(0),
-                    ) => Some(a),
-                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
-                    (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
-                    (Bin::Mul, Some(1), _) => Some(b),
-                    (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
-                    (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(m)) if m == all => Some(a),
-                    (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::Or, _, Some(m)) if m == all => Some(b),
-                    (Bin::Or, Some(m), _) if m == all => Some(a),
-                    (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
-                }
-            }
-            Op::Cmp(p, a, b) if p <= pred::TRUE => {
-                // Two float constants compare one way (`v_mul_legacy` asks
-                // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
-                Some(self.bool(holds))
-            }
-            Op::Cmp(p, a, b) => {
-                if !(pred::EQ..=pred::SLE).contains(&p) {
-                    return None;
-                }
-                let holds = |x: u64, y: u64, bits: u32| {
-                    let (sx, sy) = (signed(bits, x), signed(bits, y));
-                    match p {
-                        pred::EQ => x == y,
-                        pred::NE => x != y,
-                        pred::IUGT => x > y,
-                        pred::IUGE => x >= y,
-                        pred::IULT => x < y,
-                        pred::IULE => x <= y,
-                        pred::SGT => sx > sy,
-                        pred::SGE => sx >= sy,
-                        pred::SLT => sx < sy,
-                        _ => sx <= sy,
-                    }
-                };
-                if let (Some((bits, x)), Some((_, y))) = (self.int_k(a), self.int_k(b)) {
-                    return Some(self.bool(holds(x, y, bits)));
-                }
-                if a == b {
-                    return Some(self.bool(holds(0, 0, 32)));
-                }
-                // A bit widened and tested again is the bit.
-                if p == pred::NE
-                    && self.int_k(b).is_some_and(|k| k.1 == 0)
-                    && let V::Inst(z) = a
-                    && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
-                    && self.type_of(x) == ty
-                {
-                    return Some(x);
-                }
-                None
-            }
-            Op::Select(c, mut t, mut f) => {
-                if let Some((_, c)) = self.int_k(c) {
-                    return Some(if c != 0 { t } else { f });
-                }
-                // Under the same condition an inner select is one of its
-                // operands (two guarded writes of one register in a row).
-                let mut inner = false;
-                while let V::Inst(x) = t
-                    && let Op::Select(c2, t2, _) = self.insts[x as usize].op
-                    && c2 == c
-                {
-                    (t, inner) = (t2, true);
-                }
-                while let V::Inst(x) = f
-                    && let Op::Select(c2, _, f2) = self.insts[x as usize].op
-                    && c2 == c
-                {
-                    (f, inner) = (f2, true);
-                }
-                if t == f {
-                    return Some(t);
-                }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
-                }
-                if inner {
-                    self.insts[i as usize].op = Op::Select(c, t, f);
-                    *changed = true;
-                }
-                None
-            }
-            Op::Cast(op, x) => {
-                let from = self.type_of(x);
-                let through = match x {
-                    V::Inst(y) => match self.insts[y as usize].op {
-                        Op::Cast(op2, z) => Some((op2, z)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                match op {
-                    Cast::Bitcast => {
-                        if from == ty {
-                            return Some(x);
-                        }
-                        // There and back: the bits are the same.
-                        if let Some((Cast::Bitcast, z)) = through
-                            && self.type_of(z) == ty
-                        {
-                            return Some(z);
-                        }
-                        let V::Const(c) = x else { return None };
-                        let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
-                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
-                        match self.consts[c as usize].1 {
-                            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
-                            }
-                            Const::Float(bits) if self.int_bits(ty) == Some(32) => {
-                                Some(self.int_const(ty, i64::from(bits as i32)))
-                            }
-                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
-                                Some(self.f16(bits as u16))
-                            }
-                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
-                                Some(self.int_const(ty, i64::from(bits as i16)))
-                            }
-                            _ => None,
-                        }
-                    }
-                    Cast::ZExt | Cast::SExt | Cast::Trunc => {
-                        let to = self.int_bits(ty)?;
-                        if let Some((bits, k)) = self.int_k(x) {
-                            let k = if op == Cast::SExt {
-                                signed(bits, k) as u64
-                            } else {
-                                k
-                            };
-                            return Some(self.k(ty, to, k));
-                        }
-                        // Widened and narrowed again.
-                        if op == Cast::Trunc
-                            && let Some((Cast::ZExt | Cast::SExt, z)) = through
-                            && self.type_of(z) == ty
-                        {
-                            return Some(z);
-                        }
-                        None
-                    }
-                    _ => None,
-                }
-            }
+        let id = i as usize;
+        let Inst { ty, ref op } = self.insts[id];
+        match *op {
+            Op::Bin(kind, a, b) => self.fold_binary(ty, kind, a, b),
+            Op::Cmp(code, a, b) => self.fold_compare(ty, code, a, b),
+            Op::Cast(kind, arg) => self.fold_cast(ty, kind, arg),
+            Op::Select(guard, t, f) => self.fold_select(id, guard, t, f, changed),
             Op::Call(f, ref args)
                 if self.opt_umin_bounds
                     && args.len() == 3
@@ -1033,32 +1055,35 @@ impl Module {
         }
     }
 
-    /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
-        match &self.insts[i as usize].op {
-            Op::Bin(..)
-            | Op::Cast(..)
-            | Op::Cmp(..)
-            | Op::Select(..)
-            | Op::Extract(..)
-            | Op::Gep(..) => Effect::Pure,
-            Op::Load(p) => {
-                // A constant table reads the same whatever is stored.
-                let base = match *p {
-                    V::Inst(g) => match &self.insts[g as usize].op {
-                        Op::Gep(_, base, _) => *base,
-                        _ => *p,
-                    },
-                    _ => *p,
-                };
-                match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
-                    _ => Effect::Reads,
+    /// Both liveness and value numbering use this classification.
+    fn class(&self, effects: &[Effect], id: u32) -> Effect {
+        match self.insts[id as usize].op {
+            Op::Call(callee, _) => effects[callee as usize],
+            Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Store(..) => Effect::Writes,
+            Op::Phi(_) => Effect::Lanes,
+            Op::Load(ptr) => {
+                // Look through exactly one element address. Only initialized
+                // globals are invariant, even across barriers and stores.
+                let mut base = ptr;
+                if let V::Inst(addr) = ptr
+                    && let Op::Gep(_, global, _) = self.insts[addr as usize].op
+                {
+                    base = global;
+                }
+                if let V::Global(g) = base
+                    && self.globals[g as usize].init.is_some()
+                {
+                    Effect::Pure
+                } else {
+                    Effect::Reads
                 }
             }
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
-            Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Gep(..)
+            | Op::Bin(..)
+            | Op::Cmp(..)
+            | Op::Extract(..)
+            | Op::Cast(..)
+            | Op::Select(..) => Effect::Pure,
         }
     }
 
@@ -1243,329 +1268,286 @@ impl Module {
         live
     }
 
-    /// Runs [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], and [`FIXED`] together in
-    /// one dominator-tree DFS walk. Returns whether any instruction or branch changed.
+    /// Two distinct non-self inputs prove that a phi must stay until at
+    /// least one of those inputs changes. Only phi results can change here.
+    /// Watch that pair instead of rescanning all joins after every collapse.
+    ///
+    /// A wakeup before the reader's position belongs to the current scan.
+    /// One at or after that position belongs to the next scan. Sorting these
+    /// events by (scan, RPO position) preserves the representative chosen
+    /// for mutually dependent phis. The visit count is for regression tests.
+    fn fold_phis(&self, order: &[usize], repl: &mut Replacements) -> usize {
+        let mut readers: FastMap<u32, Vec<(usize, u32)>> = FastMap::default();
+        let mut retries = std::collections::BTreeSet::new();
+        let mut initial = order
+            .iter()
+            .flat_map(|&b| self.blocks[b].phis.iter().copied())
+            .enumerate()
+            .map(|(pos, id)| (0usize, pos, id));
+        let mut visits = 0;
+        while let Some((scan, pos, id)) = initial.next().or_else(|| retries.pop_first()) {
+            if repl.links[id as usize].is_some() {
+                continue;
+            }
+            visits += 1;
+            let Op::Phi(edges) = &self.insts[id as usize].op else {
+                continue;
+            };
+            let mut values = edges
+                .iter()
+                .map(|&(value, _)| repl.resolve(value))
+                .filter(|&value| value != V::Inst(id));
+            let Some(first) = values.next() else { continue };
+            if let Some(other) = values.find(|&value| value != first) {
+                for witness in [first, other] {
+                    if let V::Inst(dep) = witness
+                        && matches!(self.insts[dep as usize].op, Op::Phi(_))
+                    {
+                        readers.entry(dep).or_default().push((pos, id));
+                    }
+                }
+                continue;
+            }
+            repl.record(id, first);
+            if let Some(waiting) = readers.remove(&id) {
+                for (reader_pos, reader) in waiting {
+                    let due = scan + usize::from(reader_pos <= pos);
+                    retries.insert((due, reader_pos, reader));
+                }
+            }
+        }
+        visits
+    }
+
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
         let tree = self.dominator_tree();
-        let ro_catalog = (passes & FIXED != 0).then(|| self.build_readonly_catalog());
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut changed = false;
-        // Joins of one value: until none is left (one gone can leave
-        // another with one value).
+        let mut repl = Replacements::new(self.insts.len());
         if passes & FOLD != 0 {
-            let mut again = true;
-            while again {
-                again = false;
-                for &b in &tree.order {
-                    for &p in &self.blocks[b].phis {
-                        if repl[p as usize].is_some() {
-                            continue;
-                        }
-                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                            continue;
-                        };
-                        let mut one = None;
-                        let mut same = true;
-                        for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
-                            if v == V::Inst(p) {
-                                continue;
-                            }
-                            match one {
-                                None => one = Some(v),
-                                Some(o) if o == v => {}
-                                Some(_) => same = false,
-                            }
-                        }
-                        if let (true, Some(v)) = (same, one) {
-                            repl[p as usize] = Some(v);
-                            again = true;
-                            changed = true;
-                        }
-                    }
-                }
-            }
+            self.fold_phis(&tree.order, &mut repl);
         }
-        // Dominator-scoped expression table and per-block load/lane table.
-        let mut dom_exprs = ExprTable::default();
-        let mut dom_trail: Vec<(u64, u32)> = Vec::new();
-        let mut block_reads = ExprTable::default();
+        let mut available = Available::new(self, passes);
         let mut facts = BranchFacts::with_inst_count(self.insts.len());
-        let mut phi_dedup: FastMap<Vec<(usize, V)>, V> = FastMap::default();
+        let mut joins = FastMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
-        enum Step {
-            Enter(usize),
-            Leave {
-                expr_mark: usize,
-                fact_mark: (usize, usize),
-            },
-        }
-        let mut steps = vec![Step::Enter(0)];
-        while let Some(step) = steps.pop() {
-            let b = match step {
-                Step::Enter(b) => b,
-                Step::Leave {
-                    expr_mark,
-                    fact_mark,
-                } => {
-                    for (sig, inst_id) in dom_trail.drain(expr_mark..) {
-                        dom_exprs.remove(sig, inst_id);
-                    }
-                    facts.rollback(fact_mark);
-                    continue;
-                }
-            };
-            let expr_mark = dom_trail.len();
-            let fact_mark = facts.checkpoint();
-            // Reached from one block alone, by one side of its branch: the
-            // condition is that side's, here and in every block below.
+        let mut siblings = Vec::new();
+        let mut b = 0;
+        loop {
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.record_branch_fact(resolve(&repl, c), b == t, &mut facts, 8);
+                self.record_branch_fact(repl.resolve(c), b == t, &mut facts, 8);
             }
-            let have_i1_facts = facts.has_i1_facts();
-            block_reads.reset();
-            // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                phi_dedup.clear();
-                for &p in &self.blocks[b].phis {
-                    if repl[p as usize].is_some() {
+                // Edge multiplicity and result type are part of phi identity.
+                joins.clear();
+                for &id in &self.blocks[b].phis {
+                    if repl.links[id as usize].is_some() {
                         continue;
                     }
-                    let ty = self.insts[p as usize].ty;
-                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                        continue;
-                    };
-                    let mut phi_sig: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
-                    for &(val, pred_blk) in incoming {
-                        phi_sig.push((pred_blk, resolve(&repl, val)));
-                    }
-                    phi_sig.sort_unstable();
-                    // Include result type so undef phis of distinct types never alias.
-                    phi_sig.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match phi_dedup.get(&phi_sig) {
-                        Some(&first) => {
-                            repl[p as usize] = Some(first);
-                            changed = true;
-                        }
-                        None => {
-                            phi_dedup.insert(phi_sig, V::Inst(p));
-                        }
+                    let inst = &self.insts[id as usize];
+                    let Op::Phi(edges) = &inst.op else { continue };
+                    let mut inputs: Vec<_> = edges
+                        .iter()
+                        .map(|&(val, from)| (from, repl.resolve(val)))
+                        .collect();
+                    inputs.sort_unstable();
+                    let value = V::Inst(id);
+                    let first = *joins.entry((inst.ty, inputs)).or_insert(value);
+                    if first != value {
+                        repl.record(id, first);
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
-                rewrite_operands(&mut self.insts[i as usize].op, |v| {
-                    let resolved = resolve(&repl, v);
-                    if !have_i1_facts {
-                        return resolved;
+
+            available.local.reset();
+            let use_facts = facts.has_i1_facts();
+            // Borrow the body independently so folding can intern constants.
+            // Retain reuses the lowering's allocation and preserves instruction order.
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&id| {
+                let op = &mut self.insts[id as usize].op;
+                rewrite_operands(op, |value| {
+                    let input = repl.resolve(value);
+                    if !use_facts {
+                        return input;
                     }
-                    let subst = facts.subst_i1(resolved, yes, no);
-                    changed |= subst != resolved;
-                    subst
+                    let known = facts.subst_i1(input, yes, no);
+                    repl.changed |= known != input;
+                    known
                 });
                 if !facts.known_cmp.is_empty()
-                    && let Op::Cmp(pred_code, lhs, rhs) = self.insts[i as usize].op
-                    && let Some(&holds) = facts.known_cmp.get(&(pred_code, lhs, rhs))
+                    && let Op::Cmp(code, lhs, rhs) = *op
+                    && let Some(&holds) = facts.known_cmp.get(&(code, lhs, rhs))
                 {
-                    repl[i as usize] = Some(if holds { yes } else { no });
-                    changed = true;
-                    continue;
+                    return !repl.record(id, if holds { yes } else { no });
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(value) = self.simplify(id, &mut repl.changed)
                 {
-                    repl[i as usize] = Some(v);
-                    changed = true;
-                    continue;
+                    return !repl.record(id, value);
                 }
-                let class = self.class(&effects, i);
-                let dom_cse_ok = match class {
-                    Effect::Pure => (passes & REUSE) != 0,
-                    Effect::Reads => ro_catalog
-                        .as_ref()
-                        .is_some_and(|cat| self.is_readonly_buf_load(i, cat)),
-                    Effect::Lanes | Effect::Writes => false,
-                };
-                if dom_cse_ok {
-                    match dom_exprs.probe_or_insert(&self.insts, &self.types, i) {
-                        ExprLookup::Matched(prev) => {
-                            repl[i as usize] = Some(prev);
-                            changed = true;
-                            continue;
-                        }
-                        ExprLookup::Stored(sig) => dom_trail.push((sig, i)),
-                        ExprLookup::Skipped => {}
-                    }
+                if let Some(prev) = available.lookup(self, id) {
+                    return !repl.record(id, prev);
                 }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
-                if passes & LOADS != 0
-                    && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let ExprLookup::Matched(prev) =
-                        block_reads.probe_or_insert(&self.insts, &self.types, i)
-                {
-                    repl[i as usize] = Some(prev);
-                    changed = true;
-                    continue;
-                }
-                if class == Effect::Writes {
-                    block_reads.reset();
-                }
-                kept.push(i);
-            }
-            self.blocks[b].body = kept;
-            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let cond = resolve(&repl, c);
-                let cond = if have_i1_facts {
-                    facts.subst_i1(cond, yes, no)
-                } else {
-                    cond
-                };
-                self.blocks[b].term = Some(Term::CondBr(cond, t, f));
-            }
-            steps.push(Step::Leave {
-                expr_mark,
-                fact_mark,
+                true
             });
-            for &c in tree.children[b].iter().rev() {
-                steps.push(Step::Enter(c));
+            self.blocks[b].body = body;
+            if let Some(Term::CondBr(cond, ..)) = &mut self.blocks[b].term {
+                *cond = repl.resolve(*cond);
+                if use_facts {
+                    *cond = facts.subst_i1(*cond, yes, no);
+                }
+            }
+
+            // The first child inherits the current state. Save the parent's
+            // trails only for siblings, in reverse so DFS still follows RPO.
+            if let Some((&first, rest)) = tree.children[b].split_first() {
+                let expr_mark = available.trail.len();
+                let fact_mark = facts.checkpoint();
+                siblings.extend(rest.iter().rev().map(|&next| (next, expr_mark, fact_mark)));
+                b = first;
+            } else if let Some((next, expr_mark, fact_mark)) = siblings.pop() {
+                available.rollback(expr_mark);
+                facts.rollback(fact_mark);
+                b = next;
+            } else {
+                break;
             }
         }
-        if !changed {
-            return false;
-        }
-        // Everything that read a replaced value reads its replacement
-        // (joins read values from blocks walked after them).
-        for blk in &mut self.blocks {
-            blk.phis.retain(|&p| repl[p as usize].is_none());
-            if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
-            }
-        }
-        let (blocks, insts) = (&self.blocks, &mut self.insts);
-        for blk in blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
-            }
-        }
-        true
+        repl.finish(self)
     }
 
-    /// [`FOLD`]: a branch on a constant goes one way. The side not taken
-    /// loses the branching block's values at its joins, and so do the joins
-    /// of blocks that nothing reaches any more. Returns whether a branch
-    /// changed.
+    /// Record at most one deleted destination per source, then filter each
+    /// phi once. Removing a specific edge matters even if both blocks remain
+    /// reachable. A branch with two edges to the same block keeps both.
     fn prune(&mut self) -> bool {
-        let mut changed = false;
-        for b in 0..self.blocks.len() {
-            let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
+        let mut removed = Vec::new();
+        for src in 0..self.blocks.len() {
+            let Some(Term::CondBr(test, yes, no)) = self.blocks[src].term else {
                 continue;
             };
-            // Both sides one block: two edges into it, left as they are.
-            if t == f {
+            if yes == no {
                 continue;
             }
-            let Some((_, k)) = self.int_k(c) else {
+            let Some((_, value)) = self.int_k(test) else {
                 continue;
             };
-            let (taken, not) = if k != 0 { (t, f) } else { (f, t) };
-            self.blocks[b].term = Some(Term::Br(taken));
-            changed = true;
-            for n in 0..self.blocks[not].phis.len() {
-                let p = self.blocks[not].phis[n];
-                if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
-                    incoming.retain(|&(_, from)| from != b);
-                }
+            if removed.is_empty() {
+                removed.resize(self.blocks.len(), usize::MAX);
             }
+            let (keep, discard) = match value {
+                0 => (no, yes),
+                _ => (yes, no),
+            };
+            self.blocks[src].term = Some(Term::Br(keep));
+            removed[src] = discard;
         }
-        if !changed {
+        if removed.is_empty() {
             return false;
         }
-        let reached = self.reached();
-        let (blocks, insts) = (&self.blocks, &mut self.insts);
-        for (_, blk) in blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
-            for &p in &blk.phis {
-                if let Op::Phi(incoming) = &mut insts[p as usize].op {
-                    incoming.retain(|&(_, from)| reached[from]);
+
+        let reachable = self.reached();
+        for (dst, block) in self.blocks.iter().enumerate() {
+            for &id in &block.phis {
+                if let Op::Phi(edges) = &mut self.insts[id as usize].op {
+                    edges.retain(|&(_, src)| {
+                        removed[src] != dst && (!reachable[dst] || reachable[src])
+                    });
                 }
             }
         }
         true
     }
 
-    /// Whether instruction `i` must stay whatever reads it.
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
-        match &self.insts[i as usize].op {
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
-            _ => false,
-        }
-    }
-
-    /// [`DEAD`]: keeps the instructions with an effect, the branch
-    /// conditions, and what they read, transitively; the rest leave their
-    /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    /// Trace only roots that can execute. A value enters the worklist once,
+    /// including when a loop carries it back through one or more phis.
+    fn required_instructions(&self, reachable: &[bool]) -> Vec<bool> {
         let effects = self.effects();
-        let reached = self.reached();
-        let mut live = vec![false; self.insts.len()];
-        let mut work: Vec<u32> = Vec::new();
-        let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
-            if let V::Inst(i) = v
-                && !live[i as usize]
+        let mut needed = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        let mut require = |v, queue: &mut Vec<u32>| {
+            if let V::Inst(id) = v
+                && !std::mem::replace(&mut needed[id as usize], true)
             {
-                live[i as usize] = true;
-                work.push(i);
+                queue.push(id);
             }
         };
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in &blk.body {
-                if self.has_effect(&effects, i) {
-                    mark(&mut live, &mut work, V::Inst(i));
+        for (block, &active) in self.blocks.iter().zip(reachable) {
+            if active {
+                for &id in &block.body {
+                    if self.class(&effects, id) == Effect::Writes {
+                        require(V::Inst(id), &mut work);
+                    }
+                }
+                if let Some(Term::CondBr(cond, ..)) = block.term {
+                    require(cond, &mut work);
                 }
             }
-            if let Some(Term::CondBr(c, ..)) = blk.term {
-                mark(&mut live, &mut work, c);
-            }
         }
-        while let Some(i) = work.pop() {
-            for_each_operand(&self.insts[i as usize].op, |v| {
-                mark(&mut live, &mut work, v)
-            });
+        while let Some(id) = work.pop() {
+            for_each_operand(&self.insts[id as usize].op, |v| require(v, &mut work));
         }
-        for (b, blk) in self.blocks.iter_mut().enumerate() {
-            if reached[b] {
-                blk.body.retain(|&i| live[i as usize]);
-                blk.phis.retain(|&i| live[i as usize]);
-            } else {
-                blk.body.clear();
-                blk.phis.clear();
-            }
-        }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
+        needed
     }
 
-    /// See [`Usage`]: over the blocks reached from the entry.
+    /// Discover callees and tables during the sweep, when we know precisely
+    /// which instructions will be emitted. Arena entries alone never pin a
+    /// declaration. Metadata, shared memory and function bodies do.
+    fn drop_dead(&mut self) {
+        let reachable = self.reached();
+        let needed = self.required_instructions(&reachable);
+        let mut functions: Vec<_> = self.funcs.iter().map(|decl| decl.body).collect();
+        let mut globals: Vec<_> = self
+            .globals
+            .iter()
+            .map(|decl| decl.init.is_none())
+            .collect();
+        let has_tables = globals.contains(&false);
+        for (block, active) in self.blocks.iter_mut().zip(reachable) {
+            if !active {
+                block.phis.clear();
+                block.body.clear();
+                continue;
+            }
+            for ids in [&mut block.phis, &mut block.body] {
+                ids.retain(|&id| {
+                    if !needed[id as usize] {
+                        return false;
+                    }
+                    let op = &self.insts[id as usize].op;
+                    if let Op::Call(fid, _) = op {
+                        functions[*fid as usize] = true;
+                    }
+                    if has_tables {
+                        for_each_operand(op, |v| {
+                            if let V::Global(gid) = v {
+                                globals[gid as usize] = true;
+                            }
+                        });
+                    }
+                    true
+                });
+            }
+        }
+        for node in &self.mds {
+            match node {
+                MdDef::Value(_, V::Func(fid)) => functions[*fid as usize] = true,
+                MdDef::Value(_, V::Global(gid)) => globals[*gid as usize] = true,
+                _ => {}
+            }
+        }
+        self.compact_declarations(&functions, &globals);
+    }
+
+    /// Shader feature flags cover operand types as well as result types.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
         let reached = self.reached();
-        let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
-        let is_16bit =
-            |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut fn_tags = Vec::with_capacity(self.funcs.len());
         let mut ann_fn_id = None;
         for (fid, decl) in self.funcs.iter().enumerate() {
@@ -1573,7 +1555,7 @@ impl Module {
             if sym == "dx.op.annotateHandle" {
                 ann_fn_id = Some(fid as u32);
             }
-            let tail = sym.strip_prefix("dx.op.").unwrap_or(sym);
+            let tail = intrinsic_name(decl);
             let tag = if tail.starts_with("wave") || tail.starts_with("quad") {
                 OpFeatureTag::WaveQuad
             } else if tail == "createHandleFromHeap" {
@@ -1587,40 +1569,37 @@ impl Module {
             };
             fn_tags.push(tag);
         }
-        // The first field of a handle's annotation: its kind, with the UAV
-        // bit; the second: the component type and count.
-        let annotation = |h: V| -> Option<(i64, i64)> {
-            let expected = ann_fn_id?;
-            let V::Inst(a) = h else { return None };
-            let Op::Call(f, args) = &self.insts[a as usize].op else {
+        let annotation = |handle: V| {
+            let V::Inst(id) = handle else { return None };
+            let Op::Call(callee, args) = &self.insts[id as usize].op else {
                 return None;
             };
-            if *f != expected {
+            if Some(*callee) != ann_fn_id {
                 return None;
             }
-            let V::Const(props) = *args.get(2)? else {
+            let V::Const(props) = args.get(2)? else {
                 return None;
             };
-            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            let Const::Aggregate(fields) = &self.consts[*props as usize].1 else {
                 return None;
             };
-            match (
-                &self.consts[fields[0] as usize].1,
-                &self.consts[fields[1] as usize].1,
-            ) {
-                (Const::Int(kind), Const::Int(components)) => Some((*kind, *components)),
-                _ => None,
-            }
+            let &[kind, components, ..] = fields.as_slice() else {
+                return None;
+            };
+            Some((
+                self.int_value(V::Const(kind))?,
+                self.int_value(V::Const(components))?,
+            ))
         };
-        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+        for (blk, active) in self.blocks.iter().zip(reached) {
+            if !active {
+                continue;
+            }
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
-                u.int64 |= wide(inst.ty);
-                u.native_16bit |= is_16bit(inst.ty);
+                u.include_type(&self.types[inst.ty.0 as usize]);
                 for_each_operand(&inst.op, |v| {
-                    let t = self.type_of(v);
-                    u.int64 |= wide(t);
-                    u.native_16bit |= is_16bit(t);
+                    u.include_type(&self.types[self.type_of(v).0 as usize]);
                 });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
@@ -1660,104 +1639,77 @@ impl Module {
         u
     }
 
-    /// A constant table no remaining load reads leaves the module (the
-    /// validator refuses an internal declaration nothing uses). Shared
-    /// memory stays declared whether it is read or not.
-    fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
-        if used.iter().all(|&u| u) {
+    /// Compact both namespaces in declaration order. Slot zero continues
+    /// to name main. Rewrite instruction and metadata references together.
+    fn compact_declarations(&mut self, functions: &[bool], globals: &[bool]) {
+        let calls = compact(&mut self.funcs, functions);
+        let tables = compact(&mut self.globals, globals);
+        if calls.is_none() && tables.is_none() {
             return;
         }
-        for blk in &self.blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Global(g) = v {
-                        used[g as usize] = true;
-                    }
+        if calls.is_some() {
+            self.func_ids.clear();
+            for (new_id, declaration) in self.funcs.iter().enumerate() {
+                self.func_ids
+                    .insert(declaration.name.clone(), new_id as u32);
+            }
+        }
+
+        // Eliminated instructions remain in the arena. A second sweep may
+        // encounter a stale index outside the already compacted namespace.
+        let relocate = |map: &[u32], id: u32| match map.get(id as usize) {
+            Some(&new_id) if new_id != u32::MAX => new_id,
+            _ => id,
+        };
+        for inst in &mut self.insts {
+            if let (Some(map), Op::Call(fid, _)) = (&calls, &mut inst.op) {
+                *fid = relocate(map, *fid);
+            }
+            if let Some(map) = &tables {
+                rewrite_operands(&mut inst.op, |v| match v {
+                    V::Global(id) => V::Global(relocate(map, id)),
+                    _ => v,
                 });
             }
         }
-        for md in &self.mds {
-            if let MdDef::Value(_, V::Global(g)) = md {
-                used[*g as usize] = true;
-            }
-        }
-        if used.iter().all(|&u| u) {
-            return;
-        }
-        let mut new = vec![u32::MAX; used.len()];
-        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
-            new[old] = next as u32;
-        }
-        let mut old = 0;
-        self.globals.retain(|_| {
-            old += 1;
-            used[old - 1]
-        });
-        let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
-            v => v,
-        };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
-        }
-        for md in &mut self.mds {
-            if let MdDef::Value(_, v) = md {
-                *v = renumber(*v);
-            }
-        }
-    }
-
-    /// Declarations no remaining call names leave the module (the validator
-    /// refuses an external function nothing uses); the others keep their
-    /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
-        let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
-        for blk in &self.blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                if let Op::Call(f, _) = self.insts[i as usize].op {
-                    used[f as usize] = true;
+        for node in &mut self.mds {
+            match node {
+                MdDef::Value(_, V::Func(id)) => {
+                    if let Some(map) = &calls {
+                        *id = map[*id as usize];
+                    }
                 }
-            }
-        }
-        for md in &self.mds {
-            if let MdDef::Value(_, V::Func(f)) = md {
-                used[*f as usize] = true;
-            }
-        }
-        if used.iter().all(|&u| u) {
-            return;
-        }
-        let mut new = vec![u32::MAX; used.len()];
-        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
-            new[old] = next as u32;
-        }
-        let mut old = 0;
-        self.funcs.retain(|_| {
-            old += 1;
-            used[old - 1]
-        });
-        self.func_ids = self
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name.clone(), i as u32))
-            .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
-            }
-        }
-        for md in &mut self.mds {
-            if let MdDef::Value(_, V::Func(f)) = md {
-                *f = new[*f as usize];
+                MdDef::Value(_, V::Global(id)) => {
+                    if let Some(map) = &tables {
+                        *id = map[*id as usize];
+                    }
+                }
+                _ => {}
             }
         }
     }
+}
+
+/// Assign a dense ID at the point a declaration survives stable compaction.
+/// The common no-removal case needs no relocation table or rewriting.
+fn compact<T>(decls: &mut Vec<T>, keep: &[bool]) -> Option<Vec<u32>> {
+    debug_assert_eq!(keep.len(), decls.len());
+    if !keep.contains(&false) {
+        return None;
+    }
+    let mut next = 0;
+    let mut ids = Vec::with_capacity(decls.len());
+    decls.retain(|_| {
+        let survives = keep[ids.len()];
+        if survives {
+            ids.push(next);
+            next += 1;
+        } else {
+            ids.push(u32::MAX);
+        }
+        survives
+    });
+    Some(ids)
 }
 
 #[cfg(test)]
@@ -2181,6 +2133,377 @@ mod tests {
         );
         module.terminate(blk_exit, Term::Ret);
         module
+    }
+
+    #[test]
+    fn integer_folds_respect_width_signedness_and_undefined_operations() {
+        let mut m = Module::default();
+        let flag = m.int(1);
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        for bits in [1, 8, 16, 32, 64] {
+            let ty = m.int(bits);
+            let all = m.int_const(ty, -1);
+            let zero = m.int_const(ty, 0);
+            let one = if bits == 1 { yes } else { m.int_const(ty, 1) };
+            let high = m.int_const(ty, -1i64 << (bits - 1));
+            assert_eq!(m.fold_binary(ty, Bin::Add, all, one), Some(zero));
+            assert_eq!(m.fold_binary(ty, Bin::Sub, zero, one), Some(all));
+            assert_eq!(m.fold_compare(flag, pred::SLT, high, zero), Some(yes));
+            assert_eq!(m.fold_compare(flag, pred::IULT, high, zero), Some(no));
+            assert_eq!(m.fold_binary(ty, Bin::UDiv, all, zero), None);
+            assert_eq!(m.fold_binary(ty, Bin::URem, all, zero), None);
+            assert_eq!(m.fold_binary(ty, Bin::SDiv, all, one), None);
+            let width = if bits == 1 {
+                yes
+            } else {
+                m.int_const(ty, i64::from(bits))
+            };
+            for op in [Bin::Shl, Bin::LShr, Bin::AShr] {
+                assert_eq!(m.fold_binary(ty, op, high, width), None);
+            }
+            if bits > 1 {
+                let last = m.int_const(ty, i64::from(bits - 1));
+                assert_eq!(m.fold_binary(ty, Bin::AShr, high, last), Some(all));
+                assert_eq!(m.fold_binary(ty, Bin::LShr, high, last), Some(one));
+            }
+        }
+    }
+
+    #[test]
+    fn fcmp_includes_unordered_and_bitcasts_preserve_payloads() {
+        let mut m = Module::default();
+        let flag = m.int(1);
+        let f = m.float();
+        let pos = m.f32(0);
+        let neg = m.f32(0x8000_0000);
+        let one = m.f32(1f32.to_bits());
+        let nan = m.f32(0x7f80_0123);
+        let x = m.undef(f);
+        assert_eq!(m.fold_binary(f, Bin::Add, neg, pos), None);
+        assert_eq!(m.fold_binary(f, Bin::Mul, nan, one), None);
+        assert_eq!(m.fold_compare(flag, pred::OEQ, x, x), None);
+        for code in 0..=15 {
+            for (a, b, relation) in [(neg, pos, 1), (one, neg, 2), (pos, one, 4), (nan, nan, 8)] {
+                let expect = m.bool(code & relation != 0);
+                assert_eq!(m.fold_compare(flag, code, a, b), Some(expect));
+                let inverse = m.fold_compare(flag, opposite(code), a, b);
+                assert_ne!(inverse, Some(expect));
+            }
+        }
+        let half_nan = m.f16(0xfc01);
+        for (bits, val) in [(32, neg), (32, nan), (16, half_nan)] {
+            let int = m.int(bits);
+            let raw = m.fold_cast(int, Cast::Bitcast, val).unwrap();
+            assert_eq!(m.fold_cast(m.type_of(val), Cast::Bitcast, raw), Some(val));
+        }
+    }
+
+    #[test]
+    fn pruning_distinguishes_parallel_deleted_and_unreachable_edges() {
+        let mut m = Module::default();
+        let [entry, split, dead, join, exit] = std::array::from_fn(|_| m.new_block());
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let test = m.bool(true);
+        m.terminate(entry, Term::CondBr(test, split, join));
+        m.terminate(split, Term::CondBr(test, join, dead));
+        m.terminate(dead, Term::Br(join));
+        m.terminate(join, Term::CondBr(test, exit, exit));
+        m.terminate(exit, Term::Ret);
+        let phi = m.phi(join, ty);
+        m.set_phi(phi, vec![(one, entry), (two, split), (one, dead)]);
+        let end = m.phi(exit, ty);
+        m.set_phi(end, vec![(phi, join), (phi, join)]);
+
+        assert!(m.prune());
+        assert!(!m.prune());
+        let tree = m.dominator_tree();
+        assert_eq!(tree.order, [entry, split, join, exit]);
+        assert_eq!(tree.idom, [entry, entry, usize::MAX, split, join]);
+        assert_eq!(tree.preds[exit], [join, join]);
+        let V::Inst(id) = phi else { unreachable!() };
+        assert!(matches!(&m.insts[id as usize].op, Op::Phi(v) if v == &[(two, split)]));
+        assert!(m.merge(FOLD));
+        assert!(m.blocks[join].phis.is_empty() && m.blocks[exit].phis.is_empty());
+    }
+
+    #[test]
+    fn phi_retries_follow_loop_aliases_but_keep_a_self_only_join() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let header = m.new_block();
+        let ty = m.int(32);
+        let seed = m.i32(19);
+        let [a, b, c, cycle] = std::array::from_fn(|_| m.phi(header, ty));
+        m.set_phi(a, vec![(seed, entry), (b, header)]);
+        m.set_phi(b, vec![(seed, entry), (c, header)]);
+        m.set_phi(c, vec![(seed, entry), (c, header)]);
+        m.set_phi(cycle, vec![(cycle, header)]);
+        let mut repl = Replacements::new(m.insts.len());
+        m.fold_phis(&[entry, header], &mut repl);
+        assert_eq!(repl.resolve(a), seed);
+        assert_eq!(repl.resolve(cycle), cycle);
+    }
+
+    #[test]
+    fn malformed_phi_backedge_cannot_make_a_select_loop_forever() {
+        for constant_guard in [false, true] {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let ty = m.int(32);
+            let bit = m.int(1);
+            let guard = if constant_guard {
+                m.bool(true)
+            } else {
+                m.undef(bit)
+            };
+            let phi = m.phi(b, ty);
+            let zero = m.i32(0);
+            let select = m.select(b, guard, phi, zero);
+            m.set_phi(phi, vec![(select, b)]);
+            m.terminate(b, Term::Br(b));
+
+            // With an unknown guard the true arm points back to this select.
+            // With a constant guard the attempted replacement is the select itself.
+            assert!(m.merge(FOLD));
+            assert!(!m.merge(FOLD));
+            assert_eq!(m.blocks[b].body.len(), 1);
+            assert_eq!(V::Inst(m.blocks[b].body[0]), select);
+        }
+
+        let mut repl = Replacements::new(3);
+        assert!(repl.record(0, V::Inst(1)));
+        assert!(repl.record(1, V::Inst(2)));
+        assert!(!repl.record(2, V::Inst(0)));
+        assert_eq!(repl.resolve(V::Inst(0)), V::Inst(2));
+    }
+
+    #[test]
+    fn phi_retry_order_follows_block_order_even_when_woken_in_reverse() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let [a, second, c, d] = std::array::from_fn(|_| m.phi(b, ty));
+        m.set_phi(a, vec![(second, b), (d, b)]);
+        m.set_phi(second, vec![(a, b), (c, b)]);
+        // Resolving c wakes the second phi first, but a must get the
+        // first opportunity to collapse into its peer on the next scan.
+        m.set_phi(c, vec![(a, b)]);
+        m.set_phi(d, vec![(second, b)]);
+        let mut repl = Replacements::new(m.insts.len());
+        m.fold_phis(&[b], &mut repl);
+        for id in [a, second, c, d] {
+            assert_eq!(repl.resolve(id), second);
+        }
+    }
+
+    #[test]
+    fn reverse_phi_chain_needs_only_one_retry_per_dependent_join() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let header = m.new_block();
+        let ty = m.int(32);
+        let seed = m.i32(7);
+        let phis: Vec<_> = (0..4096).map(|_| m.phi(header, ty)).collect();
+        for (pos, &id) in phis.iter().enumerate() {
+            let next = phis.get(pos + 1).copied().unwrap_or(id);
+            m.set_phi(id, vec![(seed, entry), (next, header)]);
+        }
+        let mut repl = Replacements::new(m.insts.len());
+        let visits = m.fold_phis(&[entry, header], &mut repl);
+        assert_eq!(visits, phis.len() * 2 - 1);
+        assert!(phis.iter().all(|&id| repl.resolve(id) == seed));
+    }
+
+    #[test]
+    fn merge_restores_the_parent_scope_before_each_sibling() {
+        let mut m = Module::default();
+        let [entry, left, child, right, join] = std::array::from_fn(|_| m.new_block());
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let cond = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(cond, left, right));
+        m.terminate(left, Term::Br(child));
+        m.terminate(child, Term::Br(join));
+        m.terminate(right, Term::Br(join));
+        m.terminate(join, Term::Ret);
+        for b in [left, child, right, join] {
+            m.bin(b, Bin::Add, one, two);
+            m.select(b, cond, one, two);
+        }
+        assert!(m.merge(REUSE | FACTS));
+        assert!(m.blocks[child].body.is_empty());
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        for (b, expected) in [(left, yes), (right, no), (join, cond)] {
+            let body = &m.blocks[b].body;
+            assert_eq!(body.len(), 2);
+            assert!(matches!(m.insts[body[1] as usize].op, Op::Select(c, ..) if c == expected));
+        }
+    }
+
+    #[test]
+    fn immutable_reads_dominate_while_lane_and_memory_values_expire() {
+        // Model a buffer read before and after a barrier and in a dominated
+        // block. A buffer store anywhere disqualifies this unannotated read.
+        for writes in [false, true] {
+            let mut m = Module::default();
+            let entry = m.new_block();
+            let next = m.new_block();
+            let int = m.int(32);
+            let void = m.void();
+            let query = m.func_ty(int, vec![]);
+            let action = m.func_ty(void, vec![]);
+            let load = m.function(
+                "dx.op.rawBufferLoad.i32",
+                query,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let lane = m.function(
+                "dx.op.waveReadLaneFirst.i32",
+                query,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let barrier = m.function("dx.op.barrier", action, Some(Attr::NoDuplicate), false);
+            let store = m.function("dx.op.bufferStore.i32", action, Some(Attr::NoUnwind), false);
+            for block in [entry, entry, next] {
+                if block == entry && !m.blocks[block].body.is_empty() {
+                    m.call(block, barrier, vec![]);
+                }
+                for _ in 0..2 {
+                    m.call(block, load, vec![]);
+                    m.call(block, lane, vec![]);
+                }
+            }
+            if writes {
+                m.call(next, store, vec![]);
+            }
+            m.terminate(entry, Term::Br(next));
+            m.terminate(next, Term::Ret);
+            assert!(m.merge(FIXED | LOADS | REUSE));
+            let calls = |callee| {
+                m.blocks.iter().flat_map(|b| &b.body)
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if V::Func(f) == callee))
+                .count()
+            };
+            assert_eq!(calls(load), if writes { 3 } else { 1 });
+            assert_eq!(calls(lane), 3);
+            assert_eq!(calls(barrier), 1);
+            m.drop_dead();
+            assert_eq!(m.blocks[entry].body.len(), 1);
+            assert_eq!(m.blocks[next].body.len(), usize::from(writes));
+        }
+    }
+
+    #[test]
+    fn declaration_sweep_remaps_uses_and_metadata_across_two_compactions() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let sig = m.func_ty(ty, vec![]);
+        m.ptr(sig);
+        m.function("main", sig, None, true);
+        m.function("unused", sig, None, false);
+        let live = m.function("effect", sig, None, false);
+        let pinned = m.function("decl", sig, None, false);
+        let stale = m.function("pure", sig, Some(Attr::ReadNone), false);
+        m.md_value(pinned);
+        let zero = m.i32(0);
+        m.constant_global("unused", zero);
+        let table = m.constant_global("lookup", zero);
+        let shared = m.global("shared", ty, 3);
+        let meta = m.constant_global("meta", zero);
+        let dead = m.constant_global("unused2", zero);
+        m.md_value(meta);
+        m.call(b, stale, vec![]);
+        m.load(b, dead);
+        let read = m.load(b, table);
+        m.store(b, shared, read);
+        m.call(b, live, vec![]);
+        m.terminate(b, Term::Ret);
+
+        m.drop_dead();
+        assert_eq!(m.func_ids["effect"], 1);
+        assert_eq!(m.func_ids["decl"], 2);
+        assert!(matches!(m.mds[0], MdDef::Value(_, V::Func(2))));
+        assert!(matches!(m.mds[1], MdDef::Value(_, V::Global(2))));
+        let retained = &m.blocks[b].body;
+        assert_eq!(retained.len(), 3);
+        assert!(matches!(
+            m.insts[retained[0] as usize].op,
+            Op::Load(V::Global(0))
+        ));
+        assert!(matches!(
+            m.insts[retained[1] as usize].op,
+            Op::Store(V::Global(1), _)
+        ));
+        assert!(matches!(m.insts[retained[2] as usize].op, Op::Call(1, _)));
+
+        // Simulate a post-DCE transform removing both remaining effects.
+        m.blocks[b].body.clear();
+        m.drop_dead();
+        assert_eq!(m.funcs.len(), 2);
+        assert_eq!(m.func_ids["decl"], 1);
+        assert_eq!(m.globals.len(), 2);
+        assert_eq!(m.globals[0].name, "shared");
+        assert!(matches!(m.mds[0], MdDef::Value(_, V::Func(1))));
+        assert!(matches!(m.mds[1], MdDef::Value(_, V::Global(1))));
+    }
+
+    // The fixture uses usize when sampling operands. These 64-bit goldens
+    // cover every module mask, in groups of eight, with 32 seeds per mask.
+    // The usage flags and emitted bytes were checked against each mask's
+    // pre-rewrite digest before grouping. Avoid hashing Debug formatting.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn check_pass_combinations() {
+        let expected = [
+            "76c40e9f623ddb15338e712133b6fb5fea1fe28a1943822a4eb120c4ee4e7b2b",
+            "5cf48ed71048d6798a4ba9440d4e0828e477e56fb4e8ca336a3ca9451c202030",
+            "f1796be20b7ae065aa25ecfbb7dab29fa72e3f640a7bd2abd3dbf56c681daf0a",
+            "c22ee1b277b225d67c1d973583d161653f094b62a8d4aad58a6ff79f50af398d",
+            "92b4ad483c5ef2a8859293ef7d82838b3c011a3b4f6d9dec79f153c7728c15fc",
+            "7126e5052abbb7250f3c94bf12c5c3d98d4f0069283686670aa0290f402c14ac",
+            "7ca62b20560b0885e4ff9d0ba692b84da866fcc6c7591715cafa1f8181b7d3be",
+            "307ecb8f9e1dd94c8281a4f491ba707e13effa0df0bc4053a15a03cf364097c0",
+        ];
+        let masks: Vec<_> = (0..=ALL).filter(|m| m & FIRST == 0).collect();
+        assert_eq!(masks.len(), expected.len() * 8);
+        for (group, golden) in masks.chunks_exact(8).zip(expected) {
+            let mut output = blake3::Hasher::new();
+            for &flags in group {
+                for seed in 0..32 {
+                    let mut m = synthesize_test_module(seed);
+                    m.opt_umin_bounds = seed % 2 == 0;
+                    m.optimise(flags);
+                    let usage = m.usage();
+                    output.update(
+                        &[
+                            usage.wave_ops,
+                            usage.int64,
+                            usage.native_16bit,
+                            usage.typed_uav_loads,
+                            usage.heap_views,
+                            usage.heap_samplers,
+                            usage.atomic64,
+                            usage.raw_buffers,
+                        ]
+                        .map(u8::from),
+                    );
+                    m.single_latches();
+                    output.update(&m.write());
+                }
+            }
+            assert_eq!(
+                output.finalize().to_hex().as_str(),
+                golden,
+                "masks {group:?}"
+            );
+        }
     }
 
     #[test]

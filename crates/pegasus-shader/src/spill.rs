@@ -16,6 +16,8 @@
 //! spilled parameter like any other (the host binds user data by root slot
 //! and dword, not by register).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{self, Program, Reg, Value};
@@ -33,26 +35,22 @@ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     Ok(p)
 }
 
-/// Whether `native` is a compute program that keeps its root parameters in
-/// a spilled user-data table (see the module): the entries no register
-/// holds, as (first user-data index, dwords), if the table starts at index
-/// 16 and the program has the two registers of its address.
-fn spilled(native: &NativeProgram) -> Option<Vec<(u32, u32)>> {
-    let StageIo::Cs(cs) = &native.io else {
+// Retain the actual dword ranges, including holes and overlapping entries.
+// Testing for a spill in the lowering hot path needs no allocation.
+fn spilled(native: &NativeProgram) -> Option<impl Clone + Iterator<Item = (u32, u32)> + '_> {
+    let (HwStage::Cs, StageIo::Cs(cs)) = (native.stage, &native.io) else {
         return None;
     };
-    if native.stage != HwStage::Cs {
+    let registers = cs.user_sgprs();
+    if registers < 2 || u32::from(registers) > FIRST {
         return None;
     }
-    let registers = u32::from(cs.user_sgprs());
-    let spilled: Vec<(u32, u32)> = native
+    let ranges = native
         .layout
         .iter()
-        .filter(|e| e.sgprs > 0 && u32::from(e.user_data) >= registers)
-        .map(|e| (u32::from(e.user_data), e.sgprs))
-        .collect();
-    // Only the one arrangement seen: the table starts at index 16.
-    (spilled.iter().map(|e| e.0).min() == Some(FIRST) && registers >= 2).then_some(spilled)
+        .filter(move |e| e.sgprs != 0 && e.user_data >= registers)
+        .map(|e| (u32::from(e.user_data), e.sgprs));
+    (ranges.clone().map(|(base, _)| base).min() == Some(FIRST)).then_some(ranges)
 }
 
 /// Whether `native` reads its root parameters from a spilled user-data
@@ -60,6 +58,31 @@ fn spilled(native: &NativeProgram) -> Option<Vec<(u32, u32)>> {
 /// console's ray-tracing structure builder do.)
 pub fn is_spilled(native: &NativeProgram) -> bool {
     spilled(native).is_some()
+}
+
+// A scalar copy preserves either half. Only the first mask of the raw
+// upper dword produces the high half of the 40-bit pointer.
+fn pointer_step(inst: &ir::Inst) -> Option<(Value, Value, bool)> {
+    let Fields::Sop {
+        dst: Some(Operand::Scalar { code: dst, .. }),
+        src,
+        ..
+    } = &inst.fields
+    else {
+        return None;
+    };
+    let (source, mask) = match (inst.name(), &src[..]) {
+        ("s_mov_b32", [s]) => (s, false),
+        ("s_and_b32", [s, Operand::Literal(255)] | [Operand::Literal(255), s]) => (s, true),
+        _ => return None,
+    };
+    let Operand::Scalar { code, .. } = *source else {
+        return None;
+    };
+    if code == NULL {
+        return None;
+    }
+    Some((inst.read(Reg::S(code))?, inst.write(Reg::S(*dst))?, mask))
 }
 
 /// Rewrites the loads of `native`'s spilled user-data table in `p`; returns
@@ -72,61 +95,60 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     let Some(spilled) = spilled(native) else {
         return 0;
     };
-    let entry = |reg: Reg, p: &Program| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
-    let (Some(low), Some(high)) = (entry(Reg::S(0), p), entry(Reg::S(1), p)) else {
+    let entry = |reg| p.inputs.iter().find(|i| i.0 == Reg::S(reg)).map(|i| i.1);
+    let (Some(low), Some(high)) = (entry(0), entry(1)) else {
         return 0;
     };
 
-    // The pointer's halves: `s0` and its copies, `s1 & 0xff` and its copies.
-    let mut lows = vec![low];
-    let mut highs: Vec<Value> = Vec::new();
-    let mut raw_highs = vec![high];
-    // Instructions that only form the pointer: dropped when nothing reads
-    // them any more.
-    let mut forming: Vec<(usize, usize)> = Vec::new();
-    loop {
-        let mut changed = false;
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, inst) in block.insts.iter().enumerate() {
-                let Fields::Sop { dst, src, .. } = &inst.fields else {
-                    continue;
-                };
-                let Some(Operand::Scalar { code: d, .. }) = *dst else {
-                    continue;
-                };
-                let Some(out) = inst.write(Reg::S(d)) else {
-                    continue;
-                };
-                let read = |op: &Operand| match *op {
-                    Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
-                    _ => None,
-                };
-                let found = match (inst.name(), &src[..]) {
-                    ("s_mov_b32", [s]) => match read(s) {
-                        Some(v) if lows.contains(&v) => Some(&mut lows),
-                        Some(v) if highs.contains(&v) => Some(&mut highs),
-                        Some(v) if raw_highs.contains(&v) => Some(&mut raw_highs),
-                        _ => None,
-                    },
-                    ("s_and_b32", [x, y]) => {
-                        let masked = |a: &Operand, m: &Operand| {
-                            matches!(*m, Operand::Literal(0xff))
-                                && read(a).is_some_and(|v| raw_highs.contains(&v))
-                        };
-                        (masked(x, y) || masked(y, x)).then_some(&mut highs)
-                    }
-                    _ => None,
-                };
-                if let Some(set) = found
-                    && !set.contains(&out)
-                {
-                    set.push(out);
-                    forming.push((b, i));
-                    changed = true;
-                }
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    let mut last = p.inputs.iter().map(|i| i.1).max().unwrap_or(Value(0));
+    let mut steps = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            last = last.max(phi.value);
+            for &arg in &phi.args {
+                *uses.entry(arg).or_default() += 1;
             }
         }
-        if !changed {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, value) in &inst.reads {
+                *uses.entry(value).or_default() += 1;
+            }
+            for &(_, value) in &inst.writes {
+                last = last.max(value);
+            }
+            if let Some(step) = pointer_step(inst) {
+                steps.push(((b, i), step));
+            }
+        }
+    }
+
+    // Block order need not be definition order. Keep unresolved edges
+    // for another pass without rescanning the rest of the shader.
+    let mut lows = HashSet::from([low]);
+    let mut raw = HashSet::from([high]);
+    let mut highs = HashSet::new();
+    let mut forming = Vec::new();
+    loop {
+        let before = steps.len();
+        steps.retain(|&(site, (src, dst, mask))| {
+            if raw.contains(&src) {
+                if mask {
+                    highs.insert(dst);
+                } else {
+                    raw.insert(dst);
+                }
+            } else if !mask && lows.contains(&src) {
+                lows.insert(dst);
+            } else if !mask && highs.contains(&src) {
+                highs.insert(dst);
+            } else {
+                return true;
+            }
+            forming.push(site);
+            false
+        });
+        if steps.len() == before || steps.is_empty() {
             break;
         }
     }
@@ -134,30 +156,10 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
         return 0;
     }
 
-    // Values some instruction or phi reads.
-    let mut read_somewhere = std::collections::HashSet::new();
-    for block in &p.blocks {
-        read_somewhere.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
-        read_somewhere.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
-    }
-    let mut next = p
-        .inputs
-        .iter()
-        .map(|i| i.1)
-        .chain(p.blocks.iter().flat_map(|b| {
-            b.phis
-                .iter()
-                .map(|phi| phi.value)
-                .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)))
-        }))
-        .map(|v| v.0 + 1)
-        .max()
-        .unwrap_or(0);
-
-    // Each load through the pointer: its dwords become entry values.
-    let mut replaced: std::collections::HashMap<Value, Value> = Default::default();
-    let mut gone: Vec<(usize, usize)> = Vec::new();
+    let mut replaced = HashMap::new();
+    let mut gone = HashSet::new();
     let mut inputs = p.inputs.clone();
+    let mut dwords = Vec::new();
     for (b, block) in p.blocks.iter().enumerate() {
         'insts: for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Smem {
@@ -170,7 +172,8 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
             else {
                 continue;
             };
-            if !inst.name().starts_with("s_load_dword")
+            if base == u8::MAX
+                || !inst.name().starts_with("s_load_dword")
                 || !matches!(
                     soffset,
                     Operand::Scalar { code: NULL, .. } | Operand::Const(128)
@@ -184,104 +187,146 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
             {
                 continue;
             }
-            let mut dwords = Vec::new();
-            for &(reg, v) in &inst.writes {
-                let Reg::S(code) = reg else {
+            // Validate the whole load before allocating any entry values.
+            // An unused lane may be padding, even beyond the last SGPR.
+            dwords.clear();
+            let start = FIRST + offset as u32 / 4;
+            for &(reg, value) in &inst.writes {
+                let Reg::S(code) = reg else { continue 'insts };
+                let Some(lane) = code.checked_sub(first) else {
                     continue 'insts;
                 };
-                let Some(k) = code.checked_sub(first) else {
-                    continue 'insts;
-                };
-                let index = FIRST + offset as u32 / 4 + u32::from(k);
-                let declared = spilled.iter().any(|&(at, n)| index >= at && index < at + n);
-                if !declared {
-                    if read_somewhere.contains(&v) {
+                let index = start + u32::from(lane);
+                let declared = spilled.clone().any(|(at, n)| index >= at && index - at < n);
+                if declared {
+                    if index > 105 {
                         continue 'insts;
                     }
-                    continue;
-                }
-                // SGPR codes end at 105; no root signature reaches there.
-                let Ok(code) = u8::try_from(index) else {
-                    continue 'insts;
-                };
-                if code > 105 {
+                    dwords.push((Reg::S(index as u8), value));
+                } else if uses.contains_key(&value) {
                     continue 'insts;
                 }
-                dwords.push((Reg::S(code), v));
             }
-            for (reg, v) in dwords {
-                let value = match inputs.iter().find(|e| e.0 == reg) {
-                    Some(e) => e.1,
+            for &(reg, value) in &dwords {
+                let input = match inputs.iter().find(|e| e.0 == reg) {
+                    Some(&(_, id)) => id,
                     None => {
-                        let value = Value(next);
-                        next += 1;
-                        inputs.push((reg, value));
-                        value
+                        let Some(next) = last.0.checked_add(1) else {
+                            return 0;
+                        };
+                        last = Value(next);
+                        inputs.push((reg, last));
+                        last
                     }
                 };
-                replaced.insert(v, value);
+                replaced.insert(value, input);
             }
-            gone.push((b, i));
+            gone.insert((b, i));
         }
     }
-    if gone.is_empty() {
+    let loads = gone.len();
+    if loads == 0 {
         return 0;
     }
-    p.inputs = inputs;
-    let renamed = |v: &mut Value| {
-        if let Some(&to) = replaced.get(v) {
-            *v = to;
-        }
-    };
-    for block in &mut p.blocks {
-        for phi in &mut block.phis {
-            phi.args.iter_mut().for_each(renamed);
-        }
-        for inst in &mut block.insts {
-            inst.reads.iter_mut().for_each(|r| renamed(&mut r.1));
-        }
-    }
-    // The loads go, then what only formed the pointer (last first, so a
-    // copy goes before what it copied).
-    let mut drop = gone.clone();
-    loop {
-        let read_somewhere = {
-            let mut used = std::collections::HashSet::new();
-            for (b, block) in p.blocks.iter().enumerate() {
-                used.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
-                for (i, inst) in block.insts.iter().enumerate() {
-                    if !drop.contains(&(b, i)) {
-                        used.extend(inst.reads.iter().map(|r| r.1));
-                    }
+
+    // Replacement values are never pointer halves. Subtract the removed
+    // reads in reverse dependency order. Keep a mask if its SCC is live.
+    let discard = |(b, i): (usize, usize), uses: &mut HashMap<Value, usize>| {
+        for &(_, read) in &p.blocks[b].insts[i].reads {
+            if let Some(n) = uses.get_mut(&read) {
+                *n -= 1;
+                if *n == 0 {
+                    uses.remove(&read);
                 }
             }
-            used
-        };
-        let before = drop.len();
-        for &site in &forming {
-            let inst = &p.blocks[site.0].insts[site.1];
-            if !drop.contains(&site) && inst.writes.iter().all(|w| !read_somewhere.contains(&w.1)) {
-                drop.push(site);
-            }
         }
-        if drop.len() == before {
-            break;
+    };
+    for &site in &gone {
+        discard(site, &mut uses);
+    }
+    for (b, i) in forming.into_iter().rev() {
+        if p.blocks[b].insts[i]
+            .writes
+            .iter()
+            .all(|w| !uses.contains_key(&w.1))
+        {
+            gone.insert((b, i));
+            discard((b, i), &mut uses);
         }
     }
+
+    inputs.retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || uses.contains_key(&v));
+    p.inputs = inputs;
+    let rename = |v: &mut Value| {
+        if let Some(&new) = replaced.get(v) {
+            *v = new;
+        }
+    };
     for (b, block) in p.blocks.iter_mut().enumerate() {
-        let mut i = 0;
-        block.insts.retain(|_| {
-            i += 1;
-            !drop.contains(&(b, i - 1))
+        for phi in &mut block.phis {
+            phi.args.iter_mut().for_each(rename);
+        }
+        let mut index = 0;
+        block.insts.retain_mut(|inst| {
+            let site = (b, index);
+            index += 1;
+            if gone.contains(&site) {
+                return false;
+            }
+            for (_, v) in &mut inst.reads {
+                rename(v);
+            }
+            true
         });
     }
-    // The pointer's registers are no inputs once nothing reads them.
-    let mut read = std::collections::HashSet::new();
-    for block in &p.blocks {
-        read.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
-        read.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
-    }
-    p.inputs
-        .retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || read.contains(&v));
-    gone.len()
+    loads
+}
+
+#[test]
+fn partial_spill_load_is_atomic() {
+    use crate::native::{ComputeIo, RootParam, RootType};
+    // Copy the low half, mask the high half, load s[4:5], consume s5.
+    let code = [
+        0xbe82_0300u32,
+        0x8703_ff01,
+        255,
+        0xf404_0101,
+        0xfa00_0000,
+        0xbe86_0305,
+        0xbf81_0000,
+    ];
+    let mut native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 16,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 4,
+            threads: [1; 3],
+        }),
+        code: code.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let mut p = ir::build(&native.code, false, 8).unwrap();
+    let original = p.clone();
+    assert_eq!(user_data(&mut p, &native), 0);
+    assert_eq!(p, original);
+    native.layout[0].sgprs = 2;
+    assert_eq!(user_data(&mut p, &native), 1);
+    let value = p.inputs.iter().find(|i| i.0 == Reg::S(17)).unwrap().1;
+    assert_eq!(p.blocks[0].insts[0].read(Reg::S(5)), Some(value));
+    assert!(!p.inputs.iter().any(|i| matches!(i.0, Reg::S(0 | 1))));
+
+    // The range end need not be representable in a u32.
+    native.layout[0].sgprs = u32::MAX;
+    let mut wide = original;
+    assert_eq!(user_data(&mut wide, &native), 1);
+    assert_eq!(wide, p);
 }

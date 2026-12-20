@@ -1,45 +1,17 @@
-//! `d3d12_xs.dll` HLE bridge: virtual memory configuration, Xbox D3D12 device
-//! creation, and root-signature serialization backed by `pegasus-gpu`.
+//! `d3d12_xs.dll` HLE export surface backed by `pegasus-gpu`.
+//!
+//! Exposes Xbox Series D3D12 device initialization, virtual memory configuration,
+//! root-signature serialization/deserialization, and the `IID_ID3D12Device` data symbol.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 
-use pegasus_gpu::device;
+use pegasus_gpu::device as gpu_device;
 use pegasus_gpu::object::{HRESULT, Iid, Object};
+use pegasus_gpu::root as gpu_root;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
 use crate::{HleExport, HleModule};
-
-/// Device creation; first hands the device the title's general allocator
-/// (`XMemAlloc`, which honours the title's hooks) for resource memory.
-extern "system" fn create_device(
-    adapter: *const c_void,
-    parameters: *const u32,
-    iid: *const Iid,
-    out: *mut *const Object,
-) -> HRESULT {
-    pegasus_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    pegasus_gpu::on_failure(host_gpu_failed);
-    device::create(adapter, parameters, iid, out)
-}
-
-/// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
-fn host_gpu_failed(what: &str) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    crate::modules::gameinput::shutdown();
-    pegasus_loader::log_crash(&format!("pegasus: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
-    // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
-    unreachable!("the process has ended")
-}
-
-/// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf) {
-    pegasus_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-    pegasus_gpu::shader_cache::use_shader_cache(dir);
-}
 
 pub use pegasus_gpu::{
     pipeline::{
@@ -49,37 +21,74 @@ pub use pegasus_gpu::{
     shader_replace,
 };
 
+/// Configures persistent host shader translation and compiled pipeline cache paths.
+pub fn use_shader_cache(shader_cache_dir: PathBuf) {
+    let pipeline_cache_dir = shader_cache_dir.with_file_name("pipelines");
+    pegasus_gpu::pipeline::use_pipeline_cache(pipeline_cache_dir);
+    pegasus_gpu::shader_cache::use_shader_cache(shader_cache_dir);
+}
+
+/// Fatal GPU failure callback registered on device creation.
+///
+/// Flushes input shutdown, records the cause in the crash log, and exits immediately
+/// with `DXGI_ERROR_DEVICE_REMOVED` to mirror console termination semantics.
+fn abort_on_gpu_failure(reason: &str) -> ! {
+    const DXGI_ERR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    crate::modules::gameinput::shutdown();
+    pegasus_loader::log_crash(&format!("pegasus: host GPU failure: {reason}"));
+    // SAFETY: Terminating the current process with a Win32 exit status has no memory preconditions.
+    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERR_DEVICE_REMOVED) };
+    unreachable!("TerminateProcess does not return for current process")
+}
+
+/// `D3D12XboxCreateDevice` entry point.
+///
+/// Wires `xmem`'s allocator (honoring title-exported allocation hooks) and fatal-error
+/// handler into `pegasus-gpu` prior to creating the device instance.
+extern "system" fn xbox_create_device(
+    adapter_ptr: *const c_void,
+    create_params: *const u32,
+    requested_iid: *const Iid,
+    out_device: *mut *const Object,
+) -> HRESULT {
+    pegasus_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+    pegasus_gpu::on_failure(abort_on_gpu_failure);
+    gpu_device::create(adapter_ptr, create_params, requested_iid, out_device)
+}
+
 pub(crate) fn module() -> HleModule {
+    const SERVED_DLLS: &[&str] = &["d3d12_xs.dll"];
+    let table = [
+        (
+            "D3D12ConfigureVirtualMemoryX",
+            gpu_device::configure_virtual_memory as *const () as usize,
+        ),
+        (
+            "D3D12XboxCreateDevice",
+            xbox_create_device as *const () as usize,
+        ),
+        (
+            "D3D12SerializeRootSignature",
+            gpu_root::serialize as *const () as usize,
+        ),
+        (
+            "D3D12SerializeVersionedRootSignature",
+            gpu_root::serialize_versioned as *const () as usize,
+        ),
+        (
+            "D3D12CreateRootSignatureDeserializer",
+            gpu_root::create_deserializer as *const () as usize,
+        ),
+        // Data import: address of the static IID_ID3D12Device GUID bytes.
+        ("IID_ID3D12Device", (&raw const gpu_device::IID) as usize),
+    ];
+
     HleModule {
         name: "d3d12x",
-        dlls: &["d3d12_xs.dll"],
-        exports: vec![
-            HleExport {
-                name: "D3D12ConfigureVirtualMemoryX",
-                address: device::configure_virtual_memory as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12XboxCreateDevice",
-                address: create_device as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12SerializeRootSignature",
-                address: pegasus_gpu::root::serialize as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12SerializeVersionedRootSignature",
-                address: pegasus_gpu::root::serialize_versioned as *const () as usize,
-            },
-            // The AMD upscaler's (Series S).
-            HleExport {
-                name: "D3D12CreateRootSignatureDeserializer",
-                address: pegasus_gpu::root::create_deserializer as *const () as usize,
-            },
-            // A data import: the title reads the id at this address.
-            HleExport {
-                name: "IID_ID3D12Device",
-                address: (&raw const device::IID) as usize,
-            },
-        ],
+        dlls: SERVED_DLLS,
+        exports: table
+            .into_iter()
+            .map(|(name, address)| HleExport { name, address })
+            .collect(),
     }
 }

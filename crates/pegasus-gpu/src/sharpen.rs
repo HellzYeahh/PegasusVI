@@ -540,12 +540,12 @@ pub fn status_text() -> String {
     let active_up = crate::dlss::active_backend();
     match active_up {
         crate::dlss::DLSS if LAST_DLSS_FRAME.load(Ordering::Relaxed) != 0 => {
-            let mode_str = if LAST_WAS_HDR.load(Ordering::Relaxed) {
-                pegasus_core::i18n::text("status.sharpen_mode_hdr")
-            } else {
-                "SDR"
+            let hdr_active = LAST_WAS_HDR.load(Ordering::Relaxed);
+            let range_label = match hdr_active {
+                true => pegasus_core::i18n::text("status.sharpen_mode_hdr"),
+                false => "SDR",
             };
-            pegasus_core::i18n::format("status.sharpen_nis_mode", &[&mode_str])
+            pegasus_core::i18n::format("status.sharpen_nis_mode", &[&range_label])
         }
         crate::dlss::DLSS => pegasus_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => pegasus_core::i18n::text("status.sharpen_fsr").to_owned(),

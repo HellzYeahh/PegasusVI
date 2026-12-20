@@ -1,149 +1,147 @@
-//! Snapshot latch for the title's rain-collision heightmap vertical bounds.
+//! Atomic snapshot latch for the title's rain-collision heightmap vertical bounds.
 //!
-//! During rain, the simulation tick updates the rain-collision phase's camera view
-//! together with its `[top, bottom]` vertical range floats. The render prepare step
-//! copies the view matrix for the depth pass, but leaves the vertical range fields
-//! uncopied, so `pass_weathering_heightmap_build` can race against the next tick and
-//! reconstruct world heights with mismatched bounds (causing single-frame ground-fog
-//! height jumps).
+//! During rain, the simulation tick updates the rain-collision phase camera view
+//! along with its `[top, bottom]` vertical bound floats. Render preparation copies
+//! the view matrix for depth rendering but leaves the bound floats uncopied, letting
+//! `pass_weathering_heightmap_build` race the next simulation tick and produce
+//! single-frame ground-fog height jumps.
 //!
-//! Hooks installed by `apps/pegasus/src/hooks.rs` call [`prepared`] right after the
-//! render prepare step to freeze the two bound floats in an atomic latch, and redirect
-//! the heightmap-build getter through [`snapshot_base`] so both loads observe the frozen pair.
+//! Detours installed in `apps/pegasus` invoke [`prepared`] immediately after render
+//! preparation to latch both `f32` bit patterns atomically, and redirect the builder's
+//! phase getter through [`snapshot_base`] so both loads observe the latched pair.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pegasus_game::hooks::RainHeightRange as RainRangeCfg;
 
-/// Stored RVA/offset table supplied when the rain height-range hooks are installed.
-static HOOK_CFG: OnceLock<&'static RainRangeCfg> = OnceLock::new();
+/// Static hook offset configuration registered when rain height-range detours install.
+static ACTIVE_CFG: OnceLock<&'static RainRangeCfg> = OnceLock::new();
 
-/// Frozen IEEE-754 bit patterns of `[top, bottom]` captured at the last prepare.
-/// Laid out identically to two adjacent `f32` fields so title loads at `+0` and `+4`
-/// read the exact snapshot.
+/// Two contiguous `AtomicU32` words storing IEEE-754 bit patterns of `[top, bottom]`.
 #[repr(C, align(8))]
-struct BoundLatch {
-    bits: [AtomicU32; 2],
+struct HeightBoundLatch {
+    words: [AtomicU32; 2],
 }
 
-static SNAPSHOT: BoundLatch = BoundLatch {
-    bits: [AtomicU32::new(0), AtomicU32::new(0)],
+static LATCHED_BOUNDS: HeightBoundLatch = HeightBoundLatch {
+    words: [AtomicU32::new(0), AtomicU32::new(0)],
 };
 
-/// Registers hook metadata before patching the title's rain-collision functions.
+/// Registers the hook offset configuration prior to detouring the title functions.
 pub fn hooked(cfg: &'static RainRangeCfg) {
-    if HOOK_CFG.set(cfg).is_ok() {
+    if ACTIVE_CFG.set(cfg).is_ok() {
         #[cfg(feature = "diagnostics")]
-        pegasus_gpu::on_report(telemetry::emit_report);
+        pegasus_gpu::on_report(diag::emit_summary);
     }
 }
 
-/// Captures the `[top, bottom]` height bounds from `phase_ptr` right after its view prepare.
+/// Captures `[top, bottom]` from `phase_ptr + cfg.range_at` after view preparation.
 ///
 /// # Safety
-/// `phase_ptr` must point to a valid rain-collision phase instance whose field at
-/// `cfg.range_at` contains two readable `f32` values.
+/// `phase_ptr` must reference a live rain-collision phase object whose field at
+/// `cfg.range_at` contains two readable `f32` words.
 pub unsafe fn prepared(phase_ptr: usize) {
-    let Some(cfg) = HOOK_CFG.get() else {
+    let Some(cfg) = ACTIVE_CFG.get() else {
         return;
     };
-    let field_addr = phase_ptr.wrapping_add(cfg.range_at) as *const [u32; 2];
-    // SAFETY: Caller guarantees `phase_ptr + cfg.range_at` holds two contiguous `f32` bounds.
-    let [top_bits, bottom_bits] = unsafe { field_addr.read_unaligned() };
-    SNAPSHOT.bits[0].store(top_bits, Ordering::Relaxed);
-    SNAPSHOT.bits[1].store(bottom_bits, Ordering::Relaxed);
+    let src = phase_ptr.wrapping_add(cfg.range_at) as *const [u32; 2];
+    // SAFETY: Caller guarantees `phase_ptr + cfg.range_at` holds two contiguous `f32` values.
+    let [top_bits, bottom_bits] = unsafe { src.read_unaligned() };
+    LATCHED_BOUNDS.words[0].store(top_bits, Ordering::Relaxed);
+    LATCHED_BOUNDS.words[1].store(bottom_bits, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    telemetry::record_phase(phase_ptr);
+    diag::note_phase_ptr(phase_ptr);
 }
 
-/// Computes a synthetic base pointer whose `offset = range_at` lands on [`SNAPSHOT`].
-///
-/// The title's heightmap builder calls its phase getter twice and reads `*(base + range_at)`
-/// and `*(base + range_at + 4)`; returning `snapshot_ptr - range_at` transparently routes
-/// both loads to our frozen pair without patching the load offsets.
+/// Returns a synthetic base address such that `base.wrapping_add(range_at)` points
+/// directly to [`LATCHED_BOUNDS`], allowing unpatched title loads at `+range_at` and
+/// `+range_at + 4` to read the frozen pair transparently.
 pub fn snapshot_base() -> usize {
-    // returns snapshot_ptr - range_at
-    let offset = HOOK_CFG.get().map_or(0, |cfg| cfg.range_at);
+    let field_offset = ACTIVE_CFG.get().map_or(0, |cfg| cfg.range_at);
     #[cfg(feature = "diagnostics")]
-    telemetry::record_read(offset);
-    synthetic_base(SNAPSHOT.bits.as_ptr() as usize, offset)
+    diag::note_builder_read(field_offset);
+    compute_synthetic_base(LATCHED_BOUNDS.words.as_ptr() as usize, field_offset)
 }
 
 #[inline]
-fn synthetic_base(snapshot_addr: usize, range_offset: usize) -> usize {
-    snapshot_addr.wrapping_sub(range_offset)
+fn compute_synthetic_base(latch_va: usize, field_offset: usize) -> usize {
+    latch_va.wrapping_sub(field_offset)
 }
 
 #[cfg(feature = "diagnostics")]
-mod telemetry {
+mod diag {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    static LAST_PHASE: AtomicUsize = AtomicUsize::new(0);
-    static TOTAL_READS: AtomicU64 = AtomicU64::new(0);
-    static STALE_PREVENTS: AtomicU64 = AtomicU64::new(0);
+    static PHASE_VA: AtomicUsize = AtomicUsize::new(0);
+    static READ_COUNT: AtomicU64 = AtomicU64::new(0);
+    static RACE_PREVENTED: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn record_phase(phase: usize) {
-        LAST_PHASE.store(phase, Ordering::Relaxed);
+    pub(super) fn note_phase_ptr(va: usize) {
+        PHASE_VA.store(va, Ordering::Relaxed);
     }
 
-    pub(super) fn record_read(range_offset: usize) {
-        TOTAL_READS.fetch_add(1, Ordering::Relaxed);
-        let phase_addr = LAST_PHASE.load(Ordering::Relaxed);
-        if phase_addr == 0 {
+    pub(super) fn note_builder_read(field_offset: usize) {
+        READ_COUNT.fetch_add(1, Ordering::Relaxed);
+        let va = PHASE_VA.load(Ordering::Relaxed);
+        if va == 0 {
             return;
         }
-        // SAFETY: `phase_addr` is the long-lived render phase object; volatile read avoids
-        // tearing assumptions while comparing against our frozen copy.
-        let current = unsafe {
-            let ptr = phase_addr.wrapping_add(range_offset) as *const [u32; 2];
+        // SAFETY: `va` references the long-lived render phase object; volatile read avoids
+        // compiler hoisting while checking whether the simulation moved ahead of our latch.
+        let live_pair = unsafe {
+            let ptr = va.wrapping_add(field_offset) as *const [u32; 2];
             ptr.read_volatile()
         };
-        let frozen = [
-            super::SNAPSHOT.bits[0].load(Ordering::Relaxed),
-            super::SNAPSHOT.bits[1].load(Ordering::Relaxed),
+        let latched_pair = [
+            super::LATCHED_BOUNDS.words[0].load(Ordering::Relaxed),
+            super::LATCHED_BOUNDS.words[1].load(Ordering::Relaxed),
         ];
-        if current != frozen {
-            STALE_PREVENTS.fetch_add(1, Ordering::Relaxed);
+        if live_pair != latched_pair {
+            RACE_PREVENTED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    pub(super) fn emit_report() {
-        let total_reads = TOTAL_READS.swap(0, Ordering::Relaxed);
-        let prevented = STALE_PREVENTS.swap(0, Ordering::Relaxed);
-        if total_reads != 0 {
-            tracing::debug!(
-                total_reads,
-                diverged_reads = prevented,
-                "rainrange snapshot telemetry"
-            );
+    pub(super) fn emit_summary() {
+        let reads = READ_COUNT.swap(0, Ordering::Relaxed);
+        let prevented = RACE_PREVENTED.swap(0, Ordering::Relaxed);
+        if reads == 0 {
+            return;
         }
+        tracing::debug!(
+            total_reads = reads,
+            diverged_reads = prevented,
+            "rainrange snapshot telemetry"
+        );
     }
 }
 
+// Unit tests covering synthetic offset arithmetic and frozen bound isolation.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod rainrange_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{LATCHED_BOUNDS, compute_synthetic_base};
 
     #[test]
     fn synthetic_base_roundtrips_offset() {
-        let addr = SNAPSHOT.bits.as_ptr() as usize;
-        let offset = 0x1A4;
-        let base = synthetic_base(addr, offset);
-        assert_eq!(base.wrapping_add(offset), addr);
+        let latch_addr = LATCHED_BOUNDS.words.as_ptr() as usize;
+        let offset = 0x1A4usize;
+        let synthetic = compute_synthetic_base(latch_addr, offset);
+        assert_eq!(synthetic.wrapping_add(offset), latch_addr);
     }
 
     #[test]
     fn snapshot_isolates_frozen_bounds_from_subsequent_phase_updates() {
         let top = 128.5_f32.to_bits();
         let bottom = (-16.25_f32).to_bits();
-        SNAPSHOT.bits[0].store(top, Ordering::Relaxed);
-        SNAPSHOT.bits[1].store(bottom, Ordering::Relaxed);
+        LATCHED_BOUNDS.words[0].store(top, Ordering::Relaxed);
+        LATCHED_BOUNDS.words[1].store(bottom, Ordering::Relaxed);
 
-        let ptr = SNAPSHOT.bits.as_ptr() as *const [u32; 2];
-        // SAFETY: Reading our aligned 2x AtomicU32 storage as two raw u32 words in a single-threaded test.
-        let loaded = unsafe { ptr.read_unaligned() };
-        assert_eq!(f32::from_bits(loaded[0]), 128.5);
-        assert_eq!(f32::from_bits(loaded[1]), -16.25);
+        let raw_ptr = LATCHED_BOUNDS.words.as_ptr() as *const [u32; 2];
+        // SAFETY: Single-threaded read of our aligned `[AtomicU32; 2]` snapshot buffer.
+        let observed = unsafe { raw_ptr.read_unaligned() };
+        assert_eq!(f32::from_bits(observed[0]), 128.5);
+        assert_eq!(f32::from_bits(observed[1]), -16.25);
     }
 }

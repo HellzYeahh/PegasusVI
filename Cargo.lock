@@ -297,6 +297,7 @@ dependencies = [
  "memchr",
  "pegasus-core",
  "pegasus-game",
+ "pegasus-gpu",
  "pegasus-hle",
  "pegasus-loader",
  "pegasus-pe",

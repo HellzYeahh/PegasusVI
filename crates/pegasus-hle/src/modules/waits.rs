@@ -1,48 +1,46 @@
-//! Instrumented Win32 `Sleep` shim for frame-wait attribution.
+//! Instrumented Win32 `Sleep` shim for title frame-wait attribution.
 //!
-//! Captures the immediate x86-64 return address before creating a Rust stack frame,
-//! converts it into a title-image RVA when inside the main module, and delegates
-//! the actual host wait to `pegasus_gpu::framewaits::title_sleep`.
+//! Captures the caller's immediate x86-64 return IP before establishing a Rust
+//! frame, resolves it to a main-image RVA when applicable, and delegates the
+//! timed host wait through `pegasus_gpu::framewaits::title_sleep`.
+
 #![allow(non_snake_case)]
 
-use windows_sys::Win32::System::Threading as host_thr;
+use windows_sys::Win32::System::Threading::Sleep as win32_sleep;
 
 use crate::{HleExport, HleModule, runtime};
 
 /// Exported `Sleep(dwMilliseconds)` entry point.
 ///
-/// Loads the caller's return address from `[rsp]` into `rdx` (second Win64 integer
-/// argument) and tail-jumps to [`sleep_with_return_address`] while keeping `ecx`
-/// (`duration_ms`) intact.
+/// Copies the return address at `[rsp]` into `rdx` (second Win64 integer register)
+/// and tail-jumps to [`dispatch_sleep`] without altering `ecx` (`millis`).
 #[unsafe(naked)]
-extern "system" fn sleep_trampoline(_duration_ms: u32) {
+extern "system" fn sleep_entry(_millis: u32) {
     core::arch::naked_asm!(
         "mov rdx, qword ptr [rsp]",
-        "jmp {target}",
-        target = sym sleep_with_return_address,
+        "jmp {handler}",
+        handler = sym dispatch_sleep,
     )
 }
 
-extern "system" fn sleep_with_return_address(duration_ms: u32, return_ip: usize) {
-    let caller_rva = match runtime::main_image() {
-        Some(image_base) => return_ip.checked_sub(image_base).unwrap_or(0),
-        None => 0,
-    };
-    pegasus_gpu::framewaits::title_sleep(caller_rva, duration_ms, || {
-        // SAFETY: Host Win32 `Sleep` has no memory-safety preconditions.
-        unsafe { host_thr::Sleep(duration_ms) }
+extern "system" fn dispatch_sleep(millis: u32, caller_ip: usize) {
+    let rva = runtime::main_image()
+        .and_then(|base| caller_ip.checked_sub(base))
+        .unwrap_or(0);
+    pegasus_gpu::framewaits::title_sleep(rva, millis, || {
+        // SAFETY: Host Win32 `Sleep` takes a plain millisecond duration with no preconditions.
+        unsafe { win32_sleep(millis) };
     });
 }
 
 pub(crate) fn module() -> HleModule {
-    const WAIT_DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"];
-    const MODULE_NAME: &str = "waits";
+    const DLL_PATTERNS: &[&str] = &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"];
     HleModule {
-        name: MODULE_NAME,
-        dlls: WAIT_DLLS,
+        name: "waits",
+        dlls: DLL_PATTERNS,
         exports: vec![HleExport {
             name: "Sleep",
-            address: sleep_trampoline as *const () as usize,
+            address: sleep_entry as *const () as usize,
         }],
     }
 }

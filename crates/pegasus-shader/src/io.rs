@@ -31,10 +31,12 @@
 //! lane sends the output counts (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices |
 //! primitives << 12).
 
+use std::collections::HashMap;
+
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
-use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage, VsOutput};
 use crate::resource::Site;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,227 +198,21 @@ pub struct Io {
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     let _span = pegasus_tracy::zone!("pegasus::shader::io_raise");
-    let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
-    let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
-        (
-            StageIo::Ps {
-                inputs, input_addr, ..
-            },
-            HwStage::Ps,
-        ) => {
-            // A pixel shader exports no parameters; `[]` never reaches `Unread`.
-            let loaded = ps_vgprs(*input_addr)
-                .into_iter()
-                .map(|(r, i)| (Reg::V(r), i))
-                .collect();
-            (loaded, &inputs[..], &[][..])
-        }
-        (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
-            let mut loaded = vec![
-                (Reg::V(0), Input::VertexId),
-                (Reg::V(2), Input::PrimitiveId),
-                (Reg::V(3), Input::InstanceId),
-            ];
-            for i in inputs {
-                for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
-                    let input = Input::Attribute {
-                        row: i.row,
-                        channel,
-                    };
-                    loaded.push((Reg::V(i.vgpr + channel), input));
-                }
-            }
-            (loaded, &[][..], &outputs[..])
-        }
-        // Compute: thread ids in v0-v2, group ids and the group info in the
-        // SGPRs after the user data.
-        (StageIo::Cs(cs), HwStage::Cs) => {
-            let (ids, info) = cs.system_sgprs();
-            let mut loaded: Vec<(Reg, Input)> = (0..cs.thread_id_vgprs())
-                .map(|c| (Reg::V(c), Input::ThreadIdInGroup(c)))
-                .collect();
-            for (c, s) in ids.into_iter().enumerate() {
-                if let Some(s) = s {
-                    loaded.push((Reg::S(s), Input::GroupId(c as u8)));
-                }
-            }
-            loaded.extend(info.map(|s| (Reg::S(s), Input::GroupInfo)));
-            (loaded, &[][..], &[][..])
-        }
-        (StageIo::Ms(ms), HwStage::Ms) => {
-            // The group input, and the phis that may carry it past a join.
-            let mut group: Vec<Value> = p
-                .inputs
-                .iter()
-                .filter(|i| i.0 == Reg::V(5))
-                .map(|i| i.1)
-                .collect();
-            // No lane is active over the EXEC-zero edge of s_cbranch_execz or
-            // _execnz, the same case as a partial-EXEC write below.
-            let no_lanes = |q: usize, b: usize| match (
-                p.blocks[q].insts.last().map(Inst::name),
-                p.blocks[q].exit,
-            ) {
-                (Some("s_cbranch_execz"), Exit::Branch { taken, not_taken }) => {
-                    taken == b && not_taken != b
-                }
-                (Some("s_cbranch_execnz"), Exit::Branch { taken, not_taken }) => {
-                    not_taken == b && taken != b
-                }
-                _ => false,
-            };
-            while let Some(v) = p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, k)| k.phis.iter().map(move |f| (b, f)))
-                .find_map(|(b, f)| {
-                    let mut args = f.args.iter().zip(&p.blocks[b].preds);
-                    let carried = args.any(|(a, &q)| group.contains(a) && !no_lanes(q, b));
-                    (carried && !group.contains(&f.value)).then_some(f.value)
-                })
-            {
-                group.push(v);
-            }
-            // The group input holds the same value in every lane only as the
-            // first lane reads it. A write to v5 reads its old value too, which
-            // only lanes outside EXEC keep.
-            // shortcut: writes that may keep the old v5 in active lanes
-            // (v_fmac_f32's accumulator, a 16-bit half or d16 load,
-            // v_writelane_b32, v_movreld_b32, DPP that skips lanes) and
-            // partial-EXEC writes pass; check those too if a mesh program
-            // writes v5 that way.
-            let per_lane = p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
-                i.read(Reg::V(5)).is_some_and(|v| group.contains(&v))
-                    && i.name() != "v_readfirstlane_b32"
-                    && (i.write(Reg::V(5)).is_none() || operand_reads(p, i).contains(&Reg::V(5)))
-            });
-            if let Some(i) = per_lane {
-                return Err(unsupported(
-                    i.machine.offset,
-                    "the mesh group input read per lane",
-                ));
-            }
-            let loaded = vec![
-                (Reg::V(5), Input::MeshGroup),
-                (Reg::S(3), Input::MergedWaveInfo),
-            ];
-            (loaded, &[][..], &ms.outputs[..])
-        }
-        _ => return Err(unsupported(0, "I/O of this stage")),
-    };
-    let inputs: Vec<(Value, Input)> = p
-        .inputs
-        .iter()
-        .filter_map(|&(reg, v)| loaded.iter().find(|l| l.0 == reg).map(|l| (v, l.1)))
-        .collect();
-    let input_of = |v: Value| inputs.iter().find(|i| i.0 == v).map(|i| i.1);
-    let attribute = |inst: &Inst, attr: &Operand| match *attr {
-        Operand::Attr { index, chan, high } => ps_inputs
-            .iter()
-            .find(|i: &&PsInput| i.attr == index)
-            .map(|i| Attribute {
-                usage: i.usage,
-                row: i.row,
-                channel: chan,
-                high,
-            })
-            .ok_or(unsupported(
-                inst.machine.offset,
-                "an interpolated attribute the stage data does not list",
-            )),
-        _ => Err(unsupported(inst.machine.offset, "an interpolation operand")),
-    };
-    // A VGPR value's barycentric kind and index, if it is one as loaded.
-    let barycentric = |v: Option<Value>| match v.and_then(input_of) {
-        Some(Input::Barycentric { kind, index }) => Some((kind, index)),
-        _ => None,
-    };
-
-    let mut io = Io {
-        inputs: inputs.clone(),
-        initialized_sgprs: match &native.io {
-            StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
-            _ => None,
-        },
-        ..Io::default()
-    };
-    let defs: std::collections::HashMap<Value, Site> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .insts
-                .iter()
-                .enumerate()
-                .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
-        })
-        .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .phis
-                .iter()
-                .enumerate()
-                .map(move |(i, phi)| (phi.value, (b, i)))
-        })
-        .collect();
-    let halves = Halves {
-        p,
-        defs: &defs,
-        phis: &phis,
+    let mut io = Io::default();
+    let (attributes, params) = bind_inputs(p, native, &mut io)?;
+    let mut interpolation = Interpolation {
+        program: p,
+        attributes,
+        origins: None,
     };
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
-            let at = inst.machine.offset;
-            let name = inst.name();
+            let unsupported = |what| ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what,
+            };
             match &inst.fields {
-                Fields::Vintrp { dst, src, attr } => {
-                    let attribute = attribute(inst, attr)?;
-                    match (name, *src) {
-                        ("v_interp_mov_f32", Operand::Const(vertex)) => {
-                            io.interps
-                                .push((site, Interp::Vertex { attribute, vertex }));
-                        }
-                        ("v_interp_p1_f32", _) => {}
-                        ("v_interp_p2_f32", Operand::Vector { reg, .. }) => {
-                            let Operand::Vector { reg: d, .. } = *dst else {
-                                return Err(unsupported(at, "an interpolation operand"));
-                            };
-                            // The first half's result is this one's old dst.
-                            let interp = halves
-                                .pair(
-                                    attr,
-                                    inst.read(Reg::V(d)),
-                                    inst.read(Reg::V(reg)),
-                                    &barycentric,
-                                )
-                                .map_err(|what| unsupported(at, what))?;
-                            push_pair(&mut io, site, interp, attribute);
-                        }
-                        _ => return Err(unsupported(at, "an interpolation form")),
-                    }
-                }
-                Fields::Valu(v) if name.starts_with("v_interp_") => match name {
-                    "v_interp_p1ll_f16" => {}
-                    "v_interp_p2_f16" => {
-                        let attribute = attribute(inst, &v.src[0])?;
-                        let read = |k: usize| match v.src.get(k) {
-                            Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
-                            _ => None,
-                        };
-                        let interp = halves
-                            .pair(&v.src[0], read(2), read(1), &barycentric)
-                            .map_err(|what| unsupported(at, what))?;
-                        push_pair(&mut io, site, interp, attribute);
-                    }
-                    _ => return Err(unsupported(at, "an interpolation form")),
-                },
                 Fields::Exp {
                     target,
                     src,
@@ -424,31 +220,8 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     done,
                     ..
                 } => {
-                    let target = match *target {
-                        t @ 0..=7 => Target::Color(t),
-                        8 => Target::Depth,
-                        9 => Target::Null,
-                        t @ 12..=16 => Target::Position(t - 12),
-                        20 => Target::Primitive,
-                        32 if params.is_empty() => Target::Unread,
-                        t @ 32..=63 => {
-                            // Bit 7: a mesh program's per-primitive output.
-                            let o = params.iter().find(|o| o.param & 0x7F == t - 32).ok_or(
-                                unsupported(at, "a parameter export the stage data does not list"),
-                            )?;
-                            let (usage, row) = (o.usage, o.row);
-                            if o.param & 0x80 != 0 {
-                                Target::PrimitiveParam { usage, row }
-                            } else {
-                                Target::Param { usage, row }
-                            }
-                        }
-                        _ => return Err(unsupported(at, "an export target")),
-                    };
-                    let values = src.map(|s| match s {
-                        Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
-                        _ => None,
-                    });
+                    let target = export_target(*target, params).map_err(unsupported)?;
+                    let values = src.map(|op| vector_read(inst, op.as_ref()));
                     io.exports.push(Export {
                         site,
                         target,
@@ -457,6 +230,14 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         done: *done,
                     });
                 }
+                Fields::Vintrp { .. } => interpolation
+                    .record(inst, site, &mut io)
+                    .map_err(unsupported)?,
+                Fields::Valu(_) if inst.name().starts_with("v_interp_") => {
+                    interpolation
+                        .record(inst, site, &mut io)
+                        .map_err(unsupported)?;
+                }
                 _ => {}
             }
         }
@@ -464,140 +245,482 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     Ok(io)
 }
 
-/// The pixel input VGPRs that `addr` enables, with their meaning.
-fn ps_vgprs(addr: u32) -> Vec<(u8, Input)> {
-    let mut out = Vec::new();
-    let mut next = 0u8;
-    for (bit, &(count, kind)) in PS_VGPRS.iter().enumerate() {
-        if addr >> bit & 1 == 0 {
+/// Index hardware bindings by register, then visit only live inputs in SSA
+/// order. The first binding wins when fetch channels overlap system values.
+fn bind_inputs<'a>(
+    p: &Program,
+    native: &'a NativeProgram,
+    io: &mut Io,
+) -> Result<(&'a [PsInput], &'a [VsOutput]), ShaderError> {
+    let mut vectors = [None; 256];
+    let mut scalars = [None; crate::ir::PARKED as usize];
+    let mut attributes = &[][..];
+    let mut params = &[][..];
+    match (native.stage, &native.io) {
+        (
+            HwStage::Ps,
+            StageIo::Ps {
+                inputs, input_addr, ..
+            },
+        ) => {
+            attributes = inputs;
+            let mut next = 0;
+            for (bit, (width, kind)) in PS_VGPRS.into_iter().enumerate() {
+                if input_addr & (1 << bit) != 0 {
+                    for index in 0..width {
+                        vectors[next] = Some(match kind {
+                            Some(kind) => Input::Barycentric { kind, index },
+                            None => ps_system(bit),
+                        });
+                        next += 1;
+                    }
+                }
+            }
+        }
+        (HwStage::Vs, StageIo::Vs { inputs, outputs }) => {
+            params = outputs;
+            vectors[0] = Some(Input::VertexId);
+            vectors[2] = Some(Input::PrimitiveId);
+            vectors[3] = Some(Input::InstanceId);
+            for input in inputs {
+                let mut mask = input.mask & 15;
+                while mask != 0 {
+                    let channel = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    // Fetch channels are consecutive VGPRs. Only enabled
+                    // channels must fit, including a final channel at v255.
+                    let reg = input
+                        .vgpr
+                        .checked_add(channel)
+                        .ok_or(ShaderError::Malformed("vertex input exceeds v255"))?;
+                    vectors[reg as usize].get_or_insert(Input::Attribute {
+                        row: input.row,
+                        channel,
+                    });
+                }
+            }
+        }
+        (HwStage::Cs, StageIo::Cs(cs)) => {
+            io.initialized_sgprs = Some(cs.initialized_sgprs());
+            for axis in 0..cs.thread_id_vgprs() {
+                vectors[axis as usize] = Some(Input::ThreadIdInGroup(axis));
+            }
+            let (ids, info) = cs.system_sgprs();
+            for (axis, id) in ids.into_iter().enumerate() {
+                if let Some(reg) = id {
+                    scalars[reg as usize] = Some(Input::GroupId(axis as u8));
+                }
+            }
+            if let Some(reg) = info {
+                scalars[reg as usize] = Some(Input::GroupInfo);
+            }
+        }
+        (HwStage::Ms, StageIo::Ms(ms)) => {
+            check_mesh_group(p)?;
+            params = &ms.outputs;
+            vectors[5] = Some(Input::MeshGroup);
+            scalars[3] = Some(Input::MergedWaveInfo);
+        }
+        _ => {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "I/O of this stage",
+            });
+        }
+    }
+
+    for &(reg, value) in &p.inputs {
+        let input = match reg {
+            Reg::V(v) => vectors[v as usize],
+            Reg::S(s) => scalars.get(s as usize).copied().flatten(),
+            Reg::Scc => None,
+        };
+        if let Some(input) = input {
+            io.inputs.push((value, input));
+        }
+    }
+    Ok((attributes, params))
+}
+
+/// An EXEC test with distinct destinations carries no active lanes down
+/// the zero edge. If both arms meet immediately the other arm still counts.
+fn carries_lanes(from: &crate::ir::Block, to: usize) -> bool {
+    let Exit::Branch { taken, not_taken } = from.exit else {
+        return true;
+    };
+    if taken == not_taken {
+        return true;
+    }
+    match from.insts.last().map(Inst::name) {
+        Some("s_cbranch_execz") => to != taken,
+        Some("s_cbranch_execnz") => to != not_taken,
+        _ => true,
+    }
+}
+
+fn check_mesh_group(p: &Program) -> Result<(), ShaderError> {
+    const GROUP: Reg = Reg::V(5);
+    let mut group: Vec<_> = p
+        .inputs
+        .iter()
+        .filter_map(|&(reg, value)| (reg == GROUP).then_some(value))
+        .collect();
+    if group.is_empty() {
+        return Ok(());
+    }
+
+    // Propagate every reachable phi per pass, including back edges on
+    // subsequent passes. Only the first lane can supply the group value.
+    loop {
+        let before = group.len();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if !group.contains(&phi.value)
+                    && phi.args.iter().zip(&block.preds).any(|(arg, &pred)| {
+                        group.contains(arg) && carries_lanes(&p.blocks[pred], b)
+                    })
+                {
+                    group.push(phi.value);
+                }
+            }
+        }
+        if group.len() == before {
+            break;
+        }
+    }
+    for inst in p.blocks.iter().flat_map(|block| &block.insts) {
+        let Some(value) = inst.read(GROUP) else {
+            continue;
+        };
+        if !group.contains(&value) || inst.name() == "v_readfirstlane_b32" {
             continue;
         }
-        for index in 0..count {
-            let input = match kind {
-                Some(kind) => Input::Barycentric { kind, index },
-                None => ps_system(bit),
-            };
-            out.push((next + index, input));
-        }
-        next += count;
-    }
-    out
-}
-
-/// An interpolation before its attribute is known: `barycentric` none
-/// when i or j is computed.
-struct Pair {
-    barycentric: Option<Barycentric>,
-    first: Vec<Site>,
-}
-
-impl Pair {
-    fn with(self, attribute: Attribute) -> Interp {
-        match self.barycentric {
-            Some(barycentric) => Interp::Interpolated {
-                attribute,
-                barycentric,
-                first: self.first,
-            },
-            None => Interp::Weighted { attribute },
+        // A masked write implicitly keeps the old value in inactive lanes.
+        // Count a simultaneous read only if the operands actually use v5.
+        if inst.write(GROUP).is_none() || operand_reads(p, inst).contains(&GROUP) {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "the mesh group input read per lane",
+            });
         }
     }
+    Ok(())
 }
 
-/// Records interpolation `pair` at `site`, and its first halves too when
-/// they evaluate on their own (computed barycentrics).
-fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
-    if pair.barycentric.is_none() {
-        for &f in &pair.first {
-            if !io.interps.iter().any(|(s, _)| *s == f) {
-                io.interps.push((f, Interp::Weighted { attribute }));
+fn export_target(number: u8, params: &[VsOutput]) -> Result<Target, &'static str> {
+    Ok(match number {
+        0..=7 => Target::Color(number),
+        8 => Target::Depth,
+        9 => Target::Null,
+        12..=16 => Target::Position(number - 12),
+        20 => Target::Primitive,
+        32 if params.is_empty() => Target::Unread,
+        32..=63 => {
+            let output = params
+                .iter()
+                .find(|p| p.param & 0x7f == number - 32)
+                .ok_or("a parameter export the stage data does not list")?;
+            let VsOutput {
+                usage, row, param, ..
+            } = *output;
+            if param & 0x80 == 0 {
+                Target::Param { usage, row }
+            } else {
+                Target::PrimitiveParam { usage, row }
             }
         }
+        _ => return Err("an export target"),
+    })
+}
+
+fn vector_read(inst: &Inst, op: Option<&Operand>) -> Option<Value> {
+    match op {
+        Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(*reg)),
+        _ => None,
     }
-    io.interps.push((site, pair.with(attribute)));
 }
 
-/// Finds the first halves of interpolations.
-struct Halves<'a> {
-    p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+const MISSING_FIRST: &str = "an interpolation without its first half";
+
+struct Interpolation<'a> {
+    program: &'a Program,
+    attributes: &'a [PsInput],
+    origins: Option<Origins<'a>>,
 }
 
-impl Halves<'_> {
-    /// The interpolation whose second half reads the first half's result
-    /// `acc`, the barycentric `j`, and attribute `attr`: every first half
-    /// must read the same attribute channel. With j and every first half's
-    /// i loaded as one kind's, the pair interpolates with that kind;
-    /// otherwise each half evaluates on its own (`Interp::Weighted`).
-    fn pair(
-        &self,
-        attr: &Operand,
-        acc: Option<Value>,
-        j: Option<Value>,
-        barycentric: &impl Fn(Option<Value>) -> Option<(Barycentric, u8)>,
-    ) -> Result<Pair, &'static str> {
-        let mut first = Vec::new();
-        self.sites(
-            acc.ok_or("an interpolation without its first half")?,
-            &mut Vec::new(),
-            &mut first,
-        )?;
-        let mut kind = match barycentric(j) {
-            Some((kind, 1)) => Some(kind),
-            _ => None,
+impl Interpolation<'_> {
+    fn attribute(&self, operand: &Operand) -> Result<Attribute, &'static str> {
+        let Operand::Attr { index, chan, high } = *operand else {
+            return Err("an interpolation operand");
         };
-        for &(b, i) in &first {
-            let inst = &self.p.blocks[b].insts[i];
-            let (a, i) = match &inst.fields {
-                Fields::Vintrp {
-                    src: Operand::Vector { reg, .. },
-                    attr,
-                    ..
-                } if inst.name() == "v_interp_p1_f32" => (*attr, inst.read(Reg::V(*reg))),
-                Fields::Valu(v) if inst.name() == "v_interp_p1ll_f16" => match v.src.get(1) {
-                    Some(&Operand::Vector { reg, .. }) => (v.src[0], inst.read(Reg::V(reg))),
-                    _ => return Err("an interpolation without its first half"),
-                },
-                _ => return Err("an interpolation without its first half"),
-            };
-            if a != *attr {
-                return Err("interpolation halves of different attributes");
-            }
-            if kind.is_some_and(|k| barycentric(i) != Some((k, 0))) {
-                kind = None;
-            }
-        }
-        Ok(Pair {
-            barycentric: kind,
-            first,
+        let input = self
+            .attributes
+            .iter()
+            .find(|a| a.attr == index)
+            .ok_or("an interpolated attribute the stage data does not list")?;
+        Ok(Attribute {
+            usage: input.usage,
+            row: input.row,
+            channel: chan,
+            high,
         })
     }
 
-    /// The instructions `v` comes from, through phis (`seen`: phis on the
-    /// way; a loop back to one adds nothing).
-    fn sites(
-        &self,
-        v: Value,
-        seen: &mut Vec<Value>,
-        out: &mut Vec<Site>,
-    ) -> Result<(), &'static str> {
-        if let Some(&site) = self.defs.get(&v) {
-            if !out.contains(&site) {
-                out.push(site);
+    fn record(&mut self, inst: &Inst, site: Site, io: &mut Io) -> Result<(), &'static str> {
+        // VINTRP accumulates in the old destination. The half-precision
+        // encoding supplies the accumulator explicitly as source 2.
+        let (attr, attribute, acc, j) = match &inst.fields {
+            Fields::Vintrp { dst, src, attr } => {
+                let attribute = self.attribute(attr)?;
+                match (inst.name(), src) {
+                    ("v_interp_mov_f32", &Operand::Const(vertex)) => {
+                        io.interps
+                            .push((site, Interp::Vertex { attribute, vertex }));
+                        return Ok(());
+                    }
+                    ("v_interp_p1_f32", _) => return Ok(()),
+                    ("v_interp_p2_f32", Operand::Vector { reg, .. }) => {
+                        let Operand::Vector { reg: dest, .. } = *dst else {
+                            return Err("an interpolation operand");
+                        };
+                        (
+                            attr,
+                            attribute,
+                            inst.read(Reg::V(dest)),
+                            inst.read(Reg::V(*reg)),
+                        )
+                    }
+                    _ => return Err("an interpolation form"),
+                }
             }
-            return Ok(());
+            Fields::Valu(_) if inst.name() == "v_interp_p1ll_f16" => return Ok(()),
+            Fields::Valu(v) if inst.name() == "v_interp_p2_f16" => {
+                let attr = v.src.first().ok_or("an interpolation operand")?;
+                (
+                    attr,
+                    self.attribute(attr)?,
+                    vector_read(inst, v.src.get(2)),
+                    vector_read(inst, v.src.get(1)),
+                )
+            }
+            _ => return Err("an interpolation form"),
+        };
+
+        // Resolve the entire chain first. An undefined path is an error even
+        // when a different path already requires weighted interpolation.
+        let acc = acc.ok_or(MISSING_FIRST)?;
+        let origins = self
+            .origins
+            .get_or_insert_with(|| Origins::index(self.program));
+        let mut first = Vec::new();
+        origins.trace(acc, &mut Vec::new(), &mut first)?;
+        let mut kind = barycentric(&io.inputs, j, 1);
+        for &(b, i) in &first {
+            let producer = &self.program.blocks[b].insts[i];
+            let (other, weight) = match (&producer.fields, producer.name()) {
+                (Fields::Vintrp { attr, src, .. }, "v_interp_p1_f32") => (attr, src),
+                (Fields::Valu(v), "v_interp_p1ll_f16") => {
+                    let [attr, src, ..] = v.src.as_slice() else {
+                        return Err(MISSING_FIRST);
+                    };
+                    (attr, src)
+                }
+                _ => return Err(MISSING_FIRST),
+            };
+            let Operand::Vector { reg, .. } = *weight else {
+                return Err(MISSING_FIRST);
+            };
+            if other != attr {
+                return Err("interpolation halves of different attributes");
+            }
+            if kind.is_some() && barycentric(&io.inputs, producer.read(Reg::V(reg)), 0) != kind {
+                kind = None;
+            }
         }
-        let &(b, i) = self
-            .phis
-            .get(&v)
-            .ok_or("an interpolation without its first half")?;
-        if !seen.contains(&v) {
-            seen.push(v);
-            for &a in &self.p.blocks[b].phis[i].args {
-                self.sites(a, seen, out)?;
+
+        let result = if let Some(barycentric) = kind {
+            Interp::Interpolated {
+                attribute,
+                barycentric,
+                first,
+            }
+        } else {
+            // Computed weights need both instructions. Record a shared first
+            // half just once, before its earliest consumer.
+            for start in first {
+                if !io.interps.iter().any(|&(s, _)| s == start) {
+                    io.interps.push((start, Interp::Weighted { attribute }));
+                }
+            }
+            Interp::Weighted { attribute }
+        };
+        io.interps.push((site, result));
+        Ok(())
+    }
+}
+
+fn barycentric(inputs: &[(Value, Input)], value: Option<Value>, axis: u8) -> Option<Barycentric> {
+    let value = value?;
+    match inputs.iter().find(|(v, _)| *v == value)?.1 {
+        Input::Barycentric { kind, index } if index == axis => Some(kind),
+        _ => None,
+    }
+}
+
+/// Built on demand only for shaders with a second interpolation half.
+/// Borrow phi argument lists so following a join needs no block lookup.
+#[derive(Default)]
+struct Origins<'a> {
+    writes: HashMap<Value, Site>,
+    joins: HashMap<Value, &'a [Value]>,
+}
+
+impl<'a> Origins<'a> {
+    fn index(p: &'a Program) -> Self {
+        let mut index = Self::default();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                index.joins.insert(phi.value, &phi.args);
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                for &(_, value) in &inst.writes {
+                    index.writes.insert(value, (b, i));
+                }
+            }
+        }
+        index
+    }
+
+    fn trace(
+        &self,
+        value: Value,
+        seen: &mut Vec<Value>,
+        first: &mut Vec<Site>,
+    ) -> Result<(), &'static str> {
+        if let Some(&site) = self.writes.get(&value) {
+            if !first.contains(&site) {
+                first.push(site);
+            }
+        } else if !seen.contains(&value) {
+            let &args = self.joins.get(&value).ok_or(MISSING_FIRST)?;
+            seen.push(value);
+            for &arg in args {
+                self.trace(arg, seen, first)?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_fetch_checks_only_enabled_channels_through_v255() {
+        let p = Program {
+            wave64: false,
+            vgprs: 256,
+            blocks: vec![],
+            inputs: [0, 1, 254, 255]
+                .map(|r| (Reg::V(r), Value(r.into())))
+                .into(),
+            ray_sites: None,
+        };
+        let fetch = |vgpr, mask| NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            code: vec![],
+            io: StageIo::Vs {
+                inputs: vec![crate::native::VsInput {
+                    usage: Usage::Generic,
+                    row: 7,
+                    mask,
+                    vgpr,
+                }],
+                outputs: vec![],
+            },
+        };
+        let vertex_id = (Value(0), Input::VertexId);
+        let attribute = |reg, channel| (Value(reg), Input::Attribute { row: 7, channel });
+        for channel in 0..4 {
+            let last = fetch(255 - channel, 1 << channel);
+            assert_eq!(
+                raise(&p, &last).unwrap().inputs,
+                [vertex_id, attribute(255, channel)]
+            );
+        }
+        assert_eq!(
+            raise(&p, &fetch(254, 0b0011)).unwrap().inputs,
+            [vertex_id, attribute(254, 0), attribute(255, 1)]
+        );
+        // v256 would collide with VertexId. v257 would silently populate v1.
+        for (base, mask) in [(253, 0b1111), (255, 0b0100)] {
+            assert_eq!(
+                raise(&p, &fetch(base, mask)),
+                Err(ShaderError::Malformed("vertex input exceeds v255"))
+            );
+        }
+    }
+
+    #[test]
+    fn interpolation_tracks_shared_first_half_and_computed_weights() {
+        // Both v_interp_p2_f16 instructions read v4 as their accumulator.
+        let code = [
+            0xd7420004u32,
+            256 << 9,
+            0xd75a0005,
+            (257 << 9) | (260 << 18),
+            0xd75a0006,
+            (257 << 9) | (260 << 18),
+            0xbf810000,
+        ]
+        .map(u32::to_le_bytes);
+        let p = crate::ir::build(code.as_flattened(), false, 7).unwrap();
+        let input = PsInput {
+            usage: Usage::Generic,
+            row: 3,
+            mask: 1,
+            attr: 0,
+            flat: false,
+            fp16: true,
+            pack2: false,
+            row2: 0,
+        };
+        let mut native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 7,
+            layout: vec![],
+            used: vec![],
+            code: vec![],
+            io: StageIo::Ps {
+                inputs: vec![input],
+                input_addr: 2,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+        };
+        let direct = raise(&p, &native).unwrap().interps;
+        assert_eq!(direct.len(), 2);
+        for (_, interp) in direct {
+            assert!(matches!(interp, Interp::Interpolated {
+                barycentric: Barycentric::PerspectiveCenter, first, ..
+            } if first == [(0, 0)]));
+        }
+
+        let StageIo::Ps { input_addr, .. } = &mut native.io else {
+            unreachable!()
+        };
+        *input_addr = 0;
+        let weighted = raise(&p, &native).unwrap().interps;
+        assert_eq!(weighted.len(), 3);
+        for (i, (site, interp)) in weighted.into_iter().enumerate() {
+            assert_eq!(site, (0, i));
+            assert!(matches!(interp, Interp::Weighted { .. }));
+        }
     }
 }

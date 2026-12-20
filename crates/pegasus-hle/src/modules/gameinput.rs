@@ -4,44 +4,66 @@
 //! - SDL3 runtime backend (`sdl`) when `SDL3.dll` is present, falling back to
 //!   XInput + native PlayStation HID (`host`, `playstation`).
 //! - Mouse & keyboard mapping (`mouse`) and legacy keyboard stand-in fallback
-//!   (`FALLBACK_BUTTONS`) whenever no physical pad is actively driven.
+//!   (`LEGACY_KB_BUTTONS`) whenever no physical pad is actively driven.
 //! - Optional deterministic script overlay on slot 0 (`script`) and diagnostic
 //!   pipeline telemetry (`stats`).
-//! - Dedicated poll and rumble worker threads isolating blocking host calls
-//!   from title-thread `IGameInput` queries.
-#![allow(non_snake_case)]
-// Title code calls these through the objects, passing pointers the real API
-// would trust.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+//! - Dedicated 250 Hz (`4 ms`) poll worker and asynchronous rumble worker
+//!   isolating blocking host calls from title-thread `IGameInput` queries.
+#![allow(clippy::not_unsafe_ptr_arg_deref, non_snake_case)]
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    Condvar, LazyLock, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use super::xasync::{E_INVALIDARG, E_NOTIMPL};
-use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+use super::xasync as xasync_err;
+use super::xgameruntime as xgr_abi;
+use xasync_err::{E_INVALIDARG, E_NOTIMPL};
+use xgr_abi::{HRESULT, S_OK};
+
+// Input backend & feature submodules
 pub(self) mod haptics;
 pub mod mouse;
-mod playstation;
+pub(self) mod playstation;
 pub(self) mod ps5_trigger;
 pub(crate) mod raw_mouse;
 pub(self) mod script;
 pub(self) mod sdl;
 pub(self) mod stats;
-mod taps;
+pub(self) mod taps;
 #[cfg(any(test, windows))]
 pub(self) mod touchpad;
 
-/// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
+/// Reports whether any native Sony HID controller (DualSense / DualShock 4) is attached.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Probes all four XInput slots once at startup for initial prompt icon selection.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController as xinput;
+    (0..PADS as u32).any(|slot| {
+        let mut raw = xinput::XINPUT_STATE::default();
+        // SAFETY: `raw` is an initialized stack `XINPUT_STATE`.
+        unsafe { xinput::XInputGetState(slot, &mut raw) == 0 }
+    })
+}
+
+/// Probes all four XInput slots once at startup for initial prompt icon selection.
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    // XInput is Windows-only; non-Windows targets rely on HID/SDL backends.
+    const HAS_XINPUT: bool = false;
+    HAS_XINPUT
 }
 
 mod pad_lifecycle {
@@ -57,7 +79,7 @@ mod pad_lifecycle {
         {
             super::playstation::stop_rumble()
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
             false
         }
@@ -92,7 +114,7 @@ mod pad_lifecycle {
         const CTRL_CLOSE_EVENT: u32 = 2;
         type CtrlCallback = unsafe extern "system" fn(u32) -> i32;
 
-        #[link(name = "kernel32")]
+        #[link(name = "kernel32", kind = "dylib")]
         unsafe extern "system" {
             fn SetConsoleCtrlHandler(routine: Option<CtrlCallback>, add_flag: i32) -> i32;
         }
@@ -118,55 +140,36 @@ pub use pad_lifecycle::halt_sony_rumble as stop_playstation_rumble;
 pub use pad_lifecycle::release_all_outputs as shutdown;
 pub(crate) use pad_lifecycle::touchpad_map_hooks_needed as playstation_touchpad_map_enabled;
 
-/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
-/// any of the four slots right now. Asked once at start for the prompt style:
-/// an empty slot can take up to ~67 ms to answer.
-#[cfg(windows)]
-pub fn xinput_pad_present() -> bool {
-    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
-    (0..4u32).any(|slot| {
-        let mut state = XINPUT_STATE::default();
-        // SAFETY: room for the state.
-        unsafe { XInputGetState(slot, &mut state) == 0 }
-    })
-}
+// GameInput ABI status codes (`FACILITY_GAMEINPUT = 0x38A`).
+pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as HRESULT;
+pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as HRESULT;
+pub const READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as HRESULT;
+pub const REFERENCE_TOO_OLD: HRESULT = 0x838A_0004_u32 as HRESULT;
+const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as HRESULT;
 
-#[cfg(not(windows))]
-pub fn xinput_pad_present() -> bool {
-    false
-}
-
-/// The documented errors.
-pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
-pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
-pub const READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as i32;
-pub const REFERENCE_TOO_OLD: HRESULT = 0x838A_0004_u32 as i32;
-const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-
-/// Input kinds (bits) our devices have.
-const KEYBOARD_KIND: u32 = 0x10;
-const GAMEPAD_KIND: u32 = 0x4_0000;
-/// Device status of a connected device: connected, input enabled.
-const STATUS_CONNECTED: u32 = 0x3;
+// `GameInputKind` and `GameInputDeviceStatus` masks.
+const KEYBOARD_KIND: u32 = 1 << 4;
+const GAMEPAD_KIND: u32 = 1 << 18;
+const STATUS_CONNECTED: u32 = 0x0000_0003;
 const ASYNC_ENUMERATION: u32 = 1;
 
-/// Gamepad buttons; the title maps each bit to one of its pad buttons.
-const MENU: u32 = 0x1;
-const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
-const B: u32 = 0x8;
-const X: u32 = 0x10;
-const Y: u32 = 0x20;
-const UP: u32 = 0x40;
-const DOWN: u32 = 0x80;
-const LEFT: u32 = 0x100;
-const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
-const RIGHT_STICK: u32 = 0x2000;
+// `GameInputGamepadButtons` bit flags consumed by title input decoders.
+const MENU: u32 = 1 << 0;
+const VIEW: u32 = 1 << 1;
+const A: u32 = 1 << 2;
+const B: u32 = 1 << 3;
+const X: u32 = 1 << 4;
+const Y: u32 = 1 << 5;
+const UP: u32 = 1 << 6;
+const DOWN: u32 = 1 << 7;
+const LEFT: u32 = 1 << 8;
+const RIGHT: u32 = 1 << 9;
+const LEFT_SHOULDER: u32 = 1 << 10;
+const RIGHT_SHOULDER: u32 = 1 << 11;
+const LEFT_STICK: u32 = 1 << 12;
+const RIGHT_STICK: u32 = 1 << 13;
 
-/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+// Logical slot layout: 4 host gamepads, 1 keyboard stand-in pad, 1 keyboard device.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
@@ -177,36 +180,60 @@ const DEVICES: usize = PADS + 2;
 const READING_RING_CAP: usize = 256;
 const POLL_CADENCE: Duration = Duration::from_millis(4);
 
-/// Legacy keyboard stand-in bindings when KB+M mode is disabled (`PEGASUS_CONTROLS=pad`).
-const LEGACY_KB_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Return
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+struct LegacyKeyBind {
+    vk: u8,
+    bit: u32,
+}
+
+const fn kb_bind(vk: u8, bit: u32) -> LegacyKeyBind {
+    LegacyKeyBind { vk, bit }
+}
+
+/// Legacy keyboard stand-in bindings used when KB+M mode is disabled (`PEGASUS_CONTROLS=pad`).
+const LEGACY_KB_BUTTONS: [LegacyKeyBind; 14] = [
+    kb_bind(0x0D, A),
+    kb_bind(0x08, B),
+    kb_bind(b'X', X),
+    kb_bind(b'Y', Y),
+    kb_bind(0x1B, MENU),
+    kb_bind(0x09, VIEW),
+    kb_bind(0x26, UP),
+    kb_bind(0x28, DOWN),
+    kb_bind(0x25, LEFT),
+    kb_bind(0x27, RIGHT),
+    kb_bind(b'Q', LEFT_SHOULDER),
+    kb_bind(b'E', RIGHT_SHOULDER),
+    kb_bind(b'F', LEFT_STICK),
+    kb_bind(b'H', RIGHT_STICK),
 ];
 
-/// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
+/// C-ABI `GameInputGamepadState` payload (`28` bytes): triggers `[0, 1]`, sticks `[-1, 1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
 }
+
+/// C-ABI `GameInputKeyState` payload (`12` bytes) for one held key.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+struct KeyState {
+    pub scan_code: u32,
+    pub code_point: u32,
+    pub virtual_key: u8,
+    pub dead_key: bool,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PadState>() == 28);
+    assert!(std::mem::size_of::<KeyState>() == 12);
+};
 
 const ACTIVE_ANALOG_THRESHOLD: f32 = 0.25;
 
@@ -222,46 +249,51 @@ fn pad_has_input(pad: &PadState) -> bool {
 }
 
 /// Latches `true` once any physical host gamepad reports active input.
-static HOST_PAD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_PAD_SEEN: AtomicBool = AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+const PAD_HOLD_WINDOW_US: u64 = 300_000;
 
-impl PadActivity {
-    const fn new() -> Self {
-        Self([const { AtomicU64::new(0) }; PADS])
-    }
+struct SlotActivityLease {
+    expires_us: [AtomicU64; PADS],
+}
 
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad_has_input(pad) {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+impl SlotActivityLease {
+    const fn empty() -> Self {
+        Self {
+            expires_us: [const { AtomicU64::new(0) }; PADS],
         }
     }
 
-    fn gone(&self, slot: usize) {
-        self.0[slot].store(0, Ordering::Relaxed);
+    fn record(&self, slot_idx: usize, pad: &PadState, stamp_us: u64) {
+        if pad_has_input(pad) {
+            let deadline = stamp_us.saturating_add(PAD_HOLD_WINDOW_US);
+            self.expires_us[slot_idx].store(deadline, Ordering::Relaxed);
+        }
     }
 
-    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+    fn clear_slot(&self, slot_idx: usize) {
+        self.expires_us[slot_idx].store(0, Ordering::Relaxed);
+    }
+
+    fn allows_kbm(&self, mode: mouse::ControlsMode, host_used_before: bool, stamp_us: u64) -> bool {
+        use mouse::ControlsMode as Mode;
         match mode {
-            mouse::ControlsMode::Auto => !self
-                .0
+            Mode::Mnk => true,
+            Mode::Pad => !host_used_before,
+            Mode::Auto => self
+                .expires_us
                 .iter()
-                .any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
-            // Preserve the legacy keyboard stand-in in pad mode.
-            mouse::ControlsMode::Pad => !ever_used,
+                .all(|slot_until| stamp_us >= slot_until.load(Ordering::Relaxed)),
         }
     }
 }
 
-static ACTIVITY: PadActivity = PadActivity::new();
+static PAD_LEASE: SlotActivityLease = SlotActivityLease::empty();
 
-fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(
-        mouse::controls_mode(),
-        HOST_PAD_SEEN.load(Ordering::Relaxed),
-        now(),
-    )
+pub(self) fn maps_keys() -> bool {
+    let mode = mouse::controls_mode();
+    let seen = HOST_PAD_SEEN.load(Ordering::Relaxed);
+    PAD_LEASE.allows_kbm(mode, seen, now())
 }
 
 /// Per-slot atomic packet counters drained periodically by `stats::emit_report`.
@@ -311,54 +343,40 @@ impl HostPacketTracker {
             self.last_edges[slot] = edge_bits;
         }
 
-        ACTIVITY.observe(slot, pad, now());
+        PAD_LEASE.record(slot, pad, now());
         if pad_has_input(pad) {
             if mouse::controls_mode() != mouse::ControlsMode::Mnk {
                 pegasus_game::prompts::hook::set_active_input(true, playstation_pad_present());
             }
             if !HOST_PAD_SEEN.swap(true, Ordering::Relaxed) {
-                tracing::debug!(slot, "input: first activity on a host pad");
+                tracing::debug!(slot, "physical gamepad activity detected");
             }
         }
     }
 
     pub(super) fn mark_disconnected(&mut self, slot: usize) {
         if self.last_packet[slot].take().is_some() {
-            ACTIVITY.gone(slot);
+            PAD_LEASE.clear_slot(slot);
         }
     }
 }
 
-/// One key held down: scan code (0xE0xx when extended), character, key.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
-    scan_code: u32,
-    code_point: u32,
-    virtual_key: u8,
-    dead_key: bool,
-}
-
-const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
+/// Callback invoked on the dedicated rumble thread with `(slot, low_u16, high_u16)`.
+type RumbleSink = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 /// Host device provider abstraction implemented by SDL3, XInput, and scripted wrappers.
 trait Source: Send {
-    /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
-    /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Produces a standalone callback invoked by the asynchronous rumble worker thread.
     fn create_rumble_sink(&self) -> RumbleSink;
 }
-
-type RumbleSink = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn synthesize_keyboard_pad(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
     let key_axis = |vk: u8| -> f32 {
-        if keys.iter().any(|k| k.virtual_key == vk) {
+        if keys.iter().any(|entry| entry.virtual_key == vk) {
             1.0
         } else {
             0.0
@@ -366,8 +384,8 @@ fn synthesize_keyboard_pad(keys: &[KeyState]) -> PadState {
     };
     let buttons = LEGACY_KB_BUTTONS
         .iter()
-        .filter(|&&(vk, _)| key_axis(vk) != 0.0)
-        .fold(0u32, |mask, &(_, bit)| mask | bit);
+        .filter(|bind| key_axis(bind.vk) != 0.0)
+        .fold(0u32, |mask, bind| mask | bind.bit);
     PadState {
         buttons,
         left_trigger: key_axis(b'Z'),
@@ -402,10 +420,10 @@ fn auto_a_active_at(auto_a_secs: u64, elapsed: Duration) -> bool {
 }
 
 fn auto_a_down() -> bool {
-    static AUTO_A: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    static AUTO_A: LazyLock<u64> = LazyLock::new(|| {
         pegasus_core::env::var("PEGASUS_AUTO_A")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
             .unwrap_or(0)
     });
     let secs = *AUTO_A;
@@ -414,8 +432,7 @@ fn auto_a_down() -> bool {
     }
     static START: Mutex<Option<Instant>> = Mutex::new(None);
     let mut start = lock(&START);
-    let prewarming = pegasus_gpu::pipeline::input_held();
-    if prewarming {
+    if pegasus_gpu::pipeline::input_held() {
         *start = None;
         return false;
     }
@@ -436,7 +453,7 @@ pub(crate) const DIAG_SNAPSHOT_HOTKEY_VK: u8 = 0x79; // VK_F10
 ///   from the key vector delivered to the title.
 fn filter_snapshot_hotkey_with(
     mut held_keys: Vec<KeyState>,
-    prev_down: &std::sync::atomic::AtomicBool,
+    prev_down: &AtomicBool,
     capturing_rebind: bool,
     on_trigger: impl FnOnce(),
 ) -> Vec<KeyState> {
@@ -459,7 +476,6 @@ fn filter_snapshot_hotkey_with(
 /// diagnostic builds, swallowing the key from title visibility unless `F1 -> Controls`
 /// is actively capturing a keybind.
 fn filter_snapshot_hotkey(held_keys: Vec<KeyState>) -> Vec<KeyState> {
-    use std::sync::atomic::AtomicBool;
     static F10_DOWN: AtomicBool = AtomicBool::new(false);
     filter_snapshot_hotkey_with(held_keys, &F10_DOWN, mouse::is_capturing_rebind(), || {
         let _ = pegasus_gpu::diag_snapshot::on_key();
@@ -470,7 +486,6 @@ fn filter_snapshot_hotkey(held_keys: Vec<KeyState>) -> Vec<KeyState> {
 /// on rising edge and strips `F2` from keys delivered to the title.
 fn filter_perf_hotkey(mut held_keys: Vec<KeyState>) -> Vec<KeyState> {
     use pegasus_gpu::overlay::perf;
-    use std::sync::atomic::AtomicBool;
     const VK_SHIFT: u8 = 0x10;
     const VK_LSHIFT: u8 = 0xA0;
     const VK_RSHIFT: u8 = 0xA1;
@@ -499,7 +514,6 @@ fn filter_perf_hotkey(mut held_keys: Vec<KeyState>) -> Vec<KeyState> {
 #[cfg(feature = "diagnostics")]
 fn filter_diagnostic_hotkeys(mut held_keys: Vec<KeyState>) -> Vec<KeyState> {
     use pegasus_gpu::{capture, passrec};
-    use std::sync::atomic::AtomicBool;
     const VK_F7: u8 = 0x76;
     const VK_F8: u8 = 0x77;
     static F7_DOWN: AtomicBool = AtomicBool::new(false);
@@ -551,13 +565,13 @@ fn vk_to_menu_action(vk: u8) -> u32 {
 }
 
 fn pad_to_menu_actions(pad: &PadState) -> u32 {
-    const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-    const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+    const MENU_CHORDS: [u32; 2] = [VIEW | MENU, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW];
     const STICK_NAV_THRESHOLD: f32 = 0.5;
 
     let mut mask = 0u32;
-    if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-        || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
+    if MENU_CHORDS
+        .iter()
+        .any(|&chord| (pad.buttons & chord) == chord)
     {
         mask |= crate::settings::TOGGLE;
     }
@@ -620,8 +634,6 @@ fn poll_settings_menu(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> boo
 #[cfg(test)]
 #[test]
 fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
-    // 0.35 with the chord drifting on one axis was the pre-rewrite input; 0.40
-    // on every axis is the rewrite's. Both sit above the 0.25 analog threshold.
     for (drift, chord_on_one_axis) in [(0.35f32, true), (0.40, false)] {
         let base = Instant::now();
         let shortly = base + Duration::from_millis(20);
@@ -630,7 +642,7 @@ fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
             left_x: drift,
             right_y: -drift,
             left_trigger: drift,
-            ..PadState::default()
+            ..Default::default()
         };
 
         let close_with_drift = make_drifting(B);
@@ -669,7 +681,7 @@ fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
             PadState {
                 buttons: MENU | VIEW,
                 left_x: drift,
-                ..PadState::default()
+                ..Default::default()
             }
         } else {
             make_drifting(VIEW | MENU)
@@ -698,66 +710,70 @@ fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
     }
 }
 
-#[repr(C)]
-struct Table<const N: usize>([*const (); N]);
-// SAFETY: function addresses only.
-unsafe impl<const N: usize> Sync for Table<N> {}
+// ============================================================================
+// Clean-room COM vtables, device descriptors, reading ring, and polling hub
+// ============================================================================
 
-/// The input object; one per hub.
+#[repr(C)]
+struct VTable<const SLOTS: usize>([*const (); SLOTS]);
+
+// SAFETY: Immutable table of static extern "system" function pointers.
+unsafe impl<const SLOTS: usize> Sync for VTable<SLOTS> {}
+
+/// Static `IGameInput` COM root object returned by `GameInputCreate`.
 #[repr(C)]
 pub struct Object {
-    vtable: &'static Table<22>,
-    hub: *const Hub,
+    vtbl: &'static VTable<22>,
+    engine: *const Hub,
 }
 
+/// Static `IGameInputDevice` COM object representing one logical slot (`0..DEVICES`).
 #[repr(C)]
 pub struct Device {
-    vtable: &'static Table<21>,
-    hub: *const Hub,
-    index: usize,
-    info: DeviceInfo,
+    vtbl: &'static VTable<21>,
+    engine: *const Hub,
+    slot_id: usize,
+    descriptor: DeviceDescriptor,
 }
 
-/// What a device says about itself. The title reads `id` (+0x20); the rest
-/// follows the public layout and is zero where we have nothing to say.
+/// C-ABI `GameInputDeviceInfo` header (`device_id` at `+0x20`).
 #[repr(C)]
 #[derive(Default)]
-#[allow(dead_code)] // read by title code
-struct DeviceInfo {
-    size: u32,
-    vendor: u16,
-    product: u16,
-    revision: u16,
-    interface: u8,
-    collection: u8,
-    usage: [u16; 2],
-    versions: [u16; 8],
-    id: [u8; 32],
-    root_id: [u8; 32],
-    family: i32,
-    capabilities: u32,
-    supported_input: u32,
-    rumble_motors: u32,
-    /// Counts and optional detail pointers.
-    rest: [u64; 26],
+#[allow(dead_code)] // Fields read by title code across COM ABI boundary
+struct DeviceDescriptor {
+    info_size: u32,
+    vendor_id: u16,
+    product_id: u16,
+    revision_num: u16,
+    interface_num: u8,
+    collection_num: u8,
+    usage_pair: [u16; 2],
+    fw_versions: [u16; 8],
+    device_id: [u8; 32],
+    root_device_id: [u8; 32],
+    device_family: i32,
+    capability_flags: u32,
+    supported_kinds: u32,
+    rumble_motor_mask: u32,
+    trailing_fields: [u64; 26],
 }
 
-const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
+const _: () = assert!(std::mem::offset_of!(DeviceDescriptor, device_id) == 0x20);
 
-fn kind(index: usize) -> u32 {
-    if index == KEYBOARD {
+const fn slot_input_kind(slot_id: usize) -> u32 {
+    if slot_id == KEYBOARD {
         KEYBOARD_KIND
     } else {
         GAMEPAD_KIND
     }
 }
 
-fn device_rumble_mask(index: usize) -> u32 {
-    if index >= PADS {
+fn slot_rumble_mask(slot_id: usize) -> u32 {
+    if slot_id >= PADS {
         return 0;
     }
-    // Expose low/high motors, plus impulse trigger bits whenever DualSense hooks
-    // remain enabled so hot-plugged Sony pads still receive trigger rumble data.
+    // Advertise low/high motors plus impulse-trigger bits when DualSense trigger
+    // hooks are active so hot-plugged Sony controllers receive trigger levels.
     if playstation::trigger_hooks_wanted() {
         0x0F
     } else {
@@ -766,140 +782,357 @@ fn device_rumble_mask(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
-        let mut id = [0; 32];
-        id[..4].copy_from_slice(b"pgvi");
-        id[31] = index as u8 + 1;
-        let info = DeviceInfo {
-            size: size_of::<DeviceInfo>() as u32,
-            id,
-            root_id: id,
-            supported_input: kind(index),
-            rumble_motors: device_rumble_mask(index),
+    fn build_unlinked(slot_id: usize) -> Self {
+        let mut device_id = [0u8; 32];
+        device_id[..4].copy_from_slice(b"pgvi");
+        device_id[31] = (slot_id as u8) + 1;
+        let descriptor = DeviceDescriptor {
+            info_size: std::mem::size_of::<DeviceDescriptor>() as u32,
+            device_id,
+            root_device_id: device_id,
+            supported_kinds: slot_input_kind(slot_id),
+            rumble_motor_mask: slot_rumble_mask(slot_id),
             ..Default::default()
         };
-        Device {
-            vtable: &DEVICE,
-            hub: std::ptr::null(),
-            index,
-            info,
+        Self {
+            vtbl: &com_api::DEVICE_VTBL,
+            engine: std::ptr::null(),
+            slot_id,
+            descriptor,
         }
     }
 
-    fn hub(&self) -> &'static Hub {
-        // SAFETY: set by `Hub::new`; hubs are never freed.
-        unsafe { &*self.hub }
+    #[inline]
+    fn owner_hub(&self) -> &'static Hub {
+        // SAFETY: Populated during `Hub::allocate_static` prior to sharing; hubs live `'static`.
+        unsafe { &*self.engine }
     }
 }
 
 #[derive(PartialEq)]
-enum Value {
-    Pad(PadState),
-    Keys(Vec<KeyState>),
+enum ReadingPayload {
+    Gamepad(PadState),
+    Keyboard(Vec<KeyState>),
 }
 
+/// Heap-allocated, COM-reference-counted `IGameInputReading`.
 #[repr(C)]
 pub struct Reading {
-    vtable: &'static Table<25>,
-    refs: AtomicU32,
-    device: *const Device,
-    sequence: u64,
-    timestamp: u64,
-    value: Value,
+    vtbl: &'static VTable<25>,
+    ref_count: AtomicU32,
+    owner_device: *const Device,
+    seq_num: u64,
+    stamp_us: u64,
+    payload: ReadingPayload,
 }
 
 impl Reading {
-    fn kind(&self) -> u32 {
-        match self.value {
-            Value::Pad(_) => GAMEPAD_KIND,
-            Value::Keys(_) => KEYBOARD_KIND,
+    #[inline]
+    fn kind_bits(&self) -> u32 {
+        match self.payload {
+            ReadingPayload::Gamepad(_) => GAMEPAD_KIND,
+            ReadingPayload::Keyboard(_) => KEYBOARD_KIND,
         }
+    }
+
+    #[inline]
+    fn retain_ref(&self) -> u32 {
+        self.ref_count.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
-/// A counted reference to a reading.
-struct Ref(NonNull<Reading>);
+/// Owning smart handle for one reference to a heap-boxed [`Reading`].
+struct ReadingHandle(NonNull<Reading>);
 
-impl Ref {
-    fn new(reading: Reading) -> Ref {
-        Ref(NonNull::from(Box::leak(Box::new(reading))))
+impl ReadingHandle {
+    fn allocate(
+        owner_device: *const Device,
+        seq_num: u64,
+        stamp_us: u64,
+        payload: ReadingPayload,
+    ) -> Self {
+        let boxed = Box::new(Reading {
+            vtbl: &com_api::READING_VTBL,
+            ref_count: AtomicU32::new(1),
+            owner_device,
+            seq_num,
+            stamp_us,
+            payload,
+        });
+        Self(NonNull::from(Box::leak(boxed)))
     }
 
-    /// Another reference, for the title.
-    fn share(&self) -> *const Reading {
-        reading_add_ref(self.0.as_ptr());
+    fn export_com_ref(&self) -> *const Reading {
+        self.retain_ref();
         self.0.as_ptr()
     }
 }
 
-impl Deref for Ref {
+impl Deref for ReadingHandle {
     type Target = Reading;
-    fn deref(&self) -> &Reading {
-        // SAFETY: we hold a reference, so it is alive.
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: Live reference count >= 1 guarantees valid backing allocation.
         unsafe { self.0.as_ref() }
     }
 }
 
-impl Drop for Ref {
+impl Drop for ReadingHandle {
     fn drop(&mut self) {
-        reading_release(self.0.as_ptr());
+        com_api::release_reading_raw(self.0.as_ptr());
     }
 }
 
-type DeviceCallback = extern "system" fn(u64, *mut c_void, *const Device, u64, u32, u32);
+type DeviceStatusFn = extern "system" fn(u64, *mut c_void, *const Device, u64, u32, u32);
 
 #[derive(Clone, Copy)]
-struct Registration {
+struct DeviceWatcher {
     token: u64,
-    /// One device's address, or 0 for any.
-    device: usize,
-    kind: u32,
-    status: u32,
-    context: usize,
-    callback: DeviceCallback,
+    target_device_addr: usize,
+    kind_mask: u32,
+    status_mask: u32,
+    user_ctx: usize,
+    handler: DeviceStatusFn,
 }
 
-impl Registration {
-    fn matches(&self, devices: &[Device; DEVICES], index: usize) -> bool {
-        kind(index) & self.kind != 0
-            && (self.device == 0 || self.device == &devices[index] as *const Device as usize)
+impl DeviceWatcher {
+    fn matches_channel(&self, nodes: &[Device; DEVICES], slot_id: usize) -> bool {
+        if (slot_input_kind(slot_id) & self.kind_mask) == 0 {
+            return false;
+        }
+        self.target_device_addr == 0
+            || self.target_device_addr == (&raw const nodes[slot_id] as usize)
     }
 
-    fn event(&self, device: usize, timestamp: u64, current: u32, previous: u32) -> Event {
-        Event {
-            registration: *self,
-            device,
-            timestamp,
-            current,
-            previous,
+    fn notice(
+        &self,
+        slot_id: usize,
+        stamp_us: u64,
+        new_status: u32,
+        old_status: u32,
+    ) -> DeviceNotice {
+        DeviceNotice {
+            watcher: *self,
+            slot_id,
+            stamp_us,
+            new_status,
+            old_status,
         }
     }
 }
 
-struct Event {
-    registration: Registration,
-    device: usize,
-    timestamp: u64,
-    current: u32,
-    previous: u32,
+struct DeviceNotice {
+    watcher: DeviceWatcher,
+    slot_id: usize,
+    stamp_us: u64,
+    new_status: u32,
+    old_status: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InFlightDispatch {
+    token: u64,
+    thread_id: ThreadId,
 }
 
 #[derive(Default)]
-struct Slot {
-    connected: bool,
-    sequence: u64,
-    history: VecDeque<Ref>,
+struct DeviceChannel {
+    attached: bool,
+    head_seq: u64,
+    ring: VecDeque<ReadingHandle>,
 }
 
-struct State {
-    mapped: bool,
-    taps: [taps::Taps; FALLBACK + 1],
-    slots: [Slot; DEVICES],
-    callbacks: Vec<Registration>,
-    /// Asynchronous enumerations, delivered by the next poll.
-    pending: Vec<Event>,
-    /// Device callbacks running now: token and thread.
-    running: Vec<(u64, ThreadId)>,
+impl DeviceChannel {
+    fn latest_for_kind(&self, kind_mask: u32) -> Option<&ReadingHandle> {
+        self.ring
+            .back()
+            .filter(|entry| (entry.kind_bits() & kind_mask) != 0)
+    }
+
+    fn contains_sequence(&self, seq_num: u64) -> bool {
+        self.ring
+            .front()
+            .is_some_and(|oldest| seq_num >= oldest.seq_num)
+    }
+
+    fn find_relative(
+        &self,
+        ref_seq: u64,
+        kind_mask: u32,
+        search_forward: bool,
+    ) -> Option<&ReadingHandle> {
+        let matches = |entry: &&ReadingHandle| (entry.kind_bits() & kind_mask) != 0;
+        if search_forward {
+            self.ring
+                .iter()
+                .filter(|entry| entry.seq_num > ref_seq)
+                .find(matches)
+        } else {
+            self.ring
+                .iter()
+                .rev()
+                .filter(|entry| entry.seq_num < ref_seq)
+                .find(matches)
+        }
+    }
+
+    fn find_at_or_before(&self, timestamp_us: u64) -> Option<&ReadingHandle> {
+        self.ring
+            .iter()
+            .rev()
+            .find(|entry| entry.stamp_us <= timestamp_us)
+    }
+
+    fn push_reading(
+        &mut self,
+        device_ptr: *const Device,
+        slot_id: usize,
+        stamp_us: u64,
+        payload: ReadingPayload,
+    ) {
+        self.head_seq += 1;
+        if let ReadingPayload::Gamepad(ref pad) = payload {
+            stats::record_pad_transition(slot_id, self.head_seq, stamp_us, pad);
+        }
+        if self.ring.len() >= READING_RING_CAP {
+            let _ = self.ring.pop_front();
+        }
+        self.ring.push_back(ReadingHandle::allocate(
+            device_ptr,
+            self.head_seq,
+            stamp_us,
+            payload,
+        ));
+    }
+}
+
+struct InputRegistry {
+    kbm_mapped: bool,
+    tap_holds: [taps::Taps; FALLBACK + 1],
+    channels: [DeviceChannel; DEVICES],
+    watchers: Vec<DeviceWatcher>,
+    queued_notices: Vec<DeviceNotice>,
+    active_dispatches: Vec<InFlightDispatch>,
+}
+
+impl InputRegistry {
+    fn new() -> Self {
+        Self {
+            kbm_mapped: true,
+            tap_holds: std::array::from_fn(|_| taps::Taps::default()),
+            channels: std::array::from_fn(|_| DeviceChannel::default()),
+            watchers: Vec::new(),
+            queued_notices: Vec::new(),
+            active_dispatches: Vec::new(),
+        }
+    }
+
+    fn remove_watcher(&mut self, token: u64) {
+        self.watchers.retain(|w| w.token != token);
+        self.queued_notices.retain(|n| n.watcher.token != token);
+    }
+
+    fn ingest_poll(
+        &mut self,
+        nodes: &[Device; DEVICES],
+        host_pads: [Option<PadState>; PADS],
+        host_keys: Vec<KeyState>,
+        input_blocked: bool,
+    ) -> Vec<DeviceNotice> {
+        let stamp_us = now();
+        let mut notices = std::mem::take(&mut self.queued_notices);
+        let (pads, keys) = if input_blocked {
+            (
+                host_pads.map(|slot| slot.map(|_| PadState::default())),
+                Vec::new(),
+            )
+        } else {
+            (host_pads, host_keys)
+        };
+        let has_host_pad = pads.iter().any(Option::is_some);
+        let map_active = !input_blocked && maps_keys();
+        if self.kbm_mapped != map_active {
+            self.kbm_mapped = map_active;
+            mouse::flush_pending_motion();
+        }
+        let synth = if map_active {
+            synthesize_keyboard_pad(&keys)
+        } else {
+            PadState::default()
+        };
+        if map_active
+            && mouse::controls_mode() != mouse::ControlsMode::Pad
+            && (!keys.is_empty() || pad_has_input(&synth))
+        {
+            pegasus_game::prompts::hook::set_active_input(false, false);
+        }
+        let captured_kbm = map_active && mouse::mouse_captured();
+        let stand_in = (!has_host_pad).then(PadState::default);
+        for (slot_id, slot_pad) in pads.into_iter().chain([stand_in]).enumerate() {
+            let overlay =
+                self.tap_holds[slot_id].poll(synth, captured_kbm && slot_pad.is_some(), stamp_us);
+            let merged = slot_pad.map(|base| merge_keyboard_overlay(base, &overlay));
+            self.commit_channel(
+                nodes,
+                slot_id,
+                merged.map(ReadingPayload::Gamepad),
+                stamp_us,
+                &mut notices,
+            );
+        }
+        self.commit_channel(
+            nodes,
+            KEYBOARD,
+            Some(ReadingPayload::Keyboard(keys)),
+            stamp_us,
+            &mut notices,
+        );
+        notices
+    }
+
+    fn commit_channel(
+        &mut self,
+        nodes: &[Device; DEVICES],
+        slot_id: usize,
+        incoming: Option<ReadingPayload>,
+        stamp_us: u64,
+        notices: &mut Vec<DeviceNotice>,
+    ) {
+        let chan = &mut self.channels[slot_id];
+        let prev_attached = chan.attached;
+        chan.attached = incoming.is_some();
+
+        if let Some(payload) = incoming {
+            let changed = !prev_attached
+                || chan
+                    .ring
+                    .back()
+                    .is_none_or(|latest| latest.payload != payload);
+            if changed {
+                chan.push_reading(&raw const nodes[slot_id], slot_id, stamp_us, payload);
+            }
+        }
+
+        if prev_attached != chan.attached {
+            tracing::debug!(
+                slot = slot_id,
+                connected = chan.attached,
+                "gameinput: device status transition"
+            );
+            let (new_status, old_status) = if prev_attached {
+                (0, STATUS_CONNECTED)
+            } else {
+                (STATUS_CONNECTED, 0)
+            };
+            for watcher in &self.watchers {
+                if (watcher.status_mask & STATUS_CONNECTED) != 0
+                    && watcher.matches_channel(nodes, slot_id)
+                {
+                    notices.push(watcher.notice(slot_id, stamp_us, new_status, old_status));
+                }
+            }
+        }
+    }
 }
 
 /// Lock-free mailbox holding the latest pending motor command per pad slot.
@@ -935,81 +1168,71 @@ impl RumbleMailbox {
     }
 }
 
+/// Process-lifetime GameInput hub owning the COM root, device descriptors,
+/// host input backend, asynchronous rumble queue, and reading rings.
 pub struct Hub {
-    object: Object,
-    devices: [Device; DEVICES],
-    /// Apart from the state: XInput can be slow, and the title reads
-    /// readings every frame.
-    source: Mutex<Box<dyn Source>>,
-    /// Dedicated motor output sink owned exclusively by the rumble worker thread.
+    com_root: Object,
+    device_nodes: [Device; DEVICES],
+    backend: Mutex<Box<dyn Source>>,
     rumble_sink: Mutex<RumbleSink>,
-    /// Latest queued motor levels per slot waiting to be flushed asynchronously.
     rumble_queue: RumbleMailbox,
-    state: Mutex<State>,
-    /// A device callback returned.
-    returned: Condvar,
+    registry: Mutex<InputRegistry>,
+    dispatch_done: Condvar,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-// SAFETY: the back pointers are set before the hub is shared and never
-// change; what changes sits behind the mutex or is atomic.
+// SAFETY: Back-pointers are written once during `Hub::allocate_static` before publication;
+// all mutable fields live inside `Mutex`es or atomic storage.
 unsafe impl Send for Hub {}
-// SAFETY: as above.
+// SAFETY: Same synchronization invariant as `Send`.
 unsafe impl Sync for Hub {}
 
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static CLOCK_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Microseconds, the clock of every timestamp we hand out.
+/// Monotonic microsecond clock backing all GameInput timestamps.
 fn now() -> u64 {
-    START.elapsed().as_micros() as u64
+    CLOCK_ORIGIN.elapsed().as_micros() as u64
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Box::into_raw(Box::new(Hub {
-            object: Object {
-                vtable: &INPUT,
-                hub: std::ptr::null(),
+    fn allocate_static(source: Box<dyn Source>) -> &'static Self {
+        let sink = source.create_rumble_sink();
+        let raw_ptr = Box::into_raw(Box::new(Self {
+            com_root: Object {
+                vtbl: &com_api::INPUT_VTBL,
+                engine: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
-            rumble_sink: Mutex::new(source.create_rumble_sink()),
+            device_nodes: std::array::from_fn(Device::build_unlinked),
+            backend: Mutex::new(source),
+            rumble_sink: Mutex::new(sink),
             rumble_queue: RumbleMailbox::new(),
-            source: Mutex::new(source),
-            state: Mutex::new(State {
-                mapped: true,
-                taps: Default::default(),
-                slots: Default::default(),
-                callbacks: Vec::new(),
-                pending: Vec::new(),
-                running: Vec::new(),
-            }),
-            returned: Condvar::new(),
+            registry: Mutex::new(InputRegistry::new()),
+            dispatch_done: Condvar::new(),
         }));
-        // SAFETY: just allocated and never freed; nothing else sees it yet.
+        // SAFETY: Exclusive raw pointer initialized before leaking to `'static`.
         unsafe {
-            (*hub).object.hub = hub;
-            for device in &mut (*hub).devices {
-                device.hub = hub;
+            (*raw_ptr).com_root.engine = raw_ptr;
+            for node in &mut (*raw_ptr).device_nodes {
+                node.engine = raw_ptr;
             }
-            &*hub
+            &*raw_ptr
         }
     }
 
-    /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+    fn spawn_workers(source: Box<dyn Source>) -> &'static Self {
+        let hub = Self::allocate_static(source);
         pegasus_gpu::on_every_report(stats::emit_report);
         pegasus_gpu::queue::on_present(stats::on_present);
-        hub.poll();
+        hub.poll_cycle();
         std::thread::spawn(move || {
             pegasus_tracy::thread_name("pegasus-gameinput-poll");
             crate::modules::placement::pin_title_thread();
             loop {
                 std::thread::sleep(POLL_CADENCE);
-                hub.poll();
+                hub.poll_cycle();
             }
         });
         std::thread::spawn(move || {
@@ -1022,50 +1245,25 @@ impl Hub {
         hub
     }
 
+    #[inline]
+    fn registry(&self) -> MutexGuard<'_, InputRegistry> {
+        lock(&self.registry)
+    }
+
     fn flush_rumble(&self) {
         let mut sink = lock(&self.rumble_sink);
         self.rumble_queue.flush_into(&mut sink);
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
+    fn slot_of(&self, device_ptr: *const Device) -> Option<usize> {
+        self.device_nodes
+            .iter()
+            .position(|node| std::ptr::eq(node, device_ptr))
     }
 
-    /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    fn poll_cycle(&self) {
         stats::record_poll_start();
-        let (pads, raw_keys) = {
-            let lock_start = Instant::now();
-            let mut source = lock(&self.source);
-            let lock_wait = lock_start.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            if auto_a_down() {
-                let mut any = false;
-                for p in pads.iter_mut().flatten() {
-                    p.buttons |= A;
-                    any = true;
-                }
-                if !any {
-                    pads[0] = Some(PadState {
-                        buttons: A,
-                        ..Default::default()
-                    });
-                }
-            }
-            // `PEGASUS_TRAINER=1`: publish host gamepad state to the shared trainer IPC page and
-            // mask menu-navigation buttons from the title while an external mod menu holds focus.
-            let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
-            let held_by_trainer = trainer_bridge::sync_buttons(all_buttons);
-            if held_by_trainer != 0 {
-                for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !held_by_trainer;
-                }
-            }
-            let kb_start = Instant::now();
-            let sampled_keys = source.keys();
-            stats::record_host_poll(lock_wait, kb_start.elapsed());
-            (pads, sampled_keys)
-        };
+        let (pads, raw_keys) = self.sample_backend();
         if mod_bridge::is_registered() {
             let raw_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             mod_bridge::publish_poll_input(raw_buttons, &raw_keys);
@@ -1074,146 +1272,81 @@ impl Hub {
         let raw_keys = filter_diagnostic_hotkeys(raw_keys);
         let raw_keys = filter_snapshot_hotkey(raw_keys);
         let mut keys = filter_perf_hotkey(raw_keys);
-        // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay, an active mod menu, or pipeline prewarm owns input.
         let settings_blocked = poll_settings_menu(&pads, &keys);
         let mod_blocked = mod_bridge::is_input_captured();
         let blocked = settings_blocked || mod_blocked || pegasus_gpu::pipeline::input_held();
         keys.retain(|k| k.virtual_key != SETTINGS_HOTKEY_VK);
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let pending_notices = self
+            .registry()
+            .ingest_poll(&self.device_nodes, pads, keys, blocked);
         stats::mark_poll_complete();
-        self.deliver(events);
+        self.dispatch_notices(pending_notices);
     }
 
-    /// Runs callbacks, never under our lock: they call back into us. One
-    /// unregistered since the event was taken does not run, and
-    /// `UnregisterCallback` waits for one that runs.
-    fn deliver(&self, events: Vec<Event>) {
-        let me = std::thread::current().id();
-        for e in events {
-            let r = e.registration;
+    fn sample_backend(&self) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+        let lock_start = Instant::now();
+        let mut source = lock(&self.backend);
+        let lock_wait = lock_start.elapsed();
+        let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|idx| source.pad(idx));
+        if auto_a_down() {
+            let mut any_pad = false;
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons |= A;
+                any_pad = true;
+            }
+            if !any_pad {
+                pads[0] = Some(PadState {
+                    buttons: A,
+                    ..Default::default()
+                });
+            }
+        }
+        // `PEGASUS_TRAINER=1`: publish combined pad buttons to the IPC page and
+        // mask menu-navigation bits whenever an external trainer holds focus.
+        let combined_btns = pads.iter().flatten().fold(0u32, |acc, st| acc | st.buttons);
+        let suppressed_bits = trainer_bridge::sync_buttons(combined_btns);
+        if suppressed_bits != 0 {
+            let keep_mask = !suppressed_bits;
+            for state in pads.iter_mut().flatten() {
+                state.buttons &= keep_mask;
+            }
+        }
+        let kb_start = Instant::now();
+        let sampled_keys = source.keys();
+        stats::record_host_poll(lock_wait, kb_start.elapsed());
+        (pads, sampled_keys)
+    }
+
+    /// Invokes device status callbacks outside the registry lock so re-entrant
+    /// queries and `UnregisterCallback` waits never deadlock.
+    fn dispatch_notices(&self, notices: Vec<DeviceNotice>) {
+        let caller_tid = std::thread::current().id();
+        for item in notices {
+            let reg = item.watcher;
+            let ticket = InFlightDispatch {
+                token: reg.token,
+                thread_id: caller_tid,
+            };
             {
-                let mut state = self.state();
-                if !state.callbacks.iter().any(|c| c.token == r.token) {
+                let mut guard = self.registry();
+                if !guard.watchers.iter().any(|w| w.token == reg.token) {
                     continue;
                 }
-                state.running.push((r.token, me));
+                guard.active_dispatches.push(ticket);
             }
-            (r.callback)(
-                r.token,
-                r.context as *mut c_void,
-                &self.devices[e.device],
-                e.timestamp,
-                e.current,
-                e.previous,
+            (reg.handler)(
+                reg.token,
+                reg.user_ctx as *mut c_void,
+                &raw const self.device_nodes[item.slot_id],
+                item.stamp_us,
+                item.new_status,
+                item.old_status,
             );
-            let mut state = self.state();
-            if let Some(i) = state.running.iter().position(|&x| x == (r.token, me)) {
-                state.running.swap_remove(i);
+            let mut guard = self.registry();
+            if let Some(pos) = guard.active_dispatches.iter().position(|x| *x == ticket) {
+                guard.active_dispatches.swap_remove(pos);
             }
-            self.returned.notify_all();
-        }
-    }
-
-    fn index(&self, device: *const Device) -> Option<usize> {
-        self.devices.iter().position(|d| std::ptr::eq(d, device))
-    }
-}
-
-impl State {
-    fn poll(
-        &mut self,
-        devices: &[Device; DEVICES],
-        mut pads: [Option<PadState>; PADS],
-        mut keys: Vec<KeyState>,
-        blocked: bool,
-    ) -> Vec<Event> {
-        let now = now();
-        let mut events = std::mem::take(&mut self.pending);
-        if blocked {
-            pads = pads.map(|p| p.map(|_| PadState::default()));
-            keys.clear();
-        }
-        let any_pad = pads.iter().any(Option::is_some);
-        let mapped = !blocked && maps_keys();
-        if std::mem::replace(&mut self.mapped, mapped) != mapped {
-            // Relative mouse packets received during the other device's turn
-            // must not all become one turn of the camera on hand-off.
-            mouse::discard_motion();
-        }
-        let typed = if mapped {
-            synthesize_keyboard_pad(&keys)
-        } else {
-            PadState::default()
-        };
-        if mapped
-            && mouse::controls_mode() != mouse::ControlsMode::Pad
-            && (!keys.is_empty() || pad_has_input(&typed))
-        {
-            pegasus_game::prompts::hook::set_active_input(false, false);
-        }
-        let capture = mapped && mouse::mouse_captured();
-        let fallback_pad = (!any_pad).then(PadState::default);
-        for (slot, pad) in pads.into_iter().chain([fallback_pad]).enumerate() {
-            // Merge KB+M input across every active pad slot so virtual/phantom
-            // HID controllers (e.g. analog keyboards) never lock out keyboard play.
-            let mapped_keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| merge_keyboard_overlay(p, &mapped_keys));
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-        events
-    }
-
-    /// Records a device's state: a reading when it changed, callbacks when
-    /// the device came or went.
-    fn update(
-        &mut self,
-        devices: &[Device; DEVICES],
-        index: usize,
-        value: Option<Value>,
-        now: u64,
-        events: &mut Vec<Event>,
-    ) {
-        let slot = &mut self.slots[index];
-        let was = slot.connected;
-        slot.connected = value.is_some();
-        if let Some(value) = value
-            && (!was || slot.history.back().is_none_or(|r| r.value != value))
-        {
-            slot.sequence += 1;
-            if let Value::Pad(ref pad_state) = value {
-                stats::record_pad_transition(index, slot.sequence, now, pad_state);
-            }
-            if slot.history.len() >= READING_RING_CAP {
-                let _ = slot.history.pop_front();
-            }
-            slot.history.push_back(Ref::new(Reading {
-                vtable: &READING,
-                refs: AtomicU32::new(1),
-                device: &devices[index],
-                sequence: slot.sequence,
-                timestamp: now,
-                value,
-            }));
-        }
-        if was != slot.connected {
-            tracing::debug!(
-                slot = index,
-                connected = slot.connected,
-                "gameinput: device status transition"
-            );
-            let (current, previous) = if was {
-                (0, STATUS_CONNECTED)
-            } else {
-                (STATUS_CONNECTED, 0)
-            };
-            events.extend(
-                self.callbacks
-                    .iter()
-                    .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
-                    .map(|r| r.event(index, now, current, previous)),
-            );
+            self.dispatch_done.notify_all();
         }
     }
 }
@@ -1229,626 +1362,668 @@ fn select_host_source() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> =
-    LazyLock::new(|| Hub::start(script::attach(select_host_source())));
+static GLOBAL_HUB: LazyLock<&'static Hub> =
+    LazyLock::new(|| Hub::spawn_workers(script::attach(select_host_source())));
 
-type This = *const Object;
-type Out = *mut *const c_void;
-
-/// The DLL's only export (ordinal 1): the input object, static and shared.
-pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
+/// Export `#1` of `gameinput.dll`: hands out the process-singleton `IGameInput` pointer.
+pub extern "system" fn GameInputCreate(out_root: *mut *const Object) -> HRESULT {
     tracing::debug!("gameinput: GameInputCreate invoked");
-    if out.is_null() {
+    if out_root.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: checked non-null; the title passes room for a pointer.
-    unsafe { out.write(&HUB.object) };
+    // SAFETY: Caller passed a non-null out pointer for `*const Object`.
+    unsafe { out_root.write(&raw const GLOBAL_HUB.com_root) };
     S_OK
 }
 
-fn hub(this: This) -> &'static Hub {
-    // SAFETY: `this` is a hub's object; hubs are never freed.
-    unsafe { &*(*this).hub }
-}
-
-/// Clears a COM out pointer and returns `hr`.
-fn fail(out: Out, hr: HRESULT) -> HRESULT {
-    if !out.is_null() {
-        // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(std::ptr::null()) };
-    }
-    hr
-}
-
-/// Gives the title a reference to `reading`, or fails as with none.
-fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
-    match reading {
-        _ if out.is_null() => E_INVALIDARG,
-        Some(reading) => {
-            // SAFETY: checked non-null; the title passes room for a pointer.
-            unsafe { out.write(reading.share().cast()) };
-            S_OK
-        }
-        None => fail(out, READING_NOT_FOUND),
-    }
-}
-
-extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
-    tracing::warn!("gameinput: QueryInterface unsupported");
-    fail(out, E_NOINTERFACE)
-}
-/// The input object and devices live as long as the process.
-extern "system" fn add_ref(_: *const c_void) -> u32 {
-    1
-}
-
-extern "system" fn timestamp(_: This) -> u64 {
-    stats::record_timestamp_query();
-    now()
-}
-
-extern "system" fn current_reading(
-    this: This,
-    kind: u32,
-    device: *const Device,
-    out: Out,
-) -> HRESULT {
-    let hub = hub(this);
-    let dev_idx = hub.index(device);
-    stats::record_query(stats::QueryOp::Current, dev_idx);
-    let mut state = hub.state();
-    let newest = |i: usize| {
-        state.slots[i]
-            .history
-            .back()
-            .filter(|r| r.kind() & kind != 0)
-    };
-    let found = if device.is_null() {
-        (0..DEVICES)
-            .filter(|&i| state.slots[i].connected)
-            .filter_map(newest)
-            .max_by_key(|r| r.timestamp)
-    } else {
-        match dev_idx {
-            None => return fail(out, E_INVALIDARG),
-            Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => newest(i),
-        }
-    };
-    tracing::trace!(
-        kind = format_args!("{kind:#x}"),
-        device = ?dev_idx,
-        sequence = found.map(|r| r.sequence),
-        "gameinput: current reading served"
-    );
-    record_reading_telemetry(&state, dev_idx, found, true);
-    let seen = found.and_then(|r| match r.value {
-        Value::Pad(p) => Some((hub.index(r.device)?, p)),
-        _ => None,
-    });
-    let result = hand(out, found);
-    if result == S_OK
-        && let Some((slot, pad)) = seen
-    {
-        state.taps[slot].read(pad);
-    }
-    result
-}
-
-fn record_reading_telemetry(
-    state: &State,
-    requested_device: Option<usize>,
-    delivered: Option<&Ref>,
-    is_current: bool,
-) {
-    let Some(reading) = delivered else {
-        stats::record_query_miss(requested_device, false);
-        return;
-    };
-    if matches!(reading.value, Value::Pad(_)) {
-        // SAFETY: Every Reading created by this hub points to a static Device inside `Hub::devices`.
-        let slot_idx = unsafe { (*reading.device).index };
-        let head_seq = state.slots[slot_idx].sequence;
-        stats::record_pad_delivery(
-            slot_idx,
-            reading.sequence,
-            reading.timestamp,
-            head_seq,
-            is_current,
-        );
-    }
-}
-
-/// The reading after (`forward`) or before `reference` on its device.
-fn relative(
-    this: This,
-    reference: *const Reading,
-    kind: u32,
-    device: *const Device,
-    out: Out,
-    forward: bool,
-) -> HRESULT {
-    if reference.is_null() {
-        return fail(out, E_INVALIDARG);
-    }
-    let hub = hub(this);
-    // SAFETY: a reading we handed out and the title still holds.
-    let reference = unsafe { &*reference };
-    let op = if forward {
-        stats::QueryOp::Next
-    } else {
-        stats::QueryOp::Previous
-    };
-    stats::record_query(op, hub.index(reference.device));
-    // shortcut: with no device given only the reference's device is walked,
-    // not every device's readings in time order; the title walks
-    // only keyboard readings (one device) and the current pad's previous one.
-    let Some(index) = hub.index(reference.device) else {
-        return fail(out, E_INVALIDARG);
-    };
-    if !device.is_null() && !std::ptr::eq(device, reference.device) {
-        return fail(out, E_INVALIDARG);
-    }
-    let state = hub.state();
-    let history = &state.slots[index].history;
-    let is_evicted = match history.front() {
-        Some(oldest) => reference.sequence < oldest.sequence,
-        None => true,
-    };
-    if is_evicted {
-        stats::record_query_miss(Some(index), true);
-        return fail(out, REFERENCE_TOO_OLD);
-    }
-    let wanted = |r: &&Ref| r.kind() & kind != 0;
-    let found = if forward {
-        history
-            .iter()
-            .filter(|r| r.sequence > reference.sequence)
-            .find(wanted)
-    } else {
-        history
-            .iter()
-            .rev()
-            .filter(|r| r.sequence < reference.sequence)
-            .find(wanted)
-    };
-    record_reading_telemetry(&state, Some(index), found, false);
-    hand(out, found)
-}
-extern "system" fn next_reading(
-    this: This,
-    reference: *const Reading,
-    kind: u32,
-    device: *const Device,
-    out: Out,
-) -> HRESULT {
-    relative(this, reference, kind, device, out, true)
-}
-extern "system" fn previous_reading(
-    this: This,
-    reference: *const Reading,
-    kind: u32,
-    device: *const Device,
-    out: Out,
-) -> HRESULT {
-    relative(this, reference, kind, device, out, false)
-}
-/// The device's reading at `time`, among those still kept.
-extern "system" fn temporal_reading(
-    this: This,
-    time: u64,
-    device: *const Device,
-    out: Out,
-) -> HRESULT {
-    let hub = hub(this);
-    let dev_idx = hub.index(device);
-    stats::record_query(stats::QueryOp::Temporal, dev_idx);
-    let Some(index) = dev_idx else {
-        return fail(out, E_INVALIDARG);
-    };
-    let state = hub.state();
-    let history = &state.slots[index].history;
-    let matched = history.iter().rev().find(|entry| entry.timestamp <= time);
-    record_reading_telemetry(&state, Some(index), matched, false);
-    hand(out, matched)
-}
-
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn token(out: *mut u64) -> HRESULT {
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)) };
-    }
-    S_OK
-}
-
-// shortcut: reading callbacks never run; the title registers none
-// (it polls).
-extern "system" fn register_reading(
-    _: This,
-    _device: *const c_void,
-    _kind: u32,
-    _threshold: f32,
-    _context: *mut c_void,
-    _callback: *const c_void,
-    out: *mut u64,
-) -> HRESULT {
-    tracing::warn!("gameinput: RegisterReadingCallback stubbed (title polls)");
-    token(out)
-}
-
-/// Device callbacks run on our poll thread when a device comes or goes.
-/// Enumeration reports the devices already there: blocking on the caller's
-/// thread before we return (the title registers holding a lock its callback
-/// takes again), asynchronous on the next poll.
-extern "system" fn register_device(
-    this: This,
-    device: *const Device,
-    kind: u32,
-    status: u32,
-    enumeration: u32,
-    context: *mut c_void,
-    callback: Option<DeviceCallback>,
-    out: *mut u64,
-) -> HRESULT {
-    let Some(callback) = callback else {
-        return E_INVALIDARG;
-    };
-    let hub = hub(this);
-    let registration = Registration {
-        token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
-        device: device as usize,
-        kind,
-        status,
-        context: context as usize,
-        callback,
-    };
-    let mut found = Vec::new();
-    {
-        let mut state = hub.state();
-        if enumeration != 0 && status & STATUS_CONNECTED != 0 {
-            let now = now();
-            found = (0..DEVICES)
-                .filter(|&i| state.slots[i].connected && registration.matches(&hub.devices, i))
-                .map(|i| registration.event(i, now, STATUS_CONNECTED, 0))
-                .collect();
-        }
-        tracing::debug!(
-            kind = format_args!("{kind:#x}"),
-            enumeration,
-            devices = found.len(),
-            "gameinput: registered device callback"
-        );
-        state.callbacks.push(registration);
-        if enumeration == ASYNC_ENUMERATION {
-            state.pending.append(&mut found);
-        }
-    }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
-    }
-    hub.deliver(found);
-    S_OK
-}
-/// Guide button and keyboard layout callbacks: neither ever changes here.
-extern "system" fn register_other(
-    _: This,
-    _device: *const c_void,
-    _context: *mut c_void,
-    _callback: *const c_void,
-    out: *mut u64,
-) -> HRESULT {
-    token(out)
-}
-
-fn forget(this: This, token: u64) {
-    let mut state = hub(this).state();
-    state.callbacks.retain(|r| r.token != token);
-    state.pending.retain(|e| e.registration.token != token);
-}
-extern "system" fn stop_callback(this: This, token: u64) {
-    forget(this, token);
-}
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
-/// is running; false on time-out, or from inside that callback (it cannot
-/// wait for itself), as documented. Either way it is never called again.
-extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
-    forget(this, token);
-    let hub = hub(this);
-    let me = std::thread::current().id();
-    let deadline = Instant::now().checked_add(Duration::from_micros(timeout));
-    let mut state = hub.state();
-    loop {
-        let running = state.running.iter().filter(|r| r.0 == token);
-        if running.clone().any(|r| r.1 == me) {
-            return false;
-        }
-        if running.count() == 0 {
-            return true;
-        }
-        state = match deadline {
-            None => hub
-                .returned
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner),
-            Some(deadline) => {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                    return false;
-                };
-                let waited = hub.returned.wait_timeout(state, left);
-                waited.unwrap_or_else(PoisonError::into_inner).0
-            }
-        };
-    }
-}
-
-/// Dispatcher and aggregate device: no title of ours asks for them.
-extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
-    tracing::warn!("gameinput: CreateDispatcher unsupported");
-    fail(out, E_NOTIMPL)
-}
-extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
-    tracing::warn!("gameinput: CreateAggregateDevice unsupported");
-    fail(out, E_NOTIMPL)
-}
-extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
-    if id.is_null() || out.is_null() {
-        return fail(out, E_INVALIDARG);
-    }
-    // SAFETY: checked non-null; the title passes a device id.
-    let id = unsafe { &*id };
-    match hub(this).devices.iter().find(|d| d.info.id == *id) {
-        Some(device) => {
-            // SAFETY: checked non-null.
-            unsafe { out.write((device as *const Device).cast()) };
-            S_OK
-        }
-        None => fail(out, DEVICE_NOT_FOUND),
-    }
-}
-/// Lookup by object, platform handle or platform string: our devices have
-/// none of these.
-extern "system" fn find_device(_: This, _value: *const c_void, out: Out) -> HRESULT {
-    fail(out, DEVICE_NOT_FOUND)
-}
-extern "system" fn enable_oem_device(
-    _: This,
-    _vendor: u16,
-    _product: u16,
-    _interface: u8,
-    _collection: u8,
-) -> HRESULT {
-    S_OK
-}
-extern "system" fn set_focus_policy(_: This, _policy: u32) {}
-
-static INPUT: Table<22> = Table([
-    no_interface as *const (),        // 0x00
-    add_ref as *const (),             // 0x08 AddRef
-    add_ref as *const (),             // 0x10 Release
-    timestamp as *const (),           // 0x18
-    current_reading as *const (),     // 0x20
-    next_reading as *const (),        // 0x28
-    previous_reading as *const (),    // 0x30
-    temporal_reading as *const (),    // 0x38
-    register_reading as *const (),    // 0x40
-    register_device as *const (),     // 0x48
-    register_other as *const (),      // 0x50 guide button
-    register_other as *const (),      // 0x58 keyboard layout
-    stop_callback as *const (),       // 0x60
-    unregister_callback as *const (), // 0x68
-    create_dispatcher as *const (),   // 0x70
-    create_aggregate as *const (),    // 0x78
-    find_by_id as *const (),          // 0x80
-    find_device as *const (),         // 0x88 by object
-    find_device as *const (),         // 0x90 by platform handle
-    find_device as *const (),         // 0x98 by platform string
-    enable_oem_device as *const (),   // 0xa0
-    set_focus_policy as *const (),    // 0xa8
-]);
-
-extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
-    // SAFETY: one of our devices.
-    unsafe { &(*this).info }
-}
-extern "system" fn device_status(this: *const Device) -> u32 {
-    // SAFETY: one of our devices.
-    let device = unsafe { &*this };
-    if device.hub().state().slots[device.index].connected {
-        STATUS_CONNECTED
-    } else {
-        0
-    }
-}
-/// `IGameInputDevice::SetRumbleState` (vtable offset 0x50).
-/// Forwards impulse trigger intensities to DualSense adaptive-trigger hooks when
-/// active and posts low/high motor speeds into the non-blocking rumble mailbox.
-extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
-    // SAFETY: one of our devices.
-    let device = unsafe { &*this };
-    if device.index >= PADS {
-        return;
-    }
-    let [low, high, left_trigger, right_trigger] = if params.is_null() {
-        [0.0; 4]
-    } else {
-        // SAFETY: checked non-null; four motor levels.
-        unsafe { *params }
-    };
-    if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
-    }
-    let submit_start = Instant::now();
-    device.hub().rumble_queue.enqueue(device.index, low, high);
-    stats::record_rumble_submit(submit_start.elapsed());
-}
-
-extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "gameinput: unsupported device vtable slot invoked"
-    );
-    E_NOTIMPL
-}
-
-static DEVICE: Table<21> = Table([
-    no_interface as *const (),        // 0x00
-    add_ref as *const (),             // 0x08 AddRef
-    add_ref as *const (),             // 0x10 Release
-    device_info as *const (),         // 0x18
-    device_status as *const (),       // 0x20
-    unsupported::<0x28> as *const (), // battery
-    unsupported::<0x30> as *const (), // force feedback
-    unsupported::<0x38> as *const (), //
-    unsupported::<0x40> as *const (), //
-    unsupported::<0x48> as *const (), // haptics
-    set_rumble as *const (),          // 0x50
-    unsupported::<0x58> as *const (), // input synchronization
-    unsupported::<0x60> as *const (), //
-    unsupported::<0x68> as *const (), // power off
-    unsupported::<0x70> as *const (), // raw device access
-    unsupported::<0x78> as *const (), //
-    unsupported::<0x80> as *const (), //
-    unsupported::<0x88> as *const (), //
-    unsupported::<0x90> as *const (), //
-    unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
-]);
-
-fn reading<'a>(this: *const Reading) -> &'a Reading {
-    // SAFETY: a reading we handed out and the title still holds.
-    unsafe { &*this }
-}
-extern "system" fn reading_add_ref(this: *const Reading) -> u32 {
-    reading(this).refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-extern "system" fn reading_release(this: *const Reading) -> u32 {
-    let left = reading(this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left == 0 {
-        // SAFETY: the last reference is gone; `Ref::new` boxed it.
-        drop(unsafe { Box::from_raw(this.cast_mut()) });
-    }
-    left
-}
-extern "system" fn input_kind(this: *const Reading) -> u32 {
-    reading(this).kind()
-}
-extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
-    let reading = reading(this);
-    if reading.kind() & kind != 0 {
-        reading.sequence
-    } else {
-        0
-    }
-}
-extern "system" fn reading_timestamp(this: *const Reading) -> u64 {
-    reading(this).timestamp
-}
-extern "system" fn reading_device(this: *const Reading, out: *mut *const Device) {
-    if !out.is_null() {
-        // SAFETY: checked non-null; devices need no reference.
-        unsafe { out.write(reading(this).device) };
-    }
-}
-extern "system" fn key_count(this: *const Reading) -> u32 {
-    match &reading(this).value {
-        Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
-    }
-}
-extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
-    let Value::Keys(keys) = &reading(this).value else {
-        return 0;
-    };
-    if out.is_null() {
-        return 0;
-    }
-    let n = keys.len().min(count as usize);
-    // SAFETY: the title passes room for `count` keys.
-    unsafe { std::ptr::copy_nonoverlapping(keys.as_ptr(), out, n) };
-    n as u32
-}
-extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
-    match &reading(this).value {
-        Value::Pad(state) if !out.is_null() => {
-            // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
-            true
-        }
-        _ => false,
-    }
-}
-/// Kinds our devices do not have: no count, no state.
-extern "system" fn nothing(_: *const c_void) -> usize {
-    0
-}
-
-static READING: Table<25> = Table([
-    no_interface as *const (),      // 0x00
-    reading_add_ref as *const (),   // 0x08
-    reading_release as *const (),   // 0x10
-    input_kind as *const (),        // 0x18
-    sequence_number as *const (),   // 0x20
-    reading_timestamp as *const (), // 0x28
-    reading_device as *const (),    // 0x30
-    nothing as *const (),           // 0x38 raw report
-    nothing as *const (),           // 0x40 controller axes, buttons, switches
-    nothing as *const (),           // 0x48
-    nothing as *const (),           // 0x50
-    nothing as *const (),           // 0x58
-    nothing as *const (),           // 0x60
-    nothing as *const (),           // 0x68
-    key_count as *const (),         // 0x70
-    key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
-    nothing as *const (),           // 0x88 touch
-    nothing as *const (),           // 0x90
-    nothing as *const (),           // 0x98 motion
-    nothing as *const (),           // 0xa0 arcade stick
-    nothing as *const (),           // 0xa8 flight stick
-    gamepad_state as *const (),     // 0xb0
-    nothing as *const (),           // 0xb8 racing wheel
-    nothing as *const (),           // 0xc0 UI navigation
-]);
-
-pub(crate) fn module() -> HleModule {
-    HleModule {
-        name: "gameinput",
-        dlls: &["gameinput.dll"],
-        // Titles import it by ordinal only.
-        exports: vec![HleExport {
-            name: "#1",
-            address: GameInputCreate as *const () as usize,
-        }],
-    }
-}
-
-/// Host input: XInput pads, the keyboard while our process has focus.
-mod host {
+mod com_api {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
-    };
-    use windows_sys::Win32::UI::Input::XboxController::{
-        XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
-        XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+    use super::{
+        ASYNC_ENUMERATION, DEVICE_DISCONNECTED, DEVICE_NOT_FOUND, DEVICES, Device,
+        DeviceDescriptor, DeviceStatusFn, DeviceWatcher, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
+        HRESULT, Hub, InputRegistry, KeyState, Object, PADS, PadState, READING_NOT_FOUND,
+        REFERENCE_TOO_OLD, Reading, ReadingHandle, ReadingPayload, S_OK, STATUS_CONNECTED, VTable,
+        now, playstation, stats,
     };
 
-    use super::*;
+    type RootPtr = *const Object;
+    type ComOut = *mut *const c_void;
 
+    static NEXT_CALLBACK_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+    #[inline]
+    fn root_hub(this: RootPtr) -> &'static Hub {
+        // SAFETY: `this` points to `Hub::com_root`, which lives for `'static`.
+        unsafe { &*(*this).engine }
+    }
+
+    #[inline]
+    fn reading_ref<'a>(this: *const Reading) -> &'a Reading {
+        // SAFETY: Caller passes a valid COM `IGameInputReading` pointer we allocated.
+        unsafe { &*this }
+    }
+
+    fn write_null_and_fail(out: ComOut, hr: HRESULT) -> HRESULT {
+        if !out.is_null() {
+            // SAFETY: Non-null COM out pointer cleared on error per COM contract.
+            unsafe { out.write(std::ptr::null()) };
+        }
+        hr
+    }
+
+    fn write_reading_out(out: ComOut, entry: Option<&ReadingHandle>) -> HRESULT {
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        match entry {
+            Some(handle) => {
+                // SAFETY: Non-null COM out pointer receives AddRef'd `Reading` pointer.
+                unsafe { out.write(handle.export_com_ref().cast()) };
+                S_OK
+            }
+            None => write_null_and_fail(out, READING_NOT_FOUND),
+        }
+    }
+
+    fn emit_next_token(out_token: *mut u64) -> HRESULT {
+        if !out_token.is_null() {
+            let tok = NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Validated non-null token out pointer.
+            unsafe { out_token.write(tok) };
+        }
+        S_OK
+    }
+
+    fn log_reading_delivery(
+        reg: &InputRegistry,
+        req_slot: Option<usize>,
+        delivered: Option<&ReadingHandle>,
+        is_current: bool,
+    ) {
+        let Some(entry) = delivered else {
+            stats::record_query_miss(req_slot, false);
+            return;
+        };
+        if matches!(entry.payload, ReadingPayload::Gamepad(_)) {
+            // SAFETY: `owner_device` points to a static element of `Hub::device_nodes`.
+            let slot_id = unsafe { (*entry.owner_device).slot_id };
+            let head_seq = reg.channels[slot_id].head_seq;
+            stats::record_pad_delivery(
+                slot_id,
+                entry.seq_num,
+                entry.stamp_us,
+                head_seq,
+                is_current,
+            );
+        }
+    }
+
+    // ---- Shared IUnknown handlers ----
+
+    extern "system" fn com_query_interface(
+        _this: *const c_void,
+        _iid: *const c_void,
+        out: ComOut,
+    ) -> HRESULT {
+        tracing::warn!("gameinput: QueryInterface unsupported");
+        write_null_and_fail(out, E_NOINTERFACE)
+    }
+
+    extern "system" fn com_static_ref(_this: *const c_void) -> u32 {
+        1
+    }
+
+    // ---- IGameInput vtable methods ----
+
+    extern "system" fn gi_get_current_timestamp(_this: RootPtr) -> u64 {
+        stats::record_timestamp_query();
+        now()
+    }
+
+    extern "system" fn gi_get_current_reading(
+        this: RootPtr,
+        kind_mask: u32,
+        device_ptr: *const Device,
+        out_reading: ComOut,
+    ) -> HRESULT {
+        let hub = root_hub(this);
+        let dev_slot = hub.slot_of(device_ptr);
+        stats::record_query(stats::QueryOp::Current, dev_slot);
+
+        let mut reg = hub.registry();
+        let chosen = if device_ptr.is_null() {
+            (0..DEVICES)
+                .filter(|&idx| reg.channels[idx].attached)
+                .filter_map(|idx| reg.channels[idx].latest_for_kind(kind_mask))
+                .max_by_key(|entry| entry.stamp_us)
+        } else {
+            let Some(idx) = dev_slot else {
+                return write_null_and_fail(out_reading, E_INVALIDARG);
+            };
+            if !reg.channels[idx].attached {
+                return write_null_and_fail(out_reading, DEVICE_DISCONNECTED);
+            }
+            reg.channels[idx].latest_for_kind(kind_mask)
+        };
+
+        tracing::trace!(
+            kind = format_args!("{kind_mask:#x}"),
+            device = ?dev_slot,
+            sequence = chosen.map(|r| r.seq_num),
+            "gameinput: current reading served"
+        );
+        log_reading_delivery(&reg, dev_slot, chosen, true);
+
+        let pad_info = chosen.and_then(|entry| match entry.payload {
+            ReadingPayload::Gamepad(pad) => hub.slot_of(entry.owner_device).map(|idx| (idx, pad)),
+            ReadingPayload::Keyboard(_) => None,
+        });
+        let hr = write_reading_out(out_reading, chosen);
+        if hr == S_OK
+            && let Some((slot_idx, pad)) = pad_info
+        {
+            reg.tap_holds[slot_idx].read(pad);
+        }
+        hr
+    }
+
+    fn query_adjacent_reading(
+        this: RootPtr,
+        reference_ptr: *const Reading,
+        kind_mask: u32,
+        device_ptr: *const Device,
+        out_reading: ComOut,
+        forward: bool,
+    ) -> HRESULT {
+        if reference_ptr.is_null() {
+            return write_null_and_fail(out_reading, E_INVALIDARG);
+        }
+        let hub = root_hub(this);
+        let ref_entry = reading_ref(reference_ptr);
+        let op = if forward {
+            stats::QueryOp::Next
+        } else {
+            stats::QueryOp::Previous
+        };
+        let ref_slot = hub.slot_of(ref_entry.owner_device);
+        stats::record_query(op, ref_slot);
+
+        let Some(slot_idx) = ref_slot else {
+            return write_null_and_fail(out_reading, E_INVALIDARG);
+        };
+        if !device_ptr.is_null() && !std::ptr::eq(device_ptr, ref_entry.owner_device) {
+            return write_null_and_fail(out_reading, E_INVALIDARG);
+        }
+
+        let reg = hub.registry();
+        let chan = &reg.channels[slot_idx];
+        if !chan.contains_sequence(ref_entry.seq_num) {
+            stats::record_query_miss(Some(slot_idx), true);
+            return write_null_and_fail(out_reading, REFERENCE_TOO_OLD);
+        }
+        let found = chan.find_relative(ref_entry.seq_num, kind_mask, forward);
+        log_reading_delivery(&reg, Some(slot_idx), found, false);
+        write_reading_out(out_reading, found)
+    }
+
+    extern "system" fn gi_get_next_reading(
+        this: RootPtr,
+        reference: *const Reading,
+        kind_mask: u32,
+        device: *const Device,
+        out_reading: ComOut,
+    ) -> HRESULT {
+        query_adjacent_reading(this, reference, kind_mask, device, out_reading, true)
+    }
+
+    extern "system" fn gi_get_previous_reading(
+        this: RootPtr,
+        reference: *const Reading,
+        kind_mask: u32,
+        device: *const Device,
+        out_reading: ComOut,
+    ) -> HRESULT {
+        query_adjacent_reading(this, reference, kind_mask, device, out_reading, false)
+    }
+
+    extern "system" fn gi_get_temporal_reading(
+        this: RootPtr,
+        timestamp_us: u64,
+        device_ptr: *const Device,
+        out_reading: ComOut,
+    ) -> HRESULT {
+        let hub = root_hub(this);
+        let dev_slot = hub.slot_of(device_ptr);
+        stats::record_query(stats::QueryOp::Temporal, dev_slot);
+        let Some(slot_idx) = dev_slot else {
+            return write_null_and_fail(out_reading, E_INVALIDARG);
+        };
+        let reg = hub.registry();
+        let matched = reg.channels[slot_idx].find_at_or_before(timestamp_us);
+        log_reading_delivery(&reg, Some(slot_idx), matched, false);
+        write_reading_out(out_reading, matched)
+    }
+
+    extern "system" fn gi_register_reading_cb(
+        _this: RootPtr,
+        _device: *const c_void,
+        _kind: u32,
+        _threshold: f32,
+        _ctx: *mut c_void,
+        _cb: *const c_void,
+        out_token: *mut u64,
+    ) -> HRESULT {
+        tracing::warn!("gameinput: RegisterReadingCallback stubbed (title polls)");
+        emit_next_token(out_token)
+    }
+
+    extern "system" fn gi_register_device_cb(
+        this: RootPtr,
+        device_ptr: *const Device,
+        kind_mask: u32,
+        status_mask: u32,
+        enum_kind: u32,
+        user_ctx: *mut c_void,
+        handler: Option<DeviceStatusFn>,
+        out_token: *mut u64,
+    ) -> HRESULT {
+        let Some(handler) = handler else {
+            return E_INVALIDARG;
+        };
+        let hub = root_hub(this);
+        let token = NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let watcher = DeviceWatcher {
+            token,
+            target_device_addr: device_ptr as usize,
+            kind_mask,
+            status_mask,
+            user_ctx: user_ctx as usize,
+            handler,
+        };
+
+        let mut immediate_notices = Vec::new();
+        {
+            let mut reg = hub.registry();
+            if enum_kind != 0 && (status_mask & STATUS_CONNECTED) != 0 {
+                let stamp = now();
+                for slot_id in 0..DEVICES {
+                    if reg.channels[slot_id].attached
+                        && watcher.matches_channel(&hub.device_nodes, slot_id)
+                    {
+                        immediate_notices.push(watcher.notice(slot_id, stamp, STATUS_CONNECTED, 0));
+                    }
+                }
+            }
+            tracing::debug!(
+                kind = format_args!("{kind_mask:#x}"),
+                enumeration = enum_kind,
+                devices = immediate_notices.len(),
+                "gameinput: registered device callback"
+            );
+            reg.watchers.push(watcher);
+            if enum_kind == ASYNC_ENUMERATION {
+                reg.queued_notices.append(&mut immediate_notices);
+            }
+        }
+        if !out_token.is_null() {
+            // SAFETY: Validated non-null token out pointer.
+            unsafe { out_token.write(token) };
+        }
+        hub.dispatch_notices(immediate_notices);
+        S_OK
+    }
+
+    extern "system" fn gi_register_noop_cb(
+        _this: RootPtr,
+        _device: *const c_void,
+        _ctx: *mut c_void,
+        _cb: *const c_void,
+        out_token: *mut u64,
+    ) -> HRESULT {
+        emit_next_token(out_token)
+    }
+
+    extern "system" fn gi_stop_callback(this: RootPtr, token: u64) {
+        root_hub(this).registry().remove_watcher(token);
+    }
+
+    extern "system" fn gi_unregister_callback(this: RootPtr, token: u64, timeout_us: u64) -> bool {
+        let hub = root_hub(this);
+        let caller_tid = std::thread::current().id();
+        let deadline = Instant::now().checked_add(Duration::from_micros(timeout_us));
+        let mut reg = hub.registry();
+        reg.remove_watcher(token);
+
+        loop {
+            let mut other_running = false;
+            for active in &reg.active_dispatches {
+                if active.token != token {
+                    continue;
+                }
+                if active.thread_id == caller_tid {
+                    return false;
+                }
+                other_running = true;
+            }
+            if !other_running {
+                return true;
+            }
+            reg = match deadline {
+                None => hub
+                    .dispatch_done
+                    .wait(reg)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(limit) => {
+                    let Some(remaining) = limit.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    hub.dispatch_done
+                        .wait_timeout(reg, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+
+    extern "system" fn gi_create_dispatcher(_this: RootPtr, out: ComOut) -> HRESULT {
+        tracing::warn!("gameinput: CreateDispatcher unsupported");
+        write_null_and_fail(out, E_NOTIMPL)
+    }
+
+    extern "system" fn gi_create_aggregate(_this: RootPtr, _kind: u32, out: ComOut) -> HRESULT {
+        tracing::warn!("gameinput: CreateAggregateDevice unsupported");
+        write_null_and_fail(out, E_NOTIMPL)
+    }
+
+    extern "system" fn gi_find_device_by_id(
+        this: RootPtr,
+        id_ptr: *const [u8; 32],
+        out_device: ComOut,
+    ) -> HRESULT {
+        if id_ptr.is_null() || out_device.is_null() {
+            return write_null_and_fail(out_device, E_INVALIDARG);
+        }
+        // SAFETY: Validated non-null 32-byte device identifier pointer.
+        let target_id = unsafe { *id_ptr };
+        let hub = root_hub(this);
+        match hub
+            .device_nodes
+            .iter()
+            .find(|node| node.descriptor.device_id == target_id)
+        {
+            Some(node) => {
+                // SAFETY: Validated non-null out pointer receives static `Device` pointer.
+                unsafe { out_device.write((&raw const *node).cast()) };
+                S_OK
+            }
+            None => write_null_and_fail(out_device, DEVICE_NOT_FOUND),
+        }
+    }
+
+    extern "system" fn gi_find_device_unsupported(
+        _this: RootPtr,
+        _value: *const c_void,
+        out_device: ComOut,
+    ) -> HRESULT {
+        write_null_and_fail(out_device, DEVICE_NOT_FOUND)
+    }
+
+    extern "system" fn gi_enable_oem_device(
+        _this: RootPtr,
+        _vendor: u16,
+        _product: u16,
+        _iface: u8,
+        _collection: u8,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    extern "system" fn gi_set_focus_policy(_this: RootPtr, _policy: u32) {}
+
+    pub(super) static INPUT_VTBL: VTable<22> = VTable([
+        com_query_interface as *const (),        // 0x00 QueryInterface
+        com_static_ref as *const (),             // 0x08 AddRef
+        com_static_ref as *const (),             // 0x10 Release
+        gi_get_current_timestamp as *const (),   // 0x18 GetCurrentTimestamp
+        gi_get_current_reading as *const (),     // 0x20 GetCurrentReading
+        gi_get_next_reading as *const (),        // 0x28 GetNextReading
+        gi_get_previous_reading as *const (),    // 0x30 GetPreviousReading
+        gi_get_temporal_reading as *const (),    // 0x38 GetTemporalReading
+        gi_register_reading_cb as *const (),     // 0x40 RegisterReadingCallback
+        gi_register_device_cb as *const (),      // 0x48 RegisterDeviceCallback
+        gi_register_noop_cb as *const (),        // 0x50 RegisterSystemButtonCallback
+        gi_register_noop_cb as *const (),        // 0x58 RegisterKeyboardLayoutCallback
+        gi_stop_callback as *const (),           // 0x60 StopCallback
+        gi_unregister_callback as *const (),     // 0x68 UnregisterCallback
+        gi_create_dispatcher as *const (),       // 0x70 CreateDispatcher
+        gi_create_aggregate as *const (),        // 0x78 CreateAggregateDevice
+        gi_find_device_by_id as *const (),       // 0x80 FindDeviceFromId
+        gi_find_device_unsupported as *const (), // 0x88 FindDeviceFromObject
+        gi_find_device_unsupported as *const (), // 0x90 FindDeviceFromPlatformHandle
+        gi_find_device_unsupported as *const (), // 0x98 FindDeviceFromPlatformString
+        gi_enable_oem_device as *const (),       // 0xA0 EnableOemDeviceSupport
+        gi_set_focus_policy as *const (),        // 0xA8 SetFocusPolicy
+    ]);
+
+    // ---- IGameInputDevice vtable methods ----
+
+    extern "system" fn dev_get_device_info(this: *const Device) -> *const DeviceDescriptor {
+        // SAFETY: `this` points to a static element of `Hub::device_nodes`.
+        unsafe { &raw const (*this).descriptor }
+    }
+
+    extern "system" fn dev_get_device_status(this: *const Device) -> u32 {
+        // SAFETY: `this` points to a static element of `Hub::device_nodes`.
+        let dev = unsafe { &*this };
+        if dev.owner_hub().registry().channels[dev.slot_id].attached {
+            STATUS_CONNECTED
+        } else {
+            0
+        }
+    }
+
+    /// `IGameInputDevice::SetRumbleState` (vtable offset `0x50`).
+    extern "system" fn dev_set_rumble_state(this: *const Device, params: *const [f32; 4]) {
+        // SAFETY: Caller passes one of our static `Device` objects.
+        let dev = unsafe { &*this };
+        if dev.slot_id >= PADS {
+            return;
+        }
+        let motors = if params.is_null() {
+            [0.0_f32; 4]
+        } else {
+            // SAFETY: Validated non-null `[low, high, left_trigger, right_trigger]`.
+            unsafe { params.read() }
+        };
+        if playstation::enabled() {
+            playstation::set_levels(motors[2], motors[3]);
+        }
+        let submit_start = Instant::now();
+        dev.owner_hub()
+            .rumble_queue
+            .enqueue(dev.slot_id, motors[0], motors[1]);
+        stats::record_rumble_submit(submit_start.elapsed());
+    }
+
+    extern "system" fn dev_unimplemented<const SLOT_OFF: usize>(_this: *const c_void) -> HRESULT {
+        tracing::warn!(
+            slot = format_args!("{SLOT_OFF:#x}"),
+            "gameinput: unsupported device vtable slot invoked"
+        );
+        E_NOTIMPL
+    }
+
+    pub(super) static DEVICE_VTBL: VTable<21> = VTable([
+        com_query_interface as *const (),       // 0x00 QueryInterface
+        com_static_ref as *const (),            // 0x08 AddRef
+        com_static_ref as *const (),            // 0x10 Release
+        dev_get_device_info as *const (),       // 0x18 GetDeviceInfo
+        dev_get_device_status as *const (),     // 0x20 GetDeviceStatus
+        dev_unimplemented::<0x28> as *const (), // 0x28 GetBatteryState
+        dev_unimplemented::<0x30> as *const (), // 0x30 CreateForceFeedbackEffect
+        dev_unimplemented::<0x38> as *const (), // 0x38 IsForceFeedbackMotorPoweredOn
+        dev_unimplemented::<0x40> as *const (), // 0x40 SetForceFeedbackMotorGain
+        dev_unimplemented::<0x48> as *const (), // 0x48 SetHapticMotorState
+        dev_set_rumble_state as *const (),      // 0x50 SetRumbleState
+        dev_unimplemented::<0x58> as *const (), // 0x58 SetInputSynchronizationState
+        dev_unimplemented::<0x60> as *const (), // 0x60 SendInputSynchronizationHint
+        dev_unimplemented::<0x68> as *const (), // 0x68 PowerOff
+        dev_unimplemented::<0x70> as *const (), // 0x70 CreateRawDeviceReport
+        dev_unimplemented::<0x78> as *const (), // 0x78 GetRawDeviceFeature
+        dev_unimplemented::<0x80> as *const (), // 0x80 SetRawDeviceFeature
+        dev_unimplemented::<0x88> as *const (), // 0x88 SendRawDeviceOutput
+        dev_unimplemented::<0x90> as *const (), // 0x90 SendRawDeviceOutputWithResponse
+        dev_unimplemented::<0x98> as *const (), // 0x98 ExecuteRawDeviceIoControl
+        dev_unimplemented::<0xA0> as *const (), // 0xA0 AcquireExclusiveRawDeviceAccess
+    ]);
+
+    // ---- IGameInputReading vtable methods ----
+
+    extern "system" fn rd_add_ref(this: *const Reading) -> u32 {
+        reading_ref(this).retain_ref()
+    }
+
+    pub(super) extern "system" fn release_reading_raw(this: *const Reading) -> u32 {
+        let prev = reading_ref(this).ref_count.fetch_sub(1, Ordering::AcqRel);
+        let remaining = prev - 1;
+        if remaining == 0 {
+            // SAFETY: Final reference released; allocated via `Box::leak` in `ReadingHandle::allocate`.
+            drop(unsafe { Box::from_raw(this.cast_mut()) });
+        }
+        remaining
+    }
+
+    extern "system" fn rd_get_input_kind(this: *const Reading) -> u32 {
+        reading_ref(this).kind_bits()
+    }
+
+    extern "system" fn rd_get_sequence_number(this: *const Reading, kind_mask: u32) -> u64 {
+        let entry = reading_ref(this);
+        if (entry.kind_bits() & kind_mask) != 0 {
+            entry.seq_num
+        } else {
+            0
+        }
+    }
+
+    extern "system" fn rd_get_timestamp(this: *const Reading) -> u64 {
+        reading_ref(this).stamp_us
+    }
+
+    extern "system" fn rd_get_device(this: *const Reading, out_device: *mut *const Device) {
+        if !out_device.is_null() {
+            // SAFETY: Validated non-null out pointer receives static `Device` pointer.
+            unsafe { out_device.write(reading_ref(this).owner_device) };
+        }
+    }
+
+    extern "system" fn rd_get_key_count(this: *const Reading) -> u32 {
+        match &reading_ref(this).payload {
+            ReadingPayload::Keyboard(keys) => keys.len() as u32,
+            ReadingPayload::Gamepad(_) => 0,
+        }
+    }
+
+    extern "system" fn rd_get_key_state(
+        this: *const Reading,
+        capacity: u32,
+        out_keys: *mut KeyState,
+    ) -> u32 {
+        let ReadingPayload::Keyboard(keys) = &reading_ref(this).payload else {
+            return 0;
+        };
+        if out_keys.is_null() || capacity == 0 {
+            return 0;
+        }
+        let to_copy = keys.len().min(capacity as usize);
+        // SAFETY: Title allocates at least `capacity` contiguous `KeyState` slots.
+        unsafe { std::ptr::copy_nonoverlapping(keys.as_ptr(), out_keys, to_copy) };
+        to_copy as u32
+    }
+
+    extern "system" fn rd_get_gamepad_state(
+        this: *const Reading,
+        out_state: *mut PadState,
+    ) -> bool {
+        if out_state.is_null() {
+            return false;
+        }
+        match &reading_ref(this).payload {
+            ReadingPayload::Gamepad(pad) => {
+                // SAFETY: Validated non-null `PadState` out pointer.
+                unsafe { out_state.write(*pad) };
+                true
+            }
+            ReadingPayload::Keyboard(_) => false,
+        }
+    }
+
+    extern "system" fn rd_zero_stub(_this: *const c_void) -> usize {
+        0
+    }
+
+    pub(super) static READING_VTBL: VTable<25> = VTable([
+        com_query_interface as *const (),    // 0x00 QueryInterface
+        rd_add_ref as *const (),             // 0x08 AddRef
+        release_reading_raw as *const (),    // 0x10 Release
+        rd_get_input_kind as *const (),      // 0x18 GetInputKind
+        rd_get_sequence_number as *const (), // 0x20 GetSequenceNumber
+        rd_get_timestamp as *const (),       // 0x28 GetTimestamp
+        rd_get_device as *const (),          // 0x30 GetDevice
+        rd_zero_stub as *const (),           // 0x38 GetRawReport
+        rd_zero_stub as *const (),           // 0x40 GetControllerAxisCount
+        rd_zero_stub as *const (),           // 0x48 GetControllerAxisState
+        rd_zero_stub as *const (),           // 0x50 GetControllerButtonCount
+        rd_zero_stub as *const (),           // 0x58 GetControllerButtonState
+        rd_zero_stub as *const (),           // 0x60 GetControllerSwitchCount
+        rd_zero_stub as *const (),           // 0x68 GetControllerSwitchState
+        rd_get_key_count as *const (),       // 0x70 GetKeyCount
+        rd_get_key_state as *const (),       // 0x78 GetKeyState
+        rd_zero_stub as *const (),           // 0x80 GetMouseState
+        rd_zero_stub as *const (),           // 0x88 GetTouchCount
+        rd_zero_stub as *const (),           // 0x90 GetTouchState
+        rd_zero_stub as *const (),           // 0x98 GetMotionState
+        rd_zero_stub as *const (),           // 0xA0 GetArcadeStickState
+        rd_zero_stub as *const (),           // 0xA8 GetFlightStickState
+        rd_get_gamepad_state as *const (),   // 0xB0 GetGamepadState
+        rd_zero_stub as *const (),           // 0xB8 GetRacingWheelState
+        rd_zero_stub as *const (),           // 0xC0 GetUiNavigationState
+    ]);
+}
+
+pub(crate) fn module() -> HleModule {
+    const GAMEINPUT_DLLS: &[&str] = &["gameinput.dll"];
+    let ordinal_one = HleExport {
+        name: "#1",
+        address: GameInputCreate as *const () as usize,
+    };
+    HleModule {
+        name: "gameinput",
+        dlls: GAMEINPUT_DLLS,
+        exports: vec![ordinal_one],
+    }
+}
+
+/// Host XInput + native Sony HID gamepad backend and focused-window keyboard scanner.
+mod host {
     use std::sync::Once;
-    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Threading as win_proc;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse as win_kb;
+    use windows_sys::Win32::UI::Input::XboxController as win_xi;
+    use windows_sys::Win32::UI::WindowsAndMessaging as win_wm;
+
+    use super::{
+        A, B, DOWN, HOST_PAD_SEEN, HostPacketTracker, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK,
+        MENU, PAD_LEASE, PADS, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, RumbleSink, Source,
+        UP, VIEW, X, Y, now, pad_has_input, playstation, stats,
+    };
 
     /// Background probe cadence for vacant XInput slots (avoids ~67 ms empty-slot stalls on the 4 ms poll thread).
     const VACANT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
@@ -1886,10 +2061,10 @@ mod host {
             if XINPUT_SLOTS.is_attached(slot_idx) {
                 continue;
             }
-            let mut state = XINPUT_STATE::default();
+            let mut state = win_xi::XINPUT_STATE::default();
             let probe_start = Instant::now();
             // SAFETY: `state` is a valid mutable XINPUT_STATE out buffer.
-            let present = unsafe { XInputGetState(slot_idx as u32, &mut state) == 0 };
+            let present = unsafe { win_xi::XInputGetState(slot_idx as u32, &mut state) == 0 };
             stats::record_xinput_poll(probe_start.elapsed(), false);
             if present {
                 XINPUT_SLOTS.attach(slot_idx);
@@ -1902,7 +2077,7 @@ mod host {
         PROBE_STARTED.call_once(|| {
             probe_vacant_xinput_slots();
             let _ = std::thread::Builder::new()
-                .name("pegasus-xinput-probe".to_owned())
+                .name(String::from("pegasus-xinput-probe"))
                 .spawn(|| {
                     pegasus_tracy::thread_name("pegasus-gameinput-xinput-probe");
                     loop {
@@ -1913,74 +2088,96 @@ mod host {
         });
     }
 
-    const BUTTONS: [(u16, u32); 14] = [
-        (XINPUT_GAMEPAD_START, MENU),
-        (XINPUT_GAMEPAD_BACK, VIEW),
-        (XINPUT_GAMEPAD_A, A),
-        (XINPUT_GAMEPAD_B, B),
-        (XINPUT_GAMEPAD_X, X),
-        (XINPUT_GAMEPAD_Y, Y),
-        (XINPUT_GAMEPAD_DPAD_UP, UP),
-        (XINPUT_GAMEPAD_DPAD_DOWN, DOWN),
-        (XINPUT_GAMEPAD_DPAD_LEFT, LEFT),
-        (XINPUT_GAMEPAD_DPAD_RIGHT, RIGHT),
-        (XINPUT_GAMEPAD_LEFT_SHOULDER, LEFT_SHOULDER),
-        (XINPUT_GAMEPAD_RIGHT_SHOULDER, RIGHT_SHOULDER),
-        (XINPUT_GAMEPAD_LEFT_THUMB, LEFT_STICK),
-        (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
+    struct XInputButtonPair {
+        xi_bit: u16,
+        gi_bit: u32,
+    }
+
+    const fn map_xi(xi_bit: u16, gi_bit: u32) -> XInputButtonPair {
+        XInputButtonPair { xi_bit, gi_bit }
+    }
+
+    const XINPUT_BUTTON_TABLE: [XInputButtonPair; 14] = [
+        map_xi(win_xi::XINPUT_GAMEPAD_A, A),
+        map_xi(win_xi::XINPUT_GAMEPAD_B, B),
+        map_xi(win_xi::XINPUT_GAMEPAD_X, X),
+        map_xi(win_xi::XINPUT_GAMEPAD_Y, Y),
+        map_xi(win_xi::XINPUT_GAMEPAD_DPAD_UP, UP),
+        map_xi(win_xi::XINPUT_GAMEPAD_DPAD_DOWN, DOWN),
+        map_xi(win_xi::XINPUT_GAMEPAD_DPAD_LEFT, LEFT),
+        map_xi(win_xi::XINPUT_GAMEPAD_DPAD_RIGHT, RIGHT),
+        map_xi(win_xi::XINPUT_GAMEPAD_START, MENU),
+        map_xi(win_xi::XINPUT_GAMEPAD_BACK, VIEW),
+        map_xi(win_xi::XINPUT_GAMEPAD_LEFT_SHOULDER, LEFT_SHOULDER),
+        map_xi(win_xi::XINPUT_GAMEPAD_RIGHT_SHOULDER, RIGHT_SHOULDER),
+        map_xi(win_xi::XINPUT_GAMEPAD_LEFT_THUMB, LEFT_STICK),
+        map_xi(win_xi::XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
-    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+    #[inline]
+    fn normalize_thumbstick(raw: i16) -> f32 {
+        (f32::from(raw) / 32767.0).clamp(-1.0, 1.0)
+    }
+
+    #[inline]
+    fn normalize_trigger_u8(raw: u8) -> f32 {
+        f32::from(raw) / 255.0
+    }
+
+    /// Translates an `XINPUT_GAMEPAD` sample into raw `PadState` without deadzones.
+    pub(super) fn convert(raw: &win_xi::XINPUT_GAMEPAD) -> PadState {
+        let mut gi_buttons = 0u32;
+        for pair in &XINPUT_BUTTON_TABLE {
+            if (raw.wButtons & pair.xi_bit) != 0 {
+                gi_buttons |= pair.gi_bit;
+            }
+        }
         PadState {
-            buttons: BUTTONS
-                .iter()
-                .filter(|(host, _)| pad.wButtons & host != 0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
-            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
-            left_x: stick(pad.sThumbLX),
-            left_y: stick(pad.sThumbLY),
-            right_x: stick(pad.sThumbRX),
-            right_y: stick(pad.sThumbRY),
+            buttons: gi_buttons,
+            left_trigger: normalize_trigger_u8(raw.bLeftTrigger),
+            right_trigger: normalize_trigger_u8(raw.bRightTrigger),
+            left_x: normalize_thumbstick(raw.sThumbLX),
+            left_y: normalize_thumbstick(raw.sThumbLY),
+            right_x: normalize_thumbstick(raw.sThumbRX),
+            right_y: normalize_thumbstick(raw.sThumbRY),
         }
     }
 
     /// Converts PegasusVI GameInput button bits into an XInput `wButtons` mask.
     pub(super) fn to_xinput_buttons(pad_buttons: u32) -> u16 {
-        let mut mask = 0u16;
-        for &(xinput_bit, gi_bit) in &BUTTONS {
-            if pad_buttons & gi_bit != 0 {
-                mask |= xinput_bit;
+        let mut xi_mask = 0u16;
+        for pair in &XINPUT_BUTTON_TABLE {
+            if (pad_buttons & pair.gi_bit) != 0 {
+                xi_mask |= pair.xi_bit;
             }
         }
-        mask
+        xi_mask
     }
 
-    /// Native PlayStation HID pad IDs currently assigned to each slot.
-    static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
+    const NO_SONY_PAD: u64 = u64::MAX;
 
-    fn ps_slot(slot: usize, id: u64) {
-        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
-            ACTIVITY.gone(slot);
-            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+    /// Active Sony HID connection IDs bound to each pad slot (`NO_SONY_PAD` = none).
+    static SONY_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(NO_SONY_PAD) }; PADS];
+
+    fn assign_sony_slot(slot_idx: usize, conn_id: u64) {
+        let prev = SONY_SLOT_IDS[slot_idx].swap(conn_id, Ordering::Relaxed);
+        if prev != conn_id {
+            PAD_LEASE.clear_slot(slot_idx);
         }
     }
 
     #[derive(Default)]
     pub(super) struct XInputHost {
         tracker: HostPacketTracker,
-        ps_cache: Vec<(u64, PadState)>,
+        sony_pads: Vec<(u64, PadState)>,
     }
 
     impl XInputHost {
         fn refresh_sony_cache(&mut self) {
-            if matches!(super::playstation::mode(), super::playstation::Mode::Off) {
-                self.ps_cache.truncate(0);
+            if matches!(playstation::mode(), playstation::Mode::Off) {
+                self.sony_pads.clear();
             } else {
-                let cache = &mut self.ps_cache;
-                super::playstation::pads_into(cache);
+                playstation::pads_into(&mut self.sony_pads);
             }
         }
     }
@@ -1992,41 +2189,51 @@ mod host {
                 self.refresh_sony_cache();
             }
             if XINPUT_SLOTS.is_attached(slot) {
-                let mut state = XINPUT_STATE::default();
+                let mut xi_state = win_xi::XINPUT_STATE::default();
                 let query_start = Instant::now();
-                // SAFETY: `state` is a valid mutable XINPUT_STATE buffer.
-                let ok = unsafe { XInputGetState(slot as u32, &mut state) == 0 };
+                // SAFETY: `xi_state` is a valid mutable XINPUT_STATE buffer.
+                let ok = unsafe { win_xi::XInputGetState(slot as u32, &mut xi_state) == 0 };
                 stats::record_xinput_poll(query_start.elapsed(), ok);
                 if ok {
-                    ps_slot(slot, u64::MAX);
-                    let mut edge_bits = u32::from(state.Gamepad.wButtons);
-                    if state.Gamepad.bLeftTrigger >= TRIGGER_HALFWAY {
+                    assign_sony_slot(slot, NO_SONY_PAD);
+                    let mut edge_bits = u32::from(xi_state.Gamepad.wButtons);
+                    if xi_state.Gamepad.bLeftTrigger >= TRIGGER_HALFWAY {
                         edge_bits |= 1 << 16;
                     }
-                    if state.Gamepad.bRightTrigger >= TRIGGER_HALFWAY {
+                    if xi_state.Gamepad.bRightTrigger >= TRIGGER_HALFWAY {
                         edge_bits |= 1 << 17;
                     }
-                    let converted = convert(&state.Gamepad);
-                    self.tracker
-                        .record_sample(slot, state.dwPacketNumber, edge_bits, &converted);
+                    let converted = convert(&xi_state.Gamepad);
+                    self.tracker.record_sample(
+                        slot,
+                        xi_state.dwPacketNumber,
+                        edge_bits,
+                        &converted,
+                    );
                     return Some(converted);
                 }
                 XINPUT_SLOTS.detach(slot);
                 self.tracker.mark_disconnected(slot);
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot).filter(|&i| !XINPUT_SLOTS.is_attached(i)).count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                if pad_has_input(&ps_pad) {
-                    pegasus_game::prompts::hook::set_active_input(true, true);
-                    HOST_PAD_SEEN.store(true, Ordering::Relaxed);
+            // Route native Sony HID controllers into unoccupied XInput slots.
+            let vacant_preceding = (0..slot)
+                .filter(|&idx| !XINPUT_SLOTS.is_attached(idx))
+                .count();
+            match self.sony_pads.get(vacant_preceding).copied() {
+                Some((conn_id, sony_state)) => {
+                    assign_sony_slot(slot, conn_id);
+                    PAD_LEASE.record(slot, &sony_state, now());
+                    if pad_has_input(&sony_state) {
+                        pegasus_game::prompts::hook::set_active_input(true, true);
+                        HOST_PAD_SEEN.store(true, Ordering::Relaxed);
+                    }
+                    Some(sony_state)
                 }
-                return Some(ps_pad);
+                None => {
+                    assign_sony_slot(slot, NO_SONY_PAD);
+                    None
+                }
             }
-            ps_slot(slot, u64::MAX);
-            None
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -2035,18 +2242,18 @@ mod host {
 
         fn create_rumble_sink(&self) -> RumbleSink {
             Box::new(move |slot_idx, left_motor, right_motor| {
-                let ps_id = PS_SLOT_IDS[slot_idx].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, left_motor, right_motor);
+                let conn_id = SONY_SLOT_IDS[slot_idx].load(Ordering::Relaxed);
+                if conn_id != NO_SONY_PAD {
+                    playstation::rumble(conn_id, left_motor, right_motor);
                     return;
                 }
-                let speeds = XINPUT_VIBRATION {
+                let speeds = win_xi::XINPUT_VIBRATION {
                     wLeftMotorSpeed: left_motor,
                     wRightMotorSpeed: right_motor,
                 };
                 let write_start = Instant::now();
                 // SAFETY: `speeds` is a valid vibration payload; vacant slots safely return ERROR_DEVICE_NOT_CONNECTED.
-                unsafe { XInputSetState(slot_idx as u32, &speeds) };
+                unsafe { win_xi::XInputSetState(slot_idx as u32, &speeds) };
                 stats::record_xinput_rumble(write_start.elapsed());
             })
         }
@@ -2058,21 +2265,21 @@ mod host {
         if active_mask == 0 {
             return;
         }
-        let silent = XINPUT_VIBRATION {
+        let silent = win_xi::XINPUT_VIBRATION {
             wLeftMotorSpeed: 0,
             wRightMotorSpeed: 0,
         };
         for slot_idx in 0..PADS {
             if (active_mask & (1u8 << slot_idx)) != 0 {
                 // SAFETY: Zeroed XINPUT_VIBRATION buffer for valid slot index 0..4.
-                let _ = unsafe { XInputSetState(slot_idx as u32, &silent) };
+                let _ = unsafe { win_xi::XInputSetState(slot_idx as u32, &silent) };
             }
         }
     }
 
     /// Polls held keyboard virtual keys whenever our process owns the foreground window.
     pub(super) fn poll_focused_keys() -> Vec<KeyState> {
-        if !focused() {
+        if !foreground_owned_by_us() {
             return Vec::new();
         }
         let mut active_vks = Vec::with_capacity(8);
@@ -2082,7 +2289,7 @@ mod host {
                 continue;
             }
             // SAFETY: Win32 async key state query for valid VK code.
-            let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+            let state = unsafe { win_kb::GetAsyncKeyState(i32::from(vk)) };
             if state < 0 {
                 active_vks.push(vk);
             }
@@ -2090,9 +2297,35 @@ mod host {
         encode_key_states(&active_vks)
     }
 
+    fn encode_key_states(vks: &[u8]) -> Vec<KeyState> {
+        vks.iter()
+            .map(|&vk| {
+                // SAFETY: Pure Win32 VK-to-extended-scancode mapping.
+                let scan_code =
+                    unsafe { win_kb::MapVirtualKeyW(u32::from(vk), win_kb::MAPVK_VK_TO_VSC_EX) };
+                KeyState {
+                    scan_code,
+                    code_point: 0,
+                    virtual_key: vk,
+                    dead_key: false,
+                }
+            })
+            .collect()
+    }
+
+    fn foreground_owned_by_us() -> bool {
+        let mut owner_pid = 0u32;
+        // SAFETY: Querying current foreground HWND and process ID has no memory preconditions.
+        unsafe {
+            let fg_hwnd = win_wm::GetForegroundWindow();
+            win_wm::GetWindowThreadProcessId(fg_hwnd, &mut owner_pid);
+            owner_pid != 0 && owner_pid == win_proc::GetCurrentProcessId()
+        }
+    }
+
     #[cfg(test)]
-    mod tests {
-        use super::*;
+    mod host_unit_tests {
+        use super::{XInputSlotMask, encode_key_states};
 
         #[test]
         fn encode_key_states_retains_vk_sequence_and_zero_chars() {
@@ -2119,46 +2352,18 @@ mod host {
             assert_eq!(mask.take_all(), 0);
         }
     }
-
-    fn encode_key_states(vks: &[u8]) -> Vec<KeyState> {
-        vks.iter()
-            .map(|&vk| {
-                // SAFETY: Pure Win32 VK-to-extended-scancode mapping.
-                let scan_code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
-                KeyState {
-                    scan_code,
-                    code_point: 0,
-                    virtual_key: vk,
-                    dead_key: false,
-                }
-            })
-            .collect()
-    }
-
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        let mut process = 0;
-        // SAFETY: plain queries; a null window gives process 0.
-        unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
-        }
-    }
 }
 
 /// Opt-in shared-memory IPC bridge (`PEGASUS_TRAINER=1`, off by default) for
 /// in-process mod menus and trainers.
-///
-/// Maps a single 4 KiB read/write page at the well-known 64 KiB-aligned virtual
-/// address `0x5A52_4F58_0000`. Each GameInput poll publishes the combined host
-/// gamepad button bitmask to the page; when the external mod menu marks itself
-/// active and maintains its liveness counter (at least one increment per second),
-/// menu-navigation buttons (D-pad, A, B, LB, RB) are masked out from the title
-/// so menu traversal does not trigger gameplay actions.
+/// Maps a 4 KiB read/write control block at `0x5A52_4F58_0000`. Each poll
+/// publishes combined host gamepad buttons; while an external menu is active
+/// and increments its liveness counter at least once per second, navigation
+/// buttons (D-pad, A, B, LB, RB) are masked out from the title.
 mod trainer_bridge {
-    use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+    use super::{A as BTN_A, B as BTN_B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     /// Fixed 64 KiB-aligned virtual address expected by external in-process mod menus.
@@ -2171,7 +2376,7 @@ mod trainer_bridge {
     pub(crate) const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(1);
     /// Gamepad buttons suppressed from the title while an external mod menu is open.
     pub(crate) const NAV_SUPPRESS_MASK: u32 =
-        UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
+        UP | DOWN | LEFT | RIGHT | BTN_A | BTN_B | LEFT_SHOULDER | RIGHT_SHOULDER;
 
     /// Wire-compatible IPC control block mapped at [`IPC_PAGE_ADDR`].
     #[repr(C)]
@@ -2245,9 +2450,9 @@ mod trainer_bridge {
         }
     }
 
-    static PAGE_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PAGE_PTR: AtomicUsize = AtomicUsize::new(0);
     static PAGE_INIT: Mutex<bool> = Mutex::new(false);
-    static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static CAPTURING: AtomicBool = AtomicBool::new(false);
     static WATCHDOG: Watchdog = Watchdog::new();
 
     #[cfg(windows)]
@@ -2284,7 +2489,7 @@ mod trainer_bridge {
         Some(page)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     fn allocate_ipc_page() -> Option<&'static TrainerIpcPage> {
         None
     }
@@ -2338,7 +2543,7 @@ mod trainer_bridge {
     /// and returns the bitmask of navigation buttons to hold back from the title.
     pub(crate) fn sync_buttons(buttons: u32) -> u32 {
         let Some(page) = current_page() else {
-            return 0;
+            return 0u32;
         };
         let mask = WATCHDOG.poll_page(page, buttons, Instant::now());
         let active = mask != 0;
@@ -2374,7 +2579,7 @@ pub mod mod_bridge {
         pub flags: u32,
     }
 
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    static MOD_REGISTERED: AtomicBool = AtomicBool::new(false);
     static EXPLICIT_CAPTURE: AtomicBool = AtomicBool::new(false);
     static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
 
@@ -2384,19 +2589,19 @@ pub mod mod_bridge {
     static MOUSE_Y: AtomicI32 = AtomicI32::new(-1);
     static CLIENT_W: AtomicU32 = AtomicU32::new(0);
     static CLIENT_H: AtomicU32 = AtomicU32::new(0);
-    static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+    static BRIDGE_MOUSE_BTNS: AtomicU32 = AtomicU32::new(0);
     static MOUSE_LCLICK_SEQ: AtomicU32 = AtomicU32::new(0);
     static MOUSE_RCLICK_SEQ: AtomicU32 = AtomicU32::new(0);
     static MOUSE_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 
     /// Marks that a host-aware native mod initialized and may poll input snapshots.
     pub fn register_mod() {
-        REGISTERED.store(true, Ordering::Release);
+        MOD_REGISTERED.store(true, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn is_registered() -> bool {
-        REGISTERED.load(Ordering::Relaxed)
+        MOD_REGISTERED.load(Ordering::Relaxed)
     }
 
     /// Ensures the fixed `0x5A52_4F58_0000` trainer IPC page is mapped and returns its address.
@@ -2441,15 +2646,15 @@ pub mod mod_bridge {
     pub(super) fn publish_poll_input(pad_buttons: u32, keys: &[KeyState]) {
         PAD_BUTTONS.store(pad_buttons, Ordering::Release);
         let mut buf = [0u8; 32];
-        let mut n = 0usize;
+        let mut count = 0usize;
         for k in keys {
-            if n < buf.len() && !buf[..n].contains(&k.virtual_key) {
-                buf[n] = k.virtual_key;
-                n += 1;
+            if count < buf.len() && !buf[..count].contains(&k.virtual_key) {
+                buf[count] = k.virtual_key;
+                count += 1;
             }
         }
         if let Ok(mut guard) = KEY_STATE.try_lock() {
-            *guard = (n as u32, buf);
+            *guard = (count as u32, buf);
         }
     }
 
@@ -2462,7 +2667,7 @@ pub mod mod_bridge {
 
     pub(crate) fn on_mouse_button(button_bit: u32, down: bool) {
         if down {
-            let prev = MOUSE_BUTTONS.fetch_or(button_bit, Ordering::AcqRel);
+            let prev = BRIDGE_MOUSE_BTNS.fetch_or(button_bit, Ordering::AcqRel);
             if prev & button_bit == 0 {
                 if button_bit == 1 {
                     MOUSE_LCLICK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2471,7 +2676,7 @@ pub mod mod_bridge {
                 }
             }
         } else {
-            MOUSE_BUTTONS.fetch_and(!button_bit, Ordering::AcqRel);
+            BRIDGE_MOUSE_BTNS.fetch_and(!button_bit, Ordering::AcqRel);
         }
     }
 
@@ -2516,7 +2721,7 @@ pub mod mod_bridge {
         if pegasus_core::env::var_os("PEGASUS_HIDDEN_WINDOW").is_some_and(|v| v == "1") {
             flags |= 1 << 2;
         }
-        ModInputSnapshot {
+        let snapshot = ModInputSnapshot {
             key_count,
             keys,
             pad_buttons: PAD_BUTTONS.load(Ordering::Acquire),
@@ -2524,19 +2729,22 @@ pub mod mod_bridge {
             mouse_y: MOUSE_Y.load(Ordering::Relaxed),
             client_w: CLIENT_W.load(Ordering::Relaxed),
             client_h: CLIENT_H.load(Ordering::Relaxed),
-            mouse_buttons: MOUSE_BUTTONS.load(Ordering::Acquire),
+            mouse_buttons: BRIDGE_MOUSE_BTNS.load(Ordering::Acquire),
             mouse_lclick_seq: MOUSE_LCLICK_SEQ.load(Ordering::Relaxed),
             mouse_rclick_seq: MOUSE_RCLICK_SEQ.load(Ordering::Relaxed),
             mouse_wheel_accum: MOUSE_WHEEL_ACCUM.load(Ordering::Relaxed),
             flags,
-        }
+        };
+        snapshot
     }
 }
 
+// Unit tests covering GameInput COM ABI, hotkeys, ring history, and bridges.
 #[cfg(test)]
-mod auto_a_tests {
+mod gameinput_unit_tests {
     use super::auto_a_active_at;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn auto_a_pulses_after_two_seconds_and_stops_at_limit() {
@@ -2559,7 +2767,8 @@ mod auto_a_tests {
         assert!(
             super::LEGACY_KB_BUTTONS
                 .iter()
-                .all(|&(vk, _)| vk != super::SETTINGS_HOTKEY_VK && vk != super::PERF_HUD_HOTKEY_VK),
+                .all(|bind| bind.vk != super::SETTINGS_HOTKEY_VK
+                    && bind.vk != super::PERF_HUD_HOTKEY_VK),
             "F1/F2 hotkeys must not conflict with fallback keyboard binds"
         );
 
@@ -2615,14 +2824,14 @@ mod auto_a_tests {
         assert_eq!(snap[1], (3, u16::MAX, 0));
 
         // Second flush without new writes must be a no-op.
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called = std::sync::Arc::new(AtomicBool::new(false));
         let called_clone = std::sync::Arc::clone(&called);
         let mut empty_sink: super::RumbleSink = Box::new(move |_, _, _| {
-            called_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+            called_clone.store(true, Ordering::Relaxed);
         });
         mailbox.flush_into(&mut empty_sink);
         drop(empty_sink);
-        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!called.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -2647,38 +2856,35 @@ mod auto_a_tests {
     }
 
     #[test]
-    fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-        use super::{
-            A, PadActivity, PadState,
-            mouse::ControlsMode::{Auto, Mnk, Pad},
-        };
-        let activity = PadActivity::new();
-        let pressed = PadState {
-            buttons: A,
+    fn slot_activity_lease_hands_kbm_back_after_idle_or_disconnect() {
+        use super::mouse::ControlsMode;
+        let lease = super::SlotActivityLease::empty();
+        let active_a = super::PadState {
+            buttons: super::A,
             ..Default::default()
         };
-        activity.observe(
-            0,
-            &PadState {
-                left_x: 0.1,
-                ..Default::default()
-            },
-            10,
-        );
-        assert!(activity.maps_keys(Auto, false, 10));
-        activity.observe(0, &pressed, 100);
-        assert!(!activity.maps_keys(Auto, true, 101));
-        assert!(activity.maps_keys(Mnk, true, 101));
-        // Polling a held, unchanged packet renews its priority.
-        activity.observe(0, &pressed, 290_100);
-        activity.observe(1, &pressed, 300_000);
-        activity.gone(0);
-        assert!(!activity.maps_keys(Auto, true, 599_999));
-        assert!(activity.maps_keys(Auto, true, 600_000));
-        activity.observe(1, &pressed, 610_000);
-        activity.gone(1);
-        assert!(activity.maps_keys(Auto, true, 610_001));
-        assert!(!activity.maps_keys(Pad, true, 610_001));
+        let slight_drift = super::PadState {
+            left_x: 0.1,
+            ..Default::default()
+        };
+        lease.record(0, &slight_drift, 10);
+        assert!(lease.allows_kbm(ControlsMode::Auto, false, 10));
+
+        lease.record(0, &active_a, 100);
+        assert!(!lease.allows_kbm(ControlsMode::Auto, true, 101));
+        assert!(lease.allows_kbm(ControlsMode::Mnk, true, 101));
+
+        // Sustained hold extends slot lease; unplugging slot 0 keeps slot 1 active.
+        lease.record(0, &active_a, 290_100);
+        lease.record(1, &active_a, 300_000);
+        lease.clear_slot(0);
+        assert!(!lease.allows_kbm(ControlsMode::Auto, true, 599_999));
+        assert!(lease.allows_kbm(ControlsMode::Auto, true, 600_000));
+
+        lease.record(1, &active_a, 610_000);
+        lease.clear_slot(1);
+        assert!(lease.allows_kbm(ControlsMode::Auto, true, 610_001));
+        assert!(!lease.allows_kbm(ControlsMode::Pad, true, 610_001));
     }
 
     #[test]
@@ -2690,28 +2896,22 @@ mod auto_a_tests {
             "250 Hz ring must retain at least 1.0 s of predecessor history"
         );
 
-        let devices: [super::Device; super::DEVICES] = std::array::from_fn(super::Device::new);
-        let mut state = super::State {
-            mapped: true,
-            taps: Default::default(),
-            slots: Default::default(),
-            callbacks: Vec::new(),
-            pending: Vec::new(),
-            running: Vec::new(),
-        };
-        let mut events = Vec::new();
+        let devices: [super::Device; super::DEVICES] =
+            std::array::from_fn(super::Device::build_unlinked);
+        let mut reg = super::InputRegistry::new();
+        let mut notices = Vec::new();
         let total_updates = super::READING_RING_CAP + 40;
         for step in 0..total_updates {
             let pad = super::PadState {
                 left_x: (step as f32) / (total_updates as f32),
                 ..Default::default()
             };
-            state.update(
+            reg.commit_channel(
                 &devices,
                 0,
-                Some(super::Value::Pad(pad)),
+                Some(super::ReadingPayload::Gamepad(pad)),
                 (step as u64) * 4_000,
-                &mut events,
+                &mut notices,
             );
         }
 
@@ -2720,24 +2920,63 @@ mod auto_a_tests {
             left_x: ((total_updates - 1) as f32) / (total_updates as f32),
             ..Default::default()
         };
-        state.update(
+        reg.commit_channel(
             &devices,
             0,
-            Some(super::Value::Pad(last_pad)),
+            Some(super::ReadingPayload::Gamepad(last_pad)),
             (total_updates as u64) * 4_000,
-            &mut events,
+            &mut notices,
         );
 
-        let slot = &state.slots[0];
-        assert_eq!(slot.sequence, total_updates as u64);
-        assert_eq!(slot.history.len(), super::READING_RING_CAP);
+        let chan = &reg.channels[0];
+        assert_eq!(chan.head_seq, total_updates as u64);
+        assert_eq!(chan.ring.len(), super::READING_RING_CAP);
         assert_eq!(
-            slot.history.front().map(|r| r.sequence),
+            chan.ring.front().map(|r| r.seq_num),
             Some((total_updates - super::READING_RING_CAP + 1) as u64)
         );
         assert_eq!(
-            slot.history.back().map(|r| r.sequence),
+            chan.ring.back().map(|r| r.seq_num),
             Some(total_updates as u64)
+        );
+    }
+
+    #[test]
+    fn com_device_descriptor_and_xinput_conversion_preserve_abi_contract() {
+        use windows_sys::Win32::UI::Input::XboxController::{
+            XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_START,
+        };
+
+        assert_eq!(
+            std::mem::offset_of!(super::DeviceDescriptor, device_id),
+            0x20
+        );
+        let dev = super::Device::build_unlinked(2);
+        assert_eq!(&dev.descriptor.device_id[..4], b"pgvi");
+        assert_eq!(dev.descriptor.device_id[31], 3);
+        assert_eq!(dev.descriptor.supported_kinds, super::GAMEPAD_KIND);
+
+        let kb = super::Device::build_unlinked(super::KEYBOARD);
+        assert_eq!(kb.descriptor.supported_kinds, super::KEYBOARD_KIND);
+        assert_eq!(kb.descriptor.rumble_motor_mask, 0);
+
+        let xi = XINPUT_GAMEPAD {
+            wButtons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START,
+            bLeftTrigger: 255,
+            bRightTrigger: 0,
+            sThumbLX: 32767,
+            sThumbLY: -32768,
+            sThumbRX: 0,
+            sThumbRY: 0,
+        };
+        let converted = super::host::convert(&xi);
+        assert_eq!(converted.buttons, super::A | super::MENU);
+        assert_eq!(converted.left_trigger, 1.0);
+        assert_eq!(converted.left_x, 1.0);
+        assert_eq!(converted.left_y, -1.0);
+        assert_eq!(
+            super::host::to_xinput_buttons(converted.buttons),
+            XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START
         );
     }
 
@@ -2776,15 +3015,13 @@ mod auto_a_tests {
     #[test]
     fn trainer_bridge_publishes_buttons_and_suppresses_only_while_active() {
         use super::trainer_bridge::{NAV_SUPPRESS_MASK, TrainerIpcPage, Watchdog};
-        use std::sync::atomic::Ordering;
-        use std::time::Instant;
 
         let page = TrainerIpcPage::zeroed();
         let dog = Watchdog::new();
-        let t0 = Instant::now();
+        let epoch = Instant::now();
 
         // Menu closed: buttons are published, nothing suppressed.
-        let held = dog.poll_page(&page, super::A | super::X, t0);
+        let held = dog.poll_page(&page, super::A | super::X, epoch);
         assert_eq!(held, 0);
         assert_eq!(
             page.host_buttons.load(Ordering::Acquire),
@@ -2793,7 +3030,7 @@ mod auto_a_tests {
 
         // Menu opens: navigation buttons are held back from the title.
         page.capture_active.store(1, Ordering::Release);
-        let held_open = dog.poll_page(&page, super::UP | super::B, t0);
+        let held_open = dog.poll_page(&page, super::UP | super::B, epoch);
         assert_eq!(held_open, NAV_SUPPRESS_MASK);
         assert_eq!(
             page.host_buttons.load(Ordering::Acquire),
@@ -2804,32 +3041,30 @@ mod auto_a_tests {
     #[test]
     fn trainer_bridge_releases_after_watchdog_timeout_and_recovers_on_tick() {
         use super::trainer_bridge::{NAV_SUPPRESS_MASK, TrainerIpcPage, Watchdog};
-        use std::sync::atomic::Ordering;
-        use std::time::Instant;
 
         let page = TrainerIpcPage::zeroed();
         let dog = Watchdog::new();
-        let t0 = Instant::now();
+        let epoch = Instant::now();
 
         page.capture_active.store(1, Ordering::Release);
         page.liveness_counter.store(u32::MAX, Ordering::Release);
 
-        assert_eq!(dog.poll_page(&page, super::A, t0), NAV_SUPPRESS_MASK);
+        assert_eq!(dog.poll_page(&page, super::A, epoch), NAV_SUPPRESS_MASK);
         assert_eq!(
-            dog.poll_page(&page, super::A, t0 + Duration::from_millis(950)),
+            dog.poll_page(&page, super::A, epoch + Duration::from_millis(950)),
             NAV_SUPPRESS_MASK
         );
 
         // Stale heartbeat beyond 1s drops suppression so controller never locks out.
         assert_eq!(
-            dog.poll_page(&page, super::A, t0 + Duration::from_millis(1050)),
+            dog.poll_page(&page, super::A, epoch + Duration::from_millis(1050)),
             0
         );
 
         // Heartbeat wrap-around (u32::MAX -> 0) immediately restores suppression.
         page.liveness_counter.store(0, Ordering::Release);
         assert_eq!(
-            dog.poll_page(&page, super::A, t0 + Duration::from_millis(1100)),
+            dog.poll_page(&page, super::A, epoch + Duration::from_millis(1100)),
             NAV_SUPPRESS_MASK
         );
     }
@@ -2837,35 +3072,32 @@ mod auto_a_tests {
     #[test]
     fn trainer_bridge_resets_watchdog_across_close_and_reopen() {
         use super::trainer_bridge::{NAV_SUPPRESS_MASK, TrainerIpcPage, Watchdog};
-        use std::sync::atomic::Ordering;
-        use std::time::Instant;
 
         let page = TrainerIpcPage::zeroed();
         let dog = Watchdog::new();
-        let t0 = Instant::now();
+        let epoch = Instant::now();
 
         page.capture_active.store(1, Ordering::Release);
         page.liveness_counter.store(7, Ordering::Release);
-        assert_eq!(dog.poll_page(&page, super::DOWN, t0), NAV_SUPPRESS_MASK);
+        assert_eq!(dog.poll_page(&page, super::DOWN, epoch), NAV_SUPPRESS_MASK);
 
         // Menu closes.
         page.capture_active.store(0, Ordering::Release);
         assert_eq!(
-            dog.poll_page(&page, super::DOWN, t0 + Duration::from_secs(2)),
+            dog.poll_page(&page, super::DOWN, epoch + Duration::from_secs(2)),
             0
         );
 
         // Menu reopens 5 seconds later with the same counter value: must engage cleanly.
         page.capture_active.store(1, Ordering::Release);
         assert_eq!(
-            dog.poll_page(&page, super::DOWN, t0 + Duration::from_secs(5)),
+            dog.poll_page(&page, super::DOWN, epoch + Duration::from_secs(5)),
             NAV_SUPPRESS_MASK
         );
     }
 
     #[test]
     fn f10_snapshot_hotkey_edge_triggers_swallows_and_yields_to_rebind_capture() {
-        use std::sync::atomic::AtomicBool;
         let state = AtomicBool::new(false);
         let key = |vk: u8| super::KeyState {
             scan_code: 0,

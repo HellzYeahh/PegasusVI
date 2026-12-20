@@ -1,7 +1,10 @@
-//! Tab 3: Smart Commit-Aware Offline Shader Pre-Warmer & Cache Inspector.
+//! Shader preparation, cache inspection and the opt-in legacy warm-up.
+
+pub mod prepare;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +19,7 @@ use crate::runtime::{LauncherConfig, format_timestamp_display, pegasus_exe_path}
 use crate::settings_io::ConsoleProfile;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CACHE_LOCK: &str = ".pegasus-cache.lock";
 const MANIFEST_MAGIC_V1: &[u8; 8] = b"PEGMAN01";
 const MANIFEST_MAGIC_V2: &[u8; 8] = b"PEGMAN02";
 const MANIFEST_HEADER_LEN_V1: usize = 40;
@@ -210,7 +214,7 @@ pub fn inspect_shader_cache(runtime_root: &Path) -> ShaderCacheStats {
     let mut file_count = 0u64;
     if cache_dir.is_dir() {
         for entry in WalkDir::new(&cache_dir).into_iter().flatten() {
-            if entry.file_type().is_file() {
+            if entry.file_type().is_file() && entry.file_name() != CACHE_LOCK {
                 file_count += 1;
                 if let Ok(meta) = entry.metadata() {
                     total_bytes += meta.len();
@@ -486,19 +490,70 @@ where
     Ok(prog)
 }
 
+/// Probe the runtime's cache lease without creating a marker or touching the cache.
+pub fn cache_in_use(runtime_root: &Path) -> bool {
+    let path = runtime_root
+        .join("cache")
+        .join("pipelines")
+        .join(CACHE_LOCK);
+    match fs::File::options().read(true).share_mode(0).open(path) {
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Clears `cache\pipelines` and `cache\shaders` cleanly.
 pub fn clear_shader_cache(runtime_root: &Path) -> Result<u64> {
+    let cache = runtime_root.join("cache");
+    let pipelines = cache.join("pipelines");
+    let shaders = cache.join("shaders");
+    if !pipelines.try_exists()? && !shaders.try_exists()? {
+        return Ok(0);
+    }
+    // Coordinate with direct CLI sessions and games launched before this
+    // window opened. Match the runtime's sharing mode and keep the marker.
+    const REPARSE_POINT: u32 = 0x400;
+    for dir in [&cache, &pipelines, &shaders] {
+        if dir.try_exists()? && dir.symlink_metadata()?.file_attributes() & REPARSE_POINT != 0 {
+            bail!("Cannot clear a linked cache.");
+        }
+    }
+    fs::create_dir_all(&pipelines)?;
+    let lock = pipelines.join(CACHE_LOCK);
+    let _access = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock)
+        .context("Cache in use or unavailable. Close the game and preparation first.")?;
     let mut removed_bytes = 0u64;
-    for sub in ["pipelines", "shaders"] {
-        let target = runtime_root.join("cache").join(sub);
-        if target.is_dir() {
-            for ent in WalkDir::new(&target).into_iter().flatten() {
-                if ent.file_type().is_file() {
-                    removed_bytes += ent.metadata().map(|m| m.len()).unwrap_or(0);
-                }
+    for target in [pipelines, shaders] {
+        if !target.is_dir() {
+            continue;
+        }
+        // Inspect directories before descent so linked trees are never cleared.
+        let mut dirs = Vec::new();
+        for entry in WalkDir::new(&target).min_depth(1) {
+            let entry = entry.context("Could not inspect a cache entry.")?;
+            let path = entry.path();
+            if path == lock {
+                continue;
             }
-            fs::remove_dir_all(&target)
-                .with_context(|| format!("removing {}", target.display()))?;
+            let meta = path.symlink_metadata()?;
+            if meta.file_attributes() & REPARSE_POINT != 0 {
+                bail!("Cannot clear a linked cache entry.");
+            }
+            if meta.is_file() {
+                fs::remove_file(path)?;
+                removed_bytes += meta.len();
+            } else if meta.is_dir() {
+                dirs.push(path.to_owned());
+            }
+        }
+        for dir in dirs.into_iter().rev() {
+            fs::remove_dir(dir)?;
         }
     }
     Ok(removed_bytes)
@@ -507,6 +562,42 @@ pub fn clear_shader_cache(runtime_root: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_cache_lock_blocks_clear_until_the_owner_exits() {
+        let root = std::env::temp_dir().join(format!("prepare-lock-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cache = root.join("cache");
+        let pipelines = cache.join("pipelines");
+        let shaders = cache.join("shaders");
+        let blobs = pipelines.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir(&shaders).unwrap();
+        let marker = pipelines.join(CACHE_LOCK);
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(3)
+            .open(&marker)
+            .unwrap();
+        let blob = blobs.join("fixture");
+        let shader = shaders.join("fixture");
+        fs::write(&blob, b"sample").unwrap();
+        fs::write(&shader, b"test").unwrap();
+        assert!(cache_in_use(&root));
+        assert!(clear_shader_cache(&root).is_err());
+        assert!(blob.is_file() && shader.is_file());
+        drop(held);
+        assert!(!cache_in_use(&root));
+        assert_eq!(clear_shader_cache(&root).unwrap(), 10);
+        assert!(!blobs.exists() && !shader.exists());
+        assert!(marker.is_file());
+        fs::remove_file(marker).unwrap();
+        for dir in [pipelines, shaders, cache, root] {
+            fs::remove_dir(dir).unwrap();
+        }
+    }
 
     #[test]
     fn parses_real_pegasus_prewarm_log_lines() {

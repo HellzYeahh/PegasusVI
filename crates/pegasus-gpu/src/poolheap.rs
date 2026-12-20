@@ -1,23 +1,17 @@
-//! Packs the title's alias-pool resources into shared heaps by physical page.
+//! Physical-page-driven alias-pool heap packing for constrained-VRAM GPUs.
 //!
-//! The title allocates its transient render targets, depth buffers, and
-//! pass-lifetime buffers inside a single aliased virtual reservation backed by
-//! a much smaller set of physical 64 KiB pages. When VRAM is constrained
-//! (`crate::cardmem::pool_is_shared()`), this module queries the title's physical
-//! page mapping (`crate::regions::pool_pages`), builds the exact page-sharing
-//! compatibility relation, and packs all members into shared D3D12 heaps
-//! (1 heap on ResourceHeapTier 2; 3 kind-partitioned heaps on Tier 1) such that
-//! two host resources overlap in heap space **only** if the title already aliases
-//! them onto at least one common physical page (guaranteeing the title emits the
-//! required D3D12 discard/undefined aliasing barriers between them).
+//! Title transient render targets, depth buffers, and pass buffers share a
+//! smaller set of physical 64 KiB pages inside an aliased virtual reservation.
+//! When `crate::cardmem::pool_is_shared()` is active, this module builds the
+//! physical-page sharing graph from `crate::regions::pool_pages` and packs all
+//! pool members into shared `ID3D12Heap` allocations (1 unified heap on
+//! `ResourceHeapTier 2`, or 3 kind-segregated heaps on `Tier 1`). Two host
+//! resources overlap in heap space exclusively when the title already maps them
+//! onto at least one common physical page (so title aliasing barriers cover them).
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC,
@@ -27,88 +21,85 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device12, ID3D12Heap,
+    ID3D12Resource,
 };
-use windows::{
-    Win32::Graphics::Direct3D12::ID3D12Resource,
-    Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
-    core::{GUID, Interface},
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::core::{GUID, Interface};
 
-const PAGE_BYTES: usize = 64 << 10;
-const PAGE_BYTES_U64: u64 = PAGE_BYTES as u64;
+const PAGE_SIZE: usize = 64 * 1024;
+const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 
-struct PoolMember {
-    object_id: usize,
-    end_addr: usize,
-    shape: D3D12_RESOURCE_DESC,
-    castable_formats: Box<[u32]>,
+struct RegisteredMember {
+    obj_id: usize,
+    va_end: usize,
+    desc: D3D12_RESOURCE_DESC,
+    cast_formats: Box<[u32]>,
 }
 
-struct PackedSlot {
-    heap_idx: usize,
-    offset: u64,
-    shape: D3D12_RESOURCE_DESC,
+struct PlacedOffset {
+    heap_slot: usize,
+    byte_offset: u64,
+    desc: D3D12_RESOURCE_DESC,
 }
 
-struct PoolLayout {
-    span: (usize, usize),
-    generation: u64,
-    shared_heaps: Vec<ID3D12Heap>,
-    slots: HashMap<usize, PackedSlot>,
+struct PackedReservation {
+    range: (usize, usize),
+    gen_id: u64,
+    heaps: Vec<ID3D12Heap>,
+    placements: HashMap<usize, PlacedOffset>,
 }
 
 #[derive(Default)]
-struct AliasRegistry {
-    members: BTreeMap<usize, PoolMember>,
-    layouts: Vec<PoolLayout>,
-    failed_spans: Vec<(usize, usize, u64)>,
+struct PoolBook {
+    members: BTreeMap<usize, RegisteredMember>,
+    packed: Vec<PackedReservation>,
+    failed: Vec<(usize, usize, u64)>,
 }
 
-// SAFETY: `ID3D12Heap` COM pointers are thread-safe; registry access is mutex-guarded.
-unsafe impl Send for AliasRegistry {}
+// SAFETY: `ID3D12Heap` COM interfaces are free-threaded; all mutations occur under `BOOK`.
+unsafe impl Send for PoolBook {}
 
-static REGISTRY: Mutex<Option<AliasRegistry>> = Mutex::new(None);
+static BOOK: Mutex<Option<PoolBook>> = Mutex::new(None);
 
-fn lock_registry() -> std::sync::MutexGuard<'static, Option<AliasRegistry>> {
-    REGISTRY.lock().unwrap_or_else(|p| p.into_inner())
+fn lock_book() -> std::sync::MutexGuard<'static, Option<PoolBook>> {
+    BOOK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-struct AliasTelemetry {
-    layouts_built: AtomicU64,
-    textures_placed: AtomicU64,
-    buffers_placed: AtomicU64,
-    missed_late: AtomicU64,
-    missed_desc_mismatch: AtomicU64,
-    deferred_busy: AtomicU64,
-    heap_alloc_failed: AtomicU64,
-    placement_refused: AtomicU64,
-    last_member_count: AtomicU64,
-    last_unshared_bytes: AtomicU64,
+struct PoolStats {
+    layouts: AtomicU64,
+    tex_placed: AtomicU64,
+    buf_placed: AtomicU64,
+    miss_late: AtomicU64,
+    miss_shape: AtomicU64,
+    busy_defers: AtomicU64,
+    heap_errors: AtomicU64,
+    place_errors: AtomicU64,
+    last_members: AtomicU64,
+    last_raw_bytes: AtomicU64,
     last_packed_bytes: AtomicU64,
 }
 
-impl AliasTelemetry {
-    const fn zero() -> Self {
+impl PoolStats {
+    const fn new() -> Self {
         Self {
-            layouts_built: AtomicU64::new(0),
-            textures_placed: AtomicU64::new(0),
-            buffers_placed: AtomicU64::new(0),
-            missed_late: AtomicU64::new(0),
-            missed_desc_mismatch: AtomicU64::new(0),
-            deferred_busy: AtomicU64::new(0),
-            heap_alloc_failed: AtomicU64::new(0),
-            placement_refused: AtomicU64::new(0),
-            last_member_count: AtomicU64::new(0),
-            last_unshared_bytes: AtomicU64::new(0),
+            layouts: AtomicU64::new(0),
+            tex_placed: AtomicU64::new(0),
+            buf_placed: AtomicU64::new(0),
+            miss_late: AtomicU64::new(0),
+            miss_shape: AtomicU64::new(0),
+            busy_defers: AtomicU64::new(0),
+            heap_errors: AtomicU64::new(0),
+            place_errors: AtomicU64::new(0),
+            last_members: AtomicU64::new(0),
+            last_raw_bytes: AtomicU64::new(0),
             last_packed_bytes: AtomicU64::new(0),
         }
     }
 }
 
-static TELEMETRY: AliasTelemetry = AliasTelemetry::zero();
+static STATS: PoolStats = PoolStats::new();
 
-/// Registers a title resource residing inside the alias pool so it participates
-/// in the next shared-heap layout calculation.
+/// Registers a title resource residing in an alias pool for shared-heap packing.
 pub(crate) fn member(
     object_id: usize,
     base: usize,
@@ -119,348 +110,330 @@ pub(crate) fn member(
     if crate::regions::pool_range_of(base).is_none() {
         return;
     }
-    lock_registry()
-        .get_or_insert_with(AliasRegistry::default)
-        .members
-        .insert(
-            base,
-            PoolMember {
-                object_id,
-                end_addr,
-                shape: resource_desc,
-                castable_formats,
-            },
-        );
+    let mut guard = lock_book();
+    guard.get_or_insert_with(PoolBook::default).members.insert(
+        base,
+        RegisteredMember {
+            obj_id: object_id,
+            va_end: end_addr,
+            desc: resource_desc,
+            cast_formats: castable_formats,
+        },
+    );
 }
 
-/// Removes `object_id` from the member table when the title destroys it.
+/// Unregisters a destroyed title resource if it still owns `base`.
 pub(crate) fn gone(object_id: usize, base: usize) {
-    let mut guard = lock_registry();
-    let Some(reg) = guard.as_mut() else {
-        return;
-    };
-    if reg
-        .members
-        .get(&base)
-        .is_some_and(|m| m.object_id == object_id)
+    let mut guard = lock_book();
+    if let Some(book) = guard.as_mut()
+        && book
+            .members
+            .get(&base)
+            .is_some_and(|m| m.obj_id == object_id)
     {
-        reg.members.remove(&base);
+        book.members.remove(&base);
     }
 }
 
-/// Looks up the shared-heap `(heap, offset)` for an alias-pool texture, building
-/// the reservation's packed layout on first demand.
+/// Resolves the shared `(ID3D12Heap, byte_offset)` for a pooled texture.
 pub(crate) fn texture(base: usize, wanted: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let slot = lookup_or_build(base, wanted)?;
-    TELEMETRY.textures_placed.fetch_add(1, Ordering::Relaxed);
-    Some(slot)
+    let resolved = resolve_slot(base, wanted)?;
+    STATS.tex_placed.fetch_add(1, Ordering::Relaxed);
+    Some(resolved)
 }
 
-/// Looks up the shared-heap `(heap, offset)` for an alias-pool UAV buffer.
+/// Resolves the shared `(ID3D12Heap, byte_offset)` for a pooled UAV buffer.
 pub(crate) fn buffer(address: usize, byte_size: u64) -> Option<(ID3D12Heap, u64)> {
     let desc = buffer_desc(byte_size);
-    let slot = lookup_or_build(address, &desc)?;
-    TELEMETRY.buffers_placed.fetch_add(1, Ordering::Relaxed);
-    Some(slot)
+    let resolved = resolve_slot(address, &desc)?;
+    STATS.buf_placed.fetch_add(1, Ordering::Relaxed);
+    Some(resolved)
 }
 
-/// Counts a `CreatePlacedResource` failure so telemetry tracks fallback rate.
+/// Increments the telemetry counter for failed `CreatePlacedResource` attempts.
 pub(crate) fn count_placement_failure() {
-    TELEMETRY.placement_refused.fetch_add(1, Ordering::Relaxed);
+    STATS.place_errors.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Attaches a COM reference to `heap` onto `resource`'s private data so the
-/// backing heap stays alive until D3D12 destroys the placed resource.
+/// Pins `backing` onto `placed`'s COM private data so D3D12 keeps the heap alive
+/// until `placed` is destroyed.
 pub(crate) fn hold(placed: &ID3D12Resource, backing: &ID3D12Heap) -> bool {
-    const HOLD_HEAP_GUID: GUID = GUID::from_u128(0x8e0b_2f64_6c1d_4e57_9a33_51d0_c7a4_e2b9);
-    // SAFETY: attaches an `ID3D12Heap` `IUnknown` reference managed by D3D12's resource lifetime.
-    match unsafe { placed.SetPrivateDataInterface(&HOLD_HEAP_GUID, backing) } {
-        Ok(()) => true,
-        Err(err) => {
-            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-            WARN_ONCE.call_once(|| {
-                tracing::warn!(
-                    error = %err,
-                    "poolheap: SetPrivateDataInterface(heap) failed; falling back to standalone buffer (logged once)"
-                );
-            });
-            false
-        }
+    const HEAP_PIN_GUID: GUID = GUID::from_u128(0x8e0b_2f64_6c1d_4e57_9a33_51d0_c7a4_e2b9);
+    // SAFETY: Transfers a COM reference of `backing` to `placed`'s private-data table.
+    let res = unsafe { placed.SetPrivateDataInterface(&HEAP_PIN_GUID, backing) };
+    if let Err(err) = res {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::warn!(
+                error = %err,
+                "poolheap: SetPrivateDataInterface(heap) failed; falling back to standalone buffer (logged once)"
+            );
+        });
+        return false;
     }
+    true
 }
 
-/// Constructs the canonical placed-UAV buffer descriptor for `byte_size` bytes.
+/// Builds the canonical row-major UAV buffer descriptor for `byte_size` bytes.
 pub(crate) fn buffer_desc(byte_size: u64) -> D3D12_RESOURCE_DESC {
-    D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: byte_size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    }
+    let mut desc = D3D12_RESOURCE_DESC::default();
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = byte_size.max(1);
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc = DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
+    };
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc
 }
 
-fn descriptors_match(lhs: &D3D12_RESOURCE_DESC, rhs: &D3D12_RESOURCE_DESC) -> bool {
-    lhs.Dimension == rhs.Dimension
-        && lhs.Width == rhs.Width
-        && lhs.Height == rhs.Height
-        && lhs.DepthOrArraySize == rhs.DepthOrArraySize
-        && lhs.MipLevels == rhs.MipLevels
-        && lhs.Format == rhs.Format
-        && lhs.SampleDesc.Count == rhs.SampleDesc.Count
-        && lhs.SampleDesc.Quality == rhs.SampleDesc.Quality
-        && lhs.Flags == rhs.Flags
+fn shapes_equal(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.Format == b.Format
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
+        && a.Flags == b.Flags
 }
 
-enum BuildError {
-    TableBusy,
-    HeapUnavailable,
+enum PackFailure {
+    RegionsBusy,
+    NoHostHeap,
 }
 
-fn lookup_or_build(base: usize, wanted: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let span = crate::regions::pool_range_of(base)?;
+fn resolve_slot(base: usize, wanted: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    let range = crate::regions::pool_range_of(base)?;
     if !crate::cardmem::pool_is_shared() {
         return None;
     }
-    let generation = crate::regions::alias_pool_placements();
-    let mut guard = lock_registry();
-    let reg = guard.as_mut()?;
+    let gen_id = crate::regions::alias_pool_placements();
+    let mut guard = lock_book();
+    let book = guard.as_mut()?;
 
-    let already_laid_out = reg
-        .layouts
+    let has_current = book
+        .packed
         .iter()
-        .any(|layout| layout.span == span && layout.generation == generation);
-    if !already_laid_out {
-        let active_spans = crate::regions::alias_pool_ranges();
-        reg.layouts
-            .retain(|l| l.generation == generation && active_spans.contains(&l.span));
-        reg.failed_spans
-            .retain(|&(lo, hi, g)| g == generation && active_spans.contains(&(lo, hi)));
-        if reg.failed_spans.contains(&(span.0, span.1, generation)) {
+        .any(|p| p.range == range && p.gen_id == gen_id);
+    if !has_current {
+        let live_ranges = crate::regions::alias_pool_ranges();
+        book.packed
+            .retain(|p| p.gen_id == gen_id && live_ranges.contains(&p.range));
+        book.failed
+            .retain(|&(lo, hi, g)| g == gen_id && live_ranges.contains(&(lo, hi)));
+        if book.failed.contains(&(range.0, range.1, gen_id)) {
             return None;
         }
-        match build_layout(&reg.members, span, generation) {
-            Ok(layout) => reg.layouts.push(layout),
-            Err(BuildError::TableBusy) => {
-                TELEMETRY.deferred_busy.fetch_add(1, Ordering::Relaxed);
+        match build_packed_reservation(&book.members, range, gen_id) {
+            Ok(built) => book.packed.push(built),
+            Err(PackFailure::RegionsBusy) => {
+                STATS.busy_defers.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            Err(BuildError::HeapUnavailable) => {
-                TELEMETRY.heap_alloc_failed.fetch_add(1, Ordering::Relaxed);
-                reg.failed_spans.push((span.0, span.1, generation));
+            Err(PackFailure::NoHostHeap) => {
+                STATS.heap_errors.fetch_add(1, Ordering::Relaxed);
+                book.failed.push((range.0, range.1, gen_id));
                 return None;
             }
         }
     }
 
-    let layout = reg
-        .layouts
+    let layout = book
+        .packed
         .iter()
-        .find(|l| l.span == span && l.generation == generation)?;
-    let Some(slot) = layout.slots.get(&base) else {
-        TELEMETRY.missed_late.fetch_add(1, Ordering::Relaxed);
+        .find(|p| p.range == range && p.gen_id == gen_id)?;
+    let Some(slot) = layout.placements.get(&base) else {
+        STATS.miss_late.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    if !descriptors_match(&slot.shape, wanted) {
-        TELEMETRY
-            .missed_desc_mismatch
-            .fetch_add(1, Ordering::Relaxed);
+    if !shapes_equal(&slot.desc, wanted) {
+        STATS.miss_shape.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    Some((layout.shared_heaps[slot.heap_idx].clone(), slot.offset))
+    Some((layout.heaps[slot.heap_slot].clone(), slot.byte_offset))
 }
 
-fn tier1_bucket(resource: &D3D12_RESOURCE_DESC) -> usize {
-    if resource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        2
-    } else if (resource.Flags
-        & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
-        .0
-        != 0
-    {
+fn tier1_partition(desc: &D3D12_RESOURCE_DESC) -> usize {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return 2;
+    }
+    let rt_ds_mask =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (desc.Flags & rt_ds_mask).0 != 0 {
         0
     } else {
         1
     }
 }
 
-/// Pure greedy largest-first alias packer (unit-testable without D3D12).
-///
-/// Each item `(size, alignment, heap_bucket, tie_key)` is placed at the lowest
-/// candidate offset aligned to `alignment` where every overlapping already-placed
-/// item in the same bucket is marked compatible (`may_overlap(i, j) == true`).
-struct PackItem {
-    size: u64,
-    alignment: u64,
-    bucket: usize,
-    tie_key: usize,
+#[derive(Clone, Copy)]
+struct AllocFootprint {
+    bytes: u64,
+    align: u64,
 }
 
-fn pack_compatible_intervals(
-    items: &[PackItem],
-    bucket_count: usize,
-    may_overlap: impl Fn(usize, usize) -> bool,
+#[derive(Clone, Copy)]
+struct IntervalSpec {
+    bytes: u64,
+    align: u64,
+    partition: usize,
+    order_tie: usize,
+}
+
+/// Greedy largest-first interval packer allowing overlap solely between compatible pairs.
+fn pack_intervals(
+    specs: &[IntervalSpec],
+    partition_count: usize,
+    compatible: impl Fn(usize, usize) -> bool,
 ) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    // Largest first; equal sizes in address order.
-    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].tie_key));
+    let mut indices: Vec<usize> = (0..specs.len()).collect();
+    indices.sort_by_key(|&i| (std::cmp::Reverse(specs[i].bytes), specs[i].order_tie));
 
-    let mut placed_by_bucket: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); bucket_count];
-    let mut candidate_offsets: Vec<Vec<u64>> = vec![vec![0]; bucket_count];
-    let mut offsets = vec![0u64; items.len()];
+    let mut placed_sets: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); partition_count];
+    let mut frontier: Vec<Vec<u64>> = vec![vec![0]; partition_count];
+    let mut offsets = vec![0u64; specs.len()];
 
-    for &idx in &order {
-        let item = &items[idx];
-        let placed = &mut placed_by_bucket[item.bucket];
-        let candidates = &mut candidate_offsets[item.bucket];
+    for &idx in &indices {
+        let spec = specs[idx];
+        let bucket = &mut placed_sets[spec.partition];
+        let stops = &mut frontier[spec.partition];
 
-        let chosen = candidates
-            .iter()
-            .map(|&raw_end| raw_end.next_multiple_of(item.alignment))
-            .find(|&start| {
-                let end = start + item.size;
-                placed.iter().all(|&(p_lo, p_hi, other)| {
-                    p_hi <= start || p_lo >= end || may_overlap(idx, other)
-                })
-            })
-            .unwrap_or(0);
-
-        let end = chosen + item.size;
-        offsets[idx] = chosen;
-        placed.push((chosen, end, idx));
-        if let Err(pos) = candidates.binary_search(&end) {
-            candidates.insert(pos, end);
-        }
-    }
-
-    (offsets, placed_by_bucket)
-}
-
-fn build_layout(
-    members: &BTreeMap<usize, PoolMember>,
-    span: (usize, usize),
-    built_for: u64,
-) -> Result<PoolLayout, BuildError> {
-    let host = crate::host::host().ok_or(BuildError::HeapUnavailable)?;
-    let page_map = crate::regions::pool_pages(span.0, span.1).ok_or(BuildError::TableBusy)?;
-
-    let mut d3d_opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: valid D3D12_OPTIONS feature probe.
-    let unified_tier2 = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut d3d_opts).cast(),
-            size_of_val(&d3d_opts) as u32,
-        )
-    }
-    .is_ok()
-        && d3d_opts.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
-
-    struct ResolvedMember {
-        address: usize,
-        shape: D3D12_RESOURCE_DESC,
-        item: PackItem,
-    }
-
-    let mut resolved: Vec<ResolvedMember> = Vec::new();
-    let mut page_owners: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-
-    for (&addr, mem) in members.range(span.0..span.1) {
-        let page_lo = addr & !(PAGE_BYTES - 1);
-        let first_idx = page_map.partition_point(|&(va, _)| va < page_lo);
-        let member_idx = resolved.len();
-        let mut has_backing = false;
-        for &(va, phys_id) in &page_map[first_idx..] {
-            if va >= mem.end_addr {
+        let mut chosen = 0u64;
+        for &raw in stops.iter() {
+            let start = raw.next_multiple_of(spec.align);
+            let finish = start + spec.bytes;
+            let clear = bucket
+                .iter()
+                .all(|&(lo, hi, other)| hi <= start || lo >= finish || compatible(idx, other));
+            if clear {
+                chosen = start;
                 break;
             }
-            page_owners.entry(phys_id).or_default().push(member_idx);
-            has_backing = true;
         }
-        if !has_backing {
+
+        let finish = chosen + spec.bytes;
+        offsets[idx] = chosen;
+        bucket.push((chosen, finish, idx));
+        if let Err(pos) = stops.binary_search(&finish) {
+            stops.insert(pos, finish);
+        }
+    }
+
+    (offsets, placed_sets)
+}
+
+fn supports_unified_tier2(host: &crate::host::Host) -> bool {
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: Standard `D3D12_FEATURE_D3D12_OPTIONS` capability query.
+    let ok = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut opts).cast(),
+            size_of_val(&opts) as u32,
+        )
+    }
+    .is_ok();
+    ok && opts.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0
+}
+
+fn build_packed_reservation(
+    members: &BTreeMap<usize, RegisteredMember>,
+    range: (usize, usize),
+    gen_id: u64,
+) -> Result<PackedReservation, PackFailure> {
+    let host = crate::host::host().ok_or(PackFailure::NoHostHeap)?;
+    let pages = crate::regions::pool_pages(range.0, range.1).ok_or(PackFailure::RegionsBusy)?;
+    let tier2 = supports_unified_tier2(host);
+
+    struct MemberNode {
+        va: usize,
+        desc: D3D12_RESOURCE_DESC,
+        spec: IntervalSpec,
+    }
+
+    let mut nodes: Vec<MemberNode> = Vec::new();
+    let mut phys_sharers: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+
+    for (&va, mem) in members.range(range.0..range.1) {
+        let aligned_lo = va & !(PAGE_SIZE - 1);
+        let first = pages.partition_point(|&(page_va, _)| page_va < aligned_lo);
+        let node_id = nodes.len();
+        let mut mapped_any = false;
+        for &(page_va, phys) in &pages[first..] {
+            if page_va >= mem.va_end {
+                break;
+            }
+            phys_sharers.entry(phys).or_default().push(node_id);
+            mapped_any = true;
+        }
+        if !mapped_any {
             continue;
         }
 
-        let (size, alignment) = if mem.shape.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (
-                mem.shape.Width.next_multiple_of(PAGE_BYTES_U64),
-                PAGE_BYTES_U64,
-            )
+        let footprint = if mem.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            AllocFootprint {
+                bytes: mem.desc.Width.next_multiple_of(PAGE_SIZE_U64),
+                align: PAGE_SIZE_U64,
+            }
         } else {
-            // SAFETY: valid resource descriptor allocation query.
-            let base_info = unsafe { host.device.GetResourceAllocationInfo(0, &[mem.shape]) };
-            if base_info.SizeInBytes == u64::MAX || base_info.Alignment == 0 {
-                for owners in page_owners.values_mut() {
-                    owners.retain(|&id| id != member_idx);
+            // SAFETY: Valid resource descriptor queried against live host device.
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[mem.desc]) };
+            if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
+                for list in phys_sharers.values_mut() {
+                    list.retain(|&id| id != node_id);
                 }
                 continue;
             }
-            let cast_info = query_castable_allocation(host, &mem.shape, &mem.castable_formats);
-            let req_size = base_info.SizeInBytes.max(cast_info.map_or(0, |c| c.0));
-            let req_align = base_info
-                .Alignment
-                .max(cast_info.map_or(0, |c| c.1))
-                .max(PAGE_BYTES_U64);
-            (req_size, req_align)
+            let cast_req = query_castable_footprint(host, &mem.desc, &mem.cast_formats);
+            AllocFootprint {
+                bytes: info.SizeInBytes.max(cast_req.map_or(0, |r| r.bytes)),
+                align: info
+                    .Alignment
+                    .max(cast_req.map_or(0, |r| r.align))
+                    .max(PAGE_SIZE_U64),
+            }
         };
 
-        let bucket = if unified_tier2 {
-            0
-        } else {
-            tier1_bucket(&mem.shape)
-        };
-        resolved.push(ResolvedMember {
-            address: addr,
-            shape: mem.shape,
-            item: PackItem {
-                size,
-                alignment,
-                bucket,
-                tie_key: addr,
+        let partition = if tier2 { 0 } else { tier1_partition(&mem.desc) };
+        nodes.push(MemberNode {
+            va,
+            desc: mem.desc,
+            spec: IntervalSpec {
+                bytes: footprint.bytes,
+                align: footprint.align,
+                partition,
+                order_tie: va,
             },
         });
     }
 
-    let count = resolved.len();
-    let words_per_row = count.div_ceil(64);
-    let mut compat_bits = vec![0u64; count * words_per_row];
-    for owners in page_owners.values() {
-        for &i in owners {
-            for &j in owners {
-                if i != j {
-                    compat_bits[i * words_per_row + (j / 64)] |= 1u64 << (j % 64);
+    let n = nodes.len();
+    let row_words = n.div_ceil(64);
+    let mut overlap_matrix = vec![0u64; n * row_words];
+    for sharers in phys_sharers.values() {
+        for &a in sharers {
+            for &b in sharers {
+                if a != b {
+                    overlap_matrix[a * row_words + (b / 64)] |= 1u64 << (b % 64);
                 }
             }
         }
     }
 
-    let pack_items: Vec<PackItem> = resolved
-        .iter()
-        .map(|r| PackItem {
-            size: r.item.size,
-            alignment: r.item.alignment,
-            bucket: r.item.bucket,
-            tie_key: r.item.tie_key,
-        })
-        .collect();
-    let bucket_count = if unified_tier2 { 1 } else { 3 };
-    let (offsets, placed_buckets) = pack_compatible_intervals(&pack_items, bucket_count, |i, j| {
-        (compat_bits[i * words_per_row + (j / 64)] & (1u64 << (j % 64))) != 0
+    let specs: Vec<IntervalSpec> = nodes.iter().map(|node| node.spec).collect();
+    let part_count = if tier2 { 1 } else { 3 };
+    let (offsets, buckets) = pack_intervals(&specs, part_count, |a, b| {
+        (overlap_matrix[a * row_words + (b / 64)] & (1u64 << (b % 64))) != 0
     });
 
-    let bucket_flags: [D3D12_HEAP_FLAGS; 3] = if unified_tier2 {
-        [
-            D3D12_HEAP_FLAG_NONE,
-            D3D12_HEAP_FLAG_NONE,
-            D3D12_HEAP_FLAG_NONE,
-        ]
+    let heap_flags: [D3D12_HEAP_FLAGS; 3] = if tier2 {
+        [D3D12_HEAP_FLAG_NONE; 3]
     } else {
         [
             D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
@@ -469,192 +442,185 @@ fn build_layout(
         ]
     };
 
-    let mut heaps = Vec::with_capacity(bucket_count);
-    let mut packed_bytes = 0u64;
-    for (bucket_idx, entries) in placed_buckets.iter().enumerate() {
-        let high_water = entries
+    let mut heaps = Vec::with_capacity(part_count);
+    let mut packed_total = 0u64;
+    for (part_idx, entries) in buckets.iter().enumerate() {
+        let peak_end = entries
             .iter()
             .map(|&(_, end, _)| end)
             .max()
             .unwrap_or(0)
-            .max(PAGE_BYTES_U64)
-            .next_multiple_of(PAGE_BYTES_U64);
-        let heap_align = entries
+            .max(PAGE_SIZE_U64)
+            .next_multiple_of(PAGE_SIZE_U64);
+        let align = entries
             .iter()
-            .map(|&(_, _, idx)| resolved[idx].item.alignment)
+            .map(|&(_, _, idx)| nodes[idx].spec.align)
             .max()
-            .unwrap_or(PAGE_BYTES_U64);
-        let heap_size = high_water.next_multiple_of(heap_align);
+            .unwrap_or(PAGE_SIZE_U64);
+        let size = peak_end.next_multiple_of(align);
 
-        let heap_desc = D3D12_HEAP_DESC {
-            SizeInBytes: heap_size,
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
             },
-            Alignment: heap_align,
-            Flags: bucket_flags[bucket_idx],
+            Alignment: align,
+            Flags: heap_flags[part_idx],
         };
-        let mut created: Option<ID3D12Heap> = None;
-        // SAFETY: valid device and computed alias-pool heap descriptor.
-        let hr = unsafe { host.device.CreateHeap(&heap_desc, &mut created) };
-        let Some(com_heap) = hr.as_ref().ok().and(created) else {
+        let mut heap_out: Option<ID3D12Heap> = None;
+        // SAFETY: Live D3D12 device and validated default heap descriptor.
+        let status = unsafe { host.device.CreateHeap(&desc, &mut heap_out) };
+        let Some(heap) = status.as_ref().ok().and(heap_out) else {
             tracing::warn!(
-                error = ?hr.err(),
-                heap_mb = heap_size >> 20,
+                error = ?status.err(),
+                heap_mb = size >> 20,
                 "poolheap: CreateHeap failed for alias pool; using standalone resources"
             );
-            return Err(BuildError::HeapUnavailable);
+            return Err(PackFailure::NoHostHeap);
         };
-        crate::hostmem::heap(crate::hostmem::HostPool::AliasPool, &com_heap);
-        crate::host::name(&com_heap, || {
+        crate::hostmem::heap(crate::hostmem::HostPool::AliasPool, &heap);
+        crate::host::name(&heap, || {
             format!(
-                "pegasus alias-pool {:#x}+{:#x} [heap {bucket_idx}]",
-                span.0,
-                span.1 - span.0
+                "pegasus alias-pool {:#x}+{:#x} [heap {part_idx}]",
+                range.0,
+                range.1 - range.0
             )
         });
-        packed_bytes += heap_size;
-        heaps.push(com_heap);
+        packed_total += size;
+        heaps.push(heap);
     }
 
-    let unshared_bytes: u64 = resolved.iter().map(|r| r.item.size).sum();
-    TELEMETRY.layouts_built.fetch_add(1, Ordering::Relaxed);
-    TELEMETRY
-        .last_member_count
-        .store(count as u64, Ordering::Relaxed);
-    TELEMETRY
-        .last_unshared_bytes
-        .store(unshared_bytes, Ordering::Relaxed);
-    TELEMETRY
+    let raw_total: u64 = nodes.iter().map(|node| node.spec.bytes).sum();
+    STATS.layouts.fetch_add(1, Ordering::Relaxed);
+    STATS.last_members.store(n as u64, Ordering::Relaxed);
+    STATS.last_raw_bytes.store(raw_total, Ordering::Relaxed);
+    STATS
         .last_packed_bytes
-        .store(packed_bytes, Ordering::Relaxed);
+        .store(packed_total, Ordering::Relaxed);
 
     tracing::debug!(
-        span_start = format_args!("{:#x}", span.0),
-        span_len = format_args!("{:#x}", span.1 - span.0),
-        packed_members = count,
-        unshared_mb = unshared_bytes >> 20,
-        packed_mb = packed_bytes >> 20,
+        span_start = format_args!("{:#x}", range.0),
+        span_len = format_args!("{:#x}", range.1 - range.0),
+        packed_members = n,
+        unshared_mb = raw_total >> 20,
+        packed_mb = packed_total >> 20,
         heap_count = heaps.len(),
         "poolheap: built page-aliased shared heap layout"
     );
 
-    let slots: HashMap<usize, PackedSlot> = resolved
+    let placements = nodes
         .into_iter()
         .enumerate()
-        .map(|(idx, member)| {
+        .map(|(i, node)| {
             (
-                member.address,
-                PackedSlot {
-                    heap_idx: member.item.bucket,
-                    offset: offsets[idx],
-                    shape: member.shape,
+                node.va,
+                PlacedOffset {
+                    heap_slot: node.spec.partition,
+                    byte_offset: offsets[i],
+                    desc: node.desc,
                 },
             )
         })
         .collect();
 
-    Ok(PoolLayout {
-        span,
-        generation: built_for,
-        shared_heaps: heaps,
-        slots,
+    Ok(PackedReservation {
+        range,
+        gen_id,
+        heaps,
+        placements,
     })
 }
 
-fn query_castable_allocation(
+fn query_castable_footprint(
     host: &crate::host::Host,
-    base_desc: &D3D12_RESOURCE_DESC,
+    desc: &D3D12_RESOURCE_DESC,
     cast_formats: &[u32],
-) -> Option<(u64, u64)> {
+) -> Option<AllocFootprint> {
     if cast_formats.is_empty() {
         return None;
     }
     let dev12: ID3D12Device12 = host.device.cast().ok()?;
-    let desc1 = D3D12_RESOURCE_DESC1 {
-        Dimension: base_desc.Dimension,
-        Alignment: base_desc.Alignment,
-        Width: base_desc.Width,
-        Height: base_desc.Height,
-        DepthOrArraySize: base_desc.DepthOrArraySize,
-        MipLevels: base_desc.MipLevels,
-        Format: base_desc.Format,
-        SampleDesc: base_desc.SampleDesc,
-        Layout: base_desc.Layout,
-        Flags: base_desc.Flags,
-        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
-    };
-    let dxgi_formats: Vec<DXGI_FORMAT> = cast_formats
+    let mut desc1 = D3D12_RESOURCE_DESC1::default();
+    desc1.Dimension = desc.Dimension;
+    desc1.Alignment = desc.Alignment;
+    desc1.Width = desc.Width;
+    desc1.Height = desc.Height;
+    desc1.DepthOrArraySize = desc.DepthOrArraySize;
+    desc1.MipLevels = desc.MipLevels;
+    desc1.Format = desc.Format;
+    desc1.SampleDesc = desc.SampleDesc;
+    desc1.Layout = desc.Layout;
+    desc1.Flags = desc.Flags;
+    desc1.SamplerFeedbackMipRegion = D3D12_MIP_REGION::default();
+    let fmts: Vec<DXGI_FORMAT> = cast_formats
         .iter()
-        .map(|&raw| DXGI_FORMAT(raw as i32))
+        .map(|&f| DXGI_FORMAT(f as i32))
         .collect();
-    let fmt_count = dxgi_formats.len() as u32;
-    let fmt_ptr = dxgi_formats.as_ptr();
-    // SAFETY: single `desc1` with matching castable format list pointer and count.
-    let info = unsafe {
-        dev12.GetResourceAllocationInfo3(0, 1, &desc1, Some(&fmt_count), Some(&fmt_ptr), None)
-    };
-    if info.SizeInBytes != u64::MAX && info.Alignment != 0 {
-        Some((info.SizeInBytes, info.Alignment))
-    } else {
-        None
-    }
+    let count = fmts.len() as u32;
+    let ptr = fmts.as_ptr();
+    // SAFETY: Valid single `D3D12_RESOURCE_DESC1` paired with matching format slice.
+    let info =
+        unsafe { dev12.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&ptr), None) };
+    (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some(AllocFootprint {
+        bytes: info.SizeInBytes,
+        align: info.Alignment,
+    })
 }
 
-/// Emits a diagnostics summary line detailing alias-pool sharing savings and fallbacks.
+/// Logs alias-pool packing savings and fallback counts in diagnostics builds.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn log_report() {
-    let live_members = lock_registry().as_ref().map_or(0, |r| r.members.len());
+    let member_cnt = lock_book().as_ref().map_or(0, |b| b.members.len());
+    let shared_flag = u8::from(crate::cardmem::pool_is_shared());
+    let layouts = STATS.layouts.load(Ordering::Relaxed);
+    let last_n = STATS.last_members.load(Ordering::Relaxed);
+    let raw_mb = STATS.last_raw_bytes.load(Ordering::Relaxed) >> 20;
+    let packed_mb = STATS.last_packed_bytes.load(Ordering::Relaxed) >> 20;
+    let tex = STATS.tex_placed.load(Ordering::Relaxed);
+    let buf = STATS.buf_placed.load(Ordering::Relaxed);
+    let late = STATS.miss_late.load(Ordering::Relaxed);
+    let shape = STATS.miss_shape.load(Ordering::Relaxed);
+    let refused = STATS.place_errors.load(Ordering::Relaxed);
+    let busy = STATS.busy_defers.load(Ordering::Relaxed);
+    let no_heap = STATS.heap_errors.load(Ordering::Relaxed);
     tracing::debug!(
-        "poolheap (enabled={}): members={live_members}, layouts={}, last=({} members, {}MB unshared -> {}MB packed) | placed(tex={}, buf={}) | miss(late={}, mismatch={}, refused={}) | busy={}, no_heap={}",
-        u8::from(crate::cardmem::pool_is_shared()),
-        TELEMETRY.layouts_built.load(Ordering::Relaxed),
-        TELEMETRY.last_member_count.load(Ordering::Relaxed),
-        TELEMETRY.last_unshared_bytes.load(Ordering::Relaxed) >> 20,
-        TELEMETRY.last_packed_bytes.load(Ordering::Relaxed) >> 20,
-        TELEMETRY.textures_placed.load(Ordering::Relaxed),
-        TELEMETRY.buffers_placed.load(Ordering::Relaxed),
-        TELEMETRY.missed_late.load(Ordering::Relaxed),
-        TELEMETRY.missed_desc_mismatch.load(Ordering::Relaxed),
-        TELEMETRY.placement_refused.load(Ordering::Relaxed),
-        TELEMETRY.deferred_busy.load(Ordering::Relaxed),
-        TELEMETRY.heap_alloc_failed.load(Ordering::Relaxed),
+        "poolheap (enabled={shared_flag}): members={member_cnt}, layouts={layouts}, last=({last_n} members, {raw_mb}MB unshared -> {packed_mb}MB packed) | placed(tex={tex}, buf={buf}) | miss(late={late}, mismatch={shape}, refused={refused}) | busy={busy}, no_heap={no_heap}"
     );
 }
 
+// Interval packer overlap and alignment tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod unit_tests {
+    use super::{IntervalSpec, PAGE_SIZE_U64, pack_intervals};
 
     #[test]
-    fn interval_packer_overlaps_only_compatible_members_and_honors_alignment() {
-        let rows = [
-            PackItem {
-                size: 4 * PAGE_BYTES_U64,
-                alignment: PAGE_BYTES_U64,
-                bucket: 0,
-                tie_key: 0,
+    fn interval_packer_overlaps_compatible_and_preserves_alignment() {
+        let specs = [
+            IntervalSpec {
+                bytes: 4 * PAGE_SIZE_U64,
+                align: PAGE_SIZE_U64,
+                partition: 0,
+                order_tie: 0,
             },
-            PackItem {
-                size: 4 * PAGE_BYTES_U64,
-                alignment: PAGE_BYTES_U64,
-                bucket: 0,
-                tie_key: 1,
+            IntervalSpec {
+                bytes: 4 * PAGE_SIZE_U64,
+                align: PAGE_SIZE_U64,
+                partition: 0,
+                order_tie: 1,
             },
-            PackItem {
-                size: 2 * PAGE_BYTES_U64,
-                alignment: 2 * PAGE_BYTES_U64,
-                bucket: 0,
-                tie_key: 2,
+            IntervalSpec {
+                bytes: 2 * PAGE_SIZE_U64,
+                align: 2 * PAGE_SIZE_U64,
+                partition: 0,
+                order_tie: 2,
             },
         ];
-        // Items 0 and 1 share a physical page (may overlap); item 2 shares with neither.
         let (offsets, _) =
-            pack_compatible_intervals(&rows, 1, |a, b| (a == 0 && b == 1) || (a == 1 && b == 0));
+            pack_intervals(&specs, 1, |a, b| (a == 0 && b == 1) || (a == 1 && b == 0));
         assert_eq!(offsets[0], 0);
         assert_eq!(offsets[1], 0);
-        assert_eq!(offsets[2], 4 * PAGE_BYTES_U64);
-        assert_eq!(offsets[2] % (2 * PAGE_BYTES_U64), 0);
+        assert_eq!(offsets[2], 4 * PAGE_SIZE_U64);
+        assert_eq!(offsets[2] % (2 * PAGE_SIZE_U64), 0);
     }
 }

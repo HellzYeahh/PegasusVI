@@ -11,11 +11,13 @@ Upstream & Open-Source Attributions
 ================================================================================
 
 1. VIctory (GPL-3.0-or-later)
-   PegasusVI is built upon the original GPL-3.0-or-later VIctory Xbox Series
-   compatibility layer base, combined with original clean-room PegasusVI
-   engineering across shader translation, D3D12 execution, memory residency,
-   HDR/swap-chain presentation, audio/input subsystems, TrueType UI rendering,
-   and performance telemetry.
+   PegasusVI is built upon the GPL-3.0-or-later VIctory Xbox Series
+   compatibility layer base, with rewritten core subsystems (loader, PE parser,
+   HLE OS/IO/storage/audio/input/prompts, Direct3D 12 GPU backend,
+   texture/BCPack codecs, and shader compiler passes), clean-room replacement
+   shaders, and original PegasusVI engineering across memory residency,
+   HDR/swap-chain presentation, TrueType UI rendering, launcher tooling, and
+   performance telemetry.
 
 2. D3D12 Memory Allocator (MIT License)
    Copyright (c) 2019-2025 Advanced Micro Devices, Inc.
@@ -25,13 +27,29 @@ Upstream & Open-Source Attributions
    Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES.
    Located in crates/pegasus-gpu/src/nis/ (see nis/LICENSE.txt).
 
-4. Rust Crate Dependencies
+4. AMD AddrLib Tiling Math and Swizzle Tables (MIT License)
+   Copyright (C) 2007-2026 Advanced Micro Devices, Inc.
+   GFX10/RDNA2 tiled surface addressing math and swizzle tables in
+   crates/pegasus-formats/src/texture.rs.
+
+5. FFmpeg WMA Pro / XMA Numeric Codec Tables (LGPL-2.1-or-later / GPL-3.0-or-later)
+   Standard WMA Pro Huffman, run-level, and critical-band numeric lookup tables
+   derived from FFmpeg libavcodec/wmaprodata.h in
+   crates/pegasus-formats/src/xma/tables.rs (used under GPL-3.0-or-later as
+   permitted by LGPL-2.1).
+
+6. Mesa / Valve RDNA2 (GFX10) Opcode Tables (MIT License)
+   Copyright (c) 2018 Valve Corporation
+   Generated GFX10 opcode name tables from Mesa src/amd/compiler/aco_opcodes.py
+   in crates/pegasus-shader/src/gfx10/opcodes.rs.
+
+7. Rust Crate Dependencies
    Built with open-source crates listed in Cargo.lock (including iced-x86,
    zlib-rs, opus-pure, blake3, object, clap, tracing, and windows-rs) under
    their respective permissive licenses (MIT, Apache-2.0, BSD-3-Clause, Zlib,
    CC0-1.0).
 
-5. Runtime Redistributables (not included in source repository; bundled in portable releases where noted)
+8. Runtime Redistributables (not included in source repository; bundled in portable releases where noted)
    - Microsoft DirectX 12 Agility SDK 1.621.0 (D3D12Core.dll, d3d12SDKLayers.dll)
    - Simple DirectMedia Layer 3 (SDL3.dll, Zlib License)
    - Optional NVIDIA DLSS SDK redistributables (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll, nvngx_dlssnr.dll — distributed as separate optional release packs under bin\dlss\)

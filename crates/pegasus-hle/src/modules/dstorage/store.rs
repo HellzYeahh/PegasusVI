@@ -827,6 +827,45 @@ pub(super) fn probe<'a>(
     })
 }
 
+impl CacheRuntime {
+    fn open_shared_reader(&self) -> Option<host_fs::File> {
+        let mut opts = host_fs::OpenOptions::new();
+        opts.read(true)
+            .share_mode(WIN_SHARE_READ | WIN_SHARE_WRITE)
+            .open(&self.data_path)
+            .ok()
+    }
+
+    fn allows_write(&self, frame_len: u64) -> Result<(), bool> {
+        if !self.writes_enabled.load(Ordering::Relaxed)
+            || LIFECYCLE.load(Ordering::Acquire) == STATE_DISABLED
+        {
+            return Err(false);
+        }
+        let within_cap = !self.cap_reached.load(Ordering::Relaxed)
+            && self
+                .approx_disk_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(frame_len)
+                <= self.cap_bytes;
+        if !within_cap {
+            return Err(true);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn status_label(&self) -> &'static str {
+        if self.cap_reached.load(Ordering::Relaxed) {
+            "active (full)"
+        } else if !self.writes_enabled.load(Ordering::Relaxed) {
+            "active (read-only)"
+        } else {
+            "active"
+        }
+    }
+}
+
 impl CacheLookup<'_> {
     /// Attempts to read and verify a cached decoded payload from disk.
     pub(super) fn fetch(&self) -> Option<CachedPayload> {
@@ -867,19 +906,13 @@ impl CacheLookup<'_> {
         slot: SlotLoc,
     ) -> Result<CachedPayload, ReadFailure> {
         thread_local! {
-            static THREAD_READER: OnceCell<Option<host_fs::File>> = const { OnceCell::new() };
+            static PER_WORKER_READER: OnceCell<Option<host_fs::File>> = const { OnceCell::new() };
         }
-        THREAD_READER.with(|cell| {
-            let handle = cell.get_or_init(|| {
-                let mut opts = host_fs::OpenOptions::new();
-                opts.read(true)
-                    .share_mode(WIN_SHARE_READ | WIN_SHARE_WRITE)
-                    .open(&rt.data_path)
-                    .ok()
-            });
-            let Some(file) = handle.as_ref() else {
-                return Err(ReadFailure::NoHandle);
-            };
+        PER_WORKER_READER.with(|cell| {
+            let file = cell
+                .get_or_init(|| rt.open_shared_reader())
+                .as_ref()
+                .ok_or(ReadFailure::NoHandle)?;
             read_and_verify_frame(file, &self.digest, slot)
         })
     }
@@ -888,21 +921,12 @@ impl CacheLookup<'_> {
     /// queue has sufficient remaining byte budget.
     pub(super) fn reserve_write(&self, payload: &[u8]) -> Option<WriteTicket> {
         let rt = RUNTIME.get()?;
-        if !rt.writes_enabled.load(Ordering::Relaxed)
-            || LIFECYCLE.load(Ordering::Acquire) == STATE_DISABLED
-        {
-            return None;
-        }
         let len = payload.len() as u64;
         let frame_len = (FRAME_HEADER_LEN as u64).saturating_add(len);
-        if rt.cap_reached.load(Ordering::Relaxed)
-            || rt
-                .approx_disk_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(frame_len)
-                > rt.cap_bytes
-        {
-            COUNTERS.cap_skipped.fetch_add(1, Ordering::Relaxed);
+        if let Err(hit_cap) = rt.allows_write(frame_len) {
+            if hit_cap {
+                COUNTERS.cap_skipped.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         let reserved = rt
@@ -972,44 +996,48 @@ impl CacheLookup<'_> {
 /// Emits the cache's diagnostic summary line alongside DirectStorage telemetry.
 #[cfg(feature = "diagnostics")]
 pub(super) fn emit_report() {
-    let drain = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
-    let mb = |bytes: u64| (bytes as f64) / 1_000_000.0;
+    let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+    let to_mb = |bytes: u64| (bytes as f64) / 1_000_000.0;
 
     let status = match LIFECYCLE.load(Ordering::Acquire) {
         STATE_IDLE => "idle",
         STATE_MOUNTING => "mounting",
-        STATE_ACTIVE => match RUNTIME.get() {
-            Some(rt) if rt.cap_reached.load(Ordering::Relaxed) => "active (full)",
-            Some(rt) if !rt.writes_enabled.load(Ordering::Relaxed) => "active (read-only)",
-            _ => "active",
-        },
+        STATE_ACTIVE => RUNTIME.get().map_or("active", CacheRuntime::status_label),
         _ => "disabled",
     };
 
+    let hit_mb = to_mb(take(&COUNTERS.hit_bytes));
+    let stored_mb = to_mb(take(&COUNTERS.stored_bytes));
+    let disk_gb = (COUNTERS.disk_bytes.load(Ordering::Relaxed) as f64) / 1_000_000_000.0;
     tracing::debug!(
-        "pegasus dstorage cache [{status}]: hits={} ({:.1} MB) misses={} corrupt={} | skipped mem={} unready={} untracked={} | stored={} ({:.1} MB) dup={} q_drop={} cap_skip={} | disk={} entries ({:.2} GB) | checked={} diff={}",
-        drain(&COUNTERS.hits),
-        mb(drain(&COUNTERS.hit_bytes)),
-        drain(&COUNTERS.misses),
-        drain(&COUNTERS.corrupt),
-        drain(&COUNTERS.skipped_memory),
-        drain(&COUNTERS.skipped_unready),
-        drain(&COUNTERS.skipped_untracked),
-        drain(&COUNTERS.stored),
-        mb(drain(&COUNTERS.stored_bytes)),
-        drain(&COUNTERS.duplicates),
-        drain(&COUNTERS.queue_dropped),
-        drain(&COUNTERS.cap_skipped),
+        "pegasus dstorage cache [{status}]: hits={} ({hit_mb:.1} MB) misses={} corrupt={} | skipped mem={} unready={} untracked={} | stored={} ({stored_mb:.1} MB) dup={} q_drop={} cap_skip={} | disk={} entries ({disk_gb:.2} GB) | checked={} diff={}",
+        take(&COUNTERS.hits),
+        take(&COUNTERS.misses),
+        take(&COUNTERS.corrupt),
+        take(&COUNTERS.skipped_memory),
+        take(&COUNTERS.skipped_unready),
+        take(&COUNTERS.skipped_untracked),
+        take(&COUNTERS.stored),
+        take(&COUNTERS.duplicates),
+        take(&COUNTERS.queue_dropped),
+        take(&COUNTERS.cap_skipped),
         COUNTERS.live_entries.load(Ordering::Relaxed),
-        (COUNTERS.disk_bytes.load(Ordering::Relaxed) as f64) / 1_000_000_000.0,
-        drain(&COUNTERS.checked_hits),
-        drain(&COUNTERS.mismatches),
+        take(&COUNTERS.checked_hits),
+        take(&COUNTERS.mismatches),
     );
 }
 
+// Unit tests covering key hashing, journal recovery, cap enforcement, and RAII budgets.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod disk_cache_tests {
+    use super::{
+        CacheKey, DiskJournal, FILE_HEADER_LEN, FRAME_HEADER_LEN, OPT_ZLIB, RawRequest,
+        ReadFailure, SourceFileTag, WIN_SHARE_READ, WIN_SHARE_WRITE, WriteTicket, host_fs,
+        read_and_verify_frame, write_exact_at,
+    };
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_cache_dir(label: &str) -> PathBuf {
         let stamp_ns = std::time::SystemTime::now()

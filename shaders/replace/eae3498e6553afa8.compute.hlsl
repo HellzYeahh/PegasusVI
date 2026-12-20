@@ -1,41 +1,162 @@
-// eae3498e6553afa8, compute: CS_CalcRasterClassificationListCounts_71bbdf9d_Wrapped. Counts, per group of 1024
-// of the screen's 16 x 16 tiles, the tiles in each class of the raster shadow lists: one thread a tile. The
-// program and what this file keeps and leaves of it: classification_list_counts.hlsli.
+// Clean-room PegasusVI HLSL 6.6 implementation of eae3498e6553afa8
+// (CS_CalcRasterClassificationListCounts).
 //
-// Its classes (0x13c-0x284), none unless bit 0 of the word is set: with A = !bit9 && (bit4 || bit 8 of s8),
-//   bit1 == 0: bit11 ? (bit10 ? 15 : A ? 12 : 10) : (bit10 ? 6 : A ? 3 : 1)
-//   bit1 == 1: bit11 ? (A ? (bit10 ? 14 : 11) : (bit10 ? 13 : 9)) : (A ? (bit10 ? 5 : 2) : (bit10 ? 4 : 0))
-// and a second one, 18 + bit6 + (bit13 ? 2 : 0), when bit2 or bit13 is set: the classes of
-// CS_WriteRasterClassificationResults (b8f3f7979d6bbc50.compute.hlsl), instruction for instruction.
+// Counts how many live 16x16 screen tiles in each 1024-tile group belong to
+// each of the 25 raster shading classification buckets and writes the 25
+// per-group totals to table 1 + 0x40 (stride 100 bytes).
+//
+// Wave-size agnostic ([numthreads(1024, 1, 1)]) and dual-heap safe (1M NVIDIA /
+// 2M AMD RADV via view_heap_layout.hlsli).
 
-uint classes(uint word, uint s8)
+#include "view_heap_layout.hlsli"
+
+cbuffer UserData : register(b0, space0)
 {
-    uint mask = 0u;
-    if ((word & 1u) != 0u)                      // 0x150
+    uint4 ud[2]; // ud[1].x = table 0, ud[1].y = table 1, ud[1].z = dispatch group X base
+};
+
+ByteAddressBuffer table_lists : register(t252, space1);
+ByteAddressBuffer view_shifts : register(t253, space1);
+
+static const uint MAX_RAW_BYTE = 2147483584u;
+static const uint MAX_TYPED_ELEM = 134217727u;
+static const uint CLASS_COUNT = 25u;
+
+groupshared uint g_class_totals[CLASS_COUNT];
+
+uint read_table_slot(uint table_base, uint byte_offset)
+{
+    return table_lists.Load(((table_base + byte_offset) >> 5u) << 2u);
+}
+
+uint read_view_shift(uint slot_word)
+{
+    return view_shifts.Load(min(slot_word, 2097151u) << 2u);
+}
+
+uint4 load_cbv_header(uint table_base, uint byte_offset)
+{
+    uint word = read_table_slot(table_base, byte_offset);
+    bool is_inline = (word >> 31u) != 0u;
+    ByteAddressBuffer cb = ResourceDescriptorHeap[min(is_inline ? HEAP_VIEW_SLOT : word, NULL_SLOT)];
+    uint base_byte = is_inline ? (word << 4u) : 0u;
+    return cb.Load4(min(base_byte, MAX_RAW_BYTE));
+}
+
+float2 load_viewport_bounds(uint table_base)
+{
+    uint word = read_table_slot(table_base, 0u);
+    bool is_inline = (word >> 31u) != 0u;
+    uint base_byte = is_inline ? (word << 4u) : read_view_shift(word);
+    ByteAddressBuffer srv = ResourceDescriptorHeap[min(is_inline ? HEAP_VIEW_SLOT : word, NULL_SLOT)];
+    float w = asfloat(srv.Load(min(base_byte + 68u, MAX_RAW_BYTE)));
+    float h = asfloat(srv.Load(min(base_byte + 72u, MAX_RAW_BYTE)));
+    return float2(w, h);
+}
+
+bool tile_in_viewport(uint tile_idx, uint tile_count, uint tiles_per_row, float2 vp_size)
+{
+    if (tiles_per_row == 0u || tile_idx >= tile_count)
     {
-        bool b10 = ((word >> 10u) & 1u) != 0u;
-        bool b11 = ((word >> 11u) & 1u) != 0u;
-        bool b13 = ((word >> 13u) & 1u) != 0u;
-        bool a = (word & 0x200u) == 0u && ((word & 16u) | ((s8 >> 8u) & 1u)) != 0u;      // 0x158, 0x16c, 0x1c8
-        uint c0;
-        if ((word & 2u) == 0u)                  // 0x1d0
+        return false;
+    }
+    uint ty = tile_idx / tiles_per_row;
+    uint tx = tile_idx - ty * tiles_per_row;
+    return (float(tx << 4u) < vp_size.x) && (float(ty << 4u) < vp_size.y);
+}
+
+// Decodes primary and optional secondary raster tile classes from a tile
+// classification word and dispatch control flags (exact RDNA2 ISA parity).
+void classify_raster_tile(uint tile_word, uint ctrl_flags, out uint primary_cls, out uint extra_cls)
+{
+    bool bit1 = (tile_word & 2u) != 0u;
+    bool bit10 = ((tile_word >> 10u) & 1u) != 0u;
+    bool bit11 = ((tile_word >> 11u) & 1u) != 0u;
+    bool bit13 = ((tile_word >> 13u) & 1u) != 0u;
+    bool hi_tier = ((tile_word & 0x200u) == 0u)
+                && (((tile_word & 0x10u) != 0u) || (((ctrl_flags >> 8u) & 1u) != 0u));
+
+    if (!bit1)
+    {
+        if (bit11)
         {
-            if (b11) c0 = b10 ? 15u : (a ? 12u : 10u);                                    // 0x1dc, 0x1e4
-            else c0 = b10 ? 6u : (a ? 3u : 1u);                                           // 0x1f0, 0x1f8
+            primary_cls = bit10 ? 15u : (hi_tier ? 12u : 10u);
         }
         else
         {
-            if (b11) c0 = a ? (b10 ? 14u : 11u) : (b10 ? 13u : 9u);                       // 0x20c-0x220
-            else c0 = a ? (b10 ? 5u : 2u) : (b10 ? 4u : 0u);                              // 0x22c, 0x234
-        }
-        mask = 1u << c0;                        // 0x260, 0x274
-        if ((word & 0x2004u) != 0u)             // 0x194, 0x1b4, 0x244
-        {
-            uint c1 = (((word >> 6u) & 1u) | 18u) + (b13 ? 2u : 0u);                      // 0x248-0x258
-            mask |= 1u << c1;                   // 0x27c, 0x284
+            primary_cls = bit10 ? 6u : (hi_tier ? 3u : 1u);
         }
     }
-    return mask;
+    else
+    {
+        uint hi_bit10 = bit10 ? 4u : 0u;
+        if (bit11)
+        {
+            primary_cls = hi_tier ? (bit10 ? 14u : 11u) : (9u | hi_bit10);
+        }
+        else
+        {
+            primary_cls = hi_tier ? (bit10 ? 5u : 2u) : hi_bit10;
+        }
+    }
+
+    extra_cls = CLASS_COUNT;
+    if ((tile_word & 0x2004u) != 0u)
+    {
+        uint base_cls = 18u + ((tile_word >> 6u) & 1u);
+        extra_cls = bit13 ? (base_cls + 2u) : base_cls;
+    }
 }
 
-#include "classification_list_counts.hlsli"
+[numthreads(1024, 1, 1)]
+void main(uint3 group_id : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint table0 = ud[1].x;
+    uint table1 = ud[1].y;
+    uint group_idx = group_id.x + ud[1].z;
+    uint group_first = group_idx << 10u;
+    uint tile_idx = group_first + tid;
+
+    uint4 params = load_cbv_header(table1, 96u);
+    uint ctrl_flags = params.x;
+    uint tile_count = params.y;
+    uint tiles_per_row = params.z;
+
+    float2 vp_size = load_viewport_bounds(table1);
+
+    if (tid < CLASS_COUNT)
+    {
+        g_class_totals[tid] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tile_in_viewport(tile_idx, tile_count, tiles_per_row, vp_size))
+    {
+        RWBuffer<float4> tile_words =
+            ResourceDescriptorHeap[min(read_table_slot(table0, 1920u), NULL_SLOT)];
+        uint word = asuint(tile_words[min((tile_count << 1u) + tile_idx, MAX_TYPED_ELEM)].x);
+        if ((word & 1u) != 0u)
+        {
+            uint c0, c1;
+            classify_raster_tile(word, ctrl_flags, c0, c1);
+            InterlockedAdd(g_class_totals[c0], 1u);
+            if (c1 < CLASS_COUNT)
+            {
+                InterlockedAdd(g_class_totals[c1], 1u);
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid < CLASS_COUNT && tile_in_viewport(group_first, tile_count, tiles_per_row, vp_size))
+    {
+        uint out_slot = read_table_slot(table1, 64u);
+        uint out_shift = read_view_shift(out_slot);
+        RWByteAddressBuffer group_counts = ResourceDescriptorHeap[min(out_slot, NULL_SLOT)];
+        uint raw_off = group_idx * 100u + (tid << 2u);
+        uint shifted_off = raw_off + out_shift;
+        uint final_off = min(shifted_off < out_shift ? raw_off : shifted_off, MAX_RAW_BYTE);
+        group_counts.Store(final_off, g_class_totals[tid]);
+    }
+}

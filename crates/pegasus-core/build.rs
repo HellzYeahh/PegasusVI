@@ -1,300 +1,378 @@
+//! Build-time compiler for PegasusVI localization catalogs (`locales/*.json`).
+//!
+//! Validates every JSON catalog against the English source catalog and generates
+//! static sorted lookup tables into `$OUT_DIR/locales.rs`.
+
 use std::collections::BTreeMap;
-use std::fmt::Write;
-use std::path::Path;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-struct Locale {
-    tag: String,
-    name: String,
-    aliases: Vec<String>,
-    messages: BTreeMap<String, String>,
+const LOCALES_REL_DIR: &str = "../../locales";
+const UTF8_BOM: char = '\u{feff}';
+
+#[derive(Debug)]
+struct ParsedCatalog {
+    file_path: PathBuf,
+    code: String,
+    label: String,
+    fallbacks: Vec<String>,
+    entries: BTreeMap<String, String>,
 }
 
-struct Parser<'a> {
-    src: &'a [u8],
-    pos: usize,
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
 }
 
-impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
-        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+impl<'a> JsonCursor<'a> {
+    fn from_str(raw: &'a str) -> Self {
+        let trimmed = raw.strip_prefix(UTF8_BOM).unwrap_or(raw);
         Self {
-            src: src.as_bytes(),
-            pos: 0,
+            bytes: trimmed.as_bytes(),
+            offset: 0,
         }
     }
 
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.src.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
+    fn skip_spaces(&mut self) {
+        while let Some(&ch) = self.bytes.get(self.offset) {
+            match ch {
+                b' ' | b'\n' | b'\r' | b'\t' => self.offset += 1,
+                _ => break,
             }
         }
     }
 
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.src.get(self.pos).copied()
+    fn next_byte(&mut self) -> Option<u8> {
+        self.skip_spaces();
+        self.bytes.get(self.offset).copied()
     }
 
-    fn expect(&mut self, expected: u8) -> Result<(), String> {
-        self.skip_ws();
-        match self.src.get(self.pos) {
-            Some(&b) if b == expected => {
-                self.pos += 1;
+    fn take_byte(&mut self, wanted: u8) -> Result<(), String> {
+        self.skip_spaces();
+        match self.bytes.get(self.offset).copied() {
+            Some(found) if found == wanted => {
+                self.offset += 1;
                 Ok(())
             }
-            Some(&b) => Err(format!(
-                "expected {:?} at byte {}, got {:?}",
-                expected as char, self.pos, b as char
+            Some(found) => Err(format!(
+                "byte {}: expected '{}' but found '{}'",
+                self.offset, wanted as char, found as char
             )),
-            None => Err(format!("expected {:?} at EOF", expected as char)),
+            None => Err(format!(
+                "unexpected end of input while expecting '{}'",
+                wanted as char
+            )),
         }
     }
 
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let mut val = 0u16;
-        for _ in 0..4 {
-            let Some(&b) = self.src.get(self.pos) else {
-                return Err("unexpected EOF in \\u escape".to_owned());
+    fn read_hex_u16(&mut self) -> Result<u16, String> {
+        let end = self
+            .offset
+            .checked_add(4)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(|| "truncated \\uXXXX escape".to_owned())?;
+        let mut accum = 0u16;
+        for &byte in &self.bytes[self.offset..end] {
+            let nibble = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => {
+                    return Err(format!(
+                        "byte {}: invalid hex character '{}'",
+                        self.offset, byte as char
+                    ));
+                }
             };
-            self.pos += 1;
-            let digit = match b {
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => return Err(format!("invalid hex digit {:?} in \\u escape", b as char)),
-            };
-            val = (val << 4) | u16::from(digit);
+            accum = (accum << 4) | u16::from(nibble);
         }
-        Ok(val)
+        self.offset = end;
+        Ok(accum)
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.src.get(self.pos).ok_or("unexpected EOF after \\")?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err("unpaired high surrogate in \\u escape".into());
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err("invalid low surrogate in \\u escape".into());
-                            }
-                            let cp = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let scalar =
-                                char::from_u32(cp).ok_or("invalid Unicode scalar value")?;
-                            out.push(scalar);
-                        } else {
-                            let scalar = char::from_u32(u32::from(code))
-                                .ok_or("invalid Unicode scalar value")?;
-                            out.push(scalar);
-                        }
+    fn read_escaped_char(&mut self) -> Result<char, String> {
+        let code = self
+            .bytes
+            .get(self.offset)
+            .copied()
+            .ok_or_else(|| "trailing backslash before end of input".to_owned())?;
+        self.offset += 1;
+        let decoded = match code {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{0008}',
+            b'f' => '\u{000c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let first = self.read_hex_u16()?;
+                if (0xD800..=0xDBFF).contains(&first) {
+                    let prefix = self.bytes.get(self.offset..self.offset + 2);
+                    if prefix != Some(b"\\u") {
+                        return Err(format!(
+                            "byte {}: high surrogate 0x{first:04X} lacks low surrogate",
+                            self.offset
+                        ));
                     }
-                    other => return Err(format!("unsupported escape \\{}", other as char)),
+                    self.offset += 2;
+                    let second = self.read_hex_u16()?;
+                    if !(0xDC00..=0xDFFF).contains(&second) {
+                        return Err(format!(
+                            "byte {}: invalid low surrogate 0x{second:04X}",
+                            self.offset
+                        ));
+                    }
+                    let hi = u32::from(first - 0xD800) << 10;
+                    let lo = u32::from(second - 0xDC00);
+                    char::from_u32(0x1_0000 + (hi | lo))
+                        .ok_or_else(|| "surrogate pair outside Unicode range".to_owned())?
+                } else {
+                    char::from_u32(u32::from(first))
+                        .ok_or_else(|| format!("invalid scalar 0x{first:04X}"))?
                 }
-                continue;
             }
-            if b < 0x20 {
-                return Err(format!("unescaped control byte 0x{b:02X} in string"));
+            bad => {
+                return Err(format!(
+                    "byte {}: unsupported escape sequence '\\{}'",
+                    self.offset, bad as char
+                ));
             }
-            let rest = std::str::from_utf8(&self.src[self.pos..])
-                .map_err(|e| format!("invalid UTF-8: {e}"))?;
-            let glyph = rest.chars().next().unwrap();
-            out.push(glyph);
-            self.pos += glyph.len_utf8();
-        }
-        Err("unterminated string".into())
+        };
+        Ok(decoded)
     }
 
-    fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
-        self.expect(b'[')?;
-        let mut entries = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(entries);
+    fn read_string(&mut self) -> Result<String, String> {
+        self.take_byte(b'"')?;
+        let mut buf = String::new();
+        while let Some(&byte) = self.bytes.get(self.offset) {
+            match byte {
+                b'"' => {
+                    self.offset += 1;
+                    return Ok(buf);
+                }
+                b'\\' => {
+                    self.offset += 1;
+                    buf.push(self.read_escaped_char()?);
+                }
+                0x00..=0x1F => {
+                    return Err(format!(
+                        "byte {}: raw control byte 0x{byte:02X} inside JSON string",
+                        self.offset
+                    ));
+                }
+                _ => {
+                    let tail = std::str::from_utf8(&self.bytes[self.offset..])
+                        .map_err(|err| format!("byte {}: malformed UTF-8: {err}", self.offset))?;
+                    let ch = tail.chars().next().expect("non-empty UTF-8 slice");
+                    buf.push(ch);
+                    self.offset += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string literal".to_owned())
+    }
+
+    fn read_string_list(&mut self) -> Result<Vec<String>, String> {
+        self.take_byte(b'[')?;
+        let mut items = Vec::new();
+        if self.next_byte() == Some(b']') {
+            self.offset += 1;
+            return Ok(items);
         }
         loop {
-            entries.push(self.parse_string()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
+            items.push(self.read_string()?);
+            match self.next_byte() {
+                Some(b',') => self.offset += 1,
                 Some(b']') => {
-                    self.pos += 1;
-                    return Ok(entries);
+                    self.offset += 1;
+                    return Ok(items);
                 }
-                other => return Err(format!("expected ',' or ']' in array, got {other:?}")),
+                found => {
+                    return Err(format!(
+                        "byte {}: expected ',' or ']' in string array, got {found:?}",
+                        self.offset
+                    ));
+                }
             }
         }
     }
 
-    fn parse_messages(&mut self) -> Result<BTreeMap<String, String>, String> {
-        self.expect(b'{')?;
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(map);
+    fn read_kv_map(&mut self) -> Result<BTreeMap<String, String>, String> {
+        self.take_byte(b'{')?;
+        let mut table = BTreeMap::new();
+        if self.next_byte() == Some(b'}') {
+            self.offset += 1;
+            return Ok(table);
         }
         loop {
-            let key = self.parse_string()?;
-            self.expect(b':')?;
-            let val = self.parse_string()?;
-            if map.insert(key.clone(), val).is_some() {
-                return Err(format!("duplicate message key {key:?}"));
+            let key = self.read_string()?;
+            self.take_byte(b':')?;
+            let value = self.read_string()?;
+            if table.insert(key.clone(), value).is_some() {
+                return Err(format!("duplicate localization key {key:?}"));
             }
-            match self.peek() {
-                Some(b',') => self.pos += 1,
+            match self.next_byte() {
+                Some(b',') => self.offset += 1,
                 Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(map);
+                    self.offset += 1;
+                    return Ok(table);
                 }
-                other => return Err(format!("expected ',' or '}}' in messages, got {other:?}")),
+                found => {
+                    return Err(format!(
+                        "byte {}: expected ',' or '}}' in messages object, got {found:?}",
+                        self.offset
+                    ));
+                }
             }
         }
     }
 
-    fn parse_locale(&mut self) -> Result<Locale, String> {
-        self.expect(b'{')?;
-        let mut tag = None;
-        let mut name = None;
-        let mut aliases = Vec::new();
-        let mut messages = None;
+    fn read_catalog(&mut self, file_path: PathBuf) -> Result<ParsedCatalog, String> {
+        self.take_byte(b'{')?;
+        let mut code = None;
+        let mut label = None;
+        let mut fallbacks = Vec::new();
+        let mut entries = None;
 
-        if self.peek() != Some(b'}') {
+        if self.next_byte() == Some(b'}') {
+            self.offset += 1;
+        } else {
             loop {
-                let field = self.parse_string()?;
-                self.expect(b':')?;
-                match field.as_str() {
-                    "tag" => tag = Some(self.parse_string()?),
-                    "name" => name = Some(self.parse_string()?),
-                    "aliases" => aliases = self.parse_string_array()?,
-                    "messages" => messages = Some(self.parse_messages()?),
-                    other => return Err(format!("unknown top-level field {other:?}")),
+                let prop = self.read_string()?;
+                self.take_byte(b':')?;
+                match prop.as_str() {
+                    "tag" => code = Some(self.read_string()?),
+                    "name" => label = Some(self.read_string()?),
+                    "aliases" => fallbacks = self.read_string_list()?,
+                    "messages" => entries = Some(self.read_kv_map()?),
+                    unknown => return Err(format!("unrecognized locale property {unknown:?}")),
                 }
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
+                match self.next_byte() {
+                    Some(b',') => self.offset += 1,
                     Some(b'}') => {
-                        self.pos += 1;
+                        self.offset += 1;
                         break;
                     }
-                    other => {
-                        return Err(format!("expected ',' or '}}' at top level, got {other:?}"));
+                    found => {
+                        return Err(format!(
+                            "byte {}: expected ',' or '}}' in top-level object, got {found:?}",
+                            self.offset
+                        ));
                     }
                 }
             }
-        } else {
-            self.pos += 1;
-        }
-        if self.peek().is_some() {
-            return Err(format!("trailing content at byte {}", self.pos));
         }
 
-        Ok(Locale {
-            tag: tag.ok_or("missing \"tag\"")?,
-            name: name.ok_or("missing \"name\"")?,
-            aliases,
-            messages: messages.ok_or("missing \"messages\"")?,
+        if self.next_byte().is_some() {
+            return Err(format!(
+                "unexpected trailing tokens at byte {}",
+                self.offset
+            ));
+        }
+
+        Ok(ParsedCatalog {
+            file_path,
+            code: code.ok_or_else(|| "locale file omits required \"tag\"".to_owned())?,
+            label: label.ok_or_else(|| "locale file omits required \"name\"".to_owned())?,
+            fallbacks,
+            entries: entries.ok_or_else(|| "locale file omits required \"messages\"".to_owned())?,
         })
     }
+}
+
+fn is_valid_key(key: &str) -> bool {
+    let mut segment_count = 0usize;
+    for part in key.split('.') {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+        {
+            return false;
+        }
+        segment_count += 1;
+    }
+    segment_count >= 2
+}
+
+fn collect_locale_files(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("failed to enumerate {}: {err}", dir.display()))
+        .map(|item| item.expect("directory entry").path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn emit_rust_tables(catalogs: &[ParsedCatalog], en_idx: usize) -> String {
+    let base_entries = &catalogs[en_idx].entries;
+    let mut code = String::with_capacity(64 * 1024);
+    writeln!(code, "const DEFAULT_LOCALE_IDX: usize = {en_idx};").unwrap();
+    code.push_str("const LOCALE_TABLES: &[LocaleTable] = &[\n");
+
+    for (idx, cat) in catalogs.iter().enumerate() {
+        let display_path = cat.file_path.display();
+        assert!(
+            !cat.code.trim().is_empty() && !cat.label.trim().is_empty(),
+            "{display_path}: locale tag and display name must be non-empty"
+        );
+        assert!(
+            !catalogs[..idx]
+                .iter()
+                .any(|prior| prior.code.eq_ignore_ascii_case(&cat.code)),
+            "{display_path}: duplicate locale code {:?}",
+            cat.code
+        );
+        writeln!(
+            code,
+            "    LocaleTable {{ code: {:?}, label: {:?}, fallbacks: &{:?}, entries: &[",
+            cat.code, cat.label, cat.fallbacks
+        )
+        .unwrap();
+        for (msg_key, msg_text) in &cat.entries {
+            assert!(
+                is_valid_key(msg_key),
+                "{display_path}: malformed localization key {msg_key:?}"
+            );
+            assert!(
+                base_entries.contains_key(msg_key),
+                "{display_path}: key {msg_key:?} is absent from the English catalog"
+            );
+            writeln!(code, "        ({msg_key:?}, {msg_text:?}),").unwrap();
+        }
+        code.push_str("    ]},\n");
+    }
+
+    code.push_str("];\n");
+    code
 }
 
 fn main() {
-    let dir = Path::new("../../locales");
-    println!("cargo:rerun-if-changed={}", dir.display());
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .collect();
-    files.sort();
-    for path in &files {
-        println!("cargo:rerun-if-changed={}", path.display());
+    let locales_dir = Path::new(LOCALES_REL_DIR);
+    println!("cargo:rerun-if-changed={}", locales_dir.display());
+
+    let files = collect_locale_files(locales_dir);
+    let mut catalogs = Vec::with_capacity(files.len());
+    for file in files {
+        println!("cargo:rerun-if-changed={}", file.display());
+        let source = fs::read_to_string(&file)
+            .unwrap_or_else(|err| panic!("failed reading {}: {err}", file.display()));
+        let parsed = JsonCursor::from_str(&source)
+            .read_catalog(file.clone())
+            .unwrap_or_else(|err| panic!("invalid locale {}: {err}", file.display()));
+        catalogs.push(parsed);
     }
-    let locales: Vec<Locale> = files
+
+    let en_idx = catalogs
         .iter()
-        .map(|path| {
-            let text =
-                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            Parser::new(&text)
-                .parse_locale()
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        })
-        .collect();
-    let english = locales
-        .iter()
-        .position(|locale| locale.tag == "en")
-        .expect("missing English catalog");
-    let mut output =
-        format!("const ENGLISH: usize = {english};\nconst CATALOGS: &[Catalog] = &[\n");
-    for (i, locale) in locales.iter().enumerate() {
-        let path = &files[i];
-        assert!(
-            !locale.tag.trim().is_empty() && !locale.name.trim().is_empty(),
-            "{}: missing language tag or name",
-            files[i].display()
-        );
-        assert!(
-            !locales[..i]
-                .iter()
-                .any(|other| other.tag.eq_ignore_ascii_case(&locale.tag)),
-            "{}: duplicate language tag {:?}",
-            path.display(),
-            locale.tag,
-        );
-        writeln!(
-            output,
-            "Catalog {{ tag: {:?}, name: {:?}, aliases: &{:?}, messages: &[",
-            locale.tag, locale.name, locale.aliases
-        )
-        .unwrap();
-        for (key, text) in &locale.messages {
-            assert!(
-                key.contains('.')
-                    && key.split('.').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    }),
-                "{}: invalid message key {key:?}",
-                path.display(),
-            );
-            assert!(
-                locales[english].messages.contains_key(key),
-                "{}: message key {key:?} has no English text",
-                path.display(),
-            );
-            writeln!(output, "({key:?}, {text:?}),").unwrap();
-        }
-        output.push_str("]},\n");
-    }
-    output.push_str("];\n");
-    let out = std::env::var_os("OUT_DIR").unwrap();
-    std::fs::write(Path::new(&out).join("locales.rs"), output).unwrap();
+        .position(|cat| cat.code == "en")
+        .expect("English (\"en\") localization catalog is required");
+
+    let generated = emit_rust_tables(&catalogs, en_idx);
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR missing"));
+    fs::write(out_dir.join("locales.rs"), generated).expect("write generated locales.rs");
 }

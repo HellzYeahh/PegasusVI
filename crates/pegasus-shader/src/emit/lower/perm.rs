@@ -315,12 +315,13 @@ impl Lower<'_> {
 
         let tree_span = self.s.m.i32(1u32 << depth);
         let in_range = self.s.m.cmp(block_id, pred::IULT, m0_val, tree_span);
-        self.s.m.select(block_id, in_range, layer[0], zero_val)
+        let selected = self.s.m.select(block_id, in_range, layer[0], zero_val);
+        selected
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod perm_unit_tests {
     use super::{PermLane, PermWord, SignSourceBit, classify_selector_byte};
 
     #[test]
@@ -404,9 +405,6 @@ mod tests {
         };
         use windows::Win32::Graphics::Dxgi as dxgi;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIAdapter1,
-        };
         use windows::core::Interface;
 
         use crate::dxbc::{Container, FourCC};
@@ -414,7 +412,7 @@ mod tests {
         use crate::emit::{HostShader, validator};
         use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType};
         use crate::native::{StageIo, UsedResource};
-        use crate::{io, ir, resource, structure};
+        use crate::{io as mod_io, ir as mod_ir, resource as mod_res, structure as mod_st};
 
         const OP_ENDPGM: u32 = 0xBF81_0000;
 
@@ -464,69 +462,76 @@ mod tests {
             256 + idx as u16
         }
 
+        fn root_entry(root: RootType, sgprs: u32, user_data: u8, slot: u8) -> RootParam {
+            RootParam {
+                root,
+                table_offset_dwords: 0u32,
+                sgprs,
+                base_register: 0u32,
+                user_data,
+                slot,
+            }
+        }
+
         fn make_cs_native(
             isa_words: &[u32],
             vgpr_count: u16,
-            threads: [u32; 3],
+            group_dims: [u32; 3],
             table_slot: u8,
         ) -> NativeProgram {
+            let cs_kind = HwStage::Cs;
+            let uav_kind = ResourceType::Uav;
+            let table_root = RootType::Table;
+            let cs_io = StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: group_dims,
+            });
+            let uav_use = UsedResource {
+                kind: uav_kind,
+                root: table_root,
+                table_offset_dwords: 0u32,
+                lower_bound: 0u32,
+                stride: 0u32,
+                dwords: 4u8,
+                user_data: 4u8,
+                slot: table_slot,
+            };
             NativeProgram {
-                stage: HwStage::Cs,
+                stage: cs_kind,
                 wave64: false,
                 vgprs: vgpr_count,
                 layout: vec![
-                    RootParam {
-                        root: RootType::Constants,
-                        table_offset_dwords: 0,
-                        sgprs: 4,
-                        base_register: 0,
-                        user_data: 0,
-                        slot: 0,
-                    },
-                    RootParam {
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        sgprs: 1,
-                        base_register: 0,
-                        user_data: 4,
-                        slot: table_slot,
-                    },
+                    root_entry(RootType::Constants, 4, 0, 0),
+                    root_entry(table_root, 1, 4, table_slot),
                 ],
-                used: vec![UsedResource {
-                    kind: ResourceType::Uav,
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    lower_bound: 0,
-                    stride: 0,
-                    dwords: 4,
-                    user_data: 4,
-                    slot: table_slot,
-                }],
-                io: StageIo::Cs(ComputeIo {
-                    rsrc2: 5 << 1,
-                    threads,
-                }),
+                used: vec![uav_use],
+                io: cs_io,
                 code: isa_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             }
         }
 
-        fn compile_ir_shader(native: NativeProgram, prog: ir::Program) -> HostShader {
-            let structured = structure::structure(&prog).expect("structure pass");
-            let res = resource::track(&prog, &native.layout, native.stage, Some(&structured))
-                .expect("resource tracking");
-            let raised_io = io::raise(&prog, &native).expect("io raise");
-            let lowered = super::super::super::lower(&super::super::super::Parts {
-                native: &native,
-                p: &prog,
-                st: &structured,
+        fn compile_ir_shader(program_bin: NativeProgram, ir_prog: mod_ir::Program) -> HostShader {
+            let cfg_struct = mod_st::structure(&ir_prog).expect("structure pass");
+            let res_info = mod_res::track(
+                &ir_prog,
+                &program_bin.layout,
+                program_bin.stage,
+                Some(&cfg_struct),
+            )
+            .expect("resource tracking");
+            let raised_io = mod_io::raise(&ir_prog, &program_bin).expect("io raise");
+            let parts = super::super::super::Parts {
+                native: &program_bin,
+                p: &ir_prog,
+                st: &cfg_struct,
                 io: &raised_io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            })
-            .expect("DXIL lowering");
+                res: &res_info,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0u32,
+            };
+            let lowered = super::super::super::lower(&parts).expect("DXIL lowering");
 
             let mut container = lowered.dxil;
             if let Ok(mut val) =
@@ -535,16 +540,17 @@ mod tests {
                 val.validate(&mut container)
                     .expect("DXIL validator rejected shader");
             }
+            let cs_stage = HwStage::Cs;
             HostShader {
-                stage: HwStage::Cs,
+                stage: cs_stage,
                 dxil: container,
                 user_data: lowered.user_data,
-                static_samplers: Vec::new(),
+                static_samplers: vec![],
                 samplers: lowered.samplers,
                 root_cbvs: lowered.root_cbvs,
                 root_srvs: lowered.root_srvs,
                 root_uavs: lowered.root_uavs,
-                root_indexed_views: res.root_indexed_views.clone(),
+                root_indexed_views: res_info.root_indexed_views.clone(),
                 half_views: lowered.half_views,
                 half_accesses: lowered.half_accesses,
                 lds_meetings: lowered.lds_meetings,
@@ -552,11 +558,13 @@ mod tests {
                 slot_views: lowered.slot_views,
                 promoted: lowered.promoted,
                 writes_resource_heap: lowered.writes_resource_heap,
+                #[cfg(test)]
+                lds_allocated_bytes: lowered.lds_allocated_bytes,
             }
         }
 
         fn compile_shader(native: NativeProgram) -> HostShader {
-            let prog = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+            let prog = mod_ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
             compile_ir_shader(native, prog)
         }
 
@@ -582,18 +590,20 @@ mod tests {
             let fmt_err = |err: windows::core::Error| err.message().to_string();
             unsafe {
                 let factory: dxgi::IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(fmt_err)?;
+                    dxgi::CreateDXGIFactory2(dxgi::DXGI_CREATE_FACTORY_FLAGS(0))
+                        .map_err(fmt_err)?;
                 let mut dev_out: Option<ID3D12Device> = None;
                 if use_warp {
-                    let warp_adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(fmt_err)?;
+                    let warp_adapter: dxgi::IDXGIAdapter =
+                        factory.EnumWarpAdapter().map_err(fmt_err)?;
                     D3D12CreateDevice(&warp_adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_out)
                         .map_err(fmt_err)?;
                 } else {
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev_out)
                         .map_err(fmt_err)?;
                     if let Some(created) = &dev_out
-                        && let Ok(hw_adapter) =
-                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(created.GetAdapterLuid())
+                        && let Ok(hw_adapter) = factory
+                            .EnumAdapterByLuid::<dxgi::IDXGIAdapter1>(created.GetAdapterLuid())
                         && let Ok(desc) = hw_adapter.GetDesc1()
                     {
                         let is_sw = (desc.Flags & 2) != 0
@@ -688,48 +698,45 @@ mod tests {
 
         fn dispatch_batch(
             target: &Host,
-            shader: &HostShader,
+            program: &HostShader,
             inputs: &[[u32; 4]],
             words_per_run: usize,
         ) -> Result<Vec<Vec<u32>>, String> {
-            let (root_sig, pipeline) = target.compute_pipeline(shader)?;
+            let (root_sig, pipeline) = target.compute_pipeline(program)?;
             let dev = &target.device;
             let stride_bytes = (words_per_run * 4) as u64;
             let readback_bytes = (stride_bytes * inputs.len() as u64).max(256);
             let scratch_bytes = stride_bytes.max(256);
+            let direct_kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let default_heap = D3D12_HEAP_TYPE_DEFAULT;
+            let readback_heap = D3D12_HEAP_TYPE_READBACK;
+            let upload_heap = D3D12_HEAP_TYPE_UPLOAD;
+            let state_uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let state_copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
             unsafe {
+                let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: direct_kind,
+                    ..Default::default()
+                };
                 let queue: ID3D12CommandQueue = dev
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        ..Default::default()
-                    })
+                    .CreateCommandQueue(&queue_desc)
                     .map_err(|err| err.to_string())?;
                 let cmd_alloc: ID3D12CommandAllocator = dev
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .CreateCommandAllocator(direct_kind)
                     .map_err(|err| err.to_string())?;
                 let cmd_list: d3d12::ID3D12GraphicsCommandList = dev
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_alloc, None)
+                    .CreateCommandList(0, direct_kind, &cmd_alloc, None)
                     .map_err(|err| err.to_string())?;
 
-                let dst_uav_buf = create_buf(
-                    dev,
-                    scratch_bytes,
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                );
+                let dst_uav_buf = create_buf(dev, scratch_bytes, default_heap, state_uav);
                 let readback_buf = create_buf(
                     dev,
                     readback_bytes,
-                    D3D12_HEAP_TYPE_READBACK,
+                    readback_heap,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
-                let null_buf = create_buf(
-                    dev,
-                    256,
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_COMMON,
-                );
+                let null_buf = create_buf(dev, 256, default_heap, D3D12_RESOURCE_STATE_COMMON);
                 let desc_heap: ID3D12DescriptorHeap = dev
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -739,17 +746,16 @@ mod tests {
                     })
                     .map_err(|err| err.to_string())?;
 
+                let buf_uav = D3D12_BUFFER_UAV {
+                    FirstElement: 0u64,
+                    NumElements: (scratch_bytes / 4) as u32,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                };
                 let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_UAV {
-                            FirstElement: 0,
-                            NumElements: (scratch_bytes / 4) as u32,
-                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                            ..Default::default()
-                        },
-                    },
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: buf_uav },
                 };
                 dev.CreateUnorderedAccessView(
                     &dst_uav_buf,
@@ -758,12 +764,8 @@ mod tests {
                     desc_heap.GetCPUDescriptorHandleForHeapStart(),
                 );
 
-                let table_buf = create_buf(
-                    dev,
-                    256,
-                    D3D12_HEAP_TYPE_UPLOAD,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                );
+                let table_buf =
+                    create_buf(dev, 256, upload_heap, D3D12_RESOURCE_STATE_GENERIC_READ);
                 let mut map_ptr = null_mut();
                 table_buf
                     .Map(0, None, Some(&mut map_ptr))
@@ -776,13 +778,13 @@ mod tests {
                 cmd_list.SetPipelineState(&pipeline);
 
                 let mut root_views: Vec<(u8, u8)> = Vec::new();
-                for &slot in &shader.root_cbvs {
+                for &slot in &program.root_cbvs {
                     root_views.push((slot, 0));
                 }
-                for &slot in &shader.root_srvs {
+                for &slot in &program.root_srvs {
                     root_views.push((slot, 1));
                 }
-                for &slot in &shader.root_uavs {
+                for &slot in &program.root_uavs {
                     root_views.push((slot, 2));
                 }
                 root_views.sort_unstable();
@@ -806,10 +808,10 @@ mod tests {
                     }
                 }
 
-                let ud_len = shader.user_data_dwords().max(1) as usize;
+                let ud_len = program.user_data_dwords().max(1) as usize;
                 for (run_idx, args) in inputs.iter().enumerate() {
                     let mut root_consts = vec![0u32; ud_len];
-                    for ud_entry in &shader.user_data {
+                    for ud_entry in &program.user_data {
                         let value = match (ud_entry.root, ud_entry.slot) {
                             (RootType::Constants, 0) => args[ud_entry.dword as usize],
                             (RootType::Table, _) => 0u32,
@@ -824,11 +826,8 @@ mod tests {
                         0,
                     );
                     cmd_list.Dispatch(1, 1, 1);
-                    cmd_list.ResourceBarrier(&[make_barrier(
-                        &dst_uav_buf,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
+                    let to_copy = make_barrier(&dst_uav_buf, state_uav, state_copy_src);
+                    cmd_list.ResourceBarrier(&[to_copy]);
                     cmd_list.CopyBufferRegion(
                         &readback_buf,
                         stride_bytes * run_idx as u64,
@@ -836,11 +835,8 @@ mod tests {
                         0,
                         stride_bytes,
                     );
-                    cmd_list.ResourceBarrier(&[make_barrier(
-                        &dst_uav_buf,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                    let to_uav = make_barrier(&dst_uav_buf, state_copy_src, state_uav);
+                    cmd_list.ResourceBarrier(&[to_uav]);
                 }
 
                 cmd_list.Close().map_err(|err| err.to_string())?;
@@ -861,7 +857,7 @@ mod tests {
                     if deadline.elapsed().as_secs() > 60 {
                         return Err("GPU dispatch timed out".into());
                     }
-                    std::thread::yield_now();
+                    std::hint::spin_loop();
                 }
 
                 let mut read_ptr = null_mut();
@@ -882,8 +878,8 @@ mod tests {
         }
 
         fn run_cases(
-            shader: &HostShader,
-            cases: &[[u32; 4]],
+            program: &HostShader,
+            test_vectors: &[[u32; 4]],
             words_per_case: usize,
             mut verify: impl FnMut(&str, usize, &[u32]),
         ) {
@@ -899,7 +895,7 @@ mod tests {
                         continue;
                     }
                 };
-                let outputs = dispatch_batch(&host_dev, shader, cases, words_per_case)
+                let outputs = dispatch_batch(&host_dev, program, test_vectors, words_per_case)
                     .unwrap_or_else(|err| panic!("{tag} dispatch failed: {err}"));
                 for (case_idx, row) in outputs.iter().enumerate() {
                     verify(tag, case_idx, row);
@@ -1090,7 +1086,7 @@ mod tests {
             };
 
             let oob_prog = build_movrels_prog(4, 4);
-            let build_err = ir::build(&oob_prog.code, oob_prog.wave64, oob_prog.vgprs)
+            let build_err = mod_ir::build(&oob_prog.code, oob_prog.wave64, oob_prog.vgprs)
                 .expect_err("out-of-range v_movrels_b32 base VGPR should fail IR construction");
             assert!(
                 matches!(build_err, crate::ShaderError::Isa { .. }),
@@ -1099,14 +1095,16 @@ mod tests {
 
             // Drop all VGPR reads from v_movrels_b32 to exercise empty-source fallback -> 0.
             let native = build_movrels_prog(2, 4);
-            let mut prog = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+            let mut prog =
+                mod_ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
             for blk in &mut prog.blocks {
                 for inst in &mut blk.insts {
                     if inst.name() != "v_movrels_b32" {
                         continue;
                     }
-                    inst.reads.retain(|&(reg, _)| !matches!(reg, ir::Reg::V(_)));
-                    assert_eq!(inst.read(ir::Reg::V(2)), None);
+                    inst.reads
+                        .retain(|&(reg, _)| !matches!(reg, mod_ir::Reg::V(_)));
+                    assert_eq!(inst.read(mod_ir::Reg::V(2)), None);
                 }
             }
 

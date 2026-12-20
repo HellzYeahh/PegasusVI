@@ -1,105 +1,199 @@
-//! Startup hardware & driver health advisor for PegasusVI (`pegasus`).
+//! Pre-launch system diagnostics for PegasusVI (`pegasus run --execute`).
 //!
-//! Checks (read-only, sub-millisecond, no admin required):
-//! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
-//!    which can cause `0x887A0005` Device Lost crashes.
-//! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! Performs fast, read-only checks without elevation:
+//! - Detects whether an NVIDIA GPU is still limited to the default 512 MiB shader heap.
+//! - Parses SMBIOS Type 17 memory records to flag RAM clocked well below its rated XMP/EXPO speed.
 //!
-//! Set `PEGASUS_NO_ADVISOR=1` to silence.
+//! Disable by setting `PEGASUS_NO_ADVISOR=1`.
 
 #[cfg(windows)]
 pub fn check() {
-    if pegasus_core::env::var("PEGASUS_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if pegasus_core::env::var("PEGASUS_NO_ADVISOR").is_ok_and(|flag| flag.trim() == "1") {
         return;
     }
 
-    // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "pegasus.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", pegasus_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", pegasus_core::i18n::text("advisor.nv_heap_fix"));
-        }
-    }
-
-    // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
-    if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!(
-            "{}",
-            pegasus_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
-        );
-    }
+    report_nvidia_shader_heap();
+    report_memory_clock_mismatch();
 }
 
 #[cfg(not(windows))]
 pub fn check() {}
 
-/// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
-/// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
-/// meaningfully below its rated speed (e.g., 2133 vs 3200 MT/s).
 #[cfg(windows)]
-fn check_ram_below_rated() -> Option<(u16, u16)> {
-    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+fn report_nvidia_shader_heap() {
+    let exe_leaf = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "pegasus.exe".to_owned());
+
+    if let Some(configured_mb) = crate::nvprofile::query_heap_mb(&exe_leaf)
+        && configured_mb.is_none_or(|mb| mb < 1024)
+    {
+        eprintln!("{}", pegasus_core::i18n::text("advisor.nv_heap_warn"));
+        eprintln!("{}", pegasus_core::i18n::text("advisor.nv_heap_fix"));
+    }
+}
+
+// SMBIOS Type 17 memory clock check (Windows only).
+#[cfg(windows)]
+fn report_memory_clock_mismatch() {
+    let Some(raw_table) = read_raw_smbios_table() else {
+        return;
+    };
+    if let Some((actual_mts, rated_mts)) = find_slowest_underclocked_dimm(&raw_table) {
+        eprintln!(
+            "{}",
+            pegasus_core::i18n::format("advisor.ram_below_rated", &[&actual_mts, &rated_mts])
+        );
+    }
+}
+
+#[cfg(windows)]
+fn read_raw_smbios_table() -> Option<Vec<u8>> {
+    const PROVIDER_RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    const MAX_SMBIOS_BYTES: u32 = 4 * 1024 * 1024;
+    const RAW_HEADER_LEN: usize = 8;
+
+    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetSystemFirmwareTable(
-            provider: u32,
-            table_id: u32,
-            buffer: *mut u8,
+            firmware_table_provider_signature: u32,
+            firmware_table_id: u32,
+            p_firmware_table_buffer: *mut u8,
             buffer_size: u32,
         ) -> u32;
     }
-    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
-    if size < 16 || size > 4 * 1024 * 1024 {
+
+    // SAFETY: null buffer queries the required byte length for the RSMB firmware table.
+    let needed = unsafe { GetSystemFirmwareTable(PROVIDER_RSMB, 0, std::ptr::null_mut(), 0) };
+    if needed <= RAW_HEADER_LEN as u32 || needed > MAX_SMBIOS_BYTES {
         return None;
     }
-    let mut buf = vec![0u8; size as usize];
-    let got = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), size) };
-    if got < 16 {
+
+    let mut raw = vec![0u8; needed as usize];
+    // SAFETY: `raw` is allocated to `needed` bytes as reported by Windows above.
+    let written = unsafe { GetSystemFirmwareTable(PROVIDER_RSMB, 0, raw.as_mut_ptr(), needed) };
+    if (written as usize) <= RAW_HEADER_LEN {
         return None;
     }
-    // RawSMBIOSData header is 8 bytes; table data starts at offset 8.
-    let data = &buf[8..got as usize];
-    let mut cursor = 0usize;
-    let mut worst: Option<(u16, u16)> = None;
-    while cursor + 4 <= data.len() {
-        let kind = data[cursor];
-        let len = data[cursor + 1] as usize;
-        if len < 4 || cursor + len > data.len() {
-            break;
+    raw.truncate(written as usize);
+    Some(raw)
+}
+
+#[cfg(any(windows, test))]
+struct SmbiosStructure<'a> {
+    kind: u8,
+    formatted: &'a [u8],
+}
+
+#[cfg(any(windows, test))]
+struct SmbiosWalker<'a> {
+    payload: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> SmbiosWalker<'a> {
+    fn from_raw_firmware_blob(raw: &'a [u8]) -> Option<Self> {
+        let payload = raw.get(8..)?;
+        Some(Self { payload, pos: 0 })
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<'a> Iterator for SmbiosWalker<'a> {
+    type Item = SmbiosStructure<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let header = self.payload.get(self.pos..self.pos + 4)?;
+        let kind = header[0];
+        let struct_len = usize::from(header[1]);
+        if struct_len < 4 || self.pos + struct_len > self.payload.len() {
+            self.pos = self.payload.len();
+            return None;
         }
-        // SMBIOS Type 17: Memory Device
-        // Offset 0x0C: Size (u16, 0 = empty slot)
-        // Offset 0x15: Speed (rated MT/s, u16)
-        // Offset 0x20: Configured Memory Speed (MT/s, u16, SMBIOS 2.7+)
-        if kind == 17 && len >= 0x22 {
-            let mem_size = u16::from_le_bytes([data[cursor + 0x0C], data[cursor + 0x0D]]);
-            let rated = u16::from_le_bytes([data[cursor + 0x15], data[cursor + 0x16]]);
-            let configured = u16::from_le_bytes([data[cursor + 0x20], data[cursor + 0x21]]);
-            if mem_size != 0
-                && rated >= 2400
-                && rated < 20000
-                && configured >= 1600
-                && configured + 200 < rated
-            {
-                worst = Some(match worst {
-                    Some((c, r)) if c <= configured => (c, r),
-                    _ => (configured, rated),
-                });
-            }
-        }
-        // Advance past formatted area + double-NUL string section
-        let mut scan = cursor + len;
-        while scan + 1 < data.len() {
-            if data[scan] == 0 && data[scan + 1] == 0 {
-                scan += 2;
+        let formatted = &self.payload[self.pos..self.pos + struct_len];
+
+        // Skip trailing NUL-terminated string table terminated by a double NUL.
+        let mut cursor = self.pos + struct_len;
+        while cursor + 1 < self.payload.len() {
+            if self.payload[cursor] == 0 && self.payload[cursor + 1] == 0 {
+                cursor += 2;
                 break;
             }
-            scan += 1;
+            cursor += 1;
         }
-        cursor = scan;
+        self.pos = cursor;
+        Some(SmbiosStructure { kind, formatted })
     }
-    worst
+}
+
+/// Inspects SMBIOS Type 17 (Memory Device) entries for populated DIMMs clocked
+/// significantly below their rated speed (indicating disabled XMP/EXPO).
+#[cfg(any(windows, test))]
+fn find_slowest_underclocked_dimm(raw_smbios: &[u8]) -> Option<(u16, u16)> {
+    const TYPE_MEMORY_DEVICE: u8 = 17;
+    const OFF_SIZE: usize = 0x0C;
+    const OFF_RATED_SPEED: usize = 0x15;
+    const OFF_CONFIGURED_SPEED: usize = 0x20;
+    const MIN_LEN: usize = OFF_CONFIGURED_SPEED + 2;
+
+    let read_u16 = |buf: &[u8], off: usize| u16::from_le_bytes([buf[off], buf[off + 1]]);
+    let mut lowest: Option<(u16, u16)> = None;
+
+    for record in SmbiosWalker::from_raw_firmware_blob(raw_smbios)? {
+        if record.kind != TYPE_MEMORY_DEVICE || record.formatted.len() < MIN_LEN {
+            continue;
+        }
+        let size_field = read_u16(record.formatted, OFF_SIZE);
+        let rated_mts = read_u16(record.formatted, OFF_RATED_SPEED);
+        let actual_mts = read_u16(record.formatted, OFF_CONFIGURED_SPEED);
+
+        let populated_and_underclocked = size_field != 0
+            && (2400..20000).contains(&rated_mts)
+            && actual_mts >= 1600
+            && actual_mts.saturating_add(200) < rated_mts;
+
+        if populated_and_underclocked {
+            lowest = match lowest {
+                Some((prev_actual, prev_rated)) if prev_actual <= actual_mts => {
+                    Some((prev_actual, prev_rated))
+                }
+                _ => Some((actual_mts, rated_mts)),
+            };
+        }
+    }
+    lowest
+}
+
+#[cfg(test)]
+mod advisor_tests {
+    use super::find_slowest_underclocked_dimm;
+
+    fn make_type17_blob(dimms: &[(u16, u16, u16)]) -> Vec<u8> {
+        let mut blob = vec![0u8; 8]; // 8-byte RawSMBIOSData header
+        for &(size_field, rated, configured) in dimms {
+            let mut rec = vec![0u8; 0x24];
+            rec[0] = 17;
+            rec[1] = 0x24;
+            rec[0x0C..0x0E].copy_from_slice(&size_field.to_le_bytes());
+            rec[0x15..0x17].copy_from_slice(&rated.to_le_bytes());
+            rec[0x20..0x22].copy_from_slice(&configured.to_le_bytes());
+            blob.extend_from_slice(&rec);
+            blob.extend_from_slice(&[0, 0]); // empty string table terminator
+        }
+        blob
+    }
+
+    #[test]
+    fn detects_underclocked_dimm_and_ignores_rated_or_empty_slots() {
+        let ok_blob = make_type17_blob(&[(0, 6000, 2133), (16384, 6000, 6000)]);
+        assert_eq!(find_slowest_underclocked_dimm(&ok_blob), None);
+
+        let slow_blob = make_type17_blob(&[(16384, 6000, 4800), (16384, 3600, 2133)]);
+        assert_eq!(
+            find_slowest_underclocked_dimm(&slow_blob),
+            Some((2133, 3600))
+        );
+    }
 }

@@ -1,43 +1,53 @@
-//! Our implementation of the Xbox system API surface.
+//! High-level emulation of the Xbox Series runtime surface for PegasusVI.
 //!
-//! A title imports from three kinds of DLLs, and each gets its own policy:
+//! Imports requested by a title image pass through two lookup tiers inside
+//! [`HleResolver`]:
+//! 1. Console-specific and overridden Win32 implementations registered under
+//!    [`modules`] (returned with [`Provenance::Hle`]).
+//! 2. Host Windows DLL pass-through allowed by [`HostPolicy`] (returned with
+//!    [`Provenance::Host`]).
 //!
-//! | kind | examples | handled by |
-//! |------|----------|------------|
-//! | Windows API sets the console shares with PC | `api-ms-win-core-synch-*`, `ws2_32.dll` | host pass-through, overridden here where console behaviour differs (paths, memory) |
-//! | console-only system APIs | `xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll` | implemented here, in [`modules`] |
-//! | anything else | | an unimplemented-import stub from the loader |
-//!
-//! Resolution order for every import: an implementation in [`modules`],
-//! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+//! Any import absent from both tiers yields [`Resolution::Missing`].
 
-/// Asserts a struct's size and field offsets against the Xbox console ABI.
-#[cfg(test)]
-macro_rules! assert_layout {
-    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
-        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
-        $(
+/// Compile-time and test-time byte-size/field-offset assertion macro for C-ABI structs.
+#[cfg(all(test, target_pointer_width = "64"))]
+#[macro_use]
+mod abi_assert {
+    macro_rules! assert_layout {
+        ($struct_ty:ty, $byte_len:expr, { $($member:ident: $byte_off:expr),* $(,)? }) => {{
+            let ty_name = std::any::type_name::<$struct_ty>();
+            $(
+                assert_eq!(
+                    std::mem::offset_of!($struct_ty, $member),
+                    $byte_off,
+                    "offset mismatch in {ty_name}::{}",
+                    stringify!($member),
+                );
+            )*
             assert_eq!(
-                ::core::mem::offset_of!($t, $field),
-                $offset,
-                "{}.{}",
-                stringify!($t),
-                stringify!($field)
+                std::mem::size_of::<$struct_ty>(),
+                $byte_len,
+                "size mismatch in {ty_name}"
             );
-        )*
-    }};
-}
+        }};
+    }
+} // end abi_assert
 
-pub mod audio_rt;
+// Host import routing & export table
 mod host;
-pub mod mapmouse;
-pub mod modules;
-pub mod mousehook;
-pub mod rainrange; // rain heightmap snapshot latch
 mod registry;
 pub mod runtime;
-pub mod settings; // host runtime settings & F1 menu
-pub mod timecycle; // live CTimecycle PC visual dials state
+
+// Emulated console API modules
+pub mod modules;
+
+// Native PC input, camera, audio, visual, and settings controllers
+pub mod audio_rt;
+pub mod mapmouse;
+pub mod mousehook;
+pub mod rainrange;
+pub mod settings;
+pub mod timecycle;
 pub mod vehicle;
 
 pub use crate::host::HostPolicy;
@@ -56,41 +66,49 @@ pub use pegasus_gpu::{
 use pegasus_loader::{ImportResolver, Provenance, Resolution};
 use pegasus_pe::ImportSymbol;
 
-/// Resolves a title's imports against our runtime and the host.
-#[derive(Debug, Default)]
+/// Two-tier import resolver combining PegasusVI's HLE export registry with
+/// filtered Windows host DLL resolution.
+#[derive(Default, Debug)]
 pub struct HleResolver {
     pub host: HostPolicy,
 }
 
+impl ImportResolver for HleResolver {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        Self::resolve_from_hle(dll, symbol)
+            .or_else(|| self.resolve_from_host(dll, symbol))
+            .unwrap_or(Resolution::Missing)
+    }
+}
+
 impl HleResolver {
+    /// Constructs a resolver backed by the supplied [`HostPolicy`].
     pub fn new(host: HostPolicy) -> Self {
-        HleResolver { host }
+        Self { host }
     }
 
-    /// Where an import would come from, without binding anything.
+    /// Queries which provenance tier would satisfy `(dll, symbol)` without binding.
     pub fn classify(&self, dll: &str, symbol: &ImportSymbol) -> Option<Provenance> {
         match self.resolve(dll, symbol) {
             Resolution::Found { provenance, .. } => Some(provenance),
             Resolution::Missing => None,
         }
     }
-}
 
-impl ImportResolver for HleResolver {
-    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        // Ordinal imports look up `#n`.
-        if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
-            return Resolution::Found {
-                address,
-                provenance: Provenance::Hle,
-            };
-        }
-        match self.host.resolve(dll, symbol) {
-            Some(address) => Resolution::Found {
+    fn resolve_from_hle(dll: &str, symbol: &ImportSymbol) -> Option<Resolution> {
+        let key = symbol.to_string();
+        registry::lookup(dll, &key).map(|address| Resolution::Found {
+            address,
+            provenance: Provenance::Hle,
+        })
+    }
+
+    fn resolve_from_host(&self, dll: &str, symbol: &ImportSymbol) -> Option<Resolution> {
+        self.host
+            .resolve(dll, symbol)
+            .map(|address| Resolution::Found {
                 address,
                 provenance: Provenance::Host,
-            },
-            None => Resolution::Missing,
-        }
+            })
     }
 }

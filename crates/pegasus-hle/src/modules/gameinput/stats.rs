@@ -98,7 +98,7 @@ impl MetricReservoir {
 
     fn drain_ms_summary(&mut self) -> String {
         match self.drain() {
-            None => "-".to_owned(),
+            None => String::from("-"),
             Some((_, med, peak)) => {
                 format!("{:.1}/{:.1}", med as f64 / 1000.0, peak as f64 / 1000.0)
             }
@@ -107,7 +107,7 @@ impl MetricReservoir {
 
     fn drain_count_summary(&mut self) -> String {
         match self.drain() {
-            None => "-".to_owned(),
+            None => String::from("-"),
             Some((_, med, peak)) => format!("{med}/{peak}"),
         }
     }
@@ -474,7 +474,7 @@ pub(super) fn emit_report() {
         }
         let snap = window.take_and_reset();
         let dev_label = if dev_idx == DEVICES {
-            "unspecified".to_owned()
+            String::from("unspecified")
         } else {
             format!("dev{dev_idx}")
         };
@@ -530,10 +530,25 @@ pub(super) fn emit_report() {
     let empty_probes = state.xinput_empty.sample_count();
     let timestamp_calls = std::mem::take(&mut state.timestamp_calls);
     let rumble_rate = std::mem::take(&mut state.rumble_calls) as f64 / span_frames as f64;
+    let queries_text = if query_sections.is_empty() {
+        String::from("none")
+    } else {
+        query_sections.join("; ")
+    };
+    let transitions_text = if transition_sections.is_empty() {
+        String::from("none")
+    } else {
+        transition_sections.join(", ")
+    };
+    let echoes_text = if echo_sections.is_empty() {
+        String::from("none")
+    } else {
+        echo_sections.join(", ")
+    };
 
     tracing::debug!(
         frames = span_frames,
-        queries = %if query_sections.is_empty() { "none".to_owned() } else { query_sections.join("; ") },
+        queries = %queries_text,
         timestamps = timestamp_calls,
         age_ms = %state.reading_age.drain_ms_summary(),
         seq_lag = %state.sequence_lag.drain_count_summary(),
@@ -548,8 +563,8 @@ pub(super) fn emit_report() {
         rumble_per_frame = format_args!("{rumble_rate:.2}"),
         rumble_apply_ms = %state.rumble_apply.drain_ms_summary(),
         rumble_submit_ms = %state.rumble_submit.drain_ms_summary(),
-        transitions = %if transition_sections.is_empty() { "none".to_owned() } else { transition_sections.join(", ") },
-        echoes = %if echo_sections.is_empty() { "none".to_owned() } else { echo_sections.join(", ") },
+        transitions = %transitions_text,
+        echoes = %echoes_text,
         to_pickup_ms = %state.pipeline.change_to_pickup.drain_ms_summary(),
         to_pickup_f = %state.pipeline.change_to_pickup_frames.drain_count_summary(),
         to_present_ms = %state.pipeline.change_to_present.drain_ms_summary(),
@@ -561,9 +576,13 @@ pub(super) fn emit_report() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::gameinput::A;
+mod stats_unit_tests {
+    use crate::modules::gameinput::{A, PadState};
+
+    use super::{
+        DeviceQueryWindow, EchoDetector, LatencyPipeline, MAX_UNREAD_PER_PAD, MetricReservoir,
+        QueryOp,
+    };
 
     #[test]
     fn reservoir_computes_median_peak_and_resets_cleanly() {

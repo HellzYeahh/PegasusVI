@@ -41,7 +41,9 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if *n >= 0.0 && n.is_finite() => Some(*n as u64),
+            Self::Number(n) if *n >= 0.0 && *n < u64::MAX as f64 && n.fract() == 0.0 => {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -363,7 +365,17 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             match self.next()? {
                 b',' => continue,
-                b'}' => return Ok(JsonValue::Object(pairs)),
+                b'}' => {
+                    // Reject ambiguous release metadata, including escaped duplicate keys.
+                    let mut keys = std::collections::HashSet::new();
+                    if pairs.iter().any(|(key, _)| !keys.insert(key)) {
+                        return Err(JsonError::Syntax {
+                            pos: self.pos,
+                            msg: "duplicate object key",
+                        });
+                    }
+                    return Ok(JsonValue::Object(pairs));
+                }
                 _ => {
                     return Err(JsonError::Syntax {
                         pos: self.pos - 1,
@@ -392,7 +404,7 @@ mod tests {
                     {
                         "name": "PegasusVI-v2.5.0-win64.zip",
                         "size": 12345678,
-                        "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v2.5.0/PegasusVI-v2.5.0-win64.zip"
+                        "browser_download_url": "https://example.invalid/sample/PegasusVI/releases/download/v2.5.0/PegasusVI-v2.5.0-win64.zip"
                     }
                 ]
             }
@@ -427,5 +439,7 @@ mod tests {
         assert!(parse("{unquoted: 1}").is_err());
         assert!(parse("[1, 2,]").is_err());
         assert!(parse("123 trailing").is_err());
+        assert!(parse(r#"{"size":1,"\u0073ize":2}"#).is_err());
+        assert_eq!(parse("1.5").unwrap().as_u64(), None);
     }
 }

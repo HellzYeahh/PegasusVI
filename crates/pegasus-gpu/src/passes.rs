@@ -1,316 +1,307 @@
-//! Diagnostics: what makes the host end its render passes.
+//! Diagnostics: host render-pass lifetime tracker mirroring vkd3d-proton's
+//! render-pass begin/suspend/end transitions via in-place host command-list
+//! vtable interception.
 //!
-//! vkd3d-proton records a list's draws inside a Vulkan render pass, which
-//! it begins at the first draw and ends when a later call needs it closed
-//! (a barrier, a compute dispatch, new render targets, a copy); the next
-//! draw begins a new one. Here every call any code makes on a host command
-//! list is seen, by replacing entries of the host list's method table, and
-//! the pass state vkd3d-proton keeps per list (open or not, suspended or
-//! not) is followed with its rules, and each frame reports what ended
-//! them.
-//!
-//! The rules come from vkd3d-proton's `command.c`
-//! (`d3d12_command_list_end_current_render_pass`, whose argument tells an
-//! end from a suspension):
-//!
-//! - **Ends:** `Barrier` (except when every entry's SyncBefore is NONE and
-//!   no texture group is present), `ResourceBarrier`, `OMSetRenderTargets`
-//!   naming targets other than the bound ones, every compute or ray dispatch,
-//!   `CopyResource`, `ResolveSubresource`, clearing a bound target, clearing
-//!   an unordered access view, and `Close`.
-//! - **Suspensions** (closed and reopened with the attachments' layouts
-//!   kept): `CopyBufferRegion`, `CopyTextureRegion`, `BeginQuery`/`EndQuery`
-//!   (for some query types), `ResolveQueryData`, `WriteBufferImmediate`, and
-//!   acceleration structure builds.
-//!
-//! Left out: a pipeline whose depth layout differs from the open pass's
-//! also ends it (`d3d12_command_list_update_graphics_pipeline`); targets are
-//! compared here by descriptor handle where vkd3d-proton compares the views;
-//! a clear through a different descriptor of a bound image.
+//! Tracks draws, passes begun/reopened, ending causes, suspension causes,
+//! unmarked `ResourceBarrier` transitions, direct compute dispatch dimensions,
+//! and per-queue submission statistics across every host `ID3D12GraphicsCommandList`.
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::Interface as _;
-use windows::core::{BOOL, HRESULT};
+use windows::core::{BOOL, HRESULT, Interface as _};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::barriers::tallies;
 
-/// A call that ends the open pass. The order is the order of the report.
+/// Reasons a host render pass ends (order matches report output and pins).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 enum Ending {
-    TitleBarriers,
-    TitleSync,
-    OurClampAfter,
-    OurCopyBefore,
-    OurCopyBetween,
-    OurCopyAfter,
-    OurDump,
-    UnmarkedBarrier,
-    OurResourceBarrier,
-    NewTargets,
-    Dispatch,
-    IndirectDispatch,
-    Rays,
-    ResourceCopy,
-    Resolve,
-    BoundClear,
-    UavClear,
-    Close,
+    TitleBarriers = 0,
+    TitleSync = 1,
+    OurClampAfter = 2,
+    OurCopyBefore = 3,
+    OurCopyBetween = 4,
+    OurCopyAfter = 5,
+    OurDump = 6,
+    UnmarkedBarrier = 7,
+    OurResourceBarrier = 8,
+    NewTargets = 9,
+    Dispatch = 10,
+    IndirectDispatch = 11,
+    Rays = 12,
+    ResourceCopy = 13,
+    Resolve = 14,
+    BoundClear = 15,
+    UavClear = 16,
+    Close = 17,
 }
 
-const ENDINGS: usize = Ending::Close as usize + 1;
+const ENDINGS: usize = 18;
 
-const ENDING_NAMES: [&str; ENDINGS] = [
-    "title barrier groups",
-    "title waits for earlier work (0x420)",
-    "waits we add after a clamp",
-    "waits we add before copies",
-    "waits we add between copies",
-    "waits we add after copies",
-    "waits we add for dumps",
-    "Barrier calls with no site",
-    "our ResourceBarrier calls",
-    "new targets",
-    "Dispatch calls",
-    "ExecuteIndirect of dispatches",
-    "DispatchRays and ray ExecuteIndirect",
-    "CopyResource calls",
-    "ResolveSubresource calls",
-    "bound target clears",
-    "UAV clears",
-    "Close",
-];
+impl Ending {
+    const ALL: [Self; ENDINGS] = [
+        Self::TitleBarriers,
+        Self::TitleSync,
+        Self::OurClampAfter,
+        Self::OurCopyBefore,
+        Self::OurCopyBetween,
+        Self::OurCopyAfter,
+        Self::OurDump,
+        Self::UnmarkedBarrier,
+        Self::OurResourceBarrier,
+        Self::NewTargets,
+        Self::Dispatch,
+        Self::IndirectDispatch,
+        Self::Rays,
+        Self::ResourceCopy,
+        Self::Resolve,
+        Self::BoundClear,
+        Self::UavClear,
+        Self::Close,
+    ];
 
-/// A call that suspends the open pass. The order is the order of the report.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::TitleBarriers => "title barrier groups",
+            Self::TitleSync => "title waits for earlier work (0x420)",
+            Self::OurClampAfter => "waits we add after a clamp",
+            Self::OurCopyBefore => "waits we add before copies",
+            Self::OurCopyBetween => "waits we add between copies",
+            Self::OurCopyAfter => "waits we add after copies",
+            Self::OurDump => "waits we add for dumps",
+            Self::UnmarkedBarrier => "Barrier calls with no site",
+            Self::OurResourceBarrier => "our ResourceBarrier calls",
+            Self::NewTargets => "new targets",
+            Self::Dispatch => "Dispatch calls",
+            Self::IndirectDispatch => "ExecuteIndirect of dispatches",
+            Self::Rays => "DispatchRays and ray ExecuteIndirect",
+            Self::ResourceCopy => "CopyResource calls",
+            Self::Resolve => "ResolveSubresource calls",
+            Self::BoundClear => "bound target clears",
+            Self::UavClear => "UAV clears",
+            Self::Close => "Close",
+        }
+    }
+}
+
+/// Reasons a host render pass suspends without discarding attachments.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 enum Suspension {
-    BufferCopy,
-    TextureCopy,
-    QueryBeginEnd,
-    QueryResolve,
-    ImmediateWrite,
-    StructureBuild,
+    BufferCopy = 0,
+    TextureCopy = 1,
+    QueryBeginEnd = 2,
+    QueryResolve = 3,
+    ImmediateWrite = 4,
+    StructureBuild = 5,
 }
 
-const SUSPENSIONS: usize = Suspension::StructureBuild as usize + 1;
+const SUSPENSIONS: usize = 6;
 
-const SUSPENSION_NAMES: [&str; SUSPENSIONS] = [
-    "CopyBufferRegion calls",
-    "CopyTextureRegion calls",
-    "BeginQuery/EndQuery",
-    "ResolveQueryData calls",
-    "WriteBufferImmediate calls",
-    "BuildRaytracingAccelerationStructure calls",
-];
+impl Suspension {
+    const ALL: [Self; SUSPENSIONS] = [
+        Self::BufferCopy,
+        Self::TextureCopy,
+        Self::QueryBeginEnd,
+        Self::QueryResolve,
+        Self::ImmediateWrite,
+        Self::StructureBuild,
+    ];
 
-/// Per ending call: passes it ended, and times it came with no pass open.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::BufferCopy => "CopyBufferRegion calls",
+            Self::TextureCopy => "CopyTextureRegion calls",
+            Self::QueryBeginEnd => "BeginQuery/EndQuery",
+            Self::QueryResolve => "ResolveQueryData calls",
+            Self::ImmediateWrite => "WriteBufferImmediate calls",
+            Self::StructureBuild => "BuildRaytracingAccelerationStructure calls",
+        }
+    }
+}
+
 static ENDED_BY: [AtomicU64; ENDINGS] = [const { AtomicU64::new(0) }; ENDINGS];
 static IDLE_BY: [AtomicU64; ENDINGS] = [const { AtomicU64::new(0) }; ENDINGS];
-/// Per suspending call: passes it suspended.
 static SUSPENDED_BY: [AtomicU64; SUSPENSIONS] = [const { AtomicU64::new(0) }; SUSPENSIONS];
 static DRAWS_SEEN: AtomicU64 = AtomicU64::new(0);
 static PASSES_BEGUN: AtomicU64 = AtomicU64::new(0);
-/// Draws that reopened a suspended pass.
 static PASSES_REOPENED: AtomicU64 = AtomicU64::new(0);
-/// Target sets that named the targets already bound (no end).
 static REPEATED_TARGETS: AtomicU64 = AtomicU64::new(0);
-/// Indirect executions through a command signature we did not create.
 static FOREIGN_SIGNATURES: AtomicU64 = AtomicU64::new(0);
-/// `Barrier` calls vkd3d-proton treats as doing nothing.
 static SKIPPED_BARRIERS: AtomicU64 = AtomicU64::new(0);
-/// Ended passes by their draw count: 1, 2-3, 4-15, 16-63, 64+.
 static PASS_SIZES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// `ResourceBarrier` calls with no site, keyed by their first entry (type,
-/// transition states, whether it is a buffer): the calls, and how many
-/// ended a pass.
-#[allow(clippy::type_complexity)]
-static BARRIER_ENTRIES: Mutex<Option<HashMap<(i32, i32, i32, bool), (u64, u64)>>> =
-    Mutex::new(None);
-/// Direct compute dispatches by group counts.
+
+type BarrierTallyMap = HashMap<(i32, i32, i32, bool), (u64, u64)>;
+static BARRIER_ENTRIES: Mutex<Option<BarrierTallyMap>> = Mutex::new(None);
 static DISPATCH_SIZES: Mutex<Option<HashMap<(u32, u32, u32), u64>>> = Mutex::new(None);
 
-/// What was recorded into a list since its reset, by slot.
-const RECORDED_DRAWS: usize = 0;
-const RECORDED_DISPATCHES: usize = 1;
-const RECORDED_OTHER: usize = 2;
+const SLOT_DRAWS: usize = 0;
+const SLOT_DISPATCHES: usize = 1;
+const SLOT_OTHER: usize = 2;
 
-/// One list's pass, as vkd3d-proton would hold it.
+/// Per-host-list render pass model state (field names pinned by `passes/pins.rs`).
 #[derive(Clone, Copy, Default)]
 struct ListState {
     key: usize,
     in_pass: bool,
     paused: bool,
-    /// Draws in the open pass.
     pass_draws: u32,
-    /// Since the reset: draws, compute and ray dispatches, other counted
-    /// calls (non-empty barriers, copies, clears, queries).
     recorded: [u32; 3],
-    /// Bound targets by descriptor handle: eight colour slots, then depth
-    /// (0 for none).
     bound: [usize; 9],
 }
 
 impl ListState {
-    fn fresh(key: usize) -> ListState {
-        ListState {
+    fn new_for(key: usize) -> Self {
+        Self {
             key,
-            ..ListState::default()
+            ..Self::default()
         }
     }
 }
 
-/// List states, spread over stripes by the list's address. A list is
-/// recorded by one thread at a time, though not always the same thread.
-const STRIPES: usize = 16;
-static STATES: [Mutex<Vec<ListState>>; STRIPES] = [const { Mutex::new(Vec::new()) }; STRIPES];
+const STRIPE_COUNT: usize = 16;
+static LIST_STRIPES: [Mutex<Vec<ListState>>; STRIPE_COUNT] =
+    [const { Mutex::new(Vec::new()) }; STRIPE_COUNT];
 
-/// The guards of this module's locks; a panic while one was held leaves
-/// only counts behind, so a poisoned lock is used as it is.
-fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
-    held.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn read<T>(held: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    held.read().unwrap_or_else(PoisonError::into_inner)
+fn read_rw<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|err| err.into_inner())
 }
 
-fn write<T>(held: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    held.write().unwrap_or_else(PoisonError::into_inner)
+fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|err| err.into_inner())
 }
 
-/// Runs `f` on the state of `list`, creating it on first sight.
-fn with<R>(list: *mut c_void, f: impl FnOnce(&mut ListState) -> R) -> R {
+fn with<R>(list: *mut c_void, op: impl FnOnce(&mut ListState) -> R) -> R {
     let key = list as usize;
-    let stripe = &STATES[(key >> 6) % STRIPES];
-    let mut states = lock(stripe);
-    let index = match states.iter().position(|s| s.key == key) {
-        Some(found) => found,
+    let bucket = &LIST_STRIPES[(key >> 6) % STRIPE_COUNT];
+    let mut vec = lock_mutex(bucket);
+    let pos = match vec.iter().position(|st| st.key == key) {
+        Some(idx) => idx,
         None => {
-            states.push(ListState::fresh(key));
-            states.len() - 1
+            vec.push(ListState::new_for(key));
+            vec.len() - 1
         }
     };
-    f(&mut states[index])
+    op(&mut vec[pos])
 }
 
 fn note_draw(list: *mut c_void) {
-    DRAWS_SEEN.fetch_add(1, Relaxed);
-    with(list, |state| {
-        state.recorded[RECORDED_DRAWS] += 1;
-        if !state.in_pass {
-            PASSES_BEGUN.fetch_add(1, Relaxed);
-            state.in_pass = true;
-            state.pass_draws = 0;
-        } else if state.paused {
-            PASSES_REOPENED.fetch_add(1, Relaxed);
+    DRAWS_SEEN.fetch_add(1, Ordering::Relaxed);
+    with(list, |st| {
+        st.recorded[SLOT_DRAWS] += 1;
+        if !st.in_pass {
+            PASSES_BEGUN.fetch_add(1, Ordering::Relaxed);
+            st.in_pass = true;
+            st.pass_draws = 0;
+        } else if st.paused {
+            PASSES_REOPENED.fetch_add(1, Ordering::Relaxed);
         }
-        state.paused = false;
-        state.pass_draws += 1;
+        st.paused = false;
+        st.pass_draws += 1;
     });
 }
 
-/// Ends `state`'s pass for `why`, or counts `why` as idle with none open.
-fn end_of(state: &mut ListState, why: Ending) {
-    let why = why as usize;
-    if !state.in_pass {
-        IDLE_BY[why].fetch_add(1, Relaxed);
+fn close_pass_state(st: &mut ListState, cause: Ending) {
+    let idx = cause as usize;
+    if !st.in_pass {
+        IDLE_BY[idx].fetch_add(1, Ordering::Relaxed);
         return;
     }
-    ENDED_BY[why].fetch_add(1, Relaxed);
-    let size_class = match state.pass_draws {
-        n if n <= 1 => 0,
-        n if n <= 3 => 1,
-        n if n <= 15 => 2,
-        n if n <= 63 => 3,
-        _ => 4,
+    ENDED_BY[idx].fetch_add(1, Ordering::Relaxed);
+    let bin = if st.pass_draws <= 1 {
+        0
+    } else if st.pass_draws <= 3 {
+        1
+    } else if st.pass_draws <= 15 {
+        2
+    } else if st.pass_draws <= 63 {
+        3
+    } else {
+        4
     };
-    PASS_SIZES[size_class].fetch_add(1, Relaxed);
-    state.in_pass = false;
-    state.paused = false;
+    PASS_SIZES[bin].fetch_add(1, Ordering::Relaxed);
+    st.in_pass = false;
+    st.paused = false;
 }
 
-/// A call recorded into `list` that ends its pass; also counted as
-/// recorded work (a dispatch, or other), except `Close`.
-fn end(list: *mut c_void, why: Ending) {
-    with(list, |state| {
-        let slot = match why {
-            Ending::Close => None,
-            Ending::Dispatch | Ending::IndirectDispatch | Ending::Rays => Some(RECORDED_DISPATCHES),
-            _ => Some(RECORDED_OTHER),
-        };
-        if let Some(slot) = slot {
-            state.recorded[slot] += 1;
+fn end(list: *mut c_void, cause: Ending) {
+    with(list, |st| {
+        match cause {
+            Ending::Close => {}
+            Ending::Dispatch | Ending::IndirectDispatch | Ending::Rays => {
+                st.recorded[SLOT_DISPATCHES] += 1;
+            }
+            _ => {
+                st.recorded[SLOT_OTHER] += 1;
+            }
         }
-        end_of(state, why);
+        close_pass_state(st, cause);
     });
 }
 
-fn suspend(list: *mut c_void, what: Suspension) {
-    with(list, |state| {
-        state.recorded[RECORDED_OTHER] += 1;
-        if state.in_pass && !state.paused {
-            SUSPENDED_BY[what as usize].fetch_add(1, Relaxed);
-            state.paused = true;
-        }
-    });
-}
-
-/// A clear through `descriptor`: it ends the pass when `descriptor` is a
-/// bound target; a clear of any other target waits for that target's draw.
-fn note_clear(list: *mut c_void, descriptor: usize) {
-    with(list, |state| {
-        state.recorded[RECORDED_OTHER] += 1;
-        if state.bound.contains(&descriptor) {
-            end_of(state, Ending::BoundClear);
+fn suspend(list: *mut c_void, kind: Suspension) {
+    with(list, |st| {
+        st.recorded[SLOT_OTHER] += 1;
+        if st.in_pass && !st.paused {
+            SUSPENDED_BY[kind as usize].fetch_add(1, Ordering::Relaxed);
+            st.paused = true;
         }
     });
 }
 
-/// `list` was reset: nothing bound, nothing recorded.
+fn note_clear(list: *mut c_void, cpu_handle: usize) {
+    with(list, |st| {
+        st.recorded[SLOT_OTHER] += 1;
+        if st.bound.contains(&cpu_handle) {
+            close_pass_state(st, Ending::BoundClear);
+        }
+    });
+}
+
 fn reset_state(list: *mut c_void) {
-    with(list, |state| *state = ListState::fresh(list as usize));
+    with(list, |st| *st = ListState::new_for(list as usize));
 }
 
-/// `list` was closed: the pass ends; what was recorded is kept for the
-/// submission, which reads it, until the next reset.
-fn closed(list: *mut c_void) {
+fn on_list_closed(list: *mut c_void) {
     end(list, Ending::Close);
-    with(list, |state| {
-        let recorded = state.recorded;
-        *state = ListState::fresh(list as usize);
-        state.recorded = recorded;
+    with(list, |st| {
+        let kept = st.recorded;
+        *st = ListState::new_for(list as usize);
+        st.recorded = kept;
     });
 }
 
-/// New render targets: the pass ends unless they are the bound ones.
 fn targets_set(list: *mut c_void, targets: [usize; 9]) {
-    with(list, |state| {
-        if state.bound == targets {
-            REPEATED_TARGETS.fetch_add(1, Relaxed);
+    with(list, |st| {
+        if st.bound == targets {
+            REPEATED_TARGETS.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        state.bound = targets;
-        end_of(state, Ending::NewTargets);
+        st.bound = targets;
+        close_pass_state(st, Ending::NewTargets);
     });
 }
 
 thread_local! {
-    /// What the next barrier call this thread records is for.
     static NEXT_BARRIER: Cell<Option<Ending>> = const { Cell::new(None) };
 }
 
-/// The next barrier call this thread records comes from `from_site`, one
-/// of the site numbers in `crate::barriers::stats`.
-pub(crate) fn by(from_site: usize) {
-    let why = match from_site {
+/// Announces the barrier origin tag for the next barrier call on this thread.
+pub(crate) fn by(site_id: usize) {
+    let cause = match site_id {
         tallies::SITE_TITLE => Ending::TitleBarriers,
         tallies::SITE_PIPELINE_SYNC => Ending::TitleSync,
         tallies::SITE_CLAMP_AFTER => Ending::OurClampAfter,
@@ -320,650 +311,623 @@ pub(crate) fn by(from_site: usize) {
         tallies::SITE_DUMP => Ending::OurDump,
         _ => Ending::UnmarkedBarrier,
     };
-    NEXT_BARRIER.set(Some(why));
+    NEXT_BARRIER.set(Some(cause));
 }
 
-/// Command signatures we created, with their argument type.
-static OUR_SIGNATURES: RwLock<Vec<(usize, i32)>> = RwLock::new(Vec::new());
+static KNOWN_SIGNATURES: RwLock<Vec<(usize, i32)>> = RwLock::new(Vec::new());
 
-/// We created `made`; `kind` is its `D3D12_INDIRECT_ARGUMENT_TYPE`.
-pub(crate) fn signature(made: &ID3D12CommandSignature, kind: u32) {
-    let entry = (made.as_raw() as usize, kind as i32);
-    write(&OUR_SIGNATURES).push(entry);
+/// Registers a host command signature created by this layer with its indirect argument type.
+pub(crate) fn signature(sig: &ID3D12CommandSignature, arg_kind: u32) {
+    write_rw(&KNOWN_SIGNATURES).push((sig.as_raw() as usize, arg_kind as i32));
 }
 
-/// The argument type of a signature we created.
-fn argument_type(signature: *mut c_void) -> Option<D3D12_INDIRECT_ARGUMENT_TYPE> {
-    let known = read(&OUR_SIGNATURES);
-    let (_, kind) = known.iter().find(|entry| entry.0 == signature as usize)?;
-    Some(D3D12_INDIRECT_ARGUMENT_TYPE(*kind))
+fn lookup_sig_kind(raw_sig: *mut c_void) -> Option<D3D12_INDIRECT_ARGUMENT_TYPE> {
+    let target = raw_sig as usize;
+    read_rw(&KNOWN_SIGNATURES)
+        .iter()
+        .find(|&&(addr, _)| addr == target)
+        .map(|&(_, kind)| D3D12_INDIRECT_ARGUMENT_TYPE(kind))
 }
 
-/// The copy of the host's method table taken before any entry was
-/// replaced, and the address of the table that was patched (`usize::MAX`
-/// once patching was given up).
-static HOST_METHODS: AtomicUsize = AtomicUsize::new(0);
-static PATCHED: AtomicUsize = AtomicUsize::new(0);
+static SAVED_VTBL: AtomicUsize = AtomicUsize::new(0);
+static HOOKED_VTBL: AtomicUsize = AtomicUsize::new(0);
 
-type Methods = ID3D12GraphicsCommandList7_Vtbl;
+type ListVtbl7 = ID3D12GraphicsCommandList7_Vtbl;
 
-fn host_methods() -> &'static Methods {
-    // SAFETY: stored before any entry is replaced, and never freed.
-    unsafe { &*(HOST_METHODS.load(Relaxed) as *const Methods) }
+#[inline]
+fn orig_v7() -> &'static ListVtbl7 {
+    // SAFETY: Populated before patching any vtable entry and leaked for `'static`.
+    unsafe { &*(SAVED_VTBL.load(Ordering::Relaxed) as *const ListVtbl7) }
 }
 
-/// The host's methods as each interface generation sees them.
-fn v0() -> &'static ID3D12GraphicsCommandList_Vtbl {
-    &v2().base__.base__
+#[inline]
+fn orig_v4() -> &'static ID3D12GraphicsCommandList4_Vtbl {
+    &orig_v7().base__.base__.base__
 }
 
-fn v2() -> &'static ID3D12GraphicsCommandList2_Vtbl {
-    &v4().base__.base__
+#[inline]
+fn orig_v2() -> &'static ID3D12GraphicsCommandList2_Vtbl {
+    &orig_v4().base__.base__
 }
 
-fn v4() -> &'static ID3D12GraphicsCommandList4_Vtbl {
-    &host_methods().base__.base__.base__
+#[inline]
+fn orig_v0() -> &'static ID3D12GraphicsCommandList_Vtbl {
+    &orig_v2().base__.base__
 }
 
-/// A replacement method: runs `$note`, then calls the host's method with
-/// the same arguments and returns its result.
-macro_rules! hook {
-    ($name:ident($list:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty, $host:expr, $note:expr) => {
-        unsafe extern "system" fn $name($list: *mut c_void $(, $arg: $ty)*) -> $ret {
-            $note;
-            // SAFETY: the same call, forwarded to the method it replaced.
-            unsafe { ($host)($list $(, $arg)*) }
+macro_rules! wrap_list_slot {
+    ($fn_name:ident($cmd:ident $(, $param:ident: $pty:ty)* $(,)?) -> $ret:ty => $orig:expr; $body:expr) => {
+        unsafe extern "system" fn $fn_name($cmd: *mut c_void $(, $param: $pty)*) -> $ret {
+            $body;
+            // SAFETY: Forwards exact arguments to the original host COM vtable slot.
+            unsafe { ($orig)($cmd $(, $param)*) }
         }
     };
 }
 
-hook!(on_close(list) -> HRESULT, v0().Close, closed(list));
-hook!(
-    on_reset(list, allocator: *mut c_void, initial: *mut c_void) -> HRESULT,
-    v0().Reset,
-    reset_state(list)
+wrap_list_slot!(detour_close(cmd) -> HRESULT => orig_v0().Close; on_list_closed(cmd));
+wrap_list_slot!(
+    detour_reset(cmd, alloc: *mut c_void, pso: *mut c_void) -> HRESULT => orig_v0().Reset;
+    reset_state(cmd)
 );
-hook!(
-    on_draw(list, vertices: u32, instances: u32, first: u32, first_instance: u32) -> (),
-    v0().DrawInstanced,
-    note_draw(list)
+wrap_list_slot!(
+    detour_draw(cmd, vtx: u32, inst: u32, start_vtx: u32, start_inst: u32) -> () => orig_v0().DrawInstanced;
+    note_draw(cmd)
 );
-hook!(
-    on_draw_indexed(
-        list,
-        indices: u32,
-        instances: u32,
-        first: u32,
-        base: i32,
-        first_instance: u32,
-    ) -> (),
-    v0().DrawIndexedInstanced,
-    note_draw(list)
+wrap_list_slot!(
+    detour_draw_indexed(
+        cmd,
+        idx_count: u32,
+        inst_count: u32,
+        start_idx: u32,
+        base_vtx: i32,
+        start_inst: u32,
+    ) -> () => orig_v0().DrawIndexedInstanced;
+    note_draw(cmd)
 );
-hook!(
-    on_mesh(list, x: u32, y: u32, z: u32) -> (),
-    host_methods().base__.DispatchMesh,
-    note_draw(list)
+wrap_list_slot!(
+    detour_mesh(cmd, gx: u32, gy: u32, gz: u32) -> () => orig_v7().base__.DispatchMesh;
+    note_draw(cmd)
 );
-hook!(
-    on_dispatch(list, x: u32, y: u32, z: u32) -> (),
-    v0().Dispatch,
-    dispatched(list, (x, y, z))
+wrap_list_slot!(
+    detour_dispatch(cmd, gx: u32, gy: u32, gz: u32) -> () => orig_v0().Dispatch;
+    record_dispatch(cmd, (gx, gy, gz))
 );
-hook!(
-    on_rays(list, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (),
-    v4().DispatchRays,
-    end(list, Ending::Rays)
+wrap_list_slot!(
+    detour_rays(cmd, desc: *const D3D12_DISPATCH_RAYS_DESC) -> () => orig_v4().DispatchRays;
+    end(cmd, Ending::Rays)
 );
-hook!(
-    on_execute(
-        list,
-        signature: *mut c_void,
-        most: u32,
-        args: *mut c_void,
-        args_at: u64,
-        count: *mut c_void,
-        count_at: u64,
-    ) -> (),
-    v0().ExecuteIndirect,
-    executed(list, signature)
+wrap_list_slot!(
+    detour_exec_indirect(
+        cmd,
+        sig: *mut c_void,
+        max_cnt: u32,
+        arg_buf: *mut c_void,
+        arg_off: u64,
+        cnt_buf: *mut c_void,
+        cnt_off: u64,
+    ) -> () => orig_v0().ExecuteIndirect;
+    record_indirect(cmd, sig)
 );
-hook!(
-    on_copy_buffer(
-        list,
+wrap_list_slot!(
+    detour_copy_buf(
+        cmd,
         dst: *mut c_void,
-        dst_at: u64,
+        dst_off: u64,
         src: *mut c_void,
-        src_at: u64,
-        size: u64,
-    ) -> (),
-    v0().CopyBufferRegion,
-    suspend(list, Suspension::BufferCopy)
+        src_off: u64,
+        bytes: u64,
+    ) -> () => orig_v0().CopyBufferRegion;
+    suspend(cmd, Suspension::BufferCopy)
 );
-hook!(
-    on_copy_texture(
-        list,
+wrap_list_slot!(
+    detour_copy_tex(
+        cmd,
         dst: *const D3D12_TEXTURE_COPY_LOCATION,
         dx: u32,
         dy: u32,
         dz: u32,
         src: *const D3D12_TEXTURE_COPY_LOCATION,
-        area: *const D3D12_BOX,
-    ) -> (),
-    v0().CopyTextureRegion,
-    suspend(list, Suspension::TextureCopy)
+        box_ptr: *const D3D12_BOX,
+    ) -> () => orig_v0().CopyTextureRegion;
+    suspend(cmd, Suspension::TextureCopy)
 );
-hook!(
-    on_copy_resource(list, dst: *mut c_void, src: *mut c_void) -> (),
-    v0().CopyResource,
-    end(list, Ending::ResourceCopy)
+wrap_list_slot!(
+    detour_copy_res(cmd, dst: *mut c_void, src: *mut c_void) -> () => orig_v0().CopyResource;
+    end(cmd, Ending::ResourceCopy)
 );
-hook!(
-    on_resolve(
-        list,
+wrap_list_slot!(
+    detour_resolve(
+        cmd,
         dst: *mut c_void,
         dst_sub: u32,
         src: *mut c_void,
         src_sub: u32,
-        format: DXGI_FORMAT,
-    ) -> (),
-    v0().ResolveSubresource,
-    end(list, Ending::Resolve)
+        fmt: DXGI_FORMAT,
+    ) -> () => orig_v0().ResolveSubresource;
+    end(cmd, Ending::Resolve)
 );
-hook!(
-    on_resource_barrier(list, n: u32, entries: *const D3D12_RESOURCE_BARRIER) -> (),
-    v0().ResourceBarrier,
-    // SAFETY: the call's own entries.
-    unsafe { resource_barrier(list, n, entries) }
+wrap_list_slot!(
+    detour_res_barrier(cmd, cnt: u32, arr: *const D3D12_RESOURCE_BARRIER) -> () => orig_v0().ResourceBarrier;
+    // SAFETY: Caller passes `cnt` valid barrier entries when `arr` is non-null.
+    unsafe { handle_legacy_barrier(cmd, cnt, arr) }
 );
-hook!(
-    on_barrier(list, n: u32, groups: *const D3D12_BARRIER_GROUP) -> (),
-    host_methods().Barrier,
-    // SAFETY: the call's own groups.
-    unsafe { barrier(list, n, groups) }
+wrap_list_slot!(
+    detour_enh_barrier(cmd, cnt: u32, groups: *const D3D12_BARRIER_GROUP) -> () => orig_v7().Barrier;
+    // SAFETY: Caller passes `cnt` valid barrier groups when `groups` is non-null.
+    unsafe { handle_enhanced_barrier(cmd, cnt, groups) }
 );
-hook!(
-    on_targets(
-        list,
-        n: u32,
-        colours: *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        contiguous: BOOL,
-        depth: *const D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) -> (),
-    v0().OMSetRenderTargets,
-    // SAFETY: the call's own handles.
-    targets_set(list, unsafe { read_targets(n, colours, contiguous, depth) })
+wrap_list_slot!(
+    detour_set_rtv(
+        cmd,
+        cnt: u32,
+        rtvs: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        single_range: BOOL,
+        dsv: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> () => orig_v0().OMSetRenderTargets;
+    // SAFETY: Caller provides handles consistent with `OMSetRenderTargets`.
+    targets_set(cmd, unsafe { decode_bound_targets(cnt, rtvs, single_range, dsv) })
 );
-hook!(
-    on_clear_depth(
-        list,
-        view: D3D12_CPU_DESCRIPTOR_HANDLE,
+wrap_list_slot!(
+    detour_clear_dsv(
+        cmd,
+        dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
         flags: D3D12_CLEAR_FLAGS,
-        z: f32,
-        s: u8,
-        n: u32,
-        areas: *const RECT,
-    ) -> (),
-    v0().ClearDepthStencilView,
-    note_clear(list, view.ptr)
+        depth: f32,
+        stencil: u8,
+        rect_cnt: u32,
+        rects: *const RECT,
+    ) -> () => orig_v0().ClearDepthStencilView;
+    note_clear(cmd, dsv.ptr)
 );
-hook!(
-    on_clear_colour(
-        list,
-        view: D3D12_CPU_DESCRIPTOR_HANDLE,
+wrap_list_slot!(
+    detour_clear_rtv(
+        cmd,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
         rgba: *const f32,
-        n: u32,
-        areas: *const RECT,
-    ) -> (),
-    v0().ClearRenderTargetView,
-    note_clear(list, view.ptr)
+        rect_cnt: u32,
+        rects: *const RECT,
+    ) -> () => orig_v0().ClearRenderTargetView;
+    note_clear(cmd, rtv.ptr)
 );
-hook!(
-    on_clear_uint(
-        list,
+wrap_list_slot!(
+    detour_clear_uav_u(
+        cmd,
         gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
         cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
-        target: *mut c_void,
-        value: *const u32,
-        n: u32,
-        areas: *const RECT,
-    ) -> (),
-    v0().ClearUnorderedAccessViewUint,
-    end(list, Ending::UavClear)
+        res: *mut c_void,
+        vals: *const u32,
+        rect_cnt: u32,
+        rects: *const RECT,
+    ) -> () => orig_v0().ClearUnorderedAccessViewUint;
+    end(cmd, Ending::UavClear)
 );
-hook!(
-    on_clear_float(
-        list,
+wrap_list_slot!(
+    detour_clear_uav_f(
+        cmd,
         gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
         cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
-        target: *mut c_void,
-        value: *const f32,
-        n: u32,
-        areas: *const RECT,
-    ) -> (),
-    v0().ClearUnorderedAccessViewFloat,
-    end(list, Ending::UavClear)
+        res: *mut c_void,
+        vals: *const f32,
+        rect_cnt: u32,
+        rects: *const RECT,
+    ) -> () => orig_v0().ClearUnorderedAccessViewFloat;
+    end(cmd, Ending::UavClear)
 );
-hook!(
-    on_begin_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, slot: u32) -> (),
-    v0().BeginQuery,
-    suspend(list, Suspension::QueryBeginEnd)
+wrap_list_slot!(
+    detour_begin_query(cmd, heap: *mut c_void, kind: D3D12_QUERY_TYPE, idx: u32) -> () => orig_v0().BeginQuery;
+    suspend(cmd, Suspension::QueryBeginEnd)
 );
-hook!(
-    on_end_query(list, pool: *mut c_void, kind: D3D12_QUERY_TYPE, slot: u32) -> (),
-    v0().EndQuery,
-    suspend(list, Suspension::QueryBeginEnd)
+wrap_list_slot!(
+    detour_end_query(cmd, heap: *mut c_void, kind: D3D12_QUERY_TYPE, idx: u32) -> () => orig_v0().EndQuery;
+    suspend(cmd, Suspension::QueryBeginEnd)
 );
-hook!(
-    on_resolve_query(
-        list,
-        pool: *mut c_void,
+wrap_list_slot!(
+    detour_resolve_query(
+        cmd,
+        heap: *mut c_void,
         kind: D3D12_QUERY_TYPE,
         start: u32,
-        n: u32,
+        cnt: u32,
         dst: *mut c_void,
-        dst_at: u64,
-    ) -> (),
-    v0().ResolveQueryData,
-    suspend(list, Suspension::QueryResolve)
+        dst_off: u64,
+    ) -> () => orig_v0().ResolveQueryData;
+    suspend(cmd, Suspension::QueryResolve)
 );
-hook!(
-    on_write_immediate(
-        list,
-        n: u32,
+wrap_list_slot!(
+    detour_write_imm(
+        cmd,
+        cnt: u32,
         params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
         modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
-    ) -> (),
-    v2().WriteBufferImmediate,
-    suspend(list, Suspension::ImmediateWrite)
+    ) -> () => orig_v2().WriteBufferImmediate;
+    suspend(cmd, Suspension::ImmediateWrite)
 );
-hook!(
-    on_build(
-        list,
+wrap_list_slot!(
+    detour_build_rtas(
+        cmd,
         desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
-        n: u32,
-        sizes: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
-    ) -> (),
-    v4().BuildRaytracingAccelerationStructure,
-    suspend(list, Suspension::StructureBuild)
+        post_cnt: u32,
+        post_descs: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    ) -> () => orig_v4().BuildRaytracingAccelerationStructure;
+    suspend(cmd, Suspension::StructureBuild)
 );
 
-/// A direct compute dispatch: ends the pass; counted by its group counts.
-fn dispatched(list: *mut c_void, groups: (u32, u32, u32)) {
-    end(list, Ending::Dispatch);
-    let mut seen = lock(&DISPATCH_SIZES);
-    *seen.get_or_insert_default().entry(groups).or_insert(0) += 1;
+fn record_dispatch(cmd: *mut c_void, dims: (u32, u32, u32)) {
+    end(cmd, Ending::Dispatch);
+    let mut map = lock_mutex(&DISPATCH_SIZES);
+    *map.get_or_insert_default().entry(dims).or_insert(0) += 1;
 }
 
-/// An indirect execution: a dispatch or ray signature of ours ends the
-/// pass, any other of ours draws; a signature not ours is only counted.
-fn executed(list: *mut c_void, signature: *mut c_void) {
-    match argument_type(signature) {
+fn record_indirect(cmd: *mut c_void, sig: *mut c_void) {
+    match lookup_sig_kind(sig) {
         None => {
-            FOREIGN_SIGNATURES.fetch_add(1, Relaxed);
+            FOREIGN_SIGNATURES.fetch_add(1, Ordering::Relaxed);
         }
-        Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(list, Ending::IndirectDispatch),
-        Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) => end(list, Ending::Rays),
-        Some(_) => note_draw(list),
+        Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(cmd, Ending::IndirectDispatch),
+        Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) => end(cmd, Ending::Rays),
+        Some(_) => note_draw(cmd),
     }
 }
 
-/// The barrier call's ending: the site announced for it on this thread
-/// ([`by`]), else `unmarked`.
-fn barrier_cause(unmarked: Ending) -> Ending {
-    NEXT_BARRIER.take().unwrap_or(unmarked)
-}
-
-/// A `ResourceBarrier` call. It ends the pass (vkd3d-proton ends it for any
-/// such call) without counting as recorded work. A call of no site is also
-/// counted by its first entry.
-///
-/// # Safety
-/// `entries` is null or points at `n` barriers.
-unsafe fn resource_barrier(list: *mut c_void, n: u32, entries: *const D3D12_RESOURCE_BARRIER) {
-    let why = barrier_cause(Ending::OurResourceBarrier);
-    let was_open = with(list, |state| {
-        let before = state.in_pass;
-        end_of(state, why);
-        before
+unsafe fn handle_legacy_barrier(
+    cmd: *mut c_void,
+    count: u32,
+    entries: *const D3D12_RESOURCE_BARRIER,
+) {
+    let cause = NEXT_BARRIER.take().unwrap_or(Ending::OurResourceBarrier);
+    let ended_active = with(cmd, |st| {
+        let active = st.in_pass;
+        close_pass_state(st, cause);
+        active
     });
-    if why != Ending::OurResourceBarrier || n == 0 || entries.is_null() {
+    if cause != Ending::OurResourceBarrier || count == 0 || entries.is_null() {
         return;
     }
-    // SAFETY: `entries` holds at least one barrier.
-    let first = unsafe { &*entries };
-    let kind = first.Type.0;
-    let key = if first.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
-        (kind, 0, 0, false)
-    } else {
-        // SAFETY: a transition's union member, as its type says.
-        let change = unsafe { &first.Anonymous.Transition };
-        // SAFETY: the named resource is alive for the call.
-        let named = change.pResource.as_ref();
-        let on_buffer = named
+    // SAFETY: Non-null pointer to at least one `D3D12_RESOURCE_BARRIER`.
+    let head = unsafe { &*entries };
+    let key = if head.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+        // SAFETY: Transition variant active per `head.Type`.
+        let tr = unsafe { &head.Anonymous.Transition };
+        let is_buf = tr
+            .pResource
+            .as_ref()
             .is_some_and(|r| unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-        (kind, change.StateBefore.0, change.StateAfter.0, on_buffer)
+        (head.Type.0, tr.StateBefore.0, tr.StateAfter.0, is_buf)
+    } else {
+        (head.Type.0, 0, 0, false)
     };
-    let mut seen = lock(&BARRIER_ENTRIES);
-    let tally = seen.get_or_insert_default().entry(key).or_insert((0, 0));
-    tally.0 += 1;
-    tally.1 += u64::from(was_open);
+    let mut map = lock_mutex(&BARRIER_ENTRIES);
+    let pair = map.get_or_insert_default().entry(key).or_insert((0, 0));
+    pair.0 += 1;
+    pair.1 += u64::from(ended_active);
 }
 
-/// A `Barrier` call: ends the pass unless vkd3d-proton skips it.
-///
-/// # Safety
-/// `groups` is null or points at `n` groups with their entries.
-unsafe fn barrier(list: *mut c_void, n: u32, groups: *const D3D12_BARRIER_GROUP) {
-    let why = barrier_cause(Ending::UnmarkedBarrier);
-    // SAFETY: by this function's contract.
-    if unsafe { skipped_barrier(n, groups) } {
-        SKIPPED_BARRIERS.fetch_add(1, Relaxed);
+unsafe fn handle_enhanced_barrier(
+    cmd: *mut c_void,
+    count: u32,
+    groups: *const D3D12_BARRIER_GROUP,
+) {
+    let cause = NEXT_BARRIER.take().unwrap_or(Ending::UnmarkedBarrier);
+    // SAFETY: Caller guarantees `groups` holds `count` entries when non-null.
+    if unsafe { is_noop_barrier_group(count, groups) } {
+        SKIPPED_BARRIERS.fetch_add(1, Ordering::Relaxed);
     } else {
-        end(list, why);
+        end(cmd, cause);
     }
 }
 
-/// The handles an `OMSetRenderTargets` call binds: up to eight colour
-/// targets (from an array, or a contiguous range starting at the first),
-/// then the depth target; 0 where none.
-///
-/// # Safety
-/// `colours` is null or holds the call's handles; `depth` is null or one
-/// handle.
-unsafe fn read_targets(
-    n: u32,
-    colours: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+unsafe fn decode_bound_targets(
+    count: u32,
+    rtvs: *const D3D12_CPU_DESCRIPTOR_HANDLE,
     contiguous: BOOL,
-    depth: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    dsv: *const D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> [usize; 9] {
-    let colour_slots = if colours.is_null() {
+    let rtv_n = if rtvs.is_null() {
         0
     } else {
-        n.min(8) as usize
+        count.min(8) as usize
     };
-    // SAFETY: null or the call's depth handle.
-    let depth = unsafe { depth.as_ref() }.map_or(0, |d| d.ptr);
-    std::array::from_fn(|slot| match slot {
-        8 => depth,
-        // SAFETY: the caller's handles, as the call describes them: an array,
-        // or one handle starting a contiguous range.
-        _ if slot < colour_slots => unsafe {
+    // SAFETY: Null pointer safely mapped to 0.
+    let depth_ptr = unsafe { dsv.as_ref() }.map_or(0, |h| h.ptr);
+    let mut out = [0usize; 9];
+    out[8] = depth_ptr;
+    for (i, slot) in out[..rtv_n].iter_mut().enumerate() {
+        // SAFETY: Caller provides either 1 base handle (`contiguous`) or `rtv_n` handles.
+        *slot = unsafe {
             if contiguous.as_bool() {
-                (*colours).ptr + slot
+                (*rtvs).ptr + i
             } else {
-                (*colours.add(slot)).ptr
+                (*rtvs.add(i)).ptr
             }
-        },
-        _ => 0,
-    })
+        };
+    }
+    out
 }
 
-/// Whether vkd3d-proton skips a `Barrier` call
-/// (`d3d12_command_list_barrier_is_noop`): no texture group, and every
-/// global and buffer entry waits on nothing (SyncBefore NONE).
-///
-/// # Safety
-/// `groups` is null or points at `n` groups with their entries.
-unsafe fn skipped_barrier(n: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
-    if groups.is_null() || n == 0 {
+unsafe fn is_noop_barrier_group(count: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
+    if groups.is_null() || count == 0 {
         return true;
     }
-    // SAFETY: by this function's contract.
-    let all = unsafe { std::slice::from_raw_parts(groups, n as usize) };
-    all.iter().all(|group| {
-        let count = group.NumBarriers as usize;
-        // SAFETY: the group's type names the union member it holds.
-        match group.Type {
-            D3D12_BARRIER_TYPE_TEXTURE => false,
-            _ if count == 0 => true,
+    // SAFETY: Non-null slice of `count` barrier groups.
+    let slice = unsafe { std::slice::from_raw_parts(groups, count as usize) };
+    for grp in slice {
+        let n = grp.NumBarriers as usize;
+        if grp.Type == D3D12_BARRIER_TYPE_TEXTURE {
+            return false;
+        }
+        if n == 0 {
+            continue;
+        }
+        let all_none = match grp.Type {
             D3D12_BARRIER_TYPE_GLOBAL => {
-                unsafe { std::slice::from_raw_parts(group.Anonymous.pGlobalBarriers, count) }
-                    .iter()
-                    .all(|g| g.SyncBefore == D3D12_BARRIER_SYNC_NONE)
+                // SAFETY: Global barrier union field active.
+                let arr = unsafe { std::slice::from_raw_parts(grp.Anonymous.pGlobalBarriers, n) };
+                arr.iter().all(|g| g.SyncBefore == D3D12_BARRIER_SYNC_NONE)
             }
             D3D12_BARRIER_TYPE_BUFFER => {
-                unsafe { std::slice::from_raw_parts(group.Anonymous.pBufferBarriers, count) }
-                    .iter()
-                    .all(|b| b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
+                // SAFETY: Buffer barrier union field active.
+                let arr = unsafe { std::slice::from_raw_parts(grp.Anonymous.pBufferBarriers, n) };
+                arr.iter().all(|b| b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
             }
             _ => true,
+        };
+        if !all_none {
+            return false;
         }
-    })
+    }
+    true
 }
 
-/// Per title queue (address, kind): submissions, host lists, lists with
-/// nothing counted recorded, lists with no draw or dispatch but other
-/// calls, draws, dispatches.
 static PER_QUEUE: Mutex<Vec<((usize, u32), [u64; 6])>> = Mutex::new(Vec::new());
 
-/// The title submits `host_lists` (their addresses) on its queue
-/// `title_queue`, of type `queue_kind`.
+/// Records a title command-queue submission's list breakdown for diagnostics.
 pub(crate) fn submitted(
     title_queue: usize,
     queue_kind: u32,
     host_lists: impl Iterator<Item = usize>,
 ) {
-    let mut sums = [0u64; 6];
-    sums[0] = 1;
-    for list in host_lists {
-        let [drawn, dispatched, other] = with(list as *mut c_void, |state| state.recorded);
-        sums[1] += 1;
-        if drawn == 0 && dispatched == 0 {
-            sums[if other == 0 { 2 } else { 3 }] += 1;
+    let mut totals = [0u64; 6];
+    totals[0] = 1;
+    for raw_list in host_lists {
+        let [draws, dispatches, other] = with(raw_list as *mut c_void, |st| st.recorded);
+        totals[1] += 1;
+        if draws == 0 && dispatches == 0 {
+            totals[if other == 0 { 2 } else { 3 }] += 1;
         }
-        sums[4] += u64::from(drawn);
-        sums[5] += u64::from(dispatched);
+        totals[4] += u64::from(draws);
+        totals[5] += u64::from(dispatches);
     }
+
     let key = (title_queue, queue_kind);
-    let mut per_queue = lock(&PER_QUEUE);
-    let row = match per_queue.iter().position(|(k, _)| *k == key) {
-        Some(row) => row,
-        None => {
-            per_queue.push((key, [0; 6]));
-            per_queue.len() - 1
+    let mut rows = lock_mutex(&PER_QUEUE);
+    if let Some((_, existing)) = rows.iter_mut().find(|(k, _)| *k == key) {
+        for (dst, add) in existing.iter_mut().zip(totals) {
+            *dst += add;
         }
-    };
-    for (total, add) in per_queue[row].1.iter_mut().zip(sums) {
-        *total += add;
+    } else {
+        rows.push((key, totals));
     }
 }
 
-/// Starts counting the calls on `sample` and every host list that shares its
-/// method table (all of them, under vkd3d-proton). The table's entries are
-/// replaced in place, so the host still recognises its lists by the table's
-/// address. Only one table is ever patched.
+/// Installs in-place vtable detours on the host command list vtable of `sample`.
 pub(crate) fn watch(sample: &ID3D12GraphicsCommandList) {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    // SAFETY: a COM interface pointer points at its method table pointer.
-    let methods_at = unsafe { *(sample.as_raw() as *const usize) };
-    let _held = lock(&ONE_AT_A_TIME);
-    let patched = PATCHED.load(Relaxed);
-    if patched == methods_at || patched == usize::MAX {
+    static PATCH_LOCK: Mutex<()> = Mutex::new(());
+    // SAFETY: COM object header holds vtable pointer at offset 0.
+    let vtbl_addr = unsafe { *(sample.as_raw() as *const usize) };
+    let _guard = lock_mutex(&PATCH_LOCK);
+
+    let prior = HOOKED_VTBL.load(Ordering::Relaxed);
+    if prior == vtbl_addr || prior == usize::MAX {
         return;
     }
-    if patched != 0 {
-        static REPORTED: std::sync::Once = std::sync::Once::new();
-        REPORTED.call_once(|| {
+    if prior != 0 {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
             tracing::debug!(
-                methods_at,
-                patched,
+                methods_at = vtbl_addr,
+                patched = prior,
                 "render passes: a host sample has a different method table; its calls go uncounted"
-            )
+            );
         });
         return;
     }
-    // vkd3d-proton serves every interface generation from one methods_at; if the
-    // newest interface is a different object, the later entries are not in
-    // this methods_at.
-    let newest: windows::core::Result<ID3D12GraphicsCommandList7> = sample.cast();
-    let newest_is_same = newest.is_ok_and(|n| n.as_raw() == sample.as_raw());
-    if !newest_is_same {
+
+    let v7_check: windows::core::Result<ID3D12GraphicsCommandList7> = sample.cast();
+    if !v7_check.is_ok_and(|iface| iface.as_raw() == sample.as_raw()) {
         tracing::debug!(
             "render passes: the newest sample interface is a separate object; not counted"
         );
-        PATCHED.store(usize::MAX, Relaxed);
+        HOOKED_VTBL.store(usize::MAX, Ordering::Relaxed);
         return;
     }
-    let bytes = size_of::<Methods>();
-    let words = bytes / size_of::<usize>();
-    let saved: &'static mut [usize] = Box::leak(vec![0usize; words].into_boxed_slice());
-    // SAFETY: the method table belongs to the newest interface (checked
-    // above); it is saved, unprotected, and patched entry by entry, each with
-    // a function of exactly that entry's type.
+
+    let table_bytes = size_of::<ListVtbl7>();
+    let word_len = table_bytes / size_of::<usize>();
+    let backup: &'static mut [usize] = Box::leak(vec![0usize; word_len].into_boxed_slice());
+
+    // SAFETY: Verified `vtbl_addr` is a full `ID3D12GraphicsCommandList7_Vtbl`.
     unsafe {
-        std::ptr::copy_nonoverlapping(methods_at as *const usize, saved.as_mut_ptr(), words);
-        HOST_METHODS.store(saved.as_ptr() as usize, Relaxed);
-        let mut previous = 0;
-        let start = methods_at as *const c_void;
-        let refused = VirtualProtect(start, bytes, PAGE_READWRITE, &mut previous) == 0;
-        if refused {
+        std::ptr::copy_nonoverlapping(vtbl_addr as *const usize, backup.as_mut_ptr(), word_len);
+        SAVED_VTBL.store(backup.as_ptr() as usize, Ordering::Relaxed);
+
+        let mut old_prot = 0u32;
+        let ptr = vtbl_addr as *const c_void;
+        if VirtualProtect(ptr, table_bytes, PAGE_READWRITE, &mut old_prot) == 0 {
             tracing::debug!(
                 "render passes: the host's method table cannot be made writable; not counted"
             );
-            PATCHED.store(usize::MAX, Relaxed);
+            HOOKED_VTBL.store(usize::MAX, Ordering::Relaxed);
             return;
         }
-        let v7 = &mut *(methods_at as *mut Methods);
-        v7.Barrier = on_barrier;
-        v7.base__.DispatchMesh = on_mesh;
+
+        let v7 = &mut *(vtbl_addr as *mut ListVtbl7);
+        v7.Barrier = detour_enh_barrier;
+        v7.base__.DispatchMesh = detour_mesh;
+
         let v4 = &mut v7.base__.base__.base__;
-        v4.BuildRaytracingAccelerationStructure = on_build;
-        v4.DispatchRays = on_rays;
+        v4.BuildRaytracingAccelerationStructure = detour_build_rtas;
+        v4.DispatchRays = detour_rays;
+
         let v2 = &mut v4.base__.base__;
-        v2.WriteBufferImmediate = on_write_immediate;
+        v2.WriteBufferImmediate = detour_write_imm;
+
         let v0 = &mut v2.base__.base__;
-        v0.Close = on_close;
-        v0.Reset = on_reset;
-        v0.DrawInstanced = on_draw;
-        v0.DrawIndexedInstanced = on_draw_indexed;
-        v0.Dispatch = on_dispatch;
-        v0.CopyBufferRegion = on_copy_buffer;
-        v0.CopyTextureRegion = on_copy_texture;
-        v0.CopyResource = on_copy_resource;
-        v0.ResolveSubresource = on_resolve;
-        v0.ResourceBarrier = on_resource_barrier;
-        v0.OMSetRenderTargets = on_targets;
-        v0.ClearDepthStencilView = on_clear_depth;
-        v0.ClearRenderTargetView = on_clear_colour;
-        v0.ClearUnorderedAccessViewUint = on_clear_uint;
-        v0.ClearUnorderedAccessViewFloat = on_clear_float;
-        v0.BeginQuery = on_begin_query;
-        v0.EndQuery = on_end_query;
-        v0.ResolveQueryData = on_resolve_query;
-        v0.ExecuteIndirect = on_execute;
-        VirtualProtect(start, bytes, previous, &mut previous);
+        v0.Close = detour_close;
+        v0.Reset = detour_reset;
+        v0.DrawInstanced = detour_draw;
+        v0.DrawIndexedInstanced = detour_draw_indexed;
+        v0.Dispatch = detour_dispatch;
+        v0.CopyBufferRegion = detour_copy_buf;
+        v0.CopyTextureRegion = detour_copy_tex;
+        v0.CopyResource = detour_copy_res;
+        v0.ResolveSubresource = detour_resolve;
+        v0.ResourceBarrier = detour_res_barrier;
+        v0.OMSetRenderTargets = detour_set_rtv;
+        v0.ClearDepthStencilView = detour_clear_dsv;
+        v0.ClearRenderTargetView = detour_clear_rtv;
+        v0.ClearUnorderedAccessViewUint = detour_clear_uav_u;
+        v0.ClearUnorderedAccessViewFloat = detour_clear_uav_f;
+        v0.BeginQuery = detour_begin_query;
+        v0.EndQuery = detour_end_query;
+        v0.ResolveQueryData = detour_resolve_query;
+        v0.ExecuteIndirect = detour_exec_indirect;
+
+        VirtualProtect(ptr, table_bytes, old_prot, &mut old_prot);
     }
-    PATCHED.store(methods_at, Relaxed);
+
+    HOOKED_VTBL.store(vtbl_addr, Ordering::Relaxed);
     tracing::debug!(
-        "render passes: counting what ends them on every host sample (method table {methods_at:#x})"
+        "render passes: counting what ends them on every host sample (method table {vtbl_addr:#x})"
     );
 }
 
-/// The render-pass lines of the diagnostics report, per frame.
+/// Logs per-frame render-pass breakdown lines for diagnostics builds.
 pub(crate) fn report(frame_count: f64) {
-    let per_frame = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frame_count;
-    let draws = per_frame(&DRAWS_SEEN);
-    let opened = per_frame(&PASSES_BEGUN);
-    let resumed = per_frame(&PASSES_REOPENED);
-    let sizes: [f64; 5] = std::array::from_fn(|k| per_frame(&PASS_SIZES[k]));
-    let same = per_frame(&REPEATED_TARGETS);
-    let noop = per_frame(&SKIPPED_BARRIERS);
-    let foreign = per_frame(&FOREIGN_SIGNATURES);
+    let rate = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frame_count;
+    let draws = rate(&DRAWS_SEEN);
+    let begun = rate(&PASSES_BEGUN);
+    let reopened = rate(&PASSES_REOPENED);
+    let hist: [f64; 5] = std::array::from_fn(|i| rate(&PASS_SIZES[i]));
+    let repeated = rate(&REPEATED_TARGETS);
+    let skipped = rate(&SKIPPED_BARRIERS);
+    let foreign = rate(&FOREIGN_SIGNATURES);
+
     tracing::debug!(
-        "  host render passes/frame (vkd3d-proton's rules, every host list call): {draws:.0} draws in {opened:.0} \
+        "  host render passes/frame (vkd3d-proton's rules, every host list call): {draws:.0} draws in {begun:.0} \
          passes, {:.1} per pass; passes with 1 draw {:.0}, 2-3 {:.0}, 4-15 {:.0}, 16-63 {:.0}, 64+ {:.0}; reopened \
-         after a suspension {resumed:.0}; target sets repeating the bound targets {same:.0}; skipped Barrier calls \
-         {noop:.0}; indirect executions through signatures not ours {foreign:.0}",
-        draws / f64::max(opened, 1e-9),
-        sizes[0],
-        sizes[1],
-        sizes[2],
-        sizes[3],
-        sizes[4],
+         after a suspension {reopened:.0}; target sets repeating the bound targets {repeated:.0}; skipped Barrier calls \
+         {skipped:.0}; indirect executions through signatures not ours {foreign:.0}",
+        draws / begun.max(1e-9),
+        hist[0],
+        hist[1],
+        hist[2],
+        hist[3],
+        hist[4],
     );
 
-    let mut ends = String::new();
-    for (k, name) in ENDING_NAMES.iter().enumerate() {
-        let ended = per_frame(&ENDED_BY[k]);
-        let calls = ended + per_frame(&IDLE_BY[k]);
-        if calls > 0.0 {
-            ends.push_str(&format!("; {name} {ended:.0} of {calls:.0}"));
+    let mut ends_buf = String::new();
+    for cause in Ending::ALL {
+        let idx = cause as usize;
+        let ended = rate(&ENDED_BY[idx]);
+        let total = ended + rate(&IDLE_BY[idx]);
+        if total > 0.0 {
+            let _ = write!(
+                &mut ends_buf,
+                "; {} {ended:.0} of {total:.0}",
+                cause.label()
+            );
         }
     }
-    tracing::debug!("  passes ended/frame by the ending call (ended of all such calls){ends}");
+    tracing::debug!("  passes ended/frame by the ending call (ended of all such calls){ends_buf}");
 
-    let mut suspensions = String::new();
-    for (k, name) in SUSPENSION_NAMES.iter().enumerate() {
-        let paused = per_frame(&SUSPENDED_BY[k]);
+    let mut susp_buf = String::new();
+    for kind in Suspension::ALL {
+        let paused = rate(&SUSPENDED_BY[kind as usize]);
         if paused > 0.0 {
-            suspensions.push_str(&format!("; {name} {paused:.0}"));
+            let _ = write!(&mut susp_buf, "; {} {paused:.0}", kind.label());
         }
     }
-    tracing::debug!("  passes suspended/frame by the call{suspensions}");
+    tracing::debug!("  passes suspended/frame by the call{susp_buf}");
 
-    let taken = lock(&BARRIER_ENTRIES).take();
-    let mut by_entry: Vec<_> = taken.unwrap_or_default().into_iter().collect();
-    by_entry.sort_by_key(|&(_, counts)| std::cmp::Reverse(counts));
-    let mut entry_text = String::new();
-    for ((kind, before, after, on_buffer), (calls, ended)) in by_entry.into_iter().take(16) {
-        let entry = match kind {
-            0 if on_buffer => format!("buffer {before:#x}->{after:#x}"),
+    let mut barrier_rows: Vec<_> = lock_mutex(&BARRIER_ENTRIES)
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    barrier_rows.sort_by_key(|&(_, counts)| std::cmp::Reverse(counts));
+    let mut barrier_buf = String::new();
+    for ((kind, before, after, is_buf), (calls, ended)) in barrier_rows.into_iter().take(16) {
+        let desc = match kind {
+            0 if is_buf => format!("buffer {before:#x}->{after:#x}"),
             0 => format!("texture {before:#x}->{after:#x}"),
             1 => String::from("aliasing"),
             2 => String::from("UAV"),
-            unknown => format!("type {unknown}"),
+            other => format!("type {other}"),
         };
-        let (calls, ended) = (calls as f64 / frame_count, ended as f64 / frame_count);
-        entry_text.push_str(&format!("; {entry} {calls:.1} ({ended:.1})"));
+        let _ = write!(
+            &mut barrier_buf,
+            "; {desc} {:.1} ({:.1})",
+            calls as f64 / frame_count,
+            ended as f64 / frame_count,
+        );
     }
-    if !entry_text.is_empty() {
+    if !barrier_buf.is_empty() {
         tracing::debug!(
-            "  our ResourceBarrier calls/frame by first entry (those ending a pass), most first{entry_text}"
+            "  our ResourceBarrier calls/frame by first entry (those ending a pass), most first{barrier_buf}"
         );
     }
 
-    let taken = lock(&DISPATCH_SIZES).take();
-    let mut by_size: Vec<_> = taken.unwrap_or_default().into_iter().collect();
-    by_size.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    let sizes_seen = by_size.len();
-    let mut size_text = String::new();
-    for ((x, y, z), n) in by_size.into_iter().take(16) {
-        size_text.push_str(&format!("; {x}x{y}x{z} {:.1}", n as f64 / frame_count));
+    let mut dispatch_rows: Vec<_> = lock_mutex(&DISPATCH_SIZES)
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    dispatch_rows.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let distinct = dispatch_rows.len();
+    let mut dispatch_buf = String::new();
+    for ((x, y, z), n) in dispatch_rows.into_iter().take(16) {
+        let _ = write!(
+            &mut dispatch_buf,
+            "; {x}x{y}x{z} {:.1}",
+            n as f64 / frame_count
+        );
     }
-    if !size_text.is_empty() {
+    if !dispatch_buf.is_empty() {
         tracing::debug!(
-            "  direct compute dispatches/frame by group counts ({sizes_seen} distinct), most first{size_text}"
+            "  direct compute dispatches/frame by group counts ({distinct} distinct), most first{dispatch_buf}"
         );
     }
 
-    let mut per_queue = std::mem::take(&mut *lock(&PER_QUEUE));
-    per_queue.sort_by_key(|&((queue, kind), _)| (kind, queue));
-    let mut queue_text = String::new();
-    for ((queue, kind), sums) in per_queue {
-        let queue_name = match kind {
+    let mut queue_rows = std::mem::take(&mut *lock_mutex(&PER_QUEUE));
+    queue_rows.sort_by_key(|&((addr, kind), _)| (kind, addr));
+    let mut queue_buf = String::new();
+    for ((addr, kind), sums) in queue_rows {
+        let kind_label = match kind {
             0 => String::from("graphics"),
             2 => String::from("compute"),
             3 => String::from("copy"),
             u32::MAX => String::from("no queue"),
-            unknown => format!("type {unknown}"),
+            other => format!("type {other}"),
         };
-        let [submits, lists, empty, no_work, draws, dispatches] =
+        let [submits, lists, empty, no_work, q_draws, q_disp] =
             sums.map(|v| v as f64 / frame_count);
-        queue_text.push_str(&format!(
-            "; {queue_name} {queue:#x}: {submits:.1} submissions, {lists:.1} host lists ({empty:.1} empty, {no_work:.1} \
-             without draws or dispatches), {draws:.1} draws, {dispatches:.1} dispatches"
-        ));
+        let _ = write!(
+            &mut queue_buf,
+            "; {kind_label} {addr:#x}: {submits:.1} submissions, {lists:.1} host lists ({empty:.1} empty, {no_work:.1} \
+             without draws or dispatches), {q_draws:.1} draws, {q_disp:.1} dispatches"
+        );
     }
-    if !queue_text.is_empty() {
+    if !queue_buf.is_empty() {
         tracing::debug!(
             "  title submissions/frame by queue (graphics queues run on the host's graphics queue, compute queues on \
              its compute queue, except in a timing run where all go to the graphics queue and are waited for; a host \
              list is a title list or its part between waits; dispatches count compute and rays, direct and \
-             indirect){queue_text}"
+             indirect){queue_buf}"
         );
     }
 }
 
+// Render-pass state-machine pin tests.
 #[cfg(test)]
 mod pins;

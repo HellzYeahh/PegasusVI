@@ -54,6 +54,8 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// Active inline ray-query substitution descriptors attached by `emit::sites`.
+    pub(crate) ray_sites: Option<std::sync::Arc<crate::emit::sites::ActiveSites>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,12 +194,16 @@ impl Inst {
 
     /// The value `reg` holds when this instruction reads it.
     pub fn read(&self, reg: Reg) -> Option<Value> {
-        self.reads.iter().find(|r| r.0 == reg).map(|r| r.1)
+        self.reads
+            .iter()
+            .find_map(|&(r, v)| (r == reg).then_some(v))
     }
 
     /// The value this instruction writes to `reg`.
     pub fn write(&self, reg: Reg) -> Option<Value> {
-        self.writes.iter().find(|w| w.0 == reg).map(|w| w.1)
+        self.writes
+            .iter()
+            .find_map(|&(r, v)| (r == reg).then_some(v))
     }
 }
 
@@ -205,36 +211,42 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    let mut list = gfx10::decode(code)?;
-    let lanes = 1 + u8::from(wave64);
-    let isa = |offset, reason| ShaderError::Isa { offset, reason };
-
-    let mut flows = Vec::with_capacity(list.len());
+    let mut decoded = gfx10::decode(code)?;
+    // Resolve far transfers against the original words. Only transfers need a
+    // record, and their indices survive the lane-to-scalar substitutions.
     let mut leaders = vec![0];
-    for (i, inst) in list.iter().enumerate() {
-        let flow = gfx10::control(inst, code.len(), |at| {
-            list[..list.partition_point(|i| i.offset < at)].last()
-        })?;
-        if let Flow::Jump(t) | Flow::Branch(t) = flow {
-            leaders.push(t);
+    let mut transfers = Vec::new();
+    let before = |pc| {
+        let end = decoded.partition_point(|op| op.offset < pc);
+        decoded[..end].last()
+    };
+    for (i, op) in decoded.iter().enumerate() {
+        let flow = gfx10::control(op, code.len(), before)?;
+        match flow {
+            Flow::Next => continue,
+            Flow::Jump(pc) | Flow::Branch(pc) => leaders.push(pc),
+            Flow::Stop => {}
         }
-        if flow != Flow::Next
-            && let Some(next) = list.get(i + 1)
-        {
-            leaders.push(next.offset);
+        transfers.push((i, flow));
+        if let Some(after) = decoded.get(i + 1) {
+            leaders.push(after.offset);
         }
-        flows.push(flow);
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
-    let block_at = |offset: usize| {
+    let lanes = 1 + u8::from(wave64);
+    let mut parked = unspill(&mut decoded, &leaders, wave64, lanes, vgprs)
+        .into_iter()
+        .peekable();
+    let target = |offset| {
         leaders
             .binary_search(&offset)
-            .map_err(|_| isa(offset, "jump into a block"))
+            .map_err(|_| ShaderError::Isa {
+                offset,
+                reason: "jump into a block",
+            })
     };
-
-    let mut blocks: Vec<Block> = leaders
+    let mut blocks: Vec<_> = leaders
         .iter()
         .map(|&offset| Block {
             offset,
@@ -244,19 +256,25 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
-        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
+
+    // Leaders, edits and transfers are all in code order. Advance each cursor
+    // once, even over dropped instructions and gaps between reachable ranges.
+    let mut transfers = transfers.into_iter().peekable();
+    let mut ops = decoded.into_iter().enumerate().peekable();
+    let mut b = 0;
+    while let Some((i, machine)) = ops.next() {
+        let offset = machine.offset;
+        // Closing blocks in code order preserves the order of phi arguments.
+        while leaders.get(b + 1).is_some_and(|&pc| pc <= offset) {
+            link_exit(&mut blocks, b);
+            b += 1;
+        }
         let name = machine.name().ok_or(ShaderError::Unsupported {
-            offset: machine.offset,
+            offset,
             what: "unknown opcode",
         })?;
         let mut fields = machine.fields(wave64);
-        // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
-        // codes may be ones the machine word cannot hold.
-        if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
+        if let Some((_, dst, source)) = parked.next_if(|m| m.0 == i)
             && let Fields::Sop {
                 dst: Some(Operand::Scalar { code: to, .. }),
                 src,
@@ -264,39 +282,49 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             } = &mut fields
             && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
         {
-            (*to, *from) = (parked[k].1, parked[k].2);
+            *to = dst;
+            *from = source;
         }
-        let fallthrough = || block_at(next.ok_or(isa(machine.offset, "falls off the code"))?);
-        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
-        if ends {
-            blocks[b].exit = match flow {
-                Flow::Next => Exit::Jump(fallthrough()?),
-                Flow::Jump(t) => Exit::Jump(block_at(t)?),
-                Flow::Branch(t) => Exit::Branch {
-                    taken: block_at(t)?,
+
+        let next = ops.peek().map(|(_, op)| op.offset);
+        let fallthrough = || match next {
+            Some(pc) if leaders.get(b + 1) == Some(&pc) => Ok(b + 1),
+            Some(pc) => target(pc),
+            None => Err(ShaderError::Isa {
+                offset,
+                reason: "falls off the code",
+            }),
+        };
+        let block = &mut blocks[b];
+        match transfers.next_if(|t| t.0 == i).map(|t| t.1) {
+            Some(Flow::Branch(pc)) => {
+                block.exit = Exit::Branch {
+                    taken: target(pc)?,
                     not_taken: fallthrough()?,
-                },
-                Flow::Stop if name == "s_setpc_b64" => Exit::Indirect,
-                Flow::Stop => Exit::End,
-            };
-        }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
-            // Lanes disabled in EXEC keep the old value.
-            for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-                if !reads.contains(w) {
-                    reads.push(*w);
                 }
             }
-            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
-            blocks[b].insts.push(Inst {
-                machine,
-                fields,
-                reads: unset(reads),
-                writes: unset(writes),
-            });
+            Some(Flow::Jump(pc)) => block.exit = Exit::Jump(target(pc)?),
+            Some(Flow::Stop) if name == "s_setpc_b64" => block.exit = Exit::Indirect,
+            Some(Flow::Stop) => {}
+            _ if next.is_none() || next == leaders.get(b + 1).copied() => {
+                block.exit = Exit::Jump(fallthrough()?);
+            }
+            _ => {}
         }
+        let Some((reads, writes)) = register_effects(&machine, &fields, name, lanes, vgprs, true)?
+        else {
+            continue;
+        };
+        let pending = |r| (r, NONE);
+        block.insts.push(Inst {
+            machine,
+            fields,
+            reads: reads.into_iter().map(pending).collect(),
+            writes: writes.into_iter().map(pending).collect(),
+        });
     }
-    link(&mut blocks);
+    link_exit(&mut blocks, b);
+    // Diagnose entry edges only after validating every instruction.
     if !blocks[0].preds.is_empty() {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -308,24 +336,12 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     Ok(rename(blocks, wave64, vgprs))
 }
 
-/// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
-///
-/// When it runs out of SGPRs the console compiler saves one in a lane of a
-/// spare VGPR (`v_writelane_b32 vN, sX, K`) and takes it back later
-/// (`v_readlane_b32 sX, vN, K`). A VGPR whose every use in the program is one
-/// of those two forms with a constant lane is such a store: lane K of it is a
-/// scalar register by another name. Each (VGPR, lane) gets a register code
-/// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
-/// the save and the restore become `s_mov_b32` to and from it. Returns those
-/// moves (index in `list`, destination code, source code) in order, for
-/// `build` to put the codes into the decoded fields. They are then copies for
-/// every later stage: a parked descriptor is traced to its load, and nothing
-/// is left of a cross-lane operation, which a console wave run as two host
-/// waves could not do where not every lane runs (the lane may be in the other
-/// wave, or not running).
-/// A register pair parked in two neighbouring lanes (a lane mask, a 64-bit
-/// address) moves as a pair (`s_mov_b64`) when every save and every restore
+/// Treat lanes used exclusively for compiler spills as temporary scalars.
+/// Saves and restores become ordinary moves so later passes can follow the
+/// original scalar even when a host wave cannot access the parked lane.
+/// Return (instruction index, destination, source) in instruction order.
+/// Codes outside the hardware range travel here rather than in the word.
+/// Use a 64-bit move only when the corresponding saves and restores
 /// of the two lanes come together so lane-mask semantics stay intact;
 /// otherwise each half is restored as an independent 32-bit scalar.
 fn unspill(
@@ -348,20 +364,22 @@ fn unspill(
         {
             return None;
         }
-        let lane = |op: &Operand| match *op {
-            Operand::Const(c @ 128..=191) => Some(u32::from(c) - 128),
-            _ => None,
+        let slot = |k: &Operand| {
+            let Operand::Const(c @ 128..=191) = *k else {
+                return None;
+            };
+            Some(u32::from(c - 128))
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
             ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k])
                 if *code < 105 =>
             {
-                Some((true, reg, *code, lane(k)?))
+                Some((true, reg, *code, slot(k)?))
             }
             ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k])
                 if code < 105 =>
             {
-                Some((false, *reg, code, lane(k)?))
+                Some((false, *reg, code, slot(k)?))
             }
             _ => None,
         }
@@ -374,121 +392,82 @@ fn unspill(
     if !has_lane_ops {
         return Vec::new();
     }
-    // VGPRs used by parking alone, the scalar codes the program uses, and
-    // per instruction the scalar codes it writes.
-    let mut stores = [false; 256];
-    let mut other = [false; 256];
-    let mut used = [false; 128];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
-    let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
-    let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    // Before substitution all scalar codes fit in a single 128-bit mask.
+    let mut used = 0u128;
+    let mut ordinary = [false; 256];
+    let mut accesses = Vec::with_capacity(list.len());
+    let mut parks = Vec::with_capacity(list.len());
     for inst in list.iter() {
         let Some(name) = inst.name() else {
             return Vec::new();
         };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(io) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };
-        let mut codes = Vec::new();
-        let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
-            for &reg in &writes {
-                if let Reg::S(c) = reg {
-                    codes.push(c);
+        let mut scan = |regs: &[Reg], relative_read: bool| {
+            let mut mask = 0u128;
+            for &r in regs {
+                match r {
+                    Reg::S(c) => mask |= 1u128 << c,
+                    Reg::V(v) if !relative_read && park.is_none_or(|p| p.1 != v) => {
+                        ordinary[usize::from(v)] = true;
+                    }
+                    _ => {}
                 }
             }
-            for &reg in &reads {
-                if let Reg::S(c) = reg {
-                    from.push(c);
-                }
-            }
-            // An M0-relative read (`v_movrels_b32`) names every VGPR from its
-            // base up; the compiler indexes a small array with it, never the
-            // lanes it parks scalars in, so it does not make those VGPRs
-            // ordinary ones. (Relative writes still do.)
-            let relative = name == "v_movrels_b32";
-            let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
-                if relative && k < n_reads && matches!(reg, Reg::V(_)) {
-                    continue;
-                }
-                match reg {
-                    Reg::S(c) => used[usize::from(c)] = true,
-                    Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
-                    Reg::V(r) => other[usize::from(r)] = true,
-                    Reg::Scc => {}
-                }
-            }
-        }
+            used |= mask;
+            mask
+        };
+        // The conservative M0 source range can overlap a spill store.
+        // Relative writes count as ordinary uses.
+        accesses.push(io.map_or((0, 0), |(r, w)| {
+            (scan(&r, name == "v_movrels_b32"), scan(&w, false))
+        }));
         parks.push(park);
-        written.push(codes);
-        read.push(from);
     }
-    for (i, park) in parks.iter_mut().enumerate() {
-        if park.is_some_and(|p| other[usize::from(p.1)]) {
-            *park = None;
+    let mut slots = Vec::new();
+    for park in &mut parks {
+        if let Some((_, v, _, k)) = *park {
+            if ordinary[usize::from(v)] {
+                *park = None;
+            } else {
+                slots.push((v, k));
+            }
         }
-        let _ = i;
     }
-    if parks.iter().all(Option::is_none) {
+    if slots.is_empty() {
         return Vec::new();
     }
-    let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
-    // Lane pairs (register, lower lane) that always move together: each
-    // save of the lower lane is followed, in the same block and before its
-    // register changes, by the save of the next register into the next
-    // lane; each restore of the lower lane is followed at once by the
-    // restore of the next lane into the next register.
-    // The second save may come any number of instructions after the first (the
-    // compiler puts loads and constants between the two: five instructions later
-    // in the ped mesh programs). Only wave64 programs have pairs: a wave32 mask
-    // is one dword, and a pair move of it with its neighbour would hide it.
-    let mut slots: Vec<(u8, u32)> = parks.iter().flatten().map(|p| (p.1, p.3)).collect();
     slots.sort_unstable();
     slots.dedup();
-    // instruction -> the instruction that completes its pair
-    let partner = |i: usize| -> Option<usize> {
-        let (save, reg, code, lane) = parks[i]?;
-        if save {
-            let mut j = i + 1;
-            while j < list.len() && !leader(j) {
-                if parks[j] == Some((true, reg, code + 1, lane + 1)) {
-                    return Some(j);
-                }
-                if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
-                {
-                    return None;
-                }
-                j += 1;
+
+    // Saving late or restoring early cannot cross a block boundary or
+    // invalidate a use of either half. A restore can pass another restore
+    // from the same slots, provided it targets unrelated registers.
+    let partner = |i: usize| {
+        let (save, v, low, k) = parks[i]?;
+        let high = low + 1;
+        let expected = (save, v, high, k + 1);
+        for j in i + 1..parks.len() {
+            if leaders.binary_search(&list[j].offset).is_ok() {
+                break;
             }
-            None
-        } else {
-            // The second restore may come a few instructions later (the
-            // compiler schedules other work between the two): the pair is
-            // restored at the first, so nothing between may read or write
-            // the second register, write the first, or save into the lanes.
-            let mut j = i + 1;
-            while j < list.len() && !leader(j) {
-                if parks[j] == Some((false, reg, code + 1, lane + 1)) {
-                    return Some(j);
-                }
-                if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
-                    || read[j].contains(&(code + 1))
-                {
-                    return None;
-                }
-                j += 1;
+            if parks[j] == Some(expected) {
+                return Some(j);
             }
-            None
+            let (reads, writes) = accesses[j];
+            let conflicts = parks[j].is_some_and(|(store, r, _, lane)| {
+                (save || store) && r == v && (k..=k + 1).contains(&lane)
+            });
+            if conflicts || writes & (3 << low) != 0 || (!save && reads & (1 << high) != 0) {
+                break;
+            }
         }
+        None
     };
-    let mut pairs: Vec<(u8, u32)> = Vec::new();
+    let mut pairs = Vec::new();
     for &(reg, lane) in &slots {
         if !wave64
             || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane)
@@ -512,33 +491,29 @@ fn unspill(
             pairs.push((reg, lane));
         }
     }
-    // Codes for the parked scalars: the trap temporaries (108..=123), then
-    // user SGPRs the program never names, from the top, then the codes past
-    // the machine's (`PARKED`..=254; 255 stays unused so that the code after a
-    // parked one always exists). A material resolve program parks up to 63
-    // scalars and leaves about 20 machine codes unused.
+    // Reserve adjacent codes before placing individual dwords. Slot order
+    // fixes the allocation order independently of instruction scheduling.
     let past = usize::from(PARKED);
     let mut free = [false; 256];
-    for c in (0..105).chain(108..=123) {
-        free[c] = !used[c];
+    for c in (0..105).chain(108..124) {
+        free[c] = used & (1 << c) == 0;
     }
     free[past..255].fill(true);
-    let mut codes: Vec<((u8, u32), u8)> = Vec::new();
+    let mut codes = vec![None; slots.len()];
     for &(reg, lane) in &pairs {
         let at = (108..123)
             .chain((0..104).rev())
             .chain(past..254)
             .find(|&c| free[c] && free[c + 1]);
-        // Not enough spare codes: leave the program as it is.
         let Some(c) = at else { return Vec::new() };
-        (free[c], free[c + 1]) = (false, false);
-        codes.push(((reg, lane), c as u8));
-        codes.push(((reg, lane + 1), c as u8 + 1));
+        let Ok(pos) = slots.binary_search(&(reg, lane)) else {
+            return Vec::new();
+        };
+        free[c..=c + 1].fill(false);
+        codes[pos] = Some(c as u8);
+        codes[pos + 1] = Some((c + 1) as u8);
     }
-    for &slot in &slots {
-        if codes.iter().any(|c| c.0 == slot) {
-            continue;
-        }
+    for code in codes.iter_mut().filter(|c| c.is_none()) {
         let Some(c) = (108..=123)
             .chain((0..105).rev())
             .chain(past..255)
@@ -546,28 +521,31 @@ fn unspill(
         else {
             return Vec::new();
         };
+        *code = Some(c as u8);
         free[c] = false;
-        codes.push((slot, c as u8));
     }
-    let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
-    let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
-        list[i] = gfx10::Instruction {
-            offset: list[i].offset,
-            encoding,
-            opcode,
-            words: vec![word],
-        };
+    let code_of = |reg, lane| {
+        slots
+            .binary_search(&(reg, lane))
+            .ok()
+            .and_then(|i| codes[i])
     };
-    // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
-    // from `PARKED` up does not fit the word: s0 stands in for it there.
-    let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
+    let put = |ops: &mut [Instruction], i: usize, encoding, opcode, word| {
+        let op = &mut ops[i];
+        op.encoding = encoding;
+        op.opcode = opcode;
+        op.words.clear();
+        op.words.push(word);
+    };
+    // Codes beyond the ISA's range are patched back into the decoded fields.
+    let field = |code: u8| u32::from(if code >= PARKED { 0 } else { code });
     let mov = |wide: bool, dst: u8, src: u8| {
         0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src)
     };
     const NOP: u32 = 0xBF80_0000;
-    let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> = Vec::new();
-    for i in 0..list.len() {
-        let Some((save, reg, code, lane)) = parks[i] else {
+    let mut edits = Vec::new();
+    for (i, &park) in parks.iter().enumerate() {
+        let Some((save, reg, code, lane)) = park else {
             continue;
         };
         let Some(slot) = code_of(reg, lane) else {
@@ -578,20 +556,20 @@ fn unspill(
             let Some(j) = partner(i) else {
                 return Vec::new();
             };
-            // A save moves the pair where its second half is saved; a
-            // restore where its first half is restored.
-            let (at, gone) = if save { (j, i) } else { (i, j) };
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
-            edits.push((at, Some((true, dst, src))));
-            edits.push((gone, None));
+            let pair = Some((true, dst, src));
+            edits.push((i, if save { None } else { pair }));
+            edits.push((j, if save { pair } else { None }));
         } else if lane != 0 && is_pair_start(reg, lane - 1) {
-            // the upper half of a pair: moved with the lower
+            continue;
         } else {
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
             edits.push((i, Some((false, dst, src))));
         }
     }
-    let mut moves = Vec::new();
+    // No instruction changes until every slot and pairing has been validated.
+    edits.sort_unstable_by_key(|e| e.0);
+    let mut moves = Vec::with_capacity(edits.len());
     for (i, edit) in edits {
         match edit {
             Some((wide, dst, src)) => {
@@ -607,75 +585,87 @@ fn unspill(
             None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
         }
     }
-    moves.sort_unstable();
     moves
 }
 
-/// Rename register reads and writes after changing edges in a reducible graph.
+/// Number definitions in traversal order, reserving a value even for joins
+/// that will later collapse. Resolve incoming edges after all backedges exist.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     let order = reverse_postorder(&blocks);
-    let (live_in, live_out) = liveness(&blocks, &order);
-    let mut values = 0u32;
-    let mut new_value = || {
-        values += 1;
-        Value(values - 1)
-    };
+    let live = liveness(&blocks, &order);
     let mut inputs = Vec::new();
-    let mut outs: Vec<Vec<(Reg, Value)>> = vec![Vec::new(); blocks.len()];
-    let mut current = [NONE; REGS];
-    for &b in &order {
-        current.fill(NONE);
+    let mut exits: Vec<Vec<(Reg, Value)>> = vec![Vec::new(); blocks.len()];
+    let mut names = [NONE; REGS];
+    let mut count = 0;
+    let mut define = || {
+        let id = Value(count);
+        count += 1;
+        id
+    };
+    for b in order {
         let block = &mut blocks[b];
-        for reg in members(&live_in[b]) {
-            current[index(reg)] = match block.preds[..] {
-                [] => {
-                    let v = new_value();
-                    inputs.push((reg, v));
-                    v
+        match block.preds.as_slice() {
+            [parent] => {
+                // Live-in is a subset of the parent's live-out. Copy the
+                // sparse snapshot directly, including any sibling's inputs.
+                for &(reg, value) in &exits[*parent] {
+                    names[index(reg)] = value;
                 }
-                // A single predecessor comes earlier in reverse postorder.
-                [p] => lookup(&outs[p], reg),
-                _ => {
-                    let value = new_value();
-                    block.phis.push(Phi {
-                        reg,
-                        value,
-                        args: Vec::new(),
-                    });
-                    value
+            }
+            preds => {
+                for reg in live[b].incoming.members() {
+                    let value = define();
+                    names[index(reg)] = value;
+                    if preds.is_empty() {
+                        inputs.push((reg, value));
+                    } else {
+                        block.phis.push(Phi {
+                            reg,
+                            value,
+                            args: Vec::with_capacity(preds.len()),
+                        });
+                    }
                 }
-            };
+            }
         }
         for inst in &mut block.insts {
-            for (reg, v) in &mut inst.reads {
-                *v = current[index(*reg)];
-                debug_assert_ne!(*v, NONE, "{reg:?} read at {:#x}", inst.machine.offset);
+            for (reg, use_id) in &mut inst.reads {
+                *use_id = names[index(*reg)];
+                debug_assert_ne!(*use_id, NONE, "{reg:?} read at {:#x}", inst.machine.offset);
             }
-            for (reg, v) in &mut inst.writes {
-                *v = new_value();
-                current[index(*reg)] = *v;
+            for (reg, def_id) in &mut inst.writes {
+                *def_id = define();
+                names[index(*reg)] = *def_id;
             }
         }
-        outs[b] = members(&live_out[b])
-            .map(|reg| (reg, current[index(reg)]))
+        exits[b] = live[b]
+            .outgoing
+            .members()
+            .map(|r| (r, names[index(r)]))
             .collect();
     }
     for block in &mut blocks {
-        for phi in &mut block.phis {
-            phi.args = block
-                .preds
-                .iter()
-                .map(|&p| lookup(&outs[p], phi.reg))
-                .collect();
-            debug_assert!(!phi.args.contains(&NONE), "{phi:?}");
+        if block.phis.is_empty() {
+            continue;
+        }
+        // Both lists are in register order. Walk each predecessor once,
+        // retaining duplicate edges in their original order.
+        for &pred in &block.preds {
+            let mut values = exits[pred].iter();
+            for phi in &mut block.phis {
+                let arg = values.find(|v| v.0 == phi.reg).map_or(NONE, |v| v.1);
+                debug_assert_ne!(arg, NONE, "{phi:?}");
+                phi.args.push(arg);
+            }
         }
     }
-    remove_trivial_phis(&mut blocks, values);
+    remove_trivial_phis(&mut blocks, count);
     Program {
-        wave64,
-        vgprs,
         blocks,
         inputs,
+        wave64,
+        vgprs,
+        ray_sites: None,
     }
 }
 
@@ -697,7 +687,9 @@ pub(crate) fn rebuilt<F: FnOnce(&mut Vec<Block>) -> Result<(), &'static str>>(
     }
     link(&mut cfg);
     split_irreducible(&mut cfg)?;
-    Ok(rename(cfg, program.wave64, program.vgprs))
+    let mut out = rename(cfg, program.wave64, program.vgprs);
+    out.ray_sites = program.ray_sites.clone();
+    Ok(out)
 }
 
 /// Lowers a single decoded GFX10 instruction into an un-renamed IR [`Inst`], returning
@@ -739,31 +731,35 @@ pub(crate) fn thread_edges(
     p: &Program,
     edges: &[(usize, usize, usize)],
 ) -> Result<Program, ShaderError> {
-    let mut blocks = p.blocks.clone();
-    for block in &mut blocks {
-        block.phis.clear();
-    }
+    // Edges and SSA are rebuilt below. Copy just the instructions and exits,
+    // leaving room for one additional block per threaded edge.
+    let mut blocks = Vec::with_capacity(p.blocks.len() + edges.len());
+    blocks.extend(p.blocks.iter().map(|block| Block {
+        offset: block.offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: block.insts.clone(),
+        exit: block.exit,
+    }));
     for &(pred, join, dest) in edges {
-        let mut copy = blocks[join].clone();
-        copy.exit = Exit::Jump(dest);
         let target = blocks.len();
-        match &mut blocks[pred].exit {
-            Exit::Jump(t) => *t = target,
-            Exit::Branch { taken, not_taken } => {
-                if *taken == join {
-                    *taken = target;
-                }
-                if *not_taken == join {
-                    *not_taken = target;
-                }
-            }
+        let mut duplicate = blocks[join].clone();
+        duplicate.exit = Exit::Jump(dest);
+        let exit = &mut blocks[pred].exit;
+        match exit {
+            Exit::Jump(_) => *exit = Exit::Jump(target),
+            Exit::Branch { .. } => redirect(exit, |s| if s == join { target } else { s }),
             _ => unreachable!("threading an incoming edge"),
         }
-        blocks.push(copy);
+        blocks.push(duplicate);
     }
-    link(&mut blocks);
+    for from in 0..blocks.len() {
+        link_exit(&mut blocks, from);
+    }
     split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    let mut out = rename(blocks, p.wave64, p.vgprs);
+    out.ray_sites = p.ray_sites.clone();
+    Ok(out)
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
@@ -822,7 +818,8 @@ fn strip_execz_branches(p: &Program, mut candidates: Vec<usize>) -> Option<Progr
         }
         link(&mut cfg);
         split_irreducible(&mut cfg).ok()?;
-        let candidate_ir = rename(cfg, p.wave64, p.vgprs);
+        let mut candidate_ir = rename(cfg, p.wave64, p.vgprs);
+        candidate_ir.ray_sites = p.ray_sites.clone();
         if !keep_sentinels {
             return Some(candidate_ir);
         }
@@ -1092,27 +1089,16 @@ fn reject_unsafe_stripped(program: &Program) -> Vec<usize> {
     rejected
 }
 
-/// As [`without_early_outs`], and also without the branches that only skip a
-/// region when no lane is left for it: an `s_cbranch_execz` whose target is
-/// where the skipped code ends up anyway (`if (c) { ... }` with nothing
-/// else leaving the region). Every lane then walks the region with EXEC
-/// clear for those that would have skipped it, and LDS accesses and
-/// exchanges inside it are in code every lane runs.
-/// The console takes such a branch only when no lane of the wave is left,
-/// and then its scalar code does not run: a branch is kept if the code
-/// after it could see that (a scalar register or SCC that the region
+/// Let every lane execute a region skipped only by an empty EXEC. A
+/// fallthrough path must rejoin the taken arm without exposing different
+/// scalar state. Keep a skip if later code observes a scalar or SCC that the body
 /// changes and the join merges with the value from before; EXEC aside
 /// (empty on both paths). Preserved sentinel instructions ([`left`]) allow
 /// lowering to guard empty waves through the skipped body. Returns `None` if
 /// no branch is stripped.
 ///
-/// `deep` looks closer at what the code after the branch can see. A scalar the region moves
-/// away and back (the compiler parks scalars in VGPR lanes around a branch and takes them
-/// back before the join, `unspill`) is the value it copies; a join nothing reads shows no
-/// one the difference (a restore of EXEC that the next one overwrites reads nothing); and
-/// the join may have other ways in (an inner branch that ends together with an outer one).
-/// That leaves out most of the skips of the title's large lighting programs, whose bodies
-/// are then code every lane runs.
+/// In deep mode, trace parked scalars through moves and ignore dead
+/// scalar results when comparing the values at a join.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
@@ -1122,26 +1108,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .iter()
                 .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
-    // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
-    // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
-    // Values something reads, directly or through joins. A scalar operation none of whose
-    // results is read reads nothing either (the compiler restores EXEC from a saved mask
-    // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
-        let name = inst.name();
-        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
-            && !(name.starts_with("s_setpc")
-                || name.starts_with("s_swappc")
-                || name.starts_with("s_call")
-                || name.starts_with("s_rfe")
-                || name.starts_with("s_movrel")
-                || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
-    };
-    for block in &p.blocks {
-        for inst in &block.insts {
+    let mut copy = std::collections::HashMap::new();
+    let mut live = std::collections::HashSet::new();
+    if deep {
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
             if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
                 && inst.reads.len() == inst.writes.len()
                 && inst
@@ -1150,73 +1120,81 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     .chain(&inst.writes)
                     .all(|r| matches!(r.0, Reg::S(_)))
             {
-                copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &p.blocks {
-            for inst in &block.insts {
-                if !idle(inst, &live) {
-                    for r in &inst.reads {
-                        changed |= live.insert(r.1);
-                    }
-                }
-            }
-            for phi in &block.phis {
-                if live.contains(&phi.value) {
-                    for &a in &phi.args {
-                        changed |= live.insert(a);
-                    }
+                for (dst, src) in inst.writes.iter().zip(&inst.reads) {
+                    copy.insert(dst.1, src.1);
                 }
             }
         }
-    }
-    let root = |mut v: Value| {
-        while deep && let Some(&c) = copy.get(&v) {
-            v = c;
+        // Pure scalar instructions only demand their inputs when at least
+        // one result is observed. Walk backwards to settle chains in one pass.
+        let pure = |i: &Inst| {
+            matches!(i.fields, Fields::Sop { .. })
+                && ![
+                    "s_setpc",
+                    "s_swappc",
+                    "s_call",
+                    "s_rfe",
+                    "s_movrel",
+                    "s_subvector",
+                ]
+                .iter()
+                .any(|prefix| i.name().starts_with(prefix))
+        };
+        loop {
+            let initial = live.len();
+            for block in p.blocks.iter().rev() {
+                for inst in block.insts.iter().rev() {
+                    if !pure(inst) || inst.writes.iter().any(|w| live.contains(&w.1)) {
+                        live.extend(inst.reads.iter().map(|r| r.1));
+                    }
+                }
+                for phi in &block.phis {
+                    if live.contains(&phi.value) {
+                        live.extend(phi.args.iter().copied());
+                    }
+                }
+            }
+            if live.len() == initial {
+                break;
+            }
         }
-        v
+    }
+    let root = |mut value| {
+        while deep && let Some(&src) = copy.get(&value) {
+            value = src;
+        }
+        value
     };
     // Preserve `s_cbranch_execz` skips whose skipped region can hang under an empty EXEC
     // mask (either via a deterministic empty-wave cycle or a loop reading per-lane values
     // via `v_readfirstlane`/`v_readlane`), avoiding GPU watchdog aborts on tiled water
     // volumetric shaders.
-    // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
-        let mut stack = vec![first];
-        while let Some(x) = stack.pop() {
-            if x == target || inside[x] {
+        let mut pending = vec![first];
+        while let Some(node) = pending.pop() {
+            if node == target || inside[node] {
                 continue;
             }
-            if x == b {
-                return None; // a loop back to the branch
-            }
-            inside[x] = true;
-            match p.blocks[x].exit {
-                Exit::End | Exit::Indirect => return None,
-                exit => stack.extend(exit.successors()),
-            }
-        }
-        // entered only through the branch
-        for x in (0..n).filter(|&x| inside[x]) {
-            if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
+            let edges = p.blocks[node].exit.successors();
+            if node == b || edges.is_empty() {
                 return None;
             }
+            inside[node] = true;
+            pending.extend(edges);
         }
-        // the join sees no scalar the region changed
+        if p.blocks
+            .iter()
+            .enumerate()
+            .any(|(x, block)| inside[x] && block.preds.iter().any(|&q| q != b && !inside[q]))
+        {
+            return None;
+        }
         let join = &p.blocks[target];
         for phi in &join.phis {
-            let scalar = match phi.reg {
-                Reg::S(c) => c != 126 && c != 127,
-                Reg::Scc => true,
-                Reg::V(_) => false,
-            };
-            // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if matches!(phi.reg, Reg::V(_) | Reg::S(EXEC | 127))
+                || (deep && !live.contains(&phi.value))
+            {
                 continue;
             }
             let before: Vec<Value> = join
@@ -1232,14 +1210,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .zip(&phi.args)
                 .filter(|(q, _)| inside[**q])
                 .map(|(_, a)| root(*a));
-            if within.into_iter().any(|a| !before.contains(&a)) {
+            if within.into_iter().any(|arg| !before.contains(&arg)) {
                 return None;
             }
         }
-        // Other ways into the join than the branch and the region (an inner branch that ends
-        // together with an outer one) change nothing in that: the lanes that would have
-        // skipped arrive from the region instead, with the same scalars.
-        if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
+        if !deep && !join.preds.iter().all(|&pred| pred == b || inside[pred]) {
             return None;
         }
         let analyzer = EmptyWaveLoopAnalyzer {
@@ -1249,10 +1224,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             fallthrough_blk: first,
             region_mask: &inside,
         };
-        if analyzer.can_hang_empty_wave() {
-            return None;
-        }
-        Some(inside)
+        (!analyzer.can_hang_empty_wave()).then_some(inside)
     };
     let candidates: Vec<usize> = (0..n)
         .filter(|&blk_idx| {
@@ -1330,7 +1302,8 @@ pub(crate) fn left(program: &Program) -> Vec<Left> {
 pub(crate) const NONE: Value = Value(!0u32);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
 const REGS: usize = 256 + 1 + 256;
-type RegSet = [u64; REGS.div_ceil(64)];
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RegSet([u64; REGS.div_ceil(64)]);
 
 fn index(reg: Reg) -> usize {
     match reg {
@@ -1348,209 +1321,208 @@ fn reg_at(i: usize) -> Reg {
     }
 }
 
-fn insert(set: &mut RegSet, reg: Reg) {
-    let i = index(reg);
-    set[i / 64] |= 1 << (i % 64);
-}
+impl RegSet {
+    fn insert(&mut self, reg: Reg) -> bool {
+        let i = index(reg);
+        let word = &mut self.0[i / 64];
+        let bit = 1 << (i % 64);
+        let fresh = *word & bit == 0;
+        *word |= bit;
+        fresh
+    }
 
-fn contains(set: &RegSet, reg: Reg) -> bool {
-    let i = index(reg);
-    set[i / 64] >> (i % 64) & 1 != 0
-}
+    fn remove(&mut self, reg: Reg) {
+        let i = index(reg);
+        self.0[i / 64] &= !(1 << (i % 64));
+    }
 
-/// In [`Reg`] order, which is also index order.
-fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
-}
-
-/// `outs` is sorted by register, and holds every register live out.
-fn lookup(outs: &[(Reg, Value)], reg: Reg) -> Value {
-    outs.binary_search_by_key(&reg, |&(r, _)| r)
-        .map_or(NONE, |i| outs[i].1)
+    /// Iterate only populated bits, in scalar, SCC, vector order.
+    fn members(&self) -> impl Iterator<Item = Reg> + '_ {
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut rest = bits;
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                Some(reg_at(64 * word + bit))
+            })
+        })
+    }
 }
 
 pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
+    // Suspend each successor iterator while visiting its child. Marking both
+    // arms up front would change the order when one arm reaches the other.
     let mut seen = vec![false; blocks.len()];
-    let mut post = Vec::with_capacity(blocks.len());
-    let mut stack = vec![(0, 0)];
+    let mut result = Vec::with_capacity(blocks.len());
+    let mut stack = vec![(0, blocks[0].exit.successors())];
     seen[0] = true;
-    while let Some(top) = stack.last_mut() {
-        let (b, i) = *top;
-        top.1 += 1;
-        match blocks[b].exit.successors().get(i) {
-            Some(&s) if !seen[s] => {
-                seen[s] = true;
-                stack.push((s, 0));
-            }
-            Some(_) => {}
-            None => {
-                post.push(b);
-                stack.pop();
-            }
+    while let Some((b, edges)) = stack.last_mut() {
+        if let Some(child) = edges.find(|&s| !seen[s]) {
+            seen[child] = true;
+            stack.push((child, blocks[child].exit.successors()));
+        } else {
+            result.push(*b);
+            stack.pop();
         }
     }
-    post.reverse();
-    post
+    result.reverse();
+    result
 }
 
-/// Recomputes every block's predecessors from the exits.
+fn link_exit(blocks: &mut [Block], from: usize) {
+    // A taken edge and fallthrough can contribute two arguments to one phi.
+    for to in blocks[from].exit.successors() {
+        blocks[to].preds.push(from);
+    }
+}
+
 fn link(blocks: &mut [Block]) {
-    for block in blocks.iter_mut() {
+    for block in &mut *blocks {
         block.preds.clear();
     }
-    for b in 0..blocks.len() {
-        for s in blocks[b].exit.successors() {
-            blocks[s].preds.push(b);
-        }
+    for from in 0..blocks.len() {
+        link_exit(blocks, from);
     }
 }
 
-/// An edge to an earlier block in reverse postorder whose target does not
-/// dominate its source, if any: there the control flow is irreducible.
-/// `index` is each block's position in `order`.
+/// The first backward edge in traversal order that bypasses a loop header.
 pub(crate) fn irreducible_edge(
     blocks: &[Block],
     order: &[usize],
     index: &[usize],
 ) -> Option<(usize, usize)> {
-    let &entry = order.first()?;
-    let idom = idoms(blocks, order, index);
-    for &b in order {
-        for s in blocks[b].exit.successors() {
-            if index[s] > index[b] {
-                continue;
+    let mut tree = None;
+    order.iter().find_map(|&from| {
+        let to = blocks[from].exit.successors().find(|&to| {
+            if index[from] <= index[to] {
+                return false;
             }
-            let mut d = b;
-            while d != s && d != entry {
-                d = idom[d];
+            let parents = tree.get_or_insert_with(|| idoms(blocks, order, index));
+            let mut ancestor = parents[from];
+            while index[ancestor] > index[to] {
+                ancestor = parents[ancestor];
             }
-            if d != s {
-                return Some((b, s));
-            }
-        }
-    }
-    None
+            ancestor != to
+        })?;
+        Some((from, to))
+    })
 }
 
-/// Each block's immediate dominator (the entry's is itself, unreachable
-/// blocks' `usize::MAX`); `order` is reverse postorder, `index` each
-/// block's position in it.
+/// Immediate dominators in the reachable subgraph. The root points to
+/// itself, and blocks outside the traversal keep the sentinel.
 pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<usize> {
-    let mut idom = vec![usize::MAX; blocks.len()];
-    let Some(&entry) = order.first() else {
-        return idom;
+    let mut parent = vec![usize::MAX; blocks.len()];
+    let Some((&root, rest)) = order.split_first() else {
+        return parent;
     };
-    idom[entry] = entry;
-    let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
-        while a != b {
-            while index[a] > index[b] {
-                a = idom[a];
-            }
-            while index[b] > index[a] {
-                b = idom[b];
-            }
+    parent[root] = root;
+    loop {
+        let mut stable = true;
+        for &node in rest {
+            // Intersect the known paths to the root, always moving the
+            // later endpoint upwards. Backedges participate on later passes.
+            let common = blocks[node]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&p| parent[p] != usize::MAX)
+                .reduce(|mut left, mut right| {
+                    while left != right {
+                        if index[left] < index[right] {
+                            right = parent[right];
+                        } else {
+                            left = parent[left];
+                        }
+                    }
+                    left
+                })
+                .unwrap_or(usize::MAX);
+            stable &= parent[node] == common;
+            parent[node] = common;
         }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &order[1..] {
-            let mut new = usize::MAX;
-            for &q in blocks[b].preds.iter().filter(|&&q| idom[q] != usize::MAX) {
-                new = if new == usize::MAX {
-                    q
-                } else {
-                    intersect(&idom, q, new)
-                };
-            }
-            if idom[b] != new {
-                idom[b] = new;
-                changed = true;
-            }
+        if stable {
+            return parent;
         }
     }
-    idom
 }
 
-/// Node splitting, before SSA. While a loop is entered at several blocks
-/// (a compiler-rotated loop whose peeled first test jumps into its body),
-/// the entry first in reverse postorder stays the header, and another
-/// entry's outside predecessors move to a copy of everything that entry
-/// reaches in the loop before the header. The copies run the same
-/// instructions, so behaviour is unchanged.
+fn redirect(exit: &mut Exit, map: impl Fn(usize) -> usize) {
+    match exit {
+        Exit::Jump(to) => *to = map(*to),
+        Exit::Branch { taken, not_taken } => {
+            *taken = map(*taken);
+            *not_taken = map(*not_taken);
+        }
+        Exit::End | Exit::Indirect => {}
+    }
+}
+
+/// Keep the earliest loop entry. Peel the paths from the second entry
+/// up to the header, then recompute dominance on the enlarged graph.
 fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
-    let limit = 4 * blocks.len() + 64;
+    let limit = blocks.len() * 4 + 64;
     loop {
         let order = reverse_postorder(blocks);
-        let mut index = vec![usize::MAX; blocks.len()];
-        for (i, &b) in order.iter().enumerate() {
-            index[b] = i;
+        let mut rank = vec![usize::MAX; blocks.len()];
+        for (position, &node) in order.iter().enumerate() {
+            rank[node] = position;
         }
-        let Some((from, _)) = irreducible_edge(blocks, &order, &index) else {
+        let Some((from, _)) = irreducible_edge(blocks, &order, &rank) else {
             return Ok(());
         };
-        let found = multi_entry_loop(blocks, &vec![true; blocks.len()]);
-        let Some((region, mut entries)) = found.filter(|_| blocks.len() < limit) else {
-            return Err(ShaderError::Unsupported {
-                offset: blocks[from].offset,
-                what: "irreducible control flow",
-            });
+        let failure = ShaderError::Unsupported {
+            offset: blocks[from].offset,
+            what: "irreducible control flow",
         };
-        entries.sort_by_key(|&e| index[e]);
-        let (header, entry) = (entries[0], entries[1]);
+        if blocks.len() >= limit {
+            return Err(failure);
+        }
+        let (region, mut entries) =
+            multi_entry_loop(blocks, &vec![true; blocks.len()]).ok_or(failure)?;
+        entries.select_nth_unstable_by_key(1, |&b| (rank[b], b));
+        let header = entries[0];
+        let entry = entries[1];
 
-        // What `entry` reaches in the loop before the header, and its copies.
-        let mut copy = vec![usize::MAX; blocks.len()];
-        let mut copied = Vec::new();
-        let mut stack = vec![entry];
-        while let Some(b) = stack.pop() {
-            if copy[b] != usize::MAX {
+        // Append on first visit in LIFO order. Resolve edges in a second
+        // pass so cycles and shared tails point to the same new blocks.
+        let start = blocks.len();
+        let mut copies = vec![None; start];
+        let mut pending = vec![entry];
+        while let Some(b) = pending.pop() {
+            if copies[b].is_some() {
                 continue;
             }
-            copy[b] = blocks.len() + copied.len();
-            copied.push(b);
-            for s in blocks[b].exit.successors() {
-                if region[s] && s != header {
-                    stack.push(s);
-                }
-            }
-        }
-        let retarget = |exit: &mut Exit, to: &dyn Fn(usize) -> usize| match exit {
-            Exit::Jump(s) => *s = to(*s),
-            Exit::Branch { taken, not_taken } => {
-                *taken = to(*taken);
-                *not_taken = to(*not_taken);
-            }
-            Exit::End | Exit::Indirect => {}
-        };
-        for &b in &copied {
-            let mut block = blocks[b].clone();
-            retarget(&mut block.exit, &|s| {
-                if copy[s] == usize::MAX { s } else { copy[s] }
+            let src = &blocks[b];
+            pending.extend(src.exit.successors().filter(|&s| s != header && region[s]));
+            copies[b] = Some(blocks.len());
+            blocks.push(Block {
+                offset: src.offset,
+                insts: src.insts.clone(),
+                phis: src.phis.clone(),
+                preds: Vec::new(),
+                exit: src.exit,
             });
-            blocks.push(block);
         }
-        let outside: Vec<usize> = blocks[entry]
-            .preds
-            .iter()
-            .copied()
-            .filter(|&p| !region[p])
-            .collect();
-        for p in outside {
-            retarget(&mut blocks[p].exit, &|s| {
-                if s == entry { copy[entry] } else { s }
-            });
+        for block in &mut blocks[start..] {
+            redirect(&mut block.exit, |s| copies[s].unwrap_or(s));
+        }
+        for pred in std::mem::take(&mut blocks[entry].preds) {
+            if !region[pred] {
+                redirect(
+                    &mut blocks[pred].exit,
+                    |s| if s == entry { start } else { s },
+                );
+            }
         }
         link(blocks);
     }
 }
 
-/// A loop among the `inside` blocks entered at more than one block, with
-/// its entries. Loops nested in a single-entry loop are searched with its
-/// header removed, so one is found whenever the control flow is irreducible.
+/// Choose the first cyclic component in block order. Descend through a
+/// single entry by excluding its header from the next search.
 fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec<usize>)> {
     let reach = |from: usize, forward: bool| {
         let mut seen = vec![false; blocks.len()];
@@ -1571,123 +1543,139 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         }
         seen
     };
-    let mut done = vec![false; blocks.len()];
-    for v in (0..blocks.len()).filter(|&v| inside[v]) {
-        if done[v] {
+
+    let mut remaining = inside.to_vec();
+    for seed in 0..blocks.len() {
+        if !remaining[seed] {
             continue;
         }
-        // Blocks on a cycle through `v`; `v` itself only if there is one.
-        let (ahead, behind) = (reach(v, true), reach(v, false));
-        let region: Vec<bool> = ahead.iter().zip(&behind).map(|(a, b)| a & b).collect();
-        if !region[v] {
+        let mut region = reach(seed, true);
+        if !region[seed] {
             continue;
         }
-        let members = (0..blocks.len()).filter(|&b| region[b]);
-        for b in members.clone() {
-            done[b] = true;
+        let reverse = reach(seed, false);
+        for (b, member) in region.iter_mut().enumerate() {
+            *member &= reverse[b];
+            remaining[b] &= !*member;
         }
-        let entries: Vec<usize> = members
-            .filter(|&b| blocks[b].preds.iter().any(|&p| !region[p]))
-            .collect();
-        match entries[..] {
-            [] => {}
-            [header] => {
-                let mut nested = region;
-                nested[header] = false;
-                if let Some(found) = multi_entry_loop(blocks, &nested) {
-                    return Some(found);
-                }
+        let mut entries = Vec::new();
+        for (b, block) in blocks.iter().enumerate() {
+            if region[b] && block.preds.iter().any(|&p| !region[p]) {
+                entries.push(b);
             }
-            _ => return Some((region, entries)),
+        }
+        if entries.len() > 1 {
+            return Some((region, entries));
+        }
+        if let Some(&header) = entries.first() {
+            region[header] = false;
+            if let Some(nested) = multi_entry_loop(blocks, &region) {
+                return Some(nested);
+            }
         }
     }
     None
 }
 
-/// Registers live into and out of each block.
-fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
-    let empty = [0; REGS.div_ceil(64)];
-    let mut uses = vec![empty; blocks.len()];
-    let mut defs = vec![empty; blocks.len()];
-    for (b, block) in blocks.iter().enumerate() {
-        for inst in &block.insts {
-            for &(reg, _) in &inst.reads {
-                if !contains(&defs[b], reg) {
-                    insert(&mut uses[b], reg);
-                }
-            }
-            for &(reg, _) in &inst.writes {
-                insert(&mut defs[b], reg);
-            }
-        }
-    }
-    let mut live_in = vec![empty; blocks.len()];
-    let mut live_out = vec![empty; blocks.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in order.iter().rev() {
-            let mut out = empty;
-            for s in blocks[b].exit.successors() {
-                for (o, i) in out.iter_mut().zip(&live_in[s]) {
-                    *o |= i;
-                }
-            }
-            let mut inn = empty;
-            for w in 0..inn.len() {
-                inn[w] = uses[b][w] | out[w] & !defs[b][w];
-            }
-            if inn != live_in[b] || out != live_out[b] {
-                (live_in[b], live_out[b]) = (inn, out);
-                changed = true;
-            }
-        }
-    }
-    (live_in, live_out)
+#[derive(Clone, Default)]
+struct Live {
+    incoming: RegSet,
+    outgoing: RegSet,
 }
 
-/// Phis are placed for every live register at every join; those whose
-/// arguments are all one value (or the phi itself) are replaced by it.
-fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
-    let mut replaced: Vec<Value> = (0..values).map(Value).collect();
-    let find = |replaced: &[Value], mut v: Value| {
-        while replaced[v.0 as usize] != v {
-            v = replaced[v.0 as usize];
+fn liveness(blocks: &[Block], order: &[usize]) -> Vec<Live> {
+    let mut live = vec![Live::default(); blocks.len()];
+    let mut killed = vec![RegSet::default(); blocks.len()];
+    // Seed live-in with uses that precede a local definition. Each step
+    // backwards kills writes before generating the same instruction's reads.
+    for &b in order {
+        for inst in blocks[b].insts.iter().rev() {
+            for &(reg, _) in &inst.writes {
+                killed[b].insert(reg);
+                live[b].incoming.remove(reg);
+            }
+            for &(reg, _) in &inst.reads {
+                live[b].incoming.insert(reg);
+            }
         }
-        v
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in blocks.iter_mut() {
+    }
+
+    // Propagate new bits only. Blocks outside the traversal stay excluded.
+    let mut pending = order.to_vec();
+    // Unreachable predecessors never leave the queued state.
+    let mut queued = vec![true; blocks.len()];
+    while let Some(b) = pending.pop() {
+        queued[b] = false;
+        let needed = live[b].incoming;
+        for &pred in &blocks[b].preds {
+            let state = &mut live[pred];
+            let mut changed = false;
+            for (w, bits) in needed.0.iter().enumerate() {
+                let new = bits & !state.outgoing.0[w];
+                state.outgoing.0[w] |= new;
+                let through = new & !killed[pred].0[w] & !state.incoming.0[w];
+                state.incoming.0[w] |= through;
+                changed |= through != 0;
+            }
+            if changed && !queued[pred] {
+                queued[pred] = true;
+                pending.push(pred);
+            }
+        }
+    }
+    live
+}
+
+/// Follow eliminated definitions and shorten their chains in place.
+fn canonical(aliases: &mut [Value], mut v: Value) -> Value {
+    while aliases[v.0 as usize] != v {
+        let parent = aliases[v.0 as usize];
+        aliases[v.0 as usize] = aliases[parent.0 as usize];
+        v = aliases[v.0 as usize];
+    }
+    v
+}
+
+fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
+    if blocks.iter().all(|b| b.phis.is_empty()) {
+        return;
+    }
+    let mut aliases: Vec<_> = (0..values).map(Value).collect();
+    let mut eliminated = false;
+    loop {
+        let mut changed = false;
+        for block in &mut *blocks {
             block.phis.retain(|phi| {
-                let mut only = None;
-                for &a in &phi.args {
-                    let a = find(&replaced, a);
-                    if a == phi.value || Some(a) == only {
-                        continue;
-                    }
-                    if only.is_some() {
-                        return true;
-                    }
-                    only = Some(a);
+                let mut sources = phi
+                    .args
+                    .iter()
+                    .map(|&a| canonical(&mut aliases, a))
+                    .filter(|&a| a != phi.value);
+                let Some(first) = sources.next() else {
+                    return true;
+                };
+                if sources.any(|a| a != first) {
+                    return true;
                 }
-                let Some(v) = only else { return true };
-                replaced[phi.value.0 as usize] = v;
+                aliases[phi.value.0 as usize] = first;
                 changed = true;
                 false
             });
         }
-    }
-    for block in blocks {
-        for phi in &mut block.phis {
-            for a in &mut phi.args {
-                *a = find(&replaced, *a);
-            }
+        if !changed {
+            break;
         }
-        for inst in &mut block.insts {
-            for (_, v) in &mut inst.reads {
-                *v = find(&replaced, *v);
+        eliminated = true;
+    }
+    if eliminated {
+        for block in blocks {
+            let args = block.phis.iter_mut().flat_map(|phi| &mut phi.args);
+            let reads = block
+                .insts
+                .iter_mut()
+                .flat_map(|i| i.reads.iter_mut().map(|r| &mut r.1));
+            for usage in args.chain(reads) {
+                *usage = canonical(&mut aliases, *usage);
             }
         }
     }
@@ -1724,7 +1712,7 @@ type Effects = (Vec<Reg>, Vec<Reg>);
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     let lane_words = 1 + u8::from(p.wave64);
     if let Some(synth) = crate::emit::sites::Synthetic::of(&inst.machine) {
-        return synth.operand_reads(lane_words);
+        return synth.operand_reads_in(p.ray_sites.as_deref(), lane_words);
     }
     effects(
         &inst.machine,
@@ -1738,14 +1726,121 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     .map_or_else(Vec::new, |e| e.0)
 }
 
-/// Registers an instruction reads and writes, one per dword, or `None` if
-/// the IR drops it.
+/// Collect register dwords in operand order. All ranges are checked before
+/// expansion, including explicit destinations that alias implicit operands.
+struct RegisterList {
+    regs: Vec<Reg>,
+    offset: usize,
+    lanes: u8,
+    vgprs: u16,
+}
+
+impl RegisterList {
+    fn mask(&mut self, base: u8) {
+        self.regs.extend((base..base + self.lanes).map(Reg::S));
+    }
+
+    fn add(&mut self, op: &Operand) -> Result<(), ShaderError> {
+        let (base, width, limit, vector) = match *op {
+            Operand::Vector { reg, dwords } => (reg, dwords, 256, true),
+            Operand::Scalar { code, dwords } if code != gfx10::NULL => {
+                let end = if code < PARKED {
+                    u16::from(PARKED)
+                } else {
+                    256
+                };
+                (code, dwords, end, false)
+            }
+            _ => {
+                match op {
+                    Operand::Const(251) => self.mask(VCC),
+                    Operand::Const(252) => self.mask(EXEC),
+                    Operand::Const(253) => self.regs.push(Reg::Scc),
+                    Operand::Const(254) => self.regs.push(Reg::S(M0)),
+                    _ => {}
+                }
+                return Ok(());
+            }
+        };
+        if u16::from(base) + u16::from(width) > limit {
+            return Err(ShaderError::Isa {
+                offset: self.offset,
+                reason: "register range out of bounds",
+            });
+        }
+        let range = (0..width).map(|i| base + i);
+        if vector {
+            self.regs.extend(range.map(Reg::V));
+        } else {
+            self.regs.extend(range.map(Reg::S));
+        }
+        Ok(())
+    }
+
+    fn append<'a>(
+        &mut self,
+        ops: impl IntoIterator<Item = &'a Operand>,
+    ) -> Result<(), ShaderError> {
+        ops.into_iter().try_for_each(|op| self.add(op))
+    }
+
+    fn valu(&mut self, op: &Operand, relative: bool) -> Result<(), ShaderError> {
+        if !relative {
+            return self.add(op);
+        }
+        if let Operand::Vector { reg, .. } = *op
+            && u16::from(reg) < self.vgprs
+        {
+            self.regs
+                .extend((u16::from(reg)..self.vgprs).map(|i| Reg::V(i as u8)));
+            return Ok(());
+        }
+        Err(ShaderError::Isa {
+            offset: self.offset,
+            reason: "relative VGPR base outside the program's VGPRs",
+        })
+    }
+}
+
+/// Buffers and images use the same data operand for the argument and
+/// (with GLC) the old value. Compare-and-swap takes two values and returns one.
+fn atomic(
+    data: &Operand,
+    name: &str,
+    glc: bool,
+    reads: &mut RegisterList,
+    writes: &mut RegisterList,
+) -> Result<(), ShaderError> {
+    reads.add(data)?;
+    if glc {
+        let mut result = *data;
+        if name.contains("cmpswap")
+            && let Operand::Vector { dwords, .. } = &mut result
+        {
+            *dwords /= 2;
+        }
+        writes.add(&result)?;
+    }
+    Ok(())
+}
+
 fn effects(
     inst: &Instruction,
     fields: &Fields,
     name: &'static str,
     lanes: u8,
     vgprs: u16,
+) -> Result<Option<Effects>, ShaderError> {
+    register_effects(inst, fields, name, lanes, vgprs, false)
+}
+
+fn register_effects(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    keep_inactive: bool,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -1754,58 +1849,68 @@ fn effects(
         offset: inst.offset,
         what: name,
     };
-    let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
-    let (mut r, mut w) = (Vec::new(), Vec::new());
-    let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
-            offset: inst.offset,
-            reason: "register range out of bounds",
-        })
+    let list = || RegisterList {
+        regs: Vec::new(),
+        offset: inst.offset,
+        lanes,
+        vgprs,
     };
-    let vector = !matches!(
-        fields,
-        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
-    );
+    let mut read = list();
+    let mut write = list();
+    let mut uses_m0 = false;
     match fields {
         Fields::Sop { dst, src, .. } => {
-            if name.starts_with("s_movrel")
+            if matches!(name, "s_call_b64" | "s_rfe_b64")
+                || name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
-                || matches!(name, "s_call_b64" | "s_rfe_b64")
             {
                 return Err(unsupported());
             }
-            for s in src {
-                regs(s, &mut r)?;
-            }
-            if let Some(d) = dst {
-                regs(d, &mut w)?;
-                // These change (or may keep) the destination's old value.
-                if name.starts_with("s_bitset")
-                    || name.starts_with("s_cmov")
-                    || matches!(name, "s_addk_i32" | "s_mulk_i32")
-                {
-                    regs(d, &mut r)?;
+            read.append(src)?;
+            write.append(dst)?;
+            // Decode the implicit operands together. The operation follows
+            // the scalar prefix, and an EXEC modifier overrides the ordinary
+            // logical operation even for the andn1 and orn1 variants.
+            let mut parts = name.split('_');
+            let op = parts.nth(1).unwrap_or_default();
+            use gfx10::Encoding::{Sop1, Sop2, Sopc, Sopk};
+            match (inst.encoding, op) {
+                (Sop1, _) if matches!(parts.next(), Some("saveexec" | "wrexec")) => {
+                    read.mask(EXEC);
+                    write.mask(EXEC);
+                    write.regs.push(Reg::Scc);
                 }
-            }
-            if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
-                || name.starts_with("s_cselect_")
-                || name.starts_with("s_cmov_")
-            {
-                r.push(Reg::Scc);
-            }
-            if name.contains("saveexec") || name.contains("wrexec") {
-                r.extend(mask(EXEC));
-                w.extend(mask(EXEC));
-            }
-            if writes_scc(inst.encoding, name) {
-                w.push(Reg::Scc);
+                (Sop1, "cmov") | (Sopk, "cmovk") => {
+                    read.append(dst)?;
+                    read.regs.push(Reg::Scc);
+                }
+                (Sop1, "bitset0" | "bitset1") | (Sopk, "mulk") => read.append(dst)?,
+                (Sopk, "addk") => {
+                    read.append(dst)?;
+                    write.regs.push(Reg::Scc);
+                }
+                (Sop2, "cselect") => read.regs.push(Reg::Scc),
+                (Sop2, "addc" | "subb") => {
+                    read.regs.push(Reg::Scc);
+                    write.regs.push(Reg::Scc);
+                }
+                (Sopc, _)
+                | (Sopk, "cmpk")
+                | (Sop1, "not" | "wqm" | "bcnt0" | "bcnt1" | "quadmask" | "abs")
+                | (
+                    Sop2,
+                    "add" | "sub" | "min" | "max" | "absdiff" | "and" | "or" | "xor" | "andn2"
+                    | "orn2" | "nand" | "nor" | "xnor" | "lshl" | "lshr" | "ashr" | "bfe" | "lshl1"
+                    | "lshl2" | "lshl3" | "lshl4",
+                ) => write.regs.push(Reg::Scc),
+                _ => {}
             }
         }
         Fields::Sopp { .. } => match name {
-            "s_cbranch_scc0" | "s_cbranch_scc1" => r.push(Reg::Scc),
-            "s_cbranch_vccz" | "s_cbranch_vccnz" => r.extend(mask(VCC)),
-            "s_cbranch_execz" | "s_cbranch_execnz" => r.extend(mask(EXEC)),
-            "s_sendmsg" | "s_sendmsghalt" => r.push(Reg::S(M0)),
+            "s_sendmsg" | "s_sendmsghalt" => uses_m0 = true,
+            "s_cbranch_execz" | "s_cbranch_execnz" => read.mask(EXEC),
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => read.mask(VCC),
+            "s_cbranch_scc0" | "s_cbranch_scc1" => read.regs.push(Reg::Scc),
             "s_endpgm"
             | "s_endpgm_saved"
             | "s_endpgm_ordered_ps_done"
@@ -1819,113 +1924,74 @@ fn effects(
             _ => return Err(unsupported()),
         },
         Fields::Smem {
-            data,
             base,
+            data,
             soffset,
             ..
-        } => match name {
-            "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
-                regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
-            }
-            "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
-            _ if name.contains("_load_") || name.contains("_store_") => {
-                regs(base, &mut r)?;
-                regs(soffset, &mut r)?;
-                let data = data.as_ref().ok_or_else(unsupported)?;
-                regs(
-                    data,
-                    if name.contains("_load_") {
-                        &mut w
-                    } else {
-                        &mut r
-                    },
-                )?;
-            }
-            _ => return Err(unsupported()),
-        },
-        Fields::Valu(v) => {
-            let (src_indexed, dst_indexed) = match name {
-                "v_movrels_b32" => (true, false),
-                "v_movreld_b32" => (false, true),
-                "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => (true, true),
-                _ => (false, false),
-            };
-            // v[reg + M0] for any M0 that stays inside the program's VGPRs.
-            let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
-                Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
-                    Ok(())
-                }
-                _ => Err(ShaderError::Isa {
-                    offset: inst.offset,
-                    reason: "relative VGPR base outside the program's VGPRs",
-                }),
-            };
-            for (i, s) in v.src.iter().enumerate() {
-                if i == 0 && src_indexed {
-                    indexed(s, &mut r)?;
-                } else {
-                    regs(s, &mut r)?;
-                }
-            }
-            // GFX10 compares into EXEC write nothing else.
-            if name.starts_with("v_cmpx") {
-                w.extend(mask(EXEC));
-            } else if let Some(d) = &v.dst {
-                if dst_indexed {
-                    indexed(d, &mut w)?;
-                } else {
-                    regs(d, &mut w)?;
-                }
-            }
-            if let Some(c) = &v.carry {
-                regs(c, &mut w)?;
-            }
+        } => {
+            let data = || data.as_ref().ok_or_else(unsupported);
             match name {
-                "v_swap_b32" => {
-                    regs(&v.src[0], &mut w)?;
-                    if let Some(d) = &v.dst {
-                        regs(d, &mut r)?;
+                "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
+                "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => write.add(data()?)?,
+                _ if name.contains("_load_") || name.contains("_store_") => {
+                    read.append([base, soffset])?;
+                    if name.contains("_load_") {
+                        write.add(data()?)?;
+                    } else {
+                        read.add(data()?)?;
                     }
                 }
-                "v_swaprel_b32" => {
-                    indexed(&v.src[0], &mut w)?;
-                    if let Some(d) = &v.dst {
-                        indexed(d, &mut r)?;
-                    }
-                }
-                "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
-                _ => {}
+                _ => return Err(unsupported()),
             }
-            if name.starts_with("v_interp_") || src_indexed || dst_indexed {
-                r.push(Reg::S(M0));
+        }
+        Fields::Valu(v) => {
+            let both = matches!(
+                name,
+                "v_swaprel_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32"
+            );
+            let src_rel = both || name == "v_movrels_b32";
+            let dst_rel = both || name == "v_movreld_b32";
+            uses_m0 = src_rel || dst_rel || name.starts_with("v_interp_");
+
+            if let Some((first, rest)) = v.src.split_first() {
+                read.valu(first, src_rel)?;
+                read.append(rest)?;
+            }
+            if name.starts_with("v_cmpx") {
+                write.mask(EXEC);
+            } else if let Some(dst) = &v.dst {
+                write.valu(dst, dst_rel)?;
+            }
+            write.append(&v.carry)?;
+            match name {
+                "v_swap_b32" | "v_swaprel_b32" => {
+                    write.valu(&v.src[0], src_rel)?;
+                    if let Some(dst) = &v.dst {
+                        read.valu(dst, dst_rel)?;
+                    }
+                }
+                "v_div_fmas_f32" | "v_div_fmas_f64" => read.mask(VCC),
+                _ => {}
             }
         }
         Fields::Vintrp { dst, src, .. } => {
-            regs(src, &mut r)?;
-            r.push(Reg::S(M0));
-            regs(dst, &mut w)?;
+            read.add(src)?;
+            write.add(dst)?;
+            uses_m0 = true;
         }
         Fields::Ds {
-            dst,
             addr,
             data,
+            dst,
             gds,
             ..
         } => {
-            for o in addr.iter().chain(data) {
-                regs(o, &mut r)?;
-            }
-            if let Some(d) = dst {
-                regs(d, &mut w)?;
-            }
-            if *gds
-                || name.starts_with("ds_gws")
-                || name.contains("addtid")
+            read.append(addr.iter().chain(data))?;
+            write.append(dst)?;
+            uses_m0 = *gds
                 || matches!(name, "ds_ordered_count" | "ds_append" | "ds_consume")
-            {
-                r.push(Reg::S(M0));
-            }
+                || name.contains("addtid")
+                || name.starts_with("ds_gws");
         }
         Fields::Buffer {
             data,
@@ -1938,28 +2004,26 @@ fn effects(
             cache,
             ..
         } => {
-            if *offen || *idxen {
-                regs(addr, &mut r)?;
+            if *idxen || *offen {
+                read.add(addr)?;
             }
-            regs(rsrc, &mut r)?;
-            regs(soffset, &mut r)?;
+            read.append([rsrc, soffset])?;
+            // LDS addressing precedes store data in the operand list.
             if *lds {
-                r.push(Reg::S(M0));
+                read.regs.push(Reg::S(M0));
             }
-            if let Some(d) = data {
-                if name.contains("_load_") {
-                    if !lds {
-                        regs(d, &mut w)?;
+            if let Some(data) = data {
+                match name {
+                    n if n.contains("_load_") => {
+                        if !lds {
+                            write.add(data)?;
+                        }
                     }
-                } else if name.contains("_store_") {
-                    regs(d, &mut r)?;
-                } else if name.contains("_atomic_") {
-                    regs(d, &mut r)?;
-                    if cache.glc {
-                        regs(&atomic_result(d, name), &mut w)?;
+                    n if n.contains("_store_") => read.add(data)?,
+                    n if n.contains("_atomic_") => {
+                        atomic(data, name, cache.glc, &mut read, &mut write)?
                     }
-                } else {
-                    return Err(unsupported());
+                    _ => return Err(unsupported()),
                 }
             }
         }
@@ -1971,139 +2035,52 @@ fn effects(
             cache,
             ..
         } => {
-            for a in addr.iter().chain([rsrc]).chain(sampler) {
-                regs(a, &mut r)?;
-            }
+            read.append(addr)?;
+            read.add(rsrc)?;
+            read.append(sampler)?;
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                read.add(data)?;
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
-                if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
-                }
+                atomic(data, name, cache.glc, &mut read, &mut write)?;
             } else {
-                regs(data, &mut w)?;
+                write.add(data)?;
             }
         }
         Fields::Flat {
-            dst,
             addr,
             data,
             saddr,
+            dst,
             ..
         } => {
-            for o in [addr, data, saddr].into_iter().flatten() {
-                regs(o, &mut r)?;
-            }
-            if let Some(d) = dst {
-                regs(d, &mut w)?;
-            }
+            read.append(addr.iter().chain(data).chain(saddr))?;
+            write.append(dst)?;
         }
-        Fields::Exp { src, .. } => {
-            for s in src.iter().flatten() {
-                regs(s, &mut r)?;
-            }
-        }
+        Fields::Exp { src, .. } => read.append(src.iter().flatten())?,
     }
-    if vector {
-        r.extend(mask(EXEC));
+    if uses_m0 {
+        read.regs.push(Reg::S(M0));
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
-        new
-    });
-    Ok(Some((r, w)))
-}
-
-/// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
-/// is not zero").
-fn writes_scc(encoding: gfx10::Encoding, name: &str) -> bool {
-    use gfx10::Encoding::*;
-    match encoding {
-        Sopc => true,
-        Sopk => name.starts_with("s_cmpk_") || name == "s_addk_i32",
-        _ => {
-            let stem = name.split('_').nth(1).unwrap_or("");
-            name.contains("saveexec")
-                || name.contains("wrexec")
-                || matches!(
-                    stem,
-                    "add"
-                        | "sub"
-                        | "addc"
-                        | "subb"
-                        | "min"
-                        | "max"
-                        | "and"
-                        | "or"
-                        | "xor"
-                        | "andn2"
-                        | "orn2"
-                        | "nand"
-                        | "nor"
-                        | "xnor"
-                        | "lshl"
-                        | "lshr"
-                        | "ashr"
-                        | "bfe"
-                        | "absdiff"
-                        | "lshl1"
-                        | "lshl2"
-                        | "lshl3"
-                        | "lshl4"
-                        | "not"
-                        | "wqm"
-                        | "bcnt0"
-                        | "bcnt1"
-                        | "quadmask"
-                        | "abs"
-                )
-        }
+    if !matches!(
+        fields,
+        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
+    ) {
+        read.mask(EXEC);
     }
-}
-
-/// What an atomic with `glc` returns: the old value (for compare-and-swap,
-/// half the data operand).
-fn atomic_result(data: &Operand, name: &str) -> Operand {
-    match *data {
-        Operand::Vector { reg, dwords } if name.contains("cmpswap") => Operand::Vector {
-            reg,
-            dwords: dwords / 2,
-        },
-        op => op,
+    // Inactive lanes retain the old contents of each vector destination.
+    if keep_inactive {
+        read.regs.extend(
+            write
+                .regs
+                .iter()
+                .copied()
+                .filter(|r| matches!(r, Reg::V(_))),
+        );
     }
-}
-
-/// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
-    match *op {
-        Operand::Scalar { code, .. } if code == gfx10::NULL => {}
-        Operand::Scalar { code, dwords } => {
-            let end = u16::from(code) + u16::from(dwords);
-            // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
-            if end > limit {
-                return Err(());
-            }
-            out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
-        }
-        Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
-                return Err(());
-            }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
-        }
-        Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
-        Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),
-        Operand::Const(253) => out.push(Reg::Scc),
-        Operand::Const(254) => out.push(Reg::S(M0)),
-        Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
-    }
-    Ok(())
+    // Keep first-use order. Repeated destinations still define distinct values.
+    let mut seen = RegSet::default();
+    read.regs.retain(|&reg| seen.insert(reg));
+    Ok(Some((read.regs, write.regs)))
 }
 
 /// Clean-room abstract-interpretation pass verifying whether dropping an `s_cbranch_execz`
@@ -2276,10 +2253,10 @@ impl EmptyWaveLoopAnalyzer<'_> {
                 let narrows_exec =
                     op.starts_with("s_and_saveexec") || op.starts_with("s_andn1_saveexec");
                 for (dst_zero, &(reg, _)) in out_zero.iter_mut().zip(&inst.writes) {
-                    *dst_zero = match reg {
-                        r if EmptyExecFactSet::is_exec_reg(r) => narrows_exec,
-                        Reg::S(_) => true,
-                        _ => false,
+                    *dst_zero = if EmptyExecFactSet::is_exec_reg(reg) {
+                        narrows_exec
+                    } else {
+                        matches!(reg, Reg::S(_))
                     };
                 }
                 out_scc = narrows_exec.then_some(false);
@@ -2406,11 +2383,10 @@ impl EmptyWaveLoopAnalyzer<'_> {
                 StepOutcome::Branching(list) => list,
             };
             stack.push((true, node));
-            for next in nexts {
-                stack.push((false, next));
-            }
+            stack.extend(nexts.into_iter().map(|succ| (false, succ)));
         }
-        false
+        let detected = false;
+        detected
     }
 }
 

@@ -38,7 +38,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
 use pegasus_formats::bcpack::{self, Tables};
 use pegasus_gpu::mips::{self as gpu_mips, ReadTarget};
 
-mod destinations;
+mod destinations; // O(log n) in-flight address interval tree for pager reuse safety
 #[path = "dstorage/store.rs"]
 mod disk_cache;
 #[path = "dstorage/stats.rs"]
@@ -52,20 +52,18 @@ use crate::{HleModule, hle_export};
 
 // === ABI constants & wire structs ===
 
-/// `IDStorageFactoryX` IID requested by the title.
-const FACTORY_IID: Guid = Guid::new(
-    0x6295_9d11,
-    0xd45f,
-    0x4884,
-    [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
-);
+/// `IDStorageFactoryX` interface identifier requested by Xbox Series titles.
+const FACTORY_IID: Guid = {
+    let tail = [0xA0, 0xA3, 0xF7, 0x86, 0x2E, 0xA2, 0x43, 0xAE];
+    Guid::new(0x6295_9D11, 0xD45F, 0x4884, tail)
+};
 
-const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_NOINTERFACE: HRESULT = -0x7FFF_BFFE; // 0x8000_4002
+const E_OUTOFMEMORY: HRESULT = -0x7FF8_FFF2; // 0x8007_000E
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`.
-const HRESULT_HANDLE_EOF: HRESULT = 0x8007_0026_u32 as i32;
+const HRESULT_HANDLE_EOF: HRESULT = -0x7FF8_FFDA; // 0x8007_0026
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`.
-const HRESULT_INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+const HRESULT_INVALID_DATA: HRESULT = -0x7FF8_FFF3; // 0x8007_000D
 
 /// Request option bit 0: inflate an RFC 1950 zlib stream.
 pub(super) const OPT_ZLIB: u64 = 1;
@@ -81,14 +79,14 @@ const OPT_SUPPORTED_MASK: u64 = OPT_ZLIB | OPT_BCPACK_MASK | OPT_SRC_MEMORY;
 
 type ComOut = *mut *mut c_void;
 
-/// `DSTORAGE_QUEUE_DESC` variant passed by the title to factory slot `0x50`.
+/// `DSTORAGE_QUEUE_DESC` C-ABI descriptor passed by title code to factory slot `0x50`.
 #[repr(C)]
 struct QueueDesc {
-    source_type: u64,
-    capacity: u16,
-    priority: i8,
-    name: *const c_char,
-    extra_flags: u64,
+    src_kind: u64,
+    max_entries: u16,
+    prio: i8,
+    label_ptr: *const c_char,
+    flags_extra: u64,
 }
 
 const _: () = assert!(size_of::<QueueDesc>() == 0x20);
@@ -279,10 +277,12 @@ pub(super) fn queue_depth_snapshot() -> (usize, usize) {
 }
 
 pub(crate) fn module() -> HleModule {
+    const XCRD_DLLS: &[&str] = &["xcrdapi.dll"];
+    let exports = vec![hle_export!(DStorageGetFactory)];
     HleModule {
         name: "dstorage",
-        dlls: &["xcrdapi.dll"],
-        exports: vec![hle_export!(DStorageGetFactory)],
+        dlls: XCRD_DLLS,
+        exports,
     }
 }
 
@@ -290,30 +290,36 @@ pub(crate) fn module() -> HleModule {
 
 type FactoryPtr = *const Object;
 
+/// Opens a console path read-only via virtual-drive HLE (`G:\`, `T:\`, plus Pass 14A TTDB shadow).
+#[inline]
+fn open_console_file_ro(wide_path: *const u16) -> (*mut c_void, bool) {
+    const ACCESS_READ: u32 = 0x8000_0000;
+    const SHARE_READ: u32 = 1;
+    const DISPOSITION_OPEN_EXISTING: u32 = 3;
+    let no_sec = std::ptr::null();
+    let no_tpl = std::ptr::null_mut();
+    super::files::open_file_w(
+        wide_path,
+        ACCESS_READ,
+        SHARE_READ,
+        no_sec,
+        DISPOSITION_OPEN_EXISTING,
+        0,
+        no_tpl,
+    )
+}
+
 extern "system" fn factory_open_file(
     _: FactoryPtr,
     path: *const u16,
     iid: *const Guid,
     out: ComOut,
 ) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
-
     if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
 
-    // Route through virtual-drive HLE so console paths (`G:\...`, etc.) resolve.
-    let (raw_handle, overridden) = super::files::open_file_w(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
+    let (raw_handle, overridden) = open_console_file_ro(path);
     let path_str = decode_wide_path(path);
     if raw_handle as isize == -1 {
         let err = IoError::last_os_error();
@@ -358,6 +364,16 @@ extern "system" fn factory_create_status_array(
     put(out, obj)
 }
 
+// Configures the DirectStorage staging buffer budget (overridden by PEGASUS_DSTORAGE_STAGING_MB).
+extern "system" fn factory_set_staging_buffer_size(_: FactoryPtr, requested: u32) -> HRESULT {
+    let effective = staging_env_override().unwrap_or_else(|| u64::from(requested));
+    tracing::debug!(requested, effective, "dstorage: set staging buffer size");
+    if let Some(pool) = worker_pool() {
+        pool.lock_sched().staging_limit = effective;
+    }
+    S_OK
+}
+
 extern "system" fn factory_create_queue(
     _: FactoryPtr,
     desc: *const QueueDesc,
@@ -371,13 +387,13 @@ extern "system" fn factory_create_queue(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let label = decode_cstr(desc.name);
+    let label = decode_cstr(desc.label_ptr);
     tracing::debug!(
-        source_type = desc.source_type,
-        capacity = desc.capacity,
-        priority = desc.priority,
+        source_type = desc.src_kind,
+        capacity = desc.max_entries,
+        priority = desc.prio,
         name = %label,
-        extra_flags = desc.extra_flags,
+        extra_flags = desc.flags_extra,
         iid = %format_guid(iid),
         "dstorage: create queue"
     );
@@ -387,37 +403,33 @@ extern "system" fn factory_create_queue(
     };
     let queue_id = pool
         .lock_sched()
-        .register_queue(desc.priority, desc.capacity);
-    let obj = ComObject::alloc("dstorage queue", &QUEUE_VTABLE, QueueObject { queue_id });
-    put(out, obj)
+        .register_queue(desc.prio, desc.max_entries);
+    let queue_obj = ComObject::alloc("dstorage queue", &QUEUE_VTABLE, QueueObject { queue_id });
+    put(out, queue_obj)
 }
 
-extern "system" fn factory_set_staging_buffer_size(_: FactoryPtr, requested: u32) -> HRESULT {
-    let effective = staging_env_override().unwrap_or_else(|| u64::from(requested));
-    tracing::debug!(requested, effective, "dstorage: set staging buffer size");
-    if let Some(pool) = worker_pool() {
-        pool.lock_sched().staging_limit = effective;
-    }
-    S_OK
+#[inline]
+const fn unimpl_slot<const SLOT: usize>() -> *const () {
+    missing::<SLOT> as *const ()
 }
 
 static FACTORY_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    unimpl_slot::<0>(),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),                // 0x18 (legacy CreateQueue)
-    factory_open_file as *const (),           // 0x20
-    factory_create_status_array as *const (), // 0x28
-    missing::<6> as *const (),                // 0x30 (SetCpuAffinity)
-    missing::<7> as *const (),                // 0x38 (SetDebugFlags)
-    factory_set_staging_buffer_size as *const (), // 0x40
-    missing::<9> as *const (),                // 0x48
-    factory_create_queue as *const (),        // 0x50
-    missing::<11> as *const (),
-    missing::<12> as *const (),
-    missing::<13> as *const (),
-    missing::<14> as *const (),
-    missing::<15> as *const (),
+    unimpl_slot::<3>(),                           // 0x18 legacy CreateQueue
+    factory_open_file as *const (),               // 0x20 OpenFile
+    factory_create_status_array as *const (),     // 0x28 CreateStatusArray
+    unimpl_slot::<6>(),                           // 0x30 SetCpuAffinity
+    unimpl_slot::<7>(),                           // 0x38 SetDebugFlags
+    factory_set_staging_buffer_size as *const (), // 0x40 SetStagingBufferSize
+    unimpl_slot::<9>(),                           // 0x48 reserved
+    factory_create_queue as *const (),            // 0x50 CreateQueue
+    unimpl_slot::<11>(),
+    unimpl_slot::<12>(),
+    unimpl_slot::<13>(),
+    unimpl_slot::<14>(),
+    unimpl_slot::<15>(),
 ]);
 
 // === IDStorageFileX ===
@@ -428,14 +440,14 @@ struct OpenFile {
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+    unimpl_slot::<0>(),
     com_add_ref::<OpenFile> as *const (),
     com_release::<OpenFile> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
-    missing::<5> as *const (),
-    missing::<6> as *const (),
-    missing::<7> as *const (),
+    unimpl_slot::<3>(),
+    unimpl_slot::<4>(),
+    unimpl_slot::<5>(),
+    unimpl_slot::<6>(),
+    unimpl_slot::<7>(),
 ]);
 
 // === IDStorageStatusArrayX ===
@@ -965,22 +977,25 @@ fn parse_staging_mb(raw: &str) -> Option<u64> {
     Some(mb.clamp(16, 512) << 20)
 }
 
-#[cfg(windows)]
 fn installed_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    const STRUCT_BYTES: u32 = size_of::<MEMORYSTATUSEX>() as u32;
-    let mut info = MEMORYSTATUSEX {
-        dwLength: STRUCT_BYTES,
-        ..MEMORYSTATUSEX::default()
-    };
-    // SAFETY: `dwLength` equals `size_of::<MEMORYSTATUSEX>()` per Win32 API contract.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut info) } != 0;
-    ok.then(|| pegasus_core::sim::clamp_physical_ram(info.ullTotalPhys, info.ullAvailPhys).0 >> 30)
-}
-
-#[cfg(not(windows))]
-fn installed_ram_gib() -> Option<u64> {
-    None
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        const STRUCT_BYTES: u32 = size_of::<MEMORYSTATUSEX>() as u32;
+        let mut info = MEMORYSTATUSEX {
+            dwLength: STRUCT_BYTES,
+            ..MEMORYSTATUSEX::default()
+        };
+        // SAFETY: `dwLength` equals `size_of::<MEMORYSTATUSEX>()` per Win32 API contract.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut info) } != 0;
+        ok.then(|| {
+            pegasus_core::sim::clamp_physical_ram(info.ullTotalPhys, info.ullAvailPhys).0 >> 30
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Hardware-portable worker ceiling scaled by installed physical RAM so
@@ -1049,7 +1064,7 @@ fn worker_pool() -> Option<&'static WorkerPool> {
         let count = pegasus_core::env::var("PEGASUS_DSTORAGE_WORKERS")
             .ok()
             .and_then(|val| val.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
+            .map(|workers| workers.clamp(1, 64))
             .unwrap_or(auto_count);
 
         let mut spawned = 0usize;
@@ -1699,108 +1714,30 @@ fn write_destination(
         Some(ReadTarget::Declined) | None => Err(E_INVALIDARG),
     }
 }
-
-// === Unit tests ===
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn zero_request(options: u64, src_size: u32, inter_size: u32, dst_size: u32) -> RawRequest {
-        let null_dst = std::ptr::null_mut();
-        let null_src = std::ptr::null();
-        RawRequest {
-            options,
-            destination: null_dst,
-            page_offset: 0,
-            destination_size: dst_size,
-            source: null_src,
-            offset: 0,
-            source_size: src_size,
-            intermediate_size: inter_size,
-            tag: 0,
-            name: std::ptr::null(),
-        }
-    }
-
-    fn mip_read_request(ptr: *mut u8, options: u64, src_size: u32, dst_size: u32) -> RawRequest {
-        let mut req = zero_request(options, src_size, 0, dst_size);
-        req.destination = ptr.cast();
-        req
-    }
-
-    fn alloc_test_queue() -> *mut ComObject<QueueObject> {
-        let desc = QueueDesc {
-            source_type: 0,
-            capacity: 8,
-            priority: 0,
-            name: std::ptr::null(),
-            extra_flags: 1,
-        };
-        let mut raw = std::ptr::null_mut();
-        assert_eq!(
-            factory_create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw),
-            S_OK
-        );
-        raw.cast()
-    }
-
-    fn alloc_test_status(capacity: u32) -> StatusArrayPtr {
-        let mut raw = std::ptr::null_mut();
-        assert_eq!(
-            factory_create_status_array(
-                std::ptr::null(),
-                capacity,
-                std::ptr::null(),
-                std::ptr::null(),
-                &mut raw,
-            ),
-            S_OK
-        );
-        raw.cast()
-    }
-
-    fn enqueue_sched_read(sched: &mut IoScheduler, qid: u64, src_size: u32) {
-        sched
-            .queues
-            .get_mut(&qid)
-            .expect("queue exists")
-            .staged_cmds
-            .push(PendingCommand::Read {
-                request: zero_request(0, src_size, 0, src_size),
-                target: None,
-            });
-        sched.submit_queue(qid);
-    }
-
-    fn create_mip_buffer(len: u64) -> (u64, *mut u8) {
-        let allow_cpu_read = true;
-        let is_shifted = false;
-        let range = gpu_mips::RangeAsk {
-            kind: gpu_mips::RangeKind::Whole,
-            texinfo_label: 0x2000,
-            class_key: 0u64,
-            console_desc: [0u32; 14],
-            first_level: 0,
-            size: len,
-            cpu_reads_level0: allow_cpu_read,
-            starts_at_first: is_shifted,
-            content_name: Option::None,
-        };
-        let mip_id = gpu_mips::hand_out(&range);
-        let buf_ptr = gpu_mips::read_into(mip_id, 0, len);
-        gpu_mips::issued(mip_id);
-        assert!(gpu_mips::reads_pending(mip_id));
-        let queried = gpu_mips::destination(buf_ptr as usize, len as usize);
-        assert!(matches!(queried, ReadTarget::Buffer(_hold)));
-        (mip_id, buf_ptr)
-    }
+// DirectStorage unit tests covering factory ABI, WFQ scheduler, mip landing, and zlib decode.
+#[cfg(all(test, target_pointer_width = "64"))]
+mod unit_tests {
+    use super::super::xgameruntime::Guid;
+    #[cfg(windows)]
+    use super::dstorage_worker_priority;
+    use super::{
+        ComObject, DEFAULT_STAGING_BYTES, DStorageGetFactory, E_INVALIDARG, E_NOINTERFACE,
+        E_PENDING, FACTORY_IID, HOL_BYPASS_CAP, HRESULT_HANDLE_EOF, HRESULT_INVALID_DATA,
+        IoScheduler, OPT_SRC_MEMORY, OPT_ZLIB, PendingCommand, QueueDesc, QueueObject, RawRequest,
+        ReadTarget, S_OK, StatusArrayPtr, StatusArrayState, StatusMarker, SubmitMark,
+        WORKER_SCRATCH, WORKER_SCRATCH_RETAIN_CAP, atomic, com_add_ref, com_release,
+        destination_in_flight, factory_create_queue, factory_create_status_array, gpu_mips,
+        inflate_zlib_impl, parse_staging_mb, queue_close, queue_enqueue_request,
+        resolve_effective_worker_count, resolve_worker_count, status_get_hresult,
+        status_is_complete, with_worker_scratch, worker_pool,
+    };
+    use std::ptr;
 
     #[test]
     fn factory_entry_validates_iid_and_output_pointer() {
-        let mut ptr = std::ptr::null_mut();
-        assert_eq!(DStorageGetFactory(&FACTORY_IID, &mut ptr), S_OK);
-        assert!(!ptr.is_null());
+        let mut factory_ptr = ptr::null_mut();
+        assert_eq!(DStorageGetFactory(&FACTORY_IID, &mut factory_ptr), S_OK);
+        assert!(!factory_ptr.is_null());
 
         let bogus = Guid::new(1, 2, 3, [4; 8]);
         let mut bad = std::ptr::null_mut();
@@ -2137,18 +2074,9 @@ mod tests {
         let src = [7u8; 32];
         let base_addr = target.as_ptr() as usize;
 
-        let req_a = RawRequest {
-            options: OPT_SRC_MEMORY,
-            destination: target.as_mut_ptr().cast(),
-            page_offset: 0,
-            destination_size: 32,
-            source: src.as_ptr().cast(),
-            offset: 0,
-            source_size: 32,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
+        let mut req_a = zero_request(OPT_SRC_MEMORY, 32, 0, 32);
+        req_a.destination = target.as_mut_ptr().cast();
+        req_a.source = src.as_ptr().cast();
         let req_b_tail = RawRequest {
             destination: target[64..].as_mut_ptr().cast(),
             ..req_a
@@ -2191,10 +2119,7 @@ mod tests {
         queue_enqueue_request(q1, &r1);
         queue_close(q1);
         assert!(!gpu_mips::reads_pending(h1));
-        assert!(matches!(
-            gpu_mips::destination(p1 as usize, 64),
-            ReadTarget::TitleMemory
-        ));
+        assert_target_is_title_memory(p1 as usize, 64);
         gpu_mips::release(h1);
         com_release(q1);
 
@@ -2223,10 +2148,7 @@ mod tests {
             pool.work_ready.notify_all();
         }
         assert!(!gpu_mips::reads_pending(h2));
-        assert!(matches!(
-            gpu_mips::destination(p2 as usize, 64),
-            ReadTarget::TitleMemory
-        ));
+        assert_target_is_title_memory(p2 as usize, 64);
         gpu_mips::release(h2);
         com_release(q2);
 
@@ -2237,10 +2159,7 @@ mod tests {
         let r3 = mip_read_request(p3, OPT_SRC_MEMORY, 64, 64);
         queue_enqueue_request(q3, &r3);
         assert!(!gpu_mips::reads_pending(h3));
-        assert!(matches!(
-            gpu_mips::destination(p3 as usize, 64),
-            ReadTarget::TitleMemory
-        ));
+        assert_target_is_title_memory(p3 as usize, 64);
         gpu_mips::release(h3);
         com_release(q3);
     }
@@ -2296,4 +2215,93 @@ mod tests {
         assert_eq!(dstorage_worker_priority(), THREAD_PRIORITY_NORMAL);
         assert!(dstorage_worker_priority() < THREAD_PRIORITY_TIME_CRITICAL);
     }
-}
+
+    fn zero_request(options: u64, src_size: u32, inter_size: u32, dst_size: u32) -> RawRequest {
+        RawRequest {
+            options,
+            destination: ptr::null_mut(),
+            page_offset: 0,
+            destination_size: dst_size,
+            source: ptr::null(),
+            offset: 0,
+            source_size: src_size,
+            intermediate_size: inter_size,
+            tag: 0,
+            name: ptr::null(),
+        }
+    }
+
+    fn mip_read_request(dst: *mut u8, options: u64, src_size: u32, dst_size: u32) -> RawRequest {
+        let mut req = zero_request(options, src_size, 0, dst_size);
+        req.destination = dst.cast();
+        req
+    }
+
+    fn alloc_test_queue() -> *mut ComObject<QueueObject> {
+        let desc = QueueDesc {
+            src_kind: 0,
+            max_entries: 8,
+            prio: 0,
+            label_ptr: ptr::null(),
+            flags_extra: 1,
+        };
+        let mut out_queue = ptr::null_mut();
+        assert_eq!(
+            factory_create_queue(ptr::null(), &desc, ptr::null(), &mut out_queue),
+            S_OK
+        );
+        out_queue.cast()
+    }
+
+    fn alloc_test_status(capacity: u32) -> StatusArrayPtr {
+        let mut out_arr = ptr::null_mut();
+        let hr = factory_create_status_array(
+            ptr::null(),
+            capacity,
+            ptr::null(),
+            ptr::null(),
+            &mut out_arr,
+        );
+        assert_eq!(hr, S_OK);
+        out_arr.cast::<ComObject<StatusArrayState>>()
+    }
+
+    fn enqueue_sched_read(sched: &mut IoScheduler, qid: u64, src_size: u32) {
+        sched
+            .queues
+            .get_mut(&qid)
+            .expect("queue exists")
+            .staged_cmds
+            .push(PendingCommand::Read {
+                request: zero_request(0, src_size, 0, src_size),
+                target: None,
+            });
+        sched.submit_queue(qid);
+    }
+
+    fn create_mip_buffer(len: u64) -> (u64, *mut u8) {
+        let range = gpu_mips::RangeAsk {
+            kind: gpu_mips::RangeKind::Whole,
+            texinfo_label: 0x2000,
+            class_key: 0u64,
+            console_desc: [0u32; 14],
+            first_level: 0,
+            size: len,
+            cpu_reads_level0: true,
+            starts_at_first: false,
+            content_name: None,
+        };
+        let mip_handle = gpu_mips::hand_out(&range);
+        let mip_ptr = gpu_mips::read_into(mip_handle, 0, len);
+        gpu_mips::issued(mip_handle);
+        assert!(gpu_mips::reads_pending(mip_handle));
+        let queried = gpu_mips::destination(mip_ptr as usize, len as usize);
+        assert!(matches!(queried, ReadTarget::Buffer(_)));
+        (mip_handle, mip_ptr)
+    }
+
+    fn assert_target_is_title_memory(addr: usize, len: usize) {
+        let target = gpu_mips::destination(addr, len);
+        assert!(matches!(target, ReadTarget::TitleMemory));
+    }
+} // mod unit_tests
