@@ -250,6 +250,24 @@ fn active_sleep_api() -> Option<&'static NvapiReflex> {
     }
 }
 
+/// Retry boost with low latency and markers when the driver rejects boost alone.
+/// Keep the requested low-latency flag independent of any driver writes to params.
+fn set_sleep_policy(
+    params: &mut NvSleepModeParamsV1,
+    enabled: bool,
+    mut apply: impl FnMut(&mut NvSleepModeParamsV1) -> i32,
+) -> (i32, bool) {
+    let low_latency = params.enable_low_latency != 0;
+    let can_retry = enabled && params.enable_boost != 0 && !low_latency;
+    let status = apply(params);
+    if status == 0 || !can_retry {
+        return (status, low_latency);
+    }
+    params.enable_low_latency = 1;
+    params.enable_markers = 1;
+    (apply(params), true)
+}
+
 #[cold] // infrequent mode transition
 fn apply_mode_change(want: u8, fg_now: bool) {
     let _guard = APPLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -280,52 +298,49 @@ fn apply_mode_change(want: u8, fg_now: bool) {
         Some(Ok(nv)) => {
             let no_starve = crate::perf_flags::opt_reflex_no_starve();
             let policy = select_sleep_policy(want, no_starve, fg_now);
-            let mut low_lat = policy.low_latency;
             let boost_on = policy.boost;
             let markers = policy.use_markers;
             let mut params = NvSleepModeParamsV1 {
                 version: nvapi_struct_ver::<NvSleepModeParamsV1>(),
-                enable_low_latency: u8::from(low_lat),
+                enable_low_latency: u8::from(policy.low_latency),
                 enable_boost: u8::from(boost_on),
                 min_interval_us: 0,
                 enable_markers: u8::from(markers),
                 enable_min_queue: 0,
                 pad: [0; 30],
             };
-            // SAFETY: valid D3D12 device pointer and versioned V1 params struct.
-            let mut status =
-                unsafe { (nv.set_sleep_mode)(nv.device_raw as *mut c_void, &mut params) };
-            // Multi-driver portability fallback: retry with low_latency=1 if driver/Proton requires it for boost.
-            if status != 0 && enabled && boost_on && !low_lat {
-                low_lat = true;
-                params.enable_low_latency = 1;
-                params.enable_markers = 1;
-                // SAFETY: same live device and params struct.
-                status = unsafe { (nv.set_sleep_mode)(nv.device_raw as *mut c_void, &mut params) };
-            }
-            if status != 0 {
-                tracing::warn!(
-                    status,
-                    "pegasus reflex: NvAPI_D3D_SetSleepMode rejected mode (status -3: the driver has none)"
-                );
-                (false, false)
-            } else if enabled && !low_lat {
-                tracing::info!(
-                    boost_clocks = boost_on,
-                    fg_active = fg_now,
-                    "pegasus reflex: Boost mode active without title-main sleep (starvation-free RAGE 3-stage pipeline + GPU fence pacer); Reflex=On or PEGASUS_OPT_REFLEX_NO_STARVE=0 brings back the tick sleep"
-                );
-                (true, false)
-            } else if enabled {
-                tracing::info!(
-                    boost = boost_on,
-                    fg_active = fg_now,
-                    "pegasus reflex: low-latency tick sleep & markers active"
-                );
-                (true, true)
-            } else {
-                tracing::info!("pegasus reflex: disabled");
-                (false, false)
+            let (status, low_lat) = set_sleep_policy(&mut params, enabled, |params| {
+                // SAFETY: valid D3D12 device pointer and versioned V1 params struct.
+                unsafe { (nv.set_sleep_mode)(nv.device_raw as *mut c_void, params) }
+            });
+            match status {
+                0 if enabled && !low_lat => {
+                    tracing::info!(
+                        boost_clocks = boost_on,
+                        fg_active = fg_now,
+                        "pegasus reflex: Boost mode active without title-main sleep (starvation-free RAGE 3-stage pipeline + GPU fence pacer); Reflex=On or PEGASUS_OPT_REFLEX_NO_STARVE=0 brings back the tick sleep"
+                    );
+                    (true, false)
+                }
+                0 if enabled => {
+                    tracing::info!(
+                        boost = boost_on,
+                        fg_active = fg_now,
+                        "pegasus reflex: low-latency tick sleep & markers active"
+                    );
+                    (true, true)
+                }
+                0 => {
+                    tracing::info!("pegasus reflex: disabled");
+                    (false, false)
+                }
+                _ => {
+                    tracing::warn!(
+                        status,
+                        "pegasus reflex: NvAPI_D3D_SetSleepMode rejected mode (status -3: the driver has none)"
+                    );
+                    (false, false)
+                }
             }
         }
     };
@@ -616,6 +631,43 @@ pub(crate) fn emit_telemetry_line() {
             errors,
             "pegasus reflex telemetry"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sleep_policy_retries_only_boost_without_low_latency() {
+    for (enabled, low, boost, initial, retry, expected) in [
+        (true, 0, 1, 0, None, (0, false)),
+        (true, 0, 1, -3, Some(0), (0, true)),
+        (true, 0, 1, -5, Some(-3), (-3, true)),
+        (true, 1, 1, -3, None, (-3, true)),
+        (true, 0, 0, -5, None, (-5, false)),
+        (false, 0, 1, -3, None, (-3, false)),
+    ] {
+        let mut params = NvSleepModeParamsV1 {
+            version: nvapi_struct_ver::<NvSleepModeParamsV1>(),
+            enable_low_latency: low,
+            enable_boost: boost,
+            min_interval_us: 0,
+            enable_markers: 0,
+            enable_min_queue: 0,
+            pad: [0; 30],
+        };
+        let mut calls = Vec::new();
+        let outcome = set_sleep_policy(&mut params, enabled, |p| {
+            calls.push((p.enable_low_latency, p.enable_markers));
+            if calls.len() == 1 {
+                initial
+            } else {
+                retry.unwrap()
+            }
+        });
+        assert_eq!(outcome, expected);
+        assert_eq!(calls.len(), 1 + usize::from(retry.is_some()));
+        if retry.is_some() {
+            assert_eq!(calls[1], (1, 1));
+        }
     }
 }
 

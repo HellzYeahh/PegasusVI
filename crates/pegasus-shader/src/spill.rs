@@ -127,102 +127,106 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     // for another pass without rescanning the rest of the shader.
     let mut lows = HashSet::from([low]);
     let mut raw = HashSet::from([high]);
-    let mut highs = HashSet::new();
+    // No upper word is usable until a reachable mask establishes it.
+    let mut highs: Option<HashSet<Value>> = None;
     let mut forming = Vec::new();
-    loop {
-        let before = steps.len();
+    let mut progress = true;
+    while progress && !steps.is_empty() {
+        progress = false;
         steps.retain(|&(site, (src, dst, mask))| {
             if raw.contains(&src) {
                 if mask {
-                    highs.insert(dst);
+                    highs.get_or_insert_with(HashSet::new).insert(dst);
                 } else {
                     raw.insert(dst);
                 }
             } else if !mask && lows.contains(&src) {
                 lows.insert(dst);
-            } else if !mask && highs.contains(&src) {
-                highs.insert(dst);
+            } else if !mask && let Some(masked) = highs.as_mut().filter(|set| set.contains(&src)) {
+                masked.insert(dst);
             } else {
                 return true;
             }
             forming.push(site);
+            progress = true;
             false
         });
-        if steps.len() == before || steps.is_empty() {
-            break;
-        }
-    }
-    if highs.is_empty() {
-        return 0;
     }
 
+    let Some(highs) = highs else { return 0 };
     let mut replaced = HashMap::new();
     let mut gone = HashSet::new();
-    let mut inputs = p.inputs.clone();
+    // Stage only new inputs. Failed loads and exhausted SSA IDs leave
+    // the original input order and allocation untouched.
+    let mut added = Vec::new();
     let mut dwords = Vec::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        'insts: for (i, inst) in block.insts.iter().enumerate() {
-            let Fields::Smem {
-                data: Some(Operand::Scalar { code: first, .. }),
-                base: Operand::Scalar { code: base, .. },
-                offset,
+    for (site, inst) in p.instruction_sites() {
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code: first, .. }),
+            base: Operand::Scalar { code: base, .. },
+            offset,
+            soffset,
+            ..
+        } = inst.fields
+        else {
+            continue;
+        };
+        if !inst.name().starts_with("s_load_dword")
+            || !matches!(
                 soffset,
-                ..
-            } = inst.fields
-            else {
-                continue;
-            };
-            if base == u8::MAX
-                || !inst.name().starts_with("s_load_dword")
-                || !matches!(
-                    soffset,
-                    Operand::Scalar { code: NULL, .. } | Operand::Const(128)
-                )
-                || offset < 0
-                || offset % 4 != 0
-                || !inst.read(Reg::S(base)).is_some_and(|v| lows.contains(&v))
-                || !inst
-                    .read(Reg::S(base + 1))
-                    .is_some_and(|v| highs.contains(&v))
-            {
-                continue;
-            }
-            // Validate the whole load before allocating any entry values.
-            // An unused lane may be padding, even beyond the last SGPR.
-            dwords.clear();
-            let start = FIRST + offset as u32 / 4;
-            for &(reg, value) in &inst.writes {
-                let Reg::S(code) = reg else { continue 'insts };
-                let Some(lane) = code.checked_sub(first) else {
-                    continue 'insts;
-                };
-                let index = start + u32::from(lane);
-                let declared = spilled.clone().any(|(at, n)| index >= at && index - at < n);
-                if declared {
-                    if index > 105 {
-                        continue 'insts;
-                    }
-                    dwords.push((Reg::S(index as u8), value));
-                } else if uses.contains_key(&value) {
-                    continue 'insts;
-                }
-            }
-            for &(reg, value) in &dwords {
-                let input = match inputs.iter().find(|e| e.0 == reg) {
-                    Some(&(_, id)) => id,
-                    None => {
-                        let Some(next) = last.0.checked_add(1) else {
-                            return 0;
-                        };
-                        last = Value(next);
-                        inputs.push((reg, last));
-                        last
-                    }
-                };
-                replaced.insert(value, input);
-            }
-            gone.insert((b, i));
+                Operand::Scalar { code: NULL, .. } | Operand::Const(128)
+            )
+            || offset < 0
+            || offset % 4 != 0
+        {
+            continue;
         }
+        let Some(upper) = base.checked_add(1) else {
+            continue;
+        };
+        let Some((lo, hi)) = inst.read(Reg::S(base)).zip(inst.read(Reg::S(upper))) else {
+            continue;
+        };
+        if !lows.contains(&lo) || !highs.contains(&hi) {
+            continue;
+        }
+        // Validate the whole load before allocating any entry values.
+        // An unused lane may be padding, even beyond the last SGPR.
+        dwords.clear();
+        let start = FIRST + offset as u32 / 4;
+        let valid = inst.writes.iter().all(|&(reg, value)| {
+            let Reg::S(code) = reg else { return false };
+            let Some(lane) = code.checked_sub(first) else {
+                return false;
+            };
+            let index = start + u32::from(lane);
+            if !spilled.clone().any(|(at, n)| index >= at && index - at < n) {
+                return !uses.contains_key(&value);
+            }
+            if index > 105 {
+                return false;
+            }
+            dwords.push((Reg::S(index as u8), value));
+            true
+        });
+        if !valid {
+            continue;
+        }
+        for &(reg, value) in &dwords {
+            let input = match p.inputs.iter().chain(&added).find(|e| e.0 == reg) {
+                Some(&(_, id)) => id,
+                None => {
+                    let Some(next) = last.0.checked_add(1) else {
+                        return 0;
+                    };
+                    last = Value(next);
+                    added.push((reg, last));
+                    last
+                }
+            };
+            replaced.insert(value, input);
+        }
+        gone.insert(site);
     }
     let loads = gone.len();
     if loads == 0 {
@@ -255,17 +259,20 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
         }
     }
 
-    inputs.retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || uses.contains_key(&v));
-    p.inputs = inputs;
+    p.inputs
+        .retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || uses.contains_key(&v));
+    p.inputs.extend(added);
     let rename = |v: &mut Value| {
         if let Some(&new) = replaced.get(v) {
             *v = new;
         }
     };
     for (b, block) in p.blocks.iter_mut().enumerate() {
-        for phi in &mut block.phis {
-            phi.args.iter_mut().for_each(rename);
-        }
+        block
+            .phis
+            .iter_mut()
+            .flat_map(|phi| &mut phi.args)
+            .for_each(rename);
         let mut index = 0;
         block.insts.retain_mut(|inst| {
             let site = (b, index);
@@ -324,6 +331,11 @@ fn partial_spill_load_is_atomic() {
     assert_eq!(p.blocks[0].insts[0].read(Reg::S(5)), Some(value));
     assert!(!p.inputs.iter().any(|i| matches!(i.0, Reg::S(0 | 1))));
 
+    let mut exhausted = original.clone();
+    exhausted.inputs.push((Reg::V(7), Value(u32::MAX - 1)));
+    let before = exhausted.clone();
+    assert_eq!(user_data(&mut exhausted, &native), 0);
+    assert_eq!(exhausted, before);
     // The range end need not be representable in a u32.
     native.layout[0].sgprs = u32::MAX;
     let mut wide = original;

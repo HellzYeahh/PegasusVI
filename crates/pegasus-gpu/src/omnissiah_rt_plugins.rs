@@ -1,4 +1,4 @@
-//! Omnissiah Frame Graph Section 4.5 Ray Tracing Plug-Ins (`PEGASUS_FG_RT_WATER`,
+//! Frame-Graph Section 4.5 Ray Tracing Plug-Ins (`PEGASUS_FG_RT_WATER`,
 //! `PEGASUS_FG_RT_LIGHTS`).
 //!
 //! Ships two zero-cache-bust, live-toggleable (`When::Now`) DXR 1.2 frame-graph
@@ -219,8 +219,8 @@ fn bump_counter(win: &AtomicU64, cum: &AtomicU64) {
     cum.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Snapshot of Section 4.5 Omnissiah RT Plug-Ins state & cumulative counters
-/// (exported to F10 `state.json` under `subsystems.omnissiah_framegraph`).
+/// Snapshot of Section 4.5 Frame-Graph RT Plug-Ins state & cumulative counters
+/// (exported to F10 `state.json` under `subsystems.framegraph_rt_plugins`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RtPluginsTelemetrySnapshot {
     pub rt_water_active: bool,
@@ -279,7 +279,7 @@ pub(crate) fn report_periodic_line(frame_count: f64) {
     let snap = SCENE_HANDLES.snapshot(None);
     let captures = SCENE_HANDLES.captures_total.load(Ordering::Relaxed);
     tracing::info!(
-        "omnissiah: framegraph sec45: rt_water={} (twin={:.1}/f, budget_w={:.1}/f), rt_lights={} (local={:.1}/f, dir={:.1}/f), scene_handles={} [tlas={} gbuf={} water={} light={}]",
+        "framegraph: sec45: rt_water={} (twin={:.1}/f, budget_w={:.1}/f), rt_lights={} (local={:.1}/f, dir={:.1}/f), scene_handles={} [tlas={} gbuf={} water={} light={}]",
         water_on,
         wt as f64 / frame_count,
         wb as f64 / frame_count,
@@ -388,7 +388,7 @@ fn apply_water_toggle(requested: bool) {
         tracing::info!(
             plugin = "PEGASUS_FG_RT_WATER",
             active = effective,
-            "omnissiah section 4.5 RT plug-in state changed"
+            "framegraph: section 4.5 RT plug-in state changed"
         );
     }
 }
@@ -408,7 +408,7 @@ fn apply_lights_toggle(requested: bool) {
         tracing::info!(
             plugin = "PEGASUS_FG_RT_LIGHTS",
             active = effective,
-            "omnissiah section 4.5 RT plug-in state changed"
+            "framegraph: section 4.5 RT plug-in state changed"
         );
     }
 }
@@ -421,7 +421,7 @@ struct PureRtWaterPlugin;
 
 impl FgPassHook for PureRtWaterPlugin {
     fn name(&self) -> &'static str {
-        "omnissiah_rt_water"
+        "framegraph_rt_water"
     }
 
     fn on_pass(
@@ -449,7 +449,7 @@ struct FullRateRtLightsPlugin;
 
 impl FgPassHook for FullRateRtLightsPlugin {
     fn name(&self) -> &'static str {
-        "omnissiah_rt_lights"
+        "framegraph_rt_lights"
     }
 
     fn on_pass(
@@ -763,7 +763,7 @@ fn resolve_water_twin_pso() -> Option<&'static HostPipeline> {
             tracing::warn!(
                 src = HASH_WATER_PREPASS_SSR,
                 twin = HASH_WATER_PREPASS_PURE_RT,
-                "omnissiah rt-water: pure-RT twin 049459e0c78e0d50 not yet available; failing closed to stock SSR water pass"
+                "framegraph rt-water: pure-RT twin 049459e0c78e0d50 not yet available; failing closed to stock SSR water pass"
             );
         }
         return None;
@@ -773,7 +773,7 @@ fn resolve_water_twin_pso() -> Option<&'static HostPipeline> {
     let parsed = match Container::parse(&raw_container) {
         Ok(c) => c,
         Err(err) => {
-            tracing::warn!(reason = %err, "omnissiah rt-water: twin container parse failed");
+            tracing::warn!(reason = %err, "framegraph rt-water: twin container parse failed");
             return None;
         }
     };
@@ -781,7 +781,7 @@ fn resolve_water_twin_pso() -> Option<&'static HostPipeline> {
         Some(sec) => match pegasus_shader::native_programs(sec.data) {
             Ok(p) => p,
             Err(err) => {
-                tracing::warn!(reason = %err, "omnissiah rt-water: twin native_programs failed");
+                tracing::warn!(reason = %err, "framegraph rt-water: twin native_programs failed");
                 return None;
             }
         },
@@ -791,7 +791,7 @@ fn resolve_water_twin_pso() -> Option<&'static HostPipeline> {
     let host_shader = match pegasus_shader::emit::translate_baseline(&raw_container) {
         Ok(sh) => sh,
         Err(err) => {
-            tracing::warn!(reason = %err, "omnissiah rt-water: twin translate_baseline failed");
+            tracing::warn!(reason = %err, "framegraph rt-water: twin translate_baseline failed");
             return None;
         }
     };
@@ -804,7 +804,7 @@ fn resolve_water_twin_pso() -> Option<&'static HostPipeline> {
     tracing::info!(
         src = HASH_WATER_PREPASS_SSR,
         twin = HASH_WATER_PREPASS_PURE_RT,
-        "omnissiah rt-water: compiled in-memory pure-RT water pre-pass twin PSO"
+        "framegraph rt-water: compiled in-memory pure-RT water pre-pass twin PSO"
     );
     let _ = WATER_TWIN_PSO.set(built);
     WATER_TWIN_PSO.get()
@@ -896,7 +896,7 @@ fn build_gfx10_patched_compute(
     if raw_container.is_empty() {
         tracing::warn!(
             hash = canonical_hash,
-            "omnissiah sec45: stock compute shader has no raw console container; failing closed"
+            "framegraph sec45: stock compute shader has no raw console container; failing closed"
         );
         return None;
     }
@@ -908,7 +908,7 @@ fn build_gfx10_patched_compute(
                 tracing::warn!(
                     hash = canonical_hash,
                     reason = %reason,
-                    "omnissiah sec45: GFX10 variant translation failed; failing closed to stock"
+                    "framegraph sec45: GFX10 variant translation failed; failing closed to stock"
                 );
                 return None;
             }
@@ -918,7 +918,7 @@ fn build_gfx10_patched_compute(
     tracing::info!(
         hash = canonical_hash,
         label,
-        "omnissiah sec45: compiled in-memory GFX10-patched compute variant PSO"
+        "framegraph sec45: compiled in-memory GFX10-patched compute variant PSO"
     );
     Some(built)
 }
@@ -948,7 +948,7 @@ fn build_full_rt_replace_compute(
     tracing::info!(
         hash = shader_hash,
         label,
-        "omnissiah sec45: compiled in-memory dual-heap full-rt replacement PSO"
+        "framegraph sec45: compiled in-memory dual-heap full-rt replacement PSO"
     );
     Some(built)
 }

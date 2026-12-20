@@ -1004,6 +1004,33 @@ fn preset_label(preset: u32) -> String {
     }
 }
 
+fn build_ngx_search_paths(
+    env_dlss_path: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut search_paths: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.trim().is_empty()
+            && !search_paths
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&candidate))
+        {
+            search_paths.push(candidate);
+        }
+    };
+
+    if let Some(d) = env_dlss_path.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(d.to_owned());
+        if let Some(ed) = exe_dir {
+            push_unique(ed.to_string_lossy().into_owned());
+        }
+    } else if let Some(ed) = exe_dir {
+        push_unique(ed.join("dlss").to_string_lossy().into_owned());
+        push_unique(ed.to_string_lossy().into_owned());
+    }
+    search_paths
+}
+
 /// Initializes NVIDIA NGX on the host D3D12 device and queries DLSS SR, RR, and NR support.
 pub fn load_ngx() -> Result<String, String> {
     let _zone = pegasus_tracy::zone!("pegasus dlss prepare");
@@ -1027,26 +1054,10 @@ pub fn load_ngx() -> Result<String, String> {
     let fn_eval: FeatureEvaluateFn = unsafe { std::mem::transmute(p_eval) };
     let fn_rel: ReleaseFeature = unsafe { std::mem::transmute(p_rel) };
 
-    let model_dir = pegasus_core::env::var("PEGASUS_DLSS_PATH")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
-        .filter(|d| !d.trim().is_empty());
-
-    let mut search_paths: Vec<String> = Vec::new();
-    if let Some(d) = model_dir.as_ref() {
-        search_paths.push(d.clone());
-    }
-    if let Some(d) = exe_dir {
-        if !search_paths
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&d))
-        {
-            search_paths.push(d);
-        }
-    }
+    let model_dir = pegasus_core::env::var("PEGASUS_DLSS_PATH").ok();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(std::path::Path::parent);
+    let search_paths = build_ngx_search_paths(model_dir.as_deref(), exe_dir);
 
     let wide_ptrs: &'static [*const u16] = Box::leak(
         search_paths
@@ -1243,6 +1254,7 @@ static METRIC_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static METRIC_NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static METRIC_QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static LAST_DISPATCH_DIMS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
 static JITTER_EXTREMA: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 
 #[cfg(feature = "diagnostics")]
@@ -1796,6 +1808,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
     LAST_DISPATCH_DIMS[2].store(output_dims[0], Ordering::Relaxed);
     LAST_DISPATCH_DIMS[3].store(output_dims[1], Ordering::Relaxed);
 
+    #[cfg(feature = "diagnostics")]
     {
         let mut guard = JITTER_EXTREMA.lock().unwrap_or_else(|e| e.into_inner());
         let b = guard.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -2408,5 +2421,29 @@ mod dlss_unit_tests {
             effective_preset_for(MODEL_TRANSFORMER, NGX_PRESET_E),
             NGX_PRESET_M
         );
+    }
+
+    #[test]
+    fn ngx_search_paths_auto_probe_dlss_subdir_before_exe_dir() {
+        use std::path::Path;
+        let exe_dir = Path::new(r"C:\Games\PegasusVI\bin");
+        let auto = super::build_ngx_search_paths(None, Some(exe_dir));
+        assert_eq!(
+            auto,
+            vec![
+                r"C:\Games\PegasusVI\bin\dlss".to_owned(),
+                r"C:\Games\PegasusVI\bin".to_owned(),
+            ]
+        );
+        let explicit = super::build_ngx_search_paths(Some(r"D:\CustomDLSS"), Some(exe_dir));
+        assert_eq!(
+            explicit,
+            vec![
+                r"D:\CustomDLSS".to_owned(),
+                r"C:\Games\PegasusVI\bin".to_owned(),
+            ]
+        );
+        let dedup = super::build_ngx_search_paths(Some(r"c:\games\pegasusvi\bin"), Some(exe_dir));
+        assert_eq!(dedup.len(), 1);
     }
 }

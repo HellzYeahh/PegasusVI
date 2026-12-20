@@ -186,6 +186,18 @@ fn exceeds_monitor(width: u32, height: u32, screen: RECT) -> bool {
     width > screen_width || height > screen_height
 }
 
+/// Whether resizing an existing swap chain requires full retirement & recreation instead of
+/// `ResizeBuffers`: DXGI forbids dropping `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` during resize,
+/// and presenting a tearing-enabled swap chain larger than its monitor (e.g. `2560x1440` boot
+/// plane growing to `3840x2160` separate UI on a `2560x1440` monitor) blanks the display.
+fn needs_recreate_for_oversize(
+    dims_changed: bool,
+    tearing_active: bool,
+    now_too_big: bool,
+) -> bool {
+    dims_changed && tearing_active && now_too_big
+}
+
 /// Keep one ordered plane list for FG and the native path. Only the largest dimensions
 /// are needed after this walk, even when they come from different planes.
 fn picture_planes<T>(
@@ -445,9 +457,29 @@ impl Host {
         }
         plan.choose_chain(previous, new_latency);
         let mut reuse = None;
-        if previous != plan.key && held.is_some() {
+        let oversize_recreate = held.as_ref().is_some_and(|p| {
+            let dims_changed = (p.width, p.height) != (width, height);
+            let tearing_active = TEARING.load(Ordering::Relaxed);
+            // SAFETY: `p.window` was verified alive above.
+            let now_too_big = dims_changed
+                && tearing_active
+                && unsafe { larger_than_monitor(p.window, width, height) };
+            needs_recreate_for_oversize(dims_changed, tearing_active, now_too_big)
+        });
+        if (previous != plan.key || (oversize_recreate && !xess::retirement_blocked()))
+            && held.is_some()
+        {
             // Never hand the existing chain to an SDK that consumes the
-            // application's reference. Retire it before the new owner starts.
+            // application's reference. Also recreate when a tearing-enabled chain
+            // grows larger than its monitor so ALLOW_TEARING is cleanly dropped.
+            if oversize_recreate {
+                tracing::info!(
+                    width,
+                    height,
+                    frame,
+                    "swap chain: recreating without tearing after growing beyond monitor size"
+                );
+            }
             reuse = held.as_ref().map(|p| p.window);
             self.retire_presenter(&mut held)?;
         }
@@ -642,7 +674,7 @@ impl Host {
                 out_of_reads.extend(out_of);
             }
             if !into_reads.is_empty() {
-                crate::barriers::record_textures(list, &into_reads);
+                crate::barriers::record_textures_v7(copy.d3d_list_v7(), &into_reads);
             }
 
             // The picture: the first plane, then the others over it. When planes are drawn, a
@@ -663,7 +695,7 @@ impl Host {
                 move_back(&mut back_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let target_size = [width, height];
                 if !copied_whole {
-                    crate::planes::record_with_viewport(
+                    let drew_world = crate::planes::record_with_viewport(
                         self,
                         list,
                         &back_buffer,
@@ -674,6 +706,47 @@ impl Host {
                         false,
                         viewport,
                     );
+                    if !drew_world {
+                        static WARNED_PLANE_FALLBACK: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED_PLANE_FALLBACK.swap(true, Ordering::Relaxed) {
+                            tracing::error!(
+                                first_w = first_size.0,
+                                first_h = first_size.1,
+                                width,
+                                height,
+                                format = format.0,
+                                "present: plane compositor unavailable for scaled world plane; falling back to CopyTextureRegion"
+                            );
+                        }
+                        move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(world_source),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: 0,
+                            },
+                        };
+                        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&back_buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: 0,
+                            },
+                        };
+                        let src_box = D3D12_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: first_size.0.min(width),
+                            bottom: first_size.1.min(height),
+                            back: 1,
+                        };
+                        list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+                        if !laid.is_empty() {
+                            move_back(&mut back_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        }
+                    }
                 }
                 for &(texture, read_as) in &laid {
                     crate::planes::record_with_viewport(
@@ -735,7 +808,7 @@ impl Host {
                 mark("layer: present restore sources");
             }
             if !out_of_reads.is_empty() {
-                crate::barriers::record_textures(list, &out_of_reads);
+                crate::barriers::record_textures_v7(copy.d3d_list_v7(), &out_of_reads);
             }
             let diag_kept = if diag_now {
                 mark("layer: present diagnostic targets");
@@ -1057,6 +1130,9 @@ impl Host {
         presenter.width = width;
         presenter.height = height;
         presenter.format = format;
+        // SAFETY: `presenter.window` is a live HWND verified by `drop_swap_chain_of_dead_window`.
+        let oversized_now = unsafe { larger_than_monitor(presenter.window, width, height) };
+        OVERSIZED_SWAPCHAIN.store(oversized_now, Ordering::Relaxed);
         PRESENT_SIZE[0].store(width, Ordering::Relaxed);
         PRESENT_SIZE[1].store(height, Ordering::Relaxed);
         crate::hdr::apply_swap_chain(&presenter.swap_chain, format);
@@ -1396,6 +1472,13 @@ mod presenting_unit_tests {
         };
         assert!(exceeds_monitor(1, 1, inverted));
         assert!(!exceeds_monitor(0, 0, inverted));
+
+        // Growing a tearing-enabled swap chain beyond its monitor (e.g. 2560x1440 world + 4K UI)
+        // must trigger retirement & recreation instead of ResizeBuffers so ALLOW_TEARING is dropped.
+        assert!(needs_recreate_for_oversize(true, true, true));
+        assert!(!needs_recreate_for_oversize(false, true, true));
+        assert!(!needs_recreate_for_oversize(true, false, true));
+        assert!(!needs_recreate_for_oversize(true, true, false));
     }
 
     #[test]

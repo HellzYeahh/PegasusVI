@@ -899,9 +899,7 @@ pub(super) extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     let _span = pegasus_tracy::zone_fine!("list: resolve");
     let Some(host) = host_list(this) else { return };
@@ -931,22 +929,19 @@ pub(super) extern "system" fn resolve(
             true => into.Format,
             false => DXGI_FORMAT(format as i32),
         };
-        let cmd = host.d3d_list();
+        let cmd = host.d3d_list_v7();
         if (into.Width, into.Height) == (out_of.Width, out_of.Height) {
             cmd.ResolveSubresource(to, dst_sub, from, src_sub, texel_format);
             return;
         }
         // The console clips a larger source to the destination.
-        let Ok(list1) = cmd.cast::<ID3D12GraphicsCommandList1>() else {
-            return;
-        };
         let cropped = RECT {
             left: 0,
             top: 0,
             right: into.Width.min(out_of.Width) as i32,
             bottom: into.Height.min(out_of.Height) as i32,
         };
-        list1.ResolveSubresourceRegion(
+        cmd.ResolveSubresourceRegion(
             to,
             dst_sub,
             0,

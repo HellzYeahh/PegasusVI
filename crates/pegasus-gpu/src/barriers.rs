@@ -665,13 +665,32 @@ pub(crate) fn read_first(
     last_state: u32,
     is_depth: bool,
 ) -> Option<[TextureBarrier; 2]> {
-    let used_in = match last_state {
-        0x4 => layout::RENDER_TARGET,
-        0x8 if !is_depth => layout::UNORDERED_ACCESS,
-        0x10 => layout::DEPTH_WRITE,
-        _ => return None,
-    };
-    Some(around(source, [0; 6], used_in, access::COPY_SOURCE))
+    copy_read_layout(last_state, is_depth)
+        .map(|layout| around(source, [0; 6], layout, access::COPY_SOURCE))
+}
+
+#[cfg(feature = "diagnostics")]
+fn copy_read_layout(state: u32, depth: bool) -> Option<u32> {
+    // Check the exact legacy state before conversion. Mixed states and the
+    // UAV of a depth twin do not describe a write to this texture.
+    let written = matches!(state, 0x4 | 0x10) || (state == 0x8 && !depth);
+    written.then(|| state_layout(state))
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn first_read_requires_an_exact_texture_write() {
+    for depth in [false, true] {
+        assert_eq!(copy_read_layout(0x4, depth), Some(layout::RENDER_TARGET));
+        assert_eq!(copy_read_layout(0x10, depth), Some(layout::DEPTH_WRITE));
+        assert_eq!(
+            copy_read_layout(0x8, depth),
+            (!depth).then_some(layout::UNORDERED_ACCESS)
+        );
+        for state in [0, 1, 0xc, 0x14, 0x20, u32::MAX] {
+            assert_eq!(copy_read_layout(state, depth), None);
+        }
+    }
 }
 
 /// The barriers that take a whole depth texture from the common layout to
@@ -689,6 +708,15 @@ pub(crate) fn depth_written(texture: &HostTexture) -> [TextureBarrier; 2] {
     [into, into.reversed()]
 }
 
+/// Texture barriers `textures` as one `Barrier` call on `into` (`ID3D12GraphicsCommandList7`),
+/// avoiding any COM `QueryInterface` overhead; nothing for none.
+#[inline]
+pub(crate) fn record_textures_v7(into: &ID3D12GraphicsCommandList7, textures: &[TextureBarrier]) {
+    if !textures.is_empty() {
+        record(into, &[], textures);
+    }
+}
+
 /// Texture barriers `barriers` as one `Barrier` call on `list`, a list of
 /// the layer's own; nothing for none.
 pub(crate) fn record_textures(own: &ID3D12GraphicsCommandList, textures: &[TextureBarrier]) {
@@ -702,7 +730,7 @@ pub(crate) fn record_textures(own: &ID3D12GraphicsCommandList, textures: &[Textu
     }) else {
         return;
     };
-    record(&enhanced, &[], textures);
+    record_textures_v7(&enhanced, textures);
 }
 
 /// One D3D12 barrier group of `len` barriers at `first`.
@@ -871,9 +899,68 @@ pub(crate) fn wait(list: &HostList, kind: OwnWait) {
     record(list.d3d_list_v7(), &[barrier], &[]);
 }
 
+/// Stack-inline capacity for scoped copy buffer barriers (covers typical 1–8 buffer copies
+/// with zero heap allocations; spills cleanly to `Vec` when larger).
+const INLINE_SCOPED_BARRIERS: usize = 8;
+
+#[inline]
+fn merge_barrier_masks(
+    prev_s: &mut [u32; 2],
+    prev_a: &mut [u32; 2],
+    stages: [u32; 2],
+    accesses: [u32; 2],
+) {
+    prev_s[0] = if prev_s[0] == sync::ALL || stages[0] == sync::ALL {
+        sync::ALL
+    } else {
+        prev_s[0] | stages[0]
+    };
+    prev_s[1] = if prev_s[1] == sync::ALL || stages[1] == sync::ALL {
+        sync::ALL
+    } else {
+        prev_s[1] | stages[1]
+    };
+    prev_a[0] = if prev_a[0] == access::COMMON || accesses[0] == access::COMMON {
+        access::COMMON
+    } else {
+        prev_a[0] | accesses[0]
+    };
+    prev_a[1] = if prev_a[1] == access::COMMON || accesses[1] == access::COMMON {
+        access::COMMON
+    } else {
+        prev_a[1] | accesses[1]
+    };
+}
+
+/// Deduplicates `(resource, stages, accesses)` entries into `out` in-place while merging masks
+/// for duplicate raw pointers, then sanitizes each entry for `compute`. Returns the deduped count.
+fn dedup_and_sanitize_inline<'a>(
+    entries: &[(&'a ID3D12Resource, [u32; 2], [u32; 2])],
+    out: &mut [(&'a ID3D12Resource, [u32; 2], [u32; 2])],
+    compute: bool,
+) -> usize {
+    let mut len = 0usize;
+    for &(res, stages, accesses) in entries {
+        let raw = res.as_raw();
+        if let Some(existing) = out[..len].iter_mut().find(|e| e.0.as_raw() == raw) {
+            merge_barrier_masks(&mut existing.1, &mut existing.2, stages, accesses);
+        } else {
+            out[len] = (res, stages, accesses);
+            len += 1;
+        }
+    }
+    for entry in &mut out[..len] {
+        let b = BufferBarrier::whole(entry.0, entry.1, entry.2, compute);
+        entry.1 = [b.sync_before, b.sync_after];
+        entry.2 = [b.access_before, b.access_after];
+    }
+    len
+}
+
 /// Emits scoped whole-buffer enhanced barriers (`D3D12_BARRIER_TYPE_BUFFER`) for one or
 /// more exact host buffers, avoiding a GPU-wide global barrier stall across unrelated
-/// render targets and textures. Deduplicates identical `ID3D12Resource` pointers.
+/// render targets and textures. Deduplicates identical `ID3D12Resource` pointers with zero
+/// heap allocations for `<= 8` buffers.
 fn emit_scoped_buffers(
     list: &HostList,
     kind: OwnWait,
@@ -894,48 +981,39 @@ fn emit_scoped_buffers(
     #[cfg(not(feature = "diagnostics"))]
     let _ = kind;
 
-    // Deduplicate by raw resource pointer while merging accesses if the same buffer appears twice.
-    let mut dedup_res: Vec<&ID3D12Resource> = Vec::with_capacity(entries.len());
-    let mut dedup_params: Vec<([u32; 2], [u32; 2])> = Vec::with_capacity(entries.len());
-    for &(res, stages, accesses) in entries {
-        let raw = res.as_raw();
-        if let Some(pos) = dedup_res.iter().position(|r| r.as_raw() == raw) {
-            let (prev_s, prev_a) = &mut dedup_params[pos];
-            prev_s[0] = if prev_s[0] == sync::ALL || stages[0] == sync::ALL {
-                sync::ALL
-            } else {
-                prev_s[0] | stages[0]
-            };
-            prev_s[1] = if prev_s[1] == sync::ALL || stages[1] == sync::ALL {
-                sync::ALL
-            } else {
-                prev_s[1] | stages[1]
-            };
-            prev_a[0] = if prev_a[0] == access::COMMON || accesses[0] == access::COMMON {
-                access::COMMON
-            } else {
-                prev_a[0] | accesses[0]
-            };
-            prev_a[1] = if prev_a[1] == access::COMMON || accesses[1] == access::COMMON {
-                access::COMMON
-            } else {
-                prev_a[1] | accesses[1]
-            };
-        } else {
-            dedup_res.push(res);
-            dedup_params.push((stages, accesses));
+    if entries.len() <= INLINE_SCOPED_BARRIERS {
+        let mut sanitized = [entries[0]; INLINE_SCOPED_BARRIERS];
+        let dedup_len = dedup_and_sanitize_inline(entries, &mut sanitized, compute);
+        let slice = &sanitized[..dedup_len];
+        if list.coalesce.push_buffer_barriers(list, slice) {
+            return;
         }
+        let first = BufferBarrier::whole(slice[0].0, slice[0].1, slice[0].2, false);
+        let mut raw_barriers = [first; INLINE_SCOPED_BARRIERS];
+        for (dst, &(res, stages, accesses)) in
+            raw_barriers[1..dedup_len].iter_mut().zip(&slice[1..])
+        {
+            *dst = BufferBarrier::whole(res, stages, accesses, false);
+        }
+        record_all(list.d3d_list_v7(), &[], &raw_barriers[..dedup_len], &[]);
+        return;
     }
 
+    // Spillover path for unusually wide (>8 buffer) copy barrier batches.
     let mut sanitized: Vec<(&ID3D12Resource, [u32; 2], [u32; 2])> =
-        Vec::with_capacity(dedup_res.len());
-    for (&res, &(stages, accesses)) in dedup_res.iter().zip(&dedup_params) {
-        let b = BufferBarrier::whole(res, stages, accesses, compute);
-        sanitized.push((
-            res,
-            [b.sync_before, b.sync_after],
-            [b.access_before, b.access_after],
-        ));
+        Vec::with_capacity(entries.len());
+    for &(res, stages, accesses) in entries {
+        let raw = res.as_raw();
+        if let Some(existing) = sanitized.iter_mut().find(|e| e.0.as_raw() == raw) {
+            merge_barrier_masks(&mut existing.1, &mut existing.2, stages, accesses);
+        } else {
+            sanitized.push((res, stages, accesses));
+        }
+    }
+    for entry in &mut sanitized {
+        let b = BufferBarrier::whole(entry.0, entry.1, entry.2, compute);
+        entry.1 = [b.sync_before, b.sync_after];
+        entry.2 = [b.access_before, b.access_after];
     }
     if list.coalesce.push_buffer_barriers(list, &sanitized) {
         return;
@@ -949,6 +1027,21 @@ fn emit_scoped_buffers(
 
 /// Scoped enhanced buffer barrier before a card-side copy touching `buffers`.
 pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) {
+    if buffers.is_empty() {
+        return;
+    }
+    if buffers.len() <= INLINE_SCOPED_BARRIERS {
+        let mut entries = [(
+            buffers[0],
+            [sync::ALL, sync::COPY],
+            [access::COMMON, access::COMMON],
+        ); INLINE_SCOPED_BARRIERS];
+        for (dst, &res) in entries.iter_mut().zip(buffers) {
+            dst.0 = res;
+        }
+        emit_scoped_buffers(list, OwnWait::AheadOfCopy, &entries[..buffers.len()]);
+        return;
+    }
     let entries: Vec<(&ID3D12Resource, [u32; 2], [u32; 2])> = buffers
         .iter()
         .map(|&res| {
@@ -983,7 +1076,39 @@ pub(crate) fn copy_buffers_after(
     dst_buffers: &[&ID3D12Resource],
     src_buffers: &[&ID3D12Resource],
 ) {
-    let mut entries = Vec::with_capacity(dst_buffers.len() + src_buffers.len());
+    let total = dst_buffers.len() + src_buffers.len();
+    if total == 0 {
+        return;
+    }
+    if total <= INLINE_SCOPED_BARRIERS {
+        let first = dst_buffers
+            .first()
+            .or_else(|| src_buffers.first())
+            .copied()
+            .unwrap();
+        let mut entries =
+            [(first, [sync::COPY, sync::ALL], [0u32, access::COMMON]); INLINE_SCOPED_BARRIERS];
+        let mut idx = 0usize;
+        for &dst in dst_buffers {
+            entries[idx] = (
+                dst,
+                [sync::COPY, sync::ALL],
+                [access::COPY_DEST, access::COMMON],
+            );
+            idx += 1;
+        }
+        for &src in src_buffers {
+            entries[idx] = (
+                src,
+                [sync::COPY, sync::ALL],
+                [access::COPY_SOURCE, access::COMMON],
+            );
+            idx += 1;
+        }
+        emit_scoped_buffers(list, OwnWait::BehindCopy, &entries[..total]);
+        return;
+    }
+    let mut entries = Vec::with_capacity(total);
     for &dst in dst_buffers {
         entries.push((
             dst,
@@ -1081,7 +1206,7 @@ pub(crate) fn sync_on(
     Ok(())
 }
 
-/// Emits periodic Omnissiah Frame Graph Phase 1 and Phase 3 telemetry lines when active.
+/// Emits periodic Frame Graph Phase 1 and Phase 3 telemetry lines when active.
 pub(crate) fn report_framegraph_line(frame_count: f64) {
     if !pegasus_framegraph::framegraph_enabled() || frame_count <= 0.0 {
         return;
@@ -1095,7 +1220,7 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
             0.0
         };
         tracing::info!(
-            "omnissiah: framegraph phase1: scoped={:.1}/f, globals_killed={:.1}/f ({:.1}%), globals_kept={:.1}/f, coalesced={:.1}/f [shadow={:.1} heapfeed={:.1} pieces={:.1} miss={:.1}]",
+            "framegraph: phase1: scoped={:.1}/f, globals_killed={:.1}/f ({:.1}%), globals_kept={:.1}/f, coalesced={:.1}/f [shadow={:.1} heapfeed={:.1} pieces={:.1} miss={:.1}]",
             s.scoped_buf_barriers as f64 / frame_count,
             s.global_barriers_killed as f64 / frame_count,
             killed_pct,
@@ -1116,7 +1241,7 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
         || s.async_waves_offloaded > 0
     {
         tracing::info!(
-            "omnissiah: framegraph phase3: dag_nodes={:.1}/f, dag_waves={:.1}/f, barriers_pruned={:.1}/f, opaque_fences={:.1}/f, tracked_cs={:.1}/f, buf_globals_pruned={:.1}/f, parallel_batches={:.1}/f, parallel_lists={:.1}/f, async_waves={:.1}/f",
+            "framegraph: phase3: dag_nodes={:.1}/f, dag_waves={:.1}/f, barriers_pruned={:.1}/f, opaque_fences={:.1}/f, tracked_cs={:.1}/f, buf_globals_pruned={:.1}/f, parallel_batches={:.1}/f, parallel_lists={:.1}/f, async_waves={:.1}/f",
             s.dag_nodes_compiled as f64 / frame_count,
             s.dag_waves_packed as f64 / frame_count,
             s.dag_barriers_pruned as f64 / frame_count,
@@ -1160,3 +1285,39 @@ mod pins;
 
 #[cfg(test)]
 mod cases;
+
+#[cfg(test)]
+#[test]
+fn merge_barrier_masks_unions_specific_bits_and_preserves_all_or_common() {
+    let mut s = [sync::COPY, sync::COMPUTE_SHADING];
+    let mut a = [access::COPY_DEST, access::SHADER_RESOURCE];
+    merge_barrier_masks(
+        &mut s,
+        &mut a,
+        [sync::ALL_SHADING, sync::DRAW],
+        [access::UNORDERED_ACCESS, access::CONSTANT_BUFFER],
+    );
+    assert_eq!(
+        s,
+        [
+            sync::COPY | sync::ALL_SHADING,
+            sync::COMPUTE_SHADING | sync::DRAW
+        ]
+    );
+    assert_eq!(
+        a,
+        [
+            access::COPY_DEST | access::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE | access::CONSTANT_BUFFER,
+        ]
+    );
+
+    merge_barrier_masks(
+        &mut s,
+        &mut a,
+        [sync::ALL, sync::COPY],
+        [access::COPY_SOURCE, access::COMMON],
+    );
+    assert_eq!(s[0], sync::ALL);
+    assert_eq!(a[1], access::COMMON);
+}

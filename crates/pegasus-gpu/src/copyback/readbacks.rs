@@ -665,21 +665,18 @@ pub(super) fn recorded(last: &HostList, outbound: Vec<Outbound>, frame: u64) {
     last.defer_readback_backs(waiting);
 }
 
+thread_local! {
+    static DIGEST_COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The digest of the object's guest bytes now, or `None` if they cannot be
 /// read. Hashes through a per-thread buffer so nothing is allocated per call
 /// once it has grown.
 fn guest_digest(object: &TrackedReadback) -> Option<Digest> {
-    thread_local! {
-        static BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    BYTES.with(|cell| {
-        let mut bytes = cell.borrow_mut();
+    DIGEST_COPY.with_borrow_mut(|bytes| {
         bytes.resize(object.size, 0);
-        if crate::host::read_title(object.base as *const u8, &mut bytes) {
-            Some(*blake3::hash(&bytes).as_bytes())
-        } else {
-            None
-        }
+        crate::host::read_title(object.base as *const u8, bytes)
+            .then(|| *blake3::hash(bytes).as_bytes())
     })
 }
 

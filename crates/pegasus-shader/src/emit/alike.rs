@@ -41,26 +41,8 @@ struct CfgTopology {
 impl CfgTopology {
     fn build(program: &Program, st: &Structured) -> Self {
         let block_count = program.blocks.len();
-        let rpo = ir::reverse_postorder(&program.blocks);
-        let mut rpo_rank = vec![usize::MAX; block_count];
-        for (pos, &blk) in rpo.iter().enumerate() {
-            rpo_rank[blk] = pos;
-        }
-        let reached: Vec<bool> = rpo_rank.iter().map(|&rank| rank != usize::MAX).collect();
-        let idom = ir::idoms(&program.blocks, &rpo, &rpo_rank);
-
-        let dominates = |anc: usize, mut cur: usize| -> bool {
-            loop {
-                if anc == cur {
-                    return true;
-                }
-                let parent = idom.get(cur).copied().unwrap_or(usize::MAX);
-                if parent == cur || parent == usize::MAX {
-                    return false;
-                }
-                cur = parent;
-            }
-        };
+        let tree = super::DomTree::build(&program.blocks);
+        let reached: Vec<bool> = tree.rank.iter().map(|&rank| rank != usize::MAX).collect();
 
         let successors = |blk: usize| -> Vec<usize> {
             match st.exits[blk] {
@@ -74,12 +56,12 @@ impl CfgTopology {
 
         // Discover natural loops by backward flood-fill from back-edge latches.
         let mut nat_loops = Vec::new();
-        for &hdr in &rpo {
+        for &hdr in &tree.rpo {
             let mut work: Vec<usize> = program.blocks[hdr]
                 .preds
                 .iter()
                 .copied()
-                .filter(|&pred| reached[pred] && dominates(hdr, pred))
+                .filter(|&pred| reached[pred] && tree.dominates(hdr, pred))
                 .collect();
             if work.is_empty() {
                 continue;
@@ -128,7 +110,7 @@ impl CfgTopology {
             if !reached[blk] || program.blocks[blk].phis.is_empty() {
                 continue;
             }
-            let dom_blk = idom[blk];
+            let dom_blk = tree.idom[blk];
             if dom_blk == usize::MAX || dom_blk == blk {
                 merge_zones.insert(blk, Vec::new());
                 continue;
@@ -160,7 +142,7 @@ impl CfgTopology {
         }
 
         Self {
-            rpo,
+            rpo: tree.rpo,
             reached,
             nat_loops,
             enclosing_loops,
@@ -615,21 +597,25 @@ pub(in crate::emit) fn find(
     }
 
     for (blk_id, block) in program.blocks.iter().enumerate() {
-        let is_live = topo.reached[blk_id];
-        for phi in &block.phis {
-            def_block.insert(phi.value, blk_id);
-            if is_live && !is_exec_reg(phi.reg) && !is_lane_mask_val(st, phi.value) {
-                uniform_vals.insert(phi.value);
+        let mut seed = |reg, value, writer: Option<&Inst>| {
+            def_block.insert(value, blk_id);
+            if !topo.reached[blk_id] || is_exec_reg(reg) {
+                return;
             }
-        }
-        for inst in &block.insts {
-            for &(reg, val) in &inst.writes {
-                def_block.insert(val, blk_id);
-                let track_val =
-                    !is_lane_mask_val(st, val) || is_valu_compare_write(st, inst, reg, val);
-                if is_live && track_val && !is_exec_reg(reg) {
-                    uniform_vals.insert(val);
-                }
+            // Only compare instructions can make an eligible lane mask.
+            if !is_lane_mask_val(st, value)
+                || writer.is_some_and(|inst| is_valu_compare_write(st, inst, reg, value))
+            {
+                uniform_vals.insert(value);
+            }
+        };
+        block
+            .phis
+            .iter()
+            .for_each(|phi| seed(phi.reg, phi.value, None));
+        for writer in &block.insts {
+            for &(reg, value) in &writer.writes {
+                seed(reg, value, Some(writer));
             }
         }
     }
@@ -701,14 +687,14 @@ pub(in crate::emit) fn find(
                     .find(|&(&start, ref sec)| inst_pos > start && inst_pos < sec.end)
                 {
                     for &(_, written) in &inst.writes {
-                        let shape_ok = match sec.shapes.get(&written) {
-                            Some(wave::Shape::K(_)) => true,
-                            Some(&wave::Shape::Value(inner)) => state.holds(inner, blk_id),
-                            Some(wave::Shape::Active(..) | wave::Shape::ActiveF64(..)) => {
+                        let shape_ok = sec.shapes.get(&written).is_some_and(|shape| match *shape {
+                            wave::Shape::K(_) => true,
+                            wave::Shape::Value(inner) => state.holds(inner, blk_id),
+                            wave::Shape::Active(..) | wave::Shape::ActiveF64(..) => {
                                 state.all[blk_id]
                             }
-                            _ => false,
-                        };
+                            wave::Shape::Masked(..) | wave::Shape::Prefix(..) => false,
+                        });
                         if !shape_ok && state.uniform_vals.contains(&written) {
                             pruned.push(written);
                         }

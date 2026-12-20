@@ -30,6 +30,7 @@ pub struct ExtractReport {
     pub files_extracted: usize,
     pub bytes_extracted: u64,
     pub self_updated: bool,
+    pub newly_created_files: Vec<PathBuf>,
 }
 
 /// Validates a ZIP member relative path against Zip-Slip traversal, absolute paths, drive letters,
@@ -294,59 +295,244 @@ fn inflate_raw_deflate(compressed: &[u8], expected_len: usize) -> Result<(Vec<u8
     }
 }
 
-/// Official DLSS packs have a much narrower format than portable updates.
-/// Walk the central and local records in lockstep. No ZIP64, descriptors,
-/// extra fields, padding, directory entries, links or unindexed payloads.
-/// Only caller-supplied static DLL names ever reach the staging writer.
+/// Test helper exercising [`read_dlss_pack_reader`] over an in-memory ZIP slice.
+#[cfg(test)]
 pub(crate) fn read_dlss_pack(
     zip: &[u8],
     files: &[&'static str],
     mut stage: impl FnMut(&'static str, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let end = zip.len().checked_sub(22).context("Missing ZIP trailer")?;
-    let eocd = &zip[end..];
-    let count = files.len() + 1; // Every official pack includes README.txt.
-    let offset = read_u32_le(eocd, 16)? as usize;
+    let cancel = AtomicBool::new(false);
+    let mut cursor = std::io::Cursor::new(zip);
+    read_dlss_pack_reader(
+        &mut cursor,
+        zip.len() as u64,
+        files,
+        &cancel,
+        |name, write_payload| {
+            let mut buf = Vec::new();
+            write_payload(&mut buf)?;
+            stage(name, &buf)
+        },
+    )
+}
+
+// Structural check only. Provenance comes from the pinned release and SHA256SUMS.
+fn validate_x64_dll_header(head: &[u8], total_len: usize) -> Result<()> {
+    let pe = read_u32_le(head, 0x3c)? as usize;
+    let header = head.get(pe..).context("Invalid PE offset")?;
+    let opt_size = usize::from(read_u16_le(header, 20)?);
+    let sections = usize::from(read_u16_le(header, 6)?);
+    let total_headers = pe
+        .checked_add(24)
+        .and_then(|v| v.checked_add(opt_size))
+        .and_then(|v| v.checked_add(40 * sections))
+        .context("PE header overflow")?;
     ensure!(
-        read_u32_le(eocd, 0)? == SIG_EOCD
-            && read_u32_le(eocd, 4)? == 0
-            && usize::from(read_u16_le(eocd, 8)?) == count
-            && usize::from(read_u16_le(eocd, 10)?) == count
-            && offset + read_u32_le(eocd, 12)? as usize == end
-            && read_u16_le(eocd, 20)? == 0,
+        head.starts_with(b"MZ")
+            && pe >= 64
+            && header.starts_with(b"PE\0\0")
+            && read_u16_le(header, 4)? == 0x8664
+            && sections > 0
+            && read_u16_le(header, 22)? & 0x2002 == 0x2002
+            && read_u16_le(header, 24)? == 0x20b
+            && opt_size >= 112
+            && total_headers <= total_len,
+        "Expected an x64 DLL"
+    );
+    Ok(())
+}
+
+fn stream_store_exact<R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u32> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = expected_len;
+    let mut crc = 0u32;
+    while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("DLSS installation cancelled.");
+        }
+        let to_read = remaining.min(buf.len());
+        reader.read_exact(&mut buf[..to_read])?;
+        crc = zlib_rs::crc32::crc32(crc, &buf[..to_read]);
+        on_chunk(&buf[..to_read])?;
+        remaining -= to_read;
+    }
+    Ok(crc)
+}
+
+fn stream_deflate_exact<R: Read>(
+    reader: &mut R,
+    compressed_len: usize,
+    expected_len: usize,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u32> {
+    let mut state = zlib_rs::Inflate::new(false, 15);
+    let mut in_buf = [0u8; 64 * 1024];
+    let mut out_buf = [0u8; 64 * 1024];
+    let mut remaining_in = compressed_len;
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut crc = 0u32;
+    let mut total_written = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("DLSS installation cancelled.");
+        }
+        if in_pos == in_len && remaining_in > 0 {
+            let to_read = remaining_in.min(in_buf.len());
+            reader.read_exact(&mut in_buf[..to_read])?;
+            remaining_in -= to_read;
+            in_pos = 0;
+            in_len = to_read;
+        }
+        let before_in = state.total_in();
+        let before_out = state.total_out();
+        let status = state
+            .decompress(
+                &in_buf[in_pos..in_len],
+                &mut out_buf,
+                zlib_rs::InflateFlush::NoFlush,
+            )
+            .map_err(|e| anyhow::anyhow!("deflate decode error: {e:?}"))?;
+        let consumed = (state.total_in() - before_in) as usize;
+        let produced = (state.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > 0 {
+            total_written = total_written
+                .checked_add(produced)
+                .context("deflate size overflow")?;
+            ensure!(
+                total_written <= expected_len,
+                "deflate stream exceeded expected uncompressed size ({expected_len} bytes)"
+            );
+            crc = zlib_rs::crc32::crc32(crc, &out_buf[..produced]);
+            on_chunk(&out_buf[..produced])?;
+        }
+        match status {
+            zlib_rs::Status::StreamEnd => {
+                ensure!(
+                    total_written == expected_len
+                        && state.total_in() as usize == compressed_len
+                        && remaining_in == 0
+                        && in_pos == in_len,
+                    "Trailing data or size mismatch in DLSS stream"
+                );
+                return Ok(crc);
+            }
+            zlib_rs::Status::Ok if consumed > 0 || produced > 0 => {}
+            zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
+                bail!("truncated or corrupt deflate stream");
+            }
+        }
+    }
+}
+
+/// Streaming file-backed equivalent of [`read_dlss_pack`] that enforces identical
+/// lockstep central/local directory invariants without buffering the entire archive
+/// or decompressed DLL payloads in RAM.
+pub(crate) fn read_dlss_pack_reader<R, F>(
+    reader: &mut R,
+    total_len: u64,
+    files: &[&'static str],
+    cancel: &AtomicBool,
+    mut stage_member: F,
+) -> Result<()>
+where
+    R: Read + Seek,
+    F: FnMut(&'static str, &mut dyn FnMut(&mut dyn Write) -> Result<()>) -> Result<()>,
+{
+    const PE_HEADER_CAPTURE: usize = 64 * 1024;
+    let total_usize =
+        usize::try_from(total_len).context("DLSS archive exceeds 32-bit ZIP limit")?;
+    ensure!(
+        total_len <= u64::from(u32::MAX),
+        "ZIP64 DLSS packs are unsupported"
+    );
+    let end = total_usize.checked_sub(22).context("Missing ZIP trailer")?;
+    reader.seek(SeekFrom::Start(end as u64))?;
+    let mut eocd = [0u8; 22];
+    reader.read_exact(&mut eocd)?;
+
+    let count = files.len() + 1;
+    let cd_size = read_u32_le(&eocd, 12)? as usize;
+    let cd_offset = read_u32_le(&eocd, 16)? as usize;
+    ensure!(
+        read_u32_le(&eocd, 0)? == SIG_EOCD
+            && read_u32_le(&eocd, 4)? == 0
+            && usize::from(read_u16_le(&eocd, 8)?) == count
+            && usize::from(read_u16_le(&eocd, 10)?) == count
+            && cd_offset.checked_add(cd_size) == Some(end)
+            && read_u16_le(&eocd, 20)? == 0,
         "Invalid DLSS pack directory"
     );
-    let mut cd = &zip[offset..end];
-    let mut local = &zip[..offset];
+
+    ensure!(
+        cd_size <= 64 * 1024,
+        "DLSS central directory unexpectedly large"
+    );
+    reader.seek(SeekFrom::Start(cd_offset as u64))?;
+    let mut cd_buf = vec![0u8; cd_size];
+    reader.read_exact(&mut cd_buf)?;
+
+    let mut cd = cd_buf.as_slice();
+    let mut expected_local_off = 0usize;
     let mut remaining = files.to_vec();
     remaining.push("README.txt");
+
     for _ in 0..count {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("DLSS installation cancelled.");
+        }
+        ensure!(cd.len() >= 46, "Truncated DLSS central directory");
         let method = read_u16_le(cd, 10)?;
         let flags = read_u16_le(cd, 8)?;
+        let expected_crc = read_u32_le(cd, 16)?;
         let attrs = read_u32_le(cd, 38)?;
         let name_len = usize::from(read_u16_le(cd, 28)?);
         let compressed = read_u32_le(cd, 20)? as usize;
         let decoded = read_u32_le(cd, 24)? as usize;
+        let local_off = read_u32_le(cd, 42)? as usize;
+
         ensure!(
             read_u32_le(cd, 0)? == SIG_CENTRAL_DIR
                 && matches!(method, METHOD_STORE | METHOD_DEFLATE)
-                && flags & !0x0806 == 0 // UTF-8 and compression level bits
+                && flags & !0x0806 == 0
                 && (method == METHOD_DEFLATE || flags & 6 == 0)
-                && attrs & 0x0410 == 0 // no Windows reparse points or directories
-                && matches!(attrs >> 28, 0 | 8) // no Unix links or special files
-                && read_u32_le(cd, 30)? == 0 // no extra field or comment
+                && attrs & 0x0410 == 0
+                && matches!(attrs >> 28, 0 | 8)
+                && read_u32_le(cd, 30)? == 0
                 && read_u16_le(cd, 34)? == 0
-                && read_u32_le(cd, 42)? as usize == offset - local.len()
-                && read_u32_le(local, 0)? == SIG_LOCAL_HEADER
-                && local.get(4..30) == cd.get(6..32),
+                && local_off == expected_local_off,
             "Unsupported DLSS ZIP record"
         );
-        let name = cd.get(46..46 + name_len).context("Invalid pack filename")?;
+        let cd_name = cd.get(46..46 + name_len).context("Invalid pack filename")?;
+
+        let local_end = expected_local_off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(compressed))
+            .context("DLSS local entry overflow")?;
+        ensure!(local_end <= cd_offset, "Truncated DLSS pack");
+
+        reader.seek(SeekFrom::Start(expected_local_off as u64))?;
+        let mut lfh = [0u8; 30];
+        reader.read_exact(&mut lfh)?;
         ensure!(
-            local.get(30..30 + name_len) == Some(name),
-            "Inconsistent ZIP names"
+            read_u32_le(&lfh, 0)? == SIG_LOCAL_HEADER && lfh.get(4..30) == cd.get(6..32),
+            "Unsupported DLSS ZIP record"
         );
-        let filename = name
+        let mut local_name = vec![0u8; name_len];
+        reader.read_exact(&mut local_name)?;
+        ensure!(local_name.as_slice() == cd_name, "Inconsistent ZIP names");
+
+        let filename = cd_name
             .strip_prefix(b"bin/dlss/")
             .context("Unexpected pack path")?;
         let index = remaining
@@ -357,52 +543,55 @@ pub(crate) fn read_dlss_pack(
         let readme = dest == "README.txt";
         let limit = if readme { 64 * 1024 } else { 256 * 1024 * 1024 };
         ensure!((1..=limit).contains(&decoded), "Invalid DLSS member size");
-        let start = 30 + name_len;
-        let raw = local
-            .get(start..start + compressed)
-            .context("Truncated DLSS pack")?;
-        let inflated;
-        let bytes = if method == METHOD_DEFLATE {
-            let consumed;
-            (inflated, consumed) = inflate_raw_deflate(raw, decoded)?;
-            ensure!(consumed == raw.len(), "Trailing data after DLSS stream");
-            inflated.as_slice()
-        } else {
-            raw
-        };
-        ensure!(
-            bytes.len() == decoded && zlib_rs::crc32::crc32(0, bytes) == read_u32_le(cd, 16)?,
-            "Corrupt DLSS pack member"
-        );
-        if !readme {
-            validate_x64_dll(bytes)?;
-            stage(dest, bytes)?;
+        if method == METHOD_STORE {
+            ensure!(compressed == decoded, "Corrupt DLSS pack member");
         }
-        local = &local[start + compressed..];
+
+        if readme {
+            let actual_crc = if method == METHOD_DEFLATE {
+                stream_deflate_exact(reader, compressed, decoded, cancel, |_| Ok(()))?
+            } else {
+                stream_store_exact(reader, decoded, cancel, |_| Ok(()))?
+            };
+            ensure!(actual_crc == expected_crc, "Corrupt DLSS pack member");
+        } else {
+            let mut stream_err: Option<anyhow::Error> = None;
+            stage_member(dest, &mut |sink: &mut dyn Write| {
+                let mut head = Vec::with_capacity(decoded.min(PE_HEADER_CAPTURE));
+                let mut on_chunk = |chunk: &[u8]| -> Result<()> {
+                    if head.len() < PE_HEADER_CAPTURE {
+                        let take = (PE_HEADER_CAPTURE - head.len()).min(chunk.len());
+                        head.extend_from_slice(&chunk[..take]);
+                    }
+                    sink.write_all(chunk)?;
+                    Ok(())
+                };
+                let crc_res = if method == METHOD_DEFLATE {
+                    stream_deflate_exact(reader, compressed, decoded, cancel, &mut on_chunk)
+                } else {
+                    stream_store_exact(reader, decoded, cancel, &mut on_chunk)
+                };
+                match crc_res {
+                    Ok(actual_crc) => {
+                        ensure!(actual_crc == expected_crc, "Corrupt DLSS pack member");
+                        validate_x64_dll_header(&head, decoded)?;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        stream_err = Some(e);
+                        Err(anyhow::anyhow!("Corrupt DLSS pack member"))
+                    }
+                }
+            })
+            .map_err(|e| stream_err.unwrap_or(e))?;
+        }
+
+        expected_local_off = local_end;
         cd = &cd[46 + name_len..];
     }
-    ensure!(cd.is_empty() && local.is_empty(), "Unexpected ZIP contents");
-    Ok(())
-}
-
-// Structural check only. Provenance comes from the pinned release and SHA256SUMS.
-fn validate_x64_dll(bytes: &[u8]) -> Result<()> {
-    let pe = read_u32_le(bytes, 0x3c)? as usize;
-    let header = bytes.get(pe..).context("Invalid PE offset")?;
     ensure!(
-        bytes.starts_with(b"MZ")
-            && pe >= 64
-            && header.starts_with(b"PE\0\0")
-            && read_u16_le(header, 4)? == 0x8664
-            && read_u16_le(header, 6)? > 0
-            && read_u16_le(header, 22)? & 0x2002 == 0x2002
-            && read_u16_le(header, 24)? == 0x20b
-            && read_u16_le(header, 20)? >= 112
-            && header.len()
-                >= 24
-                    + usize::from(read_u16_le(header, 20)?)
-                    + 40 * usize::from(read_u16_le(header, 6)?),
-        "Expected an x64 DLL"
+        cd.is_empty() && expected_local_off == cd_offset,
+        "Unexpected ZIP contents"
     );
     Ok(())
 }
@@ -568,7 +757,11 @@ where
             );
         }
 
+        let existed_before = dest.exists();
         let replaced_locked = write_file_with_self_update(&dest, &decoded)?;
+        if !existed_before {
+            report.newly_created_files.push(target_rel);
+        }
         report.self_updated |= replaced_locked;
         report.files_extracted += 1;
         report.bytes_extracted += decoded.len() as u64;

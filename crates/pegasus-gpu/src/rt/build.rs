@@ -1486,11 +1486,7 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
                 crate::pegasus_async::note_inline_fallback();
             }
             hl.mark_reads_rt();
-            let raw_cmd = hl.d3d_list();
-            let Ok(l4) = raw_cmd.cast::<ID3D12GraphicsCommandList4>() else {
-                gone(records, into);
-                return;
-            };
+            let l4 = hl.d3d_list_v7();
             hl.barrier_recorded();
             hl.mark_non_pure_barrier();
             // SAFETY: an open title_list; structures and pool live while the title_list holds them.
@@ -1499,7 +1495,7 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
                 l4.CopyRaytracingAccelerationStructure(dest_gpu, from_address, how);
             }
             if let Some((from_slice, to_slice)) = copies_positions {
-                copy_positions_on(&setup.copies, raw_cmd, from_slice, to_slice);
+                copy_positions_on(&setup.copies, l4, from_slice, to_slice);
                 hl.hold(Box::new([Arc::clone(from_slice), Arc::clone(to_slice)]));
                 // The copy pass replaced the list's compute bindings.
                 let () = state.compute_state_taken();
@@ -2345,17 +2341,14 @@ fn record_batch(
         for (copy, at, len) in &scratch_refreshes {
             copy.refresh(hl, *at, *len, Ask::sized(Asker::RtRange, *len));
         }
-        let raw_cmd = hl.d3d_list();
-        let Ok(l4) = raw_cmd.cast::<ID3D12GraphicsCommandList4>() else {
-            return;
-        };
+        let list_v7 = hl.d3d_list_v7();
         let fold_instance_wait = crate::perf_flags::opt_rt_barriers()
             && can_fold_instance_wait(&tasks, &scratch_refreshes);
         let (ran_pass, ran_omm_heaps, _) = record_jobs_on(
             setup,
             hl,
-            raw_cmd,
-            &l4,
+            list_v7,
+            list_v7,
             None,
             tasks,
             rehydrate,

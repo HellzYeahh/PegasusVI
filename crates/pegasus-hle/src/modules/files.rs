@@ -353,24 +353,89 @@ impl ResolvedWidePath {
     }
 }
 
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+const IO_REPARSE_TAG_PROJFS: u32 = 0x9000_001C;
+
+/// Permits non-redirecting Windows cloud/projection placeholders (`IO_REPARSE_TAG_CLOUD*`
+/// and `IO_REPARSE_TAG_PROJFS`) while rejecting symlinks (`0xA000000C`), junctions/mount points
+/// (`0xA0000003`), WSL symlinks (`0xA000001D`), and unknown non-cloud reparse tags.
+fn is_permitted_reparse_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_PROJFS
+}
+
+/// Inspects a Windows reparse point's actual tag via `FindFirstFileW` (`dwReserved0`).
+fn is_unsafe_reparse_point(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW as win32_find_first_file_w,
+        WIN32_FIND_DATAW,
+    };
+
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && wide.last().copied().is_some_and(is_wide_sep) {
+        wide.pop();
+    }
+    wide.push(0);
+    // SAFETY: `WIN32_FIND_DATAW` is POD and `wide` is NUL-terminated UTF-16.
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { win32_find_first_file_w(wide.as_ptr(), &mut find_data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return true;
+    }
+    // SAFETY: `handle` is valid and non-INVALID_HANDLE_VALUE.
+    unsafe { FindClose(handle) };
+    if find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    !is_permitted_reparse_tag(find_data.dwReserved0)
+}
+
+/// Zero-allocation UTF-16 suffix check for `.ttpf` (case-insensitive ASCII).
+#[inline]
+fn has_ttpf_suffix_utf16(request: &[u16]) -> bool {
+    const SUFFIX: [u8; 5] = *b".ttpf";
+    let Some(tail) = request.len().checked_sub(5).and_then(|s| request.get(s..)) else {
+        return false;
+    };
+    tail.iter().zip(SUFFIX).all(|(&unit, expected)| {
+        u8::try_from(unit).is_ok_and(|b| b.to_ascii_lowercase() == expected)
+    })
+}
+
+/// Resolves the runtime root from `pegasus.exe`, supporting both `<root>/bin/pegasus.exe`
+/// and flat `<root>/pegasus.exe` layouts.
+fn runtime_root_from_exe(exe_path: &Path) -> Option<std::path::PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    if exe_dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        exe_dir.parent().map(Path::to_path_buf)
+    } else {
+        Some(exe_dir.to_path_buf())
+    }
+}
+
 /// Whole TTDB files only. The caller has already resolved a mounted path.
 /// Keep the original available for a missing, locked or unreadable override.
 fn ttdb_override(root: &Path, request: &[u16]) -> Option<Vec<u16>> {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
+    if !has_ttpf_suffix_utf16(request) {
+        return None;
+    }
     let path = String::from_utf16(
         request
             .strip_prefix(&VERBATIM_WIDE_PREFIX)
             .unwrap_or(request),
     )
     .ok()?;
-    if !path
-        .get(path.len().checked_sub(5)?..)?
-        .eq_ignore_ascii_case(".ttpf")
-    {
-        return None;
-    }
     let mut parts = path.split(['/', '\\']);
     if !parts.next()?.eq_ignore_ascii_case("G:")
         || !parts.next()?.eq_ignore_ascii_case("data")
@@ -401,7 +466,7 @@ fn ttdb_override(root: &Path, request: &[u16]) -> Option<Vec<u16>> {
         }
         candidate.push(part);
         let info = candidate.symlink_metadata().ok()?;
-        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if is_unsafe_reparse_point(&candidate, &info) {
             return None;
         }
     }
@@ -444,11 +509,15 @@ fn resolve_wide_for_open(
     };
     let resolved = translate(path_slice);
     log_path_translation(path_slice, resolved.as_deref());
-    let alternate = if read_only && resolved.is_some() {
+    let alternate = if read_only && resolved.is_some() && has_ttpf_suffix_utf16(path_slice) {
         static RUNTIME_ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> =
             std::sync::OnceLock::new();
         RUNTIME_ROOT
-            .get_or_init(|| Some(std::env::current_exe().ok()?.parent()?.parent()?.to_owned()))
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok()?;
+                let root = runtime_root_from_exe(&exe)?;
+                root.join(r"mods\vfs\data\ttdb").is_dir().then_some(root)
+            })
             .as_deref()
             .and_then(|root| ttdb_override(root, path_slice))
     } else {
@@ -1210,5 +1279,45 @@ mod vfs_tests {
             decode_zwide(&narrow_res),
             r"C:\PegasusSandbox\content\data.rpf"
         );
+    }
+
+    #[test]
+    fn ttpf_suffix_runtime_root_and_reparse_tags_are_classified_cleanly() {
+        assert!(has_ttpf_suffix_utf16(&encode_wide(r"G:\data\ttdb\a.ttpf")));
+        assert!(has_ttpf_suffix_utf16(&encode_wide(r"G:\data\ttdb\A.TTPF")));
+        assert!(!has_ttpf_suffix_utf16(&encode_wide(r"G:\data\world.rpf")));
+        assert!(!has_ttpf_suffix_utf16(&encode_wide("ttpf")));
+
+        assert_eq!(
+            runtime_root_from_exe(Path::new(r"C:\PegasusVI\bin\pegasus.exe")),
+            Some(std::path::PathBuf::from(r"C:\PegasusVI"))
+        );
+        assert_eq!(
+            runtime_root_from_exe(Path::new(r"C:\PegasusVI\BIN\pegasus.exe")),
+            Some(std::path::PathBuf::from(r"C:\PegasusVI"))
+        );
+        assert_eq!(
+            runtime_root_from_exe(Path::new(r"C:\PegasusVI\pegasus.exe")),
+            Some(std::path::PathBuf::from(r"C:\PegasusVI"))
+        );
+
+        for allowed in [
+            0x9000_001A,
+            0x9000_101A,
+            0x9000_601A,
+            0x9000_F01A,
+            0x9000_001C,
+        ] {
+            assert!(is_permitted_reparse_tag(allowed), "{allowed:#x}");
+        }
+        for rejected in [
+            0xA000_0003,
+            0xA000_000C,
+            0xA000_001D,
+            0x8000_001B,
+            0x9000_0000,
+        ] {
+            assert!(!is_permitted_reparse_tag(rejected), "{rejected:#x}");
+        }
     }
 }

@@ -127,7 +127,12 @@ impl<'a> DxilProgram<'a> {
     pub fn xbox_extras(&self) -> XboxExtras {
         XboxExtras {
             xdat: self.prefix.starts_with(b"XDAT"),
-            xbop: self.trailer.windows(4).any(|w| w == b"xbop"),
+            // The options marker may be unaligned, including after another 'x'.
+            xbop: self
+                .trailer
+                .split(|&byte| byte == b'x')
+                .skip(1)
+                .any(|suffix| suffix.starts_with(b"bop")),
         }
     }
 }
@@ -149,6 +154,10 @@ fn program_relative_ranges() {
         }
     );
     assert_eq!(xbox.trailer, b"xbop");
+    for (trailer, found) in [(b"xxbop".as_slice(), true), (b"bopxbo", false)] {
+        let embedded = DxilProgram { trailer, ..xbox };
+        assert_eq!(embedded.xbox_extras().xbop, found);
+    }
     for end in 0..36 {
         assert!(DxilProgram::parse(&data[..end]).is_err());
     }

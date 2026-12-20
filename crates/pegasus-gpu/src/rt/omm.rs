@@ -1722,11 +1722,11 @@ pub(crate) fn trim_to_pressure() {
 // 7. Dual-Heap SM 6.6 GPU OMM Baker Pipeline (`omm_bake_1m_cs66` + `omm_bake_2m_cs66`)
 // =================================================================================================
 
-/// Compiled dual-heap SM 6.6 OMM baker root signature + PSOs created once during `rt/device.rs` setup.
+/// Compiled SM 6.6 OMM baker root signature + active-heap PSO created once during `rt/device.rs` setup.
 pub(super) struct OmmBaker {
     signature: ID3D12RootSignature,
-    pso_1m: ID3D12PipelineState,
-    pso_2m: ID3D12PipelineState,
+    pso_1m: Option<ID3D12PipelineState>,
+    pso_2m: Option<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 root signatures and PSOs are immutable and free-threaded.
@@ -1734,11 +1734,18 @@ unsafe impl Send for OmmBaker {}
 unsafe impl Sync for OmmBaker {}
 
 impl OmmBaker {
-    /// Builds the `ResourceDescriptorHeap` compute root signature and both 1M / 2M SM 6.6 PSOs.
+    /// Builds the `ResourceDescriptorHeap` compute root signature and ONLY the active heap size's
+    /// SM 6.6 PSO (`1M` or `2M`), wrapped in `seh_guard` so driver compiler AVs degrade cleanly.
     pub(super) fn create(device: &ID3D12Device) -> Option<Self> {
         if crate::agility12::max_shader_model() < 0x66 {
             return None;
         }
+        crate::descriptor::host::probe_view_limit();
+        let active_is_2m =
+            pegasus_shader::emit::view_heap_limit() >= crate::descriptor::host::PORTABLE_VIEWS;
+        let seh_on = crate::pipeline::seh_guard::is_guard_enabled_for(
+            crate::host::host().is_some_and(|h| h.is_nvidia()),
+        );
         let params = [
             crate::host::root_constants(0, 16),
             crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
@@ -1804,8 +1811,15 @@ impl OmmBaker {
                 },
                 ..Default::default()
             };
-            // SAFETY: root signature and static bytecode slice outlive the call.
-            match unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) } {
+            match crate::pipeline::seh_guard::create_pso_guarded(
+                label,
+                "compute-omm",
+                seh_on,
+                || {
+                    // SAFETY: root signature and static bytecode slice outlive the call.
+                    unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) }
+                },
+            ) {
                 Ok(pso) => Some(pso),
                 Err(error) => {
                     tracing::warn!(pass = label, %error, "rt omm: failed to create OMM bake PSO");
@@ -1814,8 +1828,11 @@ impl OmmBaker {
             }
         };
 
-        let pso_1m = make_pso(OMM_BAKE_1M_DXIL, "omm_bake_1m_cs66")?;
-        let pso_2m = make_pso(OMM_BAKE_2M_DXIL, "omm_bake_2m_cs66")?;
+        let (pso_1m, pso_2m) = if active_is_2m {
+            (None, Some(make_pso(OMM_BAKE_2M_DXIL, "omm_bake_2m_cs66")?))
+        } else {
+            (Some(make_pso(OMM_BAKE_1M_DXIL, "omm_bake_1m_cs66")?), None)
+        };
         Some(Self {
             signature,
             pso_1m,
@@ -1994,6 +2011,13 @@ pub(super) fn execute_bake_batch(
     for (slot_idx, item) in planned.into_iter().enumerate() {
         let req = item.req;
         let is_2m = req.access.heap_size > 1_000_000;
+        let Some(pso) = (if is_2m {
+            baker.pso_2m.as_ref()
+        } else {
+            baker.pso_1m.as_ref()
+        }) else {
+            continue;
+        };
         let heap_raw = req.access.view_heap.as_raw() as usize;
 
         // Allocate persistent buffers if full OMM mode.
@@ -2034,7 +2058,6 @@ pub(super) fn execute_bake_batch(
             ran_heaps = true;
         }
         if bound_2m != Some(is_2m) {
-            let pso = if is_2m { &baker.pso_2m } else { &baker.pso_1m };
             // SAFETY: matching root signature already bound above.
             unsafe { cmd.SetPipelineState(pso) };
             bound_2m = Some(is_2m);

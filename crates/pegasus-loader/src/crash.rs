@@ -140,6 +140,10 @@ fn snapshot_title_output() -> String {
         .unwrap_or_default()
 }
 
+fn format_crash_record(unix_secs: u64, pid: u32, payload: &str) -> String {
+    format!("unix time {unix_secs}, process {pid}\n{payload}\n")
+}
+
 fn persist_crash_record(payload: &str) {
     let Some(path) = CRASH_LOG_FILE.get() else {
         return;
@@ -147,16 +151,13 @@ fn persist_crash_record(payload: &str) {
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs());
+    let record = format_crash_record(unix_secs, std::process::id(), payload);
     let opened = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path);
     if let Ok(mut file) = opened {
-        let _ = writeln!(
-            file,
-            "unix time {unix_secs}, process {}\n{payload}",
-            std::process::id()
-        );
+        let _ = file.write_all(record.as_bytes());
     }
 }
 
@@ -822,8 +823,11 @@ fn describe_vm_region(address: usize) -> String {
 
 #[cfg(test)]
 mod crash_unit_tests {
+    use std::io::Write;
+
     use super::{
-        Aligned16, RecentTitleLog, amd_fallback, describe_vm_region, locate, win_base, win_dbg,
+        Aligned16, RecentTitleLog, amd_fallback, describe_vm_region, format_crash_record, locate,
+        win_base, win_dbg,
     };
 
     #[repr(align(32))]
@@ -920,5 +924,56 @@ mod crash_unit_tests {
         let stack_var = 0u64;
         let desc = describe_vm_region(&raw const stack_var as usize);
         assert_eq!(desc, "read-write");
+    }
+
+    #[test]
+    fn crash_record_is_formatted_as_single_atomic_payload() {
+        let formatted = format_crash_record(1_700_000_000, 4242, "line1\nline2");
+        assert_eq!(
+            formatted,
+            "unix time 1700000000, process 4242\nline1\nline2\n"
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "pegasus-atomic-crash-log-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::thread::scope(|s| {
+            for tid in 0..4u32 {
+                let p = path.clone();
+                s.spawn(move || {
+                    for iter in 0..8u32 {
+                        let rec = format_crash_record(
+                            100 + u64::from(iter),
+                            tid,
+                            &format!("worker-{tid}-iter-{iter}"),
+                        );
+                        let mut f = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&p)
+                            .unwrap();
+                        f.write_all(rec.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 4 * 8 * 2);
+        for pair in lines.chunks_exact(2) {
+            assert!(
+                pair[0].starts_with("unix time "),
+                "interleaved header: {:?}",
+                pair
+            );
+            assert!(
+                pair[1].starts_with("worker-"),
+                "interleaved body: {:?}",
+                pair
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

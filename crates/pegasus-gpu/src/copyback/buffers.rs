@@ -147,14 +147,13 @@ struct Shelf {
 }
 
 impl Shelf {
-    /// A zeroed shelf of `bytes` bytes (one at least on the card), mapped.
-    fn open(bytes: u64) -> Option<Shelf> {
-        let host = crate::host::host()?;
-        let readback_heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let wanted = D3D12_RESOURCE_DESC {
+    /// Allocate on the readback heap. Mapping and accounting follow only on success.
+    fn allocate(
+        device: &ID3D12Device,
+        heap: &D3D12_HEAP_PROPERTIES,
+        bytes: u64,
+    ) -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes.max(1),
             Height: 1,
@@ -167,27 +166,35 @@ impl Shelf {
             },
             ..Default::default()
         };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: a plain committed buffer in the readback heap.
-        let created = unsafe {
-            host.device.CreateCommittedResource(
-                &readback_heap,
+        let mut buffer = None;
+        // SAFETY: a committed copy destination described by the local buffer and heap descriptors.
+        unsafe {
+            device.CreateCommittedResource(
+                heap,
                 D3D12_HEAP_FLAG_NONE,
-                &wanted,
+                &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
-                &mut made,
+                &mut buffer,
             )
-        };
-        if let Err(why) = created {
+        }.inspect_err(|why| {
             warn_first_time!(
                 error = %why,
                 size = bytes,
                 "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)"
             );
-            return None;
-        }
-        let resource = made?;
+        }).ok()?;
+        buffer
+    }
+
+    /// A zeroed shelf of `bytes` bytes (one at least on the card), mapped.
+    fn open(bytes: u64) -> Option<Shelf> {
+        let host = crate::host::host()?;
+        let readback_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let resource = Self::allocate(&host.device, &readback_heap, bytes)?;
         let mut cpu = std::ptr::null_mut();
         // SAFETY: our readback buffer, mapped once for its whole life so any
         // part of it may be read at any time; zeroed before anyone sees it.
@@ -361,6 +368,46 @@ pub fn texture_buffer(texture: usize, reader: ReadbackCase) -> Result<usize, &'s
     })
 }
 
+/// Query exactly one subresource. Only mirrors request the unpadded byte count.
+fn copy_rows(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    subresource: u32,
+    total: Option<&mut u64>,
+) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32) {
+    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0;
+    // SAFETY: one output for each requested field, starting at offset zero.
+    unsafe {
+        device.GetCopyableFootprints(
+            desc,
+            subresource,
+            1,
+            0,
+            Some(&raw mut layout),
+            Some(&raw mut rows),
+            None,
+            total.map(std::ptr::from_mut),
+        );
+    }
+    (layout, rows)
+}
+
+fn padded_bytes(layout: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> u64 {
+    let footprint = &layout.Footprint;
+    u64::from(footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Depth.max(1))
+}
+
+#[test]
+fn padded_bytes_includes_the_last_row_of_each_slice() {
+    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    layout.Footprint.RowPitch = 256;
+    assert_eq!(padded_bytes(&layout, 0), 0);
+    assert_eq!(padded_bytes(&layout, 3), 768);
+    layout.Footprint.Depth = 4;
+    assert_eq!(padded_bytes(&layout, 3), 3072);
+}
+
 /// Makes and files the mirror of `texture` for `reader`.
 fn mirror_for(texture: usize, reader: ReadbackCase) -> Result<usize, NoMirror> {
     let resource_object = texture as crate::object::This;
@@ -396,31 +443,15 @@ fn mirror_for(texture: usize, reader: ReadbackCase) -> Result<usize, NoMirror> {
             "copyback: card-written, CPU-read texture with several subresources; only subresource 0 is copied back"
         );
     }
-    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut row_count = 0u32;
-    let mut needed = 0u64;
-    // SAFETY: each output holds one subresource's worth.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &texture_desc,
-            0,
-            1,
-            0,
-            Some(&raw mut layout),
-            Some(&raw mut row_count),
-            None,
-            Some(&raw mut needed),
-        )
-    };
+    let mut needed = 0;
+    let (layout, row_count) = copy_rows(&host.device, &texture_desc, 0, Some(&mut needed));
     if needed == 0 || needed == u64::MAX {
         return Err(NoMirror::NoFootprint);
     }
     let pitch = layout.Footprint.RowPitch;
     // Every row whole, the padding of the last included: a reader may read
     // the last row at the full pitch.
-    let whole_rows =
-        u64::from(pitch) * u64::from(row_count) * u64::from(layout.Footprint.Depth.max(1));
-    let bytes = needed.max(whole_rows);
+    let bytes = needed.max(padded_bytes(&layout, row_count));
     // The readers look for texels in the console's linear layout, rows at
     // level 0's pitch, so the mirror's rows must sit at the same pitch.
     let console = crate::resource::texture_layout(&about).and_then(|shape| {
@@ -664,21 +695,7 @@ fn item_shelf(
         D3D12_RESOURCE_DIMENSION_TEXTURE3D => mip,
         _ => mip + slice * u32::from(texture_desc.MipLevels).max(1),
     };
-    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut row_count = 0u32;
-    // SAFETY: each output holds one subresource's worth.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &texture_desc,
-            subresource,
-            1,
-            0,
-            Some(&raw mut layout),
-            Some(&raw mut row_count),
-            None,
-            None,
-        )
-    };
+    let (mut layout, row_count) = copy_rows(&host.device, &texture_desc, subresource, None);
     if layout.Footprint.RowPitch == 0 || row_count == 0 {
         return Err(NoMirror::NoItemFootprint);
     }
@@ -697,8 +714,7 @@ fn item_shelf(
             "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's"
         );
     }
-    let depth = u64::from(layout.Footprint.Depth.max(1));
-    let rows_bytes = u64::from(layout.Footprint.RowPitch) * u64::from(row_count) * depth;
+    let rows_bytes = padded_bytes(&layout, row_count);
     let shelf = Shelf::open(rows_bytes.max(u64::from(at_least))).ok_or(NoMirror::NoBuffer)?;
     let address = shelf.cpu;
     TALLY.bump(MADE_FOR + ReadbackCase::Item as usize);

@@ -16,8 +16,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 use crate::registry::dll_pattern_matches;
 
 /// Default set of desktop Windows DLLs and API-set prefixes permitted for pass-through
-/// (sorted alphabetically; network egress is separately guarded by [`crate::modules::net`]
-/// and Media Foundation source resolution by [`crate::modules::media`]).
+/// (sorted alphabetically; network egress across `ws2_32.dll`, `winhttp.dll`, `iphlpapi.dll`,
+/// `mfreadwrite.dll`, and `crypt32.dll` is guarded by [`crate::modules::net`], and Media
+/// Foundation source resolution by [`crate::modules::media`]).
 const DEFAULT_HOST_ALLOWLIST: &[&str] = &[
     "advapi32.dll",
     "api-ms-win-core-*",
@@ -49,6 +50,30 @@ const DEFAULT_HOST_ALLOWLIST: &[&str] = &[
     "xaudio2_9.dll",
 ];
 
+/// Defense-in-depth denylist for network-egress exports inside allowlisted host DLLs.
+/// Normally intercepted first by [`crate::modules::net`], this prevents raw System32
+/// fallback even if `HostPolicy::resolve` is queried directly.
+fn is_blocked_egress_symbol(dll: &str, symbol: &ImportSymbol) -> bool {
+    let ImportSymbol::Name { name, .. } = symbol else {
+        return false;
+    };
+    if dll.eq_ignore_ascii_case("iphlpapi.dll") {
+        matches!(
+            name.as_str(),
+            "IcmpSendEcho" | "IcmpSendEcho2" | "IcmpSendEcho2Ex" | "Icmp6SendEcho2" | "SendARP"
+        )
+    } else if dll.eq_ignore_ascii_case("mfreadwrite.dll") {
+        name == "MFCreateSourceReaderFromURL"
+    } else if dll.eq_ignore_ascii_case("crypt32.dll") {
+        matches!(
+            name.as_str(),
+            "CryptRetrieveObjectByUrlW" | "CryptRetrieveObjectByUrlA"
+        )
+    } else {
+        false
+    }
+}
+
 /// Controls which host DLLs may satisfy title imports not overridden by HLE modules.
 #[derive(Clone, Debug)]
 pub struct HostPolicy {
@@ -69,7 +94,7 @@ impl HostPolicy {
 
     /// Resolves `symbol` from System32 `dll` if allowed by this policy.
     pub(crate) fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
-        if !self.allows(dll) {
+        if !self.allows(dll) || is_blocked_egress_symbol(dll, symbol) {
             return None;
         }
         system_libraries().resolve_symbol(dll, symbol)
@@ -185,5 +210,25 @@ mod host_policy_tests {
     fn system32_lookup_finds_kernel32_get_current_process_id() {
         let addr = function("kernel32.dll", "GetCurrentProcessId");
         assert!(addr.is_some_and(|ptr| ptr != 0));
+    }
+
+    #[test]
+    fn host_policy_blocks_raw_passthrough_of_egress_symbols() {
+        let policy = HostPolicy::default();
+        for (dll, sym) in [
+            ("iphlpapi.dll", "IcmpSendEcho"),
+            ("iphlpapi.dll", "SendARP"),
+            ("mfreadwrite.dll", "MFCreateSourceReaderFromURL"),
+            ("crypt32.dll", "CryptRetrieveObjectByUrlW"),
+        ] {
+            let import = super::ImportSymbol::Name {
+                hint: 0,
+                name: sym.to_owned(),
+            };
+            assert!(
+                policy.resolve(dll, &import).is_none(),
+                "raw host resolve must block {dll}!{sym}"
+            );
+        }
     }
 }

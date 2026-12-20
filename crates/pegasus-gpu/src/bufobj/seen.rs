@@ -226,32 +226,53 @@ pub(crate) fn holding(addr: usize) -> Option<Desc> {
     find_innermost(&lock_ledger(), addr)
 }
 
-/// Returns up to `limit` recorded creations intersecting `[from, to)` plus the total overlap count.
+/// Count overlaps within the bounded search, keeping the last `limit` in ledger order.
 pub(crate) fn meeting(from: usize, to: usize, limit: usize) -> (Vec<Desc>, usize) {
-    let ledger = lock_ledger();
-    let mut kept = Vec::new();
-    let mut overlapping = 0usize;
-    let mut before_from = 0usize;
-
-    for (&(lo, _), entry) in ledger.range(..(to, 0)).rev() {
-        // Entries that start before `from` only count when they reach into
-        // the span; give up after looking at MAX_BACKTRACK of them.
-        if lo < from {
-            before_from += 1;
-            if before_from > MAX_BACKTRACK {
-                break;
-            }
-            if entry.end_from(lo) <= from {
-                continue;
-            }
-        }
-        overlapping += 1;
-        if kept.len() < limit {
-            kept.push(Desc::from_entry(lo, entry));
-        }
-    }
+    let (mut kept, count) = overlaps(&lock_ledger(), from, to, limit);
     kept.reverse();
-    (kept, overlapping)
+    (kept, count)
+}
+
+fn overlaps(ledger: &Ledger, from: usize, to: usize, limit: usize) -> (Vec<Desc>, usize) {
+    let split = (from.min(to), 0);
+    let starts_inside = ledger.range(split..(to, 0)).rev();
+    // The budget counts candidates, including ones that end too early.
+    let earlier = ledger
+        .range(..split)
+        .rev()
+        .take(MAX_BACKTRACK)
+        .filter(|&(&(base, _), entry)| entry.end_from(base) > from);
+    let mut kept = Vec::new();
+    let mut count = 0;
+    for (&(base, _), entry) in starts_inside.chain(earlier) {
+        if count < limit {
+            kept.push(Desc::from_entry(base, entry));
+        }
+        count += 1;
+    }
+    (kept, count)
+}
+
+#[test]
+fn overlap_budget_counts_misses_and_excludes_older_hits() {
+    let mut ledger = Ledger::new();
+    for base in 0..=MAX_BACKTRACK + 2 {
+        ledger.insert(
+            (base, 0),
+            CreationEntry {
+                byte_len: if base < 2 { 100 } else { 1 },
+                lent: false,
+                class: CreationVerdict::NotDecided,
+                call_stack: [0; CHAIN_DEPTH],
+                meta_flags: None,
+            },
+        );
+    }
+    let (kept, hits) = overlaps(&ledger, MAX_BACKTRACK + 1, MAX_BACKTRACK + 3, 1);
+    assert_eq!(hits, 3);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].base, MAX_BACKTRACK + 2);
+    assert_eq!(overlaps(&ledger, 4, 3, 0).1, 2);
 }
 
 /// Partitions `[from, to)` into maximal contiguous sub-spans labeled by their innermost creation.

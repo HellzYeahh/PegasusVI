@@ -169,7 +169,7 @@ static COPYBACK_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 static DRAWS_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 static DROPPED_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 
-/// Latest 1 Hz Omnissiah Frame Graph per-frame metrics packed as `f32` bits (`u32::MAX` = uninit).
+/// Latest 1 Hz Frame-Graph per-frame metrics packed as `f32` bits (`u32::MAX` = uninit).
 static FG_WAVES_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 static FG_PAR_LISTS_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
 static FG_DRAWS_SAVED_BITS: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
@@ -183,7 +183,7 @@ pub(crate) fn second(busy_percent: f64, copyback_mb: f64, draws: f64, dropped: f
     DROPPED_BITS.store((dropped as f32).to_bits(), Ordering::Relaxed);
 }
 
-/// Publishes the latest 1-second Omnissiah Frame Graph per-frame telemetry rates.
+/// Publishes the latest 1-second Frame-Graph per-frame telemetry rates.
 pub(crate) fn second_framegraph(waves: f64, par_lists: f64, draws_saved: f64, rt_fused: f64) {
     FG_WAVES_BITS.store((waves as f32).to_bits(), Ordering::Relaxed);
     FG_PAR_LISTS_BITS.store((par_lists as f32).to_bits(), Ordering::Relaxed);
@@ -919,7 +919,7 @@ mod telemetry {
         }
     }
 
-    fn omnissiah_text(snap: &TelemetrySnapshot) -> (String, Shade) {
+    fn framegraph_text(snap: &TelemetrySnapshot) -> (String, Shade) {
         let Some(waves) = snap.fg_waves else {
             return ("-".to_owned(), Shade::Dim);
         };
@@ -1395,8 +1395,8 @@ mod telemetry {
         };
         rows.push(kv_row(cols, "DROPPED", drop_t, drop_c));
         if snap.fg_graph_enabled {
-            let (fg_t, fg_c) = omnissiah_text(snap);
-            rows.push(kv_row(cols, "OMNISSIAH", fg_t, fg_c));
+            let (fg_t, fg_c) = framegraph_text(snap);
+            rows.push(kv_row(cols, "FRAMEGRAPH", fg_t, fg_c));
         }
 
         rows.push(divider_row());
@@ -1739,10 +1739,10 @@ mod telemetry {
         }
 
         #[test]
-        fn omnissiah_hud_row_fits_extended_box_without_truncation() {
+        fn framegraph_hud_row_fits_extended_box_without_truncation() {
             use crate::overlay::font::{self, FontRole};
 
-            // Disabled: OMNISSIAH row is omitted completely.
+            // Disabled: FRAMEGRAPH row is omitted completely.
             let mut off_snap = sample_snapshot();
             off_snap.fg_graph_enabled = false;
             let off_panel = build_panel(OverlayStyle::Extended, &off_snap);
@@ -1751,13 +1751,13 @@ mod telemetry {
                     .rows
                     .iter()
                     .flat_map(|r| &r.pieces)
-                    .any(|p| p.text == "OMNISSIAH")
+                    .any(|p| p.text == "FRAMEGRAPH")
             );
 
             // Warmup (enabled, before first 1 Hz publish): shows "-" cleanly.
             let mut warm_snap = sample_snapshot();
             warm_snap.fg_waves = None;
-            assert_eq!(omnissiah_text(&warm_snap), ("-".to_owned(), Shade::Dim));
+            assert_eq!(framegraph_text(&warm_snap), ("-".to_owned(), Shade::Dim));
 
             // Typical and worst-case large 4-digit counters must never overflow or
             // force truncation of either label or value across all HUD scales.
@@ -1771,7 +1771,7 @@ mod telemetry {
                 snap.fg_par_lists = Some(lists);
                 snap.fg_draws_saved = Some(saved);
                 snap.fg_rt_fused = Some(fused);
-                let (val, tone) = omnissiah_text(&snap);
+                let (val, tone) = framegraph_text(&snap);
                 assert_eq!(val, expected);
                 assert_eq!(tone, Shade::Active);
 
@@ -1779,8 +1779,8 @@ mod telemetry {
                 let row = panel
                     .rows
                     .iter()
-                    .find(|r| r.pieces.first().is_some_and(|p| p.text == "OMNISSIAH"))
-                    .expect("OMNISSIAH row present when framegraph enabled");
+                    .find(|r| r.pieces.first().is_some_and(|p| p.text == "FRAMEGRAPH"))
+                    .expect("FRAMEGRAPH row present when framegraph enabled");
                 assert_eq!(row.pieces.len(), 2);
                 let left = &row.pieces[0].text;
                 let right = &row.pieces[1].text;
@@ -1792,11 +1792,11 @@ mod telemetry {
                     let rw = font::measure_text(FontRole::MonoSemibold, value_px, right).0;
                     assert!(
                         rw <= avail,
-                        "OMNISSIAH value `{right}` ({rw}px) exceeds card inner width ({avail}px) at scale {scale}"
+                        "FRAMEGRAPH value `{right}` ({rw}px) exceeds card inner width ({avail}px) at scale {scale}"
                     );
                     assert!(
                         lw + rw + 10 <= avail,
-                        "OMNISSIAH row `{left}` ({lw}px) + `{right}` ({rw}px) + 10px gap > {avail}px at scale {scale}"
+                        "FRAMEGRAPH row `{left}` ({lw}px) + `{right}` ({rw}px) + 10px gap > {avail}px at scale {scale}"
                     );
                 }
             }

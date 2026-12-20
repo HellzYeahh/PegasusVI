@@ -666,26 +666,30 @@ mod diagnostics {
         }
     }
 
-    /// Why `p` has no host pipeline: the shaders that failed to translate,
-    /// else "refused", or "being made"; `None` when it has one.
+    /// Summarizes why `p` has no host pipeline yet (`"being made"`, translated
+    /// stage failures joined by `" + "`, or `"refused ..."`), or `None` once built.
     pub(crate) fn missing(p: &Pending) -> Option<String> {
-        let Some(result) = p.built.get() else {
-            return Some("being made".into());
-        };
-        if result.is_some() {
-            return None;
+        use std::fmt::Write as _;
+
+        match p.built.get() {
+            None => Some(String::from("being made")),
+            Some(Some(_)) => None,
+            Some(None) => {
+                let mut detail = String::new();
+                for shader in &p.shaders {
+                    if matches!(shader.translated.get(), Some(None)) {
+                        if !detail.is_empty() {
+                            detail.push_str(" + ");
+                        }
+                        let _ = write!(detail, "{} {}", shader.stage, shader.hash);
+                    }
+                }
+                if detail.is_empty() {
+                    let _ = write!(detail, "refused {:?}", p.shaders);
+                }
+                Some(detail)
+            }
         }
-        let failed: Vec<String> = p
-            .shaders
-            .iter()
-            .filter(|s| matches!(s.translated.get(), Some(None)))
-            .map(|s| format!("{} {}", s.stage, s.hash))
-            .collect();
-        Some(if failed.is_empty() {
-            format!("refused {:?}", p.shaders)
-        } else {
-            failed.join(" + ")
-        })
     }
 }
 

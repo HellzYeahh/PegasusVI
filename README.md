@@ -2,7 +2,7 @@
   <img src="assets/pegasus-logo.png" alt="PegasusVI Logo" width="220" />
 </p>
 
-<h1 align="center">PegasusVI v3.0.0</h1>
+<h1 align="center">PegasusVI v3.0.1</h1>
 
 <p align="center">
   <strong>Native RDNA2 BVH4 &rarr; DXR RayQuery Compiler &bull; Clean-Room Shaders &bull; First-Time Easy Setup &bull; Prepare Game &bull; Multi-Vendor Dual-Heap D3D12</strong>
@@ -16,14 +16,18 @@ PegasusVI is an independent open-source **GPL-3.0-or-later** project built upon 
 
 ---
 
-## What's New in `v3.0.0`
+## What's New in `v3.0.1`
 
-- **Native RDNA2 BVH4 &rarr; DXR 1.1/1.2 RayQuery & Positions Pool Compiler:** Automatically recognizes and lowers all `59` console ray-tracing shaders directly into native DXIL `RayQuery` instructions with triangle-position pool fetching and Wave64 dead-LDS elimination — retiring **`633,047` lines of legacy HLSL** and speeding up ray-tracing passes by **`31%` to `40%`**.
-- **Rewritten Core Subsystems & Clean-Room Shaders:** Core runtime subsystems — including the PE loader and parser, HLE OS/IO/storage/audio/input/prompts, Direct3D 12 GPU backend, texture/BCPack codecs, and shader compiler passes — were rewritten on top of the GPL-3.0-or-later `VIctory` base alongside `15` clean-room dual-heap (`1M` / `2M`) replacement shaders (including clean-room local-light shadow HLSL) and preserved attributed third-party tables (AMD AddrLib MIT, FFmpeg WMA tables, and Mesa/Valve generated RDNA2 opcode tables), backed by **`2,091` passing automated tests (`0` warnings)**.
-- **First-Time Easy Setup Wizard (`pegasus-launcher.exe`):** Guides first-time setups through optional 1-click SHA-256 verified NVIDIA DLSS packs (`SR + FG`, `RR`, and separate `NR` packs) and a safe, preview-first, reversible save migrator that backs up existing saves and replaces matching slots cleanly without touching source folders.
-- **Prepare Game (Standalone Offline Pre-Compilation):** Translates title shaders and builds GPU driver pipeline caches before first play using the portable `bin/prepare.recipes` catalog, with cooperative pause, cancel, and resume directly from Easy Setup or the launcher's main Play flow.
-- **Automatic In-Place Upgrade Cleanup:** Both the launcher updater and runtime shader loader automatically prune or ignore retired `v2.8.0` shader replacement files in `bin/shader-replace/` so stale `.dxil` files never shadow newly compiled native RT shaders, while preserving custom user mods untouched.
-- **Separate Optional DLSS 5 Neural Rendering Pack:** Distributed as its own optional archive (`PegasusVI-v3.0.0-optional-dlss-nr.zip`), keeping the core download compact and fully selectable via Easy Setup.
+- **Fixed Lower-Than-Monitor Resolution Black Screen (GitHub #2):** Fixed borderless separate-plane UI composition and swap-chain scaling when running below monitor or 4K resolution (such as `2560x1440`).
+- **OneDrive & Interrupted DLSS Install Resilience:** Fixed OneDrive cloud-placeholder folders (`IO_REPARSE_TAG_CLOUD_*`) blocking saves, shaders, and updates, and added automatic transaction recovery for interrupted optional DLSS pack installs.
+- **Hardened Auto-Updater & Easy Setup (`pegasus-launcher.exe`):** Added GitHub Releases API fallback alongside GTAHub, strict HTTPS redirect host validation, disk-streamed SHA-256 archive verification (eliminating large RAM spikes during DLSS installs), strict SemVer release selection, and skipping optional NVIDIA DLSS packs by default on AMD and Intel GPUs.
+- **Multi-Vendor GPU, Wave-Agnostic Shaders & Performance:** Made DXR Opacity Micromap baking and compute shader `34fb51b8` wave-size-agnostic with SEH driver crash guarding and active-heap-only PSO compilation, eliminated hot-path allocations and redundant COM queries in indirect draw batching and copy barriers, added standalone `<exe_dir>/dlss` and `<exe_dir>/fsr` auto-detection, serialized atomic `crashes.log` writes, and tightened offline network stubs — backed by **`2,171` passing automated tests (`0` warnings)**.
+
+### Highlights from `v3.0.0`
+
+- **Native RDNA2 BVH4 &rarr; DXR 1.1/1.2 RayQuery & Positions Pool Compiler:** Automatically recognizes and lowers all `59` console ray-tracing shaders directly into native DXIL `RayQuery` instructions with triangle-position pool fetching and Wave64 dead-LDS elimination — speeding up ray-tracing passes by **`31%` to `40%`**.
+- **Rewritten Core Subsystems & Clean-Room Shaders:** Core runtime subsystems — including the PE loader and parser, HLE OS/IO/storage/audio/input/prompts, Direct3D 12 GPU backend, texture/BCPack codecs, and shader compiler passes — were rewritten on top of the GPL-3.0-or-later `VIctory` base alongside `15` clean-room dual-heap (`1M` / `2M`) replacement shaders and preserved attributed third-party tables (AMD AddrLib MIT, FFmpeg WMA tables, and Mesa/Valve generated RDNA2 opcode tables).
+- **First-Time Easy Setup & Prepare Game (`pegasus-launcher.exe`):** Guides first-time setups through optional 1-click SHA-256 verified NVIDIA DLSS packs (`SR + FG`, `RR`, and separate `NR` packs), safe reversible save migration, and standalone offline shader/pipeline pre-compilation via `bin/prepare.recipes` with pause, cancel, and resume.
 
 ---
 
@@ -55,14 +59,14 @@ PegasusVI is an independent open-source **GPL-3.0-or-later** project built upon 
 
 ---
 
-## Downloads & Quick Start (`v3.0.0`)
+## Downloads & Quick Start (`v3.0.1`)
 
-Portable releases are split into compact archives — **download `PegasusVI-v3.0.0-core-win64-portable.zip` first** and let the launcher's **Easy Setup** wizard install optional verified NVIDIA DLSS packs in one click:
+Portable releases are split into compact archives — **download `PegasusVI-v3.0.1-core-win64-portable.zip` first** and let the launcher's **Easy Setup** wizard install optional verified NVIDIA DLSS packs in one click:
 
-1. **Required (All GPUs — NVIDIA, AMD, Intel, Windows & Linux/Proton):** Download and extract **`PegasusVI-v3.0.0-core-win64-portable.zip`** (universal portable `x86-64` `pegasus-launcher.exe` + `bin\pegasus.exe`, `bin\prepare.recipes`, Agility SDK `1.621.0`, `SDL3.dll`, VC++ runtime, docs, and all `15` clean-room dual-heap `1M` + `heap-2097152` replacement shaders).
-2. **Optional (NVIDIA RTX — DLSS Super Resolution & Frame Generation):** **`PegasusVI-v3.0.0-optional-dlss-sr-fg.zip`** (`bin\dlss\nvngx_dlss.dll` + `nvngx_dlssg.dll`) — extract into the same folder or install via Easy Setup / Updates.
-3. **Optional (NVIDIA RTX — DLSS Ray Reconstruction):** **`PegasusVI-v3.0.0-optional-dlss-rr.zip`** (`bin\dlss\nvngx_dlssd.dll`) — extract into the same folder or install via Easy Setup / Updates.
-4. **Optional (NVIDIA RTX — DLSS 5 Neural Rendering):** **`PegasusVI-v3.0.0-optional-dlss-nr.zip`** (`bin\dlss\nvngx_dlssnr.dll`) — extract into the same folder or install via Easy Setup / Updates.
+1. **Required (All GPUs — NVIDIA, AMD, Intel, Windows & Linux/Proton):** Download and extract **`PegasusVI-v3.0.1-core-win64-portable.zip`** (universal portable `x86-64` `pegasus-launcher.exe` + `bin\pegasus.exe`, `bin\prepare.recipes`, Agility SDK `1.621.0`, `SDL3.dll`, VC++ runtime, docs, and all `15` clean-room dual-heap `1M` + `heap-2097152` replacement shaders).
+2. **Optional (NVIDIA RTX — DLSS Super Resolution & Frame Generation):** **`PegasusVI-v3.0.1-optional-dlss-sr-fg.zip`** (`bin\dlss\nvngx_dlss.dll` + `nvngx_dlssg.dll`) — extract into the same folder or install via Easy Setup / Updates.
+3. **Optional (NVIDIA RTX — DLSS Ray Reconstruction):** **`PegasusVI-v3.0.1-optional-dlss-rr.zip`** (`bin\dlss\nvngx_dlssd.dll`) — extract into the same folder or install via Easy Setup / Updates.
+4. **Optional (NVIDIA RTX — DLSS 5 Neural Rendering):** **`PegasusVI-v3.0.1-optional-dlss-nr.zip`** (`bin\dlss\nvngx_dlssnr.dll`) — extract into the same folder or install via Easy Setup / Updates.
 5. **Optional (Intel XeSS / AMD FSR 3.1):** Place user-supplied Intel XeSS libraries in `bin\xess\` or AMD FSR 3.1 libraries (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) in `bin\fsr\` (or set `PEGASUS_FSR_PATH`). *(Source checkouts contain no `.dll` binaries.)*
 6. Launch **`pegasus-launcher.exe`** (or run **`configure.cmd`** + **`play.cmd`** for CLI workflows), follow **Easy Setup** (point to your unpacked game directory, optionally install DLSS packs and import saves, and optionally run **Prepare Game**), run **PC Health &rarr; Auto-Fix** on NVIDIA GPUs for the `2048 MiB` shader heap (`--mb 1024` on 8 GB cards), and click **Play**.
 
@@ -112,7 +116,7 @@ Portable releases are split into compact archives — **download `PegasusVI-v3.0
 # Local CPU-tuned build (enables instructions specific to the build machine)
 .\build.ps1 -Native
 
-# Build and run the full workspace test suite (2,091 tests)
+# Build and run the full workspace test suite (2,171 tests)
 .\build.ps1 -Test
 ```
 

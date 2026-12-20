@@ -9,7 +9,6 @@
 //! also watch what the command reads and writes ([`Watched`]).
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 use super::fixed::TOPOLOGY_RECTS;
 use super::indirect_exec::group_base;
@@ -430,7 +429,7 @@ impl State {
         );
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups, 0);
-        let mut ran = self.prepare(list, Feed::Mesh);
+        let ran = self.prepare(list, Feed::Mesh);
         if ran {
             if crate::diag_snapshot::is_recording() {
                 crate::cardzones::set_current_forensic_meta(list, |m| {
@@ -438,22 +437,20 @@ impl State {
                     m.grid_dims = Some([groups, 1, 1]);
                 });
             }
-            match list.raw_d3d_list().cast::<ID3D12GraphicsCommandList6>() {
-                Ok(mesh_list) => self.issue_draw(
-                    list,
-                    "mesh",
-                    || format!("mesh {groups}"),
-                    || format!("mesh {groups}"),
-                    || {
-                        if !list.coalesce.push_dispatch_mesh(list, groups, 1, 1) {
-                            list.materialize_stream();
-                            // SAFETY: the list is open and the draw's state is set.
-                            unsafe { mesh_list.DispatchMesh(groups, 1, 1) };
-                        }
-                    },
-                ),
-                Err(_) => ran = false,
-            }
+            self.issue_draw(
+                list,
+                "mesh",
+                || format!("mesh {groups}"),
+                || format!("mesh {groups}"),
+                || {
+                    if !list.coalesce.push_dispatch_mesh(list, groups, 1, 1) {
+                        // SAFETY: the list is open, `d3d_list_v7()` materializes any
+                        // captured stream and inherits `List6::DispatchMesh`, and the
+                        // draw's state is set.
+                        unsafe { list.d3d_list_v7().DispatchMesh(groups, 1, 1) };
+                    }
+                },
+            );
         }
         self.tally(list, ran);
     }

@@ -58,6 +58,19 @@ pub struct Program {
     pub(crate) ray_sites: Option<std::sync::Arc<crate::emit::sites::ActiveSites>>,
 }
 
+impl Program {
+    /// Machine sites in block order, including copies made by loop splitting.
+    pub(crate) fn instruction_sites(&self) -> impl Iterator<Item = ((usize, usize), &Inst)> {
+        self.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .map(move |(i, inst)| ((b, i), inst))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// Byte offset of the block's first machine instruction (shared by a
@@ -67,6 +80,39 @@ pub struct Block {
     pub phis: Vec<Phi>,
     pub insts: Vec<Inst>,
     pub exit: Exit,
+}
+
+impl Block {
+    fn end_only(&self) -> bool {
+        self.exit == Exit::End
+            && self
+                .insts
+                .iter()
+                .all(|op| matches!(op.fields, Fields::Sopp { .. }))
+    }
+
+    fn number_instructions(
+        &mut self,
+        names: &mut [Value; REGS],
+        mut define: impl FnMut() -> Value,
+    ) {
+        for Inst {
+            machine,
+            reads,
+            writes,
+            ..
+        } in &mut self.insts
+        {
+            for (reg, value) in reads {
+                *value = names[index(*reg)];
+                debug_assert_ne!(*value, NONE, "{reg:?} read at {:#x}", machine.offset);
+            }
+            for (reg, value) in writes {
+                *value = define();
+                names[index(*reg)] = *value;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +253,25 @@ impl Inst {
     }
 }
 
+fn checked_fields(op: &Instruction, wave64: bool) -> Result<(&'static str, Fields), ShaderError> {
+    let name = op.name().ok_or(ShaderError::Unsupported {
+        offset: op.offset,
+        what: "unknown opcode",
+    })?;
+    Ok((name, op.fields_for(name, wave64)))
+}
+
+// Block leaders and parked lanes both need dense, stable indices in key order.
+fn ordered_keys<T: Ord>(mut keys: Vec<T>) -> Vec<T> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn unsupported_program(what: &'static str) -> ShaderError {
+    ShaderError::Unsupported { offset: 0, what }
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
@@ -232,16 +297,16 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             leaders.push(after.offset);
         }
     }
-    leaders.sort_unstable();
-    leaders.dedup();
+    let leaders = ordered_keys(leaders);
     let lanes = 1 + u8::from(wave64);
     let mut parked = unspill(&mut decoded, &leaders, wave64, lanes, vgprs)
         .into_iter()
         .peekable();
     let target = |offset| {
-        leaders
-            .binary_search(&offset)
-            .map_err(|_| ShaderError::Isa {
+        let index = leaders.partition_point(|&pc| pc < offset);
+        (leaders.get(index) == Some(&offset))
+            .then_some(index)
+            .ok_or(ShaderError::Isa {
                 offset,
                 reason: "jump into a block",
             })
@@ -269,11 +334,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             link_exit(&mut blocks, b);
             b += 1;
         }
-        let name = machine.name().ok_or(ShaderError::Unsupported {
-            offset,
-            what: "unknown opcode",
-        })?;
-        let mut fields = machine.fields(wave64);
+        let (name, mut fields) = checked_fields(&machine, wave64)?;
         if let Some((_, dst, source)) = parked.next_if(|m| m.0 == i)
             && let Fields::Sop {
                 dst: Some(Operand::Scalar { code: to, .. }),
@@ -325,15 +386,10 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     link_exit(&mut blocks, b);
     // Diagnose entry edges only after validating every instruction.
-    if !blocks[0].preds.is_empty() {
-        return Err(ShaderError::Unsupported {
-            offset: 0,
-            what: "a branch to the program entry",
-        });
+    match blocks[0].preds.first() {
+        Some(_) => Err(unsupported_program("a branch to the program entry")),
+        None => rename(blocks, wave64, vgprs),
     }
-    split_irreducible(&mut blocks)?;
-
-    Ok(rename(blocks, wave64, vgprs))
 }
 
 /// Treat lanes used exclusively for compiler spills as temporary scalars.
@@ -352,7 +408,7 @@ fn unspill(
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(name: &str, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0
             || v.neg != 0
@@ -370,7 +426,7 @@ fn unspill(
             };
             Some(u32::from(c - 128))
         };
-        match (inst.name()?, v.dst?, v.src.as_slice()) {
+        match (name, v.dst?, v.src.as_slice()) {
             ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k])
                 if *code < 105 =>
             {
@@ -397,12 +453,11 @@ fn unspill(
     let mut ordinary = [false; 256];
     let mut accesses = Vec::with_capacity(list.len());
     let mut parks = Vec::with_capacity(list.len());
-    for inst in list.iter() {
-        let Some(name) = inst.name() else {
+    for inst in &*list {
+        let Ok((name, fields)) = checked_fields(inst, wave64) else {
             return Vec::new();
         };
-        let fields = inst.fields(wave64);
-        let park = parked(inst, &fields);
+        let park = parked(name, &fields);
         let Ok(io) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };
@@ -427,21 +482,22 @@ fn unspill(
         }));
         parks.push(park);
     }
-    let mut slots = Vec::new();
-    for park in &mut parks {
-        if let Some((_, v, _, k)) = *park {
-            if ordinary[usize::from(v)] {
-                *park = None;
-            } else {
-                slots.push((v, k));
-            }
-        }
-    }
+    let slots = ordered_keys(
+        parks
+            .iter_mut()
+            .filter_map(|entry| {
+                let (_, v, _, lane) = (*entry)?;
+                if ordinary[usize::from(v)] {
+                    *entry = None;
+                    return None;
+                }
+                Some((v, lane))
+            })
+            .collect(),
+    );
     if slots.is_empty() {
         return Vec::new();
     }
-    slots.sort_unstable();
-    slots.dedup();
 
     // Saving late or restoring early cannot cross a block boundary or
     // invalidate a use of either half. A restore can pass another restore
@@ -467,51 +523,48 @@ fn unspill(
         }
         None
     };
+    // Consecutive lanes are neighbors in slot order. Store the slot index so
+    // allocation and rewriting need no second search for a pair's high half.
     let mut pairs = Vec::new();
-    for &(reg, lane) in &slots {
-        if !wave64
-            || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane)
-            || !slots.contains(&(reg, lane + 1))
-        {
-            continue;
-        }
-        let lower: Vec<usize> = (0..list.len())
-            .filter(|&i| parks[i].is_some_and(|p| (p.1, p.3) == (reg, lane)))
-            .collect();
-        let upper = parks
-            .iter()
-            .flatten()
-            .filter(|p| (p.1, p.3) == (reg, lane + 1))
-            .count();
-        let mut matched_partners = std::collections::HashSet::with_capacity(lower.len());
-        let fully_paired = lower
-            .iter()
-            .all(|&idx| partner(idx).is_some_and(|p_idx| matched_partners.insert(p_idx)));
-        if fully_paired && matched_partners.len() == upper {
-            pairs.push((reg, lane));
+    if wave64 {
+        for (pos, adjacent) in slots.windows(2).enumerate() {
+            let (reg, lane) = adjacent[0];
+            if adjacent[1] != (reg, lane + 1)
+                || pairs.last().is_some_and(|&previous| previous + 1 == pos)
+            {
+                continue;
+            }
+            let mut upper = 0;
+            let mut matched = std::collections::HashSet::new();
+            let paired = parks.iter().enumerate().all(|(i, entry)| {
+                let Some((_, r, _, k)) = *entry else {
+                    return true;
+                };
+                if (r, k) == adjacent[1] {
+                    upper += 1;
+                }
+                (r, k) != (reg, lane) || partner(i).is_some_and(|j| matched.insert(j))
+            });
+            if paired && matched.len() == upper {
+                pairs.push(pos);
+            }
         }
     }
     // Reserve adjacent codes before placing individual dwords. Slot order
     // fixes the allocation order independently of instruction scheduling.
     let past = usize::from(PARKED);
-    let mut free = [false; 256];
-    for c in (0..105).chain(108..124) {
-        free[c] = used & (1 << c) == 0;
+    let mut free = [false; u8::MAX as usize];
+    for (c, available) in free.iter_mut().enumerate() {
+        *available = c >= past || (matches!(c, 0..=104 | 108..=123) && used & (1 << c) == 0);
     }
-    free[past..255].fill(true);
     let mut codes = vec![None; slots.len()];
-    for &(reg, lane) in &pairs {
-        let at = (108..123)
-            .chain((0..104).rev())
-            .chain(past..254)
-            .find(|&c| free[c] && free[c + 1]);
-        let Some(c) = at else { return Vec::new() };
-        let Ok(pos) = slots.binary_search(&(reg, lane)) else {
+    for &pos in &pairs {
+        let mut candidates = (108..123).chain((0..104).rev()).chain(past..254);
+        let Some(c) = candidates.find(|&c| free[c] && free[c + 1]) else {
             return Vec::new();
         };
         free[c..=c + 1].fill(false);
-        codes[pos] = Some(c as u8);
-        codes[pos + 1] = Some((c + 1) as u8);
+        codes[pos..=pos + 1].copy_from_slice(&[Some(c as u8), Some((c + 1) as u8)]);
     }
     for code in codes.iter_mut().filter(|c| c.is_none()) {
         let Some(c) = (108..=123)
@@ -524,12 +577,6 @@ fn unspill(
         *code = Some(c as u8);
         free[c] = false;
     }
-    let code_of = |reg, lane| {
-        slots
-            .binary_search(&(reg, lane))
-            .ok()
-            .and_then(|i| codes[i])
-    };
     let put = |ops: &mut [Instruction], i: usize, encoding, opcode, word| {
         let op = &mut ops[i];
         op.encoding = encoding;
@@ -543,36 +590,50 @@ fn unspill(
         0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src)
     };
     const NOP: u32 = 0xBF80_0000;
+    // Plan by instruction index. No instruction changes until every slot
+    // and pairing has been validated. The high half is always a no-op on
+    // restore, the low half on save.
+    enum Edit {
+        Move(bool, u8, u8),
+        Nop,
+    }
     let mut edits = Vec::new();
-    for (i, &park) in parks.iter().enumerate() {
-        let Some((save, reg, code, lane)) = park else {
+    for (i, &entry) in parks.iter().enumerate() {
+        let Some((save, reg, code, lane)) = entry else {
             continue;
         };
-        let Some(slot) = code_of(reg, lane) else {
+        let Ok(pos) = slots.binary_search(&(reg, lane)) else {
             return Vec::new();
         };
-        let is_pair_start = |r: u8, l: u32| pairs.iter().any(|&(pr, pl)| pr == r && pl == l);
-        if is_pair_start(reg, lane) {
+        let Some(slot) = codes[pos] else {
+            return Vec::new();
+        };
+        let wide = pairs.binary_search(&pos).is_ok();
+        if !wide && pos > 0 && pairs.binary_search(&(pos - 1)).is_ok() {
+            continue;
+        }
+        let at = if wide {
             let Some(j) = partner(i) else {
                 return Vec::new();
             };
-            let (dst, src) = if save { (slot, code) } else { (code, slot) };
-            let pair = Some((true, dst, src));
-            edits.push((i, if save { None } else { pair }));
-            edits.push((j, if save { pair } else { None }));
-        } else if lane != 0 && is_pair_start(reg, lane - 1) {
-            continue;
+            let (at, nop) = if save { (j, i) } else { (i, j) };
+            edits.push((nop, Edit::Nop));
+            at
         } else {
-            let (dst, src) = if save { (slot, code) } else { (code, slot) };
-            edits.push((i, Some((false, dst, src))));
-        }
+            i
+        };
+        let transfer = match save {
+            true => Edit::Move(wide, slot, code),
+            false => Edit::Move(wide, code, slot),
+        };
+        edits.push((at, transfer));
     }
-    // No instruction changes until every slot and pairing has been validated.
     edits.sort_unstable_by_key(|e| e.0);
     let mut moves = Vec::with_capacity(edits.len());
-    for (i, edit) in edits {
-        match edit {
-            Some((wide, dst, src)) => {
+    for (i, action) in edits {
+        match action {
+            Edit::Nop => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
+            Edit::Move(wide, dst, src) => {
                 put(
                     list,
                     i,
@@ -582,7 +643,6 @@ fn unspill(
                 );
                 moves.push((i, dst, src));
             }
-            None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
         }
     }
     moves
@@ -590,8 +650,8 @@ fn unspill(
 
 /// Number definitions in traversal order, reserving a value even for joins
 /// that will later collapse. Resolve incoming edges after all backedges exist.
-fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
-    let order = reverse_postorder(&blocks);
+fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    let order = split_irreducible(&mut blocks)?;
     let live = liveness(&blocks, &order);
     let mut inputs = Vec::new();
     let mut exits: Vec<Vec<(Reg, Value)>> = vec![Vec::new(); blocks.len()];
@@ -628,26 +688,14 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
                 }
             }
         }
-        for inst in &mut block.insts {
-            for (reg, use_id) in &mut inst.reads {
-                *use_id = names[index(*reg)];
-                debug_assert_ne!(*use_id, NONE, "{reg:?} read at {:#x}", inst.machine.offset);
-            }
-            for (reg, def_id) in &mut inst.writes {
-                *def_id = define();
-                names[index(*reg)] = *def_id;
-            }
-        }
+        block.number_instructions(&mut names, &mut define);
         exits[b] = live[b]
             .outgoing
             .members()
             .map(|r| (r, names[index(r)]))
             .collect();
     }
-    for block in &mut blocks {
-        if block.phis.is_empty() {
-            continue;
-        }
+    for block in blocks.iter_mut().filter(|b| !b.phis.is_empty()) {
         // Both lists are in register order. Walk each predecessor once,
         // retaining duplicate edges in their original order.
         for &pred in &block.preds {
@@ -660,13 +708,13 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         }
     }
     remove_trivial_phis(&mut blocks, count);
-    Program {
+    Ok(Program {
         blocks,
         inputs,
         wave64,
         vgprs,
         ray_sites: None,
-    }
+    })
 }
 
 /// Reconstructs SSA form after `mutate` edits a phi-stripped clone of `program`'s blocks.
@@ -679,15 +727,9 @@ pub(crate) fn rebuilt<F: FnOnce(&mut Vec<Block>) -> Result<(), &'static str>>(
     for blk in &mut cfg {
         blk.phis.clear();
     }
-    if let Err(reason) = mutate(&mut cfg) {
-        return Err(ShaderError::Unsupported {
-            offset: 0,
-            what: reason,
-        });
-    }
+    mutate(&mut cfg).map_err(unsupported_program)?;
     link(&mut cfg);
-    split_irreducible(&mut cfg)?;
-    let mut out = rename(cfg, program.wave64, program.vgprs);
+    let mut out = rename(cfg, program.wave64, program.vgprs)?;
     out.ray_sites = program.ray_sites.clone();
     Ok(out)
 }
@@ -700,11 +742,7 @@ pub(crate) fn inst_of(
     vgprs: u16,
 ) -> Result<Option<Inst>, ShaderError> {
     let mask_dwords = 1 + u8::from(wave64);
-    let mnemonic = op.name().ok_or(ShaderError::Unsupported {
-        offset: op.offset,
-        what: "unknown opcode",
-    })?;
-    let decoded_fields = op.fields(wave64);
+    let (mnemonic, decoded_fields) = checked_fields(&op, wave64)?;
     let Some((mut reg_reads, reg_writes)) =
         effects(&op, &decoded_fields, mnemonic, mask_dwords, vgprs)?
     else {
@@ -741,23 +779,21 @@ pub(crate) fn thread_edges(
         insts: block.insts.clone(),
         exit: block.exit,
     }));
-    for &(pred, join, dest) in edges {
-        let target = blocks.len();
+    for (target, &(pred, join, dest)) in (blocks.len()..).zip(edges) {
         let mut duplicate = blocks[join].clone();
         duplicate.exit = Exit::Jump(dest);
         let exit = &mut blocks[pred].exit;
         match exit {
-            Exit::Jump(_) => *exit = Exit::Jump(target),
+            Exit::Jump(to) => *to = target,
             Exit::Branch { .. } => redirect(exit, |s| if s == join { target } else { s }),
-            _ => unreachable!("threading an incoming edge"),
+            Exit::End | Exit::Indirect => unreachable!("threading an incoming edge"),
         }
         blocks.push(duplicate);
     }
     for from in 0..blocks.len() {
         link_exit(&mut blocks, from);
     }
-    split_irreducible(&mut blocks)?;
-    let mut out = rename(blocks, p.wave64, p.vgprs);
+    let mut out = rename(blocks, p.wave64, p.vgprs)?;
     out.ray_sites = p.ray_sites.clone();
     Ok(out)
 }
@@ -775,20 +811,12 @@ pub(crate) fn thread_edges(
 /// [`ways`]. Branches whose post-branch region fails dominance or acyclicity checks are
 /// restored automatically. Returns `None` if no branch can be stripped.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let is_end_only = |blk_idx: usize| {
-        let blk = &p.blocks[blk_idx];
-        blk.exit == Exit::End
-            && blk
-                .insts
-                .iter()
-                .all(|ins| matches!(ins.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let candidates: Vec<usize> = (0..p.blocks.len())
         .filter(|&blk_idx| {
             let Exit::Branch { taken, .. } = p.blocks[blk_idx].exit else {
                 return false;
             };
-            is_end_only(taken)
+            p.blocks[taken].end_only()
                 && p.blocks[blk_idx]
                     .insts
                     .last()
@@ -817,8 +845,7 @@ fn strip_execz_branches(p: &Program, mut candidates: Vec<usize>) -> Option<Progr
             blk.phis.clear();
         }
         link(&mut cfg);
-        split_irreducible(&mut cfg).ok()?;
-        let mut candidate_ir = rename(cfg, p.wave64, p.vgprs);
+        let mut candidate_ir = rename(cfg, p.wave64, p.vgprs).ok()?;
         candidate_ir.ray_sites = p.ray_sites.clone();
         if !keep_sentinels {
             return Some(candidate_ir);
@@ -921,10 +948,7 @@ pub(crate) struct BranchWay {
 pub(crate) fn ways(program: &Program) -> Vec<Option<BranchWay>> {
     let block_count = program.blocks.len();
     let rpo = reverse_postorder(&program.blocks);
-    let mut rpo_idx = vec![usize::MAX; block_count];
-    for (pos, &blk) in rpo.iter().enumerate() {
-        rpo_idx[blk] = pos;
-    }
+    let rpo_idx = traversal_ranks(block_count, &rpo);
     let nat_loops = find_natural_loops(&program.blocks, &rpo, &rpo_idx);
     // Map each block to its tightest enclosing loop (first minimum breaks ties deterministically).
     let mut innermost: Vec<Option<usize>> = vec![None; block_count];
@@ -942,12 +966,10 @@ pub(crate) fn ways(program: &Program) -> Vec<Option<BranchWay>> {
     for (loop_id, lp) in nat_loops.iter().enumerate() {
         let mut exit_dist = vec![INF_DIST; block_count];
         let edge_dist = |dist: &[usize], src: usize, dst: usize| -> usize {
-            if !lp.members[dst] {
-                0
-            } else if rpo_idx[dst] <= rpo_idx[src] {
-                INF_DIST
-            } else {
-                dist[dst]
+            match lp.members[dst] {
+                false => 0,
+                true if rpo_idx[dst] > rpo_idx[src] => dist[dst],
+                true => INF_DIST,
             }
         };
         for &blk in rpo.iter().rev() {
@@ -987,19 +1009,17 @@ pub(crate) fn ways(program: &Program) -> Vec<Option<BranchWay>> {
                 }
                 _ => None,
             };
-            escape_map[blk] = match mask_polarity {
-                Some(((empty_edge, d_empty), _)) if d_empty != INF_DIST => {
-                    make_way(empty_edge, false)
-                }
-                Some((_, (active_edge, d_active))) if d_active != INF_DIST => {
-                    make_way(active_edge, true)
-                }
-                Some(_) => None,
-                None => match dist_taken.cmp(&dist_fall) {
+            escape_map[blk] = if let Some((empty, active)) = mask_polarity {
+                [(empty, false), (active, true)]
+                    .into_iter()
+                    .find(|((_, distance), _)| *distance != INF_DIST)
+                    .and_then(|((to, _), inverted)| make_way(to, inverted))
+            } else {
+                match dist_taken.cmp(&dist_fall) {
                     Ordering::Less => make_way(taken, false),
                     Ordering::Greater => make_way(not_taken, false),
                     Ordering::Equal => None,
-                },
+                }
             };
         }
     }
@@ -1101,28 +1121,20 @@ fn reject_unsafe_stripped(program: &Program) -> Vec<usize> {
 /// scalar results when comparing the values at a join.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b]
-                .insts
-                .iter()
-                .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let mut copy = std::collections::HashMap::new();
     let mut live = std::collections::HashSet::new();
     if deep {
-        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
-            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                && inst.reads.len() == inst.writes.len()
-                && inst
-                    .reads
-                    .iter()
-                    .chain(&inst.writes)
-                    .all(|r| matches!(r.0, Reg::S(_)))
+        for (_, inst) in p.instruction_sites() {
+            if !matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+                continue;
+            }
+            let pairs = inst.writes.iter().zip(&inst.reads);
+            if inst.writes.len() == inst.reads.len()
+                && pairs
+                    .clone()
+                    .all(|(dst, src)| matches!((dst.0, src.0), (Reg::S(_), Reg::S(_))))
             {
-                for (dst, src) in inst.writes.iter().zip(&inst.reads) {
-                    copy.insert(dst.1, src.1);
-                }
+                copy.extend(pairs.map(|(dst, src)| (dst.1, src.1)));
             }
         }
         // Pure scalar instructions only demand their inputs when at least
@@ -1169,16 +1181,20 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // mask (either via a deterministic empty-wave cycle or a loop reading per-lane values
     // via `v_readfirstlane`/`v_readlane`), avoiding GPU watchdog aborts on tiled water
     // volumetric shaders.
-    let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
-        let mut inside = vec![false; n];
-        let mut pending = vec![first];
+    let mut inside = Vec::new();
+    let mut pending = Vec::new();
+    let mut safe_skip = |b: usize, target: usize, first: usize| -> bool {
+        inside.clear();
+        inside.resize(n, false);
+        pending.clear();
+        pending.push(first);
         while let Some(node) = pending.pop() {
             if node == target || inside[node] {
                 continue;
             }
             let edges = p.blocks[node].exit.successors();
             if node == b || edges.is_empty() {
-                return None;
+                return false;
             }
             inside[node] = true;
             pending.extend(edges);
@@ -1188,34 +1204,31 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             .enumerate()
             .any(|(x, block)| inside[x] && block.preds.iter().any(|&q| q != b && !inside[q]))
         {
-            return None;
+            return false;
         }
         let join = &p.blocks[target];
-        for phi in &join.phis {
-            if matches!(phi.reg, Reg::V(_) | Reg::S(EXEC | 127))
-                || (deep && !live.contains(&phi.value))
-            {
-                continue;
-            }
-            let before: Vec<Value> = join
-                .preds
-                .iter()
-                .zip(&phi.args)
-                .filter(|(q, _)| **q == b)
-                .map(|(_, a)| root(*a))
-                .collect();
-            let within = join
-                .preds
-                .iter()
-                .zip(&phi.args)
-                .filter(|(q, _)| inside[**q])
-                .map(|(_, a)| root(*a));
-            if within.into_iter().any(|arg| !before.contains(&arg)) {
-                return None;
-            }
+        if !deep && join.preds.iter().any(|&pred| pred != b && !inside[pred]) {
+            return false;
         }
-        if !deep && !join.preds.iter().all(|&pred| pred == b || inside[pred]) {
-            return None;
+        let observed = join.phis.iter().filter(|phi| {
+            !matches!(phi.reg, Reg::V(_) | Reg::S(EXEC | 127))
+                && (!deep || live.contains(&phi.value))
+        });
+        for phi in observed {
+            let incoming = || join.preds.iter().zip(&phi.args);
+            let mut original = incoming()
+                .filter(|&(&pred, _)| pred == b)
+                .map(|(_, &v)| root(v));
+            let first_value = original.next();
+            if incoming().any(|(&pred, &arg)| {
+                if !inside[pred] {
+                    return false;
+                }
+                let value = root(arg);
+                Some(value) != first_value && !original.clone().any(|other| other == value)
+            }) {
+                return false;
+            }
         }
         let analyzer = EmptyWaveLoopAnalyzer {
             prog: p,
@@ -1224,7 +1237,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             fallthrough_blk: first,
             region_mask: &inside,
         };
-        (!analyzer.can_hang_empty_wave()).then_some(inside)
+        !analyzer.can_hang_empty_wave()
     };
     let candidates: Vec<usize> = (0..n)
         .filter(|&blk_idx| {
@@ -1235,7 +1248,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .insts
                 .last()
                 .is_some_and(|ins| ins.name() == "s_cbranch_execz");
-            is_execz && (ends(taken) || skipped(blk_idx, taken, not_taken).is_some())
+            is_execz && (p.blocks[taken].end_only() || safe_skip(blk_idx, taken, not_taken))
         })
         .collect();
     strip_execz_branches(p, candidates)
@@ -1301,23 +1314,26 @@ pub(crate) fn left(program: &Program) -> Vec<Left> {
 /// Sentinel SSA value used before register renaming assigns real IDs.
 pub(crate) const NONE: Value = Value(!0u32);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+const BANK_SIZE: usize = u8::MAX as usize + 1;
+const SCC_INDEX: usize = BANK_SIZE;
+const VECTOR_BASE: usize = SCC_INDEX + 1;
+const REGS: usize = VECTOR_BASE + BANK_SIZE;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct RegSet([u64; REGS.div_ceil(64)]);
 
 fn index(reg: Reg) -> usize {
     match reg {
         Reg::S(c) => usize::from(c),
-        Reg::Scc => 256,
-        Reg::V(r) => 257 + usize::from(r),
+        Reg::Scc => SCC_INDEX,
+        Reg::V(r) => VECTOR_BASE + usize::from(r),
     }
 }
 
 fn reg_at(i: usize) -> Reg {
     match i {
-        0..256 => Reg::S(i as u8),
-        256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        0..SCC_INDEX => Reg::S(i as u8),
+        SCC_INDEX => Reg::Scc,
+        _ => Reg::V((i - VECTOR_BASE) as u8),
     }
 }
 
@@ -1331,9 +1347,9 @@ impl RegSet {
         fresh
     }
 
-    fn remove(&mut self, reg: Reg) {
+    fn contains(&self, reg: Reg) -> bool {
         let i = index(reg);
-        self.0[i / 64] &= !(1 << (i % 64));
+        self.0[i / 64] & (1 << (i % 64)) != 0
     }
 
     /// Iterate only populated bits, in scalar, SCC, vector order.
@@ -1352,20 +1368,33 @@ impl RegSet {
     }
 }
 
+pub(crate) fn traversal_ranks(count: usize, order: &[usize]) -> Vec<usize> {
+    let mut ranks = vec![usize::MAX; count];
+    for (rank, &b) in order.iter().enumerate() {
+        ranks[b] = rank;
+    }
+    ranks
+}
 pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     // Suspend each successor iterator while visiting its child. Marking both
     // arms up front would change the order when one arm reaches the other.
-    let mut seen = vec![false; blocks.len()];
+    let mut discovered = vec![false; blocks.len()];
     let mut result = Vec::with_capacity(blocks.len());
-    let mut stack = vec![(0, blocks[0].exit.successors())];
-    seen[0] = true;
+    let mut enter = |b: usize| {
+        if std::mem::replace(&mut discovered[b], true) {
+            return None;
+        }
+        Some((b, blocks[b].exit.successors()))
+    };
+    let mut stack = Vec::new();
+    stack.extend(enter(0));
     while let Some((b, edges)) = stack.last_mut() {
-        if let Some(child) = edges.find(|&s| !seen[s]) {
-            seen[child] = true;
-            stack.push((child, blocks[child].exit.successors()));
-        } else {
-            result.push(*b);
-            stack.pop();
+        match edges.find_map(&mut enter) {
+            Some(frame) => stack.push(frame),
+            None => {
+                result.push(*b);
+                stack.pop();
+            }
         }
     }
     result.reverse();
@@ -1380,8 +1409,10 @@ fn link_exit(blocks: &mut [Block], from: usize) {
 }
 
 fn link(blocks: &mut [Block]) {
-    for block in &mut *blocks {
-        block.preds.clear();
+    for Block { preds, .. } in blocks.iter_mut() {
+        if !preds.is_empty() {
+            preds.clear();
+        }
     }
     for from in 0..blocks.len() {
         link_exit(blocks, from);
@@ -1462,16 +1493,13 @@ fn redirect(exit: &mut Exit, map: impl Fn(usize) -> usize) {
 
 /// Keep the earliest loop entry. Peel the paths from the second entry
 /// up to the header, then recompute dominance on the enlarged graph.
-fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
+fn split_irreducible(blocks: &mut Vec<Block>) -> Result<Vec<usize>, ShaderError> {
     let limit = blocks.len() * 4 + 64;
+    let mut order = reverse_postorder(blocks);
     loop {
-        let order = reverse_postorder(blocks);
-        let mut rank = vec![usize::MAX; blocks.len()];
-        for (position, &node) in order.iter().enumerate() {
-            rank[node] = position;
-        }
+        let rank = traversal_ranks(blocks.len(), &order);
         let Some((from, _)) = irreducible_edge(blocks, &order, &rank) else {
-            return Ok(());
+            return Ok(order);
         };
         let failure = ShaderError::Unsupported {
             offset: blocks[from].offset,
@@ -1518,30 +1546,34 @@ fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
             }
         }
         link(blocks);
+        order = reverse_postorder(blocks);
     }
 }
 
 /// Choose the first cyclic component in block order. Descend through a
 /// single entry by excluding its header from the next search.
 fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec<usize>)> {
-    let reach = |from: usize, forward: bool| {
-        let mut seen = vec![false; blocks.len()];
-        let mut stack = vec![from];
-        while let Some(b) = stack.pop() {
-            let out_edges = blocks[b].exit.successors();
-            let neighbors: &[usize] = if forward {
-                &out_edges
-            } else {
-                &blocks[b].preds
-            };
-            for &nbr in neighbors {
-                if inside[nbr] && !seen[nbr] {
-                    seen[nbr] = true;
-                    stack.push(nbr);
+    // Start with edges, not a visited seed. Only a nonempty cycle can
+    // rediscover the seed. Reuse the work list for both directions.
+    let mut pending = Vec::new();
+    let mut reach = |seed: usize, forward: bool, allowed: &[bool]| {
+        let mut reached = vec![false; allowed.len()];
+        let mut next = Some(seed);
+        while let Some(node) = next {
+            let visit = |to: usize| {
+                if allowed[to] && !reached[to] {
+                    reached[to] = true;
+                    pending.push(to);
                 }
+            };
+            if forward {
+                blocks[node].exit.successors().for_each(visit);
+            } else {
+                blocks[node].preds.iter().copied().for_each(visit);
             }
+            next = pending.pop();
         }
-        seen
+        reached
     };
 
     let mut remaining = inside.to_vec();
@@ -1549,11 +1581,12 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         if !remaining[seed] {
             continue;
         }
-        let mut region = reach(seed, true);
+        let mut region = reach(seed, true, inside);
         if !region[seed] {
             continue;
         }
-        let reverse = reach(seed, false);
+        // Every member on a return path must also be reachable from the seed.
+        let reverse = reach(seed, false, &region);
         for (b, member) in region.iter_mut().enumerate() {
             *member &= reverse[b];
             remaining[b] &= !*member;
@@ -1586,16 +1619,18 @@ struct Live {
 fn liveness(blocks: &[Block], order: &[usize]) -> Vec<Live> {
     let mut live = vec![Live::default(); blocks.len()];
     let mut killed = vec![RegSet::default(); blocks.len()];
-    // Seed live-in with uses that precede a local definition. Each step
-    // backwards kills writes before generating the same instruction's reads.
+    // Read before write within an instruction. Only reads before the
+    // block's first definition need a value from an incoming edge.
     for &b in order {
-        for inst in blocks[b].insts.iter().rev() {
-            for &(reg, _) in &inst.writes {
-                killed[b].insert(reg);
-                live[b].incoming.remove(reg);
-            }
+        let defined = &mut killed[b];
+        for inst in &blocks[b].insts {
             for &(reg, _) in &inst.reads {
-                live[b].incoming.insert(reg);
+                if !defined.contains(reg) {
+                    live[b].incoming.insert(reg);
+                }
+            }
+            for &(reg, _) in inst.writes.as_slice() {
+                defined.insert(reg);
             }
         }
     }
@@ -1645,22 +1680,25 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
     loop {
         let mut changed = false;
         for block in &mut *blocks {
-            block.phis.retain(|phi| {
-                let mut sources = phi
-                    .args
-                    .iter()
-                    .map(|&a| canonical(&mut aliases, a))
-                    .filter(|&a| a != phi.value);
-                let Some(first) = sources.next() else {
-                    return true;
-                };
-                if sources.any(|a| a != first) {
-                    return true;
+            let initial = block.phis.len();
+            block.phis.retain(|Phi { value, args, .. }| {
+                let mut replacement = None;
+                for &arg in args {
+                    let source = canonical(&mut aliases, arg);
+                    if source == *value {
+                        continue;
+                    }
+                    if replacement.is_some_and(|old| old != source) {
+                        return true;
+                    }
+                    replacement = Some(source);
                 }
-                aliases[phi.value.0 as usize] = first;
-                changed = true;
-                false
+                if let Some(source) = replacement {
+                    aliases[value.0 as usize] = source;
+                }
+                replacement.is_none()
             });
+            changed |= block.phis.len() < initial;
         }
         if !changed {
             break;
@@ -1682,27 +1720,30 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
 }
 
 /// Scheduling hints, performance counters and tracing: no effect on results.
-const DROPPED: &[&str] = &[
-    "s_nop",
-    "s_waitcnt",
-    "s_waitcnt_vscnt",
-    "s_waitcnt_vmcnt",
-    "s_waitcnt_expcnt",
-    "s_waitcnt_lgkmcnt",
-    "s_waitcnt_depctr",
-    "s_wait_idle",
-    "s_inst_prefetch",
-    "s_clause",
-    "s_setprio",
-    "s_sleep",
-    "s_ttracedata",
-    "s_ttracedata_imm",
-    "s_incperflevel",
-    "s_decperflevel",
-    "v_nop",
-    "v_pipeflush",
-    "v_clrexcp",
-];
+fn scheduling_only(name: &str) -> bool {
+    matches!(
+        name,
+        "s_nop"
+            | "s_waitcnt"
+            | "s_waitcnt_vscnt"
+            | "s_waitcnt_vmcnt"
+            | "s_waitcnt_expcnt"
+            | "s_waitcnt_lgkmcnt"
+            | "s_waitcnt_depctr"
+            | "s_wait_idle"
+            | "s_inst_prefetch"
+            | "s_clause"
+            | "s_setprio"
+            | "s_sleep"
+            | "s_ttracedata"
+            | "s_ttracedata_imm"
+            | "s_incperflevel"
+            | "s_decperflevel"
+            | "v_nop"
+            | "v_pipeflush"
+            | "v_clrexcp"
+    )
+}
 
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
@@ -1736,6 +1777,26 @@ struct RegisterList {
 }
 
 impl RegisterList {
+    fn scalar_control(&mut self, name: &str) -> Option<()> {
+        match name {
+            "s_sendmsg" | "s_sendmsghalt" => self.regs.push(Reg::S(M0)),
+            "s_cbranch_execz" | "s_cbranch_execnz" => self.mask(EXEC),
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => self.mask(VCC),
+            "s_cbranch_scc0" | "s_cbranch_scc1" => self.regs.push(Reg::Scc),
+            "s_endpgm"
+            | "s_endpgm_saved"
+            | "s_endpgm_ordered_ps_done"
+            | "s_code_end"
+            | "s_branch"
+            | "s_barrier"
+            | "s_icache_inv"
+            | "s_wakeup"
+            | "s_round_mode"
+            | "s_denorm_mode" => {}
+            _ => return None,
+        }
+        Some(())
+    }
     fn mask(&mut self, base: u8) {
         self.regs.extend((base..base + self.lanes).map(Reg::S));
     }
@@ -1842,9 +1903,6 @@ fn register_effects(
     vgprs: u16,
     keep_inactive: bool,
 ) -> Result<Option<Effects>, ShaderError> {
-    if DROPPED.contains(&name) {
-        return Ok(None);
-    }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,
         what: name,
@@ -1859,13 +1917,16 @@ fn register_effects(
     let mut write = list();
     let mut uses_m0 = false;
     match fields {
-        Fields::Sop { dst, src, .. } => {
+        _ if scheduling_only(name) => return Ok(None),
+        Fields::Sop { .. }
             if matches!(name, "s_call_b64" | "s_rfe_b64")
-                || name.starts_with("s_movrel")
-                || name.starts_with("s_subvector_loop")
-            {
-                return Err(unsupported());
-            }
+                || ["s_movrel", "s_subvector_loop"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix)) =>
+        {
+            return Err(unsupported());
+        }
+        Fields::Sop { dst, src, .. } => {
             read.append(src)?;
             write.append(dst)?;
             // Decode the implicit operands together. The operation follows
@@ -1906,23 +1967,7 @@ fn register_effects(
                 _ => {}
             }
         }
-        Fields::Sopp { .. } => match name {
-            "s_sendmsg" | "s_sendmsghalt" => uses_m0 = true,
-            "s_cbranch_execz" | "s_cbranch_execnz" => read.mask(EXEC),
-            "s_cbranch_vccz" | "s_cbranch_vccnz" => read.mask(VCC),
-            "s_cbranch_scc0" | "s_cbranch_scc1" => read.regs.push(Reg::Scc),
-            "s_endpgm"
-            | "s_endpgm_saved"
-            | "s_endpgm_ordered_ps_done"
-            | "s_code_end"
-            | "s_branch"
-            | "s_barrier"
-            | "s_icache_inv"
-            | "s_wakeup"
-            | "s_round_mode"
-            | "s_denorm_mode" => {}
-            _ => return Err(unsupported()),
-        },
+        Fields::Sopp { .. } => read.scalar_control(name).ok_or_else(unsupported)?,
         Fields::Smem {
             base,
             data,
@@ -1933,13 +1978,13 @@ fn register_effects(
             match name {
                 "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
                 "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => write.add(data()?)?,
-                _ if name.contains("_load_") || name.contains("_store_") => {
+                _ if name.contains("_load_") => {
                     read.append([base, soffset])?;
-                    if name.contains("_load_") {
-                        write.add(data()?)?;
-                    } else {
-                        read.add(data()?)?;
-                    }
+                    write.add(data()?)?;
+                }
+                _ if name.contains("_store_") => {
+                    read.append([base, soffset])?;
+                    read.add(data()?)?;
                 }
                 _ => return Err(unsupported()),
             }
@@ -2038,12 +2083,12 @@ fn register_effects(
             read.append(addr)?;
             read.add(rsrc)?;
             read.append(sampler)?;
-            if name.contains("_store") {
-                read.add(data)?;
-            } else if name.contains("_atomic_") {
-                atomic(data, name, cache.glc, &mut read, &mut write)?;
-            } else {
-                write.add(data)?;
+            match name {
+                op if op.contains("_store") => read.add(data)?,
+                op if op.contains("_atomic_") => {
+                    atomic(data, name, cache.glc, &mut read, &mut write)?
+                }
+                _ => write.add(data)?,
             }
         }
         Fields::Flat {
@@ -2428,6 +2473,169 @@ mod empty_wave_skip_tests {
     const V_MOV_B32: u32 = 0x01;
     const V_READFIRSTLANE_B32: u32 = 0x02;
     const V_CMP_LT_U32: u32 = 0xC1;
+
+    #[test]
+    fn dense_register_order_round_trips() {
+        let expected: Vec<_> = (0..=u8::MAX)
+            .map(Reg::S)
+            .chain([Reg::Scc])
+            .chain((0..=u8::MAX).map(Reg::V))
+            .collect();
+        assert_eq!(REGS, 513);
+        let mut set = RegSet::default();
+        for (i, &reg) in expected.iter().enumerate().rev() {
+            assert_eq!(index(reg), i);
+            assert_eq!(reg_at(i), reg);
+            assert!(set.insert(reg));
+        }
+        assert!(set.members().eq(expected));
+    }
+
+    #[test]
+    fn both_builders_report_the_unknown_instruction_before_entry_edges() {
+        let code = encode_words(&[sopp(S_CBRANCH_SCC0, -1), sopp(127, 0), S_ENDPGM]);
+        let op = gfx10::decode(&code).unwrap().remove(1);
+        assert_eq!(op.text(false), "? 0x0000");
+        let expected = ShaderError::Unsupported {
+            offset: 4,
+            what: "unknown opcode",
+        };
+        assert_eq!(inst_of(op, false, 4).unwrap_err(), expected);
+        assert_eq!(build(&code, false, 4).unwrap_err(), expected);
+        let entry = encode_words(&[sopp(S_BRANCH, -1)]);
+        assert_eq!(
+            build(&entry, false, 4).unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 0,
+                what: "a branch to the program entry",
+            }
+        );
+    }
+
+    #[test]
+    fn adjacent_lane_pairs_require_a_wide_wave() {
+        let lane = |save, dst: u32, src: u32, k: u32| {
+            let mut op = Instruction {
+                offset: 0,
+                encoding: gfx10::Encoding::Vop3,
+                opcode: 0,
+                words: vec![dst, src | ((128u32 + k) << 9)],
+            };
+            let name = if save {
+                "v_writelane_b32"
+            } else {
+                "v_readlane_b32"
+            };
+            op.opcode = (0..1024)
+                .find(|&code| {
+                    op.opcode = code;
+                    op.name() == Some(name)
+                })
+                .unwrap();
+            op
+        };
+        for wave64 in [false, true] {
+            let mut ops = [
+                lane(true, 5, 2, 0),
+                lane(true, 5, 3, 1),
+                lane(false, 4, 261, 0),
+                lane(false, 5, 261, 1),
+            ];
+            for (i, op) in ops.iter_mut().enumerate() {
+                op.offset = i * 8;
+                assert_eq!(checked_fields(op, wave64).unwrap().1, op.fields(wave64));
+            }
+            let edits = unspill(&mut ops, &[0], wave64, 1 + u8::from(wave64), 8);
+            if wave64 {
+                assert_eq!(edits, [(1, 108, 2), (2, 4, 108)]);
+                assert_eq!(
+                    ops.each_ref().map(|op| op.name().unwrap()),
+                    ["s_nop", "s_mov_b64", "s_mov_b64", "s_nop"]
+                );
+            } else {
+                assert_eq!(edits, [(0, 108, 2), (1, 109, 3), (2, 4, 108), (3, 5, 109)]);
+                assert!(ops.iter().all(|op| op.name() == Some("s_mov_b32")));
+            }
+        }
+    }
+
+    #[test]
+    fn numbering_tracks_final_graph_and_predecessor_order() {
+        let code = encode_words(&[
+            sopp(S_CBRANCH_SCC0, 2),
+            sop1(3, 0, 1),
+            sopp(S_BRANCH, 1),
+            sop1(3, 0, 2),
+            sop1(3, 3, 0),
+            S_ENDPGM,
+        ]);
+        let diamond = build(&code, false, 4).unwrap();
+        assert_eq!(
+            diamond.inputs,
+            [
+                (Reg::S(1), Value(0)),
+                (Reg::S(2), Value(1)),
+                (Reg::Scc, Value(2))
+            ]
+        );
+        let check = |p: &Program, preds: [usize; 2], id, args: [u32; 2]| {
+            let join = &p.blocks[3];
+            assert_eq!(join.preds, preds);
+            assert_eq!(
+                join.phis,
+                [Phi {
+                    reg: Reg::S(0),
+                    value: Value(id),
+                    args: args.map(Value).to_vec()
+                }]
+            );
+            assert_eq!(join.insts[0].read(Reg::S(0)), Some(Value(id)));
+            assert_eq!(join.insts[0].write(Reg::S(3)), Some(Value(id + 1)));
+        };
+        check(&diamond, [1, 2], 5, [3, 4]);
+        let split = rebuilt(&diamond, |cfg| {
+            cfg[1].exit = Exit::Branch {
+                taken: 2,
+                not_taken: 3,
+            };
+            cfg[2].exit = Exit::Jump(1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reverse_postorder(&split.blocks), [0, 4, 2, 1, 3]);
+        check(&split, [1, 4], 8, [7, 3]);
+        let unreachable = rebuilt(&diamond, |cfg| {
+            cfg.push(cfg[3].clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&unreachable.blocks[..4], &diamond.blocks);
+        assert_eq!(unreachable.inputs, diamond.inputs);
+    }
+
+    #[test]
+    fn both_passes_recognize_control_only_ends() {
+        let code = encode_words(&[sopp(S_CBRANCH_EXECZ, 1), S_ENDPGM, S_ENDPGM]);
+        let mut p = build(&code, false, 4).unwrap();
+        let check = |p: &Program, expected| {
+            with_gone(false, || {
+                assert_eq!(without_early_outs(p).is_some(), expected);
+                assert_eq!(without_skips(p, true).is_some(), expected);
+            })
+        };
+        check(&p, true);
+        p.blocks[2].insts.clear();
+        check(&p, true);
+        p.blocks[2].exit = Exit::Indirect;
+        check(&p, false);
+        p.blocks[2].exit = Exit::End;
+        p.blocks[2].insts = build(&encode_words(&[sop1(3, 0, 1), S_ENDPGM]), false, 4)
+            .unwrap()
+            .blocks
+            .remove(0)
+            .insts;
+        check(&p, false);
+    }
 
     fn has_live_execz_branch(p: &Program) -> bool {
         p.blocks.iter().any(|blk| {

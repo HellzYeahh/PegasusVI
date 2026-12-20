@@ -1087,6 +1087,7 @@ pub(crate) fn missed(
 
 /// Per object: how often it was used, and submitted, while a write lock was open.
 #[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
 struct OpenLockUsage {
     size: usize,
     bind_flags: u16,
@@ -1100,6 +1101,26 @@ type UsageRows = BTreeMap<usize, OpenLockUsage>;
 
 #[cfg(feature = "diagnostics")]
 static OPEN_LOCK_TABLE: std::sync::Mutex<UsageRows> = std::sync::Mutex::new(UsageRows::new());
+
+/// Keep only the highest-ranked references while walking the address-ordered table.
+/// Equal counts retain address order. Only the selected creator chains are copied.
+#[cfg(feature = "diagnostics")]
+fn open_snapshot(table: &std::sync::Mutex<UsageRows>) -> Vec<(usize, OpenLockUsage)> {
+    const LIMIT: usize = 10;
+    let mut top: Vec<(usize, &OpenLockUsage)> = Vec::new();
+    let rows = table.lock().unwrap_or_else(|p| p.into_inner());
+    for (&va, row) in rows.iter() {
+        let pos =
+            top.partition_point(|(_, prev)| (prev.submits, prev.lists) >= (row.submits, row.lists));
+        if pos < LIMIT {
+            if top.len() == LIMIT {
+                top.pop();
+            }
+            top.insert(pos, (va, row));
+        }
+    }
+    top.into_iter().map(|(va, row)| (va, *row)).collect()
+}
 
 /// Runs `update` on the usage row of `locked`, creating the row on first use.
 #[cfg(feature = "diagnostics")]
@@ -1165,22 +1186,21 @@ pub(crate) mod check {
         u64::from_le_bytes(first.try_into().expect("digest has 32 bytes"))
     }
 
+    thread_local! {
+        static AUDIT_COPY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
     fn hash_title_bytes(obj: &BufferObject) -> Option<u64> {
-        thread_local! {
-            static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        }
-        SCRATCH.with_borrow_mut(|copy| {
-            copy.clear();
-            copy.resize(obj.bytes, 0);
+        AUDIT_COPY.with_borrow_mut(|bytes| {
+            bytes.clear();
+            bytes.resize(obj.bytes, 0);
             crate::finals::announce_reader(crate::finals::TitleReader::PromiseCheck);
-            let readable = crate::host::read_title(obj.base as *const u8, copy);
-            if !readable {
-                return None;
-            }
-            METRICS
-                .audit_bytes
-                .fetch_add(obj.bytes as u64, Ordering::Relaxed);
-            Some(hash(copy))
+            crate::host::read_title(obj.base as *const u8, bytes).then(|| {
+                METRICS
+                    .audit_bytes
+                    .fetch_add(obj.bytes as u64, Ordering::Relaxed);
+                hash(bytes)
+            })
         })
     }
 
@@ -1293,6 +1313,8 @@ pub(crate) mod check {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frame_count: f64) {
+    use crate::hostmem::report_list;
+    use std::fmt::Write as _;
     use std::sync::Mutex;
 
     fn snapshot_counters() -> Vec<u64> {
@@ -1408,12 +1430,14 @@ pub(crate) fn report(frame_count: f64) {
     let mb_rate = |i: usize| delta[i] as f64 / (1e6 * frame_count);
     // One `label=rate/f (total=n)` entry per counter of a group.
     let by_label = |labels: &[&str], first: usize| -> String {
-        labels
-            .iter()
-            .enumerate()
-            .map(|(k, label)| format!("{label}={:.2} (total={})", rate(first + k), cur[first + k]))
-            .collect::<Vec<_>>()
-            .join(", ")
+        report_list(labels.iter().enumerate(), ", ", "", |out, (k, label)| {
+            write!(
+                out,
+                "{label}={:.2} (total={})",
+                rate(first + k),
+                cur[first + k]
+            )
+        })
     };
     let wc = ObjectHeap::WriteCombined as usize;
     let coh = ObjectHeap::Coherent as usize;
@@ -1493,56 +1517,47 @@ pub(crate) fn report(frame_count: f64) {
         cur[AT_DIR_WRITES],
     );
     const TOP_SITES: usize = 12;
-    let sites_text: Vec<String> = {
+    let sites_text = {
         let mut sites = CALLSITE_MISSES
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
         sites.sort_by_key(|(_, per_kind)| std::cmp::Reverse(per_kind.iter().sum::<u64>()));
-        sites.truncate(TOP_SITES);
-        sites
-            .iter()
-            .map(|(site, per_kind)| format!("{site} {}/{}", per_kind[0], per_kind[1]))
-            .collect()
+        report_list(
+            sites.into_iter().take(TOP_SITES),
+            ", ",
+            "none",
+            |out, (site, per_kind)| write!(out, "{site} {}/{}", per_kind[0], per_kind[1]),
+        )
     };
     tracing::debug!(
         "  bufobj misses/f: {} | top-sites: {}",
         by_label(&MISS_LABELS, AT_MISS),
-        if sites_text.is_empty() {
-            String::from("none")
-        } else {
-            sites_text.join(", ")
-        },
+        sites_text,
     );
     seen::creation_report();
-    let open_top: Vec<String> = {
-        let table = OPEN_LOCK_TABLE.lock().unwrap_or_else(|p| p.into_inner());
-        let mut rows: Vec<_> = table.iter().collect();
-        rows.sort_by(|x, y| (y.1.submits, y.1.lists).cmp(&(x.1.submits, x.1.lists)));
-        rows.into_iter()
-            .take(10)
-            .map(|(&va, row)| {
-                format!(
-                    "{va:#x} ({}B bind={:#x}): rec={}, sub_open={}, by {}",
-                    row.size,
-                    row.bind_flags,
-                    row.lists,
-                    row.submits,
-                    crate::writers::chain_text(&row.creator),
-                )
-            })
-            .collect()
-    };
+    let open_top = report_list(
+        open_snapshot(&OPEN_LOCK_TABLE),
+        "; ",
+        "none",
+        |out, (va, row)| {
+            write!(
+                out,
+                "{va:#x} ({}B bind={:#x}): rec={}, sub_open={}, by {}",
+                row.size,
+                row.bind_flags,
+                row.lists,
+                row.submits,
+                crate::writers::chain_text(&row.creator)
+            )
+        },
+    );
     tracing::debug!(
         "  bufobj open-lock uses/f={:.2} (total={}, submitted_open={}) | top: {}",
         rate(AT_USES_OPEN),
         cur[AT_USES_OPEN],
         cur[AT_SUBMITTED_OPEN],
-        if open_top.is_empty() {
-            String::from("none")
-        } else {
-            open_top.join("; ")
-        },
+        open_top,
     );
     rings::ring_report();
     tracing::debug!(
@@ -1558,6 +1573,38 @@ pub(crate) fn report(frame_count: f64) {
 mod tests {
     use super::*;
     use std::{sync::Barrier, thread};
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn open_snapshot_preserves_ties_and_releases_the_table() {
+        let table = std::sync::Mutex::new(UsageRows::new());
+        assert!(open_snapshot(&table).is_empty());
+        for va in 0..14 {
+            table.lock().unwrap().insert(
+                va,
+                OpenLockUsage {
+                    size: va,
+                    bind_flags: 0,
+                    creator: [va as u64; crate::writers::CHAIN_DEPTH],
+                    lists: u64::from(va == 12),
+                    submits: u64::from(va == 13),
+                },
+            );
+        }
+        let snapshot = open_snapshot(&table);
+        thread::scope(|s| {
+            s.spawn(|| table.try_lock().unwrap().clear());
+            let order: Vec<_> = snapshot
+                .iter()
+                .map(|(va, row)| {
+                    assert_eq!(row.creator[0], *va as u64);
+                    *va
+                })
+                .collect();
+            assert_eq!(order, [13, 12, 0, 1, 2, 3, 4, 5, 6, 7]);
+        });
+        assert!(open_snapshot(&table).is_empty());
+    }
 
     const WC: ObjectHeap = ObjectHeap::WriteCombined;
     const COH: ObjectHeap = ObjectHeap::Coherent;

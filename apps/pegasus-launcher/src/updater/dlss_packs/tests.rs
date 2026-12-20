@@ -1,18 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
-use crate::crypto::sha256_file;
+use crate::crypto::{sha256_bytes, sha256_file};
 use crate::zip_extract::tests::build_test_zip;
 
-const TAG: &str = "v3.0.0";
-const SR: &str = "PegasusVI-v3.0.0-optional-dlss-sr-fg.zip";
-const RR: &str = "PegasusVI-v3.0.0-optional-dlss-rr.zip";
-const NR: &str = "PegasusVI-v3.0.0-optional-dlss-nr.zip";
-const CORE: &str = "PegasusVI-v3.0.0-core-win64-portable.zip";
+const TAG: &str = "v3.0.1";
+const SR: &str = "PegasusVI-v3.0.1-optional-dlss-sr-fg.zip";
+const RR: &str = "PegasusVI-v3.0.1-optional-dlss-rr.zip";
+const NR: &str = "PegasusVI-v3.0.1-optional-dlss-nr.zip";
+const CORE: &str = "PegasusVI-v3.0.1-core-win64-portable.zip";
 const README: &str = "bin/dlss/README.txt";
 
 struct Temp(PathBuf);
@@ -61,7 +60,7 @@ impl Drop for Temp {
         for item in walkdir::WalkDir::new(&self.0).contents_first(true) {
             let item = item.unwrap();
             let meta = fs::symlink_metadata(item.path()).unwrap();
-            assert_eq!(meta.file_attributes() & 0x400, 0);
+            assert!(!crate::runtime::path_is_unsafe_reparse(item.path(), &meta));
             if meta.is_file() {
                 fs::remove_file(item.path()).unwrap();
             } else {
@@ -288,7 +287,7 @@ fn single_pack_action_never_fetches_core_or_another_pack() {
 #[test]
 fn ambiguous_assets_and_invalid_sizes_fail_before_download() {
     let root = Temp::new();
-    let alias = "PegasusVI-v3.0.0-nvidia-dlss-rr.zip";
+    let alias = "PegasusVI-v3.0.1-nvidia-dlss-rr.zip";
     for entries in [
         vec![(RR, 1), (SUMS, 1), (SUMS, 2)],
         vec![(RR, 1), (alias, 1), (SUMS, 1)],
@@ -457,6 +456,116 @@ fn rejects_foreign_destinations_and_unexpected_files() {
 }
 
 #[test]
+fn recovers_orphaned_staging_dir_and_restores_missing_dll_from_old_backup() {
+    let root = Temp::new();
+    let dest = root.dest();
+    let staging = dest.join(".pegasus-install");
+    fs::create_dir_all(&staging).unwrap();
+    // Simulate crash mid-publish: live nvngx_dlss.dll missing, backup .old present,
+    // stale staged nvngx_dlssg.dll and .download.part left behind.
+    fs::write(staging.join("nvngx_dlss.dll.old"), b"recovered-sr").unwrap();
+    fs::write(staging.join("nvngx_dlssg.dll"), b"partial-fg").unwrap();
+    fs::write(staging.join(".download.part"), b"partial-zip").unwrap();
+    fs::write(dest.join("nvngx_dlssd.dll"), b"live-rr").unwrap();
+    fs::write(staging.join("nvngx_dlssd.dll.old"), b"stale-rr-old").unwrap();
+
+    // Begin cleanly recovers backup, strips orphan dir, and allows a fresh transaction.
+    let tx = Transaction::begin(&root.0).unwrap();
+    drop(tx);
+    assert_eq!(
+        fs::read(dest.join("nvngx_dlss.dll")).unwrap(),
+        b"recovered-sr"
+    );
+    assert_eq!(fs::read(dest.join("nvngx_dlssd.dll")).unwrap(), b"live-rr");
+    assert!(!dest.join("nvngx_dlssg.dll").exists());
+    assert!(!staging.exists());
+}
+
+#[test]
+fn destination_validation_is_case_insensitive_and_ignores_explorer_metadata() {
+    let root = Temp::new();
+    let dest = root.dest();
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("README.TXT"), b"readme").unwrap();
+    fs::write(dest.join("NVNGX_DLSS.DLL"), b"upper-sr").unwrap();
+    fs::write(dest.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+    fs::write(dest.join("Thumbs.db"), b"thumbcache").unwrap();
+
+    let mut fx = Fixture::new(HashMap::from([(RR, pack(Pack::Rr))]));
+    let (report, _) = fx.run(&root, None, &mut |_, _| {}).unwrap();
+    assert!(report.rr);
+    assert!(dest.join("nvngx_dlssd.dll").is_file());
+    assert!(dest.join("desktop.ini").is_file());
+    assert!(dest.join("Thumbs.db").is_file());
+}
+
+#[test]
+fn falls_back_to_github_releases_when_gtahub_is_unavailable_and_reuses_prefetched() {
+    let root = Temp::new();
+    let rr_bytes = pack(Pack::Rr);
+    let sums = format!("{}  {RR}\r\n", sha256_bytes(&rr_bytes).unwrap());
+    let gh_root = github_download_root();
+    let gh_api = format!(
+        r#"[{{"tag_name":"{TAG}","draft":false,"prerelease":false,"assets":[{{"name":"{RR}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{RR}"}},{{"name":"{SUMS}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{SUMS}"}}]}}]"#,
+        rr_bytes.len(),
+        sums.len(),
+    );
+    let mut gtahub_tried = false;
+    let mut github_tried = false;
+    let (report, _) = install(
+        &root.0,
+        None,
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+        &mut |url, _, cb| {
+            if url == GTAHUB_API_RELEASES_URL {
+                gtahub_tried = true;
+                anyhow::bail!("GTAHub unreachable");
+            }
+            if url == GITHUB_API_RELEASES_URL {
+                github_tried = true;
+                return Ok(gh_api.as_bytes().to_vec());
+            }
+            if url == format!("{gh_root}/download/{TAG}/{SUMS}") {
+                return Ok(sums.as_bytes().to_vec());
+            }
+            if url == format!("{gh_root}/download/{TAG}/{RR}") {
+                cb(rr_bytes.len() as u64);
+                return Ok(rr_bytes.clone());
+            }
+            panic!("unexpected url {url}");
+        },
+    )
+    .unwrap();
+    assert!(gtahub_tried && github_tried && report.rr);
+
+    // Prefetched releases must skip querying both API endpoints.
+    let parsed = parse_forgejo_releases(&gh_api).unwrap();
+    let asset = parsed[0].dlss_rr_asset().unwrap().clone();
+    let (report2, _) = install_with_prefetched(
+        &root.0,
+        Some(&parsed),
+        Some(&asset),
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+        &mut |url, _, cb| {
+            assert_ne!(url, GTAHUB_API_RELEASES_URL);
+            assert_ne!(url, GITHUB_API_RELEASES_URL);
+            if url == format!("{gh_root}/download/{TAG}/{SUMS}") {
+                return Ok(sums.as_bytes().to_vec());
+            }
+            if url == format!("{gh_root}/download/{TAG}/{RR}") {
+                cb(rr_bytes.len() as u64);
+                return Ok(rr_bytes.clone());
+            }
+            panic!("unexpected url {url}");
+        },
+    )
+    .unwrap();
+    assert!(report2.rr);
+}
+
+#[test]
 #[ignore = "requires permission to create Windows hard links in the test directory"]
 fn rejects_hard_linked_dll() {
     let root = Temp::new();
@@ -544,7 +653,7 @@ fn rejects_crc_mismatch_oversized_encrypted_linked_or_inconsistent_entries() {
 }
 
 #[test]
-#[ignore = "requires an explicit read-only offline v3.0.0 release fixture directory"]
+#[ignore = "requires an explicit read-only offline v3.0.1 release fixture directory"]
 fn offline_v300_acceptance() {
     let source = PathBuf::from(std::env::var_os("PEGASUS_DLSS_FIXTURE_DIR").unwrap());
     let root = Temp::new();

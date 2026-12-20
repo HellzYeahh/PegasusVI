@@ -38,23 +38,23 @@ pub(crate) enum Op {
 
 impl Op {
     fn of(name: &str) -> Option<Op> {
-        Some(match name {
-            // the low dword of a 64-bit sum (`v_add_co_ci_u32` carries into
-            // the high one) is the 32-bit sum of the low dwords
-            "v_add_nc_u32" | "v_add_co_u32" => Op::AddU,
-            "v_add_f32" => Op::AddF,
-            "v_add_f16" => Op::AddH,
-            "v_min_u32" => Op::MinU,
-            "v_max_u32" => Op::MaxU,
-            "v_min_i32" => Op::MinI,
-            "v_max_i32" => Op::MaxI,
-            "v_min_f32" => Op::MinF,
-            "v_max_f32" => Op::MaxF,
-            "v_or_b32" => Op::Or,
-            "v_and_b32" => Op::And,
-            "v_xor_b32" => Op::Xor,
-            _ => return None,
-        })
+        // Only accept exact opcode/type pairs. The low dword of an add
+        // with carry has the same reduction as the non-carrying sum.
+        match name.strip_prefix("v_")? {
+            "add_nc_u32" | "add_co_u32" => Some(Self::AddU),
+            "add_f32" => Some(Self::AddF),
+            "add_f16" => Some(Self::AddH),
+            "min_u32" => Some(Self::MinU),
+            "max_u32" => Some(Self::MaxU),
+            "min_i32" => Some(Self::MinI),
+            "max_i32" => Some(Self::MaxI),
+            "min_f32" => Some(Self::MinF),
+            "max_f32" => Some(Self::MaxF),
+            "or_b32" => Some(Self::Or),
+            "and_b32" => Some(Self::And),
+            "xor_b32" => Some(Self::Xor),
+            _ => None,
+        }
     }
 
     /// Whether `k` leaves the other operand unchanged.
@@ -235,13 +235,12 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(saved) = inst.write(reg) else {
             continue;
         };
-        let Some(len) = code[cursor..]
-            .iter()
-            .position(|i| i.write(Reg::S(EXEC)).is_some() && i.read(reg) == Some(saved))
-        else {
-            break;
-        };
-        let end = cursor + len;
+        let restore = (cursor..code.len()).find(|&index| {
+            let candidate = &code[index];
+            candidate.write(Reg::S(EXEC)).is_some() && candidate.read(reg) == Some(saved)
+        });
+        // No further section has a known entry mask after an unmatched save.
+        let Some(end) = restore else { return sections };
         let shapes = simulate(&code[cursor..end], width, saved);
         sections.insert(start, Section { end, shapes });
         cursor = end + 1;
@@ -662,24 +661,21 @@ fn constant(inst: &Inst) -> Option<u64> {
 }
 
 fn single(s: Sym, all: u64) -> Option<Shape> {
-    match s {
-        Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+    Some(match s {
+        Sym::K(k) => Shape::K(k),
+        Sym::Own(value) | Sym::Uni(value) => Shape::Value(value),
         Sym::Red {
-            op: Some(op),
+            op,
             src,
             mask,
             ident,
             lanes,
-        } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
-        Sym::F64Half { sum, is_high } if sum.lane_bits == all => Some(Shape::ActiveF64(
-            sum.lo_val,
-            sum.hi_val,
-            sum.pred_mask,
-            is_high,
-        )),
-        _ => None,
-    }
+        } if lanes == all => Shape::Active(op?, src, mask, ident),
+        Sym::F64Half { sum, is_high } if sum.lane_bits == all => {
+            Shape::ActiveF64(sum.lo_val, sum.hi_val, sum.pred_mask, is_high)
+        }
+        Sym::Unknown | Sym::Red { .. } | Sym::F64Half { .. } => return None,
+    })
 }
 
 // The final lane distinguishes an inclusive scan from an exclusive one.
@@ -743,6 +739,30 @@ fn per_lane(values: &[Sym], all: u64) -> Option<Shape> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_reductions_require_known_operations_and_exact_coverage() {
+        assert_eq!(Op::of("v_add_co_u32"), Some(Op::AddU));
+        for name in ["s_add_nc_u32", "v_add_u32", "v_add_f32_extra", "v_unknown"] {
+            assert_eq!(Op::of(name), None);
+        }
+        let red = |op, lanes| Sym::Red {
+            op,
+            lanes,
+            src: Value(2),
+            mask: Value(3),
+            ident: 0,
+        };
+        for all in [u64::from(u32::MAX), u64::MAX] {
+            assert!(single(Sym::Unknown, all).is_none());
+            assert!(single(red(None, all), all).is_none());
+            assert!(single(red(Some(Op::Or), all - 1), all).is_none());
+            assert!(matches!(
+                single(red(Some(Op::Or), all), all),
+                Some(Shape::Active(Op::Or, Value(2), Value(3), 0))
+            ));
+        }
+    }
 
     #[test]
     fn exec_moves_extend_only_wide_inline_integers() {

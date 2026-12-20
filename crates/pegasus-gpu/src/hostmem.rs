@@ -435,23 +435,40 @@ pub(crate) fn per_second() {
     emit_summary_line(mem_groups, crossed_over);
 }
 
+/// Render counters directly into the report, preserving empty fields and input order.
+pub(crate) fn report_list<T>(
+    rows: impl IntoIterator<Item = T>,
+    separator: &str,
+    empty: &str,
+    mut render: impl FnMut(&mut String, T) -> std::fmt::Result,
+) -> String {
+    let mut rows = rows.into_iter();
+    let Some(first) = rows.next() else {
+        return empty.to_owned();
+    };
+    let mut text = String::new();
+    render(&mut text, first).expect("write to String");
+    for row in rows {
+        text.push_str(separator);
+        render(&mut text, row).expect("write to String");
+    }
+    text
+}
+
 fn emit_summary_line(groups: Option<[[u64; 4]; 2]>, crossed_budget: bool) {
     let to_mb = |b: u64| b >> 20;
     let acct = read_ledger();
     let kept_mips = crate::mips::store_idle_bytes();
 
-    let format_pools = |place: MemoryPlace| -> String {
-        acct.largest(place)
-            .into_iter()
-            .map(|(bucket, amount)| {
-                let mips_note = match bucket {
-                    HostPool::Streamed => format!(" (kept mips {}MB)", to_mb(kept_mips)),
-                    _ => String::new(),
-                };
-                format!("{} {}MB{mips_note}", bucket.label(), to_mb(amount))
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+    use std::fmt::Write as _;
+    let format_pools = |place| {
+        report_list(acct.largest(place), ", ", "", |out, (bucket, amount)| {
+            write!(out, "{} {}MB", bucket.label(), to_mb(amount))?;
+            if matches!(bucket, HostPool::Streamed) {
+                write!(out, " (kept mips {}MB)", to_mb(kept_mips))?;
+            }
+            Ok(())
+        })
     };
 
     let card_total = acct.total(MemoryPlace::Vram);
@@ -518,6 +535,17 @@ mod tests {
         D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL,
         D3D12_MEMORY_POOL_L0,
     };
+
+    #[test]
+    fn report_lists_distinguish_absent_and_empty_fields() {
+        use std::fmt::Write as _;
+        let list =
+            |fields: &[&str]| report_list(fields, "; ", "none", |s, field| write!(s, "{field}"));
+        assert_eq!(list(&[]), "none");
+        assert_eq!(list(&[""]), "");
+        assert_eq!(list(&["z"]), "z");
+        assert_eq!(list(&["z", "", "a"]), "z; ; a");
+    }
 
     fn props_of(kind: D3D12_HEAP_TYPE, pool: D3D12_MEMORY_POOL) -> D3D12_HEAP_PROPERTIES {
         D3D12_HEAP_PROPERTIES {

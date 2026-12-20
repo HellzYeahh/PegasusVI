@@ -407,17 +407,18 @@ pub(crate) fn report(frame_count: f64) {
         // The map is ordered by hash; a stable sort by count keeps that order among equals.
         let mut rows: Vec<(String, u64)> = binds.into_iter().collect();
         rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        let shown: Vec<String> = rows
-            .iter()
-            .map(|(hash, n)| match walker_name(hash) {
-                Some(name) => format!("{hash} ({name}) {:.2}", *n as f64 / frame_count),
-                None => format!("{hash} {:.2}", *n as f64 / frame_count),
-            })
-            .collect();
+        use std::fmt::Write as _;
         let shader_count = rows.len();
+        let shown = crate::hostmem::report_list(rows, ", ", "", |out, (hash, n)| {
+            out.push_str(&hash);
+            if let Some(name) = walker_name(&hash) {
+                write!(out, " ({name})")?;
+            }
+            write!(out, " {:.2}", n as f64 / frame_count)
+        });
         tracing::debug!(
             "  structure-walking compute shaders, dispatch binds per frame ({shader_count} shaders): {}",
-            shown.join(", ")
+            shown
         );
     }
     crate::memory::report(frame_count);

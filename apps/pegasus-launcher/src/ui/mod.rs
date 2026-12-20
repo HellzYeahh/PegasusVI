@@ -442,11 +442,7 @@ impl LauncherState {
     }
 
     pub fn latest_release(&self) -> Option<&ReleaseInfo> {
-        self.updates
-            .releases
-            .iter()
-            .find(|r| !r.prerelease)
-            .or_else(|| self.updates.releases.first())
+        updater::select_latest_release(&self.updates.releases)
     }
 
     pub fn has_newer_release(&self) -> bool {

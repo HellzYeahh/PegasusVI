@@ -160,7 +160,7 @@ automatically.
 
 Specialized variant subdirectories (each paired with `heap-2097152/`):
 - `full-rt/`: `FULL_RT=1` builds of RT shadow tile classifiers (`67353810417f6c19`,
-  `4e9b58cc637d9272`) for the Omnissiah RT shadow rate override.
+  `4e9b58cc637d9272`) for the frame-graph RT shadow rate override.
 - `counts/`: `RT_COUNTS=1` diagnostic builds of instrumented V-buffer RT shaders
   (enabled only when `PEGASUS_RT_COUNTS=1`).
 - `var-lds/`: Agility `1.621` `VariableGroupSharedLimits` FP16 (`-enable-16bit-types`,

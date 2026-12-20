@@ -183,16 +183,80 @@ fn matches_digest(data: &[u8]) -> bool {
     }
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FindFirstFileW(file_name: *const u16, find_data: *mut Win32FindDataW) -> Ptr;
+    fn FindClose(handle: Ptr) -> i32;
+}
+
+#[repr(C)]
+struct Win32FindDataW {
+    file_attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    file_size_high: u32,
+    file_size_low: u32,
+    reserved0: u32,
+    reserved1: u32,
+    file_name: [u16; 260],
+    alternate_file_name: [u16; 14],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Win32FindDataW>() == 592);
+    assert!(std::mem::offset_of!(Win32FindDataW, reserved0) == 36);
+};
+
+const FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+const IO_REPARSE_TAG_PROJFS: u32 = 0x9000_001C;
+
+/// Permits non-redirecting Windows cloud/projection placeholders (`IO_REPARSE_TAG_CLOUD*`
+/// and `IO_REPARSE_TAG_PROJFS`) while rejecting symlinks (`0xA000000C`), junctions/mount points
+/// (`0xA0000003`), WSL symlinks (`0xA000001D`), and unknown non-cloud reparse tags.
+pub(super) fn is_permitted_reparse_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_PROJFS
+}
+
+/// Returns `true` when `path` is a symlink, junction, or unknown non-cloud reparse point.
+pub(super) fn is_unsafe_reparse_point(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if meta.file_attributes() & FILE_ATTR_REPARSE_POINT == 0 {
+        return false;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && matches!(wide.last().copied(), Some(0x5C | 0x2F)) {
+        wide.pop();
+    }
+    wide.push(0);
+    // SAFETY: `Win32FindDataW` is plain POD and `wide` is NUL-terminated UTF-16.
+    let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == (-1isize as Ptr) {
+        return true;
+    }
+    // SAFETY: `handle` is valid and non-INVALID_HANDLE_VALUE.
+    unsafe { FindClose(handle) };
+    if data.file_attributes & FILE_ATTR_REPARSE_POINT == 0 {
+        return false;
+    }
+    !is_permitted_reparse_tag(data.reserved0)
+}
+
 fn load_module(path: &Path) -> Result<Module, String> {
     use std::io::Read;
-    use std::os::windows::fs::MetadataExt;
     let dir = path.parent().ok_or("missing XeSS directory")?;
     for p in [dir, path] {
         let m = p
             .symlink_metadata()
             .map_err(|_| "missing xess/libxess.dll")?;
-        if m.file_attributes() & 0x400 != 0 {
-            return Err("XeSS directory and DLL must not be reparse points".into());
+        if is_unsafe_reparse_point(p, &m) {
+            return Err("XeSS directory and DLL must not be redirection reparse points".into());
         }
     }
     let mut file = OpenOptions::new()
@@ -308,5 +372,28 @@ mod tests {
             library_path(&root.join("runner.exe")),
             Some(root.join("xess/libxess.dll"))
         );
+    }
+
+    #[test]
+    fn reparse_tag_classification_permits_cloud_and_projfs_only() {
+        for allowed in [
+            0x9000_001A,
+            0x9000_101A,
+            0x9000_601A,
+            0x9000_F01A,
+            0x9000_001C,
+        ] {
+            assert!(is_permitted_reparse_tag(allowed), "{allowed:#x}");
+        }
+        for rejected in [
+            0xA000_0003, // IO_REPARSE_TAG_MOUNT_POINT
+            0xA000_000C, // IO_REPARSE_TAG_SYMLINK
+            0xA000_001D, // IO_REPARSE_TAG_LX_SYMLINK
+            0x8000_001B, // IO_REPARSE_TAG_APPEXECLINK
+            0x9000_0000, // unknown non-cloud tag
+            0x0000_0000,
+        ] {
+            assert!(!is_permitted_reparse_tag(rejected), "{rejected:#x}");
+        }
     }
 }

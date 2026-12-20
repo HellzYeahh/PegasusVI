@@ -366,14 +366,16 @@ pub(crate) fn line(frame_count: f64) {
         map.iter().map(|(&k, v)| (k, v.occurrences)).collect()
     };
     top_buckets.sort_unstable_by_key(|&(_, count)| Reverse(count));
-    let bucket_str: Vec<String> = top_buckets
-        .into_iter()
-        .take(16usize)
-        .map(|((sz, transient), cnt)| {
+    use std::fmt::Write as _;
+    let bucket_str = crate::hostmem::report_list(
+        top_buckets.into_iter().take(16),
+        ", ",
+        "none",
+        |out, ((sz, transient), cnt)| {
             let pool = if transient { "transient" } else { "other" };
-            format!("{cnt}x {sz}B ({pool})")
-        })
-        .collect();
+            write!(out, "{cnt}x {sz}B ({pool})")
+        },
+    );
 
     tracing::debug!(
         compared = format_args!("{compared:.0}"),
@@ -384,7 +386,7 @@ pub(crate) fn line(frame_count: f64) {
         diff_bytes = format_args!("{mut_bytes:.0}"),
         dirty_lists = format_args!("{lists:.2}"),
         dirty_frames = frames,
-        top_sizes = %if bucket_str.is_empty() { String::from("none") } else { bucket_str.join(", ") },
+        top_sizes = %bucket_str,
         "constcheck stability summary per frame"
     );
 

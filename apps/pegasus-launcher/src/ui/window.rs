@@ -763,13 +763,13 @@ impl WindowApp {
                 self.spawn_update_check(None);
             }
             ActionId::InstallLatestRelease => {
-                if let Some(asset) = self
-                    .state
-                    .latest_release()
-                    .and_then(|r| r.core_zip_asset().cloned())
-                {
+                if let Some((asset, sums)) = self.state.latest_release().and_then(|r| {
+                    r.core_zip_asset()
+                        .cloned()
+                        .map(|a| (a, r.checksums_asset().cloned()))
+                }) {
                     let dest = self.state.runtime_root.clone();
-                    self.spawn_asset_download("Core Update", asset, dest, true, true);
+                    self.spawn_asset_download("Core Update", asset, sums, dest, true, true);
                 }
             }
             ActionId::InstallDlssSrFg => {
@@ -779,7 +779,7 @@ impl WindowApp {
                     .and_then(|r| r.dlss_srfg_asset().cloned())
                 {
                     let dest = self.state.runtime_root.join("bin").join("dlss");
-                    self.spawn_asset_download("DLSS SR+FG", asset, dest, false, true);
+                    self.spawn_asset_download("DLSS SR+FG", asset, None, dest, false, true);
                 } else {
                     self.spawn_update_check(Some("dlss_srfg"));
                 }
@@ -791,7 +791,14 @@ impl WindowApp {
                     .and_then(|r| r.dlss_rr_asset().cloned())
                 {
                     let dest = self.state.runtime_root.join("bin").join("dlss");
-                    self.spawn_asset_download("DLSS Ray Reconstruction", asset, dest, false, true);
+                    self.spawn_asset_download(
+                        "DLSS Ray Reconstruction",
+                        asset,
+                        None,
+                        dest,
+                        false,
+                        true,
+                    );
                 } else {
                     self.spawn_update_check(Some("dlss_rr"));
                 }
@@ -1041,10 +1048,7 @@ impl WindowApp {
             let res = updater::fetch_gtahub_releases(&cancel);
             match (&res, auto_dlss) {
                 (Ok(releases), Some(dlss_kind)) => {
-                    let rel = releases
-                        .iter()
-                        .find(|r| !r.prerelease)
-                        .or_else(|| releases.first());
+                    let rel = updater::select_latest_release(releases);
                     let asset = rel.and_then(|r| {
                         if dlss_kind == "dlss_srfg" {
                             r.dlss_srfg_asset().cloned()
@@ -1056,9 +1060,11 @@ impl WindowApp {
                     if let Some(a) = asset {
                         let dest = root.join("bin").join("dlss");
                         let tx_p = tx.clone();
-                        let apply_res = updater::download_and_apply_asset(
+                        let apply_res = updater::download_and_apply_asset_with_context(
                             &root,
                             &a,
+                            Some(releases),
+                            None,
                             &dest,
                             false,
                             true,
@@ -1117,6 +1123,7 @@ impl WindowApp {
         &mut self,
         kind: &'static str,
         asset: updater::ReleaseAsset,
+        sums_asset: Option<updater::ReleaseAsset>,
         dest_root: PathBuf,
         create_snapshot: bool,
         strip_common_root: bool,
@@ -1127,6 +1134,7 @@ impl WindowApp {
         self.update_cancel.store(false, Ordering::Relaxed);
         let cancel = Arc::clone(&self.update_cancel);
         let root = self.state.runtime_root.clone();
+        let prefetched = self.state.updates.releases.clone();
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as usize;
 
@@ -1139,9 +1147,12 @@ impl WindowApp {
 
         self.spawn_background("launcher-download", move || {
             let tx_p = tx.clone();
-            let res = updater::download_and_apply_asset(
+            let prefetched_slice = (!prefetched.is_empty()).then_some(prefetched.as_slice());
+            let res = updater::download_and_apply_asset_with_context(
                 &root,
                 &asset,
+                prefetched_slice,
+                sums_asset.as_ref(),
                 &dest_root,
                 create_snapshot,
                 strip_common_root,

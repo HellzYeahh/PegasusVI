@@ -2219,7 +2219,7 @@ fn draw_updates_tab(
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
-        "nvngx_dlssd.dll -> bin\\dlss\\ (Full RT denoiser)",
+        "nvngx_dlssd.dll -> bin\\dlss\\ (Ray Reconstruction denoiser)",
         rect_wh(
             r2.left + 14.0,
             r2.top + 30.0,

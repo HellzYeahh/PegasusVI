@@ -783,18 +783,19 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let _zone = pegasus_tracy::zone!("watch: ask_ahead");
-    let mut page_spans: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|&&(lo, hi)| lo < hi)
-        .map(|&(lo, hi)| (lo / PAGE, hi.div_ceil(PAGE)))
-        .collect();
+    let mut page_spans = Vec::new();
+    for &(lo, hi) in ranges {
+        if lo < hi {
+            page_spans.push((lo / PAGE, hi.div_ceil(PAGE)));
+        }
+    }
+    let before = page_spans.len();
     {
         let guards = acquire_guards();
-        let before = page_spans.len();
         page_spans.retain(|&(lo, _)| !guards.is_tracked_view(lo));
-        for _ in page_spans.len()..before {
-            vmcalls::watch_call_spared();
-        }
+    }
+    for _ in page_spans.len()..before {
+        vmcalls::watch_call_spared();
     }
     if page_spans.len() < 2 {
         return;
@@ -1188,29 +1189,67 @@ fn guard_known_view_locked(table: &mut GuardTable, lo_blk: usize, hi_blk: usize)
 }
 
 fn probe_is_mapped_view(start: usize, end: usize) -> bool {
-    let mut cursor = start;
-    loop {
-        // SAFETY: zero-initialized Windows `MEMORY_BASIC_INFORMATION`.
-        let mut region: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    mapped_view_in(start, end, |cursor| {
+        let mut region = MEMORY_BASIC_INFORMATION::default();
         let bytes = vmcalls::timed(
             || unsafe { VirtualQuery(cursor as *const _, &mut region, size_of_val(&region)) },
             |_| VmCall::QueryCall,
         );
-        if bytes == 0 {
-            return false;
+        (bytes != 0).then_some(region)
+    })
+}
+
+fn mapped_view_in(
+    mut cursor: usize,
+    end: usize,
+    mut query: impl FnMut(usize) -> Option<MEMORY_BASIC_INFORMATION>,
+) -> bool {
+    // A mapped region wins even when committed. Exhausting only reserved or
+    // free regions leaves the view unresolved, which we treat as mapped.
+    while let Some(region) = query(cursor) {
+        match (region.Type, region.State) {
+            (MEM_MAPPED, _) => return true,
+            (_, MEM_COMMIT) => return false,
+            _ => {
+                let next = (region.BaseAddress as usize).saturating_add(region.RegionSize);
+                if !(cursor < next && next < end) {
+                    return true;
+                }
+                cursor = next;
+            }
         }
-        if region.Type == MEM_MAPPED {
-            return true;
-        }
-        if region.State == MEM_COMMIT {
-            return false;
-        }
-        let next = (region.BaseAddress as usize).saturating_add(region.RegionSize);
-        if next <= cursor || next >= end {
-            return true;
-        }
-        cursor = next;
     }
+    false
+}
+
+#[test]
+fn mapped_view_probe_preserves_query_order_and_unresolved_ends() {
+    let region = |base, size, kind, state| MEMORY_BASIC_INFORMATION {
+        BaseAddress: base as *mut _,
+        RegionSize: size,
+        Type: kind,
+        State: state,
+        ..Default::default()
+    };
+    assert!(!mapped_view_in(1, 3, |_| None));
+    assert!(mapped_view_in(1, 3, |_| Some(region(
+        1, 1, MEM_MAPPED, MEM_COMMIT
+    ))));
+    assert!(!mapped_view_in(1, 3, |_| Some(region(1, 1, 0, MEM_COMMIT))));
+    for size in [0, 2, usize::MAX] {
+        assert!(mapped_view_in(1, 3, |_| Some(region(
+            1,
+            size,
+            0,
+            MEM_RESERVE
+        ))));
+    }
+    let mut calls = Vec::new();
+    assert!(!mapped_view_in(1, 3, |at| {
+        calls.push(at);
+        (at == 1).then(|| region(1, 1, 0, MEM_FREE))
+    }));
+    assert_eq!(calls, [1, 2]);
 }
 
 fn probe_uncommitted_end(block: usize) -> usize {
@@ -1702,22 +1741,20 @@ fn ensure_gap_veh() {
         let mut arbiter = lock_arbiter();
         let has_active_remap =
             |a: &RemapArbiter| a.remaps.iter().any(|m| fault_va >= m.lo && fault_va < m.hi);
-        if has_active_remap(&arbiter) {
-            while has_active_remap(&arbiter) {
-                arbiter = wait_on_arbiter(arbiter, crate::stall::Doing::Handler, fault_va);
-            }
-            drop(arbiter);
-            VIEW_CALLS[6].fetch_add(1, Ordering::Relaxed);
-            return EXCEPTION_CONTINUE_EXECUTION;
+        let mut waited = false;
+        while has_active_remap(&arbiter) {
+            waited = true;
+            arbiter = wait_on_arbiter(arbiter, crate::stall::Doing::Handler, fault_va);
         }
-        let now_valid = page_accessible_now(fault_va, op == 1);
+        // A completed remap already permits a retry. Probe only the race
+        // where the remap finished before the handler took the lock.
+        let retry = waited || page_accessible_now(fault_va, op == 1);
         drop(arbiter);
-        if now_valid {
-            VIEW_CALLS[7].fetch_add(1, Ordering::Relaxed);
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
+        if !retry {
+            return EXCEPTION_CONTINUE_SEARCH;
         }
+        VIEW_CALLS[if waited { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+        EXCEPTION_CONTINUE_EXECUTION
     }
 
     static GAP_ONCE: Once = Once::new();
@@ -1924,33 +1961,34 @@ fn ensure_write_veh() {
         #[cfg(feature = "diagnostics")]
         let was_observed = clear_observed_blocks(fault_va, fault_va + 1);
 
-        if unlock_range_locked(&mut table, fault_va, fault_va + 1) {
-            drop(table);
-            #[cfg(feature = "diagnostics")]
-            {
+        #[cfg(not(feature = "diagnostics"))]
+        let was_observed = false;
+
+        let unlocked = unlock_range_locked(&mut table, fault_va, fault_va + 1);
+        if !unlocked && !was_observed {
+            return if page_writable_now(fault_va) {
+                EXCEPTION_CONTINUE_EXECUTION
+            } else {
+                EXCEPTION_CONTINUE_SEARCH
+            };
+        }
+
+        // Both a guard hit and a diagnostic observation record the writer.
+        // Only a guard hit contributes to the guard-fault histogram.
+        drop(table);
+        #[cfg(feature = "diagnostics")]
+        {
+            if unlocked {
                 crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                 *FAULT_HIST
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .entry(fault_va / GUARD_BLOCK_BYTES)
                     .or_insert(0) += 1;
-                crate::writers::fault(unsafe { (*ptrs).ContextRecord }, fault_va);
             }
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-
-        #[cfg(feature = "diagnostics")]
-        if was_observed {
-            drop(table);
             crate::writers::fault(unsafe { (*ptrs).ContextRecord }, fault_va);
-            return EXCEPTION_CONTINUE_EXECUTION;
         }
-
-        if page_writable_now(fault_va) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
-        }
+        EXCEPTION_CONTINUE_EXECUTION
     }
 
     static WRITE_ONCE: Once = Once::new();
@@ -2141,40 +2179,43 @@ pub(crate) mod calls {
         let range_count = rows.len();
         rows.truncate(16);
 
-        let top_text: Vec<String> = rows
-            .into_iter()
-            .map(|((site, lo_pg, hi_pg, failed), count)| {
+        use crate::hostmem::report_list;
+        use std::fmt::Write as _;
+        let top_text = report_list(
+            rows,
+            "; ",
+            "",
+            |out, ((site, lo_pg, hi_pg, failed), count)| {
                 let va = lo_pg * PAGE;
                 let bytes = (hi_pg - lo_pg) * PAGE;
                 let copies_str = match covered_copies.get(&(lo_pg, hi_pg)) {
                     Some((spans, more)) if !spans.is_empty() => {
-                        let list = spans
-                            .iter()
-                            .map(|&(a, b)| describe_copy_span(a, b))
-                            .collect::<Vec<_>>()
-                            .join(" | ");
+                        let mut list = report_list(spans, " | ", "", |s, &(a, b)| {
+                            s.push_str(&describe_copy_span(a, b));
+                            Ok(())
+                        });
                         if *more {
-                            format!("{list} | +more")
-                        } else {
-                            list
+                            list.push_str(" | +more");
                         }
+                        list
                     }
                     _ => String::from("unnamed"),
                 };
-                format!(
+                write!(
+                    out,
                     "{:.2}/f {va:#x}+{bytes:#x} [{}]({}{}; {copies_str})",
                     count as f64 / frame_count,
                     if site == 0 { "ask_once" } else { "direct" },
                     crate::regions::describe(crate::regions::base_of(va)),
                     if failed { ", failed" } else { "" },
                 )
-            })
-            .collect();
+            },
+        );
 
         tracing::debug!(
             "  watch calls/frame: {:.1} across {range_count} ranges | top: {}",
             total as f64 / frame_count,
-            top_text.join("; "),
+            top_text,
         );
     }
 }

@@ -41,11 +41,12 @@
 //!     zero inter-dispatch barriers + ONE post-gather scoped `D3D12_BUFFER_BARRIER` on `out_buf`),
 //!     followed by all pure graphics buckets back-to-back with zero compute switches in between.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 use pegasus_framegraph::hazard::{access, sync};
 use pegasus_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
@@ -74,6 +75,14 @@ pub(crate) const MEGA_WAVE_SCRATCH_BUDGET: u64 = 2 << 20;
 /// with `HostList::keep(sig)` in `emit_execute_indirect_graphics`, even eventual LRU eviction
 /// cannot release an `ID3D12CommandSignature` while any command list referencing it is in flight.
 pub(crate) const MAX_CACHED_SIGNATURES: usize = 2048;
+/// Soft cap on each recording thread's lock-free signature mirror, trimmed between flushes.
+const TLS_SIG_CACHE_CAP: usize = 512;
+/// Maximum vertex buffer slots captured inline on the stack (matches D3D12's 32 IA VB slots).
+pub(crate) const MAX_MEGA_VB_VIEWS: usize = 32;
+/// Stack-inline capacity for scoped buffer barriers inside `MegaIndirect` gather bursts.
+const INLINE_MEGA_BARRIERS: usize = 8;
+/// Sentinel intrusive linked-list index for flat zero-alloc bucket/gather draw lists.
+const NO_INDEX: u32 = u32::MAX;
 /// Maximum varying root arguments packed inside one `ID3D12CommandSignature`.
 pub(crate) const MAX_MEGA_ROOT_ARGS: usize = 24;
 /// Maximum `ByteStride` (bytes) accepted for a single `MegaIndirect` record.
@@ -324,7 +333,7 @@ fn swap_window_snapshot() -> MegaTelemetrySnapshot {
     }
 }
 
-/// Periodic Phase 4 frame-meter reporting line (`omnissiah: framegraph phase4`).
+/// Periodic Phase 4 frame-meter reporting line (`framegraph: phase4`).
 pub(crate) fn report_framegraph_phase4_line(frame_count: f64) {
     if !opt_fg_mega_indirect() || frame_count <= 0.0 {
         return;
@@ -356,7 +365,7 @@ pub(crate) fn report_framegraph_phase4_line(frame_count: f64) {
         .mega_draws_collapsed
         .saturating_sub(win.mega_batches_out);
     tracing::info!(
-        "omnissiah: framegraph phase4: draws_in={:.1}/f, batches_out={:.1}/f, collapsed={:.1}/f (saved={:.1}/f, direct={:.1}/f, indirect={:.1}/f), gather_cs={:.1}/f (bursts={:.1}/f), sigs_cached={}, flushes[barrier={:.1}/f state={:.1}/f noop_elided={:.1}/f (rt={:.1} fix={:.1}[topo={:.1} vp={:.1} scis={:.1} blend={:.1} sten={:.1} db={:.1}] heap={:.1} ia={:.1} cs={:.1} inel={:.1} cap={:.1})]",
+        "framegraph: phase4: draws_in={:.1}/f, batches_out={:.1}/f, collapsed={:.1}/f (saved={:.1}/f, direct={:.1}/f, indirect={:.1}/f), gather_cs={:.1}/f (bursts={:.1}/f), sigs_cached={}, flushes[barrier={:.1}/f state={:.1}/f noop_elided={:.1}/f (rt={:.1} fix={:.1}[topo={:.1} vp={:.1} scis={:.1} blend={:.1} sten={:.1} db={:.1}] heap={:.1} ia={:.1} cs={:.1} inel={:.1} cap={:.1})]",
         win.mega_draws_in as f64 / frame_count,
         win.mega_batches_out as f64 / frame_count,
         win.mega_draws_collapsed as f64 / frame_count,
@@ -808,27 +817,26 @@ struct MegaSigCacheKey {
 
 struct SigCacheEntry {
     sig: Option<ID3D12CommandSignature>,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
 struct MegaSignatureCache {
     entries: HashMap<MegaSigCacheKey, SigCacheEntry>,
-    tick: u64,
+    tick: AtomicU64,
 }
 
 impl MegaSignatureCache {
     fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(64),
-            tick: 0,
+            tick: AtomicU64::new(0),
         }
     }
 
-    fn get(&mut self, key: &MegaSigCacheKey) -> Option<Option<ID3D12CommandSignature>> {
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        let entry = self.entries.get_mut(key)?;
-        entry.last_used = now;
+    fn get(&self, key: &MegaSigCacheKey) -> Option<Option<ID3D12CommandSignature>> {
+        let entry = self.entries.get(key)?;
+        let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        entry.last_used.store(now, Ordering::Relaxed);
         Some(entry.sig.clone())
     }
 
@@ -837,14 +845,16 @@ impl MegaSignatureCache {
         key: MegaSigCacheKey,
         sig: Option<ID3D12CommandSignature>,
     ) -> Option<ID3D12CommandSignature> {
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        if let Some(existing) = self.entries.get_mut(&key) {
-            existing.last_used = now;
+        let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if let Some(existing) = self.entries.get(&key) {
+            existing.last_used.store(now, Ordering::Relaxed);
             return existing.sig.clone();
         }
         if self.entries.len() >= MAX_CACHED_SIGNATURES
-            && let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+            && let Some((&evict_key, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
         {
             self.entries.remove(&evict_key);
         }
@@ -853,7 +863,7 @@ impl MegaSignatureCache {
             key,
             SigCacheEntry {
                 sig,
-                last_used: now,
+                last_used: AtomicU64::new(now),
             },
         );
         TELEMETRY
@@ -867,24 +877,48 @@ impl MegaSignatureCache {
     }
 }
 
-static SIG_CACHE: Mutex<Option<MegaSignatureCache>> = Mutex::new(None);
+static SIG_CACHE: RwLock<Option<MegaSignatureCache>> = RwLock::new(None);
+
+thread_local! {
+    static TLS_SIG_CACHE: RefCell<HashMap<MegaSigCacheKey, Option<ID3D12CommandSignature>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn sig_cache_key(pipeline: &HostPipeline, plan: &MegaLayoutPlan) -> MegaSigCacheKey {
+    MegaSigCacheKey {
+        root_sig_ptr: pipeline.root.as_raw() as usize,
+        kind: plan.kind,
+        layout: plan.key,
+    }
+}
+
+/// Trims the thread-local signature mirror between flushes if open-world streaming pushed it
+/// past `TLS_SIG_CACHE_CAP`, keeping memory bounded while preserving active-flush hits.
+#[inline]
+fn maybe_trim_tls_sig_cache() {
+    TLS_SIG_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() > TLS_SIG_CACHE_CAP {
+            map.clear();
+        }
+    });
+}
 
 /// Retrieves or lazily constructs a multi-argument `ID3D12CommandSignature` for `pipeline` + `plan`.
-/// Returns `None` cleanly if `CreateCommandSignature` is refused by the device/driver, caching
-/// the refusal so subsequent draws fall back with zero repeated D3D12 calls.
+/// Uses `RwLock::read()` on steady-state misses from TLS and only acquires `write()` on cold first
+/// creation. Returns `None` cleanly if `CreateCommandSignature` is refused by the device/driver,
+/// caching the refusal so subsequent draws fall back with zero repeated D3D12 calls.
 pub(crate) fn get_or_create_mega_signature(
     pipeline: &HostPipeline,
     plan: &MegaLayoutPlan,
 ) -> Option<ID3D12CommandSignature> {
-    let key = MegaSigCacheKey {
-        root_sig_ptr: pipeline.root.as_raw() as usize,
-        kind: plan.kind,
-        layout: plan.key,
-    };
+    let key = sig_cache_key(pipeline, plan);
     {
-        let mut guard = SIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = guard.get_or_insert_with(MegaSignatureCache::new);
-        if let Some(cached) = cache.get(&key) {
+        let guard = SIG_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = guard.as_ref()
+            && let Some(cached) = cache.get(&key)
+        {
             return cached;
         }
     }
@@ -922,15 +956,61 @@ pub(crate) fn get_or_create_mega_signature(
                 kind = ?plan.kind,
                 stride = plan.byte_stride,
                 args = descs.len(),
-                "omnissiah mega-indirect: CreateCommandSignature refused; falling back to passthrough"
+                "framegraph: mega-indirect CreateCommandSignature refused; falling back to passthrough"
             );
             None
         }
     };
 
-    let mut guard = SIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = SIG_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(MegaSignatureCache::new);
     cache.insert(key, created)
+}
+
+/// Ensures `pipeline` + `plan` has its command signature populated in this thread's lock-free
+/// `TLS_SIG_CACHE` without cloning any COM reference on a hit. Returns `true` if a live signature
+/// is available.
+#[inline]
+fn ensure_mega_signature_cached(pipeline: &HostPipeline, plan: &MegaLayoutPlan) -> bool {
+    let key = sig_cache_key(pipeline, plan);
+    if let Some(hit) = TLS_SIG_CACHE.with(|cell| cell.borrow().get(&key).map(Option::is_some)) {
+        return hit;
+    }
+    let created = get_or_create_mega_signature(pipeline, plan);
+    let ok = created.is_some();
+    TLS_SIG_CACHE.with(|cell| {
+        cell.borrow_mut().insert(key, created);
+    });
+    ok
+}
+
+/// Borrows the cached `ID3D12CommandSignature` directly from `TLS_SIG_CACHE` (zero locks, zero
+/// COM `AddRef`/`Release` clone in steady state) and invokes `f`.
+#[inline]
+fn with_mega_signature<R>(
+    pipeline: &HostPipeline,
+    plan: &MegaLayoutPlan,
+    f: impl FnOnce(&ID3D12CommandSignature) -> R,
+) -> Option<R> {
+    let key = sig_cache_key(pipeline, plan);
+    let mut f = Some(f);
+    let hit = TLS_SIG_CACHE.with(|cell| {
+        let map = cell.borrow();
+        match map.get(&key) {
+            Some(Some(sig)) => Some(Some((f.take().unwrap())(sig))),
+            Some(None) => Some(None),
+            None => None,
+        }
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let created = get_or_create_mega_signature(pipeline, plan);
+    let res = created.as_ref().map(|sig| (f.take().unwrap())(sig));
+    TLS_SIG_CACHE.with(|cell| {
+        cell.borrow_mut().insert(key, created);
+    });
+    res
 }
 
 // -----------------------------------------------------------------------------
@@ -991,7 +1071,7 @@ fn gather_pipeline() -> Option<&'static MegaGatherPipeline> {
                 Err(error) => {
                     tracing::warn!(
                         %error,
-                        "omnissiah mega-indirect: fg_mega_gather.hlsl compile/PSO failed; GPU-indirect collapsing disabled"
+                        "framegraph: mega-indirect fg_mega_gather.hlsl compile/PSO failed; GPU-indirect collapsing disabled"
                     );
                     None
                 }
@@ -1034,6 +1114,7 @@ pub(crate) fn window_gpu_va(base: u64, offset: u64, span: u64) -> Option<(u64, u
 }
 
 /// Emits scoped `D3D12_BUFFER_BARRIER`s on `list`, routing through `list.coalesce` when capturing.
+/// Zero heap allocations for `<= 8` entries.
 fn emit_scoped_buffer_barriers(list: &HostList, entries: &[(&ID3D12Resource, [u32; 2], [u32; 2])]) {
     if entries.is_empty() {
         return;
@@ -1044,6 +1125,20 @@ fn emit_scoped_buffer_barriers(list: &HostList, entries: &[(&ID3D12Resource, [u3
         return;
     }
     let compute = list.is_compute_type();
+    if entries.len() <= INLINE_MEGA_BARRIERS {
+        let first = crate::barriers::BufferBarrier::whole(
+            entries[0].0,
+            entries[0].1,
+            entries[0].2,
+            compute,
+        );
+        let mut raw = [first; INLINE_MEGA_BARRIERS];
+        for (dst, &(res, stages, accesses)) in raw[1..entries.len()].iter_mut().zip(&entries[1..]) {
+            *dst = crate::barriers::BufferBarrier::whole(res, stages, accesses, compute);
+        }
+        crate::barriers::record_buffers_raw(list.d3d_list_v7(), &raw[..entries.len()]);
+        return;
+    }
     let raw: Vec<crate::barriers::BufferBarrier> = entries
         .iter()
         .map(|&(res, stages, accesses)| {
@@ -1184,34 +1279,126 @@ impl FlushReason {
     }
 }
 
-/// One collapsed (or passthrough) bucket of draws sharing identical bucket state.
-pub(crate) struct MegaBucket<K, M, D> {
+/// Stack-backed vertex buffer view list avoiding a per-draw heap allocation on every IA draw.
+#[derive(Clone, Copy)]
+pub(crate) struct SmallVbViews {
+    views: [D3D12_VERTEX_BUFFER_VIEW; MAX_MEGA_VB_VIEWS],
+    len: u8,
+}
+
+impl SmallVbViews {
+    pub(crate) const EMPTY: Self = Self {
+        views: [D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0,
+            SizeInBytes: 0,
+            StrideInBytes: 0,
+        }; MAX_MEGA_VB_VIEWS],
+        len: 0,
+    };
+
+    #[inline]
+    pub(crate) fn from_array(
+        views: [D3D12_VERTEX_BUFFER_VIEW; MAX_MEGA_VB_VIEWS],
+        len: usize,
+    ) -> Self {
+        debug_assert!(len <= MAX_MEGA_VB_VIEWS);
+        Self {
+            views,
+            len: len.min(MAX_MEGA_VB_VIEWS) as u8,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[D3D12_VERTEX_BUFFER_VIEW] {
+        &self.views[..usize::from(self.len)]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// One collapsed (or passthrough) bucket stored inside [`MegaBatchScheduler`]'s flat reusable
+/// arrays, pointing to its draws via an intrusive singly-linked chain in `draw_next`.
+pub(crate) struct MegaBucket<K, M> {
     pub(crate) key: K,
     pub(crate) meta: M,
-    pub(crate) draws: Vec<D>,
+    head: u32,
+    tail: u32,
+    len: u32,
 }
 
-/// Strict ordering segment preserving opaque-vs-translucent draw invariants:
-/// - `OpaqueSpan`: draws may bucket across PSOs freely because Z-buffer visibility is monotonic
-///   and order-independent.
-/// - `OrderedRun`: non-opaque draws NEVER reorder across any other draw; only strictly adjacent
-///   identical-key draws merge into the same `OrderedRun`.
-pub(crate) enum MegaSegment<K, M, D> {
-    OpaqueSpan(Vec<MegaBucket<K, M, D>>),
-    OrderedRun(MegaBucket<K, M, D>),
+impl<K, M> MegaBucket<K, M> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
 }
 
-/// Pure, D3D12-free draw bucketing scheduler used identically by live execution and unit tests.
+/// Zero-allocation iterator yielding every draw in a [`MegaBucket`] in exact submission order.
+pub(crate) struct BucketDrawIter<'a, D> {
+    draws: &'a [D],
+    next: &'a [u32],
+    cur: u32,
+    rem: usize,
+}
+
+impl<'a, D> Iterator for BucketDrawIter<'a, D> {
+    type Item = &'a D;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a D> {
+        if self.cur == NO_INDEX {
+            return None;
+        }
+        let idx = self.cur as usize;
+        self.cur = self.next[idx];
+        self.rem -= 1;
+        Some(&self.draws[idx])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl<D> ExactSizeIterator for BucketDrawIter<'_, D> {}
+
+/// Tracks the active trailing ordering segment inside [`MegaBatchScheduler`]:
+/// - `OpaqueSpan(start)`: buckets `start..` belong to an uninterrupted opaque reorderable span.
+/// - `OrderedRun`: only the last bucket may absorb strictly adjacent identical-key draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrailingSegment {
+    None,
+    OpaqueSpan(usize),
+    OrderedRun,
+}
+
+/// Pure, D3D12-free, flat reusable draw bucketing scheduler used identically by live execution
+/// and unit tests. Keeps all `Vec` capacities across `clear()` for zero steady-state allocations.
 pub(crate) struct MegaBatchScheduler<K, M, D> {
-    segments: Vec<MegaSegment<K, M, D>>,
-    total_draws: usize,
+    buckets: Vec<MegaBucket<K, M>>,
+    draws: Vec<D>,
+    draw_next: Vec<u32>,
+    trailing: TrailingSegment,
 }
 
 impl<K, M, D> Default for MegaBatchScheduler<K, M, D> {
     fn default() -> Self {
         Self {
-            segments: Vec::new(),
-            total_draws: 0,
+            buckets: Vec::new(),
+            draws: Vec::new(),
+            draw_next: Vec::new(),
+            trailing: TrailingSegment::None,
         }
     }
 }
@@ -1219,21 +1406,24 @@ impl<K, M, D> Default for MegaBatchScheduler<K, M, D> {
 impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.total_draws == 0
+        self.draws.is_empty()
     }
 
     #[inline]
     pub(crate) fn total_draws(&self) -> usize {
-        self.total_draws
+        self.draws.len()
     }
 
+    /// Clears all buffered buckets and draws while retaining heap capacities for zero-alloc reuse.
     pub(crate) fn clear(&mut self) {
-        self.segments.clear();
-        self.total_draws = 0;
+        self.buckets.clear();
+        self.draws.clear();
+        self.draw_next.clear();
+        self.trailing = TrailingSegment::None;
     }
 
     /// Inserts `draw` under `key`, obeying the strict opaque-reorderable vs translucent-adjacent
-    /// ordering law and `MEGA_MAX_BATCH` (`512`) per-bucket cap.
+    /// ordering law and `MEGA_MAX_BATCH` (`512`) per-bucket cap with zero per-bucket allocations.
     pub(crate) fn push(
         &mut self,
         key: K,
@@ -1241,89 +1431,94 @@ impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
         make_meta: impl FnOnce() -> M,
         draw: D,
     ) {
-        self.total_draws += 1;
+        let draw_idx = self.draws.len() as u32;
+        self.draws.push(draw);
+        self.draw_next.push(NO_INDEX);
+
         if opaque_reorderable {
-            if let Some(MegaSegment::OpaqueSpan(buckets)) = self.segments.last_mut() {
-                if let Some(existing) = buckets
+            if let TrailingSegment::OpaqueSpan(span_start) = self.trailing {
+                if let Some(existing) = self.buckets[span_start..]
                     .iter_mut()
-                    .find(|b| b.key == key && b.draws.len() < MEGA_MAX_BATCH)
+                    .find(|b| b.key == key && (b.len as usize) < MEGA_MAX_BATCH)
                 {
-                    existing.draws.push(draw);
+                    self.draw_next[existing.tail as usize] = draw_idx;
+                    existing.tail = draw_idx;
+                    existing.len += 1;
                     return;
                 }
-                buckets.push(MegaBucket {
+                self.buckets.push(MegaBucket {
                     key,
                     meta: make_meta(),
-                    draws: vec![draw],
+                    head: draw_idx,
+                    tail: draw_idx,
+                    len: 1,
                 });
                 return;
             }
-            self.segments.push(MegaSegment::OpaqueSpan(vec![MegaBucket {
+            let span_start = self.buckets.len();
+            self.buckets.push(MegaBucket {
                 key,
                 meta: make_meta(),
-                draws: vec![draw],
-            }]));
+                head: draw_idx,
+                tail: draw_idx,
+                len: 1,
+            });
+            self.trailing = TrailingSegment::OpaqueSpan(span_start);
         } else {
-            if let Some(MegaSegment::OrderedRun(bucket)) = self.segments.last_mut()
+            if self.trailing == TrailingSegment::OrderedRun
+                && let Some(bucket) = self.buckets.last_mut()
                 && bucket.key == key
-                && bucket.draws.len() < MEGA_MAX_BATCH
+                && (bucket.len as usize) < MEGA_MAX_BATCH
             {
-                bucket.draws.push(draw);
+                self.draw_next[bucket.tail as usize] = draw_idx;
+                bucket.tail = draw_idx;
+                bucket.len += 1;
                 return;
             }
-            self.segments.push(MegaSegment::OrderedRun(MegaBucket {
+            self.buckets.push(MegaBucket {
                 key,
                 meta: make_meta(),
-                draws: vec![draw],
-            }));
+                head: draw_idx,
+                tail: draw_idx,
+                len: 1,
+            });
+            self.trailing = TrailingSegment::OrderedRun;
         }
     }
 
-    /// Iterates every bucket in deterministic flush order.
+    /// Every bucket in deterministic flush order as a contiguous slice.
+    #[inline]
+    pub(crate) fn buckets(&self) -> &[MegaBucket<K, M>] {
+        &self.buckets
+    }
+
+    /// Iterates every draw belonging to `bucket` in exact submission order.
+    #[inline]
+    pub(crate) fn bucket_draws(&self, bucket: &MegaBucket<K, M>) -> BucketDrawIter<'_, D> {
+        BucketDrawIter {
+            draws: &self.draws,
+            next: &self.draw_next,
+            cur: bucket.head,
+            rem: bucket.len as usize,
+        }
+    }
+
+    /// Iterates every bucket and its draws in deterministic flush order.
     #[cfg(test)]
-    pub(crate) fn for_each_bucket(&self, mut f: impl FnMut(usize, &MegaBucket<K, M, D>)) {
-        let mut idx = 0usize;
-        for seg in &self.segments {
-            match seg {
-                MegaSegment::OpaqueSpan(buckets) => {
-                    for b in buckets {
-                        f(idx, b);
-                        idx += 1;
-                    }
-                }
-                MegaSegment::OrderedRun(bucket) => {
-                    f(idx, bucket);
-                    idx += 1;
-                }
-            }
-        }
-    }
-
-    /// Appends shared references to every bucket in deterministic flush order.
-    pub(crate) fn collect_buckets<'a>(&'a self, out: &mut Vec<&'a MegaBucket<K, M, D>>) {
-        for seg in &self.segments {
-            match seg {
-                MegaSegment::OpaqueSpan(buckets) => {
-                    for b in buckets {
-                        out.push(b);
-                    }
-                }
-                MegaSegment::OrderedRun(bucket) => {
-                    out.push(bucket);
-                }
-            }
+    pub(crate) fn for_each_bucket(
+        &self,
+        mut f: impl FnMut(usize, &MegaBucket<K, M>, BucketDrawIter<'_, D>),
+    ) {
+        for (idx, bucket) in self.buckets.iter().enumerate() {
+            f(idx, bucket, self.bucket_draws(bucket));
         }
     }
 
     /// Total number of buckets across all segments.
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn bucket_count(&self) -> usize {
-        self.segments
-            .iter()
-            .map(|seg| match seg {
-                MegaSegment::OpaqueSpan(buckets) => buckets.len(),
-                MegaSegment::OrderedRun(_) => 1,
-            })
-            .sum()
+        self.buckets.len()
     }
 }
 
@@ -1375,17 +1570,20 @@ pub(crate) struct FlushWave {
     pub(crate) gather_payload_bytes: u64,
 }
 
-/// Partitions buckets into contiguous scratch-bounded waves and returns `(waves, rel_offsets)`
-/// where each bucket's `rel_offset` is 16-byte aligned relative to its wave's output base.
-pub(crate) fn plan_flush_waves(
+/// Partitions buckets into contiguous scratch-bounded waves, writing directly into reusable
+/// `waves` and `rel_offsets` buffers so steady-state flushes perform zero heap allocations.
+pub(crate) fn plan_flush_waves_into(
     demands: &[BucketWaveDemand],
     budget: MegaWaveBudget,
-) -> (Vec<FlushWave>, Vec<u64>) {
+    waves: &mut Vec<FlushWave>,
+    rel_offsets: &mut Vec<u64>,
+) {
+    waves.clear();
+    rel_offsets.clear();
     if demands.is_empty() {
-        return (Vec::new(), Vec::new());
+        return;
     }
-    let mut waves = Vec::with_capacity(1);
-    let mut rel_offsets = Vec::with_capacity(demands.len());
+    rel_offsets.reserve(demands.len());
 
     let mut wave_start = 0usize;
     let mut cur_direct = 0u64;
@@ -1457,6 +1655,16 @@ pub(crate) fn plan_flush_waves(
         indirect_draws: cur_ind_draws,
         gather_payload_bytes: cur_payload,
     });
+}
+
+#[cfg(test)]
+pub(crate) fn plan_flush_waves(
+    demands: &[BucketWaveDemand],
+    budget: MegaWaveBudget,
+) -> (Vec<FlushWave>, Vec<u64>) {
+    let mut waves = Vec::new();
+    let mut rel_offsets = Vec::new();
+    plan_flush_waves_into(demands, budget, &mut waves, &mut rel_offsets);
     (waves, rel_offsets)
 }
 
@@ -1507,14 +1715,107 @@ impl WaveEmitState {
 
 /// One coalesced `fg_mega_gather.hlsl` compute dispatch batch covering one or more buckets
 /// sharing identical `(stride_dwords, arg_kind, src_srv_va, src_base_byte_offset)` whose
-/// output bases align by exact `stride_dwords` multiples.
+/// output bases align by exact `stride_dwords` multiples. Entries live inside reusable flat
+/// [`GatherBatchPool`] storage with zero per-batch allocations.
 struct GatherDispatchBatch {
     stride_dwords: u32,
     arg_kind: u32,
     dst_base_dwords: u32,
     src_srv_va: u64,
     src_base_byte_offset: u32,
+    head: u32,
+    tail: u32,
+    len: u32,
+}
+
+/// Reusable flat storage for [`GatherDispatchBatch`] metadata and intrusive entry chains.
+#[derive(Default)]
+struct GatherBatchPool {
+    batches: Vec<GatherDispatchBatch>,
     entries: Vec<[u32; 4]>,
+    next: Vec<u32>,
+}
+
+impl GatherBatchPool {
+    fn clear(&mut self) {
+        self.batches.clear();
+        self.entries.clear();
+        self.next.clear();
+    }
+
+    /// Appends one draw into an existing compatible [`GatherDispatchBatch`] (coalescing multiple
+    /// stencil/PSO buckets sharing `(stride, kind, src_buf)` into one wide 64-thread dispatch with
+    /// zero inter-dispatch barriers), or opens a new batch when alignment or uniforms differ.
+    fn push_entry(&mut self, input: GatherEntryInput) {
+        let entry_idx = self.entries.len() as u32;
+        if let Some(batch) = self.batches.iter_mut().find(|b| {
+            b.stride_dwords == input.stride_dwords
+                && b.arg_kind == input.arg_kind
+                && b.src_srv_va == input.src_srv_va
+                && b.src_base_byte_offset == input.src_base_byte_offset
+                && input.dst_base_dwords >= b.dst_base_dwords
+                && (input.dst_base_dwords - b.dst_base_dwords) % input.stride_dwords == 0
+        }) {
+            let rec_bias = (input.dst_base_dwords - batch.dst_base_dwords) / input.stride_dwords;
+            self.entries.push(pack_gather_desc(
+                input.payload_offset_dwords,
+                input.payload_dwords,
+                input.src_arg_offset_bytes,
+                rec_bias + input.draw_i,
+            ));
+            self.next.push(NO_INDEX);
+            self.next[batch.tail as usize] = entry_idx;
+            batch.tail = entry_idx;
+            batch.len += 1;
+            return;
+        }
+        self.entries.push(pack_gather_desc(
+            input.payload_offset_dwords,
+            input.payload_dwords,
+            input.src_arg_offset_bytes,
+            input.draw_i,
+        ));
+        self.next.push(NO_INDEX);
+        self.batches.push(GatherDispatchBatch {
+            stride_dwords: input.stride_dwords,
+            arg_kind: input.arg_kind,
+            dst_base_dwords: input.dst_base_dwords,
+            src_srv_va: input.src_srv_va,
+            src_base_byte_offset: input.src_base_byte_offset,
+            head: entry_idx,
+            tail: entry_idx,
+            len: 1,
+        });
+    }
+
+    #[inline]
+    fn batch_entries(&self, batch: &GatherDispatchBatch) -> GatherEntryIter<'_> {
+        GatherEntryIter {
+            entries: &self.entries,
+            next: &self.next,
+            cur: batch.head,
+        }
+    }
+}
+
+struct GatherEntryIter<'a> {
+    entries: &'a [[u32; 4]],
+    next: &'a [u32],
+    cur: u32,
+}
+
+impl Iterator for GatherEntryIter<'_> {
+    type Item = [u32; 4];
+
+    #[inline]
+    fn next(&mut self) -> Option<[u32; 4]> {
+        if self.cur == NO_INDEX {
+            return None;
+        }
+        let idx = self.cur as usize;
+        self.cur = self.next[idx];
+        Some(self.entries[idx])
+    }
 }
 
 /// One draw entry appended to a [`GatherDispatchBatch`] inside a single compute burst.
@@ -1528,42 +1829,6 @@ struct GatherEntryInput {
     payload_dwords: u32,
     src_arg_offset_bytes: u32,
     draw_i: u32,
-}
-
-/// Appends one draw into an existing compatible [`GatherDispatchBatch`] (coalescing multiple
-/// stencil/PSO buckets sharing `(stride, kind, src_buf)` into one wide 64-thread dispatch with
-/// zero inter-dispatch barriers), or opens a new batch when alignment or uniforms differ.
-fn push_gather_entry(batches: &mut Vec<GatherDispatchBatch>, input: GatherEntryInput) {
-    if let Some(batch) = batches.iter_mut().find(|b| {
-        b.stride_dwords == input.stride_dwords
-            && b.arg_kind == input.arg_kind
-            && b.src_srv_va == input.src_srv_va
-            && b.src_base_byte_offset == input.src_base_byte_offset
-            && input.dst_base_dwords >= b.dst_base_dwords
-            && (input.dst_base_dwords - b.dst_base_dwords) % input.stride_dwords == 0
-    }) {
-        let rec_bias = (input.dst_base_dwords - batch.dst_base_dwords) / input.stride_dwords;
-        batch.entries.push(pack_gather_desc(
-            input.payload_offset_dwords,
-            input.payload_dwords,
-            input.src_arg_offset_bytes,
-            rec_bias + input.draw_i,
-        ));
-        return;
-    }
-    batches.push(GatherDispatchBatch {
-        stride_dwords: input.stride_dwords,
-        arg_kind: input.arg_kind,
-        dst_base_dwords: input.dst_base_dwords,
-        src_srv_va: input.src_srv_va,
-        src_base_byte_offset: input.src_base_byte_offset,
-        entries: vec![pack_gather_desc(
-            input.payload_offset_dwords,
-            input.payload_dwords,
-            input.src_arg_offset_bytes,
-            input.draw_i,
-        )],
-    });
 }
 
 #[inline]
@@ -1639,7 +1904,7 @@ impl MegaBucketKey {
 pub(crate) struct MegaBucketMeta {
     pub(crate) pipeline: &'static HostPipeline,
     pub(crate) plan: MegaLayoutPlan,
-    pub(crate) vb_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    pub(crate) vb_views: SmallVbViews,
     pub(crate) ib_view: Option<D3D12_INDEX_BUFFER_VIEW>,
 }
 
@@ -1806,6 +2071,16 @@ fn record_flush_telemetry(reason: FlushReason) {
     }
 }
 
+/// Reusable per-collector flush planning & gather scratch buffers (0 heap allocations in steady state).
+#[derive(Default)]
+struct MegaFlushScratch {
+    exec_plan: Vec<BucketExecPlan>,
+    demands: Vec<BucketWaveDemand>,
+    waves: Vec<FlushWave>,
+    rel_offsets: Vec<u64>,
+    gather: GatherBatchPool,
+}
+
 /// Per-`draw::State` collector buffering eligible draws across an active render pass.
 #[derive(Default)]
 pub(crate) struct MegaDrawCollector {
@@ -1814,6 +2089,7 @@ pub(crate) struct MegaDrawCollector {
     blended_draws: u32,
     scheduler: MegaBatchScheduler<MegaBucketKey, MegaBucketMeta, MegaCapturedDraw>,
     payload_words: Vec<u32>,
+    scratch: MegaFlushScratch,
 }
 
 impl MegaDrawCollector {
@@ -1859,7 +2135,7 @@ impl MegaDrawCollector {
         key: MegaBucketKey,
         pipeline: &'static HostPipeline,
         plan: MegaLayoutPlan,
-        vb_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+        vb_views: SmallVbViews,
         ib_view: Option<D3D12_INDEX_BUFFER_VIEW>,
         prefix_words: &[u32],
         tail: MegaDrawTail,
@@ -1914,36 +2190,43 @@ impl MegaDrawCollector {
             return;
         }
         record_flush_telemetry(reason);
+        maybe_trim_tls_sig_cache();
 
-        let bucket_count = self.scheduler.bucket_count();
-        let mut buckets: Vec<&MegaBucket<MegaBucketKey, MegaBucketMeta, MegaCapturedDraw>> =
-            Vec::with_capacity(bucket_count);
-        self.scheduler.collect_buckets(&mut buckets);
+        let Self {
+            scheduler,
+            payload_words,
+            scratch,
+            ..
+        } = self;
 
+        let buckets = scheduler.buckets();
         let gather_available = gather_pipeline().is_some();
-        let mut exec_plan: Vec<BucketExecPlan> = Vec::with_capacity(bucket_count);
-        let mut demands: Vec<BucketWaveDemand> = Vec::with_capacity(bucket_count);
+        scratch.exec_plan.clear();
+        scratch.demands.clear();
+        scratch.exec_plan.reserve(buckets.len());
+        scratch.demands.reserve(buckets.len());
 
-        for bucket in &buckets {
-            let count = bucket.draws.len();
+        for bucket in buckets {
+            let count = bucket.len();
             if count < MEGA_MIN_BATCH
                 || (bucket.key.source_mode == MegaSourceMode::GpuIndirect && !gather_available)
             {
-                exec_plan.push(BucketExecPlan::Passthrough);
-                demands.push(BucketWaveDemand::PASSTHROUGH);
+                scratch.exec_plan.push(BucketExecPlan::Passthrough);
+                scratch.demands.push(BucketWaveDemand::PASSTHROUGH);
                 continue;
             }
-            let Some(sig) = get_or_create_mega_signature(bucket.meta.pipeline, &bucket.meta.plan)
-            else {
-                exec_plan.push(BucketExecPlan::Passthrough);
-                demands.push(BucketWaveDemand::PASSTHROUGH);
+            if !ensure_mega_signature_cached(bucket.meta.pipeline, &bucket.meta.plan) {
+                scratch.exec_plan.push(BucketExecPlan::Passthrough);
+                scratch.demands.push(BucketWaveDemand::PASSTHROUGH);
                 continue;
-            };
+            }
             let bytes = u64::from(bucket.meta.plan.byte_stride) * (count as u64);
             match bucket.key.source_mode {
                 MegaSourceMode::DirectCpu => {
-                    exec_plan.push(BucketExecPlan::DirectMega { sig, rel_offset: 0 });
-                    demands.push(BucketWaveDemand {
+                    scratch
+                        .exec_plan
+                        .push(BucketExecPlan::DirectMega { rel_offset: 0 });
+                    scratch.demands.push(BucketWaveDemand {
                         direct_bytes: bytes,
                         indirect_bytes: 0,
                         indirect_draws: 0,
@@ -1951,13 +2234,14 @@ impl MegaDrawCollector {
                     });
                 }
                 MegaSourceMode::GpuIndirect => {
-                    let gather_payload_bytes = bucket
-                        .draws
-                        .iter()
+                    let gather_payload_bytes = scheduler
+                        .bucket_draws(bucket)
                         .map(|d| u64::from(d.payload_dwords) * 4)
                         .sum::<u64>();
-                    exec_plan.push(BucketExecPlan::IndirectMega { sig, rel_offset: 0 });
-                    demands.push(BucketWaveDemand {
+                    scratch
+                        .exec_plan
+                        .push(BucketExecPlan::IndirectMega { rel_offset: 0 });
+                    scratch.demands.push(BucketWaveDemand {
                         direct_bytes: 0,
                         indirect_bytes: bytes,
                         indirect_draws: count,
@@ -1967,46 +2251,61 @@ impl MegaDrawCollector {
             }
         }
 
-        let (waves, rel_offsets) = plan_flush_waves(&demands, MegaWaveBudget::DEFAULT);
-        for (plan, rel_off) in exec_plan.iter_mut().zip(rel_offsets) {
+        plan_flush_waves_into(
+            &scratch.demands,
+            MegaWaveBudget::DEFAULT,
+            &mut scratch.waves,
+            &mut scratch.rel_offsets,
+        );
+        for (plan, &rel_off) in scratch.exec_plan.iter_mut().zip(&scratch.rel_offsets) {
             match plan {
-                BucketExecPlan::DirectMega { rel_offset, .. }
-                | BucketExecPlan::IndirectMega { rel_offset, .. } => *rel_offset = rel_off,
+                BucketExecPlan::DirectMega { rel_offset }
+                | BucketExecPlan::IndirectMega { rel_offset } => *rel_offset = rel_off,
                 BucketExecPlan::Passthrough => {}
             }
         }
 
         let min_gpu_gather = opt_fg_mega_indirect_gpu_min();
-        for wave in &waves {
+        for wave_idx in 0..scratch.waves.len() {
+            let wave = &scratch.waves[wave_idx];
             let range = wave.bucket_start..wave.bucket_end;
+            let wave_direct_bytes = wave.direct_bytes;
+            let wave_indirect_bytes = wave.indirect_bytes;
+            let wave_indirect_draws = wave.indirect_draws;
+            let wave_gather_payload_bytes = wave.gather_payload_bytes;
 
             // -----------------------------------------------------------------
             // Phase 1: Single Batched `fg_mega_gather.hlsl` Burst for This Wave
             // -----------------------------------------------------------------
             let mut indirect_out_buf: Option<(ID3D12Resource, u64)> = None;
-            if wave.indirect_bytes > 0
-                && wave.indirect_draws >= min_gpu_gather
+            if wave_indirect_bytes > 0
+                && wave_indirect_draws >= min_gpu_gather
                 && let Some(gather) = gather_pipeline()
             {
-                if let Some((out_buf, out_base)) = self.run_gpu_gather_phase(
+                if let Some((out_buf, out_base)) = run_gpu_gather_phase(
+                    scheduler,
+                    payload_words,
+                    &mut scratch.gather,
                     list,
                     gather,
                     &buckets[range.clone()],
-                    &exec_plan[range.clone()],
-                    wave,
+                    &scratch.exec_plan[range.clone()],
+                    wave_indirect_bytes,
+                    wave_indirect_draws,
+                    wave_gather_payload_bytes,
                 ) {
                     indirect_out_buf = Some((out_buf, out_base));
                     sink.on_compute_gather_dispatched();
                 } else {
                     // Allocation failure: gracefully downgrade indirect buckets to passthrough.
-                    for plan in &mut exec_plan[range.clone()] {
+                    for plan in &mut scratch.exec_plan[range.clone()] {
                         if matches!(plan, BucketExecPlan::IndirectMega { .. }) {
                             *plan = BucketExecPlan::Passthrough;
                         }
                     }
                 }
-            } else if wave.indirect_bytes > 0 {
-                for plan in &mut exec_plan[range.clone()] {
+            } else if wave_indirect_bytes > 0 {
+                for plan in &mut scratch.exec_plan[range.clone()] {
                     if matches!(plan, BucketExecPlan::IndirectMega { .. }) {
                         *plan = BucketExecPlan::Passthrough;
                     }
@@ -2017,27 +2316,27 @@ impl MegaDrawCollector {
             // Phase 2A: Pack Collapsed Direct-CPU Buckets Into One Scratch Slice
             // -----------------------------------------------------------------
             let mut direct_out_buf: Option<(ID3D12Resource, u64)> = None;
-            if wave.direct_bytes > 0 {
+            if wave_direct_bytes > 0 {
                 if let Some((lent_buf, scratch_off, _gpu_va, cpu_ptr)) =
-                    list.scratch_view(wave.direct_bytes)
+                    list.scratch_view(wave_direct_bytes)
                 {
                     let owned_buf = lent_buf.to_owned();
                     let mut tail_words = [0u32; 5];
                     for b_idx in range.clone() {
-                        let BucketExecPlan::DirectMega { rel_offset, .. } = &exec_plan[b_idx]
+                        let BucketExecPlan::DirectMega { rel_offset } = scratch.exec_plan[b_idx]
                         else {
                             continue;
                         };
-                        let bucket = buckets[b_idx];
+                        let bucket = &buckets[b_idx];
                         let plan = &bucket.meta.plan;
                         let stride_dw = plan.stride_dwords as usize;
-                        // SAFETY: `scratch_view` allocated at least `wave.direct_bytes` starting at
+                        // SAFETY: `scratch_view` allocated at least `wave_direct_bytes` starting at
                         // `cpu_ptr` (256-byte aligned), and `rel_offset` is 16-byte aligned.
-                        let dst_base = unsafe { cpu_ptr.add(*rel_offset as usize).cast::<u32>() };
-                        for (draw_i, draw) in bucket.draws.iter().enumerate() {
+                        let dst_base = unsafe { cpu_ptr.add(rel_offset as usize).cast::<u32>() };
+                        for (draw_i, draw) in scheduler.bucket_draws(bucket).enumerate() {
                             let p_start = draw.payload_offset as usize;
                             let p_end = p_start + draw.payload_dwords as usize;
-                            let prefix = &self.payload_words[p_start..p_end];
+                            let prefix = &payload_words[p_start..p_end];
                             let t_len = draw.tail.direct_words(&mut tail_words);
                             // SAFETY: disjoint slice of `stride_dw` u32s inside the allocated scratch.
                             let dst_rec = unsafe {
@@ -2054,7 +2353,7 @@ impl MegaDrawCollector {
                     }
                     direct_out_buf = Some((owned_buf, scratch_off));
                 } else {
-                    for plan in &mut exec_plan[range.clone()] {
+                    for plan in &mut scratch.exec_plan[range.clone()] {
                         if matches!(plan, BucketExecPlan::DirectMega { .. }) {
                             *plan = BucketExecPlan::Passthrough;
                         }
@@ -2071,7 +2370,7 @@ impl MegaDrawCollector {
             let mut last_ib_view: Option<D3D12_INDEX_BUFFER_VIEW> = None;
 
             for b_idx in range {
-                let bucket = buckets[b_idx];
+                let bucket = &buckets[b_idx];
                 let diff = emit_state.advance(
                     bucket.key.pso_raw,
                     bucket.key.root_raw,
@@ -2110,24 +2409,30 @@ impl MegaDrawCollector {
                         invariants: inv,
                         bind_invariants,
                         kind: bucket.key.kind,
-                        vb_views: &bucket.meta.vb_views,
+                        vb_views: bucket.meta.vb_views.as_slice(),
                         bind_vb,
                         ib_view: bucket.meta.ib_view,
                         bind_ib,
                     },
                 );
 
-                match &exec_plan[b_idx] {
-                    BucketExecPlan::DirectMega { sig, rel_offset } => {
-                        if let Some((ref buf, base_off)) = direct_out_buf {
-                            let count = bucket.draws.len() as u32;
-                            emit_execute_indirect_graphics(
-                                list,
-                                sig,
-                                count,
-                                buf,
-                                base_off + *rel_offset,
-                            );
+                match scratch.exec_plan[b_idx] {
+                    BucketExecPlan::DirectMega { rel_offset } => {
+                        if let Some((ref buf, base_off)) = direct_out_buf
+                            && with_mega_signature(bucket.meta.pipeline, &bucket.meta.plan, |sig| {
+                                let count = bucket.len() as u32;
+                                emit_execute_indirect_graphics(
+                                    list,
+                                    sig,
+                                    count,
+                                    buf,
+                                    base_off + rel_offset,
+                                );
+                                count
+                            })
+                            .is_some()
+                        {
+                            let count = bucket.len() as u32;
                             if crate::diag_snapshot::is_recording() {
                                 crate::cardzones::set_current_forensic_meta(list, |m| {
                                     m.kind = crate::diag_snapshot::passes::PassKind::IndirectDraw;
@@ -2151,16 +2456,22 @@ impl MegaDrawCollector {
                             continue;
                         }
                     }
-                    BucketExecPlan::IndirectMega { sig, rel_offset } => {
-                        if let Some((ref buf, base_off)) = indirect_out_buf {
-                            let count = bucket.draws.len() as u32;
-                            emit_execute_indirect_graphics(
-                                list,
-                                sig,
-                                count,
-                                buf,
-                                base_off + *rel_offset,
-                            );
+                    BucketExecPlan::IndirectMega { rel_offset } => {
+                        if let Some((ref buf, base_off)) = indirect_out_buf
+                            && with_mega_signature(bucket.meta.pipeline, &bucket.meta.plan, |sig| {
+                                let count = bucket.len() as u32;
+                                emit_execute_indirect_graphics(
+                                    list,
+                                    sig,
+                                    count,
+                                    buf,
+                                    base_off + rel_offset,
+                                );
+                                count
+                            })
+                            .is_some()
+                        {
+                            let count = bucket.len() as u32;
                             if crate::diag_snapshot::is_recording() {
                                 crate::cardzones::set_current_forensic_meta(list, |m| {
                                     m.kind = crate::diag_snapshot::passes::PassKind::IndirectDraw;
@@ -2189,11 +2500,11 @@ impl MegaDrawCollector {
 
                 // Passthrough (< 3 draws or signature/scratch fallback): emit each draw directly.
                 let root_args = bucket.meta.plan.root_args();
-                for draw in &bucket.draws {
+                for draw in scheduler.bucket_draws(bucket) {
                     let mut cursor = draw.payload_offset as usize;
                     for &arg in root_args {
                         let dw = arg.dwords() as usize;
-                        let words = &self.payload_words[cursor..cursor + dw];
+                        let words = &payload_words[cursor..cursor + dw];
                         sink.set_passthrough_root_arg(list, arg, words);
                         cursor += dw;
                     }
@@ -2202,207 +2513,201 @@ impl MegaDrawCollector {
             }
         }
 
-        drop(buckets);
         sink.restore_stencil_ref(list);
         self.clear();
     }
+}
 
-    /// Runs ONE single batched `fg_mega_gather.hlsl` compute burst for all collapsed GPU-indirect
-    /// buckets in `wave`, returning `(dst_mega_args_buf, aligned_base_offset)` on success.
-    fn run_gpu_gather_phase(
-        &self,
-        list: &HostList,
-        gather: &MegaGatherPipeline,
-        wave_buckets: &[&MegaBucket<MegaBucketKey, MegaBucketMeta, MegaCapturedDraw>],
-        wave_plan: &[BucketExecPlan],
-        wave: &FlushWave,
-    ) -> Option<(ID3D12Resource, u64)> {
-        // Reserve 16 extra bytes so `aligned_out_off` is guaranteed 16-byte aligned regardless of
-        // prior `indirect_slot` callers (`bound_split` / legacy gather).
-        let (out_buf, raw_out_off) = list.indirect_slot(wave.indirect_bytes.checked_add(16)?)?;
-        let aligned_out_off = raw_out_off.next_multiple_of(16);
-        // SAFETY: `out_buf` is a live device-local UAV buffer owned by `HostList`.
-        let out_gpu_va = unsafe { out_buf.GetGPUVirtualAddress() }.checked_add(aligned_out_off)?;
+/// Runs ONE single batched `fg_mega_gather.hlsl` compute burst for all collapsed GPU-indirect
+/// buckets in a wave, returning `(dst_mega_args_buf, aligned_base_offset)` on success.
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_gather_phase(
+    scheduler: &MegaBatchScheduler<MegaBucketKey, MegaBucketMeta, MegaCapturedDraw>,
+    payload_words: &[u32],
+    gather_pool: &mut GatherBatchPool,
+    list: &HostList,
+    gather: &MegaGatherPipeline,
+    wave_buckets: &[MegaBucket<MegaBucketKey, MegaBucketMeta>],
+    wave_plan: &[BucketExecPlan],
+    wave_indirect_bytes: u64,
+    wave_indirect_draws: usize,
+    wave_gather_payload_bytes: u64,
+) -> Option<(ID3D12Resource, u64)> {
+    // Reserve 16 extra bytes so `aligned_out_off` is guaranteed 16-byte aligned regardless of
+    // prior `indirect_slot` callers (`bound_split` / legacy gather).
+    let (out_buf, raw_out_off) = list.indirect_slot(wave_indirect_bytes.checked_add(16)?)?;
+    let aligned_out_off = raw_out_off.next_multiple_of(16);
+    // SAFETY: `out_buf` is a live device-local UAV buffer owned by `HostList`.
+    let out_gpu_va = unsafe { out_buf.GetGPUVirtualAddress() }.checked_add(aligned_out_off)?;
 
-        let payload_bytes = wave.gather_payload_bytes.max(4);
-        let desc_bytes = ((wave.indirect_draws.max(1)) as u64) * (size_of::<[u32; 4]>() as u64);
+    let payload_bytes = wave_gather_payload_bytes.max(4);
+    let desc_bytes = ((wave_indirect_draws.max(1)) as u64) * (size_of::<[u32; 4]>() as u64);
 
-        let (_payload_lent, _payload_off, payload_gpu_va, payload_cpu) =
-            list.scratch_view(payload_bytes)?;
-        let (_desc_lent, _desc_off, desc_gpu_va, desc_cpu) = list.scratch_view(desc_bytes)?;
+    let (_payload_lent, _payload_off, payload_gpu_va, payload_cpu) =
+        list.scratch_view(payload_bytes)?;
+    let (_desc_lent, _desc_off, desc_gpu_va, desc_cpu) = list.scratch_view(desc_bytes)?;
 
-        // Pack ONLY this wave's collapsed GPU-indirect prefixes sequentially into upload/ReBAR
-        // scratch while coalescing compatible `(stride, kind, src_buf)` buckets into wide
-        // 64-thread compute dispatches with zero inter-dispatch barriers.
-        let mut batches: Vec<GatherDispatchBatch> = Vec::new();
-        let mut wave_payload_cursor_dw = 0u32;
-        let mut any_invalid = false;
+    // Pack ONLY this wave's collapsed GPU-indirect prefixes sequentially into upload/ReBAR
+    // scratch while coalescing compatible `(stride, kind, src_buf)` buckets into wide
+    // 64-thread compute dispatches with zero inter-dispatch barriers.
+    gather_pool.clear();
+    let mut wave_payload_cursor_dw = 0u32;
+    let mut any_invalid = false;
 
-        for (bucket, plan_entry) in wave_buckets.iter().zip(wave_plan) {
-            let BucketExecPlan::IndirectMega { rel_offset, .. } = plan_entry else {
-                continue;
-            };
-            let Ok(dst_base_dwords) = u32::try_from(*rel_offset / 4) else {
+    for (bucket, &plan_entry) in wave_buckets.iter().zip(wave_plan) {
+        let BucketExecPlan::IndirectMega { rel_offset } = plan_entry else {
+            continue;
+        };
+        let Ok(dst_base_dwords) = u32::try_from(rel_offset / 4) else {
+            any_invalid = true;
+            break;
+        };
+        let stride_dwords = bucket.meta.plan.stride_dwords;
+        let arg_kind = bucket.key.kind.d3d_kind_u32();
+        let tail_bytes = u64::from(bucket.meta.plan.tail_dwords) * 4;
+
+        for (draw_i, draw) in scheduler.bucket_draws(bucket).enumerate() {
+            let MegaDrawTail::Indirect { buf, offset, .. } = &draw.tail else {
                 any_invalid = true;
                 break;
             };
-            let stride_dwords = bucket.meta.plan.stride_dwords;
-            let arg_kind = bucket.key.kind.d3d_kind_u32();
-            let tail_bytes = u64::from(bucket.meta.plan.tail_dwords) * 4;
-
-            for (draw_i, draw) in bucket.draws.iter().enumerate() {
-                let MegaDrawTail::Indirect { buf, offset, .. } = &draw.tail else {
-                    any_invalid = true;
-                    break;
-                };
-                // SAFETY: `buf` is a live D3D12 resource kept alive by `draw.tail`.
-                let base_va = unsafe { buf.GetGPUVirtualAddress() };
-                let Some((srv_va, rel_byte)) = window_gpu_va(base_va, *offset, tail_bytes) else {
-                    any_invalid = true;
-                    break;
-                };
-                let p_len_dw = draw.payload_dwords;
-                let wave_payload_off = wave_payload_cursor_dw;
-                if p_len_dw > 0 {
-                    let p_start = draw.payload_offset as usize;
-                    let p_end = p_start + p_len_dw as usize;
-                    let p_bytes = (p_len_dw as usize) * 4;
-                    let dst_byte_off = (wave_payload_cursor_dw as usize) * 4;
-                    debug_assert!((dst_byte_off + p_bytes) as u64 <= payload_bytes);
-                    // SAFETY: `scratch_view` reserved `payload_bytes >= wave.gather_payload_bytes`;
-                    // each draw copies a disjoint sequential prefix slice.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.payload_words[p_start..p_end].as_ptr().cast::<u8>(),
-                            payload_cpu.add(dst_byte_off),
-                            p_bytes,
-                        );
-                    }
-                    wave_payload_cursor_dw = wave_payload_cursor_dw.saturating_add(p_len_dw);
-                }
-                push_gather_entry(
-                    &mut batches,
-                    GatherEntryInput {
-                        stride_dwords,
-                        arg_kind,
-                        dst_base_dwords,
-                        src_srv_va: srv_va,
-                        src_base_byte_offset: 0,
-                        payload_offset_dwords: wave_payload_off,
-                        payload_dwords: p_len_dw,
-                        src_arg_offset_bytes: rel_byte,
-                        draw_i: draw_i as u32,
-                    },
-                );
-            }
-            if any_invalid {
+            // SAFETY: `buf` is a live D3D12 resource kept alive by `draw.tail`.
+            let base_va = unsafe { buf.GetGPUVirtualAddress() };
+            let Some((srv_va, rel_byte)) = window_gpu_va(base_va, *offset, tail_bytes) else {
+                any_invalid = true;
                 break;
+            };
+            let p_len_dw = draw.payload_dwords;
+            let wave_payload_off = wave_payload_cursor_dw;
+            if p_len_dw > 0 {
+                let p_start = draw.payload_offset as usize;
+                let p_end = p_start + p_len_dw as usize;
+                let p_bytes = (p_len_dw as usize) * 4;
+                let dst_byte_off = (wave_payload_cursor_dw as usize) * 4;
+                debug_assert!((dst_byte_off + p_bytes) as u64 <= payload_bytes);
+                // SAFETY: `scratch_view` reserved `payload_bytes >= wave_gather_payload_bytes`;
+                // each draw copies a disjoint sequential prefix slice.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload_words[p_start..p_end].as_ptr().cast::<u8>(),
+                        payload_cpu.add(dst_byte_off),
+                        p_bytes,
+                    );
+                }
+                wave_payload_cursor_dw = wave_payload_cursor_dw.saturating_add(p_len_dw);
             }
+            gather_pool.push_entry(GatherEntryInput {
+                stride_dwords,
+                arg_kind,
+                dst_base_dwords,
+                src_srv_va: srv_va,
+                src_base_byte_offset: 0,
+                payload_offset_dwords: wave_payload_off,
+                payload_dwords: p_len_dw,
+                src_arg_offset_bytes: rel_byte,
+                draw_i: draw_i as u32,
+            });
         }
-
-        let total_descs: usize = batches.iter().map(|b| b.entries.len()).sum();
-        if any_invalid || batches.is_empty() || total_descs != wave.indirect_draws {
-            return None;
+        if any_invalid {
+            break;
         }
-
-        // Write packed 16-byte draw descriptors sequentially per coalesced dispatch batch.
-        let mut written_descs = 0usize;
-        for batch in &batches {
-            let n = batch.entries.len();
-            // SAFETY: `scratch_view` reserved `desc_bytes >= total_descs * 16`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    batch.entries.as_ptr().cast::<u8>(),
-                    desc_cpu.add(written_descs * size_of::<[u32; 4]>()),
-                    n * size_of::<[u32; 4]>(),
-                );
-            }
-            written_descs += n;
-        }
-        if crate::bar_memory::direct_feed().is_active() {
-            crate::bar_memory::flush_wc();
-        }
-
-        // 1. Pre-gather ordering is ALREADY guaranteed by `crate::barriers::title::widen()`,
-        //    which widens every title `EXECUTE_INDIRECT / INDIRECT_ARGUMENT` barrier (both
-        //    scoped buffer and global) to include `COMPUTE_SHADING / SHADER_RESOURCE` —
-        //    identical to `crate::indirect.rs`.
-        //
-        // 2. Bind gather compute root signature, PSO, `t1` (`payload_dwords`), `u0` (`dst_mega_args`) ONCE.
-        if crate::diag_snapshot::is_recording() {
-            crate::cardzones::own(list, "omnissiah: mega_gather");
-        }
-        emit_compute_root_sig(list, &gather.root);
-        emit_pipeline_state(list, &gather.pso);
-        emit_compute_srv(list, gather_slot::PAYLOAD_T1, payload_gpu_va);
-        emit_compute_uav(list, gather_slot::DST_MEGA_U0, out_gpu_va);
-
-        // 3. Dispatch every coalesced `(stride, kind, src_buf)` batch with ZERO inter-dispatch barriers.
-        let mut desc_cursor = 0u32;
-        let mut last_src_va: Option<u64> = None;
-        for batch in &batches {
-            let draw_count = batch.entries.len() as u32;
-            let desc_va = desc_gpu_va + u64::from(desc_cursor) * (size_of::<[u32; 4]>() as u64);
-            let params: [u32; 6] = [
-                draw_count,
-                batch.stride_dwords,
-                batch.arg_kind,
-                MAX_MESH_GROUPS,
-                batch.dst_base_dwords,
-                batch.src_base_byte_offset,
-            ];
-            emit_compute_constants(list, gather_slot::PARAMS_B0, &params);
-            emit_compute_srv(list, gather_slot::DRAW_DESCS_T0, desc_va);
-            if last_src_va != Some(batch.src_srv_va) {
-                emit_compute_srv(list, gather_slot::SRC_INDIRECT_T2, batch.src_srv_va);
-                last_src_va = Some(batch.src_srv_va);
-            }
-            let groups_x = draw_count.div_ceil(GATHER_GROUP_SIZE);
-            emit_compute_dispatch(list, groups_x);
-            if crate::diag_snapshot::is_recording() {
-                crate::cardzones::set_current_forensic_meta(list, |m| {
-                    m.kind = crate::diag_snapshot::passes::PassKind::Layer;
-                    m.dispatch_count = m.dispatch_count.saturating_add(1);
-                });
-            }
-            desc_cursor += draw_count;
-        }
-        bump_stat(
-            &TELEMETRY.mega_gather_dispatches,
-            &CUMULATIVE.mega_gather_dispatches,
-            batches.len() as u64,
-        );
-        bump_stat(
-            &TELEMETRY.mega_gather_bursts,
-            &CUMULATIVE.mega_gather_bursts,
-            1,
-        );
-
-        // 4. Single post-gather scoped `D3D12_BUFFER_BARRIER` on `out_buf`:
-        //    `COMPUTE_SHADING / UNORDERED_ACCESS` -> `EXECUTE_INDIRECT / INDIRECT_ARGUMENT`.
-        emit_scoped_buffer_barriers(
-            list,
-            &[(
-                &out_buf,
-                [sync::COMPUTE_SHADING, sync::EXECUTE_INDIRECT],
-                [access::UNORDERED_ACCESS, access::INDIRECT_ARGUMENT],
-            )],
-        );
-
-        Some((out_buf, aligned_out_off))
     }
+
+    let total_descs = gather_pool.entries.len();
+    if any_invalid || gather_pool.batches.is_empty() || total_descs != wave_indirect_draws {
+        return None;
+    }
+
+    // Write packed 16-byte draw descriptors sequentially per coalesced dispatch batch.
+    let mut written_descs = 0usize;
+    let desc_dst = desc_cpu.cast::<[u32; 4]>();
+    for batch in &gather_pool.batches {
+        for desc in gather_pool.batch_entries(batch) {
+            // SAFETY: `scratch_view` reserved `desc_bytes >= total_descs * 16` at 256B alignment.
+            unsafe {
+                std::ptr::write(desc_dst.add(written_descs), desc);
+            }
+            written_descs += 1;
+        }
+    }
+    if crate::bar_memory::direct_feed().is_active() {
+        crate::bar_memory::flush_wc();
+    }
+
+    // 1. Pre-gather ordering is ALREADY guaranteed by `crate::barriers::title::widen()`,
+    //    which widens every title `EXECUTE_INDIRECT / INDIRECT_ARGUMENT` barrier (both
+    //    scoped buffer and global) to include `COMPUTE_SHADING / SHADER_RESOURCE` —
+    //    identical to `crate::indirect.rs`.
+    //
+    // 2. Bind gather compute root signature, PSO, `t1` (`payload_dwords`), `u0` (`dst_mega_args`) ONCE.
+    if crate::diag_snapshot::is_recording() {
+        crate::cardzones::own(list, "framegraph: mega_gather");
+    }
+    emit_compute_root_sig(list, &gather.root);
+    emit_pipeline_state(list, &gather.pso);
+    emit_compute_srv(list, gather_slot::PAYLOAD_T1, payload_gpu_va);
+    emit_compute_uav(list, gather_slot::DST_MEGA_U0, out_gpu_va);
+
+    // 3. Dispatch every coalesced `(stride, kind, src_buf)` batch with ZERO inter-dispatch barriers.
+    let mut desc_cursor = 0u32;
+    let mut last_src_va: Option<u64> = None;
+    for batch in &gather_pool.batches {
+        let draw_count = batch.len;
+        let desc_va = desc_gpu_va + u64::from(desc_cursor) * (size_of::<[u32; 4]>() as u64);
+        let params: [u32; 6] = [
+            draw_count,
+            batch.stride_dwords,
+            batch.arg_kind,
+            MAX_MESH_GROUPS,
+            batch.dst_base_dwords,
+            batch.src_base_byte_offset,
+        ];
+        emit_compute_constants(list, gather_slot::PARAMS_B0, &params);
+        emit_compute_srv(list, gather_slot::DRAW_DESCS_T0, desc_va);
+        if last_src_va != Some(batch.src_srv_va) {
+            emit_compute_srv(list, gather_slot::SRC_INDIRECT_T2, batch.src_srv_va);
+            last_src_va = Some(batch.src_srv_va);
+        }
+        let groups_x = draw_count.div_ceil(GATHER_GROUP_SIZE);
+        emit_compute_dispatch(list, groups_x);
+        if crate::diag_snapshot::is_recording() {
+            crate::cardzones::set_current_forensic_meta(list, |m| {
+                m.kind = crate::diag_snapshot::passes::PassKind::Layer;
+                m.dispatch_count = m.dispatch_count.saturating_add(1);
+            });
+        }
+        desc_cursor += draw_count;
+    }
+    bump_stat(
+        &TELEMETRY.mega_gather_dispatches,
+        &CUMULATIVE.mega_gather_dispatches,
+        gather_pool.batches.len() as u64,
+    );
+    bump_stat(
+        &TELEMETRY.mega_gather_bursts,
+        &CUMULATIVE.mega_gather_bursts,
+        1,
+    );
+
+    // 4. Single post-gather scoped `D3D12_BUFFER_BARRIER` on `out_buf`:
+    //    `COMPUTE_SHADING / UNORDERED_ACCESS` -> `EXECUTE_INDIRECT / INDIRECT_ARGUMENT`.
+    emit_scoped_buffer_barriers(
+        list,
+        &[(
+            &out_buf,
+            [sync::COMPUTE_SHADING, sync::EXECUTE_INDIRECT],
+            [access::UNORDERED_ACCESS, access::INDIRECT_ARGUMENT],
+        )],
+    );
+
+    Some((out_buf, aligned_out_off))
 }
 
+#[derive(Clone, Copy)]
 enum BucketExecPlan {
     Passthrough,
-    DirectMega {
-        sig: ID3D12CommandSignature,
-        rel_offset: u64,
-    },
-    IndirectMega {
-        sig: ID3D12CommandSignature,
-        rel_offset: u64,
-    },
+    DirectMega { rel_offset: u64 },
+    IndirectMega { rel_offset: u64 },
 }
 
 #[cfg(test)]
@@ -2567,7 +2872,9 @@ mod tests {
             sched.push((pso, 1), true, || (), draw_id);
         }
         let mut opaque_out = Vec::new();
-        sched.for_each_bucket(|_, b| opaque_out.push((b.key, b.draws.clone())));
+        sched.for_each_bucket(|_, b, draws| {
+            opaque_out.push((b.key, draws.copied().collect::<Vec<_>>()));
+        });
         assert_eq!(
             opaque_out,
             vec![((10, 1), vec![0, 2, 4]), ((20, 1), vec![1, 3, 5])]
@@ -2579,7 +2886,9 @@ mod tests {
         sched.push((200, 1), false, || (), 1);
         sched.push((100, 1), false, || (), 2);
         let mut trans_out = Vec::new();
-        sched.for_each_bucket(|_, b| trans_out.push((b.key, b.draws.clone())));
+        sched.for_each_bucket(|_, b, draws| {
+            trans_out.push((b.key, draws.copied().collect::<Vec<_>>()));
+        });
         assert_eq!(
             trans_out,
             vec![
@@ -2596,7 +2905,9 @@ mod tests {
         }
         sched.push((200, 1), false, || (), 4);
         let mut adj_out = Vec::new();
-        sched.for_each_bucket(|_, b| adj_out.push((b.key, b.draws.clone())));
+        sched.for_each_bucket(|_, b, draws| {
+            adj_out.push((b.key, draws.copied().collect::<Vec<_>>()));
+        });
         assert_eq!(
             adj_out,
             vec![((100, 1), vec![0, 1, 2, 3]), ((200, 1), vec![4])]
@@ -2609,7 +2920,9 @@ mod tests {
         sched.push((99, 1), false, || (), 2); // Translucent T
         sched.push((10, 1), true, || (), 3); // Opaque A after T
         let mut mixed_out = Vec::new();
-        sched.for_each_bucket(|_, b| mixed_out.push((b.key, b.draws.clone())));
+        sched.for_each_bucket(|_, b, draws| {
+            mixed_out.push((b.key, draws.copied().collect::<Vec<_>>()));
+        });
         assert_eq!(
             mixed_out,
             vec![
@@ -2633,11 +2946,11 @@ mod tests {
         }
         let mut collapsed = Vec::new();
         let mut passthrough = Vec::new();
-        sched.for_each_bucket(|_, b| {
-            if b.draws.len() >= MEGA_MIN_BATCH {
-                collapsed.push((b.key, b.draws.len()));
+        sched.for_each_bucket(|_, b, _| {
+            if b.len() >= MEGA_MIN_BATCH {
+                collapsed.push((b.key, b.len()));
             } else {
-                passthrough.push((b.key, b.draws.len()));
+                passthrough.push((b.key, b.len()));
             }
         });
         assert_eq!(collapsed, vec![((1, 0x1000), 4)]);
@@ -2649,7 +2962,7 @@ mod tests {
             sched.push((7, 0x1000), true, || (), id);
         }
         let mut sizes = Vec::new();
-        sched.for_each_bucket(|_, b| sizes.push(b.draws.len()));
+        sched.for_each_bucket(|_, b, _| sizes.push(b.len()));
         assert_eq!(sizes, vec![MEGA_MAX_BATCH, 5]);
     }
 
@@ -2843,8 +3156,7 @@ mod tests {
         assert_eq!(mid_pass_flushes, 0);
         assert_eq!(sched.total_draws(), 12);
 
-        let mut buckets = Vec::new();
-        sched.collect_buckets(&mut buckets);
+        let buckets = sched.buckets();
         // Expected 4 buckets in ONE flush:
         //   0: (PSO_A, ROOT_G, Some(0x01)) -> 3 draws
         //   1: (PSO_B, ROOT_G, None)       -> 3 draws (merged across 0x01, 0x02, 0x04!)
@@ -2855,7 +3167,7 @@ mod tests {
         assert_eq!(buckets[1].key, (PSO_B, ROOT_G, None));
         assert_eq!(buckets[2].key, (PSO_A, ROOT_G, Some(0x02)));
         assert_eq!(buckets[3].key, (PSO_A, ROOT_G, Some(0x04)));
-        assert!(buckets.iter().all(|b| b.draws.len() == 3));
+        assert!(buckets.iter().all(|b| b.len() == 3));
 
         // Plan flush waves (80 B = 20 DW Mesh Shader stride): fits in ONE single wave (1 burst).
         let stride_bytes = 80u64;
@@ -2864,9 +3176,9 @@ mod tests {
             .iter()
             .map(|b| BucketWaveDemand {
                 direct_bytes: 0,
-                indirect_bytes: stride_bytes * b.draws.len() as u64,
-                indirect_draws: b.draws.len(),
-                gather_payload_bytes: 64 * b.draws.len() as u64,
+                indirect_bytes: stride_bytes * b.len() as u64,
+                indirect_draws: b.len(),
+                gather_payload_bytes: 64 * b.len() as u64,
             })
             .collect();
         let (waves, rel_offsets) = plan_flush_waves(&demands, MegaWaveBudget::DEFAULT);
@@ -2877,40 +3189,37 @@ mod tests {
         );
 
         // Coalesce gather dispatches across all 4 buckets sharing (stride=20 DW, kind=10, src VA).
-        let mut gather_batches = Vec::new();
+        let mut gather_pool = GatherBatchPool::default();
         let mut payload_dw = 0u32;
         for (b_idx, bucket) in buckets.iter().enumerate() {
             let dst_base_dw = (rel_offsets[b_idx] / 4) as u32;
-            for (draw_i, _) in bucket.draws.iter().enumerate() {
-                push_gather_entry(
-                    &mut gather_batches,
-                    GatherEntryInput {
-                        stride_dwords: stride_dw,
-                        arg_kind: MegaDrawKind::DispatchMesh.d3d_kind_u32(),
-                        dst_base_dwords: dst_base_dw,
-                        src_srv_va: 0x0001_0000_0000,
-                        src_base_byte_offset: 0,
-                        payload_offset_dwords: payload_dw,
-                        payload_dwords: 16,
-                        src_arg_offset_bytes: (draw_i as u32) * 16,
-                        draw_i: draw_i as u32,
-                    },
-                );
+            for (draw_i, _) in sched.bucket_draws(bucket).enumerate() {
+                gather_pool.push_entry(GatherEntryInput {
+                    stride_dwords: stride_dw,
+                    arg_kind: MegaDrawKind::DispatchMesh.d3d_kind_u32(),
+                    dst_base_dwords: dst_base_dw,
+                    src_srv_va: 0x0001_0000_0000,
+                    src_base_byte_offset: 0,
+                    payload_offset_dwords: payload_dw,
+                    payload_dwords: 16,
+                    src_arg_offset_bytes: (draw_i as u32) * 16,
+                    draw_i: draw_i as u32,
+                });
                 payload_dw += 16;
             }
         }
         assert_eq!(
-            gather_batches.len(),
+            gather_pool.batches.len(),
             1,
             "16-byte-aligned stride buckets coalesce into 1 single gather dispatch"
         );
-        assert_eq!(gather_batches[0].entries.len(), 12);
+        assert_eq!(gather_pool.batches[0].len, 12);
 
         // Emit buckets through `WaveEmitState` and track host `OMSetStencilRef` + PSO rebinds.
         let mut emit_state = WaveEmitState::default();
         let mut stencil_cmds = Vec::new();
         let mut pso_rebinds = Vec::new();
-        for bucket in &buckets {
+        for bucket in buckets {
             let (pso, root, sr) = bucket.key;
             let diff = emit_state.advance(pso, root, sr);
             if let Some(next_sr) = diff.emit_stencil_ref
@@ -2922,7 +3231,7 @@ mod tests {
             if diff.rebind_pipeline {
                 pso_rebinds.push(pso);
             }
-            for &(_draw_id, expected_sr) in &bucket.draws {
+            for &(_draw_id, expected_sr) in sched.bucket_draws(bucket) {
                 if let Some(exp) = expected_sr {
                     assert_eq!(host_stencil, Some(exp));
                 }
@@ -2975,28 +3284,42 @@ mod tests {
         // Trailing opaque draw MUST stay strictly after all preceding stencil-writing draws.
         sched.push((PSO_OPQ, ROOT_G, Some(1)), true, || (), 9);
 
-        let mut buckets = Vec::new();
-        sched.collect_buckets(&mut buckets);
+        let buckets = sched.buckets();
         assert_eq!(buckets.len(), 5);
-        assert_eq!(buckets[0].draws, vec![0, 1, 2]);
-        assert_eq!(buckets[1].draws, vec![3, 4, 5]);
-        assert_eq!(buckets[2].draws, vec![6, 7]);
-        assert_eq!(buckets[3].draws, vec![8]);
-        assert_eq!(buckets[4].draws, vec![9]);
+        assert_eq!(
+            sched.bucket_draws(&buckets[0]).copied().collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            sched.bucket_draws(&buckets[1]).copied().collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            sched.bucket_draws(&buckets[2]).copied().collect::<Vec<_>>(),
+            vec![6, 7]
+        );
+        assert_eq!(
+            sched.bucket_draws(&buckets[3]).copied().collect::<Vec<_>>(),
+            vec![8]
+        );
+        assert_eq!(
+            sched.bucket_draws(&buckets[4]).copied().collect::<Vec<_>>(),
+            vec![9]
+        );
 
         let mut emit_state = WaveEmitState::default();
         let mut host_stencil: Option<u32> = None;
         let mut rebind_flags = Vec::new();
         let mut emitted: Vec<(u32, u32)> = Vec::new();
 
-        for bucket in &buckets {
+        for bucket in buckets {
             let (pso, root, sr) = bucket.key;
             let diff = emit_state.advance(pso, root, sr);
             rebind_flags.push(diff.rebind_pipeline);
             if let Some(next_sr) = diff.emit_stencil_ref {
                 host_stencil = Some(next_sr);
             }
-            for &draw_id in &bucket.draws {
+            for &draw_id in sched.bucket_draws(bucket) {
                 emitted.push((draw_id, host_stencil.expect("stencil ref set")));
             }
         }
@@ -3077,17 +3400,16 @@ mod tests {
         }
         assert_eq!(sched.total_draws(), TOTAL_DRAWS);
 
-        let mut buckets = Vec::new();
-        sched.collect_buckets(&mut buckets);
+        let buckets = sched.buckets();
         assert_eq!(buckets.len(), NUM_BUCKETS);
 
         let demands: Vec<BucketWaveDemand> = buckets
             .iter()
             .map(|b| BucketWaveDemand {
                 direct_bytes: 0,
-                indirect_bytes: STRIDE_BYTES * (b.draws.len() as u64),
-                indirect_draws: b.draws.len(),
-                gather_payload_bytes: u64::from(PREFIX_DW) * 4 * (b.draws.len() as u64),
+                indirect_bytes: STRIDE_BYTES * (b.len() as u64),
+                indirect_draws: b.len(),
+                gather_payload_bytes: u64::from(PREFIX_DW) * 4 * (b.len() as u64),
             })
             .collect();
 
@@ -3110,10 +3432,11 @@ mod tests {
         let (ind_waves, ind_offs) = plan_flush_waves(&demands, tight_indirect);
         assert_eq!(ind_waves.len(), 3);
         let mut seen_draws = Vec::with_capacity(TOTAL_DRAWS);
+        let mut gather_pool = GatherBatchPool::default();
         for wave in &ind_waves {
             assert!(wave.indirect_bytes <= tight_indirect.max_indirect_bytes);
             // Verify gather slot coverage inside each wave has zero collisions or gaps.
-            let mut gather_batches = Vec::new();
+            gather_pool.clear();
             let mut payload_dw = 0u32;
             for b_idx in wave.bucket_start..wave.bucket_end {
                 let rel_off = ind_offs[b_idx];
@@ -3123,30 +3446,26 @@ mod tests {
                     "bucket must fit inside wave output buffer"
                 );
                 let dst_base_dw = (rel_off / 4) as u32;
-                for (draw_i, &draw_id) in buckets[b_idx].draws.iter().enumerate() {
+                for (draw_i, &draw_id) in sched.bucket_draws(&buckets[b_idx]).enumerate() {
                     seen_draws.push(draw_id);
-                    push_gather_entry(
-                        &mut gather_batches,
-                        GatherEntryInput {
-                            stride_dwords: STRIDE_DW,
-                            arg_kind: MegaDrawKind::DispatchMesh.d3d_kind_u32(),
-                            dst_base_dwords: dst_base_dw,
-                            src_srv_va: 0x0002_0000_0000,
-                            src_base_byte_offset: 0,
-                            payload_offset_dwords: payload_dw,
-                            payload_dwords: PREFIX_DW,
-                            src_arg_offset_bytes: draw_id * 16,
-                            draw_i: draw_i as u32,
-                        },
-                    );
+                    gather_pool.push_entry(GatherEntryInput {
+                        stride_dwords: STRIDE_DW,
+                        arg_kind: MegaDrawKind::DispatchMesh.d3d_kind_u32(),
+                        dst_base_dwords: dst_base_dw,
+                        src_srv_va: 0x0002_0000_0000,
+                        src_base_byte_offset: 0,
+                        payload_offset_dwords: payload_dw,
+                        payload_dwords: PREFIX_DW,
+                        src_arg_offset_bytes: draw_id * 16,
+                        draw_i: draw_i as u32,
+                    });
                     payload_dw += PREFIX_DW;
                 }
             }
-            assert_eq!(gather_batches.len(), 1);
-            let mut dst_slots: Vec<u32> = gather_batches[0]
-                .entries
-                .iter()
-                .map(|e| gather_batches[0].dst_base_dwords + e[3] * STRIDE_DW)
+            assert_eq!(gather_pool.batches.len(), 1);
+            let mut dst_slots: Vec<u32> = gather_pool
+                .batch_entries(&gather_pool.batches[0])
+                .map(|e| gather_pool.batches[0].dst_base_dwords + e[3] * STRIDE_DW)
                 .collect();
             dst_slots.sort_unstable();
             dst_slots.dedup();
@@ -3278,5 +3597,55 @@ mod tests {
         // 4 + 2 + 2 + 4 + 2 = 14 prefix DW + 3 tail DW = 17 DW = 68 B -> 8B aligned = 72 B.
         assert_eq!(plan.prefix_dwords, 14);
         assert_eq!(plan.byte_stride, 72);
+    }
+
+    #[test]
+    fn small_vb_views_and_flat_scheduler_reuse_capacity_without_reallocating() {
+        assert!(SmallVbViews::EMPTY.is_empty());
+        let mut raw = [D3D12_VERTEX_BUFFER_VIEW::default(); MAX_MEGA_VB_VIEWS];
+        raw[0] = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0x1000,
+            SizeInBytes: 256,
+            StrideInBytes: 32,
+        };
+        raw[2] = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0x2000,
+            SizeInBytes: 512,
+            StrideInBytes: 16,
+        };
+        let vbs = SmallVbViews::from_array(raw, 3);
+        assert_eq!(vbs.len(), 3);
+        assert_eq!(vbs.as_slice()[0].BufferLocation, 0x1000);
+        assert_eq!(vbs.as_slice()[2].BufferLocation, 0x2000);
+
+        let mut sched: MegaBatchScheduler<u32, (), u32> = MegaBatchScheduler::default();
+        for i in 0..64u32 {
+            sched.push(i % 4, true, || (), i);
+        }
+        let buckets_cap = sched.buckets.capacity();
+        let draws_cap = sched.draws.capacity();
+        let next_cap = sched.draw_next.capacity();
+        let buckets_ptr = sched.buckets.as_ptr();
+        let draws_ptr = sched.draws.as_ptr();
+
+        sched.clear();
+        assert!(sched.is_empty());
+        assert_eq!(sched.bucket_count(), 0);
+        for i in 0..64u32 {
+            sched.push(i % 4, true, || (), 100 + i);
+        }
+        assert_eq!(sched.buckets.capacity(), buckets_cap);
+        assert_eq!(sched.draws.capacity(), draws_cap);
+        assert_eq!(sched.draw_next.capacity(), next_cap);
+        assert_eq!(sched.buckets.as_ptr(), buckets_ptr);
+        assert_eq!(sched.draws.as_ptr(), draws_ptr);
+        assert_eq!(sched.bucket_count(), 4);
+        assert_eq!(
+            sched
+                .bucket_draws(&sched.buckets()[0])
+                .copied()
+                .collect::<Vec<_>>(),
+            (0..16).map(|k| 100 + k * 4).collect::<Vec<_>>()
+        );
     }
 }

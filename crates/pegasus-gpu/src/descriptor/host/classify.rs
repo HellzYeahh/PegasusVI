@@ -114,10 +114,10 @@ fn index_unit(fields: &Fields) -> u32 {
     crate::resource::element(fields.format).map_or(0, |(bytes, _)| bytes as u32)
 }
 
-/// The marks the table of strides adds above a typed buffer view's stride
-/// when its format holds integers (`pegasus_shader::emit::VIEW_INTEGER`,
-/// `VIEW_SIGNED`); 0 for any other view. The idea comes from the VIctory
-/// fork: its commit 4243a96a, after cool_fox's 9a6c829d6.
+/// Returns the high-bit format tags (`pegasus_shader::emit::VIEW_INTEGER`,
+/// `VIEW_SIGNED`) ORed into the buffer stride table for typed integer DXGI
+/// buffer views so translated shaders can distinguish integer loads from
+/// floating-point or normalized loads; returns `0` for all other views.
 #[cfg(test)]
 pub(super) fn view_kind(view: &View) -> u32 {
     buffer_fields(view).map_or(0, |fields| integer_marks(&fields))

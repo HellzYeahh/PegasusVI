@@ -123,8 +123,49 @@ unsafe fn borrowed_root(
     std::mem::ManuallyDrop::new(Some(unsafe { std::ptr::read(root) }))
 }
 
+fn error_text(code: i32, message: &str) -> String {
+    if message.is_empty() {
+        format!("HRESULT 0x{code:08X}")
+    } else {
+        format!("{message} (HRESULT 0x{code:08X})")
+    }
+}
+
 fn err(e: windows::core::Error) -> String {
-    e.message().to_string()
+    error_text(e.code().0, &e.message())
+}
+
+// SAFETY: a successful fill must supply a D3D12_MESSAGE whose description
+// remains readable until the next call. The queue is drained once per error.
+unsafe fn drain_messages(
+    text: &mut String,
+    count: u64,
+    mut read: impl FnMut(u64, Option<*mut D3D12_MESSAGE>, &mut usize) -> bool,
+    clear: impl FnOnce(),
+) {
+    let mut storage = Vec::<D3D12_MESSAGE>::new();
+    let header = size_of::<D3D12_MESSAGE>();
+    for index in 0..count {
+        let mut size = 0;
+        if !read(index, None, &mut size) || size < header {
+            continue;
+        }
+        storage.resize(size.div_ceil(header), Default::default());
+        if !read(index, Some(storage.as_mut_ptr()), &mut size) || size < header {
+            continue;
+        }
+        let message = &storage[0];
+        if message.pDescription.is_null() || message.DescriptionByteLength == 0 {
+            continue;
+        }
+        // SAFETY: the queue populated the aligned storage above. Omit its trailing NUL.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength - 1)
+        };
+        text.push_str(" | ");
+        text.push_str(&String::from_utf8_lossy(bytes));
+    }
+    clear();
 }
 
 impl Host {
@@ -142,13 +183,14 @@ impl Host {
                 }
             }
             let mut device = None;
-            if warp {
+            let created = if !warp {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+            } else {
                 let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).map_err(err)?;
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            }
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+            };
+            created.map_err(err)?;
             let device: ID3D12Device = device.ok_or("no device")?;
             // Reject headless machines where the default D3D12 adapter falls back to software/WARP.
             if !warp {
@@ -269,8 +311,8 @@ impl Host {
         }
         // Shared slots follow all stage constants. D3D's parameter types order CBV, SRV, UAV.
         views.sort_unstable_by_key(|&(slot, ty)| (slot, ty.0));
-        views.dedup();
-        for (slot, ty) in views {
+        for group in views.chunk_by(|a, b| a == b) {
+            let (slot, ty) = group[0];
             let view = D3D12_ROOT_DESCRIPTOR1 {
                 ShaderRegister: slot.into(),
                 RegisterSpace: super::ROOT_CBV_SPACE,
@@ -401,35 +443,19 @@ impl Host {
     /// The error with the debug layer's messages since the last call, if
     /// the layer is on (`PEGASUS_D3D12_DEBUG`).
     fn explained(&self, e: windows::core::Error) -> String {
-        let mut text = err(e);
-        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
-            return text;
-        };
-        // SAFETY: a D3D12_MESSAGE array also provides alignment for the variable-sized
-        // description. Read the header only after a successful fill.
-        unsafe {
-            let mut buffer = Vec::<D3D12_MESSAGE>::new();
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut len = 0;
-                let _ = queue.GetMessage(i, None, &mut len);
-                buffer.resize(len.div_ceil(size_of::<D3D12_MESSAGE>()), Default::default());
-                if queue
-                    .GetMessage(i, Some(buffer.as_mut_ptr()), &mut len)
-                    .is_err()
-                {
-                    continue;
-                }
-                let m = &buffer[0];
-                let bytes = std::slice::from_raw_parts(
-                    m.pDescription,
-                    m.DescriptionByteLength.saturating_sub(1),
+        let mut reason = err(e);
+        if let Ok(info) = self.device.cast::<ID3D12InfoQueue>() {
+            // SAFETY: GetMessage writes the description into the supplied buffer.
+            unsafe {
+                drain_messages(
+                    &mut reason,
+                    info.GetNumStoredMessages(),
+                    |index, dst, size| info.GetMessage(index, dst, size).is_ok(),
+                    || info.ClearStoredMessages(),
                 );
-                text.push_str(" | ");
-                text.push_str(&String::from_utf8_lossy(bytes));
             }
-            queue.ClearStoredMessages();
         }
-        text
+        reason
     }
 
     /// A graphics pipeline from a vertex and a pixel shader, with float or
@@ -495,7 +521,7 @@ impl Host {
         let _span = pegasus_tracy::zone!("pegasus::host::create_graphics_pso");
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        pso.map_err(|e| self.explained(e))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
@@ -572,7 +598,7 @@ impl Host {
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         let _span = pegasus_tracy::zone!("pegasus::host::create_mesh_pso");
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        unsafe { device.CreatePipelineState(&desc) }.map_err(|e| self.explained(e))
     }
 }
 
@@ -594,14 +620,23 @@ fn float_output(name: &str, kind: u8, interp: u8, row: u32) -> SigElement {
 /// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
     let mut outputs = sig(&ps.dxil, FourCC::ISG1)?;
-    outputs.retain(|e| matches!(e.kind, 0 | 3 | 6 | 7));
-    if !outputs.iter().any(|e| e.kind == 3) {
-        let row = outputs
-            .iter()
-            .filter_map(|e| e.row)
-            .max()
-            .map_or(0, |r| r + 1);
-        outputs.push(float_output("SV_Position", 3, 4, row));
+    let mut highest = None;
+    let mut positioned = false;
+    outputs.retain(|element| {
+        if !matches!(element.kind, 0 | 3 | 6 | 7) {
+            return false;
+        }
+        positioned |= element.kind == 3;
+        highest = highest.max(element.row);
+        true
+    });
+    if !positioned {
+        outputs.push(float_output(
+            "SV_Position",
+            3,
+            4,
+            highest.map_or(0, |row| row + 1),
+        ));
     }
     Ok(stub(false, outputs))
 }
@@ -615,7 +650,7 @@ fn stub(pixel: bool, mut outputs: Vec<SigElement>) -> HostShader {
     use super::bitcode::{Attr, Term};
     let mut s = super::shader::Shader::new(pixel);
     for (id, output) in outputs.iter_mut().enumerate() {
-        output.usage = (1 << output.cols) - 1;
+        output.usage = output.component_mask();
         if output.cols == 0 {
             continue;
         }
@@ -661,6 +696,67 @@ fn stub(pixel: bool, mut outputs: Vec<SigElement>) -> HostShader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_codes_survive_missing_and_duplicate_messages() {
+        assert_eq!(error_text(-1, ""), "HRESULT 0xFFFFFFFF");
+        assert_eq!(error_text(-1, "failed"), "failed (HRESULT 0xFFFFFFFF)");
+        assert_ne!(error_text(-1, "failed"), error_text(-2, "failed"));
+    }
+
+    #[test]
+    fn failed_or_short_queries_never_fill_and_each_batch_clears_once() {
+        let mut text = String::from("base");
+        let mut fills = Vec::new();
+        let mut clears = 0;
+        let header = size_of::<D3D12_MESSAGE>();
+        for count in [5, 0] {
+            // SAFETY: the test fills only the supplied header and points it at static bytes.
+            unsafe {
+                drain_messages(
+                    &mut text,
+                    count,
+                    |i, out, size| {
+                        if let Some(out) = out {
+                            fills.push(i);
+                            (*out).pDescription = b"detail\0".as_ptr();
+                            (*out).DescriptionByteLength = 7;
+                            return i == 4;
+                        }
+                        *size = [header, 0, header - 1, header, header][i as usize];
+                        i != 0
+                    },
+                    || clears += 1,
+                );
+            }
+        }
+        assert_eq!(fills, [3, 4]);
+        assert_eq!(clears, 2);
+        assert_eq!(text, "base | detail");
+    }
+
+    #[test]
+    fn stub_position_follows_sparse_retained_rows_unless_already_present() {
+        use super::super::container;
+        let mut ps = stub_ps();
+        let mut inputs = vec![
+            float_output("COLOR", 0, 2, 5),
+            float_output("SV_Target", 16, 0, 8),
+        ];
+        for expected in [6, 1] {
+            let data = container::signature(&inputs, true);
+            ps.dxil = container::build(&[(b"ISG1", &data)]);
+            let vs = stub_vs(&ps).unwrap();
+            let outputs = sig(&vs.dxil, FourCC::OSG1).unwrap();
+            let positions: Vec<_> = outputs
+                .iter()
+                .filter(|e| e.kind == 3)
+                .map(|e| e.row)
+                .collect();
+            assert_eq!(positions, [Some(expected)]);
+            inputs.push(float_output("SV_Position", 3, 4, 1));
+        }
+    }
 
     #[test]
     fn sparse_targets_and_stencil_before_depth() {

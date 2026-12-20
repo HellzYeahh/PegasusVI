@@ -217,8 +217,11 @@ impl Word {
 impl Instruction {
     /// Decodes the operand fields. `wave64` sizes lane masks.
     pub fn fields(&self, wave64: bool) -> Fields {
+        self.fields_for(self.name().unwrap_or_default(), wave64)
+    }
+
+    pub(crate) fn fields_for(&self, name: &str, wave64: bool) -> Fields {
         use Encoding::*;
-        let name = self.name().unwrap_or_default();
         // Partial instructions constructed outside the disassembler read zero
         // for absent words, including missing literals and NSA registers.
         let lo = Word(self.words.first().copied().unwrap_or_default());
@@ -258,14 +261,18 @@ impl Instruction {
             Mimg => image(name, lo, hi, tail),
             Flat | Scratch | Global => flat(self.encoding, name, lo, hi),
             Exp => {
-                let [x, y, z, w] = hi.0.to_le_bytes();
+                let registers = hi.0.to_le_bytes();
                 let compr = lo.has(10);
-                let channels = if compr { [x, x, y, y] } else { [x, y, z, w] };
+                let mut src = [None; 4];
+                for (channel, slot) in src.iter_mut().enumerate() {
+                    if lo.has(channel as u32) {
+                        let word = if compr { channel / 2 } else { channel };
+                        *slot = Some(vector(registers[word], 1));
+                    }
+                }
                 Fields::Exp {
                     target: lo.bits(4, 6),
-                    src: std::array::from_fn(|i| {
-                        lo.has(i as u32).then_some(vector(channels[i], 1))
-                    }),
+                    src,
                     compr,
                     done: lo.has(11),
                     vm: lo.has(12),
@@ -335,6 +342,31 @@ impl Instruction {
             v.omod = modifier;
         }
         v
+    }
+}
+
+#[test]
+fn export_masks_select_packed_and_unpacked_sources() {
+    for compressed in [false, true] {
+        for mask in 0..16 {
+            let op = Instruction {
+                encoding: Encoding::Exp,
+                opcode: 0,
+                offset: 0,
+                words: vec![mask | (u32::from(compressed) << 10), 0x0403_0201],
+            };
+            let Fields::Exp { src, .. } = op.fields(false) else {
+                unreachable!()
+            };
+            let expected = if compressed {
+                [1, 1, 2, 2]
+            } else {
+                [1, 2, 3, 4]
+            };
+            for (i, reg) in expected.into_iter().enumerate() {
+                assert_eq!(src[i], (mask & (1 << i) != 0).then_some(vector(reg, 1)));
+            }
+        }
     }
 }
 

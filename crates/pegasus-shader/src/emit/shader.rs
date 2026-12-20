@@ -225,37 +225,54 @@ pub(crate) struct Geometry {
     pub max_vertices: u32,
 }
 
+// Each null slot is independent. Neither setter publishes any other heap state.
+struct ViewBound(AtomicU32);
+
+impl ViewBound {
+    const fn unlimited() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    fn set(&self, slot: u32) {
+        self.0.store(slot, Ordering::Relaxed);
+    }
+
+    fn slot(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
 /// it is set read that slot for any view index at or past it. A read past a heap's end is
 /// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
 /// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
 /// RDNA3 took a page fault and removed the device.
-static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static VIEW_LIMIT: ViewBound = ViewBound::unlimited();
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
-    VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    VIEW_LIMIT.set(null_slot);
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
-    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+    VIEW_LIMIT.slot()
 }
 
 /// Null-slot sentinel capping dynamic `ResourceHeap` indices to the title's
 /// descriptor partition (`0` disables clamping; host-reserved slots sit above).
-static TITLE_VIEW_BOUND: AtomicU32 = AtomicU32::new(0);
+static TITLE_VIEW_BOUND: ViewBound = ViewBound::unlimited();
 
 /// Sets the dynamic title view-heap clamp sentinel ([`TITLE_VIEW_BOUND`]).
 #[inline]
 pub fn set_view_title_limit(limit_slot: u32) {
-    TITLE_VIEW_BOUND.store(limit_slot, Ordering::Relaxed);
+    TITLE_VIEW_BOUND.set(limit_slot);
 }
 
 /// Returns the active dynamic title view-heap clamp sentinel (`0` = unclamped).
 #[inline]
 pub fn view_title_limit() -> u32 {
-    TITLE_VIEW_BOUND.load(Ordering::Relaxed)
+    TITLE_VIEW_BOUND.slot()
 }
 
 pub(crate) struct Shader {
@@ -994,12 +1011,24 @@ impl Shader {
     fn declare_entry(&mut self, signatures: Option<Md>, resources: Option<Md>) -> u32 {
         let threads = self.host_threads();
         let m = &mut self.m;
-        let mut fields = Vec::new();
-        if self.flags != 0 {
-            fields.push(Some(md32(m, 0)));
+        // Each property contributes a tag and one value. Empty properties
+        // must not intern a tag, type or constant.
+        let flags = std::num::NonZeroU64::new(self.flags);
+        let pairs = [
+            flags.is_some(),
+            self.geometry.is_some(),
+            threads.is_some(),
+            self.wave_size.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        let mut fields = Vec::with_capacity(2 * pairs);
+        if let Some(flags) = flags {
+            let tag = md32(m, 0);
             let ty = m.int(64);
-            let bits = m.int_const(ty, self.flags as i64);
-            fields.push(Some(m.md_value(bits)));
+            let bits = m.int_const(ty, flags.get() as i64);
+            fields.extend([Some(tag), Some(m.md_value(bits))]);
         }
         if let Some(gs) = self.geometry {
             // Triangle input, vertex limit, stream mask, triangle strip, instances.
@@ -1586,6 +1615,18 @@ mod tests {
                 (6, 5, 2),
             ]
         );
+    }
+
+    #[test]
+    fn heap_bounds_are_independent_and_zero_disables_each_limit() {
+        let heap = ViewBound::unlimited();
+        let title = ViewBound::unlimited();
+        assert_eq!(heap.slot(), 0);
+        heap.set(u32::MAX);
+        title.set(7);
+        assert_eq!((heap.slot(), title.slot()), (u32::MAX, 7));
+        heap.set(0);
+        assert_eq!((heap.slot(), title.slot()), (0, 7));
     }
 
     #[test]

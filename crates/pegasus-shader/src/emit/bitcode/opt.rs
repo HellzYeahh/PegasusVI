@@ -365,15 +365,15 @@ fn integer_outcomes(code: u8) -> Option<u8> {
     })
 }
 
-fn opposite(code: u8) -> u8 {
+fn opposite(code: u8) -> Option<u8> {
     // LLVM numbers each four-predicate group GT, GE, LT, LE.
-    match code {
+    Some(match code {
         0..=pred::TRUE => code ^ pred::TRUE,
         pred::EQ | pred::NE => code ^ 1,
         pred::IUGT..=pred::IULE => pred::IUGT + (pred::IULE - code),
         pred::SGT..=pred::SLE => pred::SGT + (pred::SLE - code),
-        _ => pred::SGE,
-    }
+        _ => return None,
+    })
 }
 
 fn outcome<T: PartialOrd>(a: T, b: T) -> u8 {
@@ -496,7 +496,7 @@ impl Available {
     /// Identical reads have identical immutability evidence. When FIXED
     /// covers a read, the wider table subsumes LOADS even within a block.
     fn lookup(&mut self, module: &Module, id: u32) -> Option<V> {
-        let across_blocks = match module.class(&self.effects, id) {
+        let across_blocks = match module.class(id, |callee| self.effects[callee]) {
             Effect::Writes => {
                 self.local.reset();
                 return None;
@@ -660,28 +660,23 @@ fn intrinsic_name(f: &Func) -> &str {
     f.name.strip_prefix("dx.op.").unwrap_or(&f.name)
 }
 
-pub(super) fn effect(f: &Func) -> Effect {
-    if f.attr == Some(Attr::ReadNone) {
-        return Effect::Pure;
-    }
-    let op = intrinsic_name(f);
-    if op.starts_with("wave") {
-        return Effect::Lanes;
-    }
-    // Keep the attribute distinction for quad intrinsics. A ReadOnly quad
-    // uses the read policy, whereas an unannotated quad uses lane scope.
-    if f.attr == Some(Attr::ReadOnly) {
-        let invariant = op.starts_with("getDimensions") || op.starts_with("cbufferLoadLegacy");
-        return if invariant {
-            Effect::Pure
-        } else {
-            Effect::Reads
-        };
-    }
-    if op.starts_with("quad") {
-        Effect::Lanes
-    } else {
-        Effect::Writes
+impl Func {
+    pub(super) fn effect(&self) -> Effect {
+        let op = intrinsic_name(self);
+        match self.attr {
+            Some(Attr::ReadNone) => Effect::Pure,
+            _ if op.starts_with("wave") => Effect::Lanes,
+            // ReadOnly quad calls follow the memory policy. Other quad calls
+            // depend on the executing lanes.
+            Some(Attr::ReadOnly)
+                if op.starts_with("getDimensions") || op.starts_with("cbufferLoadLegacy") =>
+            {
+                Effect::Pure
+            }
+            Some(Attr::ReadOnly) => Effect::Reads,
+            _ if op.starts_with("quad") => Effect::Lanes,
+            _ => Effect::Writes,
+        }
     }
 }
 
@@ -700,17 +695,19 @@ impl Module {
                 }
             }
         }
-        if passes & DEAD == 0 {
-            return;
-        }
-        self.drop_dead();
-        if self.pegasus_optimise_post_dce(passes) {
-            self.drop_dead();
+        if passes & DEAD != 0 {
+            let reachable = self.reached();
+            self.drop_dead(&reachable);
+            // Mask shrinking and sinking can change uses, but leave all CFG edges intact.
+            if self.pegasus_optimise_post_dce(passes) {
+                debug_assert_eq!(reachable, self.reached());
+                self.drop_dead(&reachable);
+            }
         }
     }
 
     pub(super) fn effects(&self) -> Vec<Effect> {
-        self.funcs.iter().map(effect).collect()
+        self.funcs.iter().map(Func::effect).collect()
     }
 
     /// Only the visited set is needed outside dominance-sensitive passes.
@@ -774,7 +771,9 @@ impl Module {
                 self.record_branch_fact(inner, holds ^ (mask_bit != 0), facts, next_budget);
             }
             Op::Cmp(pred_code, lhs, rhs) => {
-                facts.record_cmp(opposite(pred_code), lhs, rhs, !holds);
+                if let Some(inverse) = opposite(pred_code) {
+                    facts.record_cmp(inverse, lhs, rhs, !holds);
+                }
             }
             _ => {}
         }
@@ -1055,10 +1054,11 @@ impl Module {
         }
     }
 
-    /// Both liveness and value numbering use this classification.
-    fn class(&self, effects: &[Effect], id: u32) -> Effect {
+    /// Pairing classifies individual callees on demand. Liveness and value
+    /// numbering pass their cached declaration table through the same rules.
+    pub(super) fn class(&self, id: u32, call: impl FnOnce(usize) -> Effect) -> Effect {
         match self.insts[id as usize].op {
-            Op::Call(callee, _) => effects[callee as usize],
+            Op::Call(callee, _) => call(callee as usize),
             Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Store(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
             Op::Load(ptr) => {
@@ -1319,30 +1319,38 @@ impl Module {
         visits
     }
 
+    fn incoming_fact(&self, predecessors: &[usize], block: usize) -> Option<(V, bool)> {
+        let &[source] = predecessors else { return None };
+        let Term::CondBr(cond, yes, no) = self.blocks[source].term? else {
+            return None;
+        };
+        (yes != no).then_some((cond, block == yes))
+    }
+
     fn merge(&mut self, passes: u32) -> bool {
-        if self.blocks.is_empty() {
-            return false;
-        }
-        let tree = self.dominator_tree();
+        let cfg = self.dominator_tree();
+        let mut b = match cfg.order.first() {
+            Some(&entry) => entry,
+            None => return false,
+        };
+        let fold = passes & FOLD != 0;
+        let reuse = passes & REUSE != 0;
+        let propagate = passes & FACTS != 0;
         let mut repl = Replacements::new(self.insts.len());
-        if passes & FOLD != 0 {
-            self.fold_phis(&tree.order, &mut repl);
+        if fold {
+            self.fold_phis(&cfg.order, &mut repl);
         }
         let mut available = Available::new(self, passes);
         let mut facts = BranchFacts::with_inst_count(self.insts.len());
         let mut joins = FastMap::default();
-        let (yes, no) = (self.bool(true), self.bool(false));
+        // Intern in this order even without branch facts. IDs enter the bitstream.
+        let [yes, no] = [true, false].map(|value| self.bool(value));
         let mut siblings = Vec::new();
-        let mut b = 0;
         loop {
-            if passes & FACTS != 0
-                && let [p] = tree.preds[b][..]
-                && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
-                && t != f
-            {
-                self.record_branch_fact(repl.resolve(c), b == t, &mut facts, 8);
+            if propagate && let Some((cond, holds)) = self.incoming_fact(&cfg.preds[b], b) {
+                self.record_branch_fact(repl.resolve(cond), holds, &mut facts, 8);
             }
-            if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
+            if reuse && self.blocks[b].phis.len() >= 2 {
                 // Edge multiplicity and result type are part of phi identity.
                 joins.clear();
                 for &id in &self.blocks[b].phis {
@@ -1386,9 +1394,7 @@ impl Module {
                 {
                     return !repl.record(id, if holds { yes } else { no });
                 }
-                if passes & FOLD != 0
-                    && let Some(value) = self.simplify(id, &mut repl.changed)
-                {
+                if fold && let Some(value) = self.simplify(id, &mut repl.changed) {
                     return !repl.record(id, value);
                 }
                 if let Some(prev) = available.lookup(self, id) {
@@ -1406,7 +1412,7 @@ impl Module {
 
             // The first child inherits the current state. Save the parent's
             // trails only for siblings, in reverse so DFS still follows RPO.
-            if let Some((&first, rest)) = tree.children[b].split_first() {
+            if let Some((&first, rest)) = cfg.children[b].split_first() {
                 let expr_mark = available.trail.len();
                 let fact_mark = facts.checkpoint();
                 siblings.extend(rest.iter().rev().map(|&next| (next, expr_mark, fact_mark)));
@@ -1480,7 +1486,7 @@ impl Module {
         for (block, &active) in self.blocks.iter().zip(reachable) {
             if active {
                 for &id in &block.body {
-                    if self.class(&effects, id) == Effect::Writes {
+                    if self.class(id, |callee| effects[callee]) == Effect::Writes {
                         require(V::Inst(id), &mut work);
                     }
                 }
@@ -1498,9 +1504,8 @@ impl Module {
     /// Discover callees and tables during the sweep, when we know precisely
     /// which instructions will be emitted. Arena entries alone never pin a
     /// declaration. Metadata, shared memory and function bodies do.
-    fn drop_dead(&mut self) {
-        let reachable = self.reached();
-        let needed = self.required_instructions(&reachable);
+    fn drop_dead(&mut self, reachable: &[bool]) {
+        let needed = self.required_instructions(reachable);
         let mut functions: Vec<_> = self.funcs.iter().map(|decl| decl.body).collect();
         let mut globals: Vec<_> = self
             .globals
@@ -1508,7 +1513,7 @@ impl Module {
             .map(|decl| decl.init.is_none())
             .collect();
         let has_tables = globals.contains(&false);
-        for (block, active) in self.blocks.iter_mut().zip(reachable) {
+        for (block, &active) in self.blocks.iter_mut().zip(reachable) {
             if !active {
                 block.phis.clear();
                 block.body.clear();
@@ -1547,7 +1552,6 @@ impl Module {
     /// Shader feature flags cover operand types as well as result types.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
-        let reached = self.reached();
         let mut fn_tags = Vec::with_capacity(self.funcs.len());
         let mut ann_fn_id = None;
         for (fid, decl) in self.funcs.iter().enumerate() {
@@ -1591,19 +1595,19 @@ impl Module {
                 self.int_value(V::Const(components))?,
             ))
         };
-        for (blk, active) in self.blocks.iter().zip(reached) {
-            if !active {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
-                let inst = &self.insts[i as usize];
-                u.include_type(&self.types[inst.ty.0 as usize]);
-                for_each_operand(&inst.op, |v| {
-                    u.include_type(&self.types[self.type_of(v).0 as usize]);
-                });
-                let Op::Call(f, args) = &inst.op else {
-                    continue;
-                };
+        let instructions = self
+            .blocks
+            .iter()
+            .zip(self.reached())
+            .filter(|(_, active)| *active)
+            .flat_map(|(block, _)| block.phis.iter().chain(&block.body));
+        for &i in instructions {
+            let inst = &self.insts[i as usize];
+            u.include_type(&self.types[inst.ty.0 as usize]);
+            for_each_operand(&inst.op, |v| {
+                u.include_type(&self.types[self.type_of(v).0 as usize]);
+            });
+            if let Op::Call(f, args) = &inst.op {
                 if ann_fn_id == Some(*f)
                     && let Some((kind, _)) = annotation(V::Inst(i))
                 {
@@ -1661,12 +1665,14 @@ impl Module {
             Some(&new_id) if new_id != u32::MAX => new_id,
             _ => id,
         };
-        for inst in &mut self.insts {
-            if let (Some(map), Op::Call(fid, _)) = (&calls, &mut inst.op) {
+        for Inst { op, .. } in &mut self.insts {
+            if let Some(map) = &calls
+                && let Op::Call(fid, _) = op
+            {
                 *fid = relocate(map, *fid);
             }
             if let Some(map) = &tables {
-                rewrite_operands(&mut inst.op, |v| match v {
+                rewrite_operands(op, |v| match v {
                     V::Global(id) => V::Global(relocate(map, id)),
                     _ => v,
                 });
@@ -2171,6 +2177,47 @@ mod tests {
     }
 
     #[test]
+    fn only_known_predicates_supply_inverse_facts() {
+        for (a, b) in [
+            (pred::EQ, pred::NE),
+            (pred::IUGT, pred::IULE),
+            (pred::IUGE, pred::IULT),
+            (pred::SGT, pred::SLE),
+            (pred::SGE, pred::SLT),
+        ] {
+            assert_eq!(opposite(a), Some(b));
+            assert_eq!(opposite(b), Some(a));
+        }
+        for code in 0..=u8::MAX {
+            match code {
+                0..=15 => assert_eq!(opposite(code), Some(15 - code)),
+                32..=41 => {}
+                _ => assert_eq!(opposite(code), None),
+            }
+        }
+        let mut m = Module::default();
+        let b = m.new_block();
+        let (x, y) = (m.i32(3), m.i32(4));
+        let unknown = m.cmp(b, 42, x, y);
+        let mut facts = BranchFacts::with_inst_count(m.insts.len());
+        m.record_branch_fact(unknown, true, &mut facts, 8);
+        assert!(facts.known_cmp.is_empty());
+    }
+
+    #[test]
+    fn merge_preserves_boolean_numbering_without_facts() {
+        let mut m = Module::default();
+        assert!(!m.merge(REUSE));
+        assert!(m.consts.is_empty());
+        let b = m.new_block();
+        m.terminate(b, Term::Ret);
+        assert!(!m.merge(REUSE));
+        assert_eq!(m.consts.len(), 2);
+        assert_eq!(m.bool(true), V::Const(0));
+        assert_eq!(m.bool(false), V::Const(1));
+    }
+
+    #[test]
     fn fcmp_includes_unordered_and_bitcasts_preserve_payloads() {
         let mut m = Module::default();
         let flag = m.int(1);
@@ -2187,7 +2234,7 @@ mod tests {
             for (a, b, relation) in [(neg, pos, 1), (one, neg, 2), (pos, one, 4), (nan, nan, 8)] {
                 let expect = m.bool(code & relation != 0);
                 assert_eq!(m.fold_compare(flag, code, a, b), Some(expect));
-                let inverse = m.fold_compare(flag, opposite(code), a, b);
+                let inverse = m.fold_compare(flag, opposite(code).unwrap(), a, b);
                 assert_ne!(inverse, Some(expect));
             }
         }
@@ -2393,7 +2440,7 @@ mod tests {
             assert_eq!(calls(load), if writes { 3 } else { 1 });
             assert_eq!(calls(lane), 3);
             assert_eq!(calls(barrier), 1);
-            m.drop_dead();
+            m.drop_dead(&m.reached());
             assert_eq!(m.blocks[entry].body.len(), 1);
             assert_eq!(m.blocks[next].body.len(), usize::from(writes));
         }
@@ -2426,7 +2473,7 @@ mod tests {
         m.call(b, live, vec![]);
         m.terminate(b, Term::Ret);
 
-        m.drop_dead();
+        m.drop_dead(&m.reached());
         assert_eq!(m.func_ids["effect"], 1);
         assert_eq!(m.func_ids["decl"], 2);
         assert!(matches!(m.mds[0], MdDef::Value(_, V::Func(2))));
@@ -2445,7 +2492,7 @@ mod tests {
 
         // Simulate a post-DCE transform removing both remaining effects.
         m.blocks[b].body.clear();
-        m.drop_dead();
+        m.drop_dead(&m.reached());
         assert_eq!(m.funcs.len(), 2);
         assert_eq!(m.func_ids["decl"], 1);
         assert_eq!(m.globals.len(), 2);

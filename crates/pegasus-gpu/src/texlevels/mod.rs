@@ -348,12 +348,19 @@ fn complete_text(level: u32) -> String {
 /// then each shortfall found, per frame.
 fn sighting_text(texture: &TexKey, sighting: &Sighting, per_frame: &dyn Fn(u64) -> f64) -> String {
     let (first, end, held_from, complete_from) = sighting.last;
-    let found: Vec<String> = Finding::ALL
+    use std::fmt::Write as _;
+    let shortfalls = Finding::ALL
         .iter()
         .enumerate()
-        .filter(|&(k, _)| sighting.binds[k] != 0 && (k == COARSER || Finding::short(k)))
-        .map(|(k, finding)| format!("{} {:.1}", finding.label(), per_frame(sighting.binds[k])))
-        .collect();
+        .filter(|&(k, _)| sighting.binds[k] != 0 && (k == COARSER || Finding::short(k)));
+    let found = crate::hostmem::report_list(shortfalls, ", ", "", |out, (k, finding)| {
+        write!(
+            out,
+            "{} {:.1}",
+            finding.label(),
+            per_frame(sighting.binds[k])
+        )
+    });
     format!(
         "{} at {:#x} ({:#x} bytes, {}x{}x{}, format {}, {} levels) bound for levels {} to {}, host holds from {}, \
          complete from {}: {}",
@@ -373,7 +380,7 @@ fn sighting_text(texture: &TexKey, sighting: &Sighting, per_frame: &dyn Fn(u64) 
         end.saturating_sub(1),
         held_from,
         complete_text(complete_from),
-        found.join(", "),
+        found,
     )
 }
 

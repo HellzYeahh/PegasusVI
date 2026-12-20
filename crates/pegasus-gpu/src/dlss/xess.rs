@@ -48,10 +48,13 @@ pub(super) fn probe(explicit: bool) -> Option<Result<String, String>> {
     // Avoid following an optional redirected subdirectory even for the
     // cheap presence check. The loader independently validates both entries.
     let installed = path.as_ref().is_some_and(|p| {
-        use std::os::windows::fs::MetadataExt;
         p.parent()
-            .and_then(|dir| dir.symlink_metadata().ok())
-            .is_some_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+            .and_then(|dir| {
+                dir.symlink_metadata()
+                    .ok()
+                    .map(|m| m.is_dir() && !abi::is_unsafe_reparse_point(dir, &m))
+            })
+            .unwrap_or(false)
             && p.symlink_metadata().is_ok()
     });
     if !explicit && !installed {

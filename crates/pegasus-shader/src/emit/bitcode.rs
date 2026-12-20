@@ -779,12 +779,14 @@ impl Module {
     }
 
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
-        let V::Func(id) = f else {
-            panic!("call of a non-function")
+        let id = match f {
+            V::Func(id) => id,
+            _ => panic!("call of a non-function"),
         };
-        let signature = self.funcs[id as usize].ty;
-        let TypeDef::Func(result, _) = self.types[signature.0 as usize] else {
-            unreachable!()
+        let declaration = &self.funcs[id as usize];
+        let result = match &self.types[declaration.ty.0 as usize] {
+            TypeDef::Func(ret, _) => *ret,
+            actual => panic!("call of a non-function: function {id} has type {actual:?}"),
         };
         self.push(block, result, Op::Call(id, args))
     }
@@ -810,10 +812,10 @@ impl Module {
     /// index always selects the array itself.
     pub fn element(&mut self, block: usize, ptr: V, index: V) -> V {
         let (array, space) = self.pointee(ptr, "element of");
-        let TypeDef::Array(_, element) = self.types[array.0 as usize] else {
-            panic!("element of a non-array")
+        let result = match self.types[array.0 as usize] {
+            TypeDef::Array(_, element) => self.ptr_in(element, space),
+            _ => panic!("element of a non-array"),
         };
-        let result = self.ptr_in(element, space);
         let indices = vec![self.i32(0), index];
         self.push(block, result, Op::Gep(array, ptr, indices))
     }
@@ -2131,6 +2133,57 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_uses_first_declaration_and_preserves_argument_order() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i = m.int(32);
+        let sig = m.func_ty(i, vec![i, i]);
+        let f = m.function("sum", sig, None, false);
+        assert_eq!(m.function("sum", i, None, false), f);
+        let args = vec![m.i32(2), m.i32(1)];
+        let result = m.call(b, f, args.clone());
+        assert_eq!(m.type_of(result), i);
+        assert!(matches!(&m.insts[0].op, Op::Call(0, values) if values == &args));
+    }
+
+    #[test]
+    #[should_panic(expected = "call of a non-function")]
+    fn call_rejects_non_function_values() {
+        let mut m = Module::default();
+        let value = m.i32(0);
+        m.call(0, value, vec![]);
+    }
+
+    #[test]
+    #[should_panic(expected = "call of a non-function: function 0 has type Int(32)")]
+    fn reports_invalid_callee_declaration() {
+        let mut m = Module::default();
+        let i = m.int(32);
+        let f = m.function("bad", i, None, false);
+        m.call(0, f, vec![]);
+    }
+
+    #[test]
+    #[should_panic(expected = "element of a non-array")]
+    fn element_rejects_scalar_pointee() {
+        let mut m = Module::default();
+        let i = m.int(32);
+        let scalar = m.global("scalar", i, 3);
+        let index = m.i32(0);
+        m.element(0, scalar, index);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "bitcode table exceeds 32-bit index range")]
+    fn append_rejects_index_past_u32() {
+        // Zero-sized entries exercise the actual limit without allocating storage.
+        let mut table = vec![(); u32::MAX as usize];
+        assert_eq!(append_indexed(&mut table, ()), u32::MAX);
+        append_indexed(&mut table, ());
+    }
 
     // One module exercises all instruction forms. Deliberately build blocks
     // out of layout order, with both an unused phi and a folded loop latch.

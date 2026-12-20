@@ -84,9 +84,32 @@ fn queue_up(put: impl FnOnce(&mut saving::Queue)) {
     put(queue.get_or_insert_with(saving::Queue::default));
 }
 
+/// Initializes `shader_replace`'s process-wide override catalog cleanly in unit tests before
+/// `make::created` can spawn background pipeline worker threads (which assert that `load_overrides`
+/// ran). Temporarily scopes `PEGASUS_SHADER_REPLACE=off` when unset so subsequent tests observe an
+/// unmodified environment and zero background worker panics occur under `--test-threads=1`.
+#[cfg(test)]
+fn ensure_test_shader_catalog() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let had_env = std::env::var_os("PEGASUS_SHADER_REPLACE").is_some();
+        if !had_env {
+            // SAFETY: Test-only one-time init serialized before background worker spawn.
+            unsafe { std::env::set_var("PEGASUS_SHADER_REPLACE", "off") };
+        }
+        let _ = crate::shader_replace::load_overrides();
+        if !had_env {
+            // SAFETY: Restores env immediately so unrelated tests see clean process state.
+            unsafe { std::env::remove_var("PEGASUS_SHADER_REPLACE") };
+        }
+    });
+}
+
 /// The title created a pipeline: put its record aside for the next save,
 /// with its shaders' containers, unless the run saw `pipeline` before.
 pub(crate) fn note(pipeline: &str, taken: &PsoRecord, stages: &[Arc<Shader>]) {
+    #[cfg(test)]
+    ensure_test_shader_catalog();
     queue_up(|queue| queue.note(pipeline, taken, stages));
 }
 

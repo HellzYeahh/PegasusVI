@@ -201,6 +201,14 @@ type FastSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
 #[derive(Default)]
 struct Fx(u64);
 
+impl Fx {
+    // One modulo-2^64 step for both native words and packed literals.
+    fn mix(state: u64, word: u64) -> u64 {
+        use std::num::Wrapping;
+        const FACTOR: Wrapping<u64> = Wrapping(0x517c_c1b7_2722_0a95);
+        (Wrapping(state.rotate_left(5) ^ word) * FACTOR).0
+    }
+}
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
         self.0 ^ (self.0 >> 29)
@@ -210,9 +218,11 @@ impl Hasher for Fx {
         // The SAT memo hashes boxed slices of packed u32 literals. Mix a
         // pair at a time, with a delimiter for a final partial word.
         let (words, tail) = bytes.as_chunks::<8>();
-        for &word in words {
-            self.write_u64(u64::from_le_bytes(word));
-        }
+        self.0 = words
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .fold(self.0, Self::mix);
         if !tail.is_empty() {
             let mut last = [0; 8];
             last[..tail.len()].copy_from_slice(tail);
@@ -226,7 +236,7 @@ impl Hasher for Fx {
     }
 
     fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 = Self::mix(self.0, n);
     }
 
     fn write_isize(&mut self, n: isize) {
@@ -518,10 +528,18 @@ impl Bools {
 
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter()
-            .map(|v| self.variables[v as usize].atom)
+        // Literals need only the result allocation.
+        let Some((atom, lo, hi)) = self.node(b) else {
+            return Vec::new();
+        };
+        if lo.0 <= Bool::TRUE.0 && hi.0 <= Bool::TRUE.0 {
+            return vec![atom];
+        }
+        let mut support = self.vars(b);
+        support.sort_unstable();
+        support
+            .into_iter()
+            .map(|id| self.variables[id as usize].atom)
             .collect()
     }
 
@@ -574,22 +592,25 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
-        if lo == hi {
-            return lo;
+        // Reductions and hits remain valid even when no more nodes fit.
+        if lo != hi {
+            let key = (v, lo, hi);
+            match self.unique_tbl.probe(&self.nodes, v, lo, hi) {
+                Ok(id) => id,
+                Err((slot, hash)) if self.nodes.len() < MAX_NODES => {
+                    let id = Bool(self.nodes.len() as u32);
+                    self.nodes.push(key);
+                    self.unique_tbl.insert_at(&self.nodes, slot, hash, id);
+                    id
+                }
+                Err(_) => {
+                    self.overflow = true;
+                    Bool::FALSE
+                }
+            }
+        } else {
+            lo
         }
-        let (bucket_idx, hash) = match self.unique_tbl.probe(&self.nodes, v, lo, hi) {
-            Ok(existing) => return existing,
-            Err(miss) => miss,
-        };
-        if self.nodes.len() >= MAX_NODES {
-            // The caller fails once it sees `overflow`.
-            self.overflow = true;
-            return Bool::FALSE;
-        }
-        let id = Bool(self.nodes.len() as u32);
-        self.nodes.push((v, lo, hi));
-        self.unique_tbl.insert_at(&self.nodes, bucket_idx, hash, id);
-        id
     }
 
     /// Terminal reductions and cache hits need no traversal state. The
@@ -898,15 +919,15 @@ impl ReorderedDag {
         if self.table.overflowed() {
             return None;
         }
-        if cfg!(feature = "diagnostics") {
-            let (mirror, mirror_cache) = self
-                .verify_back
-                .get_or_insert_with(|| (source.clone_nodes_only(), Map::default()));
-            let roundtrip = mirror.import_from(&self.table, mapped, mirror_cache);
-            assert!(
-                mirror.overflowed() || roundtrip == node,
-                "reordered guard BDD diverged from source semantics"
-            );
+        if !cfg!(feature = "diagnostics") {
+            return Some(mapped);
+        }
+        let (mirror, cache) = self
+            .verify_back
+            .get_or_insert_with(|| (source.clone_nodes_only(), Map::default()));
+        let restored = mirror.import_from(&self.table, mapped, cache);
+        if !mirror.overflowed() && restored != node {
+            panic!("reordered guard BDD diverged from source semantics");
         }
         Some(mapped)
     }
@@ -1039,18 +1060,12 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     let _span = pegasus_tracy::zone!("pegasus::shader::structurise");
     let graph = Flow::build(program, wide)?;
     let mut pass = Lanes::new(&graph);
-    loop {
-        pass.scan();
-        let reach = pass.paths()?;
-        let changes = pass.validate(&reach);
-        if pass.b.overflowed() {
-            return Err(TOO_LARGE);
-        }
-        if !pass.rules.apply(changes) {
-            return pass.finish(reach, wide);
-        }
+    let mut reach = pass.scan_paths()?;
+    while pass.revise_rules(&reach)? {
         pass.restart();
+        reach = pass.scan_paths()?;
     }
+    pass.finish(reach, wide)
 }
 
 // A Wave32 use repeats the low word. In Wave64 the SSA identities of BOTH
@@ -1083,10 +1098,7 @@ impl<'p> Flow<'p> {
     fn build(p: &'p Program, wide: &HashSet<usize>) -> Result<Self, ShaderError> {
         let count = p.blocks.len();
         let order = crate::ir::reverse_postorder(&p.blocks);
-        let mut index = vec![usize::MAX; count];
-        for (rank, &block) in order.iter().enumerate() {
-            index[block] = rank;
-        }
+        let index = crate::ir::traversal_ranks(count, &order);
         // Back-edge projection relies on every loop having a single header.
         if let Some((source, _)) = crate::ir::irreducible_edge(&p.blocks, &order, &index) {
             return Err(ShaderError::Unsupported {
@@ -1400,6 +1412,18 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    fn scan_paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
+        self.scan();
+        self.paths()
+    }
+
+    fn revise_rules(&mut self, reach: &[Bool]) -> Result<bool, ShaderError> {
+        let changes = self.validate(reach);
+        if self.b.overflowed() {
+            return Err(TOO_LARGE);
+        }
+        Ok(self.rules.apply(changes))
+    }
     fn restart(&mut self) {
         self.b.reset_in_place();
         self.known.derived.clear();
@@ -1411,11 +1435,18 @@ impl<'a> Lanes<'a> {
         self.joins.symbolic.clear();
         self.joins.emitted.clear();
         self.joins.ambiguous = None;
-        // scan overwrites all forward reach, branch and EXEC slots it reads.
-        // Clear tests because a back edge may refer to a later block.
-        self.tests.fill(None);
-        self.first.fill(Bool::FALSE);
-        self.stripped_conds.fill(None);
+        // Invalidate each block's path and branch facts together before
+        // back edges can observe the next attempt's forward sweep.
+        for ((reach, test), stripped) in self
+            .first
+            .iter_mut()
+            .zip(&mut self.tests)
+            .zip(&mut self.stripped_conds)
+        {
+            *reach = Bool::FALSE;
+            *test = None;
+            *stripped = None;
+        }
     }
 
     fn edge(&mut self, incoming: Bool, from: usize, taken: bool) -> Bool {
@@ -2251,9 +2282,13 @@ impl<'a> Lanes<'a> {
         }
         let mut back_edge_cache: Map<(Bool, usize), Bool> = Map::default();
         let mut quant_scratch = ProjectWork::default();
-        let mut start = 1;
-        for _ in 0..MAX_ROUNDS {
-            let mut retry = None;
+        let mut pending = Some(1);
+        let mut rounds = MAX_ROUNDS;
+        while let Some(start) = pending.take() {
+            rounds = rounds.checked_sub(1).ok_or(ShaderError::Isa {
+                offset: 0,
+                reason: "lane conditions do not settle",
+            })?;
             for rpo_pos in start..flow.order.len() {
                 let blk = flow.order[rpo_pos];
                 if !dirty[blk] {
@@ -2283,7 +2318,7 @@ impl<'a> Lanes<'a> {
                     cond[blk] = combined;
                     // Only a successor already visited can need another sweep.
                     // Even an empty retry counts against the convergence limit.
-                    let first = retry.get_or_insert(flow.order.len());
+                    let first = pending.get_or_insert(flow.order.len());
                     for succ in flow.p.blocks[blk].exit.successors() {
                         dirty[succ] = true;
                         let rank = flow.index[succ];
@@ -2293,16 +2328,11 @@ impl<'a> Lanes<'a> {
                     }
                 }
             }
-            match (self.b.overflowed(), retry) {
-                (true, _) => return Err(TOO_LARGE),
-                (false, None) => return Ok(cond),
-                (false, Some(first)) => start = first,
+            if self.b.overflowed() {
+                return Err(TOO_LARGE);
             }
         }
-        Err(ShaderError::Isa {
-            offset: 0,
-            reason: "lane conditions do not settle",
-        })
+        Ok(cond)
     }
 }
 
@@ -2310,6 +2340,34 @@ impl<'a> Lanes<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn packed_hash_matches_wrapping_word_steps() {
+        let mut fx = Fx::default();
+        fx.write_u64(u64::MAX);
+        assert_eq!(fx.finish(), 0xae83_3e4d_acc4_072d);
+        fx.write(&0x1234_5678_9abc_def0_u64.to_le_bytes());
+        assert_eq!(fx.finish(), 0xce08_02f5_b9da_79f7);
+        fx.write(&[0]);
+        assert_eq!(fx.finish(), 0xa401_58b9_94de_d2c8);
+    }
+
+    #[test]
+    fn reduced_nodes_keep_support_order_and_round_trip() {
+        let mut b = Bools::new();
+        let atoms = [Atom::Uniform(Value(8)), Atom::Uniform(Value(2))];
+        let [first, second] = atoms.map(|atom| b.atom(atom, 0));
+        let size = b.nodes.len();
+        assert_eq!(b.mk(0, second, second), second);
+        assert_eq!(b.mk(0, Bool::FALSE, Bool::TRUE), first);
+        assert_eq!(b.nodes.len(), size);
+        let both = b.xor(first, second);
+        assert_eq!(b.support(both), atoms);
+        let mut reverse = ReorderedDag::new(&b);
+        let mapped = reverse.import(&b, both).unwrap();
+        assert_eq!(reverse.node(mapped).unwrap().0, atoms[1]);
+        assert_eq!(reverse.import(&b, both), Some(mapped));
+        assert_eq!(reverse.verify_back.is_some(), cfg!(feature = "diagnostics"));
+    }
     /// Deterministic SplitMix64 generator for reproducible BDD fuzz testing.
     struct SplitMix64(u64);
 

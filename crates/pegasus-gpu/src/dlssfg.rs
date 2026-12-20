@@ -169,11 +169,13 @@ pub fn ask_generator(choice: Option<u32>) {
 
 /// Formats localized frame-generation status for the settings menu.
 pub fn status_text() -> String {
-    // settings menu FG status
-    let req = requested_count();
-    if req == 0 {
-        return String::new();
+    match requested_count() {
+        0 => String::new(),
+        frames => requested_status(frames),
     }
+}
+
+fn requested_status(req: u32) -> String {
     let (provider_kind, max_n) = match provider_on_offer() {
         Ok(pair) => pair,
         Err(why) => return pegasus_core::i18n::format("status.not_there", &[&why]),
@@ -284,15 +286,13 @@ pub fn probe_providers() -> Vec<String> {
         if provider_kind == FgProvider::Xess && !xess::requested() {
             continue;
         }
-        let probe = CAPABILITIES[provider_kind.slot()]
-            .get_or_init(|| match provider_kind {
-                FgProvider::Dlss => probe_dlss_fg(),
-                FgProvider::Fsr => probe_fsr_fg(),
-                FgProvider::Xess => xess::probe(),
-            })
-            .clone();
+        let probe = CAPABILITIES[provider_kind.slot()].get_or_init(|| match provider_kind {
+            FgProvider::Dlss => probe_dlss_fg(),
+            FgProvider::Fsr => probe_fsr_fg(),
+            FgProvider::Xess => xess::probe(),
+        });
         let label = provider_kind.label();
-        let line = match probe {
+        let line = match probe.as_ref().copied() {
             Ok(max_n) => {
                 let ver_suffix = if provider_kind == FgProvider::Fsr {
                     format!(
@@ -1318,6 +1318,7 @@ pub(crate) fn view_matrices(
 struct CmdSlot {
     alloc: d3d12::ID3D12CommandAllocator,
     list: d3d12::ID3D12GraphicsCommandList,
+    list_v7: Option<d3d12::ID3D12GraphicsCommandList7>,
     fence_val: u64,
 }
 
@@ -1463,7 +1464,7 @@ impl PacerSession {
     fn execute(
         &mut self,
         gpu: &Host,
-        emit: impl FnOnce(&d3d12::ID3D12GraphicsCommandList),
+        emit: impl FnOnce(&d3d12::ID3D12GraphicsCommandList, Option<&d3d12::ID3D12GraphicsCommandList7>),
     ) -> bool {
         // SAFETY: live fence.
         let completed = unsafe { self.fence.GetCompletedValue() };
@@ -1484,10 +1485,12 @@ impl PacerSession {
                             &allocator,
                             None,
                         )?;
+                        let list_v7 = list.cast::<d3d12::ID3D12GraphicsCommandList7>().ok();
                         list.Close()?;
                         Ok(CmdSlot {
                             alloc: allocator,
                             list,
+                            list_v7,
                             fence_val: 0,
                         })
                     })()
@@ -1512,7 +1515,7 @@ impl PacerSession {
             (|| -> windows::core::Result<()> {
                 slot.alloc.Reset()?;
                 slot.list.Reset(&slot.alloc, None)?;
-                emit(&slot.list);
+                emit(&slot.list, slot.list_v7.as_ref());
                 slot.list.Close()?;
                 gpu.run_own(&slot.list, &self.fence, next_fv)
             })()
@@ -1557,7 +1560,7 @@ impl PacerSession {
         let direct_copy = dims_match && exposure_off && copy_permitted && full_viewport;
 
         let mut overlay_hold = None;
-        let ok = self.execute(host, |cmd| {
+        let ok = self.execute(host, |cmd, _| {
             let mut cur_state = d3d12::D3D12_RESOURCE_STATE_PRESENT;
             let switch_back = |st: &mut d3d12::D3D12_RESOURCE_STATES,
                                next: d3d12::D3D12_RESOURCE_STATES| {
@@ -1652,15 +1655,22 @@ impl PacerSession {
         overlays: &[Over],
     ) -> Option<Arc<OutputSurfaces>> {
         let color_sig = (dims[0], dims[1], fmt.0);
+        // Steady-state fast path: validate overlay signatures without allocating Vecs.
+        if let Some(existing) = self.surfaces.as_ref().filter(|s| {
+            s.color_sig == color_sig
+                && s.synth_frames.len() == gen_cnt
+                && s.overlay_sigs.len() == overlays.len()
+                && s.overlay_sigs
+                    .iter()
+                    .zip(overlays)
+                    .all(|(&sig, ov)| surface_shape(&ov.0.texture).1 == sig)
+        }) {
+            return Some(Arc::clone(existing));
+        }
         let (ov_descs, ov_sigs): (Vec<_>, Vec<_>) = overlays
             .iter()
             .map(|ov| surface_shape(&ov.0.texture))
             .unzip();
-        if let Some(existing) = self.surfaces.as_ref().filter(|s| {
-            s.color_sig == color_sig && s.synth_frames.len() == gen_cnt && s.overlay_sigs == ov_sigs
-        }) {
-            return Some(Arc::clone(existing));
-        }
 
         let tex_desc = d3d12::D3D12_RESOURCE_DESC {
             Dimension: d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1963,6 +1973,43 @@ fn eval_dlss_g(
     }
 }
 
+/// NGX numbers outputs from one. Stop on the first error and leave restoration
+/// of all surfaces to the common presentation path.
+fn evaluate_frames(count: u32, evaluate: impl FnMut(u32) -> u32) -> Option<String> {
+    let rc = (1..=count).map(evaluate).find(|&rc| !dlss::succeeded(rc))?;
+    if crate::low_vram::is_out_of_vram_result(rc) {
+        static WARNED_FG_VRAM: atomic::AtomicBool = atomic::AtomicBool::new(false);
+        if !WARNED_FG_VRAM.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                rc = %dlss::rc_text(rc),
+                "pegasus DLSS-G: non-fatal VRAM warning (OutOfGPUMemory/eWarnOutOfVRAM); presenting native frame"
+            );
+        }
+        crate::heaps::trim_card_spares(0);
+    }
+    Some(format_eval_failure(rc))
+}
+
+#[test]
+fn evaluation_stops_at_the_first_rejected_frame() {
+    let mut indices = Vec::new();
+    assert_eq!(
+        evaluate_frames(3, |i| {
+            indices.push(i);
+            1
+        }),
+        None
+    );
+    assert_eq!(indices, [1, 2, 3]);
+    indices.clear();
+    let failure = evaluate_frames(3, |i| {
+        indices.push(i);
+        if i == 2 { 0xBAD0_0005 } else { 1 }
+    });
+    assert_eq!(failure, Some(format_eval_failure(0xBAD0_0005)));
+    assert_eq!(indices, [1, 2]);
+}
+
 fn format_eval_failure(rc: u32) -> String {
     format!("NGX FG evaluation failed: {}", dlss::rc_text(rc))
 }
@@ -2215,7 +2262,7 @@ pub(crate) fn present(
         None
     };
 
-    let submitted_ok = sess.execute(gpu_host, |cmd| {
+    let submitted_ok = sess.execute(gpu_host, |cmd, cmd_v7| {
         if active_feat.is_none() {
             newly_built = Some(build_fg_feature(cmd, feat_key).map(Arc::new));
             active_feat = newly_built.clone().flatten();
@@ -2233,7 +2280,11 @@ pub(crate) fn present(
                 post_b.extend(b);
             }
             if !pre_b.is_empty() {
-                crate::barriers::record_textures(cmd, &pre_b);
+                if let Some(v7) = cmd_v7 {
+                    crate::barriers::record_textures_v7(v7, &pre_b);
+                } else {
+                    crate::barriers::record_textures(cmd, &pre_b);
+                }
             }
             cmd.ResourceBarrier(&[host::transition(
                 &surfs.native_copy,
@@ -2256,7 +2307,11 @@ pub(crate) fn present(
                 )]);
             }
             if !post_b.is_empty() {
-                crate::barriers::record_textures(cmd, &post_b);
+                if let Some(v7) = cmd_v7 {
+                    crate::barriers::record_textures_v7(v7, &post_b);
+                } else {
+                    crate::barriers::record_textures(cmd, &post_b);
+                }
             }
             cmd.ResourceBarrier(&[host::transition(
                 &surfs.native_copy,
@@ -2265,18 +2320,18 @@ pub(crate) fn present(
             )]);
 
             if let Some(feat) = &active_feat {
-                let to_uav: Vec<_> = surfs
-                    .synth_frames
-                    .iter()
-                    .map(|tex| {
-                        host::transition(
-                            tex,
-                            STATE_PICTURE_IDLE,
-                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        )
-                    })
-                    .collect();
-                cmd.ResourceBarrier(&to_uav);
+                let uav = d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                // Stack-backed barrier array (up to MAX_GENERATED_FRAMES = 5): zero heap allocs.
+                let synth_n = surfs.synth_frames.len().min(MAX_GENERATED_FRAMES as usize);
+                let mut batch: [d3d12::D3D12_RESOURCE_BARRIER; MAX_GENERATED_FRAMES as usize] =
+                    std::array::from_fn(|_| d3d12::D3D12_RESOURCE_BARRIER::default());
+                let mut transition_frames = |before, after| {
+                    for (dst, tex) in batch[..synth_n].iter_mut().zip(&surfs.synth_frames) {
+                        *dst = host::transition(tex, before, after);
+                    }
+                    cmd.ResourceBarrier(&batch[..synth_n]);
+                };
+                transition_frames(STATE_PICTURE_IDLE, uav);
                 if let Some(hl) = &effective_hudless {
                     cmd.ResourceBarrier(&[host::transition(
                         hl,
@@ -2298,24 +2353,7 @@ pub(crate) fn present(
                             multi_count: gen_cnt,
                             hudless: effective_hudless.as_ref(),
                         };
-                        for idx in 1..=gen_cnt {
-                            let rc = eval_dlss_g(cmd, &ep, idx);
-                            if !dlss::succeeded(rc) {
-                                if crate::low_vram::is_out_of_vram_result(rc) {
-                                    static WARNED_FG_VRAM: atomic::AtomicBool =
-                                        atomic::AtomicBool::new(false);
-                                    if !WARNED_FG_VRAM.swap(true, Ordering::Relaxed) {
-                                        tracing::warn!(
-                                            rc = %dlss::rc_text(rc),
-                                            "pegasus DLSS-G: non-fatal VRAM warning (OutOfGPUMemory/eWarnOutOfVRAM); presenting native frame"
-                                        );
-                                    }
-                                    crate::heaps::trim_card_spares(0);
-                                }
-                                eval_err = Some(format_eval_failure(rc));
-                                break;
-                            }
-                        }
+                        eval_err = evaluate_frames(gen_cnt, |idx| eval_dlss_g(cmd, &ep, idx));
                     }
                     ActiveBackend::FsrFg(ctx) => {
                         let [right, up, forward, pos] = cam.world_basis();
@@ -2345,18 +2383,7 @@ pub(crate) fn present(
                     }
                 }
 
-                let to_idle: Vec<_> = surfs
-                    .synth_frames
-                    .iter()
-                    .map(|tex| {
-                        host::transition(
-                            tex,
-                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            STATE_PICTURE_IDLE,
-                        )
-                    })
-                    .collect();
-                cmd.ResourceBarrier(&to_idle);
+                transition_frames(uav, STATE_PICTURE_IDLE);
                 if let Some(hl) = &effective_hudless {
                     cmd.ResourceBarrier(&[host::transition(
                         hl,

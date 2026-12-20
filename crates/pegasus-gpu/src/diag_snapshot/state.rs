@@ -752,7 +752,7 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     );
     w.end_object();
 
-    w.key_object("omnissiah_framegraph");
+    w.key_object("framegraph_rt_plugins");
     w.key_bool("rt_water_active", st.framegraph_rt_plugins.rt_water_active);
     w.key_bool(
         "rt_lights_active",
@@ -991,7 +991,7 @@ mod tests {
             "\"rt_superbatch_flushes_out\":",
             "\"rt_superbatch_blases_fused\":",
             "\"rt_superbatch_scratch_barriers_absorbed\":",
-            "\"omnissiah_framegraph\": {",
+            "\"framegraph_rt_plugins\": {",
             "\"rt_water_active\":",
             "\"rt_lights_active\":",
             "\"rt_water_swaps\":",

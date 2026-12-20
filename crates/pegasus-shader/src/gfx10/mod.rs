@@ -205,13 +205,16 @@ fn far_jump<'a>(
 ) -> Result<Option<usize>, ShaderError> {
     let pair = setpc.words[0] & 0xff;
     let mut at = setpc.offset;
-    let mut delta = None;
-    for _ in 0..4 {
-        let Some(prev) = before(at) else { break };
+    let contiguous = std::iter::from_fn(|| {
+        let prev = before(at)?;
         if at.checked_sub(prev.words.len() * 4) != Some(prev.offset) {
-            break;
+            return None;
         }
         at = prev.offset;
+        Some(prev)
+    });
+    let mut delta = None;
+    for prev in contiguous.take(4) {
         let word = prev.words[0];
         if (word >> 16) & 0x7f != pair {
             continue;
@@ -219,7 +222,7 @@ fn far_jump<'a>(
         if prev.encoding == Encoding::Sop1 && prev.name() == Some("s_getpc_b64") {
             let Some(bytes) = delta else { break };
             // GETPC returns the address immediately after itself.
-            let target = at as i64 + 4 + bytes;
+            let target = prev.offset as i64 + 4 + bytes;
             return usize::try_from(target)
                 .ok()
                 .filter(|&pc| pc < len)
@@ -644,6 +647,18 @@ fn instruction_boundaries_and_far_targets() {
     let forward = decode_words(&jump).unwrap();
     assert_eq!(forward.last().unwrap().offset, 20);
     assert_eq!(forward[1].text(false), "s_add_u32 s2, s2, lit(0x00000010)");
+    // Only the four preceding instructions are eligible, regardless of
+    // instruction word counts. A fifth GETPC leaves the transfer indirect.
+    for padding in [2, 3] {
+        let mut words = vec![jump[0], jump[1], 16 + padding * 4];
+        words.extend(std::iter::repeat_n(0xbf80_0000, padding as usize));
+        words.extend_from_slice(&jump[3..]);
+        let decoded = decode_words(&words).unwrap();
+        assert_eq!(
+            decoded.last().unwrap().name() == Some("s_endpgm"),
+            padding == 2
+        );
+    }
     jump[2] = (-4i32) as u32;
     assert_eq!(decode_words(&jump).unwrap().len(), 3);
     jump[2] = 20;

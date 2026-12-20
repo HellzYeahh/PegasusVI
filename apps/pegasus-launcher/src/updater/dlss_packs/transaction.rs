@@ -1,8 +1,8 @@
 //! Stage on the destination volume. Publish by no-replace renames only after
 //! the entire selection verifies. A failed rollback leaves its backups intact.
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::AtomicBool;
@@ -10,15 +10,62 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    MoveFileW,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, MoveFileW,
 };
 use windows_core::PCWSTR;
 
 use super::{Pack, check_cancel};
-use crate::crypto::{sha256_bytes, sha256_file};
-use crate::runtime::to_wide_null;
+#[cfg(test)]
+use crate::crypto::sha256_bytes;
+use crate::crypto::{Sha256Hasher, sha256_file};
+use crate::runtime::{handle_is_unsafe_reparse, path_is_unsafe_reparse, to_wide_null};
+
+const DOWNLOAD_PART_NAME: &str = ".download.part";
+
+struct HashingFileWriter {
+    file: File,
+    hasher: Sha256Hasher,
+}
+
+impl Write for HashingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write_all(buf)?;
+        self.hasher.update(buf).map_err(io::Error::other)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn is_benign_explorer_metadata(name: &str) -> bool {
+    name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db")
+}
+
+fn is_pack_dll_filename(name: &str) -> bool {
+    Pack::ALL.iter().any(|kind| {
+        kind.files()
+            .iter()
+            .any(|&dll| name.eq_ignore_ascii_case(dll))
+    })
+}
+
+fn canonical_pack_dll_for_backup(name: &str) -> Option<&'static str> {
+    let stem = name.strip_suffix(".old").or_else(|| {
+        (name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".old"))
+            .then_some(&name[..name.len() - 4])
+    })?;
+    Pack::ALL
+        .iter()
+        .flat_map(|kind| kind.files().iter().copied())
+        .find(|&dll| stem.eq_ignore_ascii_case(dll))
+}
+
+fn is_allowed_dlss_filename(name: &str) -> bool {
+    name.eq_ignore_ascii_case("README.txt") || is_pack_dll_filename(name)
+}
 
 // Keep directories open without delete sharing so their names cannot be
 // exchanged for junctions between validation, staging and rollback.
@@ -30,7 +77,7 @@ fn pin_directory(path: &Path) -> Result<File> {
         .open(path)?;
     let meta = dir.metadata()?;
     ensure!(
-        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        meta.is_dir() && !handle_is_unsafe_reparse(&dir, &meta),
         "Expected a regular directory"
     );
     Ok(dir)
@@ -45,13 +92,74 @@ fn pin_file(path: &Path) -> Result<File> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: file owns the live handle and info is writable until the call returns.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+    let meta = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file()
-            && info.nNumberOfLinks == 1
-            && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        meta.is_file() && info.nNumberOfLinks == 1 && !handle_is_unsafe_reparse(&file, &meta),
         "Expected a plain file without links"
     );
     Ok(file)
+}
+
+/// Safely recovers an orphaned non-redirection `.pegasus-install` staging directory
+/// left behind by a previously crashed/interrupted install before destination validation:
+/// - Acquires an exclusive handle (`share_mode(0)`) first so a concurrent live transaction
+///   still fails cleanly instead of having its staging directory touched.
+/// - Restores any `*.old` backups whose live DLL is missing.
+/// - Removes stale staged DLLs / temp download files / Explorer metadata and deletes the dir.
+fn recover_orphaned_staging(dest: &Path, staging: &Path) -> Result<()> {
+    match fs::symlink_metadata(staging) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let exclusive = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(0)
+        .open(staging)
+        .context("DLSS staging directory is busy or inaccessible")?;
+    let meta = exclusive.metadata()?;
+    ensure!(
+        meta.is_dir() && !handle_is_unsafe_reparse(&exclusive, &meta),
+        "Expected a regular staging directory"
+    );
+    drop(exclusive);
+
+    for item in fs::read_dir(staging)? {
+        let item = item?;
+        let path = item.path();
+        let name_os = item.file_name();
+        let Some(name) = name_os.to_str() else {
+            bail!("Unexpected entry in orphaned DLSS staging directory");
+        };
+        let entry_meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            entry_meta.is_file() && !path_is_unsafe_reparse(&path, &entry_meta),
+            "Unsafe entry in orphaned DLSS staging directory"
+        );
+        if is_benign_explorer_metadata(name) {
+            fs::remove_file(&path)?;
+        } else if name.eq_ignore_ascii_case(DOWNLOAD_PART_NAME) || is_pack_dll_filename(name) {
+            drop(pin_file(&path)?);
+            fs::remove_file(&path)?;
+        } else if let Some(canonical_dll) = canonical_pack_dll_for_backup(name) {
+            drop(pin_file(&path)?);
+            let live_path = dest.join(canonical_dll);
+            match fs::symlink_metadata(&live_path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    move_new(&path, &live_path)?;
+                }
+                Ok(_) => {
+                    fs::remove_file(&path)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            bail!("Unexpected file in orphaned DLSS staging directory");
+        }
+    }
+    fs::remove_dir(staging)?;
+    Ok(())
 }
 
 fn pin_runtime(root: &Path) -> Result<Vec<File>> {
@@ -160,11 +268,14 @@ impl Transaction {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
             Err(e) => return Err(e.into()),
         };
+        let dest_pin = pin_directory(&dest)?;
+        let staging = dest.join(".pegasus-install");
+        recover_orphaned_staging(&dest, &staging)?;
         let mut tx = Self {
             _runtime: runtime,
-            dest_pin: Some(pin_directory(&dest)?),
+            dest_pin: Some(dest_pin),
             created_dest,
-            staging: dest.join(".pegasus-install"),
+            staging,
             staging_pin: None,
             dest,
             entries: Vec::new(),
@@ -176,25 +287,90 @@ impl Transaction {
         Ok(tx)
     }
 
+    pub(super) fn create_download_part(&self) -> Result<(PathBuf, File)> {
+        let path = self.staging.join(DOWNLOAD_PART_NAME);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)?;
+        Ok((path, file))
+    }
+
     fn validate_destination(&self) -> Result<()> {
         for item in fs::read_dir(&self.dest)? {
             let item = item?;
-            if self.staging_pin.is_some() && item.path() == self.staging {
+            let path = item.path();
+            if self.staging_pin.is_some() && path == self.staging {
                 continue;
             }
-            let name = item.file_name();
+            let name_os = item.file_name();
+            let Some(name) = name_os.to_str() else {
+                bail!("Unexpected file in DLSS directory");
+            };
+            if is_benign_explorer_metadata(name) {
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(
+                    meta.is_file() && !path_is_unsafe_reparse(&path, &meta),
+                    "Unexpected file in DLSS directory"
+                );
+                continue;
+            }
             ensure!(
-                name == "README.txt"
-                    || Pack::ALL
-                        .iter()
-                        .any(|kind| kind.files().iter().any(|&dll| name == dll)),
+                is_allowed_dlss_filename(name),
                 "Unexpected file in DLSS directory"
             );
-            drop(pin_file(&item.path())?);
+            drop(pin_file(&path)?);
         }
         Ok(())
     }
 
+    pub(super) fn stage_streaming(
+        &mut self,
+        name: &'static str,
+        write_payload: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+    ) -> Result<()> {
+        let staged = self.staging.join(name);
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&staged)?;
+        let mut writer = HashingFileWriter {
+            file,
+            hasher: Sha256Hasher::new()?,
+        };
+        if let Err(err) = write_payload(&mut writer) {
+            drop(writer);
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+        if let Err(err) = writer.file.sync_all() {
+            drop(writer);
+            let _ = fs::remove_file(&staged);
+            return Err(err.into());
+        }
+        let hash = match writer.hasher.finalize_hex() {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                return Err(err);
+            }
+        };
+        let entry = Entry {
+            staged,
+            dest: self.dest.join(name),
+            backup: self.staging.join(format!("{name}.old")),
+            hash,
+            backed_up: false,
+            published: false,
+        };
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn stage(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
         let entry = Entry {
             staged: self.staging.join(name),

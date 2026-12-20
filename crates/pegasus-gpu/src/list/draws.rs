@@ -410,11 +410,18 @@ pub(super) extern "system" fn execute_indirect(
     }
     DROPPED_INDIRECT.fetch_add(1, Relaxed);
     static TOLD_OF: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    let mut told_of = TOLD_OF.lock().unwrap_or_else(|e| e.into_inner());
-    if told_of.contains(&(signature as usize)) {
+    let first_seen = {
+        let mut told_of = TOLD_OF.lock().unwrap_or_else(|e| e.into_inner());
+        if told_of.contains(&(signature as usize)) {
+            false
+        } else {
+            told_of.push(signature as usize);
+            true
+        }
+    };
+    if !first_seen {
         return;
     }
-    told_of.push(signature as usize);
     tracing::warn!(
         stride,
         ?layout,
@@ -480,41 +487,86 @@ pub(super) extern "system" fn sync_wait(
     }
 }
 
+/// Default bump-slab capacity for per-list `allocate_upload` blocks (64 KiB).
+const UPLOAD_SLAB_BYTES: usize = 64 << 10;
+
+/// Carves a zero-initialized, `align`-aligned slice of `size` bytes from the active bump slab
+/// (`slabs[0]`) without ever reallocating existing slabs (preserving raw pointers handed to the
+/// title until list reset), or appends a new slab when the active slab lacks room. Preserves
+/// `slabs.len() == upload_count` using zero-capacity `Vec::new()` sentinels (zero heap allocs).
+fn bump_alloc_in_slabs(slabs: &mut Vec<Vec<u8>>, size: usize, align: usize) -> Option<*mut u8> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    if let Some(slab) = slabs.first_mut() {
+        let cur_len = slab.len();
+        // SAFETY: `cur_len <= slab.capacity()`.
+        let cur_ptr = unsafe { slab.as_mut_ptr().add(cur_len) };
+        let pad = cur_ptr.align_offset(align);
+        if let Some(end) = cur_len
+            .checked_add(pad)
+            .and_then(|start| start.checked_add(size))
+            && end <= slab.capacity()
+        {
+            // Zeroes `[cur_len..end]` in-place; cannot reallocate because `end <= capacity`.
+            slab.resize(end, 0);
+            // SAFETY: `cur_len + pad <= end <= slab.len()` and `slab` did not reallocate.
+            let ptr = unsafe { slab.as_mut_ptr().add(cur_len + pad) };
+            // Zero-capacity marker preserves per-upload entry count without a heap allocation.
+            slabs.push(Vec::new());
+            return Some(ptr);
+        }
+    }
+    let room = size.checked_add(align)?;
+    let cap = room.max(UPLOAD_SLAB_BYTES);
+    let mut slab: Vec<u8> = Vec::with_capacity(cap);
+    let base = slab.as_mut_ptr();
+    let pad = base.align_offset(align);
+    let end = pad.checked_add(size)?;
+    debug_assert!(end <= slab.capacity());
+    slab.resize(end, 0);
+    // SAFETY: `pad <= end <= slab.len()` and `slab` did not reallocate.
+    let start = unsafe { slab.as_mut_ptr().add(pad) };
+    let new_free = slab.capacity() - slab.len();
+    slabs.push(slab);
+    let last = slabs.len() - 1;
+    if last > 0 && new_free > (slabs[0].capacity() - slabs[0].len()) {
+        // Keep the slab with the most remaining room at index 0 for O(1) fast-path lookup.
+        slabs.swap(0, last);
+    }
+    Some(start)
+}
+
 /// Newer lists' 0x4a0, `(size, alignment) -> pointer`: memory the list owns
 /// until its reset, written by the CPU and read by the GPU at the same
 /// address; null on failure. The title's BVH builder puts its instance
 /// descriptions and per-geometry records there and binds them as root
 /// views (and wrote through our old `E_NOTIMPL` as if it were a pointer).
-/// The block comes from our heap; the draw state is told its range, and a
-/// root view bound inside it takes the block's bytes
+/// The block comes from our per-list bump slab; the draw state is told its
+/// range, and a root view bound inside it takes the block's bytes
 /// (`State::upload_block`).
 pub(super) extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let _span = pegasus_tracy::zone_fine!("list: allocate upload");
     // Both arguments are 32 bits wide: the upper halves of their registers
     // are not the title's.
-    let size = u64::from(size);
-    let align = (alignment as usize).max(16);
-    let Some(room) = usize::try_from(size)
-        .ok()
-        .and_then(|bytes| bytes.checked_add(align))
-    else {
+    let size_u64 = u64::from(size);
+    let Ok(size_usize) = usize::try_from(size_u64) else {
         return std::ptr::null_mut();
     };
+    let align = (alignment as usize).max(16);
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; room];
-    let base = block.as_mut_ptr();
-    // SAFETY: the step is below `align`, which leaves `size` bytes after it.
-    let start = unsafe { base.add(base.align_offset(align)) };
     // SAFETY: one of our lists.
     let list = unsafe { TitleList::at(this) };
-    // The vector moves; its heap block stays where it is.
-    list.blocks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(block);
-    with_state_no_blas_flush(this, |_, draw| draw.upload_block(start as u64, size));
+    let start = {
+        let mut slabs = list.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        match bump_alloc_in_slabs(&mut slabs, size_usize, align) {
+            Some(ptr) => ptr,
+            None => return std::ptr::null_mut(),
+        }
+    };
+    with_state_no_blas_flush(this, |_, draw| draw.upload_block(start as u64, size_u64));
     start
 }
 
@@ -585,4 +637,69 @@ pub(crate) fn dispatch_x_line(frame_count: f64) {
          (each count divided by the program's group size, rounded up)",
         per_flags.join(", ")
     );
+}
+
+#[cfg(test)]
+mod upload_slab_tests {
+    use super::{UPLOAD_SLAB_BYTES, bump_alloc_in_slabs};
+
+    #[test]
+    fn bump_slab_keeps_pointers_stable_aligned_zeroed_and_rolls_over() {
+        let mut slabs: Vec<Vec<u8>> = Vec::new();
+        let p0 = bump_alloc_in_slabs(&mut slabs, 256, 256).expect("first alloc");
+        assert_eq!(p0 as usize % 256, 0);
+        assert_eq!(slabs.len(), 1);
+        // SAFETY: `p0` points to 256 zeroed bytes in `slabs[0]`.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p0, 256).iter().all(|&b| b == 0));
+            std::ptr::write_bytes(p0, 0xA5, 256);
+        }
+
+        // Subsequent small allocations stay inside the same 64 KiB slab without moving `p0`.
+        let mut ptrs = vec![(p0, 256usize)];
+        for i in 0..32usize {
+            let align = if i % 2 == 0 { 64 } else { 256 };
+            let ptr = bump_alloc_in_slabs(&mut slabs, 512, align).expect("sub-alloc");
+            assert_eq!(ptr as usize % align, 0);
+            // SAFETY: newly carved bytes are zero-initialized.
+            unsafe {
+                assert!(std::slice::from_raw_parts(ptr, 512).iter().all(|&b| b == 0));
+                std::ptr::write_bytes(ptr, (i + 1) as u8, 512);
+            }
+            ptrs.push((ptr, 512));
+        }
+        let heap_slabs = |slabs: &[Vec<u8>]| slabs.iter().filter(|s| s.capacity() > 0).count();
+        assert_eq!(slabs.len(), 33, "entry count matches total upload calls");
+        assert_eq!(
+            heap_slabs(&slabs),
+            1,
+            "small uploads share a single 64 KiB heap slab"
+        );
+
+        // Trigger rollover into a second slab and verify earlier slab memory stayed untouched.
+        let big = bump_alloc_in_slabs(&mut slabs, UPLOAD_SLAB_BYTES + 1024, 256)
+            .expect("oversized alloc");
+        assert_eq!(big as usize % 256, 0);
+        assert_eq!(slabs.len(), 34);
+        assert_eq!(heap_slabs(&slabs), 2);
+        // SAFETY: `p0` belongs to `slabs[0]` whose heap allocation never moved.
+        unsafe {
+            assert!(
+                std::slice::from_raw_parts(p0, 256)
+                    .iter()
+                    .all(|&b| b == 0xA5)
+            );
+        }
+        for (idx, &(ptr, len)) in ptrs.iter().enumerate().skip(1) {
+            // SAFETY: `ptr` lives in `slabs[0]`.
+            unsafe {
+                assert!(
+                    std::slice::from_raw_parts(ptr, len)
+                        .iter()
+                        .all(|&b| b == idx as u8)
+                );
+            }
+        }
+        assert!(bump_alloc_in_slabs(&mut slabs, 16, 3).is_none());
+    }
 }

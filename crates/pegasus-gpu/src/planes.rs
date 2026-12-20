@@ -233,6 +233,38 @@ fn acquire_compositor(device: &d3d12::ID3D12Device) -> Option<&'static Composito
         .as_ref()
 }
 
+/// The compositor and NIS each use one static sampler with a version 1 signature.
+///
+/// # Safety
+/// Each descriptor table in `params` must point to live ranges through serialization.
+pub(crate) unsafe fn create_root_signature(
+    device: &d3d12::ID3D12Device,
+    params: &[d3d12::D3D12_ROOT_PARAMETER],
+    sampler: &d3d12::D3D12_STATIC_SAMPLER_DESC,
+) -> windows::core::Result<d3d12::ID3D12RootSignature> {
+    let desc = d3d12::D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: sampler,
+        Flags: d3d12::D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut serialized: Option<ID3DBlob> = None;
+    // SAFETY: all tables are live, and the blob owns the bytes until creation returns.
+    unsafe {
+        d3d12::D3D12SerializeRootSignature(
+            &desc,
+            d3d12::D3D_ROOT_SIGNATURE_VERSION_1,
+            &mut serialized,
+            None,
+        )?;
+        let blob = serialized.ok_or_else(windows::core::Error::empty)?;
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
 impl Compositor {
     fn create(device: &d3d12::ID3D12Device) -> windows::core::Result<Self> {
         let heap_ty = d3d12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -277,28 +309,9 @@ impl Compositor {
             ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_PIXEL,
             ..Default::default()
         };
-        let sig_desc = d3d12::D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: root_params.len() as u32,
-            pParameters: root_params.as_ptr(),
-            NumStaticSamplers: 1u32,
-            pStaticSamplers: &static_sampler,
-            Flags: d3d12::D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        // SAFETY: valid device and live root-signature descriptor tables.
+        // SAFETY: the SRV range and both parameters remain live through serialization.
         unsafe {
-            let mut blob: Option<ID3DBlob> = None;
-            d3d12::D3D12SerializeRootSignature(
-                &sig_desc,
-                d3d12::D3D_ROOT_SIGNATURE_VERSION_1,
-                &mut blob,
-                None,
-            )?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let sig_bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            let root_sig: d3d12::ID3D12RootSignature = device.CreateRootSignature(0, sig_bytes)?;
+            let root_sig = create_root_signature(device, &root_params, &static_sampler)?;
             let heap_desc = d3d12::D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: heap_ty,
                 NumDescriptors: SRV_RING_SLOTS,
@@ -331,13 +344,12 @@ impl Compositor {
         {
             return hit.clone();
         }
-        let built = match self.compile_pso(device, target_fmt, blend_alpha) {
-            Ok(p) => Some(p),
-            Err(err) => {
+        // Cache failures too, so a rejected format only attempts creation once.
+        let built = self.compile_pso(device, target_fmt, blend_alpha)
+            .inspect_err(|err| {
                 tracing::warn!(error = %err, format = target_fmt.0, blend = blend_alpha, "pegasus plane PSO build failed");
-                None
-            }
-        };
+            })
+            .ok();
         cache.push((target_fmt.0, blend_alpha, built.clone()));
         built
     }
@@ -497,6 +509,25 @@ pub(crate) fn record_plane_composite(
     )
 }
 
+/// Resolves a D3D12-valid SRV format for `plane`: `CreateShaderResourceView` only permits
+/// format reinterpretation on `*_TYPELESS` resources (D3D12 `#314 INVALIDFORMAT`). Concrete
+/// textures (such as `R8G8B8A8_UNORM_SRGB` or `B8G8R8A8_UNORM_SRGB`) must use their own
+/// concrete format so the SRV never degenerates into a null black descriptor.
+fn resolve_plane_srv_format(
+    resource_fmt: dxgi::DXGI_FORMAT,
+    requested_srv_fmt: dxgi::DXGI_FORMAT,
+) -> dxgi::DXGI_FORMAT {
+    match resource_fmt {
+        dxgi::DXGI_FORMAT_UNKNOWN
+        | dxgi::DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS
+        | dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | dxgi::DXGI_FORMAT_B8G8R8X8_TYPELESS => requested_srv_fmt,
+        concrete => concrete,
+    }
+}
+
 /// Keep the same client fit across all planes of one present, including
 /// the copy decision and the F10 readback when the client is resizing.
 #[allow(clippy::too_many_arguments)]
@@ -518,9 +549,13 @@ pub(crate) fn record_with_viewport(
         return false;
     };
 
+    // SAFETY: `plane` is a live D3D12 resource for the duration of the command recording.
+    let res_fmt = unsafe { plane.GetDesc().Format };
+    let valid_srv_fmt = resolve_plane_srv_format(res_fmt, plane_srv_fmt);
+
     let slot = comp.ring_idx.fetch_add(1, Ordering::Relaxed) % SRV_RING_SLOTS;
     let srv_desc = d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: plane_srv_fmt,
+        Format: valid_srv_fmt,
         ViewDimension: d3d12::D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: d3d12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -768,5 +803,57 @@ mod plane_compositor_tests {
         assert!(vs.starts_with(b"DXBC"), "vs bytecode must be DXBC");
         assert!(ps.starts_with(b"DXBC"), "ps bytecode must be DXBC");
         assert!(vs.len() > 64 && ps.len() > 64);
+    }
+
+    #[test]
+    fn plane_srv_format_preserves_concrete_formats_and_specializes_typeless() {
+        use super::resolve_plane_srv_format;
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+
+        // Typeless resources adopt the requested swap-compatible SRV format.
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+
+        // Concrete resources must keep their own concrete format so D3D12 never rejects SRV #314.
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        );
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        );
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM
+        );
     }
 } // mod plane_compositor_tests

@@ -83,7 +83,7 @@ fn primitive_id(
     }
     let mut extra = id.clone();
     extra.interp = 1;
-    extra.usage = (1 << extra.cols) - 1;
+    extra.usage = extra.component_mask();
     Ok(Some(extra))
 }
 
@@ -93,21 +93,25 @@ struct Column {
     id: u32,
     col: u8,
     float: bool,
-    values: [V; 4],
+    values: [V; VERTICES as usize],
 }
 
 fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
-    if outputs.iter().any(|e| e.row.is_none()) {
-        return Err(unsupported("a rectangle list output without a register"));
+    let mut position = None;
+    for (id, output) in outputs.iter().enumerate() {
+        if output.row.is_none() {
+            return Err(unsupported("a rectangle list output without a register"));
+        }
+        if (output.kind, output.comp, output.cols) == (3, 9, 4) {
+            position.get_or_insert(id);
+        }
     }
-    let position = outputs
-        .iter()
-        .position(|e| (e.kind, e.comp, e.cols) == (3, 9, 4))
+    let position = position
         .ok_or_else(|| unsupported("a rectangle list without a four-component position"))?;
-    for e in &mut outputs {
-        e.interp = super::varying_mode(e);
-        e.usage = (1 << e.cols) - 1;
-    }
+    outputs.iter_mut().for_each(|output| {
+        output.interp = super::varying_mode(output);
+        output.usage = output.component_mask();
+    });
     let extra = primitive_id(&outputs, ps_inputs)?;
     let scalars: u32 = outputs
         .iter()
@@ -124,22 +128,20 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     s.geometry = Some(Geometry {
         max_vertices: VERTICES,
     });
-    s.inputs = outputs.clone();
-    s.outputs = outputs;
     let mut columns = Vec::with_capacity(scalars as usize);
     let mut pos = 0;
     // Load the entire triangle in signature order before emitting any math.
-    for id in 0..s.inputs.len() {
+    for (id, element) in outputs.iter().enumerate() {
         if id == position {
             pos = columns.len();
         }
-        let float = s.inputs[id].comp == 9;
+        let float = element.comp == 9;
         let (op, ty) = if float {
             ("loadInput.f32", s.t.f32)
         } else {
             ("loadInput.i32", s.t.i32)
         };
-        for col in 0..s.inputs[id].cols {
+        for col in 0..element.cols {
             let id = id as u32;
             let [a, b, c] = [0, 1, 2].map(|vertex| {
                 let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
@@ -153,6 +155,8 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             });
         }
     }
+    s.inputs.clone_from(&outputs);
+    s.outputs = outputs;
 
     let corner = detect_corner(&mut s, &columns[pos..pos + 4]);
     for column in &mut columns {
@@ -182,32 +186,37 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         s.outputs.push(id);
     }
     let stream = s.m.i8(0);
-    for vertex in 0..VERTICES as usize {
-        for column in &columns {
-            let op = if column.float {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
-            };
-            let args = [
-                s.m.i32(column.id),
-                s.m.i32(0),
-                s.m.i8(column.col),
-                column.values[vertex],
-            ];
-            s.op(s.entry, op, Attr::NoUnwind, s.t.void, 5, &args);
-        }
-        s.op(
-            s.entry,
-            "emitStream",
-            Attr::NoUnwind,
-            s.t.void,
-            97,
-            &[stream],
-        );
+    for vertex in 0..VERTICES {
+        emit_vertex(&mut s, stream, &columns, vertex as usize);
     }
     s.m.terminate(s.entry, Term::Ret);
     Ok(s.finish())
+}
+
+/// Commit the complete set of output columns before advancing the strip.
+fn emit_vertex(s: &mut Shader, stream: V, columns: &[Column], vertex: usize) {
+    for column in columns {
+        let op = if column.float {
+            "storeOutput.f32"
+        } else {
+            "storeOutput.i32"
+        };
+        let args = [
+            s.m.i32(column.id),
+            s.m.i32(0),
+            s.m.i8(column.col),
+            column.values[vertex],
+        ];
+        s.op(s.entry, op, Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.op(
+        s.entry,
+        "emitStream",
+        Attr::NoUnwind,
+        s.t.void,
+        97,
+        &[stream],
+    );
 }
 
 /// A valid rectangle has equal positive W and three distinct XY pairs.
@@ -309,6 +318,22 @@ mod tests {
         s.outputs = outputs;
         s.m.terminate(s.entry, Term::Ret);
         s.finish()
+    }
+
+    #[test]
+    fn allocation_errors_precede_missing_position() {
+        let mut e = sig_elem("COLOR", 0, 0, 5, 1, 1, 0, 2);
+        assert_eq!(
+            build(vec![e.clone()], &[]),
+            Err(unsupported(
+                "a rectangle list without a four-component position"
+            ))
+        );
+        e.row = None;
+        assert_eq!(
+            build(vec![e], &[]),
+            Err(unsupported("a rectangle list output without a register"))
+        );
     }
 
     #[test]

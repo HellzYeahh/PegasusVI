@@ -172,30 +172,44 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     header.refs.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
-/// Decrements a reference count saturating at `0` via portable CAS loop.
+#[cold]
+fn restore_zero_underflow(counter: &AtomicU32) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Decrements a reference count via single `fetch_sub` (saturating defensively at `0` on
+/// underflow) and emits an `Acquire` fence only when the count hits zero and `acquire_on_zero`
+/// is requested.
 #[inline]
-fn decrement_refcount(counter: &AtomicU32, load_ord: Ordering, cas_ord: Ordering) -> Option<u32> {
-    let mut current = counter.load(load_ord);
-    loop {
-        if current == 0 {
-            return None;
-        }
-        let decremented = current - 1;
-        match counter.compare_exchange_weak(current, decremented, cas_ord, load_ord) {
-            Ok(_) => return Some(decremented),
-            Err(actual) => current = actual,
-        }
+fn decrement_refcount(
+    counter: &AtomicU32,
+    sub_ord: Ordering,
+    acquire_on_zero: bool,
+) -> Option<u32> {
+    let prev = counter.fetch_sub(1, sub_ord);
+    if prev == 0 || prev >= 0x8000_0000 {
+        restore_zero_underflow(counter);
+        return None;
     }
+    let remaining = prev - 1;
+    if remaining == 0 && acquire_on_zero {
+        std::sync::atomic::fence(Ordering::Acquire);
+    }
+    Some(remaining)
 }
 
 /// COM `IUnknown::Release` for static / singleton interfaces that are never freed.
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: Caller passes a valid COM header pointer.
     let header = unsafe { &*this };
-    decrement_refcount(&header.refs, Ordering::Relaxed, Ordering::Relaxed).unwrap_or(0)
+    if header.refs.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    decrement_refcount(&header.refs, Ordering::Relaxed, false).unwrap_or(0)
 }
 
 /// COM `IUnknown::Release` for heap-allocated [`Box<T>`] objects.
+#[inline]
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
     release_boxed_held::<T, ()>(this, || ())
 }
@@ -203,11 +217,11 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 /// COM `IUnknown::Release` for heap-allocated [`Box<T>`] objects registered in
 /// external tables. When the count hits zero, invokes `lock_before_free` before
 /// freeing `T` and holds its returned guard across destruction.
+#[inline]
 pub(crate) fn release_boxed_held<T, G>(this: This, lock_before_free: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` points to the embedded header of a live `Box<T>`.
     let header = unsafe { &*this };
-    let Some(remaining) = decrement_refcount(&header.refs, Ordering::Acquire, Ordering::AcqRel)
-    else {
+    let Some(remaining) = decrement_refcount(&header.refs, Ordering::Release, true) else {
         return 0;
     };
     if remaining != 0 {
@@ -223,6 +237,7 @@ pub(crate) fn release_boxed_held<T, G>(this: This, lock_before_free: impl FnOnce
 }
 
 /// Tests whether `iid` is non-null and matches any entry in `supported`.
+#[inline]
 pub(crate) fn is(iid: *const Iid, supported: &[Iid]) -> bool {
     // SAFETY: Null pointer returns `None` without dereference.
     match unsafe { iid.as_ref() } {
@@ -758,5 +773,29 @@ mod unit_tests {
             [0x8c, 0xdc, 0x34, 0xf1, 0xaf, 0x78, 0x8e, 0x5b],
         );
         assert_eq!(guid_text(&g), "76cff76f-1e9b-4450-8cdc-34f1af788e5b");
+    }
+
+    #[test]
+    fn decrement_refcount_saturates_at_zero_without_underflow() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let counter = AtomicU32::new(2);
+        assert_eq!(
+            super::decrement_refcount(&counter, Ordering::Release, true),
+            Some(1)
+        );
+        assert_eq!(
+            super::decrement_refcount(&counter, Ordering::Release, true),
+            Some(0)
+        );
+        assert_eq!(
+            super::decrement_refcount(&counter, Ordering::Release, true),
+            None
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            super::decrement_refcount(&counter, Ordering::Relaxed, false),
+            None
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }

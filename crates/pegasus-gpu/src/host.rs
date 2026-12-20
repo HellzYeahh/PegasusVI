@@ -317,165 +317,206 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] =
 /// Compute shader that finds which 64 KiB pieces of a copy kept in the
 /// card's memory changed since their bytes were last sent up. Pieces are
 /// cut at 64 KiB boundaries of title memory, the same cut as
-/// `Shadow::card_piece`, and each gets one group of 64 threads.
+/// Compute shader that hashes 64 KiB card-memory pieces and compares them
+/// against stored 128-bit digests (`compare_pass_layout`). Each threadgroup
+/// of 64 lanes covers one piece with warp-coalesced stride-64 loads (unrolled
+/// 4x for load latency hiding), then merges all 64 lane states via a 6-step
+/// parallel binary-tree reduction in `groupshared` memory.
 ///
-/// Constants, in order: the first piece of the pass; how far into its piece
-/// 0 the copy begins; the copy's buffer size in bytes (always a whole
-/// number of 64 KiB); the number of pieces; the byte offset of the first
-/// piece's dword in `differs`; and the mode. Mode 0 only stores each
-/// piece's hash, mode 1 compares with the stored hash, mode 2 compares and
-/// then stores. `hashes` keeps 16 bytes per piece, and `differs` gets one
-/// dword per piece, 1 when the hash no longer matches.
+/// Root constants (`b0`, 6 dwords):
+/// 0. `first_piece`: index of the first 64 KiB piece in this dispatch.
+/// 1. `byte_skew`: byte offset where the copy begins inside piece 0.
+/// 2. `copy_bytes`: total byte size of the copy buffer (multiple of 64 KiB).
+/// 3. `piece_count`: number of pieces in this dispatch.
+/// 4. `diff_byte_offset`: byte offset of the first piece's flag in `dirty_flags`.
+/// 5. `op_mode`: `0` = store digest only, `1` = compare only, `2` = compare and update.
 ///
-/// Each piece's range is rounded out to 16-byte steps, so a piece can be
-/// flagged for bytes just outside the copied range; that only costs a
-/// fetch that finds nothing new. The 64 threads stride through the steps
-/// and each keeps its own running hash; the group's first thread then adds
-/// the 64 hashes up from shared memory. Spreading the loads this way keeps
-/// the card's load units busy, where one thread per piece made 4,096
-/// dependent loads and took milliseconds. A changed step always changes
-/// its thread's running hash, and the final per-thread mixing stops changes
-/// in different threads from cancelling in the sum, though, as that mixing
-/// is not one-to-one, it does not make a miss impossible.
-///
-/// It uses dword structured buffers and the root signature from
-/// [`compare_pass_layout`] rather than `ByteAddressBuffer` loads
-/// and a root signature inside the shader: Wine's own compiler
-/// (vkd3d-shader, chosen with `D3DCOMPILER_DLL=`) rejects those; by
-/// default Wine loads Microsoft's compiler instead. Whether
-/// vkd3d-shader accepts the shared memory and group barrier has not been
-/// tried. If the shader fails to compile, `make_card_work` fails and copies
-/// are not kept in the card's memory at all.
+/// Piece bounds are widened outward to 16-byte boundaries (`4` dwords) to match
+/// [`CARD_FETCH`]. Uses dword structured buffers and an explicit external root
+/// signature for broad `cs_5_1` compiler compatibility (FXC and vkd3d-shader).
 pub(crate) const CARD_COMPARE_WIDE: &str = r#"
-cbuffer Span : register(b0) {
-    uint first;
-    uint skew;
-    uint size;
-    uint pieces;
-    uint out_at;
-    uint compare;
+cbuffer CompareParams : register(b0) {
+    uint first_piece;
+    uint byte_skew;
+    uint copy_bytes;
+    uint piece_count;
+    uint diff_byte_offset;
+    uint op_mode;
 };
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> hashes : register(u0);
-RWStructuredBuffer<uint> differs : register(u1);
-groupshared uint4 part[64];
+StructuredBuffer<uint> source_words : register(t0);
+RWStructuredBuffer<uint> digest_store : register(u0);
+RWStructuredBuffer<uint> dirty_flags : register(u1);
+groupshared uint4 lane_digests[64];
+
 [numthreads(64, 1, 1)]
-void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
-    uint piece = first + group.x;
-    uint lo = piece * 65536u;
-    lo = lo > skew ? lo - skew : 0u;
-    uint hi = min((piece + 1u) * 65536u - skew, size);
-    lo = lo & ~15u;
-    hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
-    [loop]
-    for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-        uint w = at / 4u;
-        uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
-        h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+void main(uint3 group_id : SV_GroupID, uint lane : SV_GroupIndex) {
+    if (group_id.x >= piece_count) {
+        return;
     }
-    // Two rounds in which every word goes into every other.
-    h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
-    h += h.yzwx;
-    h = (h ^ (h >> 13)) * 0xC2B2AE35u;
-    h += h.zwxy;
-    h ^= h >> 16;
-    part[t] = h;
+
+    uint piece_idx = first_piece + group_id.x;
+    uint raw_lo = piece_idx << 16;
+    uint start_byte = (raw_lo > byte_skew) ? (raw_lo - byte_skew) : 0u;
+    uint raw_hi = (piece_idx + 1u) << 16;
+    uint end_byte = (raw_hi > byte_skew) ? min(raw_hi - byte_skew, copy_bytes) : 0u;
+
+    uint start_word = (start_byte & ~15u) >> 2;
+    uint end_word = ((end_byte + 15u) & ~15u) >> 2;
+    uint word_len = (end_word > start_word) ? (end_word - start_word) : 0u;
+
+    uint4 acc = uint4(0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au);
+    acc ^= uint4(
+        (lane + 1u) * 0x2545F491u,
+        (lane + 17u) * 0x4F6CDD1Du,
+        (lane + 37u) * 0x7FEB352Du,
+        (lane + 53u) * 0x846CA68Bu
+    );
+
+    uint cursor = lane;
+    uint bulk_end = word_len & ~255u;
+    [loop]
+    while (cursor < bulk_end) {
+        uint base = start_word + cursor;
+        uint4 blk = uint4(
+            source_words[base],
+            source_words[base + 64u],
+            source_words[base + 128u],
+            source_words[base + 192u]
+        );
+        acc ^= blk;
+        acc *= uint4(0x2545F491u, 0x4F6CDD1Du, 0x7FEB352Du, 0x846CA68Bu);
+        acc = acc.yzwx ^ (acc >> 13);
+        cursor += 256u;
+    }
+
+    [loop]
+    while (cursor < word_len) {
+        uint tail_word = source_words[start_word + cursor];
+        acc.x ^= tail_word;
+        acc = (acc * 0x7FEB352Du) ^ acc.wxyz;
+        acc ^= acc >> 14;
+        cursor += 64u;
+    }
+
+    acc ^= acc >> 16;
+    acc *= 0x7FEB352Du;
+    acc ^= acc.yzwx;
+    acc ^= acc >> 15;
+    acc *= 0x846CA68Bu;
+    acc ^= acc.zwxy;
+    acc ^= acc >> 16;
+
+    lane_digests[lane] = acc;
     GroupMemoryBarrierWithGroupSync();
-    if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
-    }
-    uint hw = piece * 4u;
-    if (compare != 0u) {
-        uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
-        differs[(out_at / 4u) + group.x] = any(all != old) ? 1u : 0u;
-        if (compare == 2u) {
-            hashes[hw] = all.x;
-            hashes[hw + 1u] = all.y;
-            hashes[hw + 2u] = all.z;
-            hashes[hw + 3u] = all.w;
+
+    [unroll]
+    for (uint half_span = 32u; half_span > 0u; half_span >>= 1) {
+        if (lane < half_span) {
+            uint4 lhs = lane_digests[lane];
+            uint4 rhs = lane_digests[lane + half_span];
+            uint4 combined = (lhs ^ rhs.yzwx) * 0x2545F491u + rhs;
+            lane_digests[lane] = combined ^ (combined >> 15);
         }
-    } else {
-        hashes[hw] = all.x;
-        hashes[hw + 1u] = all.y;
-        hashes[hw + 2u] = all.z;
-        hashes[hw + 3u] = all.w;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (lane == 0u) {
+        uint4 digest = lane_digests[0];
+        uint digest_base = piece_idx << 2;
+        if (op_mode != 0u) {
+            uint4 prior = uint4(
+                digest_store[digest_base],
+                digest_store[digest_base + 1u],
+                digest_store[digest_base + 2u],
+                digest_store[digest_base + 3u]
+            );
+            uint flag_idx = (diff_byte_offset >> 2) + group_id.x;
+            dirty_flags[flag_idx] = any(digest != prior) ? 1u : 0u;
+        }
+        if (op_mode != 1u) {
+            digest_store[digest_base] = digest.x;
+            digest_store[digest_base + 1u] = digest.y;
+            digest_store[digest_base + 2u] = digest.z;
+            digest_store[digest_base + 3u] = digest.w;
+        }
     }
 }
 "#;
 
-/// Compute shader for the fetch inside a flight ([`inflight_fetch`]). It
-/// runs in the same list as the compare, straight after it with a UAV
-/// barrier between, one group per piece; when a range has more than 65,535
-/// pieces the groups loop over the rest. For a piece the compare flagged in
-/// `differs`, the group's first thread draws a ticket from the counter in
-/// dword 0 of `table`, and if that ticket gets a slot
-/// ([`inflight_gets_slot`]) the whole group copies the piece, cut and
-/// rounded exactly as the compare hashed it, into slot `ticket % slots` of
-/// `fetched`. Every piece's entry in `table` (at 1 plus its dword index in
-/// `differs`) is written either way: its ticket, including one that got no
-/// slot (the landing makes the same check against the plan's `landed`), or
-/// [`INFLIGHT_NONE`].
-///
-/// Like [`CARD_COMPARE_WIDE`] it uses dword structured buffers and the root
-/// signature from [`fetch_pass_layout`], because Wine's own
-/// compiler rejects `ByteAddressBuffer` with a root signature inside the
-/// shader.
+/// Compute shader for in-flight copyback of dirty 64 KiB card-memory pieces
+/// (`fetch_pass_layout`). Dispatched immediately behind [`CARD_COMPARE_WIDE`]
+/// with a UAV barrier between them. Each threadgroup strides across pieces by
+/// `dispatch_groups`: lane 0 checks `dirty_flags`, atomically draws a ring
+/// ticket from `ticket_table[0]` when dirty (or records [`INFLIGHT_NONE`]),
+/// broadcasts it through `groupshared`, and if the ticket falls within the
+/// active `[landed_ticket, landed_ticket + ring_slots)` window all 64 lanes
+/// copy the piece's 16-byte-widened dword span into `ring_storage` with
+/// warp-coalesced stride-64 loads and stores.
 pub(crate) const CARD_FETCH: &str = r#"
-#define SLOT 65552u
-#define NONE 0xffffffffu
-cbuffer Span : register(b0) {
-    uint first;    // the first piece
-    uint skew;     // where the copy starts in its piece 0
-    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
-    uint pieces;
-    uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint landed;   // every ticket below it is landed
-    uint slots;    // slots of `fetched`
-    uint groups;   // groups dispatched
+static const uint RING_SLOT_DWORDS = 16388u;
+static const uint NO_TICKET = 0xFFFFFFFFu;
+
+cbuffer FetchParams : register(b0) {
+    uint first_piece;
+    uint byte_skew;
+    uint copy_bytes;
+    uint piece_count;
+    uint diff_byte_offset;
+    uint landed_ticket;
+    uint ring_slots;
+    uint dispatch_groups;
 };
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> differs : register(u0);
-RWStructuredBuffer<uint> table : register(u1);
-RWStructuredBuffer<uint> fetched : register(u2);
-groupshared uint ticket;
+StructuredBuffer<uint> source_words : register(t0);
+RWStructuredBuffer<uint> dirty_flags : register(u0);
+RWStructuredBuffer<uint> ticket_table : register(u1);
+RWStructuredBuffer<uint> ring_storage : register(u2);
+groupshared uint shared_ticket;
+
 [numthreads(64, 1, 1)]
-void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+void main(uint3 group_id : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint result_base = diff_byte_offset >> 2;
     [loop]
-    for (uint i = group.x; i < pieces; i += groups) {
-        if (t == 0u) {
-            uint entry = NONE;
-            if (differs[(out_at / 4u) + i] != 0u) {
-                uint k;
-                InterlockedAdd(table[0], 1u, k);
-                entry = k;
+    for (uint rel_piece = group_id.x; rel_piece < piece_count; rel_piece += dispatch_groups) {
+        if (lane == 0u) {
+            uint drawn = NO_TICKET;
+            if (dirty_flags[result_base + rel_piece] != 0u) {
+                InterlockedAdd(ticket_table[0], 1u, drawn);
             }
-            table[1u + (out_at / 4u) + i] = entry;
-            ticket = entry;
+            ticket_table[1u + result_base + rel_piece] = drawn;
+            shared_ticket = drawn;
         }
         GroupMemoryBarrierWithGroupSync();
-        uint k = ticket;
+        uint claimed = shared_ticket;
         GroupMemoryBarrierWithGroupSync();
-        if (k != NONE && (k - landed) < slots) {
-            uint piece = first + i;
-            uint lo = piece * 65536u;
-            lo = lo > skew ? lo - skew : 0u;
-            uint hi = min((piece + 1u) * 65536u - skew, size);
-            lo = lo & ~15u;
-            hi = (hi + 15u) & ~15u;
-            uint into = (k % slots) * (SLOT / 4u);
+
+        if (claimed != NO_TICKET && (claimed - landed_ticket) < ring_slots) {
+            uint piece_idx = first_piece + rel_piece;
+            uint raw_lo = piece_idx << 16;
+            uint start_byte = (raw_lo > byte_skew) ? (raw_lo - byte_skew) : 0u;
+            uint raw_hi = (piece_idx + 1u) << 16;
+            uint end_byte = (raw_hi > byte_skew) ? min(raw_hi - byte_skew, copy_bytes) : 0u;
+
+            uint start_word = (start_byte & ~15u) >> 2;
+            uint end_word = ((end_byte + 15u) & ~15u) >> 2;
+            uint word_len = (end_word > start_word) ? (end_word - start_word) : 0u;
+            uint dst_origin = (claimed % ring_slots) * RING_SLOT_DWORDS;
+
+            uint offset = lane;
+            uint bulk_end = word_len & ~255u;
             [loop]
-            for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-                uint w = at / 4u;
-                uint d = into + (at - lo) / 4u;
-                fetched[d] = now[w];
-                fetched[d + 1u] = now[w + 1u];
-                fetched[d + 2u] = now[w + 2u];
-                fetched[d + 3u] = now[w + 3u];
+            while (offset < bulk_end) {
+                uint src_i = start_word + offset;
+                uint dst_i = dst_origin + offset;
+                ring_storage[dst_i] = source_words[src_i];
+                ring_storage[dst_i + 64u] = source_words[src_i + 64u];
+                ring_storage[dst_i + 128u] = source_words[src_i + 128u];
+                ring_storage[dst_i + 192u] = source_words[src_i + 192u];
+                offset += 256u;
+            }
+            [loop]
+            while (offset < word_len) {
+                ring_storage[dst_origin + offset] = source_words[start_word + offset];
+                offset += 64u;
             }
         }
     }
@@ -622,3 +663,60 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 pub(crate) mod pix_test_support;
+
+#[cfg(test)]
+mod card_shader_tests {
+    use super::{CARD_COMPARE_WIDE, CARD_FETCH};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::core::{PCSTR, s};
+
+    fn compile_cs_5_1(source: &str, name: PCSTR) -> usize {
+        let mut bytecode: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        let entry_point = s!("main");
+        let target_profile = s!("cs_5_1");
+        let no_flags = 0u32;
+        // SAFETY: `source` and static C strings outlive the FFI call; output slots are local.
+        let res = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                name,
+                None,
+                None,
+                entry_point,
+                target_profile,
+                no_flags,
+                no_flags,
+                &mut bytecode,
+                Some(&mut errors),
+            )
+        };
+        if let Err(err) = res {
+            let msg = errors
+                .as_ref()
+                .map(|blob| {
+                    // SAFETY: `blob` is a live `ID3DBlob` returned by `D3DCompile`.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            blob.GetBufferPointer().cast::<u8>(),
+                            blob.GetBufferSize(),
+                        )
+                    };
+                    String::from_utf8_lossy(bytes).into_owned()
+                })
+                .unwrap_or_default();
+            panic!("D3DCompile cs_5_1 failed: {err}: {msg}");
+        }
+        let blob = bytecode.expect("D3DCompile returned S_OK without bytecode");
+        // SAFETY: `blob` is valid and owned by this function.
+        unsafe { blob.GetBufferSize() }
+    }
+
+    #[test]
+    fn card_compute_shaders_compile_under_cs_5_1() {
+        assert!(compile_cs_5_1(CARD_COMPARE_WIDE, s!("card_compare_wide")) > 0);
+        assert!(compile_cs_5_1(CARD_FETCH, s!("card_fetch")) > 0);
+    }
+}

@@ -3,8 +3,8 @@
 //! 2. Exports `D3D12SDKVersion` and `D3D12SDKPath` data symbols for the D3D12 Agility SDK.
 //! 3. Compiles HLSL replacement shaders from `shaders/replace/` into `target/shader-replace/`
 //!    in parallel using Windows Kits `dxc.exe` (or `$DXC`), producing both standard `1M` view
-//!    heap artifacts and `heap-2097152` (`2M`) variants plus `full-rt`, `counts`, `var-lds`,
-//!    and `no-local-exposure` specialized builds while tracking `*.hlsli` / `*.h` include
+//!    heap artifacts and `heap-2097152` (`2M`) variants plus `full-rt` and
+//!    `no-local-exposure` specialized builds while tracking `*.hlsli` / `*.h` include
 //!    timestamps and pruning stale artifacts whose sources were removed.
 
 use std::collections::HashSet;
@@ -19,25 +19,11 @@ const HEAP_2M_MACRO: &str = "PEGASUS_VIEW_HEAP_SIZE=2097152u";
 /// Shaders built both normally and with `FULL_RT=1` for Full Ray Tracing shadow tile sorting.
 const FULL_RT_STEMS: [&str; 2] = ["67353810417f6c19.compute", "4e9b58cc637d9272.compute"];
 
-/// Shaders that also emit an instrumented `RT_COUNTS=1` diagnostic variant.
-const RT_COUNT_STEMS: &[&str] = &[];
-
-/// GI compute shaders that also emit an Agility `1.621` `VariableGroupSharedLimits`
-/// (`var-lds/`, `PEGASUS_VAR_LDS_91K=1`, `-enable-16bit-types`) dual-heap variant.
-const VAR_LDS_STEMS: &[&str] = &["34fb51b8a0312e82.compute"];
-
-/// Shaders that require `-enable-16bit-types` (SM 6.6 `float16_t` / `uint16_t`).
-const FP16_STEMS: &[&str] = &[];
-
-const VARIANT_SUBDIRS: [&str; 10] = [
+const VARIANT_SUBDIRS: [&str; 6] = [
     "",
     HEAP_2M_SUBDIR,
     "full-rt",
     "full-rt/heap-2097152",
-    "counts",
-    "counts/heap-2097152",
-    "var-lds",
-    "var-lds/heap-2097152",
     "no-local-exposure",
     "no-local-exposure/heap-2097152",
 ];
@@ -203,8 +189,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 3,0,0,0
-PRODUCTVERSION 3,0,0,0
+FILEVERSION 3,0,1,0
+PRODUCTVERSION 3,0,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -216,12 +202,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v3.0.0"
-            VALUE "FileVersion", "3.0.0.0"
+            VALUE "FileDescription", "PegasusVI v3.0.1"
+            VALUE "FileVersion", "3.0.1.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "3.0.0.0"
+            VALUE "ProductVersion", "3.0.1.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -424,12 +410,8 @@ impl VariantBuildCtx<'_> {
     ) {
         let output_root = self.output_root;
         let header_mtime = self.header_mtime;
-        let mut base_builds: Vec<(PathBuf, &'static str, bool, Option<&'static str>)> = vec![(
-            output_root.to_path_buf(),
-            "-O3",
-            FP16_STEMS.contains(&stem),
-            None,
-        )];
+        let mut base_builds: Vec<(PathBuf, &'static str, bool, Option<&'static str>)> =
+            vec![(output_root.to_path_buf(), "-O3", false, None)];
 
         if stem == "7c649c422f6208e4.pixel" {
             base_builds.push((
@@ -440,28 +422,7 @@ impl VariantBuildCtx<'_> {
             ));
         }
         if FULL_RT_STEMS.contains(&stem) {
-            base_builds.push((
-                output_root.join("full-rt"),
-                "-O3",
-                FP16_STEMS.contains(&stem),
-                Some("FULL_RT=1"),
-            ));
-        }
-        if RT_COUNT_STEMS.contains(&stem) {
-            base_builds.push((
-                output_root.join("counts"),
-                "-O3",
-                false,
-                Some("RT_COUNTS=1"),
-            ));
-        }
-        if VAR_LDS_STEMS.contains(&stem) {
-            base_builds.push((
-                output_root.join("var-lds"),
-                "-O3",
-                true,
-                Some("PEGASUS_VAR_LDS_91K=1"),
-            ));
+            base_builds.push((output_root.join("full-rt"), "-O3", false, Some("FULL_RT=1")));
         }
 
         for (base_dir, opt_level, enable_16bit, feature_macro) in base_builds {
@@ -500,7 +461,14 @@ impl VariantBuildCtx<'_> {
 }
 
 fn prune_stale_outputs(output_root: &Path, expected_outputs: &HashSet<PathBuf>) {
-    let legacy_dirs = ["nvidia-od/heap-2097152", "nvidia-od"];
+    let legacy_dirs = [
+        "nvidia-od/heap-2097152",
+        "nvidia-od",
+        "counts/heap-2097152",
+        "counts",
+        "var-lds/heap-2097152",
+        "var-lds",
+    ];
     for rel in VARIANT_SUBDIRS.iter().chain(legacy_dirs.iter()) {
         let dir = if rel.is_empty() {
             output_root.to_path_buf()

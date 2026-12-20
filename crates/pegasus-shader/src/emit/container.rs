@@ -59,8 +59,13 @@ impl SigElement {
         }
     }
 
+    /// Usage is relative to the semantic. Only the packed signature needs the offset.
+    pub(super) fn component_mask(&self) -> u8 {
+        (1u8 << self.cols) - 1
+    }
+
     fn mask(&self) -> u8 {
-        ((1u8 << self.cols) - 1) << self.col
+        self.component_mask() << self.col
     }
 }
 
@@ -81,34 +86,26 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // system-value names) and orders signature rows by `(register, start_col)`
     // with unallocated rows placed at the end.
     let mut system_names = [0u32; 256];
-    let mut offsets = Vec::with_capacity(elements.len());
+    let mut rows = Vec::with_capacity(elements.len());
     for e in elements {
         let shared = &mut system_names[e.kind as usize];
-        if *shared == 0 {
+        let offset = if *shared != 0 {
+            *shared
+        } else {
             let start = out.len() as u32;
             out.extend_from_slice(e.name.as_bytes());
             out.push(0);
             if e.kind != 0 {
                 *shared = start;
             }
-            offsets.push(start);
-        } else {
-            offsets.push(*shared);
-        }
+            start
+        };
+        rows.push((e, offset));
     }
-    let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by(|&lhs, &rhs| {
-        let a = &elements[lhs];
-        let b = &elements[rhs];
-        a.row
-            .unwrap_or(u32::MAX)
-            .cmp(&b.row.unwrap_or(u32::MAX))
-            .then_with(|| a.col.cmp(&b.col))
-    });
-    for (row, i) in out[8..rows_end].chunks_exact_mut(32).zip(order) {
-        let e = &elements[i];
+    rows.sort_by_key(|(e, _)| (e.row.unwrap_or(u32::MAX), e.col));
+    for (row, (e, offset)) in out[8..rows_end].chunks_exact_mut(32).zip(rows) {
         let used = e.usage << e.col;
-        row[4..8].copy_from_slice(&offsets[i].to_le_bytes());
+        row[4..8].copy_from_slice(&offset.to_le_bytes());
         row[8..12].copy_from_slice(&e.index.to_le_bytes());
         row[12..16].copy_from_slice(&e.system_value().to_le_bytes());
         row[16..20].copy_from_slice(&e.sig_comp().to_le_bytes());
@@ -131,9 +128,11 @@ pub(crate) fn mesh_output_bytes(
     max_vertices: u32,
     max_primitives: u32,
 ) -> u64 {
-    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
-    let align = |n: u32| u64::from(n).next_multiple_of(32);
-    4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
+    fn padded_components(elements: &[SigElement], count: u32) -> u64 {
+        let width = elements.iter().fold(0u64, |sum, e| sum + u64::from(e.cols));
+        width * u64::from(count).next_multiple_of(32)
+    }
+    4 * (padded_components(vertex, max_vertices) + padded_components(primitive, max_primitives))
 }
 
 /// A resource bound by register, as `PSV0` lists it.
@@ -178,6 +177,16 @@ fn extent(elements: &[SigElement]) -> (u32, u32) {
         }
     }
     (vectors, scalars)
+}
+
+/// PSV records reference the first occurrence of a semantic index across all stages.
+fn semantic_index(table: &mut Vec<u32>, value: u32) -> usize {
+    if let Some(slot) = table.iter().position(|&existing| existing == value) {
+        return slot;
+    }
+    let slot = table.len();
+    table.push(value);
+    slot
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
@@ -254,13 +263,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         } else {
             0
         };
-        let index = indices
-            .iter()
-            .position(|&n| n == e.index)
-            .unwrap_or_else(|| {
-                indices.push(e.index);
-                indices.len() - 1
-            });
+        let index = semantic_index(&mut indices, e.index);
         let (row, cols) = e
             .row
             .map_or((0, e.cols), |r| (r as u8, 0x40 | (e.col << 4) | e.cols));
@@ -431,11 +434,8 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
         compress_dxbc_block(&mut state, &final_blk);
     }
 
-    let mut out = [0; 16];
-    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        o.copy_from_slice(&s.to_le_bytes());
-    }
-    out
+    let bytes = state.map(u32::to_le_bytes);
+    std::array::from_fn(|i| bytes[i / 4][i % 4])
 }
 
 #[inline]
@@ -612,6 +612,14 @@ mod tests {
 }
 
 #[test]
+fn psv_index_slots_follow_first_occurrence() {
+    let mut table = Vec::new();
+    let slots = [8, 2, 8, 0, 2, 8].map(|index| semantic_index(&mut table, index));
+    assert_eq!(slots, [0, 1, 0, 2, 1, 0]);
+    assert_eq!(table, [8, 2, 0]);
+}
+
+#[test]
 fn signature_names_precede_register_sorting() {
     let mut e = SigElement {
         name: "A".into(),
@@ -625,6 +633,21 @@ fn signature_names_precede_register_sorting() {
         usage: 1,
         half: false,
     };
+    for (cols, mask) in [(1, 1), (2, 3), (3, 7), (4, 15)] {
+        for col in 0..=4 - cols {
+            let packed = SigElement {
+                cols,
+                col,
+                ..e.clone()
+            };
+            assert_eq!(packed.component_mask(), mask);
+            assert_eq!(packed.mask(), mask << col);
+        }
+    }
+    assert_eq!(
+        mesh_output_bytes(std::slice::from_ref(&e), &[], u32::MAX, 0),
+        8u64 << 32
+    );
     let mut elements = vec![e.clone()];
     e.row = Some(0);
     elements.push(e.clone());

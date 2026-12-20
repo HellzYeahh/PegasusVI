@@ -202,8 +202,12 @@ fn is_shown_in(hwnd: *mut std::ffi::c_void) -> bool {
 pub fn alt_enter(target: *mut std::ffi::c_void, message: u32, word: usize, long: isize) -> bool {
     match message {
         WM_APP_BORDERLESS => {
-            if !hidden_window_on() && !borderless_now() {
-                toggle_borderless(HWND(target));
+            if !hidden_window_on() {
+                if !borderless_now() {
+                    toggle_borderless(HWND(target));
+                } else {
+                    refresh_borderless_composition(HWND(target));
+                }
             }
             true
         }
@@ -275,6 +279,64 @@ fn saved_window() -> std::sync::MutexGuard<'static, Option<SavedWindow>> {
 
 fn borderless_now() -> bool {
     saved_window().is_some()
+}
+
+/// If the window went borderless at exact monitor height on early boot frames
+/// before the swap chain grew larger than the monitor (e.g. a 2560x1440 title
+/// plane activating a 3840x2160 separate UI plane), switch the live borderless
+/// window to DWM-composed `full_height - 1` + `HWND_TOPMOST`.
+fn refresh_borderless_composition(shown: HWND) {
+    let want_composed = !switched_on("PEGASUS_BORDERLESS_EXACT")
+        && (swap_chain_oversized()
+            || switched_on("PEGASUS_NO_TEARING")
+            || switched_on("PEGASUS_BORDERLESS_COMPOSED"));
+    if !want_composed {
+        return;
+    }
+    let already_raised = {
+        let saved = saved_window();
+        match &*saved {
+            Some(before) if before.window == shown.0 as usize => before.raised,
+            _ => return,
+        }
+    };
+    if already_raised {
+        return;
+    }
+    let mut screen = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: live shown window on its own thread; `screen` has `cbSize` set.
+    unsafe {
+        if !GetMonitorInfoW(
+            MonitorFromWindow(shown, MONITOR_DEFAULTTONEAREST),
+            &mut screen,
+        )
+        .as_bool()
+        {
+            return;
+        }
+        let area = screen.rcMonitor;
+        let width = area.right - area.left;
+        let height = (area.bottom - area.top).saturating_sub(1);
+        let _ = SetWindowPos(
+            shown,
+            Some(HWND_TOPMOST),
+            area.left,
+            area.top,
+            width,
+            height,
+            SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+        );
+    }
+    let mut saved = saved_window();
+    if let Some(before) = saved.as_mut()
+        && before.window == shown.0 as usize
+    {
+        before.raised = true;
+    }
+    tracing::debug!("borderless window switched to composed height for oversized swap chain");
 }
 
 /// Whether the setting `name` is "1", "on" or "true" (any case, spaces

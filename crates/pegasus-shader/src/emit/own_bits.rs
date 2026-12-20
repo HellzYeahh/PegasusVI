@@ -103,9 +103,12 @@ fn used<'a>(
     i: usize,
 ) -> impl Iterator<Item = Value> + 'a {
     let inst = &p.blocks[b].insts[i];
-    let guarded = st.guards[b][i].is_some();
-    let operands = (!guarded && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_))))
-        .then(|| crate::ir::operand_reads(p, inst));
+    let operands = match st.guards[b][i] {
+        None if inst.reads.iter().any(|&(reg, _)| matches!(reg, Reg::V(_))) => {
+            Some(crate::ir::operand_reads(p, inst))
+        }
+        _ => None,
+    };
     inst.reads.iter().filter_map(move |&(r, v)| match r {
         Reg::S(c) if c == EXEC || c == EXEC + 1 => None,
         Reg::V(_) if operands.as_ref().is_some_and(|ops| !ops.contains(&r)) => None,
@@ -119,11 +122,11 @@ enum Arg {
     K(u32),
 }
 
-fn args(inst: &Inst) -> &[Operand] {
+fn args(inst: &Inst) -> Option<&[Operand]> {
     match &inst.fields {
-        Fields::Sop { src, .. } => src,
-        Fields::Valu(v) if v.dpp.is_none() && wave::unmodified_math(v) => &v.src,
-        _ => &[],
+        Fields::Sop { src, .. } => Some(src),
+        Fields::Valu(v) if v.dpp.is_none() && wave::unmodified_math(v) => Some(&v.src),
+        _ => None,
     }
 }
 
@@ -136,7 +139,7 @@ fn arg(inst: &Inst, op: Operand) -> Option<Arg> {
 }
 
 fn pair(inst: &Inst) -> Option<(Arg, Arg)> {
-    let &[a, b] = args(inst) else { return None };
+    let &[a, b] = args(inst)? else { return None };
     Some((arg(inst, a)?, arg(inst, b)?))
 }
 
@@ -213,20 +216,17 @@ impl<'a> Ctx<'a> {
         let mut users = HashMap::<Value, Uses>::new();
         let mut def = HashMap::new();
         let mut pending = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                pending.insert(phi.value, &phi.args);
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for value in used(p, st, b, i) {
+        for (block_id, block) in p.blocks.iter().enumerate() {
+            pending.extend(block.phis.iter().map(|phi| (phi.value, &phi.args)));
+            for (pos, instruction) in block.insts.iter().enumerate() {
+                let site = (block_id, pos);
+                for value in used(p, st, block_id, pos) {
                     let reads = &mut users.entry(value).or_default().readers;
-                    if reads.last() != Some(&(b, i)) {
-                        reads.push((b, i));
+                    if reads.last() != Some(&site) {
+                        reads.push(site);
                     }
                 }
-                for &(_, w) in &inst.writes {
-                    def.insert(w, (b, i));
-                }
+                def.extend(instruction.writes.iter().map(|&(_, value)| (value, site)));
             }
         }
         // Walk backwards from instruction operands. Removing a visited phi
@@ -248,19 +248,14 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        let mut index = vec![usize::MAX; p.blocks.len()];
-        for (rank, &b) in order.iter().enumerate() {
-            index[b] = rank;
-        }
-        let idom = crate::ir::idoms(&p.blocks, &order, &index);
+        let super::DomTree { rank, idom, .. } = super::DomTree::build(&p.blocks);
         Self {
             p,
             st,
             users,
             def,
             idom,
-            rank: index,
+            rank,
             sections,
         }
     }
@@ -296,21 +291,24 @@ impl<'a> Ctx<'a> {
 
     // Grow backwards from every latch, stopping at the header (including
     // single-block loops where the header is its own latch).
-    fn natural_loop(&self, h: usize) -> Vec<bool> {
-        let mut inside = vec![false; self.p.blocks.len()];
-        let mut todo = Vec::new();
-        for &pred in &self.p.blocks[h].preds {
-            if self.dominates(h, pred) {
-                inside[h] = true;
-                todo.push(pred);
-            }
+    fn natural_loop(&self, h: usize) -> Option<Vec<bool>> {
+        let mut todo: Vec<_> = self.p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&pred| self.dominates(h, pred))
+            .collect();
+        if todo.is_empty() {
+            return None;
         }
+        let mut inside = vec![false; self.p.blocks.len()];
+        inside[h] = true;
         while let Some(b) = todo.pop() {
             if !std::mem::replace(&mut inside[b], true) {
                 todo.extend_from_slice(&self.p.blocks[b].preds);
             }
         }
-        inside
+        Some(inside)
     }
 
     // Normalize both comparison and branch polarity to (nonempty, empty).
@@ -372,7 +370,7 @@ impl<'a> Ctx<'a> {
                 tests.push((scc, name.contains("_lg_")));
                 trace.remaining.insert(scc);
             } else if matches!(name, "v_mov_b32" | "s_mov_b32")
-                && matches!(args(inst), &[op] if arg(inst, op) == Some(Arg::Val(value)))
+                && matches!(args(inst), Some(&[op]) if arg(inst, op) == Some(Arg::Val(value)))
                 && self.st.guards[u.0][u.1].is_none()
                 && let Some(copy) = result(inst)
             {
@@ -465,31 +463,35 @@ impl<'a> Ctx<'a> {
         let header = &p.blocks[h];
         let head = header.offset;
         let phi = &header.phis[k];
-        let lp = self.natural_loop(h);
-        if !lp[h] || lp[sb] {
-            return Err((head, NO_LOOP));
-        }
+        let lp = self
+            .natural_loop(h)
+            .filter(|members| !members[sb])
+            .ok_or((head, NO_LOOP))?;
 
         let r = phi.value;
         trace.remaining.insert(r);
-        let cur = if matches!(phi.reg, Reg::V(_)) {
-            let &[u] = self.readers(r) else {
-                return Err((head, USED));
-            };
-            let read = self.inst(u);
-            if !lp[u.0] || read.name() != "v_readfirstlane_b32" || args(read).len() != 1 {
-                return Err((self.at(u), USED));
+        let cur = match phi.reg {
+            Reg::S(_) | Reg::Scc => r,
+            Reg::V(_) => {
+                let &[u] = self.readers(r) else {
+                    return Err((head, USED));
+                };
+                let read = self.inst(u);
+                if !lp[u.0]
+                    || read.name() != "v_readfirstlane_b32"
+                    || !matches!(args(read), Some([_]))
+                {
+                    return Err((self.at(u), USED));
+                }
+                let scalar = result(read).ok_or((self.at(u), SHAPE))?;
+                if !self.joins(r).is_empty() || !self.joins(scalar).is_empty() {
+                    return Err((head, USED));
+                }
+                trace.alike.push(r);
+                trace.steps.insert(u);
+                trace.remaining.insert(scalar);
+                scalar
             }
-            let scalar = result(read).ok_or((self.at(u), SHAPE))?;
-            if !self.joins(r).is_empty() || !self.joins(scalar).is_empty() {
-                return Err((head, USED));
-            }
-            trace.alike.push(r);
-            trace.steps.insert(u);
-            trace.remaining.insert(scalar);
-            scalar
-        } else {
-            r
         };
 
         let mut index = None;
@@ -498,18 +500,15 @@ impl<'a> Ctx<'a> {
         let mut compared = Vec::new();
         for &u in self.readers(cur) {
             let inst = self.inst(u);
-            let bad = (self.at(u), USED);
-            if !lp[u.0] {
-                return Err(bad);
-            }
-            match inst.name() {
-                "s_ff1_i32_b32"
+            let bad = (inst.machine.offset, USED);
+            match (lp[u.0], inst.name()) {
+                (true, "s_ff1_i32_b32")
                     if index.is_none()
-                        && matches!(args(inst), &[op] if arg(inst, op) == Some(Arg::Val(cur))) =>
+                        && matches!(args(inst), Some(&[op]) if arg(inst, op) == Some(Arg::Val(cur))) =>
                 {
                     index = result(inst);
                 }
-                "s_xor_b32" | "s_andn2_b32" if update.is_none() => {
+                (true, "s_xor_b32" | "s_andn2_b32") if update.is_none() => {
                     let Some(Arg::Val(bit)) = other(inst, cur) else {
                         return Err(bad);
                     };
@@ -525,7 +524,7 @@ impl<'a> Ctx<'a> {
                         trace.remaining.insert(scc);
                     }
                 }
-                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32" => {
+                (true, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32") => {
                     let (Some(Arg::Val(bit)), Some(scc)) = (other(inst, cur), inst.write(Reg::Scc))
                     else {
                         return Err(bad);
@@ -561,24 +560,25 @@ impl<'a> Ctx<'a> {
             return Err((head, SHAPE));
         }
 
-        let mut leaves = HashSet::new();
+        let mut exit_sources = vec![false; n];
         for test in more {
             let Some((u, on, out)) = self.branch(test, head)? else {
                 continue;
             };
-            if !lp[u.0] || !lp[on] || lp[out] {
+            if lp[u.0] && lp[on] && !lp[out] {
+                trace.steps.insert(u);
+                exit_sources[u.0] = true;
+            } else {
                 return Err((self.at(u), SHAPE));
             }
-            trace.steps.insert(u);
-            leaves.insert(u.0);
         }
-        if leaves.is_empty() {
+        if !exit_sources.contains(&true) {
             return Err((head, SHAPE));
         }
 
         // An optional empty-set bypass may skip a preheader region. Its
         // only way out on a nonempty input must be the loop header.
-        let mut pre = vec![false; n];
+        let mut preheader = None;
         if let Some(&test) = entry.first()
             && let Some((u, some, none)) = self.branch(test, here)?
         {
@@ -590,33 +590,39 @@ impl<'a> Ctx<'a> {
                 if p.blocks[some].preds != [u.0] || !self.dominates(some, h) {
                     return Err((self.at(u), SHAPE));
                 }
-                for (b, belongs) in pre.iter_mut().enumerate() {
-                    *belongs = self.dominates(some, b) && !self.dominates(h, b);
-                }
-                for (b, block) in p.blocks.iter().enumerate() {
-                    if pre[b]
+                let region: Vec<_> = (0..n)
+                    .map(|b| self.dominates(some, b) && !self.dominates(h, b))
+                    .collect();
+                for (block, &inside) in p.blocks.iter().zip(&region) {
+                    if inside
                         && (matches!(block.exit, Exit::End | Exit::Indirect)
-                            || block.exit.successors().any(|s| !pre[s] && s != h))
+                            || block.exit.successors().any(|s| !region[s] && s != h))
                     {
                         return Err((block.offset, SHAPE));
                     }
                 }
+                preheader = Some(region);
             }
         }
+        let in_region = |b: usize| lp[b] || preheader.as_ref().is_some_and(|pre| pre[b]);
         // Every written dword of an admitted comparison supplies a lane atom.
         let mut tests = Vec::new();
-        for &u in self.readers(bit) {
-            let i = self.inst(u);
-            if i.name() != "v_and_b32"
-                || other(i, bit) != Some(Arg::Val(x))
-                || st.guards[u.0][u.1].is_some()
+        let mut pending = Vec::new();
+        let masked_bits = self.readers(bit).iter().filter_map(|&u| {
+            let inst = self.inst(u);
+            if inst.name() == "v_and_b32"
+                && other(inst, bit) == Some(Arg::Val(x))
+                && st.guards[u.0][u.1].is_none()
             {
-                continue;
+                result(inst)
+            } else {
+                None
             }
-            let Some(y) = result(i) else { continue };
+        });
+        for y in masked_bits {
             for &c in self.readers(y).iter().filter(|c| lp[c.0]) {
                 let ci = self.inst(c);
-                if matches!(
+                if !matches!(
                     ci.name(),
                     "v_cmp_ne_u32"
                         | "v_cmpx_ne_u32"
@@ -626,23 +632,24 @@ impl<'a> Ctx<'a> {
                         | "v_cmpx_ne_i32"
                         | "v_cmp_lg_i32"
                         | "v_cmpx_lg_i32"
-                ) && other(ci, y) == Some(Arg::K(0))
+                ) || other(ci, y) != Some(Arg::K(0))
                 {
-                    for &(_, value) in &ci.writes {
-                        let atom = Atom::Lane(value);
-                        let implies = guard_checker(&st.bools, GuardRule::Requires(atom));
-                        tests.push((c, atom, implies));
-                    }
+                    continue;
+                }
+                for &(_, value) in &ci.writes {
+                    let atom = Atom::Lane(value);
+                    pending.push(atom);
+                    tests.push((c, guard_checker(&st.bools, GuardRule::Requires(atom))));
                 }
             }
         }
-        if tests.is_empty() {
+        if pending.is_empty() {
             return Err((head, TEST));
         }
         // Whole blocks may be guarded. Within a test block itself only
         // instructions strictly after the comparison can use its result.
         let mut guarded = |b, i: Option<usize>, condition| {
-            tests.iter_mut().any(|(site, _, implies)| {
+            tests.iter_mut().any(|(site, implies)| {
                 let (tb, ti) = *site;
                 let after = if b == tb {
                     i.is_some_and(|i| i > ti)
@@ -656,7 +663,7 @@ impl<'a> Ctx<'a> {
             .map(|b| lp[b] && guarded(b, None, st.reach[b]))
             .collect();
         for (b, block) in p.blocks.iter().enumerate() {
-            if body[b] || !(lp[b] || pre[b]) {
+            if body[b] || !in_region(b) {
                 continue;
             }
             for (i, inst) in block.insts.iter().enumerate() {
@@ -664,22 +671,19 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
                 let at = inst.machine.offset;
-                for &(reg, w) in &inst.writes {
+                let escapes = inst.writes.iter().any(|&(reg, w)| {
                     if trace.remaining.contains(&w)
                         || st.masks.contains_key(&w)
                         || st.highs.contains_key(&w)
                         || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
                     {
-                        continue;
+                        return false;
                     }
-                    if self
-                        .readers(w)
-                        .iter()
-                        .any(|&(block, _)| !lp[block] && !pre[block])
-                        || self.joins(w).iter().any(|&(block, _)| !body[block])
-                    {
-                        return Err((at, LEAVES));
-                    }
+                    self.readers(w).iter().any(|&(b, _)| !in_region(b))
+                        || self.joins(w).iter().any(|&(b, _)| !body[b])
+                });
+                if escapes {
+                    return Err((at, LEAVES));
                 }
                 if trace.steps.contains(&(b, i)) {
                     continue;
@@ -693,7 +697,7 @@ impl<'a> Ctx<'a> {
             }
             if lp[b]
                 && (matches!(block.exit, Exit::End | Exit::Indirect)
-                    || (!leaves.contains(&b) && block.exit.successors().any(|s| !lp[s])))
+                    || (!exit_sources[b] && block.exit.successors().any(|s| !lp[s])))
             {
                 return Err((block.offset, EXIT));
             }
@@ -709,7 +713,6 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let mut pending: Vec<_> = tests.iter().map(|t| t.1).collect();
         let mut dep = HashSet::new();
         while let Some(atom) = pending.pop() {
             if dep.insert(atom)
@@ -720,7 +723,7 @@ impl<'a> Ctx<'a> {
         }
         let mut independent = guard_checker(&st.bools, GuardRule::Independent(&dep));
         for (b, block) in p.blocks.iter().enumerate() {
-            if lp[b] && tests.iter().any(|&((tb, _), _, _)| self.dominates(tb, b)) {
+            if lp[b] && tests.iter().any(|&((tb, _), _)| self.dominates(tb, b)) {
                 continue;
             }
             let branch = match st.exits[b] {
@@ -737,16 +740,16 @@ impl<'a> Ctx<'a> {
                 return Err((block.offset, STALE));
             }
         }
-        for (&v, &m) in &st.masks {
-            if !independent(m)
+        let stale_mask = st.masks.iter().any(|(&value, &condition)| {
+            !independent(condition)
                 && self
-                    .readers(v)
+                    .readers(value)
                     .iter()
-                    .chain(self.joins(v))
+                    .chain(self.joins(value))
                     .any(|&(b, _)| !lp[b])
-            {
-                return Err((head, STALE));
-            }
+        });
+        if stale_mask {
+            return Err((head, STALE));
         }
         Ok(trace.alike)
     }

@@ -15,7 +15,6 @@ use pegasus_shader::{
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12DescriptorHeap,
-    ID3D12GraphicsCommandList6,
 };
 use windows::core::Interface;
 
@@ -30,7 +29,7 @@ use crate::object::This;
 use crate::omnissiah_mega_indirect::{
     BucketBindSpec, FlushReason, InvariantRootArg, MAX_INVARIANT_ARGS, MAX_MEGA_RECORD_STRIDE,
     MegaBucketKey, MegaDrawKind, MegaDrawTail, MegaEmitSink, MegaLayoutPlan, MegaRootArg,
-    MegaSourceMode,
+    MegaSourceMode, SmallVbViews,
 };
 use crate::pipeline::host::{HostPipeline, PromotedTablePlan, Stage};
 use crate::shadow::{self, Shadow};
@@ -2537,7 +2536,7 @@ impl State {
         let (vb_views, ib_view, vb_ib_hash) = if kind.uses_ia() {
             self.capture_mega_inputs(list, pipeline.slots, kind == MegaDrawKind::DrawIndexed)?
         } else {
-            (Vec::new(), None, 0)
+            (SmallVbViews::EMPTY, None, 0)
         };
 
         if CAST_DIRTY.replace(false) {
@@ -3157,12 +3156,9 @@ impl MegaEmitSink for State {
             }
             MegaDrawTail::DirectMesh { x, y, z } => {
                 if !list.coalesce.push_dispatch_mesh(list, *x, *y, *z) {
-                    list.materialize_stream();
-                    if let Ok(mesh_list) = list.raw_d3d_list().cast::<ID3D12GraphicsCommandList6>()
-                    {
-                        // SAFETY: open list with bound mesh graphics state.
-                        unsafe { mesh_list.DispatchMesh(*x, *y, *z) };
-                    }
+                    // SAFETY: open list with bound mesh graphics state; `d3d_list_v7()`
+                    // materializes any captured stream and inherits `List6::DispatchMesh`.
+                    unsafe { list.d3d_list_v7().DispatchMesh(*x, *y, *z) };
                 }
                 if crate::diag_snapshot::is_recording() {
                     crate::cardzones::set_current_forensic_meta(list, |m| {

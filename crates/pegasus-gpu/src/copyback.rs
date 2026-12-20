@@ -163,54 +163,58 @@ pub(crate) fn map_target(
     read_range: *const std::ffi::c_void,
     lock_out: *mut *mut u8,
 ) -> Option<*mut u8> {
-    const MODE_READ: u8 = 1;
-    match lock_mode(texture, lock_out) {
-        Some(MODE_READ) => {}
-        Some(_) => {
-            TALLY.bump(MAPS_MAY_WRITE);
-            return None;
-        }
-        None => {
-            TALLY.bump(MAPS_UNKNOWN_LOCK);
-            return None;
-        }
-    }
-    if crate::resource::title_fills(texture) && !crate::resource::host_wrote(texture) {
-        TALLY.bump(MAPS_READ_TITLE_ONLY);
-        return None;
-    }
-    TALLY.bump(MAPS_READ);
-    // `D3D12_RANGE::Begin` of the read range: what the title adds to the
-    // answer. No range, or none readable, counts as 0.
-    let added = match read_range.is_null() {
-        true => None,
-        false => peek::<8>(read_range.cast()),
-    };
-    let offset = added.map_or(0, usize::from_le_bytes);
-    if offset != 0 {
-        TALLY.bump(MAPS_WITH_OFFSET);
-        warn_first_time!(
-            resource = texture as usize,
-            offset = offset,
-            "copyback: read Map with an offset on a card-written texture; title memory returned, without the card's texels"
-        );
-        return None;
-    }
-    match buffers::texture_buffer(texture as usize, buffers::ReadbackCase::ReadMap) {
-        Err(reason) => {
+    let address = can_mirror_map(texture, read_range, lock_out)
+        .then(|| buffers::texture_buffer(texture as usize, buffers::ReadbackCase::ReadMap))?
+        .inspect_err(|&reason| {
             TALLY.bump(MAPS_NO_MIRROR);
             warn_first_time!(
                 resource = texture as usize,
                 why = reason,
                 "copyback: read Map on a card-written texture found no readback buffer; title memory returned, without the card's texels"
             );
-            None
+        }).ok()?;
+    TALLY.bump(MAPS_GIVEN_MIRROR);
+    #[cfg(feature = "diagnostics")]
+    buffers::judge_read(address);
+    Some(address as *mut u8)
+}
+
+fn can_mirror_map(
+    texture: crate::object::This,
+    read_range: *const std::ffi::c_void,
+    lock_out: *mut *mut u8,
+) -> bool {
+    const MODE_READ: u8 = 1;
+    let category = match lock_mode(texture, lock_out) {
+        None => MAPS_UNKNOWN_LOCK,
+        Some(MODE_READ)
+            if crate::resource::title_fills(texture) && !crate::resource::host_wrote(texture) =>
+        {
+            MAPS_READ_TITLE_ONLY
         }
-        Ok(mirror) => {
-            TALLY.bump(MAPS_GIVEN_MIRROR);
-            #[cfg(feature = "diagnostics")]
-            buffers::judge_read(mirror);
-            Some(mirror as *mut u8)
+        Some(MODE_READ) => MAPS_READ,
+        Some(_) => MAPS_MAY_WRITE,
+    };
+    TALLY.bump(category);
+    if category != MAPS_READ {
+        return false;
+    }
+    // `D3D12_RANGE::Begin` of the read range: what the title adds to the
+    // answer. No range, or none readable, counts as 0.
+    let offset = (!read_range.is_null())
+        .then(|| peek::<8>(read_range.cast()))
+        .flatten()
+        .map_or(0, usize::from_le_bytes);
+    match offset {
+        0 => true,
+        _ => {
+            TALLY.bump(MAPS_WITH_OFFSET);
+            warn_first_time!(
+                resource = texture as usize,
+                offset = offset,
+                "copyback: read Map with an offset on a card-written texture; title memory returned, without the card's texels"
+            );
+            false
         }
     }
 }

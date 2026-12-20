@@ -9,7 +9,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{self, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::Win32::Graphics::Dxgi::Common as dxgi;
 use windows::core::{Interface, s};
@@ -232,28 +231,10 @@ impl NisPipeline {
             ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_ALL,
             ..Default::default()
         };
-        let sig_desc = d3d12::D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: root_params.len() as u32,
-            pParameters: root_params.as_ptr(),
-            NumStaticSamplers: 1u32,
-            pStaticSamplers: &static_sampler,
-            Flags: d3d12::D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        // SAFETY: valid device and live root signature descriptors.
+        // SAFETY: the NIS descriptor ranges remain live through serialization.
         unsafe {
-            let mut blob: Option<ID3DBlob> = None;
-            d3d12::D3D12SerializeRootSignature(
-                &sig_desc,
-                d3d12::D3D_ROOT_SIGNATURE_VERSION_1,
-                &mut blob,
-                None,
-            )?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let sig_bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            let root_sig: d3d12::ID3D12RootSignature = device.CreateRootSignature(0, sig_bytes)?;
+            let root_sig =
+                crate::planes::create_root_signature(device, &root_params, &static_sampler)?;
             let heap_desc = d3d12::D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: heap_ty,
                 NumDescriptors: SRV_UAV_RING_SLOTS,
@@ -279,38 +260,34 @@ impl NisPipeline {
         device: &d3d12::ID3D12Device,
         is_hdr: bool,
     ) -> Option<&d3d12::ID3D12PipelineState> {
-        self.psos[usize::from(is_hdr)]
-            .get_or_init(|| {
-                let compiled =
-                    crate::host::compile(&assemble_nis_source(is_hdr), s!("main"), s!("cs_5_1"));
-                let bin = match compiled {
-                    Ok(b) => b,
-                    Err(err) => {
-                        disable_nis(format!("NIS cs_5_1 compile hdr={is_hdr} ({err})"));
-                        return None;
-                    }
-                };
-                // SAFETY: live root signature and compiled shader bytecode during PSO creation.
-                let pso_res = unsafe {
-                    let desc = d3d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&self.root_sig),
-                        CS: d3d12::D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: bin.as_ptr().cast(),
-                            BytecodeLength: bin.len(),
-                        },
-                        ..Default::default()
-                    };
-                    device.CreateComputePipelineState(&desc)
-                };
-                match pso_res {
-                    Ok(p) => Some(p),
-                    Err(err) => {
-                        disable_nis(format!("NIS PSO hdr={is_hdr} ({err})"));
-                        None
-                    }
-                }
-            })
+        let slot = &self.psos[usize::from(is_hdr)];
+        slot.get_or_init(|| self.compile_pso(device, is_hdr))
             .as_ref()
+    }
+
+    fn compile_pso(
+        &self,
+        device: &d3d12::ID3D12Device,
+        is_hdr: bool,
+    ) -> Option<d3d12::ID3D12PipelineState> {
+        let bin = crate::host::compile(&assemble_nis_source(is_hdr), s!("main"), s!("cs_5_1"))
+            .inspect_err(|err| disable_nis(format!("NIS cs_5_1 compile hdr={is_hdr} ({err})")))
+            .ok()?;
+        // SAFETY: live root signature and compiled shader bytecode during PSO creation.
+        let pso_res = unsafe {
+            let desc = d3d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root_sig),
+                CS: d3d12::D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bin.as_ptr().cast(),
+                    BytecodeLength: bin.len(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc)
+        };
+        pso_res
+            .inspect_err(|err| disable_nis(format!("NIS PSO hdr={is_hdr} ({err})")))
+            .ok()
     }
 
     fn acquire_scratch(

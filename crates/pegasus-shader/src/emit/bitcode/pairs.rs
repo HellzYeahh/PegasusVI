@@ -10,7 +10,7 @@
 //! Multi-wave thread groups optionally pass a 1-dword TGSM counter so each host
 //! wave claims a unique 64-lane base offset in the entry block.
 
-use super::opt::{self, Effect};
+use super::opt::Effect;
 use super::{
     Attr, Bin, CfgGraph, FastMap, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand,
     pred, rewrite_operands, successors,
@@ -352,7 +352,7 @@ impl Module {
                     continue;
                 };
                 if let Op::Call(callee, _) = &entry.op
-                    && opt::effect(&self.funcs[*callee as usize]) == Effect::Lanes
+                    && self.funcs[*callee as usize].effect() == Effect::Lanes
                     && !matches!(
                         code,
                         dxop::WAVE_LANE_IDX
@@ -550,18 +550,13 @@ impl Module {
     }
 
     fn append_inst(&mut self, target: &mut Vec<u32>, ty: Ty, op: Op) -> V {
-        let id = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        let id = super::append_indexed(&mut self.insts, Inst { ty, op });
         target.push(id);
         V::Inst(id)
     }
 
     fn has_side_effect(&self, inst_id: u32) -> bool {
-        match &self.insts[inst_id as usize].op {
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(callee, _) => opt::effect(&self.funcs[*callee as usize]) == Effect::Writes,
-            _ => false,
-        }
+        self.class(inst_id, |callee| self.funcs[callee].effect()) == Effect::Writes
     }
 
     /// Post-rewrite verifier checking unique instruction placement, phi predecessor
@@ -619,11 +614,13 @@ impl Module {
                 let mut operands_ok = true;
                 for_each_operand(&entry.op, |val| {
                     if let V::Inst(src_id) = val {
-                        operands_ok &= match def_site[src_id as usize] {
-                            Some((def_blk, def_pos)) if def_blk == blk_id => def_pos < pos,
-                            Some((def_blk, _)) => cfg.dominates(def_blk, blk_id),
-                            None => false,
-                        };
+                        operands_ok &= def_site[src_id as usize].is_some_and(|(block, index)| {
+                            if block == blk_id {
+                                index < pos
+                            } else {
+                                cfg.dominates(block, blk_id)
+                            }
+                        });
                     }
                 });
                 if !operands_ok {
@@ -1167,6 +1164,45 @@ mod tests {
         module.ptr(sig);
         module.function("main", sig, None, true);
         (module, ty_void, ty_i1, ty_i8, ty_i32)
+    }
+
+    #[test]
+    fn paired_append_preserves_order_and_optimizer_write_policy() {
+        let (mut m, void, _, _, int) = new_compute_module();
+        let ptr = m.global("shared", int, 3);
+        let x = m.i32(1);
+        let write = m.declare_dx_op("store", Attr::NoUnwind, void, &[]);
+        let read = m.declare_dx_op("load", Attr::ReadOnly, int, &[]);
+        let effects = m.effects();
+        let mut order = vec![];
+        for (ty, op, writes) in [
+            (void, Op::Store(ptr, x), true),
+            (int, Op::Load(ptr), false),
+            (int, Op::AtomicRmw(Rmw::Add, ptr, x), true),
+            (int, Op::CmpXchg(ptr, x, x), true),
+            (void, Op::Call(write, vec![x]), true),
+            (int, Op::Call(read, vec![x]), false),
+        ] {
+            let id = order.len() as u32;
+            assert_eq!(m.append_inst(&mut order, ty, op), V::Inst(id));
+            assert_eq!(m.has_side_effect(id), writes);
+            assert_eq!(m.class(id, |f| effects[f]) == Effect::Writes, writes);
+        }
+        assert_eq!(order, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn verifier_rejects_detached_operand() {
+        let (mut m, _, _, _, int) = new_compute_module();
+        let b = m.new_block();
+        let x = m.i32(1);
+        let detached = m.append_inst(&mut vec![], int, Op::Bin(Bin::Add, x, x));
+        m.push(b, int, Op::Bin(Bin::Sub, detached, x));
+        m.terminate(b, Term::Ret);
+        assert!(matches!(
+            m.verify_ssa_integrity(),
+            Err(PairReject::SsaVerificationFailed)
+        ));
     }
 
     #[test]

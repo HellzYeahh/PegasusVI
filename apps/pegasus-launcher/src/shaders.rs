@@ -4,7 +4,7 @@ pub mod prepare;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -512,10 +512,12 @@ pub fn clear_shader_cache(runtime_root: &Path) -> Result<u64> {
     }
     // Coordinate with direct CLI sessions and games launched before this
     // window opened. Match the runtime's sharing mode and keep the marker.
-    const REPARSE_POINT: u32 = 0x400;
     for dir in [&cache, &pipelines, &shaders] {
-        if dir.try_exists()? && dir.symlink_metadata()?.file_attributes() & REPARSE_POINT != 0 {
-            bail!("Cannot clear a linked cache.");
+        if dir.try_exists()? {
+            let meta = dir.symlink_metadata()?;
+            if crate::runtime::path_is_unsafe_reparse(dir, &meta) {
+                bail!("Cannot clear a linked cache.");
+            }
         }
     }
     fs::create_dir_all(&pipelines)?;
@@ -542,7 +544,7 @@ pub fn clear_shader_cache(runtime_root: &Path) -> Result<u64> {
                 continue;
             }
             let meta = path.symlink_metadata()?;
-            if meta.file_attributes() & REPARSE_POINT != 0 {
+            if crate::runtime::path_is_unsafe_reparse(path, &meta) {
                 bail!("Cannot clear a linked cache entry.");
             }
             if meta.is_file() {

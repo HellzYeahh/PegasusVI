@@ -190,7 +190,6 @@ void accumulate_wave_stats(
     }
 }
 
-[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     bool is_class3 = (flags_packed & FLAG_IS_CLASS3) != 0u;

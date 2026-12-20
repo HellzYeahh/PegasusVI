@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use super::DomTree;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{self, EXEC, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -153,37 +154,6 @@ fn cndmask_scalar_code(inst: &Inst) -> Option<u8> {
     match valu.src.get(2) {
         Some(&Operand::Scalar { code: mask_reg, .. }) => Some(mask_reg),
         _ => None,
-    }
-}
-
-/// Dominator tree helper over IR blocks.
-struct DomTree {
-    rpo: Vec<usize>,
-    idom: Vec<usize>,
-}
-
-impl DomTree {
-    fn build(program: &Program) -> Self {
-        let rpo = ir::reverse_postorder(&program.blocks);
-        let mut rpo_rank = vec![usize::MAX; program.blocks.len()];
-        for (pos, &blk) in rpo.iter().enumerate() {
-            rpo_rank[blk] = pos;
-        }
-        let idom = ir::idoms(&program.blocks, &rpo, &rpo_rank);
-        Self { rpo, idom }
-    }
-
-    fn dominates(&self, anc: usize, mut cur: usize) -> bool {
-        loop {
-            if anc == cur {
-                return true;
-            }
-            let parent = self.idom.get(cur).copied().unwrap_or(usize::MAX);
-            if parent == cur || parent == usize::MAX {
-                return false;
-            }
-            cur = parent;
-        }
     }
 }
 
@@ -542,7 +512,16 @@ fn collect_uniform_cone(
 /// Computes scalar-reproducible VGPR values and qualifying `v_readfirstlane_b32`
 /// sites for `program` given `st` and per-block wave-convergence flags `all_lanes`.
 pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[bool]) -> Made {
-    let dom = DomTree::build(program);
+    let dom = DomTree::build(&program.blocks);
+    // Keep the reachability fact first and avoid a heap allocation for each proof.
+    let facts_at = |b: usize, i: usize| {
+        let reach = st.reach[b];
+        let guard = st.guards[b][i];
+        (
+            [(reach, true), (guard.unwrap_or(reach), true)],
+            1 + usize::from(guard.is_some()),
+        )
+    };
     let is_lane_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
 
     let mut defs: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
@@ -551,12 +530,14 @@ pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[boo
 
     for &blk_id in &dom.rpo {
         let block = &program.blocks[blk_id];
-        for phi in &block.phis {
-            defs.insert(phi.value, (blk_id, None));
-            if let Reg::V(_) = phi.reg {
-                vgpr_scopes.insert(phi.value, ValidityScope::Unconditional);
-            }
-        }
+        defs.extend(block.phis.iter().map(|phi| (phi.value, (blk_id, None))));
+        vgpr_scopes.extend(
+            block
+                .phis
+                .iter()
+                .filter(|phi| matches!(phi.reg, Reg::V(_)))
+                .map(|phi| (phi.value, ValidityScope::Unconditional)),
+        );
         for (inst_pos, inst) in block.insts.iter().enumerate() {
             for &(_, written) in &inst.writes {
                 defs.insert(written, (blk_id, Some(inst_pos)));
@@ -586,22 +567,22 @@ pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[boo
         for &blk_id in &dom.rpo {
             let block = &program.blocks[blk_id];
 
-            for phi in &block.phis {
-                let Some(&prev_scope) = vgpr_scopes.get(&phi.value) else {
+            // Refine in phi order so later joins see earlier changes immediately.
+            for join in &block.phis {
+                let value = join.value;
+                let Some(&old) = vgpr_scopes.get(&value) else {
                     continue;
                 };
-                let next_scope = refine_phi_scope(block, phi, blk_id, &vgpr_scopes, &solver);
-                if next_scope != Some(prev_scope) {
-                    mutated = true;
-                    match next_scope {
-                        Some(sc) => {
-                            vgpr_scopes.insert(phi.value, sc);
-                        }
-                        None => {
-                            vgpr_scopes.remove(&phi.value);
-                        }
+                match refine_phi_scope(block, join, blk_id, &vgpr_scopes, &solver) {
+                    Some(scope) if scope == old => continue,
+                    Some(scope) => {
+                        vgpr_scopes.insert(value, scope);
+                    }
+                    None => {
+                        vgpr_scopes.remove(&value);
                     }
                 }
+                mutated = true;
             }
 
             for (inst_pos, inst) in block.insts.iter().enumerate() {
@@ -618,10 +599,8 @@ pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[boo
                     continue;
                 }
 
-                let mut facts = vec![(st.reach[blk_id], true)];
-                if let Some(g) = st.guards[blk_id][inst_pos] {
-                    facts.push((g, true));
-                }
+                let (facts, count) = facts_at(blk_id, inst_pos);
+                let facts = &facts[..count];
                 let sel_code = cndmask_scalar_code(inst);
                 let mut valid = operands(program, inst).into_iter().all(|reg| match reg {
                     Reg::S(code) if code == EXEC || code == EXEC + 1 => true,
@@ -629,14 +608,14 @@ pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[boo
                     Reg::S(_) => inst.read(reg).is_none_or(|v| !is_lane_mask(v)),
                     Reg::V(_) => {
                         let op_scope = inst.read(reg).and_then(|v| vgpr_scopes.get(&v).copied());
-                        solver.scope_holds(&facts, blk_id, op_scope)
+                        solver.scope_holds(facts, blk_id, op_scope)
                     }
-                    _ => false,
+                    Reg::Scc => false,
                 });
 
                 if let ValuRole::Select { mask, .. } = role {
                     valid =
-                        valid && solver.scope_holds(&facts, blk_id, cmp_scopes.get(&mask).copied());
+                        valid && solver.scope_holds(facts, blk_id, cmp_scopes.get(&mask).copied());
                 }
 
                 if !valid {
@@ -679,11 +658,8 @@ pub(in crate::emit) fn find(program: &Program, st: &Structured, all_lanes: &[boo
             };
 
             let guard = st.guards[blk_id][inst_pos];
-            let mut facts = vec![(st.reach[blk_id], true)];
-            if let Some(g) = guard {
-                facts.push((g, true));
-            }
-            if !solver.scope_holds(&facts, blk_id, vgpr_scopes.get(&src_val).copied()) {
+            let (facts, count) = facts_at(blk_id, inst_pos);
+            if !solver.scope_holds(&facts[..count], blk_id, vgpr_scopes.get(&src_val).copied()) {
                 continue;
             }
 

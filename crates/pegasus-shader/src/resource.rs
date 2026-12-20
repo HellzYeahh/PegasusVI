@@ -555,6 +555,15 @@ struct TraceCursor {
 /// its negation where not.
 type Known = Vec<(Bool, bool)>;
 
+// Recursive probes may add facts for an arm, including probes that fail.
+// Restore the parent's facts before the caller handles the result.
+fn scoped<T>(known: &mut Known, probe: impl FnOnce(&mut Known) -> T) -> T {
+    let mark = known.len();
+    let result = probe(known);
+    known.truncate(mark);
+    result
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Domain {
     Uniform,
@@ -609,14 +618,18 @@ impl<'a> Tracer<'a> {
         for &(r, v) in &p.inputs {
             record(v, Producer::Entry(r));
         }
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (index, phi) in block.phis.iter().enumerate() {
-                record(phi.value, Producer::Join((b, index)));
-            }
-            for (index, instruction) in block.insts.iter().enumerate() {
-                for &(_, value) in &instruction.writes {
-                    record(value, Producer::Write((b, index)));
-                }
+        for (b, crate::ir::Block { phis, insts, .. }) in p.blocks.iter().enumerate() {
+            let joins = phis
+                .iter()
+                .enumerate()
+                .map(|(i, phi)| (phi.value, Producer::Join((b, i))));
+            let writes = insts.iter().enumerate().flat_map(|(i, inst)| {
+                inst.writes
+                    .iter()
+                    .map(move |&(_, v)| (v, Producer::Write((b, i))))
+            });
+            for (value, kind) in joins.chain(writes) {
+                record(value, kind);
             }
         }
         let order = if p.blocks.is_empty() {
@@ -624,10 +637,7 @@ impl<'a> Tracer<'a> {
         } else {
             crate::ir::reverse_postorder(&p.blocks)
         };
-        let mut rpo = vec![usize::MAX; p.blocks.len()];
-        for (rank, &block) in order.iter().enumerate() {
-            rpo[block] = rank;
-        }
+        let rpo = crate::ir::traversal_ranks(p.blocks.len(), &order);
         let mut registers = Vec::new();
         for (index, root) in layout.iter().enumerate() {
             let first = usize::from(stage.user_sgpr(0)) + usize::from(root.user_data);
@@ -656,18 +666,22 @@ impl<'a> Tracer<'a> {
             lane_copied: Default::default(),
             sums: Default::default(),
         };
-        tracer.origin = tracer.propagate_copies(&order)?;
+        let mut facts = vec![None; tracer.producer.len()];
+        for &(_, v) in &p.inputs {
+            facts[v.0 as usize] = Some(Term::Value(v));
+        }
+        tracer.origin = tracer.propagate_copies(&order, facts)?;
         Ok(tracer)
     }
 
     // Evaluate once in program RPO. Only aliases and joins can change after
     // that sweep. Keep those equations in the same order so the fixed-point
     // budget and optimistic treatment of loop backedges stay deterministic.
-    fn propagate_copies(&self, order: &[usize]) -> Result<Vec<Term>, ShaderError> {
-        let mut facts = vec![None; self.producer.len()];
-        for &(_, v) in &self.p.inputs {
-            facts[v.0 as usize] = Some(Term::Value(v));
-        }
+    fn propagate_copies(
+        &self,
+        order: &[usize],
+        mut facts: Vec<Option<Term>>,
+    ) -> Result<Vec<Term>, ShaderError> {
         let mut pending = Vec::new();
         for &b in order {
             let block = &self.p.blocks[b];
@@ -691,23 +705,27 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
-        for _ in 1..MAX_ROUNDS {
-            let mut changed = false;
-            for rule in &pending {
-                changed |= rule.apply(&mut facts);
+        let mut remaining = MAX_ROUNDS - 1;
+        let mut dirty = !pending.is_empty();
+        while dirty {
+            if remaining == 0 {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "copies that do not settle",
+                });
             }
-            if !changed {
-                return Ok(facts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, fact)| fact.unwrap_or(Term::Value(Value(id as u32))))
-                    .collect());
+            remaining -= 1;
+            // Every rule must run even when an earlier one changed a value.
+            dirty = false;
+            for rule in &pending {
+                dirty |= rule.apply(&mut facts);
             }
         }
-        Err(ShaderError::Unsupported {
-            offset: 0,
-            what: "copies that do not settle",
-        })
+        Ok(facts
+            .into_iter()
+            .enumerate()
+            .map(|(id, fact)| fact.unwrap_or(Term::Value(Value(id as u32))))
+            .collect())
     }
 
     fn producer(&self, v: Value) -> Producer {
@@ -981,12 +999,11 @@ impl<'a> Tracer<'a> {
     }
 
     fn first_lane(&self, v: Value) -> Option<Value> {
-        let inst = self.def(v)?;
-        if inst.writes.first()?.1 != v {
-            return None;
-        }
+        let inst = self
+            .def(v)
+            .filter(|op| op.writes.first().is_some_and(|w| w.1 == v))?;
         plain_valu(inst)?;
-        self.first_lane_source(v)
+        Self::broadcast_source(inst)
     }
 
     fn vterm(&self, inst: &Inst, op: &Operand) -> Option<Term> {
@@ -1152,10 +1169,12 @@ impl<'a> Tracer<'a> {
             (id, high)
         };
 
-        let hi = match self.live(hi) {
-            Term::Const(c) => Term::Const(c),
-            Term::Value(v) if self.input(v).is_some() => Term::Value(v),
-            _ => hi,
+        // A live join that still denotes an expression carries no new proof.
+        let resolved = self.live(hi);
+        let hi = if resolved.value().is_none_or(|v| self.input(v).is_some()) {
+            resolved
+        } else {
+            hi
         };
         let expected = high.map_or(Term::Const(0), Term::Value);
         let exact = hi == expected
@@ -1303,13 +1322,12 @@ impl<'a> Tracer<'a> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err(BAD);
         };
-        let words = (0..dwords)
-            .map(|k| {
-                let reg = Reg::S(code.checked_add(k)?);
-                ins.read(reg).map(|v| self.origin(v))
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(BAD)?;
+        let mut words = Vec::with_capacity(usize::from(dwords));
+        for k in 0..dwords {
+            let sgpr = code.checked_add(k).ok_or(BAD)?;
+            let value = ins.read(Reg::S(sgpr)).ok_or(BAD)?;
+            words.push(self.origin(value));
+        }
         let (blk, inst_idx) = at;
         let mut assumptions: Known = self
             .lanes
@@ -1396,14 +1414,15 @@ impl<'a> Tracer<'a> {
         if let Some(src) = self.loaded(words) {
             return Ok(src);
         }
-        if let Some(fixed) = words
-            .iter()
-            .map(|w| match w {
-                Term::Const(c) => Some(*c),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-        {
+        // Avoid allocating a constants vector for mixed descriptors.
+        if words.iter().all(|word| matches!(word, Term::Const(_))) {
+            let fixed = words
+                .iter()
+                .filter_map(|term| match term {
+                    Term::Const(value) => Some(*value),
+                    Term::Value(_) => None,
+                })
+                .collect();
             return Ok(Source::Constant(fixed));
         }
         if let [lo, mut hi, Term::Const(length), Term::Const(format)] = *words {
@@ -1484,10 +1503,7 @@ impl<'a> Tracer<'a> {
             return None;
         }
         let mut possible = preds.iter().enumerate().filter_map(|(i, &from)| {
-            let n = known.len();
-            let live = self.enter_edge(lanes, from, block, known);
-            known.truncate(n);
-            live.then_some(i)
+            scoped(known, |arm| self.enter_edge(lanes, from, block, arm)).then_some(i)
         });
         let edge = possible.next()?;
         possible.next().is_none().then_some(edge)
@@ -1537,11 +1553,12 @@ impl<'a> Tracer<'a> {
         let Some((block, _)) = joins.next() else {
             return Ok(None);
         };
-        if joins.any(|(b, _)| b != block) {
-            return Err("a descriptor joined in several blocks");
-        }
-        if path.blocks.contains(&Some(block)) {
-            return Err("a descriptor that changes in a loop");
+        match joins.find(|&(other, _)| other != block) {
+            Some(_) => return Err("a descriptor joined in several blocks"),
+            None if path.blocks.contains(&Some(block)) => {
+                return Err("a descriptor that changes in a loop");
+            }
+            None => {}
         }
         let cfg = &self.p.blocks[block];
         let edge = |j: usize| {
@@ -1569,26 +1586,22 @@ impl<'a> Tracer<'a> {
                 "a descriptor read from the first lane of a phi, without the lanes' paths",
             )?;
             // A word shared by all arms must already exist above the join.
-            for v in words.iter().copied().filter_map(Term::value) {
-                if let Some((b, _)) = self.writer(v)
-                    && (b == block || self.reaches(block, b))
-                {
-                    return Err("a descriptor partly joined by control flow");
-                }
+            let writers = words.iter().filter_map(|word| {
+                let (b, _) = self.writer(word.value()?)?;
+                Some(b)
+            });
+            if self.at_or_after(block, writers) {
+                return Err("a descriptor partly joined by control flow");
             }
             let next = path.descend(Some(block))?;
             let mut args = Vec::with_capacity(cfg.preds.len());
             for (j, &from) in cfg.preds.iter().enumerate() {
-                let n = known.len();
-                let arm = if self.enter_edge(lanes, from, block, known) {
-                    edge(j)
-                        .and_then(|w| self.classify(w, domain, next, known, None))
-                        .map(Some)
-                } else {
-                    Ok(None)
-                };
-                known.truncate(n);
-                args.push(arm?);
+                args.push(scoped(known, |arm| {
+                    if !self.enter_edge(lanes, from, block, arm) {
+                        return Ok(None);
+                    }
+                    self.classify(edge(j)?, domain, next, arm, None).map(Some)
+                })?);
             }
             return Ok(Some(Source::LanePhi { block, args }));
         }
@@ -1628,11 +1641,10 @@ impl<'a> Tracer<'a> {
     /// guard isolates the predecessor edge that populated the descriptor.
     fn sole_guarded_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
         let guard = self.cursor.get().guard?;
-        let saved_len = known.len();
-        known.push((guard, true));
-        let edge_idx = self.only_edge(block, known);
-        known.truncate(saved_len);
-        edge_idx
+        scoped(known, |active| {
+            active.push((guard, true));
+            self.only_edge(block, active)
+        })
     }
 
     // SCC and lane mask choices both have set/clear order in Source.
@@ -1681,11 +1693,10 @@ impl<'a> Tracer<'a> {
             for &(index, choices) in &substitutions {
                 branch[index] = choices[side];
             }
-            let n = known.len();
-            known.extend(bit.map(|mask| (mask, side == 0)));
-            let child = self.classify(branch, domain, next, known, None);
-            known.truncate(n);
-            args.push(child?);
+            args.push(scoped(known, |arm| {
+                arm.extend(bit.map(|mask| (mask, side == 0)));
+                self.classify(branch, domain, next, arm, None)
+            })?);
         }
         Ok(Some(match domain {
             Domain::Uniform => Source::Select { scc: key, args },
@@ -1762,7 +1773,10 @@ impl<'a> Tracer<'a> {
     // Descriptor reads require a direct lane source. Address arithmetic
     // additionally requires an unmodified first result (see first_lane).
     fn first_lane_source(&self, v: Value) -> Option<Value> {
-        let inst = self.def(v)?;
+        Self::broadcast_source(self.def(v)?)
+    }
+
+    fn broadcast_source(inst: &Inst) -> Option<Value> {
         if inst.name() != "v_readfirstlane_b32" {
             return None;
         }
@@ -1805,30 +1819,29 @@ impl<'a> Tracer<'a> {
 
     fn lane_term(&self, t: Term) -> Term {
         // Equality comparisons concern the value, ignoring write guards.
-        t.follow(MAX_JOINS * 2, |v| {
-            let next = self.vorigin(v);
-            (next != Term::Value(v)).then_some(next)
+        t.follow(MAX_JOINS * 2, |v| match self.vorigin(v) {
+            Term::Value(id) if id == v => None,
+            origin => Some(origin),
         })
     }
 
     fn lane_value(&self, mut t: Term, known: &mut Known) -> Result<Term, &'static str> {
         // Descriptor availability also requires every intermediate write
         // to run. Check before advancing to the next VGPR.
-        for _ in 0..MAX_JOINS * 2 {
-            let Some(v) = t.value() else { break };
-            let next = self
+        let mut budget = MAX_JOINS * 2;
+        while let Some(v) = t.value().filter(|_| budget != 0) {
+            let source = self
                 .vector_move(v)
-                .and_then(|(i, op)| self.raw(i, op))
+                .and_then(|(inst, op)| self.raw(inst, op))
                 .unwrap_or_else(|| self.origin(v));
-            if t == next {
+            if source == t {
                 break;
             }
-            if let Some(site) = self.writer(v)
-                && self.varies(t)
-            {
-                self.runs(site, known)?;
+            if let Some(writer) = self.writer(v).filter(|_| self.varies(t)) {
+                self.runs(writer, known)?;
             }
-            t = next;
+            budget -= 1;
+            t = source;
         }
         Ok(t)
     }
@@ -1845,10 +1858,10 @@ impl<'a> Tracer<'a> {
         if let Some(l) = self.lanes
             && let Some(&Some(guard)) = l.guards.get(b).and_then(|g| g.get(i))
         {
-            let saved = known.len();
-            known.extend([(l.reach[b], true), (guard, false)]);
-            let skipped = self.meet(l, known);
-            known.truncate(saved);
+            let skipped = scoped(known, |inactive| {
+                inactive.extend([(l.reach[b], true), (guard, false)]);
+                self.meet(l, inactive)
+            });
             if skipped {
                 return Err("a per-lane descriptor written where some lanes may keep the old one");
             }
@@ -1878,7 +1891,9 @@ impl<'a> Tracer<'a> {
     }
 
     fn fetched(&self, words: &[Term], known: &mut Known) -> Result<Option<Source>, &'static str> {
-        let mut pieces = Vec::new();
+        const MISALIGNED: &str =
+            "a descriptor read from the first lane of loads that do not line up";
+        let mut pieces = Vec::with_capacity(words.len());
         for &word in words {
             let Some(piece) = self.load_word(word, Domain::PerLane) else {
                 return Ok(None);
@@ -1905,11 +1920,9 @@ impl<'a> Tracer<'a> {
                 };
                 current = Some(site);
             }
-            if addr.param != initial.param
-                || addr.dynamic != initial.dynamic
-                || addr.offset.wrapping_add(4 * dword as u32) != expected
-            {
-                return Err("a descriptor read from the first lane of loads that do not line up");
+            let same_base = addr.param == initial.param && addr.dynamic == initial.dynamic;
+            if !(same_base && addr.offset.wrapping_add(4 * dword as u32) == expected) {
+                return Err(MISALIGNED);
             }
             expected = expected.wrapping_add(4);
         }
@@ -1919,23 +1932,39 @@ impl<'a> Tracer<'a> {
         }))
     }
 
-    /// Whether a path leads from block `from` to block `to` (to `from`
-    /// itself only through a back edge).
-    fn reaches(&self, from: usize, to: usize) -> bool {
-        let mut seen = vec![false; self.p.blocks.len()];
-        let mut worklist = Vec::with_capacity(8);
-        seen[from] = true;
-        worklist.push(from);
-        while let Some(block) = worklist.pop() {
-            for next in self.p.blocks[block].exit.successors() {
-                // Test the edge before deduplicating its destination so a
-                // back edge can prove reachability of the starting block.
-                if next == to {
-                    return true;
-                }
-                if !seen[next] {
-                    seen[next] = true;
-                    worklist.push(next);
+    // A writer in the join itself is never available on entry. Test that
+    // separately from the nonempty-path rule used for back edges.
+    fn at_or_after(&self, from: usize, writers: impl Iterator<Item = usize> + Clone) -> bool {
+        writers.clone().any(|b| b == from) || self.reaches_any(from, writers)
+    }
+
+    fn reaches_any(&self, from: usize, mut targets: impl Iterator<Item = usize>) -> bool {
+        let Some(first) = targets.next() else {
+            return false;
+        };
+        #[derive(Clone, Copy)]
+        enum Visit {
+            New,
+            Seen,
+            Target,
+        }
+        let mut visits = vec![Visit::New; self.p.blocks.len()];
+        visits[from] = Visit::Seen;
+        // Repeated words from one writer mark the same slot.
+        visits[first] = Visit::Target;
+        for target in targets {
+            visits[target] = Visit::Target;
+        }
+        let mut pending = vec![from];
+        while let Some(b) = pending.pop() {
+            for dest in self.p.blocks[b].exit.successors() {
+                match visits[dest] {
+                    Visit::Target => return true,
+                    Visit::Seen => continue,
+                    Visit::New => {
+                        visits[dest] = Visit::Seen;
+                        pending.push(dest);
+                    }
                 }
             }
         }
@@ -2192,15 +2221,13 @@ impl<'a> Tracer<'a> {
                 Producer::Write(at) => self.inst(at),
                 _ => continue,
             };
-            if inst.name().starts_with("global_load_") {
-                return None;
-            }
-            let Some(f) = plain_valu(inst) else { continue };
             let count = match inst.name() {
+                op if op.starts_with("global_load_") => return None,
                 "v_cndmask_b32" => 2,
                 "v_mov_b32" => 1,
                 _ => continue,
             };
+            let Some(f) = plain_valu(inst) else { continue };
             // Preserve the old destination on lanes outside EXEC.
             if let Some(Operand::Vector { reg, .. }) = f.dst {
                 pending.extend(inst.read(Reg::V(reg)));
@@ -2618,6 +2645,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_lane_address_requires_a_plain_primary_result() {
+        let mut p = program(vec![instruction(
+            Encoding::Vop1,
+            "v_readfirstlane_b32",
+            Fields::Valu(Valu {
+                src: vec![vector(2)],
+                ..Default::default()
+            }),
+            &[(Reg::V(2), 1)],
+            &[(Reg::S(2), 2), (Reg::S(3), 3)],
+        )]);
+        let t = Tracer::new(&p, &[], HwStage::Ps, None).unwrap();
+        assert_eq!(t.first_lane(Value(2)), Some(Value(1)));
+        assert_eq!(t.first_lane(Value(3)), None);
+        assert_eq!(t.first_lane_source(Value(3)), Some(Value(1)));
+        let Fields::Valu(op) = &mut p.blocks[0].insts[0].fields else {
+            unreachable!()
+        };
+        op.neg = 1;
+        let t = Tracer::new(&p, &[], HwStage::Ps, None).unwrap();
+        assert_eq!(t.first_lane(Value(2)), None);
+        assert_eq!(t.first_lane_source(Value(2)), Some(Value(1)));
+    }
+
+    #[test]
+    fn failed_probe_restores_parent_and_sibling_assumptions() {
+        let (mut lanes, bit) = comparison_lanes();
+        let mut known = vec![(lanes.bools.not(bit), false)];
+        let initial = known.clone();
+        let result: Result<(), ()> = scoped(&mut known, |outer| {
+            outer.push((bit, true));
+            let parent = outer.clone();
+            let rejected = scoped(outer, |inner| {
+                inner.push((bit, false));
+                Err(())
+            });
+            assert_eq!(*outer, parent);
+            scoped(outer, |sibling| assert_eq!(*sibling, parent));
+            rejected
+        });
+        assert!(result.is_err());
+        assert_eq!(known, initial);
+    }
     #[test]
     fn broadcast_offset_preserves_both_read_and_lane_identities() {
         let mut p = program(vec![instruction(
@@ -3131,9 +3202,16 @@ mod tests {
         let t = Tracer::new(&p, &[], HwStage::Ps, None).unwrap();
         for from in 0..4 {
             for to in 0..4 {
-                assert_eq!(t.reaches(from, to), from != 3 && matches!(to, 1 | 2));
+                assert_eq!(
+                    t.reaches_any(from, std::iter::once(to)),
+                    from != 3 && matches!(to, 1 | 2)
+                );
             }
         }
+        assert!(t.at_or_after(0, [3, 3, 2].into_iter()));
+        assert!(!t.at_or_after(0, [3, 3].into_iter()));
+        assert!(t.at_or_after(3, [3].into_iter()));
+        assert!(!t.at_or_after(1, std::iter::empty()));
     }
 
     #[test]

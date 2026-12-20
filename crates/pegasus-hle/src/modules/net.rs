@@ -39,6 +39,7 @@ mod wsa_const {
     pub const ERR_SOCKET: i32 = -1;
     pub const BAD_SOCKET: super::SocketHandle = !0;
 
+    pub const ERR_ACCESS: i32 = 10013;
     pub const ERR_INVALID: i32 = 10022;
     pub const ERR_ADDR_NOT_AVAIL: i32 = 10049;
     pub const ERR_NET_UNREACH: i32 = 10051;
@@ -50,8 +51,21 @@ mod wsa_const {
     pub const FLAG_NUMERIC_HOST: i32 = 0x02;
     pub const FLAG_NAME_REQD: i32 = 0x04;
 
+    pub const IPPROTO_IP: i32 = 0;
+    pub const IPPROTO_IPV6: i32 = 41;
+    pub const IP_ADD_MEMBERSHIP: i32 = 12;
+    pub const IP_ADD_SOURCE_MEMBERSHIP: i32 = 15;
+    pub const IPV6_ADD_MEMBERSHIP: i32 = 12;
+    pub const MCAST_JOIN_GROUP: i32 = 41;
+    pub const MCAST_JOIN_SOURCE_GROUP: i32 = 45;
+
     pub const IOCTL_EXT_FN_PTR: u32 = 0xC800_0006;
     pub const IOCTL_MULTI_EXT_FN_PTR: u32 = 0xC800_0024;
+}
+
+mod offline_const {
+    pub const ERROR_NETWORK_UNREACHABLE: u32 = 1231;
+    pub const MF_E_UNSUPPORTED_SCHEME: i32 = 0xC00D_36C3_u32 as i32;
 }
 
 mod winhttp_const {
@@ -105,12 +119,16 @@ enum GuardEvent {
     DnsLookupBlocked,
     ReverseDnsBlocked,
     DatagramBlocked,
+    MulticastBlocked,
     WildcardBindRewritten,
     BindBlocked,
     NamespaceBlocked,
     HttpConnectBlocked,
     HttpProxyIgnored,
     HttpAutoProxyBlocked,
+    IcmpArpBlocked,
+    MediaUrlBlocked,
+    CryptUrlBlocked,
 }
 
 impl GuardEvent {
@@ -120,12 +138,16 @@ impl GuardEvent {
             Self::DnsLookupBlocked => "dns lookup denied",
             Self::ReverseDnsBlocked => "reverse dns denied",
             Self::DatagramBlocked => "outbound datagram denied",
+            Self::MulticastBlocked => "multicast group join denied",
             Self::WildcardBindRewritten => "wildcard bind redirected to loopback",
             Self::BindBlocked => "non-loopback bind denied",
             Self::NamespaceBlocked => "namespace query denied",
             Self::HttpConnectBlocked => "winhttp outbound connect denied",
             Self::HttpProxyIgnored => "winhttp proxy setting ignored",
             Self::HttpAutoProxyBlocked => "winhttp proxy auto-detection denied",
+            Self::IcmpArpBlocked => "icmp/arp network probe denied",
+            Self::MediaUrlBlocked => "media foundation url reader denied",
+            Self::CryptUrlBlocked => "crypt32 url retrieval denied",
         }
     }
 }
@@ -210,12 +232,15 @@ fn describe_endpoint(addr: Option<impl ToString>) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostPolicy {
     DnsLookup,
+    /// Legacy IPv4-only lookup (`gethostbyname` / `WSAAsyncGetHostByName`):
+    /// Windows does not parse IPv6 literals here and would trigger OS DNS/LLMNR queries.
+    Ipv4DnsLookup,
     EndpointConnect,
 }
 
 impl HostPolicy {
     fn validate(self, host: &str) -> Result<(), i32> {
-        if self == Self::DnsLookup && host.is_empty() {
+        if matches!(self, Self::DnsLookup | Self::Ipv4DnsLookup) && host.is_empty() {
             return Ok(());
         }
         let (candidate, bracketed) = match self {
@@ -224,10 +249,17 @@ impl HostPolicy {
                 Some(inner) => (inner, true),
                 None => (host, false),
             },
-            Self::DnsLookup => (host, false),
+            Self::DnsLookup | Self::Ipv4DnsLookup => (host, false),
         };
         if candidate.eq_ignore_ascii_case("localhost") {
             return Ok(());
+        }
+        if self == Self::Ipv4DnsLookup {
+            return if candidate.parse::<std::net::Ipv4Addr>().is_ok() {
+                Ok(())
+            } else {
+                Err(wsa_const::ERR_HOST_NOT_FOUND)
+            };
         }
         match candidate.parse::<IpAddr>() {
             Ok(_) if self == Self::DnsLookup => Ok(()),
@@ -245,7 +277,7 @@ impl HostPolicy {
             Ok(()) => true,
             Err(code) => {
                 let event = match self {
-                    Self::DnsLookup => GuardEvent::DnsLookupBlocked,
+                    Self::DnsLookup | Self::Ipv4DnsLookup => GuardEvent::DnsLookupBlocked,
                     Self::EndpointConnect => GuardEvent::ConnectBlocked,
                 };
                 record_guard_event(event, host_str);
@@ -753,6 +785,47 @@ pub extern "system" fn WSASendMsg(
     forward(sock, msg_ptr, send_flags, bytes_sent, ovl, comp_fn)
 }
 
+fn is_blocked_multicast_sockopt(level: i32, optname: i32) -> bool {
+    match level {
+        wsa_const::IPPROTO_IP => matches!(
+            optname,
+            wsa_const::IP_ADD_MEMBERSHIP
+                | wsa_const::IP_ADD_SOURCE_MEMBERSHIP
+                | wsa_const::MCAST_JOIN_GROUP
+                | wsa_const::MCAST_JOIN_SOURCE_GROUP
+        ),
+        wsa_const::IPPROTO_IPV6 => matches!(
+            optname,
+            wsa_const::IPV6_ADD_MEMBERSHIP
+                | wsa_const::MCAST_JOIN_GROUP
+                | wsa_const::MCAST_JOIN_SOURCE_GROUP
+        ),
+        _ => false,
+    }
+}
+
+pub extern "system" fn setsockopt(
+    sock: SocketHandle,
+    level: i32,
+    optname: i32,
+    optval: *const c_char,
+    optlen: i32,
+) -> i32 {
+    if is_blocked_multicast_sockopt(level, optname) {
+        record_guard_event(
+            GuardEvent::MulticastBlocked,
+            format!("level={level} opt={optname}"),
+        );
+        set_wsa_error(wsa_const::ERR_ACCESS);
+        return wsa_const::ERR_SOCKET;
+    }
+    let forward = host!(
+        "ws2_32.dll",
+        "setsockopt": extern "system" fn(SocketHandle, i32, i32, *const c_char, i32) -> i32
+    );
+    forward(sock, level, optname, optval, optlen)
+}
+
 pub extern "system" fn bind(sock: SocketHandle, sockaddr: *const u8, addrlen: i32) -> i32 {
     let parsed = decode_sockaddr(sockaddr, addrlen);
     let Some(endpoint) = parsed.filter(|ep| is_local_loopback(ep.ip()) || ep.ip().is_unspecified())
@@ -877,7 +950,7 @@ pub extern "system" fn GetAddrInfoExW(
 }
 
 pub extern "system" fn gethostbyname(host_name: *const c_char) -> *mut c_void {
-    if !HostPolicy::DnsLookup.enforce(read_ansi(host_name)) {
+    if !HostPolicy::Ipv4DnsLookup.enforce(read_ansi(host_name)) {
         return null_mut();
     }
     let forward =
@@ -892,7 +965,7 @@ pub extern "system" fn WSAAsyncGetHostByName(
     out_buf: *mut c_char,
     out_buf_len: i32,
 ) -> RawHandle {
-    if !HostPolicy::DnsLookup.enforce(read_ansi(host_name)) {
+    if !HostPolicy::Ipv4DnsLookup.enforce(read_ansi(host_name)) {
         return null_mut();
     }
     let forward = host!(
@@ -1150,9 +1223,167 @@ pub extern "system" fn WinHttpGetProxySettingsEx(
     deny_auto_proxy()
 }
 
+// === Defense-in-Depth Offline Stubs (`iphlpapi.dll`, `mfreadwrite.dll`, `crypt32.dll`) ===
+
+pub extern "system" fn IcmpSendEcho(
+    _icmp_handle: RawHandle,
+    dest_addr: u32,
+    _req_data: *const c_void,
+    _req_size: u16,
+    _req_opts: *const c_void,
+    _reply_buf: *mut c_void,
+    _reply_size: u32,
+    _timeout: u32,
+) -> u32 {
+    record_guard_event(
+        GuardEvent::IcmpArpBlocked,
+        format!("IcmpSendEcho({dest_addr:#x})"),
+    );
+    // SAFETY: Sets current thread's Win32 last-error code.
+    unsafe { SetLastError(offline_const::ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
+pub extern "system" fn IcmpSendEcho2(
+    _icmp_handle: RawHandle,
+    _event: RawHandle,
+    _apc_routine: *const c_void,
+    _apc_ctx: *const c_void,
+    dest_addr: u32,
+    _req_data: *const c_void,
+    _req_size: u16,
+    _req_opts: *const c_void,
+    _reply_buf: *mut c_void,
+    _reply_size: u32,
+    _timeout: u32,
+) -> u32 {
+    record_guard_event(
+        GuardEvent::IcmpArpBlocked,
+        format!("IcmpSendEcho2({dest_addr:#x})"),
+    );
+    // SAFETY: Sets current thread's Win32 last-error code.
+    unsafe { SetLastError(offline_const::ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
+pub extern "system" fn IcmpSendEcho2Ex(
+    _icmp_handle: RawHandle,
+    _event: RawHandle,
+    _apc_routine: *const c_void,
+    _apc_ctx: *const c_void,
+    _src_addr: u32,
+    dest_addr: u32,
+    _req_data: *const c_void,
+    _req_size: u16,
+    _req_opts: *const c_void,
+    _reply_buf: *mut c_void,
+    _reply_size: u32,
+    _timeout: u32,
+) -> u32 {
+    record_guard_event(
+        GuardEvent::IcmpArpBlocked,
+        format!("IcmpSendEcho2Ex({dest_addr:#x})"),
+    );
+    // SAFETY: Sets current thread's Win32 last-error code.
+    unsafe { SetLastError(offline_const::ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
+pub extern "system" fn Icmp6SendEcho2(
+    _icmp_handle: RawHandle,
+    _event: RawHandle,
+    _apc_routine: *const c_void,
+    _apc_ctx: *const c_void,
+    _src_addr: *const c_void,
+    _dest_addr: *const c_void,
+    _req_data: *const c_void,
+    _req_size: u16,
+    _req_opts: *const c_void,
+    _reply_buf: *mut c_void,
+    _reply_size: u32,
+    _timeout: u32,
+) -> u32 {
+    record_guard_event(GuardEvent::IcmpArpBlocked, String::from("Icmp6SendEcho2"));
+    // SAFETY: Sets current thread's Win32 last-error code.
+    unsafe { SetLastError(offline_const::ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
+pub extern "system" fn SendARP(
+    dest_ip: u32,
+    _src_ip: u32,
+    _mac_addr: *mut c_void,
+    phy_addr_len: *mut u32,
+) -> u32 {
+    record_guard_event(GuardEvent::IcmpArpBlocked, format!("SendARP({dest_ip:#x})"));
+    if !phy_addr_len.is_null() {
+        // SAFETY: Caller supplies a writable output length pointer.
+        unsafe { *phy_addr_len = 0 };
+    }
+    offline_const::ERROR_NETWORK_UNREACHABLE
+}
+
+pub extern "system" fn MFCreateSourceReaderFromURL(
+    url: *const u16,
+    _attrs: *mut c_void,
+    out_reader: *mut *mut c_void,
+) -> i32 {
+    if !out_reader.is_null() {
+        // SAFETY: Caller supplies a writable COM output pointer.
+        unsafe { *out_reader = null_mut() };
+    }
+    let target = read_wide(url).unwrap_or_else(|| String::from("<null>"));
+    record_guard_event(GuardEvent::MediaUrlBlocked, target);
+    offline_const::MF_E_UNSUPPORTED_SCHEME
+}
+
+pub extern "system" fn CryptRetrieveObjectByUrlW(
+    url: *const u16,
+    _obj_oid: *const c_char,
+    _flags: u32,
+    _timeout: u32,
+    out_obj: *mut *mut c_void,
+    _async_handle: RawHandle,
+    _creds: *const c_void,
+    _verify_ctx: *mut c_void,
+    _aux_info: *mut c_void,
+) -> i32 {
+    if !out_obj.is_null() {
+        // SAFETY: Caller supplies a writable output pointer.
+        unsafe { *out_obj = null_mut() };
+    }
+    let target = read_wide(url).unwrap_or_else(|| String::from("<null>"));
+    record_guard_event(GuardEvent::CryptUrlBlocked, target);
+    // SAFETY: Sets current thread's Win32 last-error code.
+    unsafe { SetLastError(offline_const::ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
+pub extern "system" fn CryptRetrieveObjectByUrlA(
+    url: *const c_char,
+    _obj_oid: *const c_char,
+    _flags: u32,
+    _timeout: u32,
+    out_obj: *mut *mut c_void,
+    _async_handle: RawHandle,
+    _creds: *const c_void,
+    _verify_ctx: *mut c_void,
+    _aux_info: *mut c_void,
+) -> i32 {
+    if !out_obj.is_null() {
+        // SAFETY: Caller supplies a writable output pointer.
+        unsafe { *out_obj = null_mut() };
+    }
+    let target = read_ansi(url).unwrap_or_else(|| String::from("<null>"));
+    record_guard_event(GuardEvent::CryptUrlBlocked, target);
+    // SAFETY: Sets current thread's Win32 last-error code.
+    unsafe { SetLastError(offline_const::ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
 fn build_winsock_exports() -> Vec<HleExport> {
-    let mut table = Vec::with_capacity(30);
-    // Socket connects, binds, datagrams, and ioctl controls (plus Winsock 1.1 ordinals).
+    let mut table = Vec::with_capacity(32);
+    // Socket connects, binds, datagrams, sockopts, and ioctl controls (plus Winsock 1.1 ordinals).
     table.push(hle_export!(bind));
     table.push(HleExport {
         name: "#2",
@@ -1167,6 +1398,11 @@ fn build_winsock_exports() -> Vec<HleExport> {
     table.push(HleExport {
         name: "#20",
         address: sendto as *const () as usize,
+    });
+    table.push(hle_export!(setsockopt));
+    table.push(HleExport {
+        name: "#21",
+        address: setsockopt as *const () as usize,
     });
     table.extend([
         hle_export!(WSAIoctl),
@@ -1225,12 +1461,32 @@ fn build_winhttp_exports() -> [HleExport; 8] {
     ]
 }
 
+fn build_defense_in_depth_exports() -> [HleExport; 8] {
+    [
+        hle_export!(IcmpSendEcho),
+        hle_export!(IcmpSendEcho2),
+        hle_export!(IcmpSendEcho2Ex),
+        hle_export!(Icmp6SendEcho2),
+        hle_export!(SendARP),
+        hle_export!(MFCreateSourceReaderFromURL),
+        hle_export!(CryptRetrieveObjectByUrlW),
+        hle_export!(CryptRetrieveObjectByUrlA),
+    ]
+}
+
 pub(crate) fn module() -> HleModule {
     let mut exports = build_winsock_exports();
     exports.extend(build_winhttp_exports());
+    exports.extend(build_defense_in_depth_exports());
     HleModule {
         name: "net",
-        dlls: &["ws2_32.dll", "winhttp.dll"],
+        dlls: &[
+            "ws2_32.dll",
+            "winhttp.dll",
+            "iphlpapi.dll",
+            "mfreadwrite.dll",
+            "crypt32.dll",
+        ],
         exports,
     }
 }
@@ -1469,6 +1725,188 @@ mod offline_contract {
         assert!(is_local_loopback(
             decode_raw_ip(ip_ptr, 16, i32::from(wsa_const::FAMILY_IPV6)).unwrap()
         ));
-        assert_eq!(module().exports.len(), 38);
+        assert_eq!(module().exports.len(), 48);
+    }
+
+    #[test]
+    fn legacy_ipv4_dns_rejects_ipv6_literals_to_prevent_llmnr_leak() {
+        for allowed in ["", "localhost", "LOCALHOST", "127.0.0.1", "192.0.2.1"] {
+            assert_eq!(
+                HostPolicy::Ipv4DnsLookup.validate(allowed),
+                Ok(()),
+                "{allowed}"
+            );
+        }
+        for rejected in ["::1", "2001:db8::1", "::ffff:127.0.0.1", "example.invalid"] {
+            assert_eq!(
+                HostPolicy::Ipv4DnsLookup.validate(rejected),
+                Err(wsa_const::ERR_HOST_NOT_FOUND),
+                "{rejected}"
+            );
+        }
+        let ipv6 = std::ffi::CString::new("2001:db8::1").unwrap();
+        assert!(gethostbyname(ipv6.as_ptr()).is_null());
+        assert!(WSAAsyncGetHostByName(null_mut(), 0, ipv6.as_ptr(), null_mut(), 0).is_null());
+    }
+
+    #[test]
+    fn setsockopt_blocks_multicast_membership_joins() {
+        assert!(is_blocked_multicast_sockopt(
+            wsa_const::IPPROTO_IP,
+            wsa_const::IP_ADD_MEMBERSHIP
+        ));
+        assert!(is_blocked_multicast_sockopt(
+            wsa_const::IPPROTO_IP,
+            wsa_const::IP_ADD_SOURCE_MEMBERSHIP
+        ));
+        assert!(is_blocked_multicast_sockopt(
+            wsa_const::IPPROTO_IPV6,
+            wsa_const::IPV6_ADD_MEMBERSHIP
+        ));
+        assert!(is_blocked_multicast_sockopt(
+            wsa_const::IPPROTO_IPV6,
+            wsa_const::MCAST_JOIN_GROUP
+        ));
+        assert!(!is_blocked_multicast_sockopt(0xFFFF, 0x0004)); // SOL_SOCKET / SO_REUSEADDR
+        assert_eq!(
+            setsockopt(
+                0,
+                wsa_const::IPPROTO_IP,
+                wsa_const::IP_ADD_MEMBERSHIP,
+                null(),
+                0
+            ),
+            wsa_const::ERR_SOCKET
+        );
+    }
+
+    #[test]
+    fn defense_in_depth_stubs_block_icmp_arp_media_and_crypt_urls() {
+        assert_eq!(
+            IcmpSendEcho(
+                null_mut(),
+                0x0808_0808,
+                null(),
+                0,
+                null(),
+                null_mut(),
+                0,
+                100
+            ),
+            0
+        );
+        assert_eq!(
+            IcmpSendEcho2(
+                null_mut(),
+                null_mut(),
+                null(),
+                null(),
+                0x0808_0808,
+                null(),
+                0,
+                null(),
+                null_mut(),
+                0,
+                100
+            ),
+            0
+        );
+        assert_eq!(
+            IcmpSendEcho2Ex(
+                null_mut(),
+                null_mut(),
+                null(),
+                null(),
+                0,
+                0x0808_0808,
+                null(),
+                0,
+                null(),
+                null_mut(),
+                0,
+                100
+            ),
+            0
+        );
+        assert_eq!(
+            Icmp6SendEcho2(
+                null_mut(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                0,
+                null(),
+                null_mut(),
+                0,
+                100
+            ),
+            0
+        );
+        let mut mac_len = 6u32;
+        assert_eq!(
+            SendARP(0x0102_0304, 0, null_mut(), &mut mac_len),
+            offline_const::ERROR_NETWORK_UNREACHABLE
+        );
+        assert_eq!(mac_len, 0);
+
+        let mut reader: *mut c_void = 0x1usize as *mut c_void;
+        assert_eq!(
+            MFCreateSourceReaderFromURL(null(), null_mut(), &mut reader),
+            offline_const::MF_E_UNSUPPORTED_SCHEME
+        );
+        assert!(reader.is_null());
+
+        let mut obj: *mut c_void = 0x1usize as *mut c_void;
+        assert_eq!(
+            CryptRetrieveObjectByUrlW(
+                null(),
+                null(),
+                0,
+                0,
+                &mut obj,
+                null_mut(),
+                null(),
+                null_mut(),
+                null_mut()
+            ),
+            0
+        );
+        assert!(obj.is_null());
+        assert_eq!(
+            CryptRetrieveObjectByUrlA(
+                null(),
+                null(),
+                0,
+                0,
+                &mut obj,
+                null_mut(),
+                null(),
+                null_mut(),
+                null_mut()
+            ),
+            0
+        );
+
+        // Verify registry routes all defense-in-depth dynamic GetProcAddress queries.
+        for (dll, sym) in [
+            ("iphlpapi.dll", "IcmpSendEcho"),
+            ("iphlpapi.dll", "IcmpSendEcho2"),
+            ("iphlpapi.dll", "IcmpSendEcho2Ex"),
+            ("iphlpapi.dll", "Icmp6SendEcho2"),
+            ("iphlpapi.dll", "SendARP"),
+            ("mfreadwrite.dll", "MFCreateSourceReaderFromURL"),
+            ("crypt32.dll", "CryptRetrieveObjectByUrlW"),
+            ("crypt32.dll", "CryptRetrieveObjectByUrlA"),
+            ("ws2_32.dll", "setsockopt"),
+            ("ws2_32.dll", "#21"),
+        ] {
+            assert!(
+                crate::registry::lookup(dll, sym).is_some(),
+                "expected HLE lookup for {dll}!{sym}"
+            );
+        }
     }
 }

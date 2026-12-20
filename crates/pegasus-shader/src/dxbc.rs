@@ -38,11 +38,10 @@ impl std::fmt::Debug for FourCC {
 
 impl std::fmt::Display for FourCC {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for &b in &self.0 {
-            let c = if b.is_ascii_graphic() { b as char } else { '.' };
-            write!(f, "{c}")?;
-        }
-        Ok(())
+        let tag = self
+            .0
+            .map(|byte| if byte.is_ascii_graphic() { byte } else { b'.' });
+        f.write_str(std::str::from_utf8(&tag).expect("filtered ASCII tag"))
     }
 }
 
@@ -76,43 +75,34 @@ impl<'a> Container<'a> {
             .ok_or(ShaderError::NotDxbc)?;
         let digest = bytes_at(header, 4)?;
         let version = (u16_at(header, 20)?, u16_at(header, 22)?);
-        let size = u32_at(data, 0x18)? as usize;
-        if size > data.len() || size < HEADER_SIZE {
-            return Err(ShaderError::Malformed("container size disagrees with data"));
-        }
-        let raw = &data[..size];
-        let count = u32_at(raw, 0x1C)? as usize;
-        if count > MAX_PARTS {
-            return Err(ShaderError::Malformed("implausible part count"));
-        }
-        // Read in table order, including aliases. A bad earlier part takes
-        // precedence over a missing later offset.
-        let capacity = count.min((size - HEADER_SIZE) / 4);
-        let mut parts = Vec::with_capacity(capacity);
-        for i in 0..count {
-            let offset = u32_at(raw, HEADER_SIZE + 4 * i)? as usize;
-            // Bound each untrusted integer before adding it to a slice index.
-            let tag = if offset <= size {
-                raw.get(offset..offset + 4)
-            } else {
-                None
-            };
-            let fourcc = tag
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(FourCC)
-                .ok_or(ShaderError::Malformed("part header out of bounds"))?;
-            let part_len = u32_at(raw, offset + 4)? as usize;
-            let part_data_out_of_bounds = ShaderError::Malformed("part data out of bounds");
-            if part_len > size {
-                return Err(part_data_out_of_bounds);
-            }
-            let body = raw
-                .get(offset + 8..offset + 8 + part_len)
-                .ok_or(part_data_out_of_bounds)?;
+        use ShaderError::Malformed;
+        let size = u32_at(header, 0x18)? as usize;
+        let raw = data
+            .get(..size)
+            .filter(|span| span.len() >= HEADER_SIZE)
+            .ok_or(Malformed("container size disagrees with data"))?;
+        let count = match u32_at(header, 0x1C)? as usize {
+            n @ 0..=MAX_PARTS => n,
+            _ => return Err(Malformed("implausible part count")),
+        };
+        // Decode offsets lazily so an earlier bad part outranks a truncated table.
+        let mut table = raw[HEADER_SIZE..].chunks_exact(4);
+        let mut parts = Vec::with_capacity(count.min(table.len()));
+        while parts.len() < count {
+            let entry = table.next().ok_or(Malformed("truncated"))?;
+            let offset = u32_at(entry, 0)? as usize;
+            let (tag, payload) = raw
+                .get(offset..)
+                .and_then(<[u8]>::split_first_chunk::<4>)
+                .ok_or(Malformed("part header out of bounds"))?;
+            let length = u32_at(payload, 0)? as usize;
+            let data = payload[4..]
+                .get(..length)
+                .ok_or(Malformed("part data out of bounds"))?;
             parts.push(Part {
-                fourcc,
+                fourcc: FourCC(*tag),
                 offset,
-                data: body,
+                data,
             });
         }
         Ok(Container {
@@ -125,15 +115,18 @@ impl<'a> Container<'a> {
     }
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
-        self.parts.iter().find(|p| p.fourcc == fourcc)
+        // Aliased entries keep directory precedence.
+        let first = self.parts.iter().position(|entry| entry.fourcc == fourcc)?;
+        self.parts.get(first)
     }
 }
 
 fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N], ShaderError> {
-    data.get(at..)
-        .and_then(<[u8]>::first_chunk)
-        .copied()
-        .ok_or(ShaderError::Malformed("truncated"))
+    let truncated = ShaderError::Malformed("truncated");
+    let Some((_, tail)) = data.split_at_checked(at) else {
+        return Err(truncated);
+    };
+    tail.first_chunk::<N>().copied().ok_or(truncated)
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -168,4 +161,21 @@ fn bounds_and_error_order() {
     assert_eq!(error(&bytes), Malformed("part data out of bounds"));
     bytes[44] = 0;
     assert_eq!(Container::parse(&bytes).unwrap().parts.len(), 2);
+}
+
+#[test]
+fn display_and_duplicate_tags() {
+    let tag = FourCC([b'!', b' ', 0x7f, 0xff]);
+    assert_eq!(format!("{tag:?}"), "!...");
+    let mut bytes = [0u8; 56];
+    bytes[..4].copy_from_slice(b"DXBC");
+    bytes[24] = 56;
+    bytes[28] = 2;
+    bytes[32] = 48;
+    bytes[36] = 40;
+    bytes[40..44].copy_from_slice(&tag.0);
+    bytes[48..52].copy_from_slice(&tag.0);
+    let container = Container::parse(&bytes).unwrap();
+    assert_eq!(container.part(tag).unwrap().offset, 48);
+    assert!(container.part(FourCC::DXIL).is_none());
 }

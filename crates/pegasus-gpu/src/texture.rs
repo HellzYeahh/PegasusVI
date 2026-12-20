@@ -76,12 +76,14 @@ fn resolve_alias_bridge(
     dst_res: &ID3D12Resource,
     host_ctx: &Host,
 ) -> Option<Arc<AliasBridge>> {
-    let mut guard = BRIDGE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(hit) = map.get(&placed_key) {
-        return Some(Arc::clone(hit));
+    {
+        let guard = BRIDGE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(hit) = guard.as_ref().and_then(|map| map.get(&placed_key)) {
+            return Some(Arc::clone(hit));
+        }
     }
 
+    // Perform D3D12 queries, UAV allocation, naming, and logging outside `BRIDGE_CACHE`.
     // SAFETY: Both COM texture pointers are live.
     let (src_d, dst_d) = unsafe { (src_res.GetDesc(), dst_res.GetDesc()) };
     let sub_count = count_subresources(&src_d);
@@ -153,8 +155,13 @@ fn resolve_alias_bridge(
         staging,
         pairs: src_fps.into_iter().zip(dst_fps).collect(),
     });
-    map.insert(placed_key, Arc::clone(&bridge));
-    Some(bridge)
+    let winner = {
+        let mut guard = BRIDGE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        Arc::clone(map.entry(placed_key).or_insert_with(|| Arc::clone(&bridge)))
+    };
+    drop(bridge);
+    Some(winner)
 }
 
 #[inline]

@@ -2,14 +2,20 @@
 //! persistence, Win32 shell/dialog/clipboard utilities, and game launching.
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, FindClose,
+    FindFirstFileW, GetFileInformationByHandleEx, WIN32_FIND_DATAW,
+};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -28,6 +34,82 @@ use crate::settings_io::QuickSettings;
 
 const CF_UNICODETEXT_ID: u32 = 13;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+pub const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+pub const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+pub const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+pub const IO_REPARSE_TAG_PROJFS: u32 = 0x9000_001C;
+
+/// Permits non-redirecting Windows cloud/projection placeholders (`IO_REPARSE_TAG_CLOUD*`
+/// used by OneDrive Known Folder Move and `IO_REPARSE_TAG_PROJFS`), while rejecting symlinks
+/// (`0xA000000C`), junctions/mount points (`0xA0000003`), WSL symlinks (`0xA000001D`), and
+/// all unknown non-cloud reparse tags.
+pub fn is_permitted_reparse_tag(tag: u32) -> bool {
+    if matches!(
+        tag,
+        IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_LX_SYMLINK
+    ) {
+        return false;
+    }
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_PROJFS
+}
+
+/// Returns `true` when `path` is a symlink, junction, or unknown non-cloud reparse point.
+/// Inspects the actual Windows reparse tag via `FindFirstFileW` (`WIN32_FIND_DATAW.dwReserved0`)
+/// whenever `FILE_ATTRIBUTE_REPARSE_POINT` is set.
+pub fn path_is_unsafe_reparse(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return false;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && matches!(wide.last().copied(), Some(0x5C | 0x2F)) {
+        wide.pop();
+    }
+    wide.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is writable for the duration of the call.
+    let Ok(handle) = (unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }) else {
+        return true;
+    };
+    // SAFETY: `handle` was returned by `FindFirstFileW`.
+    let _ = unsafe { FindClose(handle) };
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return false;
+    }
+    !is_permitted_reparse_tag(data.dwReserved0)
+}
+
+/// Handle-backed TOCTOU-free reparse check using `GetFileInformationByHandleEx(FileAttributeTagInfo)`.
+pub fn handle_is_unsafe_reparse(file: &File, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return false;
+    }
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file` owns a live Win32 handle and `info` is writable.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok.is_err() {
+        return true;
+    }
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return false;
+    }
+    !is_permitted_reparse_tag(info.ReparseTag)
+}
 
 /// Launcher-specific preferences stored in `<runtime_root>\pegasus-launcher.ini`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,13 +211,14 @@ impl LauncherConfig {
         );
         fs::write(&ini_path, body).with_context(|| format!("writing {}", ini_path.display()))?;
 
-        // Also keep `game-dir.txt` synced if a valid game directory is configured and doesn't
-        // contradict an existing valid file.
+        // Keep `game-dir.txt` synced whenever `self.game_dir` points to a valid title directory.
         if let Some(gd) = &self.game_dir {
             if gd.join("game_scarlett_master.exe").is_file() {
                 let gdf = runtime_root.join("game-dir.txt");
-                if !gdf.is_file() {
-                    let _ = fs::write(&gdf, format!("{}\r\n", gd.display()));
+                let desired_str = gd.to_string_lossy();
+                let existing = fs::read_to_string(&gdf).ok();
+                if existing.as_deref().map(str::trim) != Some(desired_str.as_ref()) {
+                    let _ = fs::write(&gdf, format!("{desired_str}\r\n"));
                 }
             }
         }
@@ -146,6 +229,18 @@ impl LauncherConfig {
         let p = self.game_dir.as_ref()?.join("game_scarlett_master.exe");
         p.is_file().then_some(p)
     }
+}
+
+fn detect_sibling_runtime(exe_dir: &Path) -> Option<PathBuf> {
+    for ancestor in exe_dir.ancestors().take(5) {
+        for folder in ["pegasus-v3", "pegasus-v2"] {
+            let candidate = ancestor.join(folder);
+            if candidate.join("bin").join("pegasus.exe").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Resolves the PegasusVI runtime root directory (where `bin\pegasus.exe`, `cache\`, and `data\` live).
@@ -166,12 +261,9 @@ pub fn resolve_runtime_root(override_dir: Option<&Path>) -> PathBuf {
                     return parent.to_path_buf();
                 }
             }
-            // During dev runs from `PegasusVI-v2/target/...`, detect sibling `pegasus-v2` if present.
-            for ancestor in exe_dir.ancestors().take(5) {
-                let candidate = ancestor.join("pegasus-v2");
-                if candidate.join("bin").join("pegasus.exe").is_file() {
-                    return candidate;
-                }
+            // During dev runs from `PegasusVI-v2/target/...`, detect sibling `pegasus-v3` then `pegasus-v2`.
+            if let Some(sibling) = detect_sibling_runtime(exe_dir) {
+                return sibling;
             }
             return exe_dir.to_path_buf();
         }
@@ -306,6 +398,76 @@ pub fn prepare_command(
     Ok(cmd)
 }
 
+/// Quote-aware argument tokenizer for `extra_args` so Windows paths with spaces
+/// (e.g. `-log "C:\My Games\out.log"` or `--dir="C:\My Games"`) stay intact.
+pub fn split_extra_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => {
+                if ch == '\\' {
+                    let mut slashes = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        slashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        for _ in 0..(slashes / 2) {
+                            current.push('\\');
+                        }
+                        if slashes % 2 == 1 {
+                            chars.next();
+                            current.push('"');
+                        } else {
+                            chars.next();
+                            quote = None;
+                        }
+                    } else {
+                        for _ in 0..slashes {
+                            current.push('\\');
+                        }
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    args
+}
+
 /// The launcher tracks this child until exit so preparation cannot overlap Play.
 pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings) -> Result<Child> {
     let (mut cmd, title_exe) = runtime_command(runtime_root, cfg)?;
@@ -323,7 +485,7 @@ pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings
     if cfg.skip_intro {
         cmd.arg("-skipToIIS");
     }
-    for extra in cfg.extra_args.split_whitespace() {
+    for extra in split_extra_args(&cfg.extra_args) {
         cmd.arg(extra);
     }
 
@@ -524,4 +686,104 @@ pub fn unix_secs_to_ymd_hms(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
     (year, m, d, hh, mm, ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reparse_tag_classification_permits_onedrive_cloud_and_projfs_only() {
+        for tag in [
+            IO_REPARSE_TAG_CLOUD,
+            0x9000_101A,
+            0x9000_601A,
+            0x9000_F01A,
+            IO_REPARSE_TAG_PROJFS,
+        ] {
+            assert!(is_permitted_reparse_tag(tag), "{tag:#x}");
+        }
+        for tag in [
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+            IO_REPARSE_TAG_LX_SYMLINK,
+            0x8000_001B,
+            0x9000_0000,
+            0,
+        ] {
+            assert!(!is_permitted_reparse_tag(tag), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn split_extra_args_preserves_quoted_paths_and_embedded_quotes() {
+        assert_eq!(
+            split_extra_args(
+                r#"-log "C:\My Games\GTA VI\out.log" --flag="a b" 'single arg' "" plain"#
+            ),
+            vec![
+                "-log",
+                r"C:\My Games\GTA VI\out.log",
+                "--flag=a b",
+                "single arg",
+                "",
+                "plain",
+            ]
+        );
+        assert_eq!(
+            split_extra_args(r#"-msg "say \"hi\"" -dir "C:\My Dir\\""#),
+            vec!["-msg", r#"say "hi""#, "-dir", r"C:\My Dir\"]
+        );
+    }
+
+    #[test]
+    fn sibling_runtime_prefers_pegasus_v3_over_v2() {
+        let base = std::env::temp_dir().join(format!("pegasus-sibling-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let exe_dir = base.join("PegasusVI-v2/target/release");
+        let v2 = base.join("pegasus-v2");
+        let v3 = base.join("pegasus-v3");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(v2.join("bin")).unwrap();
+        fs::write(v2.join("bin/pegasus.exe"), b"v2").unwrap();
+        assert_eq!(detect_sibling_runtime(&exe_dir), Some(v2.clone()));
+
+        fs::create_dir_all(v3.join("bin")).unwrap();
+        fs::write(v3.join("bin/pegasus.exe"), b"v3").unwrap();
+        assert_eq!(detect_sibling_runtime(&exe_dir), Some(v3));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_updates_game_dir_txt_when_valid_game_dir_changes() {
+        let base =
+            std::env::temp_dir().join(format!("pegasus-gamedir-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rt = base.join("rt");
+        let g1 = base.join("game1");
+        let g2 = base.join("game2");
+        for d in [&rt, &g1, &g2] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(g1.join("game_scarlett_master.exe"), b"g1").unwrap();
+        fs::write(g2.join("game_scarlett_master.exe"), b"g2").unwrap();
+
+        let mut cfg = LauncherConfig {
+            game_dir: Some(g1.clone()),
+            ..Default::default()
+        };
+        cfg.save(&rt).unwrap();
+        assert_eq!(
+            fs::read_to_string(rt.join("game-dir.txt")).unwrap().trim(),
+            g1.to_string_lossy()
+        );
+
+        cfg.game_dir = Some(g2.clone());
+        cfg.save(&rt).unwrap();
+        assert_eq!(
+            fs::read_to_string(rt.join("game-dir.txt")).unwrap().trim(),
+            g2.to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }

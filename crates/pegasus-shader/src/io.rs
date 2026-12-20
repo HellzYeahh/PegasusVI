@@ -205,42 +205,37 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         attributes,
         origins: None,
     };
-    for (b, block) in p.blocks.iter().enumerate() {
-        for (i, inst) in block.insts.iter().enumerate() {
-            let site = (b, i);
-            let unsupported = |what| ShaderError::Unsupported {
-                offset: inst.machine.offset,
-                what,
-            };
-            match &inst.fields {
-                Fields::Exp {
+    for (site, inst) in p.instruction_sites() {
+        let unsupported = |what| ShaderError::Unsupported {
+            offset: inst.machine.offset,
+            what,
+        };
+        match &inst.fields {
+            Fields::Exp {
+                target,
+                src,
+                compr,
+                done,
+                ..
+            } => {
+                let target = export_target(*target, params).map_err(unsupported)?;
+                let values = src.map(|op| vector_read(inst, op.as_ref()));
+                io.exports.push(Export {
+                    site,
                     target,
-                    src,
-                    compr,
-                    done,
-                    ..
-                } => {
-                    let target = export_target(*target, params).map_err(unsupported)?;
-                    let values = src.map(|op| vector_read(inst, op.as_ref()));
-                    io.exports.push(Export {
-                        site,
-                        target,
-                        values,
-                        compressed: *compr,
-                        done: *done,
-                    });
-                }
-                Fields::Vintrp { .. } => interpolation
-                    .record(inst, site, &mut io)
-                    .map_err(unsupported)?,
-                Fields::Valu(_) if inst.name().starts_with("v_interp_") => {
-                    interpolation
-                        .record(inst, site, &mut io)
-                        .map_err(unsupported)?;
-                }
-                _ => {}
+                    values,
+                    compressed: *compr,
+                    done: *done,
+                });
+                continue;
             }
+            Fields::Vintrp { .. } => {}
+            Fields::Valu(_) if inst.name().starts_with("v_interp_") => {}
+            _ => continue,
         }
+        interpolation
+            .record(inst, site, &mut io)
+            .map_err(unsupported)?;
     }
     Ok(io)
 }
@@ -530,12 +525,11 @@ impl Interpolation<'_> {
             let Operand::Vector { reg, .. } = *weight else {
                 return Err(MISSING_FIRST);
             };
-            if other != attr {
-                return Err("interpolation halves of different attributes");
-            }
-            if kind.is_some() && barycentric(&io.inputs, producer.read(Reg::V(reg)), 0) != kind {
-                kind = None;
-            }
+            kind = match (other == attr, kind) {
+                (false, _) => return Err("interpolation halves of different attributes"),
+                (true, current) => current
+                    .filter(|&k| barycentric(&io.inputs, producer.read(Reg::V(reg)), 0) == Some(k)),
+            };
         }
 
         let result = if let Some(barycentric) = kind {

@@ -39,7 +39,7 @@ struct FfxUpscaleDispatchDesc {
     header: ffx::FfxHeader,
     cmd_list: *mut c_void,
     /// `[color, depth, motion_vectors, exposure, reactive, transparency_and_comp, output]`.
-    surfaces: [ffx::FfxResource; 7],
+    surfaces: [ffx::FfxResource; SURFACE_COUNT],
     jitter_px: [f32; 2],
     mv_scale: [f32; 2],
     render_dims: [u32; 2],
@@ -65,7 +65,43 @@ const _FFX_UPSCALE_ABI: () = {
 };
 
 const SLOT_OUTPUT: usize = 6;
-const MANDATORY_INPUTS: [usize; 3] = [0, 1, 2];
+const SURFACE_COUNT: usize = SLOT_OUTPUT + 1;
+const REQUIRED: [usize; 4] = [0, 1, 2, SLOT_OUTPUT];
+
+fn resolve_surfaces<T>(mut resolve: impl FnMut(usize, bool) -> T) -> [T; SURFACE_COUNT] {
+    std::array::from_fn(|slot| resolve(slot, slot == SLOT_OUTPUT))
+}
+
+fn missing_slots<T>(surfaces: &[Option<T>; SURFACE_COUNT]) -> impl Iterator<Item = usize> + '_ {
+    REQUIRED
+        .into_iter()
+        .filter(|&slot| surfaces[slot].is_none())
+}
+
+#[test]
+fn surfaces_resolve_in_order_and_allow_optional_gaps() {
+    let mut order = Vec::new();
+    let mut surfaces = resolve_surfaces(|slot, output| {
+        order.push((slot, output));
+        (slot < 3 || output).then_some(slot)
+    });
+    assert_eq!(
+        order,
+        [
+            (0, false),
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, false),
+            (5, false),
+            (6, true)
+        ]
+    );
+    assert_eq!(missing_slots(&surfaces).next(), None);
+    surfaces[1] = None;
+    surfaces[6] = None;
+    assert!(missing_slots(&surfaces).eq([1, 6]));
+}
 
 const FLAG_MV_DISPLAY_RES: u32 = 1 << 1;
 const FLAG_MV_JITTERED: u32 = 1 << 2;
@@ -75,19 +111,18 @@ static INIT_RESULT: OnceLock<Result<String, String>> = OnceLock::new();
 
 /// Loads the FidelityFX runtime and verifies at least one upscaler provider exists.
 pub fn load_ffx_upscaler() -> Result<String, String> {
-    // one-time FSR readiness check
-    INIT_RESULT
-        .get_or_init(|| {
-            let summary = ffx::load_once()?;
-            let providers = ffx::versions(ffx::CREATE_UPSCALE);
-            if providers.is_empty() {
-                return Err(format!(
-                    "FidelityFX runtime exposes no upscaler on this GPU ({summary})"
-                ));
-            }
-            Ok(summary)
-        })
-        .clone()
+    INIT_RESULT.get_or_init(probe_upscaler).clone()
+}
+
+fn probe_upscaler() -> Result<String, String> {
+    let summary = ffx::load_once()?;
+    if ffx::versions(ffx::CREATE_UPSCALE).is_empty() {
+        Err(format!(
+            "FidelityFX runtime exposes no upscaler on this GPU ({summary})"
+        ))
+    } else {
+        Ok(summary)
+    }
 }
 
 /// Returns whether the FSR upscaler backend initialized successfully.
@@ -155,13 +190,10 @@ unsafe extern "C" fn on_ffx_message(severity: u32, utf16_ptr: *const u16) {
     if utf16_ptr.is_null() || MSG_COUNT.fetch_add(1, Ordering::Relaxed) >= 50 {
         return;
     }
-    let mut len = 0usize;
-    // SAFETY: runtime-supplied NUL-terminated UTF-16 diagnostic message.
-    while unsafe { utf16_ptr.add(len).read() } != 0 {
-        len += 1;
-    }
-    // SAFETY: slice length verified up to NUL terminator.
-    let msg = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(utf16_ptr, len) });
+    let message = windows::core::PCWSTR(utf16_ptr);
+    // SAFETY: the runtime supplies a terminated message for the duration of this callback.
+    let units = unsafe { message.as_wide() };
+    let msg = String::from_utf16_lossy(units);
     let level = if severity == 0 { "error" } else { "warning" };
     tracing::warn!(level, text = msg.trim_end(), "pegasus fsr runtime message");
 }
@@ -169,21 +201,36 @@ unsafe extern "C" fn on_ffx_message(severity: u32, utf16_ptr: *const u16) {
 fn find_chained_version(guest_desc: *const u8) -> Option<u32> {
     // SAFETY: caller supplies a valid `FfxUpscaleCreateDesc` starting with `ffx::FfxHeader`.
     let mut cursor = unsafe { guest_desc.cast::<ffx::FfxHeader>().read_unaligned() }.next;
-    for _ in 0..8 {
-        if cursor.is_null() {
-            return None;
-        }
-        // SAFETY: chained descriptor node in title memory.
-        let hdr = unsafe { cursor.read_unaligned() };
-        if hdr.kind == ffx::CREATE_UPSCALE_VERSION {
-            // SAFETY: node matches `FfxUpscaleVersionDesc`.
-            return Some(
-                unsafe { cursor.cast::<FfxUpscaleVersionDesc>().read_unaligned() }.header_version,
-            );
-        }
-        cursor = hdr.next;
+    // Advance only when consuming a node. Even a cyclic chain ends at the budget.
+    let headers = std::iter::from_fn(|| {
+        let node = std::ptr::NonNull::new(cursor)?;
+        // SAFETY: descriptor nodes may be unaligned in title memory.
+        let header = unsafe { node.read_unaligned() };
+        cursor = header.next;
+        Some((node, header.kind))
+    });
+    let (node, _) = headers
+        .take(8)
+        .find(|&(_, kind)| kind == ffx::CREATE_UPSCALE_VERSION)?;
+    // SAFETY: the matching node carries the version descriptor.
+    Some(unsafe { node.cast::<FfxUpscaleVersionDesc>().read_unaligned() }.header_version)
+}
+
+#[test]
+fn version_search_stops_after_eight_links() {
+    let mut root = ffx::FfxHeader::of_kind(ffx::CREATE_UPSCALE);
+    let mut nodes: [_; 9] = std::array::from_fn(|_| FfxUpscaleVersionDesc {
+        header: ffx::FfxHeader::of_kind(0),
+        header_version: 17,
+    });
+    for i in 1..nodes.len() {
+        nodes[i - 1].header.next = (&raw mut nodes[i]).cast();
     }
-    None
+    nodes[8].header.kind = ffx::CREATE_UPSCALE_VERSION;
+    root.next = (&raw mut nodes[0]).cast();
+    assert_eq!(find_chained_version((&raw const root).cast()), None);
+    root.next = (&raw mut nodes[1]).cast();
+    assert_eq!(find_chained_version((&raw const root).cast()), Some(17));
 }
 
 /// Creates a host FidelityFX upscaler context mirroring the title's `ffxCreateContextDescUpscale`.
@@ -367,15 +414,15 @@ pub(crate) fn dispatch(
             }
         };
 
-        let mut bracketed: Vec<(usize, u32, u32)> = Vec::new();
-        for idx in 0..7 {
+        let mut bracketed = [None; SURFACE_COUNT];
+        for (idx, pair) in bracketed.iter_mut().enumerate() {
             if !guest_ptrs[idx].is_null()
                 && crate::resource::host_side(guest_ptrs[idx]).is_some()
                 && (src.surfaces[idx].state & required_state(idx)) == 0
             {
                 let before = ffx_state_to_d3d12_legacy(src.surfaces[idx].state);
                 let during = ffx_state_to_d3d12_legacy(required_state(idx));
-                bracketed.push((idx, before, during));
+                *pair = Some((before, during));
                 crate::barriers::title_transition(
                     cmd_list,
                     guest_ptrs[idx] as usize,
@@ -386,28 +433,20 @@ pub(crate) fn dispatch(
             }
         }
 
-        let host_surfaces: Vec<_> = (0..7)
-            .map(|idx| {
-                if idx == SLOT_OUTPUT {
-                    crate::dlss::output_resource(cmd_list, guest_ptrs[idx])
-                } else {
-                    crate::dlss::input_resource(cmd_list, guest_ptrs[idx])
-                }
-            })
-            .collect();
+        let host_surfaces = resolve_surfaces(|idx, output| {
+            if output {
+                crate::dlss::output_resource(cmd_list, guest_ptrs[idx])
+            } else {
+                crate::dlss::input_resource(cmd_list, guest_ptrs[idx])
+            }
+        });
 
-        let missing: Vec<usize> = MANDATORY_INPUTS
-            .into_iter()
-            .chain([SLOT_OUTPUT])
-            .filter(|&idx| host_surfaces[idx].is_none())
-            .collect();
-
-        let dispatch_rc = if missing.is_empty() {
+        let dispatch_rc = if missing_slots(&host_surfaces).next().is_none() {
             let mut patched = src;
             patched.header.next = std::ptr::null_mut();
             patched.cmd_list = cmd_list.d3d_list().as_raw();
             for (idx, dst_slot) in patched.surfaces.iter_mut().enumerate() {
-                let effective_state = if bracketed.iter().any(|b| b.0 == idx) {
+                let effective_state = if bracketed[idx].is_some() {
                     required_state(idx)
                 } else {
                     src.surfaces[idx].state
@@ -437,6 +476,7 @@ pub(crate) fn dispatch(
             STAT_SKIPPED.fetch_add(1, Ordering::Relaxed);
             static WARNED_MISSING: atomic::AtomicBool = atomic::AtomicBool::new(false);
             if !WARNED_MISSING.swap(true, Ordering::Relaxed) {
+                let missing: Vec<_> = missing_slots(&host_surfaces).collect();
                 tracing::warn!(missing = ?missing, "pegasus fsr: skipped dispatch due to missing host surface(s)");
             }
             None
@@ -468,7 +508,10 @@ pub(crate) fn dispatch(
             crate::dlssfg::dispatched(cmd_list, title_list, &fg_packet);
         }
 
-        for &(idx, before, during) in &bracketed {
+        for (idx, pair) in bracketed.into_iter().enumerate() {
+            let Some((before, during)) = pair else {
+                continue;
+            };
             crate::barriers::title_transition(
                 cmd_list,
                 guest_ptrs[idx] as usize,

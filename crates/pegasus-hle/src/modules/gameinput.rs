@@ -545,7 +545,15 @@ fn filter_diagnostic_hotkeys(mut held_keys: Vec<KeyState>) -> Vec<KeyState> {
 struct MenuPollSnapshot {
     menu_mask: u32,
     digital_buttons: u32,
-    held_vks: Vec<u8>,
+    held_vks: [u8; 32],
+    held_vks_len: usize,
+}
+
+impl MenuPollSnapshot {
+    #[inline]
+    fn held_vks(&self) -> &[u8] {
+        &self.held_vks[..self.held_vks_len]
+    }
 }
 
 fn vk_to_menu_action(vk: u8) -> u32 {
@@ -607,9 +615,13 @@ fn pad_to_menu_actions(pad: &PadState) -> u32 {
 
 fn extract_menu_poll(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> MenuPollSnapshot {
     let mut menu_mask = 0u32;
-    let mut held_vks = Vec::with_capacity(keys.len());
+    let mut held_vks = [0u8; 32];
+    let mut held_vks_len = 0usize;
     for ks in keys {
-        held_vks.push(ks.virtual_key);
+        if held_vks_len < held_vks.len() {
+            held_vks[held_vks_len] = ks.virtual_key;
+            held_vks_len += 1;
+        }
         menu_mask |= vk_to_menu_action(ks.virtual_key);
     }
     let mut digital_buttons = 0u32;
@@ -621,6 +633,7 @@ fn extract_menu_poll(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> Menu
         menu_mask,
         digital_buttons,
         held_vks,
+        held_vks_len,
     }
 }
 
@@ -628,7 +641,7 @@ fn extract_menu_poll(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> Menu
 /// owns input so title pads, keys, and mapped mouse buttons stay neutral.
 fn poll_settings_menu(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     let snap = extract_menu_poll(pads, keys);
-    crate::settings::input_with_state(snap.menu_mask, snap.digital_buttons, &snap.held_vks)
+    crate::settings::input_with_state(snap.menu_mask, snap.digital_buttons, snap.held_vks())
 }
 
 #[cfg(test)]
@@ -654,13 +667,13 @@ fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
         let swallow = crate::settings::CloseHold::start(
             snap_close.menu_mask,
             snap_close.digital_buttons,
-            &snap_close.held_vks,
+            snap_close.held_vks(),
             base,
         );
         assert!(swallow.active(
             snap_close.menu_mask,
             snap_close.digital_buttons,
-            &snap_close.held_vks,
+            snap_close.held_vks(),
             shortly,
         ));
 
@@ -672,7 +685,7 @@ fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
         assert!(!swallow.active(
             snap_drift.menu_mask,
             snap_drift.digital_buttons,
-            &snap_drift.held_vks,
+            snap_drift.held_vks(),
             shortly,
         ));
 
@@ -692,22 +705,36 @@ fn menu_poll_separates_analog_drift_from_digital_button_swallow() {
         let chord_swallow = crate::settings::CloseHold::start(
             snap_chord.menu_mask,
             snap_chord.digital_buttons,
-            &snap_chord.held_vks,
+            snap_chord.held_vks(),
             base,
         );
         assert!(chord_swallow.active(
             snap_chord.menu_mask,
             snap_chord.digital_buttons,
-            &snap_chord.held_vks,
+            snap_chord.held_vks(),
             base + Duration::from_secs(1),
         ));
         assert!(!chord_swallow.active(
             snap_chord.menu_mask,
             snap_chord.digital_buttons,
-            &snap_chord.held_vks,
+            snap_chord.held_vks(),
             base + crate::settings::SWALLOW_MAX,
         ));
     }
+
+    // Stack-backed held_vks caps cleanly at 32 entries while still evaluating menu actions for all keys.
+    let mut keys = Vec::new();
+    for i in 0..40u8 {
+        keys.push(KeyState {
+            scan_code: 0,
+            code_point: 0,
+            virtual_key: if i == 35 { 0x1B } else { 0x41 },
+            dead_key: false,
+        });
+    }
+    let snap = extract_menu_poll(&[None, None, None, None], &keys);
+    assert_eq!(snap.held_vks().len(), 32);
+    assert_eq!(snap.menu_mask, crate::settings::BACK);
 }
 
 // ============================================================================

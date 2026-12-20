@@ -9,30 +9,41 @@ pub mod dlss_packs;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use walkdir::WalkDir;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_core::{PCWSTR, w};
 
 use crate::crypto::sha256_file;
 use crate::json::{self, JsonValue};
-use crate::runtime::{format_timestamp_compact, format_timestamp_display, str_to_wide_null};
+use crate::runtime::{
+    format_timestamp_compact, format_timestamp_display, path_is_unsafe_reparse, str_to_wide_null,
+};
 use crate::zip_extract;
 
 pub const GTAHUB_API_RELEASES_URL: &str =
     "https://git.gtahub.st/api/v1/repos/HellzYeahh/PegasusVI/releases";
+pub const GITHUB_API_RELEASES_URL: &str =
+    "https://api.github.com/repos/HellzYeahh/PegasusVI/releases";
+pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "git.gtahub.st",
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+const MAX_REDIRECT_HOPS: usize = 5;
+const SNAPSHOT_ADDED_MANIFEST: &str = ".pegasus-added-files.txt";
 fn user_agent() -> String {
     format!(
         "PegasusVI-Launcher/{} (Windows; Native WinHTTP)",
@@ -65,8 +76,16 @@ impl ReleaseInfo {
             n.ends_with(".zip")
                 && !n.contains("dlss")
                 && !n.contains("fsr")
+                && !n.contains("xess")
+                && !n.contains("optional")
                 && !n.contains("source")
         })
+    }
+
+    pub fn checksums_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
     }
 
     pub fn dlss_srfg_asset(&self) -> Option<&ReleaseAsset> {
@@ -116,6 +135,41 @@ pub fn is_newer_version(remote_tag: &str, local_ver: &str) -> bool {
         (Some(r), Some(l)) => r > l,
         _ => false,
     }
+}
+
+/// Selects the latest release by parsed [`SemVer`], preferring stable releases matching
+/// this launcher's major series, then any stable release, then highest SemVer overall.
+pub fn select_latest_release(releases: &[ReleaseInfo]) -> Option<&ReleaseInfo> {
+    let local_major = parse_semver(pegasus_core::VERSION).map(|v| v.major);
+    if let Some(major) = local_major {
+        if let Some(found) = releases
+            .iter()
+            .filter(|r| !r.prerelease)
+            .filter_map(|r| {
+                parse_semver(&r.tag_name)
+                    .filter(|v| v.major == major)
+                    .map(|v| (v, r))
+            })
+            .max_by_key(|(v, _)| *v)
+            .map(|(_, r)| r)
+        {
+            return Some(found);
+        }
+    }
+    releases
+        .iter()
+        .filter(|r| !r.prerelease)
+        .filter_map(|r| parse_semver(&r.tag_name).map(|v| (v, r)))
+        .max_by_key(|(v, _)| *v)
+        .map(|(_, r)| r)
+        .or_else(|| {
+            releases
+                .iter()
+                .filter_map(|r| parse_semver(&r.tag_name).map(|v| (v, r)))
+                .max_by_key(|(v, _)| *v)
+                .map(|(_, r)| r)
+        })
+        .or_else(|| releases.first())
 }
 
 /// Parses embedded SHA-256 checksums from a Forgejo/GitHub release markdown body
@@ -242,10 +296,15 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl> {
     let rest = url
         .strip_prefix("https://")
         .context("only HTTPS URLs are permitted by PegasusVI updater")?;
-    let (authority, path_and_query) = match rest.find('/') {
+    let split_idx = rest.find(['/', '?']);
+    let (authority, path_and_query) = match split_idx {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], &rest[idx..]),
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if authority.contains(['@', '\\', ' ', '\t', '\r', '\n', '#']) {
+        bail!("invalid authority in URL: {url}");
+    }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().context("invalid URL port")?),
         None => (authority, 443),
@@ -253,11 +312,82 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl> {
     if host.is_empty() {
         bail!("empty host in URL: {url}");
     }
+    let path_and_query = if path_and_query.starts_with('/') {
+        path_and_query.to_owned()
+    } else {
+        format!("/{path_and_query}")
+    };
     Ok(ParsedHttpsUrl {
         host: host.to_owned(),
         port,
-        path_and_query: path_and_query.to_owned(),
+        path_and_query,
     })
+}
+
+fn is_allowed_download_host(host: &str) -> bool {
+    ALLOWED_DOWNLOAD_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+fn validate_allowed_https_url(url: &str) -> Result<ParsedHttpsUrl> {
+    let parsed = parse_https_url(url)?;
+    ensure!(
+        parsed.port == 443 && is_allowed_download_host(&parsed.host),
+        "Refused untrusted host or non-443 port: {}",
+        parsed.host
+    );
+    Ok(parsed)
+}
+
+fn resolve_redirect_url(current: &ParsedHttpsUrl, location: &str) -> Result<String> {
+    let loc = location.trim();
+    ensure!(!loc.is_empty(), "Empty HTTP redirect Location header");
+    if loc.starts_with("https://") {
+        let _ = validate_allowed_https_url(loc)?;
+        return Ok(loc.to_owned());
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        let target = format!("https://{}{loc}", current.host);
+        let _ = validate_allowed_https_url(&target)?;
+        return Ok(target);
+    }
+    bail!("Refused non-HTTPS or cross-scheme redirect target");
+}
+
+unsafe fn query_location_header(request: *mut core::ffi::c_void) -> Result<String> {
+    let mut byte_len: u32 = 0;
+    // SAFETY: Queries required byte size of the UTF-16 `Location` response header.
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            None,
+            &mut byte_len,
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(
+        byte_len > 0 && byte_len <= 16 * 1024,
+        "Missing or oversized HTTP Location header"
+    );
+    let mut wide = vec![0u16; (byte_len as usize / 2) + 1];
+    // SAFETY: `wide` owns `byte_len`+ writable bytes for WinHTTP to fill.
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(wide.as_mut_ptr().cast()),
+            &mut byte_len,
+            std::ptr::null_mut(),
+        )
+        .context("reading HTTP Location header")?;
+    }
+    let count = (byte_len as usize / 2).min(wide.len());
+    let text = String::from_utf16_lossy(&wide[..count]);
+    Ok(text.trim_end_matches('\0').to_owned())
 }
 
 struct WinHttpHandle(*mut core::ffi::c_void);
@@ -278,7 +408,8 @@ enum RequestPolicy {
     Pinned { max_bytes: u64 },
 }
 
-/// Streams an HTTPS GET response via native Windows WinHTTP into `sink`, reporting live bytes.
+/// Streams an HTTPS GET response via native Windows WinHTTP into `sink`, reporting live bytes
+/// and following up to 5 HTTPS redirects strictly within [`ALLOWED_DOWNLOAD_HOSTS`].
 fn winhttp_get_stream<W, F>(
     url: &str,
     sink: &mut W,
@@ -287,14 +418,11 @@ fn winhttp_get_stream<W, F>(
     mut on_progress: F,
 ) -> Result<u64>
 where
-    W: Write,
+    W: Write + ?Sized,
     F: FnMut(u64, u64),
 {
-    let parsed = parse_https_url(url)?;
     let ua = user_agent();
     let ua_w = str_to_wide_null(&ua);
-    let host_w = str_to_wide_null(&parsed.host);
-    let path_w = str_to_wide_null(&parsed.path_and_query);
 
     // SAFETY: Standard WinHTTP session -> connect -> request -> read lifecycle with RAII cleanup.
     unsafe {
@@ -310,126 +438,167 @@ where
         }
         let session = WinHttpHandle(h_session);
 
-        let h_connect = WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), parsed.port, 0);
-        if h_connect.is_null() {
-            bail!("WinHttpConnect failed for {}", parsed.host);
-        }
-        let connect = WinHttpHandle(h_connect);
+        let mut current_url = url.to_owned();
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Download cancelled by user");
+            }
+            let parsed = validate_allowed_https_url(&current_url)?;
+            let host_w = str_to_wide_null(&parsed.host);
+            let path_w = str_to_wide_null(&parsed.path_and_query);
 
-        let h_request = WinHttpOpenRequest(
-            connect.0,
-            w!("GET"),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if h_request.is_null() {
-            bail!("WinHttpOpenRequest failed for {}", parsed.path_and_query);
-        }
-        let request = WinHttpHandle(h_request);
-        if matches!(policy, RequestPolicy::Pinned { .. }) {
+            let h_connect = WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), parsed.port, 0);
+            if h_connect.is_null() {
+                bail!("WinHttpConnect failed for {}", parsed.host);
+            }
+            let connect = WinHttpHandle(h_connect);
+
+            let h_request = WinHttpOpenRequest(
+                connect.0,
+                w!("GET"),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if h_request.is_null() {
+                bail!("WinHttpOpenRequest failed for {}", parsed.path_and_query);
+            }
+            let request = WinHttpHandle(h_request);
+
+            // Disable automatic OS redirect following so every redirect hop is explicitly
+            // validated against HTTPS and `ALLOWED_DOWNLOAD_HOSTS`.
             WinHttpSetOption(
                 Some(request.0),
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
             )
-            .context("Could not disable GTAHub redirects")?;
+            .context("Could not enforce manual HTTPS redirect policy")?;
             WinHttpSetTimeouts(request.0, 10_000, 10_000, 15_000, 30_000)?;
-        }
 
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
-            .context("WinHttpSendRequest failed (check internet connectivity)")?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-            .context("WinHttpReceiveResponse failed")?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+                .context("WinHttpSendRequest failed (check internet connectivity)")?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+                .context("WinHttpReceiveResponse failed")?;
 
-        let mut status_code: u32 = 0;
-        let mut status_len: u32 = size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status_code).cast()),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-        .context("reading HTTP status code")?;
-        if matches!(policy, RequestPolicy::Pinned { .. }) && status_code != 200 {
-            bail!("GTAHub returned HTTP {status_code}. Redirects are disabled.");
-        }
-        if !(200..300).contains(&status_code) {
-            bail!("GTAHub returned HTTP {status_code} for {url}");
-        }
-
-        let mut content_len: u32 = 0;
-        let mut cl_len: u32 = size_of::<u32>() as u32;
-        let total_bytes = if WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut content_len).cast()),
-            &mut cl_len,
-            std::ptr::null_mut(),
-        )
-        .is_ok()
-        {
-            u64::from(content_len)
-        } else {
-            0
-        };
-
-        if matches!(policy, RequestPolicy::Pinned { max_bytes } if total_bytes > max_bytes) {
-            bail!("GTAHub download exceeds size limit");
-        }
-        let mut buf = [0u8; 64 * 1024];
-        let mut downloaded = 0u64;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("Download cancelled by user");
-            }
-            let mut bytes_read: u32 = 0;
-            WinHttpReadData(
+            let mut status_code: u32 = 0;
+            let mut status_len: u32 = size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
                 request.0,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut bytes_read,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&raw mut status_code).cast()),
+                &mut status_len,
+                std::ptr::null_mut(),
             )
-            .context("WinHttpReadData failed")?;
-            if bytes_read == 0 {
-                break;
+            .context("reading HTTP status code")?;
+
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECT_HOPS {
+                    bail!("Too many HTTP redirects (max {MAX_REDIRECT_HOPS})");
+                }
+                let location = query_location_header(request.0)?;
+                current_url = resolve_redirect_url(&parsed, &location)?;
+                continue;
             }
-            downloaded += u64::from(bytes_read);
-            if matches!(policy, RequestPolicy::Pinned { max_bytes } if downloaded > max_bytes) {
-                bail!("GTAHub download exceeds size limit");
+
+            if matches!(policy, RequestPolicy::Pinned { .. }) && status_code != 200 {
+                bail!(
+                    "Release host returned HTTP {status_code} for {}",
+                    parsed.host
+                );
             }
-            sink.write_all(&buf[..bytes_read as usize])?;
-            on_progress(downloaded, total_bytes);
+            if !(200..300).contains(&status_code) {
+                bail!("Release host returned HTTP {status_code} for {current_url}");
+            }
+
+            let mut content_len: u32 = 0;
+            let mut cl_len: u32 = size_of::<u32>() as u32;
+            let total_bytes = if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&raw mut content_len).cast()),
+                &mut cl_len,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+            {
+                u64::from(content_len)
+            } else {
+                0
+            };
+
+            if matches!(policy, RequestPolicy::Pinned { max_bytes } if total_bytes > max_bytes) {
+                bail!("Download exceeds size limit");
+            }
+            let mut buf = [0u8; 64 * 1024];
+            let mut downloaded = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Download cancelled by user");
+                }
+                let mut bytes_read: u32 = 0;
+                WinHttpReadData(
+                    request.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut bytes_read,
+                )
+                .context("WinHttpReadData failed")?;
+                if bytes_read == 0 {
+                    break;
+                }
+                downloaded += u64::from(bytes_read);
+                if matches!(policy, RequestPolicy::Pinned { max_bytes } if downloaded > max_bytes) {
+                    bail!("Download exceeds size limit");
+                }
+                sink.write_all(&buf[..bytes_read as usize])?;
+                on_progress(downloaded, total_bytes);
+            }
+            if matches!(policy, RequestPolicy::Pinned { .. })
+                && total_bytes != 0
+                && downloaded != total_bytes
+            {
+                bail!("Incomplete download");
+            }
+            return Ok(downloaded);
         }
-        if matches!(policy, RequestPolicy::Pinned { .. })
-            && total_bytes != 0
-            && downloaded != total_bytes
-        {
-            bail!("Incomplete GTAHub download");
-        }
-        Ok(downloaded)
+        bail!("Too many HTTP redirects (max {MAX_REDIRECT_HOPS})");
     }
 }
 
-/// Explicitly queries the GTAHub Forgejo Releases API on demand.
+/// Explicitly queries the GTAHub Forgejo Releases API on demand, seamlessly falling back
+/// to the official GitHub Releases API if GTAHub is unreachable.
 pub fn fetch_gtahub_releases(cancel: &AtomicBool) -> Result<Vec<ReleaseInfo>> {
-    let mut body = Vec::new();
-    winhttp_get_stream(
-        GTAHUB_API_RELEASES_URL,
-        &mut body,
-        RequestPolicy::Pinned {
-            max_bytes: dlss_packs::MAX_RELEASES,
-        },
-        cancel,
-        |_, _| {},
-    )?;
-    let text = String::from_utf8(body).context("GTAHub API response is not valid UTF-8")?;
-    parse_forgejo_releases(&text)
+    let fetch_one = |url: &str| -> Result<Vec<ReleaseInfo>> {
+        let mut body = Vec::new();
+        winhttp_get_stream(
+            url,
+            &mut body,
+            RequestPolicy::Pinned {
+                max_bytes: dlss_packs::MAX_RELEASES,
+            },
+            cancel,
+            |_, _| {},
+        )?;
+        let text = String::from_utf8(body).context("Release API response is not valid UTF-8")?;
+        parse_forgejo_releases(&text)
+    };
+    match fetch_one(GTAHUB_API_RELEASES_URL) {
+        Ok(releases) => Ok(releases),
+        Err(gtahub_err) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(gtahub_err);
+            }
+            fetch_one(GITHUB_API_RELEASES_URL).map_err(|gh_err| {
+                anyhow::anyhow!(
+                    "GTAHub failed ({gtahub_err}); GitHub fallback also failed ({gh_err})"
+                )
+            })
+        }
+    }
 }
 
 pub fn rollback_root(runtime_root: &Path) -> PathBuf {
@@ -460,7 +629,7 @@ pub fn list_rollback_snapshots(runtime_root: &Path) -> Vec<RollbackSnapshot> {
         let mut file_count = 0usize;
         let mut total_bytes = 0u64;
         for w in WalkDir::new(&p).into_iter().flatten() {
-            if w.file_type().is_file() {
+            if w.file_type().is_file() && w.file_name() != SNAPSHOT_ADDED_MANIFEST {
                 file_count += 1;
                 total_bytes += w.metadata().map(|m| m.len()).unwrap_or(0);
             }
@@ -479,12 +648,21 @@ pub fn list_rollback_snapshots(runtime_root: &Path) -> Vec<RollbackSnapshot> {
     snaps.into_iter().map(|(_, s)| s).collect()
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_top_subdir: Option<&str>) -> Result<usize> {
     if !src.is_dir() {
         return Ok(0);
     }
     let mut copied = 0usize;
-    for ent in WalkDir::new(src).into_iter().flatten() {
+    let iter = WalkDir::new(src).into_iter().filter_entry(|ent| {
+        if ent.depth() == 1
+            && let Some(skip) = skip_top_subdir
+            && ent.file_name().to_string_lossy().eq_ignore_ascii_case(skip)
+        {
+            return false;
+        }
+        true
+    });
+    for ent in iter.flatten() {
         let p = ent.path();
         let rel = p.strip_prefix(src)?;
         let target = dst.join(rel);
@@ -501,8 +679,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
     Ok(copied)
 }
 
-/// Snapshots current `bin\`, `shaders\`, `locales\`, and `pegasus-launcher.exe` into
-/// `rollback\v<version>_<YYYYMMDD_HHMMSS>\` before an update is applied.
+/// Snapshots current `bin\` (excluding untouched `bin\dlss\`), `shaders\`, `locales\`,
+/// and `pegasus-launcher.exe` into `rollback\v<version>_<YYYYMMDD_HHMMSS>\` before an update.
 pub fn create_rollback_snapshot(runtime_root: &Path, label_ver: &str) -> Result<RollbackSnapshot> {
     let stamp = format_timestamp_compact(SystemTime::now());
     let clean_ver = label_ver.trim().trim_start_matches(['v', 'V']);
@@ -511,10 +689,10 @@ pub fn create_rollback_snapshot(runtime_root: &Path, label_ver: &str) -> Result<
     fs::create_dir_all(&dst)?;
 
     let mut file_count = 0usize;
-    for sub in ["bin", "shaders", "locales"] {
+    for (sub, skip) in [("bin", Some("dlss")), ("shaders", None), ("locales", None)] {
         let src = runtime_root.join(sub);
         if src.is_dir() {
-            file_count += copy_dir_recursive(&src, &dst.join(sub))?;
+            file_count += copy_dir_recursive(&src, &dst.join(sub), skip)?;
         }
     }
     let launcher_exe = runtime_root.join("pegasus-launcher.exe");
@@ -525,7 +703,7 @@ pub fn create_rollback_snapshot(runtime_root: &Path, label_ver: &str) -> Result<
 
     let mut total_bytes = 0u64;
     for w in WalkDir::new(&dst).into_iter().flatten() {
-        if w.file_type().is_file() {
+        if w.file_type().is_file() && w.file_name() != SNAPSHOT_ADDED_MANIFEST {
             total_bytes += w.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
@@ -538,7 +716,33 @@ pub fn create_rollback_snapshot(runtime_root: &Path, label_ver: &str) -> Result<
     })
 }
 
-/// Restores a local rollback snapshot back into `runtime_root` (safe self-update aware).
+/// Records newly created relative file paths inside a snapshot directory so rollback
+/// cleanly prunes files introduced by the update.
+pub fn record_snapshot_added_files(
+    runtime_root: &Path,
+    snapshot_id: &str,
+    added_rel_paths: &[PathBuf],
+) -> Result<()> {
+    if added_rel_paths.is_empty() {
+        return Ok(());
+    }
+    let manifest_path = rollback_root(runtime_root)
+        .join(snapshot_id)
+        .join(SNAPSHOT_ADDED_MANIFEST);
+    let mut body = String::new();
+    for rel in added_rel_paths {
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if !norm.is_empty() {
+            body.push_str(&norm);
+            body.push('\n');
+        }
+    }
+    fs::write(&manifest_path, body)?;
+    Ok(())
+}
+
+/// Restores a local rollback snapshot back into `runtime_root` (safe self-update aware),
+/// and prunes any newly added files recorded in the snapshot manifest.
 pub fn restore_rollback_snapshot(runtime_root: &Path, snapshot_id: &str) -> Result<usize> {
     if snapshot_id.is_empty()
         || snapshot_id.contains(['/', '\\', ':', '\0'])
@@ -557,6 +761,9 @@ pub fn restore_rollback_snapshot(runtime_root: &Path, snapshot_id: &str) -> Resu
             continue;
         }
         let rel = ent.path().strip_prefix(&snap_dir)?;
+        if rel == Path::new(SNAPSHOT_ADDED_MANIFEST) {
+            continue;
+        }
         let dst = runtime_root.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -573,16 +780,53 @@ pub fn restore_rollback_snapshot(runtime_root: &Path, snapshot_id: &str) -> Resu
         }
         restored += 1;
     }
-    Ok(restored)
-}
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    // Prune files newly introduced by the rolled-back update (never touching bin/dlss or links).
+    let manifest_path = snap_dir.join(SNAPSHOT_ADDED_MANIFEST);
+    if let Ok(manifest_text) = fs::read_to_string(&manifest_path) {
+        for line in manifest_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let Ok(rel) = zip_extract::validate_zip_rel_path(line) else {
+                continue;
+            };
+            let mut comps = rel.components();
+            let under_dlss = comps
+                .next()
+                .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("bin"))
+                && comps
+                    .next()
+                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("dlss"));
+            if under_dlss || snap_dir.join(&rel).exists() {
+                continue;
+            }
+            let candidate = runtime_root.join(&rel);
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.is_file()
+                && !path_is_unsafe_reparse(&candidate, &meta)
+                && fs::remove_file(&candidate).is_ok()
+            {
+                let mut parent = candidate.parent();
+                while let Some(dir) = parent {
+                    if dir == runtime_root {
+                        break;
+                    }
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+    }
+    Ok(restored)
 }
 
 fn is_safe_regular_dir(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_dir() && !is_reparse_or_symlink(&meta),
+        Ok(meta) => meta.is_dir() && !path_is_unsafe_reparse(path, &meta),
         Err(_) => false,
     }
 }
@@ -622,7 +866,7 @@ pub fn prune_retired_shader_replace(runtime_root: &Path) -> Result<usize> {
     let remove_safe_file = |path: &Path, count: &mut usize| {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.is_file()
-            && !is_reparse_or_symlink(&meta)
+            && !path_is_unsafe_reparse(path, &meta)
             && fs::remove_file(path).is_ok()
         {
             *count += 1;
@@ -664,11 +908,37 @@ pub struct DownloadApplyResult {
     pub self_updated: bool,
 }
 
-/// The existing Updates tab uses snapshots for core updates. Its two optional
+/// Resolves the expected SHA-256 for a core update asset from either inline release notes
+/// or a `SHA256SUMS.txt` manifest (and verifies both agree when both are present).
+fn resolve_core_expected_sha256(
+    asset_name: &str,
+    body_sha: Option<&str>,
+    sums_manifest: Option<&str>,
+) -> Result<String> {
+    let manifest_sha = sums_manifest.and_then(|m| dlss_packs::checksum(m, asset_name).ok());
+    match (body_sha, manifest_sha) {
+        (Some(b), Some(m)) => {
+            ensure!(
+                b.eq_ignore_ascii_case(m),
+                "Checksum mismatch between release notes and SHA256SUMS.txt for '{asset_name}'"
+            );
+            Ok(m.to_ascii_lowercase())
+        }
+        (Some(b), None) => Ok(b.to_ascii_lowercase()),
+        (None, Some(m)) => Ok(m.to_ascii_lowercase()),
+        (None, None) => bail!(
+            "Refusing to apply core update '{asset_name}': no SHA-256 checksum found in release body or SHA256SUMS.txt."
+        ),
+    }
+}
+
+/// The existing Updates tab uses snapshots for core updates. Its optional
 /// DLSS actions go through the same restricted installer as Easy Setup.
-pub fn download_and_apply_asset<F>(
+pub fn download_and_apply_asset_with_context<F>(
     runtime_root: &Path,
     asset: &ReleaseAsset,
+    prefetched_releases: Option<&[ReleaseInfo]>,
+    sums_asset: Option<&ReleaseAsset>,
     dest_root: &Path,
     create_snapshot: bool,
     strip_common_root: bool,
@@ -684,7 +954,13 @@ where
         if dest_root != runtime_root.join("bin/dlss") {
             bail!("Invalid DLSS destination");
         }
-        return dlss_packs::install_one(runtime_root, asset, cancel, on_progress);
+        return dlss_packs::install_one_with_releases(
+            runtime_root,
+            prefetched_releases,
+            asset,
+            cancel,
+            on_progress,
+        );
     }
 
     if dest_root != runtime_root || asset.name.to_ascii_lowercase().contains("dlss") {
@@ -730,25 +1006,46 @@ where
 
     on_progress("Verifying SHA-256 checksum (Windows CNG)...", 0.70);
     let actual_sha = sha256_file(&part_path)?;
-    if let Some(expected) = &asset.expected_sha256 {
-        if !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&part_path);
-            bail!(
-                "SHA-256 verification FAILED for {}!\nExpected: {expected}\nActual  : {actual_sha}\nUpdate refused for your safety.",
-                asset.name
-            );
-        }
+    let fetched_sums = if asset.expected_sha256.is_none()
+        && let Some(sums) = sums_asset
+    {
+        let mut buf = Vec::new();
+        winhttp_get_stream(
+            &sums.download_url,
+            &mut buf,
+            RequestPolicy::Pinned {
+                max_bytes: dlss_packs::MAX_SUMS,
+            },
+            cancel,
+            |_, _| {},
+        )
+        .ok()
+        .and_then(|_| String::from_utf8(buf).ok())
     } else {
-        // Core runtime updates require an embedded SHA-256 checksum in the release notes.
+        None
+    };
+    let expected = match resolve_core_expected_sha256(
+        &asset.name,
+        asset.expected_sha256.as_deref(),
+        fetched_sums.as_deref(),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+    if !actual_sha.eq_ignore_ascii_case(&expected) {
         let _ = fs::remove_file(&part_path);
         bail!(
-            "Refusing to apply core update '{}': no SHA-256 checksum found in release body.",
+            "SHA-256 verification FAILED for {}!\nExpected: {expected}\nActual  : {actual_sha}\nUpdate refused for your safety.",
             asset.name
         );
     }
 
     on_progress("Creating atomic rollback snapshot...", 0.76);
-    let snapshot_id = Some(create_rollback_snapshot(runtime_root, pegasus_core::VERSION)?.id);
+    let snap = create_rollback_snapshot(runtime_root, pegasus_core::VERSION)?;
+    let snapshot_id = Some(snap.id.clone());
 
     on_progress("Extracting verified archive...", 0.80);
     let extract_report = zip_extract::extract_zip_safe(
@@ -761,6 +1058,9 @@ where
             on_progress(&format!("Extracting {done}/{total} files..."), frac);
         },
     )?;
+
+    let _ =
+        record_snapshot_added_files(runtime_root, &snap.id, &extract_report.newly_created_files);
 
     on_progress("Cleaning retired shader replacements...", 0.99);
     let _ = prune_retired_shader_replace(dest_root);
@@ -775,6 +1075,33 @@ where
         snapshot_id,
         self_updated: extract_report.self_updated,
     })
+}
+
+/// Compatibility entry point without pre-fetched releases or `SHA256SUMS.txt` context.
+#[allow(dead_code)]
+pub fn download_and_apply_asset<F>(
+    runtime_root: &Path,
+    asset: &ReleaseAsset,
+    dest_root: &Path,
+    create_snapshot: bool,
+    strip_common_root: bool,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<DownloadApplyResult>
+where
+    F: FnMut(&str, f32),
+{
+    download_and_apply_asset_with_context(
+        runtime_root,
+        asset,
+        None,
+        None,
+        dest_root,
+        create_snapshot,
+        strip_common_root,
+        cancel,
+        on_progress,
+    )
 }
 
 #[cfg(test)]
@@ -940,6 +1267,138 @@ mod tests {
 
         // Second pass is an idempotent no-op.
         assert_eq!(prune_retired_shader_replace(&root).unwrap(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn core_zip_asset_rejects_optional_and_xess_archives() {
+        let payload = r#"[
+          {
+            "tag_name": "v3.0.0",
+            "name": "PegasusVI v3.0.0",
+            "published_at": "2026-12-20T00:00:00Z",
+            "prerelease": false,
+            "body": "",
+            "assets": [
+              { "name": "PegasusVI-v3.0.0-optional-xess.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-optional-xess.zip" },
+              { "name": "PegasusVI-v3.0.0-optional-extras.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-optional-extras.zip" },
+              { "name": "PegasusVI-v3.0.0-xess-pack.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-xess-pack.zip" },
+              { "name": "PegasusVI-v3.0.0-core-win64-portable.zip", "size": 10000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-core-win64-portable.zip" }
+            ]
+          }
+        ]"#;
+        let list = parse_forgejo_releases(payload).unwrap();
+        assert_eq!(
+            list[0].core_zip_asset().unwrap().name,
+            "PegasusVI-v3.0.0-core-win64-portable.zip"
+        );
+    }
+
+    #[test]
+    fn redirect_allowlist_and_semver_selection_and_unified_checksums() {
+        let cur = validate_allowed_https_url(
+            "https://github.com/HellzYeahh/PegasusVI/releases/download/v3.0.0/core.zip",
+        )
+        .unwrap();
+        assert!(
+            resolve_redirect_url(
+                &cur,
+                "https://objects.githubusercontent.com/github-production-release-asset/123?sig=abc"
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_redirect_url(
+                &cur,
+                "https://release-assets.githubusercontent.com/github-production-release-asset/456"
+            )
+            .is_ok()
+        );
+        assert!(resolve_redirect_url(&cur, "/HellzYeahh/PegasusVI/releases").is_ok());
+        for bad in [
+            "http://github.com/downgrade",
+            "//evil.invalid/path",
+            "https://evil.invalid/file.zip",
+            "https://github.com.evil.invalid/file.zip",
+            "https://github.com@evil.invalid/file.zip",
+            "https://github.com:8443/file.zip",
+        ] {
+            assert!(resolve_redirect_url(&cur, bad).is_err(), "{bad}");
+        }
+
+        // SemVer selection picks highest stable matching major even if API response is unsorted.
+        let unsorted = r#"[
+          {"tag_name":"v2.9.9","prerelease":false,"draft":false,"assets":[]},
+          {"tag_name":"v3.0.0","prerelease":false,"draft":false,"assets":[]},
+          {"tag_name":"v3.2.0-beta.1","prerelease":true,"draft":false,"assets":[]},
+          {"tag_name":"v3.1.2","prerelease":false,"draft":false,"assets":[]},
+          {"tag_name":"v3.0.5","prerelease":false,"draft":false,"assets":[]}
+        ]"#;
+        let list = parse_forgejo_releases(unsorted).unwrap();
+        assert_eq!(select_latest_release(&list).unwrap().tag_name, "v3.1.2");
+
+        // Unified checksum verification accepts body hash, SHA256SUMS.txt, or both matching.
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let manifest = format!("{h1}  core.zip\n");
+        assert_eq!(
+            resolve_core_expected_sha256("core.zip", None, Some(&manifest)).unwrap(),
+            h1
+        );
+        assert_eq!(
+            resolve_core_expected_sha256("core.zip", Some(&h1), None).unwrap(),
+            h1
+        );
+        assert_eq!(
+            resolve_core_expected_sha256("core.zip", Some(&h1), Some(&manifest)).unwrap(),
+            h1
+        );
+        assert!(resolve_core_expected_sha256("core.zip", Some(&h2), Some(&manifest)).is_err());
+        assert!(resolve_core_expected_sha256("core.zip", None, None).is_err());
+    }
+
+    #[test]
+    fn rollback_excludes_bin_dlss_and_prunes_newly_added_manifest_files() {
+        let root = std::env::temp_dir().join(format!(
+            "pegasus_launcher_rollback_dlss_prune_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin/dlss")).unwrap();
+        fs::write(root.join("bin/pegasus.exe"), b"OLD_EXE").unwrap();
+        fs::write(root.join("bin/dlss/nvngx_dlss.dll"), b"BIG_DLSS_UNTOUCHED").unwrap();
+
+        let snap = create_rollback_snapshot(&root, "3.0.0").unwrap();
+        assert_eq!(snap.file_count, 1);
+        assert!(
+            !rollback_root(&root)
+                .join(&snap.id)
+                .join("bin/dlss")
+                .exists()
+        );
+
+        // Simulate upgrade overwriting pegasus.exe and adding a brand-new helper file.
+        fs::write(root.join("bin/pegasus.exe"), b"NEW_EXE").unwrap();
+        fs::create_dir_all(root.join("bin/extra")).unwrap();
+        fs::write(root.join("bin/extra/new_helper.dll"), b"NEW_HELPER").unwrap();
+        record_snapshot_added_files(
+            &root,
+            &snap.id,
+            &[PathBuf::from("bin/extra/new_helper.dll")],
+        )
+        .unwrap();
+
+        let restored = restore_rollback_snapshot(&root, &snap.id).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(fs::read(root.join("bin/pegasus.exe")).unwrap(), b"OLD_EXE");
+        assert_eq!(
+            fs::read(root.join("bin/dlss/nvngx_dlss.dll")).unwrap(),
+            b"BIG_DLSS_UNTOUCHED"
+        );
+        assert!(!root.join("bin/extra/new_helper.dll").exists());
+        assert!(!root.join("bin/extra").exists());
+        assert!(!root.join(SNAPSHOT_ADDED_MANIFEST).exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

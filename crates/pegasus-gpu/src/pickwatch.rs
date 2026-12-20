@@ -83,26 +83,25 @@ pub(crate) use active_spec as wanted;
 
 pub(crate) fn active_spec() -> Option<&'static PickSpec> {
     static CONFIG: OnceLock<Option<PickSpec>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let env_val = pegasus_core::env::var("PEGASUS_WATCH_PICKS").ok()?;
-            let parsed = parse_spec(env_val.trim());
-            if let Some(cfg) = &parsed {
-                tracing::debug!(
-                    shader = %cfg.hash,
-                    user_reg = cfg.user,
-                    offsets = ?cfg.offsets,
-                    "pegasus pick-watch enabled"
-                );
-            } else {
-                tracing::warn!(
-                    value = %env_val,
-                    "invalid PEGASUS_WATCH_PICKS spec; expected <hash>:u<reg>:s<root>+<dword>:<off>[,...][:s<root>+<dword>@<byte>]"
-                );
-            }
-            parsed
-        })
-        .as_ref()
+    CONFIG.get_or_init(read_spec).as_ref()
+}
+
+fn read_spec() -> Option<PickSpec> {
+    let value = pegasus_core::env::var("PEGASUS_WATCH_PICKS").ok()?;
+    let Some(cfg) = parse_spec(value.trim()) else {
+        tracing::warn!(
+            value = %value,
+            "invalid PEGASUS_WATCH_PICKS spec; expected <hash>:u<reg>:s<root>+<dword>:<off>[,...][:s<root>+<dword>@<byte>]"
+        );
+        return None;
+    };
+    tracing::debug!(
+        shader = %cfg.hash,
+        user_reg = cfg.user,
+        offsets = ?cfg.offsets,
+        "pegasus pick-watch enabled"
+    );
+    Some(cfg)
 }
 
 /// Safely reads a copyable POD value from guest title memory at `addr`.

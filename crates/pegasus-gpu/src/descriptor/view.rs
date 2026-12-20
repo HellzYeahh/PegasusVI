@@ -2,25 +2,28 @@
 
 use crate::object::This;
 
-/// A shader view or sampler as the title described it (descriptions in the
-/// host's layout, kept as words), for the host to make its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+type HostViewWords = [u32; 10];
+type HostSamplerWords = [u32; 13];
+type ConsoleSamplerWords = [u32; 27];
+type PlacedResourceWords = [u32; 14];
+type PlacedViewWords = [u32; 16];
+
+/// Title-authored descriptor payload stored in host-layout word form so the
+/// descriptor table can materialize or recreate host D3D12 views on demand.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum View {
-    /// Constant buffer: GPU address and size.
+    /// Placed memory view without a backing resource object: `(is_uav, resource_desc, view_words)`.
+    Placed(bool, PlacedResourceWords, PlacedViewWords),
+    /// Shader resource view: `(resource_handle, optional_srv_desc)`.
+    Shader(usize, Option<HostViewWords>),
+    /// Unordered access view: `(resource_handle, counter_handle, optional_uav_desc)`.
+    Unordered(usize, usize, Option<HostViewWords>),
+    /// Constant buffer view: `(gpu_virtual_address, byte_size)`.
     Constant(u64, u32),
-    /// Shader resource: resource, description (none: the resource's own).
-    Shader(usize, Option<[u32; 10]>),
-    /// Unordered access: resource, counter resource, description.
-    Unordered(usize, usize, Option<[u32; 10]>),
-    Sampler([u32; 13]),
-    /// The console's own sampler description: flags, filters per axis,
-    /// addressing, LOD and anisotropy settings, border colour, then words
-    /// only the console reads.
-    ConsoleSampler([u32; 27]),
-    /// A view of memory with no resource object: whether it is unordered
-    /// access, the resource description, then the view's (the plain one,
-    /// then the memory's address and the console's own words).
-    Placed(bool, [u32; 14], [u32; 16]),
+    /// Standard D3D12 host-layout sampler descriptor words.
+    Sampler(HostSamplerWords),
+    /// Native console sampler descriptor words (filter/address/LOD/border plus console-private tail).
+    ConsoleSampler(ConsoleSamplerWords),
 }
 
 /// The dimension word of a buffer, in a resource description.

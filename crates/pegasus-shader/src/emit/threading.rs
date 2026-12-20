@@ -109,31 +109,30 @@ fn duplicable(inst: &Inst) -> bool {
 
 pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize, usize)> {
     let mut known = None;
-    let mut edges = Vec::new();
-    for (join, block) in p.blocks.iter().enumerate() {
-        let LaneExit::Branch {
-            when,
-            taken,
-            not_taken,
-        } = st.exits[join]
-        else {
-            continue;
-        };
-        if st.bools.node(when).is_none()
-            || !uniform_fork(p, st, join)
-            || !block.insts.iter().all(duplicable)
-        {
-            continue;
-        }
-        let words = known.get_or_insert_with(|| constants(p, st));
-        for (edge, &pred) in block.preds.iter().enumerate() {
-            if let Some(yes) = decide(block, st, words, edge, when) {
-                edges.push((pred, join, if yes { taken } else { not_taken }));
-                break;
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(join, block)| {
+            let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = st.exits[join]
+            else {
+                return None;
+            };
+            st.bools.node(when)?;
+            if !uniform_fork(p, st, join) || !block.insts.iter().all(duplicable) {
+                return None;
             }
-        }
-    }
-    edges
+            let words = known.get_or_insert_with(|| constants(p, st));
+            // Each phi's operands are indexed by edge, even for repeated predecessors.
+            block.preds.iter().enumerate().find_map(|(edge, &pred)| {
+                let yes = decide(block, st, words, edge, when)?;
+                Some((pred, join, if yes { taken } else { not_taken }))
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

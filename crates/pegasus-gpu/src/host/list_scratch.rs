@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::Graphics::Direct3D12::{
     self as d3d12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12GraphicsCommandList2, ID3D12Resource,
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12Resource,
 };
 use windows::core::{Interface, InterfaceRef};
 
@@ -248,11 +248,6 @@ impl HostList {
     /// a card with memory of its own each would cross the bus to mapped
     /// memory.
     fn budget_on_card(&self) -> Option<ID3D12Resource> {
-        // Only asked whether the list has the method; the reference the
-        // answer carries is let go here.
-        if self.list.cast::<ID3D12GraphicsCommandList2>().is_err() {
-            return None;
-        }
         let words = host()?.uav_buffer(HostPool::Bind, 256)?;
         name(&words, || "indirect budget".to_owned());
         Some(words)
@@ -264,9 +259,7 @@ impl HostList {
     /// ([`HostList::budget_back_at_close`]).
     fn record_budget_zeroing(&self, card: &ID3D12Resource) {
         self.materialize_stream();
-        let Ok(writer) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
+        let writer = &self.list_v7;
         // SAFETY: the buffer is alive.
         let base = unsafe { card.GetGPUVirtualAddress() };
         let mut zeros = [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER::default(); BUDGET_WORDS];

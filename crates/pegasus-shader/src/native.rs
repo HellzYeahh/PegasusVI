@@ -415,10 +415,10 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     else {
         return Ok(Vec::new());
     };
-    let count = u32_at(index, 0)? as usize;
-    if count > MAX_XDAT_ENTRIES {
-        return Err(Malformed("implausible XDAT entry count"));
-    }
+    let count = match u32_at(index, 0)? as usize {
+        n @ 0..=MAX_XDAT_ENTRIES => n,
+        _ => return Err(Malformed("implausible XDAT entry count")),
+    };
 
     // After the count and a reserved word, entries are three dwords each.
     // Only the kind is needed for foreign entries, even at the end of the part.
@@ -449,13 +449,13 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
         return Err(Malformed("unknown XBCH version"));
     }
     let packed = u64_at(blob, 8)?;
-    let expected = u64_at(blob, 16)?;
-    if expected > MAX_UNPACKED {
-        return Err(Malformed("implausible XBCH unpacked size"));
-    }
+    let expected = match u64_at(blob, 16)? {
+        size @ 0..=MAX_UNPACKED => size as usize,
+        _ => return Err(Malformed("implausible XBCH unpacked size")),
+    };
     let stream =
         region(blob, XBCH_HEADER as u64, packed).ok_or(Malformed("XBCH stream out of bounds"))?;
-    inflate_zlib_exact(stream, expected as usize)
+    inflate_zlib_exact(stream, expected)
         .ok_or(Malformed("XBCH stream does not inflate to its stated size"))
 }
 
@@ -467,30 +467,28 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
     let mut decoder = Inflate::new(true, 15);
     let initial = source.len().saturating_mul(4).max(4096);
     let mut output = vec![0; initial.min(expected)];
-    loop {
-        let consumed = decoder.total_in() as usize;
-        let written = decoder.total_out() as usize;
+    let (mut consumed, mut written) = (0, 0);
+    while written <= expected {
         let mut spare = [0];
-        let dst = if written == expected {
-            &mut spare[..]
-        } else {
-            if written == output.len() {
-                output.resize((written * 2).min(expected), 0);
+        let dst = if written < expected {
+            if output.len() == written {
+                output.resize(expected.min(2 * written), 0);
             }
             &mut output[written..]
+        } else {
+            &mut spare[..]
         };
-        let status = decoder
-            .decompress(&source[consumed..], dst, InflateFlush::NoFlush)
-            .ok()?;
-        let produced = decoder.total_out() as usize;
+        let status = decoder.decompress(&source[consumed..], dst, InflateFlush::NoFlush);
+        let next = (decoder.total_in() as usize, decoder.total_out() as usize);
         match status {
-            Status::StreamEnd => return (produced == expected).then_some(output),
-            Status::Ok
-                if written < expected
-                    && (produced > written || decoder.total_in() as usize > consumed) => {}
+            Ok(Status::StreamEnd) if next.1 == expected => return Some(output),
+            Ok(Status::Ok) if written < expected && (next.0 > consumed || next.1 > written) => {
+                (consumed, written) = next;
+            }
             _ => return None,
         }
     }
+    None
 }
 
 fn read_fssm(blob: &[u8], programs: &mut Vec<NativeProgram>) -> Result<(), ShaderError> {
@@ -619,11 +617,11 @@ fn semantics<const N: usize>(
     if count > MAX_SEMANTICS {
         return Err(Malformed("implausible semantic count"));
     }
-    data[start..end]
-        .as_chunks::<N>()
-        .0
-        .get(..count as usize)
-        .ok_or(Malformed("stage data out of bounds"))
+    let (rows, _) = data[start..end].as_chunks::<N>();
+    match rows.split_at_checked(count as usize) {
+        Some((used, _)) => Ok(used),
+        None => Err(Malformed("stage data out of bounds")),
+    }
 }
 
 fn vertex_io(data: &[u8], mesh_lds: Option<u32>) -> Result<StageIo, ShaderError> {

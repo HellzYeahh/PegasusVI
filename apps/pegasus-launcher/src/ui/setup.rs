@@ -5,9 +5,46 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use super::widgets::{DrawCtx, rect, rect_wh};
 use super::{ActionId, LauncherState, ToastTone};
+use crate::hardware::GpuVendor;
 use crate::runtime::format_bytes;
 use crate::saves_mods::MigrationPreview;
 use crate::theme;
+
+struct DlssStepCopy {
+    skipped: bool,
+    title: &'static str,
+    detail: &'static str,
+    note: &'static str,
+    button_label: &'static str,
+}
+
+fn dlss_step_copy(vendor: GpuVendor, downloading: bool) -> DlssStepCopy {
+    if vendor == GpuVendor::Nvidia {
+        DlssStepCopy {
+            skipped: false,
+            title: "NVIDIA DLSS   ·   Optional",
+            detail: "Get the latest verified SR + FG, RR and DLSS 5 NR packs when available.",
+            note: "Installs SHA-256 verified NVIDIA NGX DLLs into bin\\dlss\\.",
+            button_label: if downloading {
+                "Cancel download"
+            } else {
+                "Download & install"
+            },
+        }
+    } else {
+        DlssStepCopy {
+            skipped: true,
+            title: "NVIDIA DLSS   ·   Skipped (Not Applicable)",
+            detail: "Skipped automatically on AMD and Intel GPUs — use FSR or XeSS in Play.",
+            note: "Manual override only if staging NVIDIA DLSS packs for another PC.",
+            button_label: if downloading {
+                "Cancel download"
+            } else {
+                "Install anyway"
+            },
+        }
+    }
+}
 
 const FILES_PER_PAGE: usize = 8;
 
@@ -391,6 +428,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 format_bytes(state.saves.total_bytes)
             )
         };
+        let dlss_copy = dlss_step_copy(state.hardware.gpu_vendor, download);
         let rows = [
             (
                 "01",
@@ -407,22 +445,20 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                     "Locate game"
                 },
                 ActionId::LocateGame,
+                false,
             ),
             (
                 "02",
-                "NVIDIA DLSS   ·   Optional",
-                "Get the latest verified SR + FG, RR and DLSS 5 NR packs when available.",
-                "AMD or Intel? Choose FSR or XeSS in Play where supported.",
-                if download {
-                    "Cancel download"
-                } else {
-                    "Download & install"
-                },
+                dlss_copy.title,
+                dlss_copy.detail,
+                dlss_copy.note,
+                dlss_copy.button_label,
                 ActionId::Setup(if download {
                     Action::Cancel
                 } else {
                     Action::Install
                 }),
+                dlss_copy.skipped,
             ),
             (
                 "03",
@@ -431,18 +467,30 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 &save_note,
                 "Choose folder",
                 ActionId::PickAndMigrateSaves,
+                false,
             ),
         ];
-        for (i, (number, title, detail, note, label, action)) in rows.into_iter().enumerate() {
+        for (i, (number, title, detail, note, label, action, skipped)) in
+            rows.into_iter().enumerate()
+        {
             let r = rect_wh(left, top + (row_h + 10.0) * i as f32, right - left, row_h);
             let cy = (r.top + r.bottom) / 2.0;
             ctx.fill_rounded(r, 8.0, theme::CARD_INSET);
+            let (pill_bg, pill_border, pill_fg) = if skipped {
+                (
+                    theme::SLATE_PILL_BG,
+                    theme::SLATE_PILL_BORDER,
+                    theme::TEXT_SECONDARY,
+                )
+            } else {
+                (theme::GOLD_WASH, theme::GOLD_DIM, theme::GOLD_BRIGHT)
+            };
             ctx.draw_pill(
                 rect_wh(left + 16.0, cy - 14.0, 33.0, 28.0),
                 number,
-                theme::GOLD_WASH,
-                theme::GOLD_DIM,
-                theme::GOLD_BRIGHT,
+                pill_bg,
+                pill_border,
+                pill_fg,
             );
             let tx = left + 65.0;
             let tw = right - 198.0 - tx;
@@ -450,7 +498,11 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 title,
                 rect_wh(tx, cy - 32.0, tw, 22.0),
                 &ctx.text.card_title,
-                theme::TEXT_PRIMARY,
+                if skipped {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_PRIMARY
+                },
             );
             ctx.draw_text(
                 detail,
@@ -476,7 +528,11 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                     note,
                     rect_wh(tx, cy + 12.0, tw, 18.0),
                     &ctx.text.caption,
-                    theme::TEXT_SECONDARY,
+                    if skipped {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
                 );
             }
             let enabled = setup.allows(&action);
@@ -595,5 +651,20 @@ mod tests {
         assert!(label.ends_with(r"\7952987A\saves"));
         assert!(label.chars().count() < 70);
         assert!(label.contains(" … "));
+    }
+
+    #[test]
+    fn step_two_marks_dlss_skipped_on_non_nvidia_and_keeps_nr_for_nvidia() {
+        let nv = dlss_step_copy(GpuVendor::Nvidia, false);
+        assert!(!nv.skipped);
+        assert!(nv.detail.contains("DLSS 5 NR"));
+        assert_eq!(nv.button_label, "Download & install");
+
+        for vendor in [GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other(0)] {
+            let non_nv = dlss_step_copy(vendor, false);
+            assert!(non_nv.skipped);
+            assert!(non_nv.title.contains("Skipped"));
+            assert_eq!(non_nv.button_label, "Install anyway");
+        }
     }
 }

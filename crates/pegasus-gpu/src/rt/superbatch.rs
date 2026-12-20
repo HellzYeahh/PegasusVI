@@ -1,4 +1,4 @@
-//! Phase 3D: Omnissiah RT BLAS Super-Batcher (`PEGASUS_FG_RT_SUPERBATCH`).
+//! Phase 3D: Frame-Graph RT BLAS Super-Batcher (`PEGASUS_FG_RT_SUPERBATCH`).
 //!
 //! RAGE issues ~20 consecutive bottom-level `BuildRaytracingAccelerationStructureBatched2X`
 //! calls back-to-back on the exact same command list because Xbox Series X reuses a tiny
@@ -270,7 +270,7 @@ pub(crate) fn superbatch_telemetry_snapshot() -> SuperBatchSnapshot {
     }
 }
 
-/// Emits the periodic (~5s) `omnissiah: framegraph rt-superbatch:` telemetry line.
+/// Emits the periodic (~5s) `framegraph: rt-superbatch:` telemetry line.
 pub(crate) fn report_superbatch_line(frame_count: f64) {
     if !crate::perf_flags::opt_fg_rt_superbatch() || frame_count <= 0.0 {
         return;
@@ -298,7 +298,7 @@ pub(crate) fn report_superbatch_line(frame_count: f64) {
     }
     let d = frame_count.max(1.0);
     tracing::info!(
-        "omnissiah: framegraph rt-superbatch: calls_in={:.1}/f, flushes_out={:.1}/f, \
+        "framegraph: rt-superbatch: calls_in={:.1}/f, flushes_out={:.1}/f, \
          blases_fused={:.1}/f ({:.1}/f total), tlas_calls={:.1}/f -> {:.1}/f \
          (tlases_fused={:.1}/f of {:.1}/f), scratch_barriers_absorbed={:.1}/f \
          [tlas={:.1} dup={:.1} cap={:.1} barrier={:.1} draw={:.1} copy={:.1} rt={:.1} close={:.1}]",
@@ -1062,7 +1062,7 @@ fn log_rejected_barrier(
             calls_in,
             tasks_len,
             why,
-            "omnissiah: rt-superbatch barrier flush sample"
+            "framegraph: rt-superbatch barrier flush sample"
         );
     }
 }

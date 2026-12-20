@@ -1,15 +1,14 @@
-// Clean-room PegasusVI native Wave32 + SM 6.6 FP16 compute rewrite for
+// Clean-room PegasusVI portable SM 6.6 compute rewrite for
 // 34fb51b8a0312e82 (CS_ScreenProbes_TemporalResolve_ReflectiveCaustics).
 //
-// Dual-heap safe: includes view_heap_layout.hlsli and compiles for both 1M
-// (default) and 2M (heap-2097152) descriptor heaps via `-T cs_6_6 -O3
-// -enable-16bit-types`.
+// Dual-heap & wave-size portable: includes view_heap_layout.hlsli and compiles
+// cleanly for both 1M (default) and 2M (heap-2097152) descriptor heaps via
+// `-T cs_6_6 -O3` across NVIDIA (Wave32), AMD (Wave64/Wave32), and Intel Arc.
 //
 // Engineering improvements over translated RDNA2 DXIL (2,692 ops, 80 dynamic
-// legacy_mul guards, 0 FP16):
-// - Native [WaveSize(32)] on 8x4 tile (1 wave/group, 0 barriers, 0 LDS).
+// legacy_mul guards):
+// - Portable 8x4 tile (`[numthreads(32, 1, 1)]`, `SV_GroupIndex`, 0 barriers, 0 LDS).
 // - Zero legacy_mul 2-sided NaN/zero select bloat (clean IEEE-754 math).
-// - SM 6.6 float16_t packing for octahedral normal decode and normal similarity.
 // - Wave-uniform hoisted ByteAddressBuffer / Texture2D handles (eliminating
 //   redundant t252/t253 lookups and createHandleFromHeap churn).
 
@@ -203,10 +202,9 @@ void clear_dead_pixel(
 }
 
 [numthreads(32, 1, 1)]
-[WaveSize(32)]
 void main(uint3 group_id : SV_GroupID, uint flat_tid : SV_GroupIndex)
 {
-    uint lane = WaveGetLaneIndex();
+    uint lane = flat_tid;
     uint local_x = lane & 7u;
     uint local_y = (lane >> 3u) & 3u;
     uint2 pix = uint2((group_id.x << 3u) + local_x, (group_id.y << 2u) + local_y);

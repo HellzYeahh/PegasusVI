@@ -82,27 +82,34 @@ fn typed_buffer_dxgi(view: &View) -> Option<u32> {
 
 /// Clones `view` with its descriptor format field replaced by `replacement_fmt`.
 fn clone_with_format(view: &View, replacement_fmt: u32) -> Option<View> {
-    let mut cloned = view.clone();
-    match &mut cloned {
-        View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words)) => {
-            words[0] = replacement_fmt;
-            Some(cloned)
-        }
-        View::Placed(_, _, view_words) => {
-            view_words[0] = replacement_fmt;
-            Some(cloned)
-        }
-        _ => None,
+    fn replace<const N: usize>(mut words: [u32; N], format: u32) -> [u32; N] {
+        words[0] = format;
+        words
     }
+    Some(match *view {
+        View::Shader(resource, Some(words)) => {
+            View::Shader(resource, Some(replace(words, replacement_fmt)))
+        }
+        View::Unordered(resource, counter, Some(words)) => {
+            View::Unordered(resource, counter, Some(replace(words, replacement_fmt)))
+        }
+        View::Placed(uav, resource, words) => {
+            View::Placed(uav, resource, replace(words, replacement_fmt))
+        }
+        _ => return None,
+    })
 }
 
-/// Produces an unsigned 16-bit integer twin of `view` when `view` is a typed
-/// 16-bit float or signed-integer buffer view; returns `None` otherwise.
-pub(crate) fn twin(src_view: &View) -> Option<View> {
-    let fmt = typed_buffer_dxgi(src_view)?;
+/// Use the decoded buffer format. Native unsigned views need no twin.
+/// An unsupported view reports its format, or zero for an untyped or non-buffer view.
+pub(crate) fn twin(view: &View, dxgi: Option<u32>) -> Result<Option<View>, u32> {
+    let fmt = dxgi.ok_or(0u32)?;
     match classify_format(fmt) {
-        HalfViewKind::NeedsUnsignedTwin(uint_fmt) => clone_with_format(src_view, uint_fmt),
-        HalfViewKind::NativeUnsigned | HalfViewKind::Incompatible => None,
+        HalfViewKind::NativeUnsigned => Ok(None),
+        HalfViewKind::NeedsUnsignedTwin(unsigned) => {
+            clone_with_format(view, unsigned).map(Some).ok_or(fmt)
+        }
+        HalfViewKind::Incompatible => Err(fmt),
     }
 }
 
@@ -118,29 +125,9 @@ pub(crate) fn looked(slot_view: Option<&View>) -> Option<View> {
         TELEMETRY.format_hist[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    let Some(view_ref) = slot_view else {
-        return None;
-    };
-
-    let Some(fmt) = dxgi else {
-        bump_counter(N::Unhandled, 1);
-        warn_unhandled_once(0);
-        return None;
-    };
-
-    match classify_format(fmt) {
-        HalfViewKind::NativeUnsigned => None,
-        HalfViewKind::NeedsUnsignedTwin(_) => {
-            // A view kind that carries no format words cannot be twinned: it
-            // moves unconverted, like an incompatible format.
-            let made = twin(view_ref);
-            if made.is_none() {
-                bump_counter(N::Unhandled, 1);
-                warn_unhandled_once(fmt);
-            }
-            made
-        }
-        HalfViewKind::Incompatible => {
+    match twin(slot_view?, dxgi) {
+        Ok(converted) => converted,
+        Err(fmt) => {
             bump_counter(N::Unhandled, 1);
             warn_unhandled_once(fmt);
             None
@@ -317,17 +304,21 @@ mod tests {
 
     #[test]
     fn twin_rewrites_float_and_sint_buffer_views_only() {
-        let float_view = make_buffer_srv(dxgi16::R16G16_FLOAT);
-        let rewritten = twin(&float_view).expect("R16G16_FLOAT should produce uint twin");
-        assert_eq!(typed_buffer_dxgi(&rewritten), Some(dxgi16::R16G16_UINT));
-
-        let uint_view = make_buffer_srv(dxgi16::R16_UINT);
-        assert!(twin(&uint_view).is_none());
+        let convert = |view: &View| twin(view, typed_buffer_dxgi(view));
+        for fmt in [dxgi16::R16G16_FLOAT, dxgi16::R16G16_SINT] {
+            assert_eq!(
+                convert(&make_buffer_srv(fmt)),
+                Ok(Some(make_buffer_srv(dxgi16::R16G16_UINT)))
+            );
+        }
+        assert_eq!(convert(&make_buffer_srv(dxgi16::R16_UINT)), Ok(None));
+        assert_eq!(convert(&make_buffer_srv(28)), Err(28));
+        assert_eq!(convert(&make_buffer_srv(0)), Err(0));
 
         let mut tex_desc = [0u32; 10];
         tex_desc[0] = dxgi16::R16_FLOAT;
         tex_desc[1] = 4; // Texture2D
         let tex_view = View::Shader(0x2000, Some(tex_desc));
-        assert!(twin(&tex_view).is_none());
+        assert_eq!(convert(&tex_view), Err(0));
     }
 }

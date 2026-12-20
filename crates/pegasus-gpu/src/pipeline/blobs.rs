@@ -507,6 +507,17 @@ pub(super) fn persistence_failed() -> bool {
         || METRICS.disk_write_errors.load(Ordering::Relaxed) != 0
 }
 
+fn trail_pipeline(start: Instant, miss: Option<&str>) {
+    crate::host::trail(|| {
+        let label = current_thread_label();
+        let ms = start.elapsed().as_secs_f64() * 1_000.0;
+        match miss {
+            None => format!("pso_blob hit {label} in {ms:.1} ms"),
+            Some(reason) => format!("pso_blob compiled {label} in {ms:.1} ms ({reason})"),
+        }
+    });
+}
+
 /// Creates a host `ID3D12PipelineState` via `create_fn`, attempting a cached blob hit first
 /// and enqueueing newly compiled blobs for asynchronous disk persistence.
 pub(crate) fn pipeline(
@@ -523,6 +534,7 @@ pub(crate) fn pipeline(
 
     let category = PsoCategory::from_label(kind_tag);
     let total_start = Instant::now();
+    use std::borrow::Cow;
     let (miss_reason, overwrite_disk) = match load_cached_blob(blob_key) {
         CacheLookup::Hit(cached_bytes) => {
             let api_start = Instant::now();
@@ -536,13 +548,7 @@ pub(crate) fn pipeline(
                     METRICS.loaded_bytes[category.slot()]
                         .fetch_add(cached_bytes.len() as u64, Ordering::Relaxed);
                     LOADED.fetch_add(1, Ordering::Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pso_blob hit {} in {:.1} ms",
-                            current_thread_label(),
-                            total_start.elapsed().as_secs_f64() * 1_000.0
-                        )
-                    });
+                    trail_pipeline(total_start, None);
                     return Ok(pso);
                 }
                 Err(err) => {
@@ -558,17 +564,17 @@ pub(crate) fn pipeline(
                             "host driver rejected cached PSO blob (driver/adapter change or corruption); recompiling and replacing entry"
                         );
                     }
-                    (format!("blob rejected ({err})"), true)
+                    (Cow::Owned(format!("blob rejected ({err})")), true)
                 }
             }
         }
         CacheLookup::Miss => {
             METRICS.cache_miss.fetch_add(1, Ordering::Relaxed);
-            ("cache miss".to_owned(), false)
+            (Cow::Borrowed("cache miss"), false)
         }
         CacheLookup::Corrupt => {
             METRICS.corrupt_entries.fetch_add(1, Ordering::Relaxed);
-            ("corrupt blob".to_owned(), true)
+            (Cow::Borrowed("corrupt blob"), true)
         }
     };
 
@@ -580,13 +586,7 @@ pub(crate) fn pipeline(
     METRICS.miss_latency[category.slot()].observe(compile_start.elapsed());
     MADE.fetch_add(1, Ordering::Relaxed);
 
-    crate::host::trail(|| {
-        format!(
-            "pso_blob compiled {} in {:.1} ms ({miss_reason})",
-            current_thread_label(),
-            total_start.elapsed().as_secs_f64() * 1_000.0
-        )
-    });
+    trail_pipeline(total_start, Some(&miss_reason));
 
     if CACHE_ROOT.get().is_none() {
         return Ok(pso);
@@ -821,11 +821,13 @@ pub(crate) fn writes_peak() -> u64 {
 /// Waits briefly at shutdown for pending blob writes to settle, then logs final statistics.
 #[inline]
 pub(crate) fn settle_writes() {
-    let deadline = Instant::now();
-    while METRICS.pending_writes.load(Ordering::Relaxed) > 0
-        && deadline.elapsed() < SHUTDOWN_DRAIN_TIMEOUT
-    {
-        std::thread::sleep(Duration::from_millis(10));
+    const POLL: Duration = Duration::from_millis(10);
+    let start = Instant::now();
+    while unwritten() != 0 {
+        if start.elapsed() >= SHUTDOWN_DRAIN_TIMEOUT {
+            break;
+        }
+        std::thread::sleep(POLL);
     }
     log_store_summary("shutdown");
 }

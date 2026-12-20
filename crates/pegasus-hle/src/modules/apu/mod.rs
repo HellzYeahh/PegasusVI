@@ -25,11 +25,15 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE},
+    System::Threading::{CreateEventW, SetEvent},
+};
 
-use super::xasync::E_INVALIDARG;
-use super::xgameruntime::{HRESULT, S_OK};
+use super::{
+    xasync::E_INVALIDARG,
+    xgameruntime::{HRESULT, S_OK},
+};
 use crate::{HleModule, hle_export};
 use pipeline::StreamProcessor;
 use resampler::OpusScratch;
@@ -164,6 +168,14 @@ pub struct ApuResult {
 
 // SAFETY: pointer fields echo caller buffer addresses and are never dereferenced after creation.
 unsafe impl Send for ApuResult {}
+
+impl Default for ApuResult {
+    fn default() -> Self {
+        // SAFETY: `ApuResult` is a `#[repr(C, packed)]` plain-old-data ABI struct;
+        // zeroed bytes yield valid zero integers, `0.0` float, and null pointers.
+        unsafe { std::mem::zeroed() }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Connection Management, Command Dispatch & Optional Sharded Async Workers
@@ -319,16 +331,9 @@ fn run_work_item(
     let stream_idx = id.stream as usize;
     let mut result = ApuResult {
         id,
-        state: 0,
-        state_data: 0,
-        usec: 0,
         error: S_OK,
-        frames: 0,
-        output_length: 0,
-        output: std::ptr::null_mut(),
         pitch: 1.0,
-        input_length: 0,
-        input: std::ptr::null(),
+        ..Default::default()
     };
 
     match item.op {

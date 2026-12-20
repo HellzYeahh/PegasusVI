@@ -140,7 +140,7 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             title: "Graphics Driver Reset / Device Lost".to_owned(),
             plain_english: "Windows reset your GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock."
                 .to_owned(),
-            recommendation: "Click 'Set 2048 MiB Heap' once (Admin UAC), remove aggressive GPU undervolt/OC, or disable Full RT."
+            recommendation: "Click 'Set 2048 MiB Heap' once (Admin UAC), remove aggressive GPU undervolt/OC, or lower Ray Tracing settings."
                 .to_owned(),
             evidence: ev,
             source_file: source_name.to_owned(),
@@ -180,7 +180,7 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             title: "Video Memory Exhausted".to_owned(),
             plain_english: "The title exceeded available GPU VRAM. High-VRAM Resident Mode or high shadow/texture quality can overflow cards with under 20 GiB."
                 .to_owned(),
-            recommendation: "Turn High-VRAM Resident Mode OFF on the Play tab and lower Texture Detail or Full RT in F1."
+            recommendation: "Turn High-VRAM Resident Mode OFF on the Play tab and lower Texture Detail or Ray Tracing in F1."
                 .to_owned(),
             evidence: snippet_matching("outof"),
             source_file: source_name.to_owned(),
@@ -483,15 +483,27 @@ fn scrub_generic_users_paths(input: &str) -> String {
         .then_some(i + 9);
 
         if let Some(user_start) = matched {
-            let mut user_end = user_start;
-            while user_end < bytes.len()
+            // Scan ahead to find a path separator (`\`/`/`) or closing quote so usernames
+            // containing spaces (e.g. `C:\Users\John Doe\Documents`) are scrubbed intact
+            // without consuming unrelated prose after a bare unquoted path.
+            let mut seg_end = user_start;
+            while seg_end < bytes.len()
                 && !matches!(
-                    bytes[user_end],
-                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b','
+                    bytes[seg_end],
+                    b'\\' | b'/' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b',' | b':'
                 )
             {
-                user_end += 1;
+                seg_end += 1;
             }
+            let user_end = if matches!(bytes.get(seg_end), Some(b'\\' | b'/' | b'"' | b'\'')) {
+                seg_end
+            } else {
+                let mut end = user_start;
+                while end < seg_end && bytes[end] != b' ' {
+                    end += 1;
+                }
+                end
+            };
             out.push_str("<USERPROFILE>");
             i = user_end;
         } else {
@@ -605,12 +617,18 @@ mod tests {
     fn privacy_scrubber_strips_usernames_and_install_dirs() {
         let rt = Path::new(r"E:\SecretGames\pegasus-v2");
         let gd = Path::new(r"E:\SecretGames\TitleRoot");
-        let dirty = r"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for C:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe";
+        let dirty = r#"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for C:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe and C:\Users\John Doe\Documents\save.dat and "C:\Users\Jane Mary Doe" and Dir C:\Users\BobSmith failed"#;
         let clean = scrub_privacy_paths(dirty, rt, Some(gd));
         assert!(!clean.contains("AliceSmith"));
+        assert!(!clean.contains("John"));
+        assert!(!clean.contains("Doe"));
+        assert!(!clean.contains("Jane"));
+        assert!(!clean.contains("BobSmith"));
         assert!(!clean.contains("SecretGames"));
         assert!(clean.contains("<PEGASUS_DIR>"));
         assert!(clean.contains("<GAME_DIR>"));
-        assert!(clean.contains("<USERPROFILE>"));
+        assert!(clean.contains(r"<USERPROFILE>\Documents\save.dat"));
+        assert!(clean.contains("\"<USERPROFILE>\""));
+        assert!(clean.contains("Dir <USERPROFILE> failed"));
     }
 }

@@ -1,4 +1,4 @@
-//! Phase 3 Persistent Parallel `DeferredClose` Replay Worker Pool (`omnissiah_parallel`).
+//! Phase 3 Persistent Parallel `DeferredClose` Replay Worker Pool.
 //!
 //! Eliminates single-threaded `DeferredClose::finish_in_place` command-list replay and
 //! `ID3D12GraphicsCommandList::Close()` bottlenecks on `pegasus-submit` by fanning out
@@ -164,7 +164,7 @@ impl ReplayPool {
                     tracing::warn!(
                         worker = idx,
                         error = %err,
-                        "omnissiah parallel replay: failed to spawn worker thread"
+                        "framegraph parallel replay: failed to spawn worker thread"
                     );
                 }
             }
@@ -290,7 +290,7 @@ impl ReplayPool {
         if self.shared.panicked.load(Ordering::Acquire) {
             tracing::error!(
                 items = len,
-                "omnissiah parallel replay: worker caught panic during DeferredClose replay"
+                "framegraph parallel replay: worker caught panic during DeferredClose replay"
             );
         }
     }
@@ -339,7 +339,7 @@ fn global_pool() -> &'static ReplayPool {
         let pool = ReplayPool::new(count);
         tracing::info!(
             workers = pool.worker_count(),
-            "omnissiah: parallel DeferredClose replay pool ready (PEGASUS_FG_PARALLEL_REPLAY=1)"
+            "framegraph: parallel DeferredClose replay pool ready (PEGASUS_FG_PARALLEL_REPLAY=1)"
         );
         pool
     })

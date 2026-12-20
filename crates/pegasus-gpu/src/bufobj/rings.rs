@@ -284,58 +284,71 @@ pub(crate) fn used(member: &BufferObject, addr: u64, wanted: u64, granted: u64, 
     );
 }
 
-/// Emits cumulative watched-ring open and open-use histograms.
-pub(crate) fn ring_report() {
-    let open_lines: Vec<String> = {
-        let counts = OPEN_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
-        let mut opens: Vec<_> = counts.iter().flatten().map(|(&k, &v)| (k, v)).collect();
-        opens.sort_by_key(|&(k, _)| k);
-        opens
-            .into_iter()
-            .map(|((rva, flags, eq), n)| {
-                format!(
-                    "title+{rva:#x} {}{} x{n}",
-                    fmt_flags(flags),
-                    if eq { " [live==snap]" } else { "" },
-                )
-            })
-            .collect()
-    };
-    let use_lines: Vec<String> = {
-        let counts = USE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
-        let mut uses: Vec<_> = counts.iter().flatten().map(|(&k, &v)| (k, v)).collect();
-        uses.sort_by_key(|&(k, _)| k);
-        uses.into_iter()
-            .map(|((rva, open_f, use_f, is_title), n)| {
-                format!(
-                    "title+{rva:#x} open={} use={}{} x{n}",
-                    open_f.map_or_else(|| "unseen".to_owned(), fmt_flags),
-                    fmt_flags(use_f),
-                    if is_title { "" } else { " [non-title]" },
-                )
-            })
-            .collect()
-    };
-
-    tracing::debug!(
-        "  bufobj::rings: opens=[{}] | open-uses=[{}]",
-        joined_or_none(&open_lines),
-        joined_or_none(&use_lines),
-    );
+fn histogram<K: Copy + Ord>(counts: &Mutex<Option<HashMap<K, u64>>>) -> Vec<(K, u64)> {
+    let mut rows: Vec<_> = counts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .flatten()
+        .map(|(&key, &n)| (key, n))
+        .collect();
+    // Counts have been copied. Writers can proceed while we order and render them.
+    rows.sort_unstable_by_key(|&(key, _)| key);
+    rows
 }
 
-fn joined_or_none(lines: &[String]) -> String {
-    if lines.is_empty() {
-        String::from("none")
-    } else {
-        lines.join(", ")
-    }
+/// Emits cumulative watched-ring open and open-use histograms.
+pub(crate) fn ring_report() {
+    use crate::hostmem::report_list;
+    use std::fmt::Write as _;
+    let opens = report_list(
+        histogram(&OPEN_COUNTS),
+        ", ",
+        "none",
+        |out, ((rva, flags, eq), n)| {
+            let same = if eq { " [live==snap]" } else { "" };
+            write!(out, "title+{rva:#x} {}{same} x{n}", fmt_flags(flags))
+        },
+    );
+    let uses = report_list(
+        histogram(&USE_COUNTS),
+        ", ",
+        "none",
+        |out, ((rva, open_f, use_f, is_title), n)| {
+            let open = open_f.map_or_else(|| "unseen".to_owned(), fmt_flags);
+            let origin = if is_title { "" } else { " [non-title]" };
+            write!(
+                out,
+                "title+{rva:#x} open={open} use={}{origin} x{n}",
+                fmt_flags(use_f)
+            )
+        },
+    );
+
+    tracing::debug!("  bufobj::rings: opens=[{}] | open-uses=[{}]", opens, uses,);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bufobj::ObjectHeap;
+
+    #[test]
+    fn histogram_is_ordered_and_independent_of_later_increments() {
+        let counts = Mutex::new(None);
+        assert!(histogram::<OpenHistKey>(&counts).is_empty());
+        let a = (1, None, false);
+        let b = (1, Some(0), true);
+        for key in [b, a, b] {
+            count_one(&counts, key);
+        }
+        let snapshot = histogram(&counts);
+        std::thread::scope(|s| {
+            s.spawn(|| count_one(&counts, a));
+            assert_eq!(snapshot, [(a, 1), (b, 2)]);
+        });
+        assert_eq!(histogram(&counts), [(a, 2), (b, 2)]);
+    }
 
     fn panics(work: impl FnOnce()) -> bool {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err()

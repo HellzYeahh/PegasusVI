@@ -9,11 +9,14 @@ impl Instruction {
     /// The instruction in SP3 syntax, e.g. `v_add_f32 v1, 0.5, v8`.
     /// Branch targets are written `label_<byte offset>`.
     pub fn text(&self, wave64: bool) -> String {
-        let name = self.name().unwrap_or("?");
+        let (name, fields) = match self.name() {
+            Some(op) => (op, self.fields_for(op, wave64)),
+            None => ("?", self.fields_for("", wave64)),
+        };
         let mut line = String::with_capacity(name.len() + 48);
         line.push_str(name);
         line.push(' ');
-        self.write_fields(&mut line, name, &self.fields(wave64))
+        self.write_fields(&mut line, name, &fields)
             .expect("formatting into a String cannot fail");
         if line.len() == name.len() + 1 {
             line.pop();

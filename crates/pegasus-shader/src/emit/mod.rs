@@ -120,6 +120,69 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType, StageIo};
 use crate::{ShaderError, io, ir, resource, structure};
 
+struct DomTree {
+    rpo: Vec<usize>,
+    rank: Vec<usize>,
+    idom: Vec<usize>,
+}
+
+impl DomTree {
+    fn build(blocks: &[ir::Block]) -> Self {
+        let rpo = ir::reverse_postorder(blocks);
+        let mut rank = vec![usize::MAX; blocks.len()];
+        for (index, &block) in rpo.iter().enumerate() {
+            rank[block] = index;
+        }
+        let idom = ir::idoms(blocks, &rpo, &rank);
+        Self { rpo, rank, idom }
+    }
+
+    fn dominates(&self, ancestor: usize, mut block: usize) -> bool {
+        while block != ancestor {
+            let Some(&parent) = self.idom.get(block) else {
+                return false;
+            };
+            if parent == block || parent == usize::MAX {
+                return false;
+            }
+            block = parent;
+        }
+        true
+    }
+}
+
+#[test]
+fn dominators_across_diamond_backedge_and_disconnected_block() {
+    use ir::Exit::{Branch, End, Jump};
+    let block = |preds, exit| ir::Block {
+        offset: 0,
+        preds,
+        phis: vec![],
+        insts: vec![],
+        exit,
+    };
+    let tree = DomTree::build(&[
+        block(
+            vec![],
+            Branch {
+                taken: 1,
+                not_taken: 2,
+            },
+        ),
+        block(vec![0], Jump(3)),
+        block(vec![0], Jump(3)),
+        block(vec![1, 2, 4], Jump(4)),
+        block(vec![3], Jump(3)),
+        block(vec![], End),
+    ]);
+    assert_eq!(tree.rpo, [0, 2, 1, 3, 4]);
+    assert_eq!(tree.rank, [0, 2, 1, 3, 4, usize::MAX]);
+    assert_eq!(tree.idom, [0, 0, 0, 0, 3, usize::MAX]);
+    assert!(tree.dominates(3, 4));
+    assert!(!tree.dominates(1, 3));
+    assert!(!tree.dominates(0, 5));
+}
+
 pub use lower::{
     host_float_bits, host_native_16bit, host_uses_wave32, set_host_max_wave, set_host_native_16bit,
     set_host_nvidia,
@@ -157,14 +220,17 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// `0x` hex, at least 1) overrides it. Changing this value alters emitted DXIL,
 /// so `pegasus-gpu`'s shader cache keys on it.
 pub fn loop_limit() -> u32 {
-    static LIMIT: OnceLock<u32> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        DEFAULT_LOOP_LIMIT
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        static LIMIT: OnceLock<u32> = OnceLock::new();
+        *LIMIT.get_or_init(|| {
             parse_loop_limit(crate::env_var("PEGASUS_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
-    })
+        })
+    }
 }
 
 /// Enables GPU loop-guard trip reporting (`diagnostics` feature + non-zero
@@ -253,11 +319,27 @@ fn parse_shader_opt(raw: Option<&str>) -> u32 {
     parse_u32_setting(raw).map_or(bitcode::opt::ALL, |mask| mask & bitcode::opt::ALL)
 }
 
+#[cfg(any(feature = "diagnostics", test))]
 fn parse_loop_limit(raw: Option<&str>) -> u32 {
     match parse_u32_setting(raw) {
         Some(limit) if limit > 0 => limit,
         _ => lower::LOOP_LIMIT,
     }
+}
+
+#[test]
+fn loop_limit_uses_positive_overrides_only_in_diagnostics() {
+    for raw in [None, Some("bad"), Some("0"), Some("0x100000000")] {
+        assert_eq!(parse_loop_limit(raw), DEFAULT_LOOP_LIMIT);
+    }
+    assert_eq!(parse_loop_limit(Some("0x20")), 32);
+    assert_eq!(parse_loop_limit(Some("15")), 15);
+    #[cfg(feature = "diagnostics")]
+    let expected = parse_loop_limit(crate::env_var("PEGASUS_SHADER_LOOP_LIMIT").ok().as_deref());
+    #[cfg(not(feature = "diagnostics"))]
+    let expected = DEFAULT_LOOP_LIMIT;
+    assert_eq!(loop_limit(), expected);
+    assert_eq!(loop_limit(), expected);
 }
 
 /// Computes the 16-byte DXBC header digest over bytes `20..` of `container`,
@@ -509,18 +591,15 @@ pub fn live_quads_lowered() -> [u32; 2] {
 /// Counts pixel-shader kill mask operations whose result feeds `s_wqm` and
 /// whose SCC drives an `s_cbranch_scc*` branch.
 pub fn live_quad_kills(bytes: &[u8]) -> usize {
-    let Ok(dxbc) = Container::parse(bytes) else {
-        return 0;
+    let program = || {
+        let dxbc = Container::parse(bytes).ok()?;
+        let native = extract_stage_program(&dxbc).ok()?;
+        if native.stage != HwStage::Ps {
+            return None;
+        }
+        crate::spill::build(&native).ok()
     };
-    let Ok(native) = extract_stage_program(&dxbc) else {
-        return 0;
-    };
-    if !matches!(native.stage, HwStage::Ps) {
-        return 0;
-    }
-    let Ok(prog) = crate::spill::build(&native) else {
-        return 0;
-    };
+    let Some(prog) = program() else { return 0 };
     let wqm_sources = structure::live_quad_sources(&prog);
     let mut branched_sccs = HashSet::new();
     for blk in &prog.blocks {
@@ -1157,16 +1236,20 @@ fn emit_program(
         lower::with_unwritten_lds(by_hash::unwritten_lds(c), || lower::lower(&lower_inputs))
     })?;
     let wave_size = lowered.wave_size;
+    // The resources are borrowed across lowering retries. Snapshot the binding
+    // tables only on success, retaining descriptor order and duplicate views.
+    let root_indexed_views = Vec::from(res.root_indexed_views.as_slice());
+    let static_samplers = static_samplers(&lowered.samplers, lowered.cmp_samplers);
     let shader = HostShader {
         stage: native.stage,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
-        static_samplers: static_samplers(&lowered.samplers, lowered.cmp_samplers),
+        static_samplers,
         samplers: lowered.samplers,
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
+        root_indexed_views,
         half_views: lowered.half_views,
         half_accesses: lowered.half_accesses,
         lds_meetings: lowered.lds_meetings,
@@ -1301,14 +1384,14 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     let mut elements = Vec::with_capacity(count.min(rows.len() / 32));
     for _ in 0..count {
         let name_at = u32_at(rows, 4)? as usize;
-        let name = part
-            .get(name_at..)
-            .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
-        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let Some((_, names)) = part.split_at_checked(name_at) else {
+            return Err(ShaderError::Malformed("signature name out of bounds"));
+        };
+        let name = names.split(|&byte| byte == 0).next().unwrap_or_default();
         let (row, rest) = rows
             .split_at_checked(32)
             .ok_or(ShaderError::Malformed("truncated"))?;
-        elements.push(decode_element(row, &name[..end])?);
+        elements.push(decode_element(row, name)?);
         rows = rest;
     }
     Ok(elements)
@@ -1380,6 +1463,12 @@ fn decode_element(row: &[u8], name: &[u8]) -> Result<container::SigElement, Shad
 #[cfg(test)]
 mod signature_tests {
     use super::*;
+
+    #[test]
+    fn malformed_or_missing_program_has_no_live_quad_kills() {
+        assert_eq!(live_quad_kills(b"DXBC"), 0);
+        assert_eq!(live_quad_kills(&container::build(&[])), 0);
+    }
 
     #[test]
     fn first_row_errors_precede_missing_rows() {

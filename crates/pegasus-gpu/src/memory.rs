@@ -624,10 +624,10 @@ pub(crate) fn ready(
     // Declared BEFORE the mutex guard so dropped shadows retire unlocked.
     let mut to_retire = DeferredRetire(Vec::new());
     let mut guard = lock_directory();
-    if guard.is_none() {
-        *guard = PageDirectory::create();
-    }
-    let dir = guard.as_mut()?;
+    let dir = match &mut *guard {
+        Some(existing) => existing,
+        vacant @ None => vacant.insert(PageDirectory::create()?),
+    };
 
     let cur_frame = crate::frame::frame_index();
     dir.active_frame = cur_frame;

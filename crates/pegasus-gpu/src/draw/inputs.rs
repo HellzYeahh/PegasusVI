@@ -221,7 +221,7 @@ impl State {
         layout: u32,
         indexed: bool,
     ) -> Option<(
-        Vec<D3D12_VERTEX_BUFFER_VIEW>,
+        crate::omnissiah_mega_indirect::SmallVbViews,
         Option<D3D12_INDEX_BUFFER_VIEW>,
         u64,
     )> {
@@ -288,7 +288,11 @@ impl State {
         } else {
             mix(0);
         }
-        Some((views[..used].to_vec(), ib_view, hash))
+        Some((
+            crate::omnissiah_mega_indirect::SmallVbViews::from_array(views, used),
+            ib_view,
+            hash,
+        ))
     }
 
     /// For a program that reads title memory by address ([`crate::memory`]):

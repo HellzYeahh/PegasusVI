@@ -278,27 +278,47 @@ pub fn versions(effect_desc_kind: u64) -> Vec<(u64, String)> {
     let (Some(table), Some(host)) = (table(), crate::host::host()) else {
         return Vec::new();
     };
+    query_versions(effect_desc_kind, host.device.as_raw(), |query| {
+        // SAFETY: the count is live throughout both calls. The second call
+        // also has arrays sized by the first.
+        unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) }
+    })
+    .unwrap_or_default()
+}
+
+#[derive(Debug, PartialEq)]
+enum VersionError {
+    Count(u32),
+    List(u32),
+}
+
+fn query_versions(
+    effect_desc_kind: u64,
+    device: *mut c_void,
+    mut run: impl FnMut(&mut VersionsQueryDesc) -> u32,
+) -> Result<Vec<(u64, String)>, VersionError> {
     let mut num_versions = 0u64;
     let mut query = VersionsQueryDesc {
         hdr: FfxHeader::of_kind(QUERY_GET_VERSIONS),
         effect_desc_kind,
-        d3d_device: host.device.as_raw(),
+        d3d_device: device,
         out_count: &mut num_versions,
         out_ids: std::ptr::null_mut(),
         out_names: std::ptr::null_mut(),
     };
-    // SAFETY: valid query struct with null output arrays to read version count.
-    if unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) } != OK || num_versions == 0 {
-        return Vec::new();
+    match run(&mut query) {
+        OK if num_versions == 0 => return Ok(Vec::new()),
+        OK => {}
+        status => return Err(VersionError::Count(status)),
     }
     let cap = num_versions as usize;
     let mut id_buf = vec![0u64; cap];
     let mut name_buf = vec![std::ptr::null::<u8>(); cap];
     query.out_ids = id_buf.as_mut_ptr();
     query.out_names = name_buf.as_mut_ptr();
-    // SAFETY: `id_buf` and `name_buf` have capacity `num_versions`.
-    if unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) } != OK {
-        return Vec::new();
+    let status = run(&mut query);
+    if status != OK {
+        return Err(VersionError::List(status));
     }
     let mut out = Vec::with_capacity(cap);
     for idx in 0..cap {
@@ -313,7 +333,37 @@ pub fn versions(effect_desc_kind: u64) -> Vec<(u64, String)> {
         };
         out.push((id_buf[idx], label));
     }
-    out
+    Ok(out)
+}
+
+#[test]
+fn version_query_separates_empty_and_failed_stages() {
+    let probe = |count, first, second| {
+        query_versions(CREATE_UPSCALE, std::ptr::null_mut(), |q| {
+            // SAFETY: query_versions supplies the count, then both arrays of length two.
+            unsafe {
+                if q.out_ids.is_null() {
+                    assert!(q.out_names.is_null());
+                    *q.out_count = count;
+                    return first;
+                }
+                assert_eq!(count, 2);
+                *q.out_ids = 7;
+                *q.out_ids.add(1) = 9;
+                *q.out_names = c"sample".as_ptr().cast();
+                // Preserve the original capacity even when the list call changes the count.
+                *q.out_count = 1;
+                second
+            }
+        })
+    };
+    assert_eq!(probe(0, OK, 1), Ok(vec![]));
+    assert_eq!(probe(2, 5, OK), Err(VersionError::Count(5)));
+    assert_eq!(probe(2, OK, 8), Err(VersionError::List(8)));
+    assert_eq!(
+        probe(2, OK, OK),
+        Ok(vec![(7, "sample".into()), (9, "?".into())])
+    );
 }
 
 /// Queries the active provider version name bound to an initialized FidelityFX context.
@@ -340,22 +390,80 @@ pub fn load_once() -> Result<String, String> {
     INIT_STATUS.get_or_init(load_runtime).clone()
 }
 
+const FSR_LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
+
+fn candidate_fsr_dll_paths(
+    env_dir: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    if let Some(dir) = env_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = std::path::Path::new(dir.trim_end_matches(['\\', '/']));
+        return vec![base.join(FSR_LOADER_DLL)];
+    }
+    let mut out = Vec::new();
+    if let Some(ed) = exe_dir {
+        out.push(ed.join("fsr").join(FSR_LOADER_DLL));
+        out.push(ed.join(FSR_LOADER_DLL));
+    }
+    out
+}
+
+fn resolve_fsr_dll_path(
+    env_dir: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let candidates = candidate_fsr_dll_paths(env_dir, exe_dir);
+    if env_dir.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return candidates.into_iter().next().ok_or_else(|| {
+            format!("PEGASUS_FSR_PATH invalid (expected folder containing {FSR_LOADER_DLL})")
+        });
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return Ok(found.clone());
+    }
+    Err(format!(
+        "PEGASUS_FSR_PATH unset and {FSR_LOADER_DLL} not found in <exe_dir>\\fsr or <exe_dir>"
+    ))
+}
+
+#[test]
+fn fsr_auto_probe_checks_fsr_subdir_before_exe_dir() {
+    let root = std::env::temp_dir().join(format!("pegasus-fsr-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fsr_dir = root.join("fsr");
+    std::fs::create_dir_all(&fsr_dir).unwrap();
+
+    // Neither present -> error.
+    assert!(resolve_fsr_dll_path(None, Some(&root)).is_err());
+
+    // Flat exe_dir present -> resolves flat.
+    let flat_dll = root.join(FSR_LOADER_DLL);
+    std::fs::write(&flat_dll, b"flat").unwrap();
+    assert_eq!(resolve_fsr_dll_path(None, Some(&root)).unwrap(), flat_dll);
+
+    // Subdir fsr/ present -> takes precedence over flat exe_dir.
+    let sub_dll = fsr_dir.join(FSR_LOADER_DLL);
+    std::fs::write(&sub_dll, b"sub").unwrap();
+    assert_eq!(resolve_fsr_dll_path(None, Some(&root)).unwrap(), sub_dll);
+
+    // Explicit PEGASUS_FSR_PATH wins over auto-probe.
+    assert_eq!(
+        resolve_fsr_dll_path(Some(r"C:\CustomFsr\"), Some(&root)).unwrap(),
+        std::path::PathBuf::from(r"C:\CustomFsr").join(FSR_LOADER_DLL)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn load_runtime() -> Result<String, String> {
     if crate::host::host().is_none() {
         return Err(String::from("no host D3D12 device"));
     }
-    let dir = pegasus_core::env::var("PEGASUS_FSR_PATH")
-        .ok()
-        .filter(|val| !val.trim().is_empty())
-        .ok_or_else(|| {
-            String::from(
-                "PEGASUS_FSR_PATH unset (folder containing amd_fidelityfx_loader_dx12.dll)",
-            )
-        })?;
-    let dll_path = format!(
-        r"{}\amd_fidelityfx_loader_dx12.dll",
-        dir.trim_end_matches(['\\', '/'])
-    );
+    let env_dir = pegasus_core::env::var("PEGASUS_FSR_PATH").ok();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(std::path::Path::parent);
+    let dll_path_buf = resolve_fsr_dll_path(env_dir.as_deref(), exe_dir)?;
+    let dll_path = dll_path_buf.to_string_lossy().into_owned();
     let wide_path: Vec<u16> = dll_path.encode_utf16().chain([0]).collect();
 
     // SAFETY: NUL-terminated UTF-16 DLL path loaded with altered search path to resolve sibling effect DLLs.

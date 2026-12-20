@@ -329,28 +329,25 @@ fn dump_stacks_once(reason: &str) {
 }
 
 fn query_thread_name(tid: u32) -> String {
-    // SAFETY: Win32 thread query; handle closed and description string freed via `LocalFree`.
-    unsafe {
-        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
-        if handle.is_null() {
-            return String::new();
-        }
-        let mut wide_ptr: *mut u16 = std::ptr::null_mut();
-        let hr = GetThreadDescription(handle, &mut wide_ptr);
-        let label = if hr >= 0 && !wide_ptr.is_null() {
-            let mut len = 0usize;
-            while len < 256 && *wide_ptr.add(len) != 0 {
-                len += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, len));
-            LocalFree(wide_ptr.cast());
+    fn description(tid: u32) -> Option<String> {
+        // SAFETY: a successful OpenThread gives us one handle. The returned
+        // description is owned separately and released after decoding.
+        unsafe {
+            let handle =
+                std::ptr::NonNull::new(OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid))?;
+            let mut ptr = std::ptr::null_mut();
+            let result = GetThreadDescription(handle.as_ptr(), &mut ptr);
+            let text = (result >= 0 && !ptr.is_null()).then(|| {
+                let len = (0..256).find(|&i| *ptr.add(i) == 0).unwrap_or(256);
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                LocalFree(ptr.cast());
+                name
+            });
+            CloseHandle(handle.as_ptr());
             text
-        } else {
-            String::new()
-        };
-        CloseHandle(handle);
-        label
+        }
     }
+    description(tid).unwrap_or_default()
 }
 
 /// Logs all blocked worker threads, queue holds, and watch-lock owners under `reason`.

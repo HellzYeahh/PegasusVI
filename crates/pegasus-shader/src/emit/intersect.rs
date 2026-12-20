@@ -25,7 +25,7 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::resource::BvhNodes;
+use crate::resource::{BvhNodes, Site, Source};
 
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
@@ -73,6 +73,33 @@ fn ray_registers(addr: &[Operand], wide: bool) -> Result<(u8, Option<u8>, [u8; 1
     Ok((low, high, ray))
 }
 
+fn node_layout(tracked: &[(Site, BvhNodes)], site: Site) -> Result<(BvhNodes, bool), Why> {
+    let nodes = tracked
+        .iter()
+        .find_map(|&(key, nodes)| (key == site).then_some(nodes))
+        .ok_or("an untracked ray-tracing structure")?;
+    let sort = match nodes {
+        BvhNodes::Resource => true,
+        BvhNodes::Memory { word1, word3 } => {
+            if word3 & bvh::RETURN_BARYCENTRICS == 0 {
+                return Err("a ray-tracing structure that returns triangle ids");
+            }
+            word1 & bvh::BOX_SORT != 0
+        }
+    };
+    Ok((nodes, sort))
+}
+
+fn node_descriptor<'a>(
+    descriptors: &super::DescSourceMap<'a>,
+    site: Site,
+) -> Result<&'a Source, Why> {
+    descriptors
+        .get(&(site, false))
+        .copied()
+        .ok_or("an untracked ray-tracing structure (missing resource descriptor)")
+}
+
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -100,22 +127,7 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing node test's result");
         };
         let site = (b, i);
-        let &(_, nodes) = self
-            .x
-            .res
-            .bvh
-            .iter()
-            .find(|(key, _)| *key == site)
-            .ok_or("an untracked ray-tracing structure")?;
-        let sort = match nodes {
-            BvhNodes::Resource => true,
-            BvhNodes::Memory { word1, word3 } => {
-                if word3 & bvh::RETURN_BARYCENTRICS == 0 {
-                    return Err("a ray-tracing structure that returns triangle ids");
-                }
-                word1 & bvh::BOX_SORT != 0
-            }
-        };
+        let (nodes, sort) = node_layout(&self.x.res.bvh, site)?;
         let guard = self.guard(b, i)?;
         let mut read = |r| self.i32_of(inst.read(Reg::V(r)).ok_or("an unread operand")?);
         let pointer = read(lo)?;
@@ -134,10 +146,7 @@ impl<'a> Lower<'a> {
         let at = match (nodes, *rsrc) {
             (BvhNodes::Resource, _) => {
                 let c = self.cur;
-                let &src = self
-                    .descriptors
-                    .get(&(site, false))
-                    .ok_or("an untracked ray-tracing structure")?;
+                let src = node_descriptor(self.descriptors, site)?;
                 let handle = self.handle(site, src, false, (11, 0))?;
                 let address_mask = self.s.m.i32(!7);
                 let scale = self.s.m.i32(3);
@@ -553,6 +562,33 @@ impl<'a> Lower<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_tracking_precedes_resource_descriptor_lookup() {
+        let site = (3, 7);
+        let tracked = [(site, BvhNodes::Resource)];
+        assert_eq!(
+            node_layout(&tracked, (3, 8)),
+            Err("an untracked ray-tracing structure")
+        );
+        assert_eq!(node_layout(&tracked, site), Ok((BvhNodes::Resource, true)));
+        let source = Source::Constant(vec![]);
+        let mut descriptors = super::super::DescSourceMap::default();
+        descriptors.insert((site, true), &source);
+        assert_eq!(
+            node_descriptor(&descriptors, site),
+            Err("an untracked ray-tracing structure (missing resource descriptor)")
+        );
+        descriptors.insert((site, false), &source);
+        assert_eq!(node_descriptor(&descriptors, site), Ok(&source));
+        for (word1, sort) in [(0, false), (bvh::BOX_SORT, true)] {
+            let memory = BvhNodes::Memory {
+                word1,
+                word3: bvh::RETURN_BARYCENTRICS,
+            };
+            assert_eq!(node_layout(&[(site, memory)], site), Ok((memory, sort)));
+        }
+    }
 
     #[test]
     fn address_width_and_nonsequential_ray_registers() {

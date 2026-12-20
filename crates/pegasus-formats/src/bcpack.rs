@@ -648,17 +648,72 @@ fn add_left_aligned_residual(predictor: u16, code: u16, width: u8) -> u16 {
     (predictor >> shift).wrapping_add(decode_zigzag16(code)) << shift
 }
 
+fn with_tls_ring<T: 'static, R>(
+    key: &'static std::thread::LocalKey<RefCell<Vec<T>>>,
+    f: impl FnOnce(&mut Vec<T>) -> R,
+) -> R {
+    let mut f = Some(f);
+    if let Ok(Ok(res)) = key.try_with(|slot| {
+        slot.try_borrow_mut()
+            .map(|mut v| (f.take().unwrap())(&mut v))
+    }) {
+        return res;
+    }
+    let mut fallback = Vec::new();
+    (f.take().unwrap())(&mut fallback)
+}
+
+/// Per-thread reusable history-ring backing storage so BCPack decodes avoid
+/// allocating a fresh 256-entry `Vec` on every texture block stream.
+trait HistoryScratch: Copy + Default + 'static {
+    fn with_ring<R>(f: impl FnOnce(&mut Vec<Self>) -> R) -> R;
+}
+
+impl HistoryScratch for PlainBlockState {
+    fn with_ring<R>(f: impl FnOnce(&mut Vec<Self>) -> R) -> R {
+        thread_local! {
+            static PLAIN_HISTORY: RefCell<Vec<PlainBlockState>> = const { RefCell::new(Vec::new()) };
+        }
+        with_tls_ring(&PLAIN_HISTORY, f)
+    }
+}
+
+impl HistoryScratch for (Bc6EndpointState, Bc6IndexState) {
+    fn with_ring<R>(f: impl FnOnce(&mut Vec<Self>) -> R) -> R {
+        thread_local! {
+            static BC6_HISTORY: RefCell<Vec<(Bc6EndpointState, Bc6IndexState)>> =
+                const { RefCell::new(Vec::new()) };
+        }
+        with_tls_ring(&BC6_HISTORY, f)
+    }
+}
+
+impl HistoryScratch for (Bc7EndpointState, Bc7IndexState) {
+    fn with_ring<R>(f: impl FnOnce(&mut Vec<Self>) -> R) -> R {
+        thread_local! {
+            static BC7_HISTORY: RefCell<Vec<(Bc7EndpointState, Bc7IndexState)>> =
+                const { RefCell::new(Vec::new()) };
+        }
+        with_tls_ring(&BC7_HISTORY, f)
+    }
+}
+
 /// 256-block sliding history ring backed by a 255-entry static dictionary for pre-block-0 refs.
-struct HistoryBuffer<'d, T> {
-    ring: Vec<T>,
+struct HistoryBuffer<'d, 'r, T> {
+    ring: &'r mut Vec<T>,
     dict: &'d [T],
     zero: T,
 }
 
-impl<'d, T: Copy + Default> HistoryBuffer<'d, T> {
-    fn new(dict: &'d [T], expected_blocks: usize) -> Self {
+impl<'d, 'r, T: Copy + Default> HistoryBuffer<'d, 'r, T> {
+    fn with_storage(ring: &'r mut Vec<T>, dict: &'d [T], expected_blocks: usize) -> Self {
+        ring.clear();
+        let target = expected_blocks.min(HISTORY_LEN);
+        if ring.capacity() < target {
+            ring.reserve(target - ring.capacity());
+        }
         Self {
-            ring: Vec::with_capacity(expected_blocks.min(HISTORY_LEN)),
+            ring,
             dict,
             zero: T::default(),
         }
@@ -701,22 +756,25 @@ fn decode_backref_distances(rec: &[u8], paired_refs: bool) -> (u8, u8) {
     (ep_dist, ix_dist)
 }
 
-fn drive_reconstruction<'a, T: Copy + Default>(
+fn drive_reconstruction<'a, T: HistoryScratch>(
     records: impl Iterator<Item = &'a [u8]>,
     blocks: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[T],
     paired_refs: bool,
     mut decode_block: impl FnMut(&[u8], &T, &T, &mut [u8]) -> Result<T, Error>,
 ) -> Result<(), Error> {
-    let mut history = HistoryBuffer::new(dictionary, records.size_hint().0);
-    for (idx, (rec, dst)) in records.zip(blocks).enumerate() {
-        let (ep_dist, ix_dist) = decode_backref_distances(rec, paired_refs);
-        let ep_pred = history.resolve(idx, ep_dist);
-        let ix_pred = history.resolve(idx, ix_dist);
-        let next_state = decode_block(rec, ep_pred, ix_pred, dst)?;
-        history.record(idx, next_state);
-    }
-    Ok(())
+    let expected = records.size_hint().0;
+    T::with_ring(|ring| {
+        let mut history = HistoryBuffer::with_storage(ring, dictionary, expected);
+        for (idx, (rec, dst)) in records.zip(blocks).enumerate() {
+            let (ep_dist, ix_dist) = decode_backref_distances(rec, paired_refs);
+            let ep_pred = history.resolve(idx, ep_dist);
+            let ix_pred = history.resolve(idx, ix_dist);
+            let next_state = decode_block(rec, ep_pred, ix_pred, dst)?;
+            history.record(idx, next_state);
+        }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2711,5 +2769,24 @@ mod bcpack_unit_tests {
         let _ = decode(1, &zeros, &mut out[..64], &tables);
         let cap_after_bc1 = LANE_SCRATCH.with(|cell| cell.borrow().capacity());
         assert_eq!(cap_after_bc1, cap_after_bc7);
+
+        // Verify TLS HistoryBuffer ring retains capacity across decodes.
+        use super::{HistoryBuffer, HistoryScratch, PlainBlockState};
+        let mut cap_first = 0usize;
+        PlainBlockState::with_ring(|ring| {
+            let mut hb = HistoryBuffer::with_storage(ring, &tables.dicts.bc3_dict, 32);
+            for i in 0..32 {
+                hb.record(i, PlainBlockState::default());
+            }
+            cap_first = hb.ring.capacity();
+        });
+        assert!(cap_first >= 32);
+        let mut cap_second = 0usize;
+        PlainBlockState::with_ring(|ring| {
+            let hb = HistoryBuffer::with_storage(ring, &tables.dicts.bc3_dict, 16);
+            assert!(hb.ring.is_empty());
+            cap_second = hb.ring.capacity();
+        });
+        assert_eq!(cap_second, cap_first);
     }
 }

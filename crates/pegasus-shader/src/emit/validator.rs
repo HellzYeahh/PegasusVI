@@ -37,8 +37,10 @@ type CreateInstance =
 type Object = *mut *const usize;
 
 unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
-    // SAFETY: the caller names a slot of the object's interface.
-    unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
+    // SAFETY: the caller supplies the exact function pointer type for this
+    // interface slot. Read the pointer directly from its vtable entry.
+    const { assert!(size_of::<F>() == size_of::<usize>()) };
+    unsafe { (*obj).add(slot).cast::<F>().read() }
 }
 
 /// One reference returned by a successful DXC call.
@@ -125,19 +127,35 @@ pub struct Validator {
 // thread affinity); calls are serialised by `&mut self`.
 unsafe impl Send for Validator {}
 
+fn sdk_validator(bin: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(bin).ok()?;
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join(r"x64\dxil.dll"))
+        .filter(|dll| dll.exists())
+        .max()
+}
+
+fn validator_path(
+    mut setting: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    mut discover: impl FnMut(&std::path::Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = setting("PEGASUS_DXIL") {
+        return Some(explicit.into());
+    }
+    if let Some(root) = setting("WindowsSdkDir")
+        && let Some(dll) = discover(&PathBuf::from(root).join("bin"))
+    {
+        return Some(dll);
+    }
+    let programs = setting("ProgramFiles(x86)").or_else(|| setting("ProgramFiles"))?;
+    discover(&PathBuf::from(programs).join(r"Windows Kits\10\bin"))
+}
+
 impl Validator {
     /// Where `dxil.dll` is looked for.
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(p) = crate::env_var_os("PEGASUS_DXIL") {
-            return Some(p.into());
-        }
-        let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        std::fs::read_dir(kits)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path().join(r"x64\dxil.dll"))
-            .filter(|file| file.exists())
-            .max()
+        validator_path(crate::env_var_os, sdk_validator)
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
@@ -244,6 +262,28 @@ unsafe fn diagnostic(operation: Object) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validator_discovery_prefers_override_then_sdk_then_standard_kits() {
+        let settings = |key: &str| match key {
+            "WindowsSdkDir" => Some("relocated".into()),
+            "ProgramFiles(x86)" => Some("programs".into()),
+            _ => None,
+        };
+        let explicit = validator_path(
+            |_| Some("override.dll".into()),
+            |_| panic!("unexpected scan"),
+        );
+        assert_eq!(explicit, Some(PathBuf::from("override.dll")));
+        let first = validator_path(settings, |bin| Some(bin.join("validator")));
+        assert_eq!(first, Some(PathBuf::from(r"relocated\bin\validator")));
+        let second = validator_path(settings, |bin| {
+            bin.starts_with("programs").then(|| bin.to_owned())
+        });
+        assert_eq!(second, Some(PathBuf::from(r"programs\Windows Kits\10\bin")));
+        assert_eq!(validator_path(settings, |_| None), None);
+        assert_eq!(validator_path(|_| None, sdk_validator), None);
+    }
 
     #[repr(C)]
     #[derive(Default)]

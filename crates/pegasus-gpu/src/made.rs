@@ -66,12 +66,12 @@ pub(crate) fn log(frame_count: f64) {
     let total_allocs: u64 = entries.iter().map(|(_, t)| t.hits).sum();
     let total_bytes: u64 = entries.iter().map(|(_, t)| t.total_bytes).sum();
 
-    let top_summary: Vec<String> = entries
-        .iter()
-        .take(16usize)
-        .map(|(site, tally)| {
+    use std::fmt::Write as _;
+    let top_summary =
+        crate::hostmem::report_list(entries.iter().take(16), ", ", "", |out, (site, tally)| {
             let avg_kib = (tally.total_bytes as f64) / (tally.hits.max(1) as f64) / 1024.0;
-            format!(
+            write!(
+                out,
                 "{}@{}:{}={:.2}/f ({:.0} KiB)",
                 site.kind,
                 basename(site.file),
@@ -79,8 +79,7 @@ pub(crate) fn log(frame_count: f64) {
                 tally.hits as f64 / denom,
                 avg_kib,
             )
-        })
-        .collect();
+        });
 
     let [placed, returned, lost, active_heaps, released_heaps] = crate::heaps::heap_counts();
     tracing::debug!(
@@ -92,7 +91,7 @@ pub(crate) fn log(frame_count: f64) {
         lost,
         active_heaps,
         released_heaps,
-        top = %top_summary.join(", "),
+        top = %top_summary,
         "pegasus-gpu host allocations per frame"
     );
 }

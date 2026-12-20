@@ -14,7 +14,7 @@ use windows::Win32::Storage::FileSystem::{
 
 use super::{MigrateReport, TITLE_ID, backups_root, saves_dir};
 use crate::crypto::sha256_file;
-use crate::runtime::format_timestamp_compact;
+use crate::runtime::{format_timestamp_compact, handle_is_unsafe_reparse, path_is_unsafe_reparse};
 
 #[cfg(test)]
 mod tests;
@@ -91,8 +91,12 @@ fn local(path: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 
-fn plain(meta: &fs::Metadata) -> bool {
-    !meta.is_symlink() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+fn plain_path(path: &Path, meta: &fs::Metadata) -> bool {
+    !path_is_unsafe_reparse(path, meta)
+}
+
+fn plain_handle(file: &File, meta: &fs::Metadata) -> bool {
+    !handle_is_unsafe_reparse(file, meta)
 }
 
 // Hold ancestors without delete sharing through publication. Inspect each component itself,
@@ -118,7 +122,7 @@ fn directories(path: &Path, create: bool) -> Result<Option<Vec<File>>> {
             other => other?,
         };
         let meta = file.metadata()?;
-        ensure!(plain(&meta) && meta.is_dir(), UNSAFE);
+        ensure!(plain_handle(&file, &meta) && meta.is_dir(), UNSAFE);
         pins.push(file);
     }
     Ok(Some(pins))
@@ -165,6 +169,7 @@ fn check_title(path: &Path) -> Result<()> {
 }
 
 fn open_save(path: &Path) -> Result<(Vec<File>, File)> {
+    const FILE_ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
     let pins = directories(path.parent().unwrap(), false)?.ok_or_else(|| anyhow!(CHANGED))?;
     let file = File::options()
         .read(true)
@@ -172,7 +177,23 @@ fn open_save(path: &Path) -> Result<(Vec<File>, File)> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
     let meta = file.metadata()?;
-    ensure!(plain(&meta) && meta.is_file(), UNSAFE);
+    ensure!(plain_handle(&file, &meta) && meta.is_file(), UNSAFE);
+    let attrs = meta.file_attributes();
+    let file = if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        && (attrs & FILE_ATTR_RECALL_ON_DATA_ACCESS) != 0
+    {
+        // Reopen verified OneDrive cloud placeholder without FILE_FLAG_OPEN_REPARSE_POINT so reads hydrate.
+        drop(file);
+        let hydrated = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?;
+        let hmeta = hydrated.metadata()?;
+        ensure!(plain_handle(&hydrated, &hmeta) && hmeta.is_file(), UNSAFE);
+        hydrated
+    } else {
+        file
+    };
     Ok((pins, file))
 }
 
@@ -188,7 +209,10 @@ fn snapshot(root: &Path, source: bool) -> Result<Option<Tree>> {
             let entry = item?;
             ensure!(entry.file_name().to_str().is_some_and(valid_name), UNSAFE);
             let meta = entry.metadata()?;
-            ensure!(plain(&meta) && (meta.is_dir() || meta.is_file()), UNSAFE);
+            ensure!(
+                plain_path(&entry.path(), &meta) && (meta.is_dir() || meta.is_file()),
+                UNSAFE
+            );
             let rel = entry.path().strip_prefix(root)?.to_owned();
             if meta.is_dir() {
                 ensure!(!source || rel.iter().count() <= 4, INVALID);
@@ -405,7 +429,7 @@ fn stage_tree(
         // Never recurse into a changed or redirected tree on a failed import.
         for (path, dir) in created.into_iter().rev() {
             if let Ok(Some(_parents)) = directories(path.parent().unwrap(), false)
-                && path.symlink_metadata().is_ok_and(|m| plain(&m))
+                && path.symlink_metadata().is_ok_and(|m| plain_path(&path, &m))
             {
                 let _ = if dir {
                     fs::remove_dir(path)
@@ -422,7 +446,7 @@ fn stage_tree(
 fn move_to_free_path(from: &Path, to: &Path) -> Result<()> {
     ensure!(directories(to, false)?.is_none(), COLLISION);
     let meta = from.symlink_metadata()?;
-    ensure!(plain(&meta) && meta.is_dir(), UNSAFE);
+    ensure!(plain_path(from, &meta) && meta.is_dir(), UNSAFE);
     fs::rename(from, to)?;
     Ok(())
 }
