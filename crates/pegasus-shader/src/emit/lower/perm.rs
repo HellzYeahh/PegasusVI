@@ -1307,12 +1307,14 @@ mod perm_unit_tests {
                 }
                 let mut sw_out = Vec::new();
                 run_cases(&sw_shader, &h_cases, 1, |backend, i, got| {
-                    if backend == "hardware" {
-                        sw_out.push((i, got[0]));
-                    }
+                    sw_out.push((backend.to_owned(), i, got[0]));
                 });
                 run_cases(&hw_shader, &h_cases, 1, |backend, i, got| {
-                    let want = sw_out.iter().find(|x| x.0 == i).unwrap().1;
+                    let want = sw_out
+                        .iter()
+                        .find(|x| x.0 == backend && x.1 == i)
+                        .expect("sw_shader reference output for backend")
+                        .2;
                     assert_eq!(
                         got[0], want,
                         "{backend} {name} case {i}: hw={:#010x} != sw={want:#010x}",
