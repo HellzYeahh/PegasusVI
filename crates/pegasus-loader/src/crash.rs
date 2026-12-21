@@ -65,9 +65,45 @@ fn is_first_chance_fatal(code: i32) -> bool {
 
 static CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 static MIRROR_CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// Serializes multi-thread crash record appends (for example when 8 worker threads hit
+/// `DXGI_ERROR_DEVICE_HUNG` simultaneously) so neither `logs\crashes.log`,
+/// `data\7952987A\crashes.log`, nor stderr ever interleave bytes across records.
+static CRASH_LOG_LOCK: Mutex<()> = Mutex::new(());
+/// Thread ID currently holding `CRASH_LOG_LOCK` (`0` when unlocked) so a reentrant VEH
+/// trap on the owning thread degrades without self-deadlock.
+static CRASH_LOG_OWNER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PANIC_HOOK_INSTALLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static VEH_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct CrashLogLockGuard {
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl CrashLogLockGuard {
+    fn acquire() -> Self {
+        // SAFETY: `GetCurrentThreadId` is lock-free and never fails.
+        let tid = unsafe { win_thr::GetCurrentThreadId() };
+        if tid != 0 && CRASH_LOG_OWNER_TID.load(std::sync::atomic::Ordering::Acquire) == tid {
+            return Self { _guard: None };
+        }
+        let guard = CRASH_LOG_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        CRASH_LOG_OWNER_TID.store(tid, std::sync::atomic::Ordering::Release);
+        Self {
+            _guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for CrashLogLockGuard {
+    fn drop(&mut self) {
+        if self._guard.is_some() {
+            CRASH_LOG_OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 
 struct RecentTitleLog {
     capacity: usize,
@@ -171,8 +207,9 @@ fn current_thread_identity() -> String {
 /// to stderr and appends it to the crash log with recent title debug lines.
 pub fn log_crash(text: &str) {
     let combined = format!("{text}\n{}", snapshot_title_output());
+    let _lock = CrashLogLockGuard::acquire();
     eprint!("{combined}");
-    persist_crash_record(&combined);
+    persist_crash_record_locked(&combined);
 }
 
 /// Retains one non-empty line of title debug output in the crash ring buffer.
@@ -196,6 +233,7 @@ fn format_crash_record(unix_secs: u64, pid: u32, payload: &str) -> String {
 }
 
 fn write_record_to_path(path: &std::path::Path, record: &str) {
+    let _lock = CrashLogLockGuard::acquire();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -209,7 +247,7 @@ fn write_record_to_path(path: &std::path::Path, record: &str) {
     }
 }
 
-fn persist_crash_record(payload: &str) {
+fn persist_crash_record_locked(payload: &str) {
     let primary = CRASH_LOG_FILE.get();
     let mirror = MIRROR_CRASH_LOG_FILE.get();
     if primary.is_none() && mirror.is_none() {
@@ -225,6 +263,11 @@ fn persist_crash_record(payload: &str) {
     if let Some(path) = mirror {
         write_record_to_path(path, &record);
     }
+}
+
+fn persist_crash_record(payload: &str) {
+    let _lock = CrashLogLockGuard::acquire();
+    persist_crash_record_locked(payload);
 }
 
 /// Registers the process vectored exception handler (once) and installs or refreshes
@@ -1082,5 +1125,53 @@ mod crash_unit_tests {
             "unexpected thread identity: {tid_str}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_eight_thread_crash_log_writes_never_interleave_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "pegasus-concurrent-8t-crash-log-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let padding = "x".repeat(2048);
+        std::thread::scope(|scope| {
+            for worker in 0..8u32 {
+                let p = path.clone();
+                let pad = padding.as_str();
+                scope.spawn(move || {
+                    for iter in 0..12u32 {
+                        let body = format!(
+                            "host command list failed to reset (0x887A0006) worker={worker} iter={iter}\n  payload={pad}"
+                        );
+                        let record = format_crash_record(1_797_779_586 + u64::from(iter), 3660, &body);
+                        super::write_record_to_path(&p, &record);
+                    }
+                });
+            }
+        });
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 8 * 12 * 3);
+        for record_lines in lines.chunks_exact(3) {
+            assert!(
+                record_lines[0].starts_with("unix time 1797779")
+                    && record_lines[0].ends_with(", process 3660"),
+                "interleaved header line: {:?}",
+                record_lines[0]
+            );
+            assert!(
+                record_lines[1]
+                    .starts_with("host command list failed to reset (0x887A0006) worker="),
+                "interleaved diagnostic line: {:?}",
+                record_lines[1]
+            );
+            assert_eq!(
+                record_lines[2].len(),
+                "  payload=".len() + 2048,
+                "interleaved payload line length"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

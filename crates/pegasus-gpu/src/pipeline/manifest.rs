@@ -39,7 +39,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 76] = [
+const RUNTIME_ONLY_KNOBS: [&str; 77] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -116,6 +116,7 @@ const RUNTIME_ONLY_KNOBS: [&str; 76] = [
     "EARLY_KICK",
     "FAST_INDIRECT",
     "PRUNE_REDUNDANT_BARRIERS",
+    "RDNA2_RT_SAFE",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -1140,6 +1141,7 @@ mod tests {
             "PEGASUS_EARLY_KICK",
             "PEGASUS_FAST_INDIRECT",
             "PEGASUS_PRUNE_REDUNDANT_BARRIERS",
+            "PEGASUS_RDNA2_RT_SAFE",
         ] {
             assert!(
                 runtime_only(var),
@@ -1150,5 +1152,12 @@ mod tests {
                 "{var} must never invalidate PEGMAN02"
             );
         }
+        let base_env = collect_blob_affecting_env(std::iter::empty());
+        let with_rdna2_safe = collect_blob_affecting_env(
+            [("PEGASUS_RDNA2_RT_SAFE", "1")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        assert_eq!(base_env, with_rdna2_safe);
     }
 }

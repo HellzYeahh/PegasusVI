@@ -117,11 +117,14 @@ pub(super) fn create() -> windows::core::Result<Host> {
         unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
 
     let adapter = adapter_of(&device);
-    let nvidia = match &adapter {
-        // SAFETY: a plain query of a live adapter.
-        Some(found) => unsafe { found.GetDesc1() }.is_ok_and(|said| said.VendorId == NVIDIA),
-        None => false,
-    };
+    // SAFETY: a plain query of a live adapter.
+    let adapter_desc = adapter
+        .as_ref()
+        .and_then(|found| unsafe { found.GetDesc1() }.ok());
+    let nvidia = adapter_desc
+        .as_ref()
+        .is_some_and(|said| said.VendorId == NVIDIA);
+    super::adapter::init_gpu_family(adapter_desc.as_ref());
     pegasus_shader::emit::set_host_nvidia(nvidia);
     pegasus_framegraph::set_host_nvidia(nvidia);
     crate::rt_plugins::init_from_env();

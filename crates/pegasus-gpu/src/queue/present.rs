@@ -1,10 +1,11 @@
 //! `PresentX`: the title's frame shown in our window.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::framewaits::{self, Call};
 use crate::object::{HRESULT, S_OK, This};
+use crate::planes::classify_planes;
 use crate::submitzones::{self, Place};
 #[cfg(feature = "diagnostics")]
 use crate::{copystat, passrec};
@@ -41,7 +42,8 @@ impl Plane {
             return None;
         }
         // SAFETY: the plane lists `count` resources.
-        Some(unsafe { *self.resources })
+        let res = unsafe { *self.resources };
+        (!res.is_null()).then_some(res)
     }
 }
 
@@ -105,38 +107,64 @@ pub(super) extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0 {
-        // SAFETY: the title passes `planes` plane descriptions.
-        let first = unsafe { plane_list.as_ref() };
-        // The world plane's and the UI plane's colour spaces drive the compositor.
-        let ui_space = (planes > 1).then(|| {
-            // SAFETY: the title passes `planes` (> 1) plane descriptions.
-            unsafe { (*plane_list.add(1)).color_space }
-        });
-        crate::planes::note_plane_spaces(first.map(|plane| plane.color_space), ui_space);
-        if let Some(main) = first.and_then(Plane::first)
-            && let Some((picture, _)) = resource::host_side(main)
+    if planes > 0 && !plane_list.is_null() {
+        // SAFETY: the title passes `planes` live plane descriptions.
+        let slice = unsafe { std::slice::from_raw_parts(plane_list, planes as usize) };
+        let raw_planes: Vec<(Option<This>, u32)> = slice
+            .iter()
+            .map(|plane| (plane.first(), plane.color_space))
+            .collect();
+        let ordered = classify_planes(&raw_planes, crate::hdr::title_hdr_enabled());
+        static SAID_HDR_SWAP: AtomicBool = AtomicBool::new(false);
+        if ordered.hdr_swapped && !SAID_HDR_SWAP.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                subsystem = crate::hdr::HDR_IDENTITY,
+                world_space = ordered.world.map_or(-1i64, |(_, cs)| i64::from(cs)),
+                ui_space = ordered
+                    .overlays
+                    .first()
+                    .map_or(-1i64, |&(_, cs)| i64::from(cs)),
+                "present: normalized Xbox HDR two-plane order (plane 0 UI over plane 1 scene)"
+            );
+        }
+        // Publish normalized logical `(world, ui)` color spaces to the compositor.
+        crate::planes::note_plane_spaces(
+            ordered.world.map(|(_, cs)| cs),
+            ordered.overlays.first().map(|&(_, cs)| cs),
+        );
+        let world_pic = ordered
+            .world
+            .and_then(|(main, _)| resource::host_side(main).map(|(picture, _)| (main, picture)));
+        let layered: Vec<_> = ordered
+            .overlays
+            .iter()
+            .filter_map(|&(res, _)| resource::host_copy(res))
+            .collect();
+        if (world_pic.is_some() || !layered.is_empty())
             && let Some(device) = crate::host::host()
         {
             #[cfg(feature = "diagnostics")]
-            if crate::capture::listed(frame) {
+            if let Some((main, picture)) = &world_pic
+                && crate::capture::listed(frame)
+            {
                 tracing::debug!(frame, resource = ?main, layouts = ?picture.barrier_ranges(), "present: the picture of a captured frame");
             }
-            let layered: Vec<_> = (1..planes as usize)
-                .filter_map(|n| {
-                    // SAFETY: the title passes `planes` plane descriptions.
-                    let plane = unsafe { &*plane_list.add(n) };
-                    resource::host_copy(plane.first()?)
-                })
-                .collect();
             // Every submission queued for the submit thread reaches the D3D12
             // queue before Reflex marks the end of the frame's submissions.
             crate::pegasus_submit::drain();
             let latency_mark = reflex::present_begin();
-            let shown = device.present(&picture, &layered, frame);
+            let shown =
+                device.present(world_pic.as_ref().map(|(_, p)| p.as_ref()), &layered, frame);
             reflex::present_end(latency_mark);
             #[cfg(feature = "diagnostics")]
-            note_black_frame(frame, main, shown);
+            {
+                let primary_res = world_pic
+                    .as_ref()
+                    .map(|(main, _)| *main)
+                    .or_else(|| ordered.overlays.first().map(|&(res, _)| res))
+                    .unwrap_or(std::ptr::null());
+                note_black_frame(frame, primary_res, shown);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = shown;
         }
@@ -212,4 +240,133 @@ fn note_black_frame(frame: u64, main: This, shown: Option<bool>) {
         tracing::debug!(frame, levels = ?crate::capture::recent_levels(), "present: the levels six frames after a black frame");
     }
     *before = (black, drawn_so_far, black_frames);
+}
+
+#[cfg(test)]
+mod present_plane_order_tests {
+    use crate::object::This;
+    use crate::planes::{OrderedPlanes, classify_planes, hdr_planes_swapped};
+
+    const SDR_709: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    const SCRGB_LIN: u32 = 1; // DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    const PQ_2020: u32 = 12; // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+
+    fn fake_res(tag: usize) -> This {
+        tag as This
+    }
+
+    #[test]
+    fn sdr_two_plane_keeps_world_then_ui() {
+        let world = fake_res(0x1000);
+        let ui = fake_res(0x2000);
+        assert!(!hdr_planes_swapped(
+            (Some(world), SDR_709),
+            (Some(ui), SDR_709),
+            false
+        ));
+        assert_eq!(
+            classify_planes(&[(Some(world), SDR_709), (Some(ui), SDR_709)], false),
+            OrderedPlanes {
+                world: Some((world, SDR_709)),
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: false,
+            }
+        );
+    }
+
+    #[test]
+    fn hdr_two_plane_unswaps_plane0_ui_and_plane1_world() {
+        let ui = fake_res(0x2000);
+        let world = fake_res(0x1000);
+        // Retail GTA VI HDR separate-UI path: plane[0] = 4K SDR UI, plane[1] = 1440p PQ world.
+        assert!(hdr_planes_swapped(
+            (Some(ui), SDR_709),
+            (Some(world), PQ_2020),
+            true
+        ));
+        assert_eq!(
+            classify_planes(&[(Some(ui), SDR_709), (Some(world), PQ_2020)], true),
+            OrderedPlanes {
+                world: Some((world, PQ_2020)),
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: true,
+            }
+        );
+        // Self-describing PQ on plane[1] still unswaps even before HDR latch is set.
+        assert_eq!(
+            classify_planes(&[(Some(ui), SDR_709), (Some(world), PQ_2020)], false),
+            OrderedPlanes {
+                world: Some((world, PQ_2020)),
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: true,
+            }
+        );
+        // scRGB HDR on plane[1] also unswaps cleanly.
+        assert_eq!(
+            classify_planes(&[(Some(ui), SDR_709), (Some(world), SCRGB_LIN)], false),
+            OrderedPlanes {
+                world: Some((world, SCRGB_LIN)),
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: true,
+            }
+        );
+        // Both planes PQ (or both SDR) while title HDR mode is enabled still honors GDKX HDR order.
+        assert_eq!(
+            classify_planes(&[(Some(ui), PQ_2020), (Some(world), PQ_2020)], true),
+            OrderedPlanes {
+                world: Some((world, PQ_2020)),
+                overlays: vec![(ui, PQ_2020)],
+                hdr_swapped: true,
+            }
+        );
+        assert_eq!(
+            classify_planes(&[(Some(ui), SDR_709), (Some(world), SDR_709)], true),
+            OrderedPlanes {
+                world: Some((world, SDR_709)),
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: true,
+            }
+        );
+    }
+
+    #[test]
+    fn ui_only_and_empty_present_frames_never_drop_active_ui() {
+        let ui = fake_res(0x2000);
+        let world = fake_res(0x1000);
+        // SDR UI-only (plane[0] empty, plane[1] UI).
+        assert_eq!(
+            classify_planes(&[(None, SDR_709), (Some(ui), SDR_709)], false),
+            OrderedPlanes {
+                world: None,
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: false,
+            }
+        );
+        // HDR UI-only (plane[0] UI, plane[1] empty).
+        assert_eq!(
+            classify_planes(&[(Some(ui), SDR_709), (None, 0)], true),
+            OrderedPlanes {
+                world: None,
+                overlays: vec![(ui, SDR_709)],
+                hdr_swapped: true,
+            }
+        );
+        // Single plane and zero planes.
+        assert_eq!(
+            classify_planes(&[(Some(world), PQ_2020)], true),
+            OrderedPlanes {
+                world: Some((world, PQ_2020)),
+                overlays: vec![],
+                hdr_swapped: false,
+            }
+        );
+        assert_eq!(
+            classify_planes::<This>(&[], false),
+            OrderedPlanes {
+                world: None,
+                overlays: vec![],
+                hdr_swapped: false,
+            }
+        );
+    }
 }

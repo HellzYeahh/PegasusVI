@@ -266,13 +266,34 @@ pub(crate) fn omm_policy_for(
     }
 }
 
+/// Disables mid-RT OMM / Tier-0 `FORCE_OPAQUE` compute baking strictly under AMD RDNA 2 RT safe
+/// mode so RDNA 2 never dispatches L0-`shared_scratch` UAV atomics or switches descriptor heaps
+/// mid-RT-build. Leaves NVIDIA, Intel, RDNA 3, and RDNA 4 policies untouched.
+#[inline]
+pub(crate) const fn apply_rdna2_rt_safe_omm_policy(
+    policy: OmmPolicy,
+    rdna2_rt_safe: bool,
+) -> OmmPolicy {
+    if rdna2_rt_safe {
+        OmmPolicy {
+            omm_enabled: false,
+            allow_new_omm_bakes: false,
+            force_opaque_enabled: false,
+            subdiv_level: policy.subdiv_level,
+            budget_bytes: 0,
+        }
+    } else {
+        policy
+    }
+}
+
 /// Live hardware policy respecting DXR tier, SM 6.6 support, VRAM tier, pressure, and env toggles.
 pub(crate) fn active_policy() -> OmmPolicy {
     let rt_tier = TIER.load(Ordering::Relaxed);
     let max_sm = crate::agility12::max_shader_model();
     let (is_nvidia, dedicated) =
         crate::host::host_if_made().map_or((false, 0), |h| (h.is_nvidia(), h.card_memory_bytes()));
-    omm_policy_for(
+    let policy = omm_policy_for(
         rt_tier,
         max_sm,
         is_nvidia,
@@ -284,7 +305,8 @@ pub(crate) fn active_policy() -> OmmPolicy {
         crate::perf_flags::opt_rt_force_opaque(),
         crate::perf_flags::rt_omm_subdiv_override(),
         crate::perf_flags::rt_omm_budget_mb_override(),
-    )
+    );
+    apply_rdna2_rt_safe_omm_policy(policy, crate::host::Host::rdna2_rt_safe_enabled())
 }
 
 // =================================================================================================
@@ -2819,6 +2841,29 @@ mod tests {
         assert!(!ppress.omm_enabled);
         assert!(!ppress.allow_new_omm_bakes);
         assert_eq!(ppress.budget_bytes, 0);
+
+        // AMD RDNA 2 RT safe mode disables Tier-0 FORCE_OPAQUE / L0 summary UAV baking cleanly
+        // while leaving non-RDNA 2 (e.g. RDNA 3/4 & NVIDIA) policies completely untouched.
+        let rdna2_raw = omm_policy_for(
+            11,
+            0x66,
+            false,
+            16 * GIB,
+            false,
+            Pressure::Normal,
+            true,
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(rdna2_raw.force_opaque_enabled);
+        let rdna2_safe = apply_rdna2_rt_safe_omm_policy(rdna2_raw, true);
+        assert!(!rdna2_safe.omm_enabled);
+        assert!(!rdna2_safe.allow_new_omm_bakes);
+        assert!(!rdna2_safe.force_opaque_enabled);
+        assert_eq!(rdna2_safe.budget_bytes, 0);
+        assert_eq!(apply_rdna2_rt_safe_omm_policy(rdna2_raw, false), rdna2_raw);
     }
 
     #[test]

@@ -275,6 +275,13 @@ pub fn hdr_enabled() -> bool {
     }
 }
 
+/// Returns whether the latched display-mode decision granted HDR10 output to the title
+/// (`XDisplayTryEnableHdrMode` -> `HDR_MODE_ENABLED`). Does not trigger a DXGI probe.
+#[inline]
+pub(crate) fn title_hdr_enabled() -> bool {
+    CACHED_BOUNDS.get().is_some_and(Option::is_some)
+}
+
 /// Returns whether the active swap chain is currently presenting in HDR10 (PQ/BT.2020).
 #[inline]
 pub fn hdr_active() -> bool {

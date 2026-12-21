@@ -4,6 +4,7 @@
 //! cannot change during a run (the Blackwell check and the driver version),
 //! which are asked once.
 
+use std::ffi::OsStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +15,213 @@ use super::{Host, names_a_blackwell_card, on_wine};
 
 const NVIDIA: u32 = 0x10de;
 const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
+
+/// Coarse hardware architecture family derived from DXGI `VendorId`, PCI `DeviceId`,
+/// and (only when `DeviceId` is unrecognized) adapter description tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuFamily {
+    Nvidia,
+    AmdRdna2,
+    AmdRdna3,
+    AmdRdna4,
+    AmdOther,
+    Intel,
+    Other,
+}
+
+impl GpuFamily {
+    /// Stable human-readable tag used in boot diagnostics.
+    #[inline]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Nvidia => "nvidia",
+            Self::AmdRdna2 => "amd-rdna2",
+            Self::AmdRdna3 => "amd-rdna3",
+            Self::AmdRdna4 => "amd-rdna4",
+            Self::AmdOther => "amd-other",
+            Self::Intel => "intel",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Latched once at host device creation by [`init_gpu_family`].
+static DETECTED_GPU_FAMILY: OnceLock<GpuFamily> = OnceLock::new();
+/// Latched once at host device creation by [`init_gpu_family`].
+static RDNA2_RT_SAFE_ACTIVE: OnceLock<bool> = OnceLock::new();
+
+const BOOL_SWITCH_TOKENS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+
+/// True if `haystack` (already ASCII-lowercased) contains a standalone token `needle`
+/// bounded by start/end or non-ASCII-alphanumeric bytes.
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || bytes.len() < nlen {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// True if `haystack` (already ASCII-lowercased) contains `<prefix><gen_digit><3 ASCII digits>`
+/// on token boundaries (for example `"rx 6900"`, `"w6800"`, `"rx 7900"`, `"rx 9070"`).
+fn contains_series_model(haystack: &str, prefix: &str, gen_digit: u8) -> bool {
+    let bytes = haystack.as_bytes();
+    let plen = prefix.len();
+    let total = plen + 4;
+    if bytes.len() < total {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let pos = start + rel;
+        let digits_at = pos + plen;
+        if digits_at + 4 <= bytes.len() {
+            let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let d = &bytes[digits_at..digits_at + 4];
+            let model_ok = d[0] == gen_digit
+                && d[1].is_ascii_digit()
+                && d[2].is_ascii_digit()
+                && d[3].is_ascii_digit();
+            let after = digits_at + 4;
+            let right_ok = after == bytes.len() || !bytes[after].is_ascii_digit();
+            if left_ok && model_ok && right_ok {
+                return true;
+            }
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Classifies an AMD adapter strictly from its description text when its PCI `DeviceId`
+/// is not present in the verified table. Never classifies RDNA 3 (`7xxx`) or RDNA 4 (`9xxx`)
+/// strings as RDNA 2.
+fn classify_amd_description_fallback(description: &str) -> GpuFamily {
+    let lower = description.to_ascii_lowercase();
+    // Explicitly exclude RDNA 4 and RDNA 3 names first.
+    if contains_series_model(&lower, "rx ", b'9')
+        || contains_series_model(&lower, "w", b'9')
+        || contains_token(&lower, "9070")
+        || contains_token(&lower, "9060")
+    {
+        return GpuFamily::AmdRdna4;
+    }
+    if contains_series_model(&lower, "rx ", b'7')
+        || contains_series_model(&lower, "w", b'7')
+        || contains_token(&lower, "780m")
+        || contains_token(&lower, "760m")
+        || contains_token(&lower, "740m")
+        || contains_token(&lower, "880m")
+        || contains_token(&lower, "890m")
+    {
+        return GpuFamily::AmdRdna3;
+    }
+    if contains_series_model(&lower, "rx ", b'6')
+        || contains_series_model(&lower, "w", b'6')
+        || contains_token(&lower, "680m")
+        || contains_token(&lower, "660m")
+        || contains_token(&lower, "610m")
+    {
+        return GpuFamily::AmdRdna2;
+    }
+    GpuFamily::AmdOther
+}
+
+/// Classifies the host GPU family from DXGI `VendorId`, PCI `DeviceId`, and adapter description.
+///
+/// PCI `DeviceId` ranges always take precedence over adapter description strings so spoofed or
+/// custom OEM strings never misclassify RDNA 3 (`0x7440..=0x749F`) or RDNA 4 (`0x7550..=0x759F`)
+/// GPUs as RDNA 2.
+pub(crate) fn classify_gpu_family(vendor_id: u32, device_id: u32, description: &str) -> GpuFamily {
+    match vendor_id {
+        NVIDIA => GpuFamily::Nvidia,
+        INTEL => GpuFamily::Intel,
+        AMD => match device_id {
+            // AMD RDNA 4 (Navi 44 / Navi 48: RX 9060 / 9070 / 9070 XT) — strictly excluded from RDNA 2.
+            0x7550..=0x759F => GpuFamily::AmdRdna4,
+            // AMD RDNA 3 / 3.5 (Navi 31 / 32 / 33 + Phoenix / Hawk Point / Strix APUs) — strictly excluded.
+            0x7440..=0x749F | 0x15BF | 0x15C8 | 0x150E | 0x1586 | 0x1114 | 0x1900 => {
+                GpuFamily::AmdRdna3
+            }
+            // AMD RDNA 2 discrete + APU PCI DeviceIds:
+            // - Navi 21 (RX 6800 / 6800 XT / 6900 XT / 6950 XT / W6800): 0x73A0..=0x73BF
+            // - Navi 22 (RX 6700 / 6700 XT / 6750 XT / 6800M / W6600):   0x73C0..=0x73DF
+            // - Navi 23 (RX 6600 / 6600 XT / 6650 XT / 6600M):           0x73E0..=0x73FF
+            // - Navi 24 (RX 6400 / 6500 XT / 6500M / W6400):             0x7420..=0x743F
+            // - Van Gogh / Steam Deck: 0x163F, 0x1435
+            // - Rembrandt:             0x164D, 0x1681
+            // - Mendocino:             0x1506
+            // - Raphael:               0x164E
+            0x73A0..=0x73BF
+            | 0x73C0..=0x73DF
+            | 0x73E0..=0x73FF
+            | 0x7420..=0x743F
+            | 0x163F
+            | 0x1435
+            | 0x164D
+            | 0x1681
+            | 0x1506
+            | 0x164E => GpuFamily::AmdRdna2,
+            // Known pre-RDNA2 Navi 1x (RDNA 1) IDs never fall through to string heuristics.
+            0x7310..=0x736F => GpuFamily::AmdOther,
+            _ => classify_amd_description_fallback(description),
+        },
+        _ => GpuFamily::Other,
+    }
+}
+
+/// Resolves whether AMD RDNA 2 RT errata protection should be active given an optional
+/// `PEGASUS_RDNA2_RT_SAFE` override and the classified [`GpuFamily`].
+///
+/// Defaults to `true` strictly on [`GpuFamily::AmdRdna2`] and `false` on every other GPU.
+pub(crate) fn resolve_rdna2_rt_safe(raw_env: Option<&OsStr>, family: GpuFamily) -> bool {
+    match pegasus_core::switch::word_in("PEGASUS_RDNA2_RT_SAFE", raw_env, &BOOL_SWITCH_TOKENS) {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => family == GpuFamily::AmdRdna2,
+    }
+}
+
+/// Latches the detected [`GpuFamily`] and `rdna2_rt_safe` state once during host device boot
+/// and emits a structured boot log line.
+pub(super) fn init_gpu_family(desc: Option<&DXGI_ADAPTER_DESC1>) {
+    let (vendor_id, device_id, name, family) = match desc {
+        Some(d) => {
+            let name = description_text(&d.Description);
+            let family = classify_gpu_family(d.VendorId, d.DeviceId, &name);
+            (d.VendorId, d.DeviceId, name, family)
+        }
+        None => (0, 0, String::from("<unknown>"), GpuFamily::Other),
+    };
+    let family = *DETECTED_GPU_FAMILY.get_or_init(|| family);
+    let rdna2_rt_safe = *RDNA2_RT_SAFE_ACTIVE.get_or_init(|| {
+        resolve_rdna2_rt_safe(
+            pegasus_core::env::var_os("PEGASUS_RDNA2_RT_SAFE").as_deref(),
+            family,
+        )
+    });
+    tracing::info!(
+        gpu_family = family.label(),
+        vendor_id = format_args!("{vendor_id:#06x}"),
+        device_id = format_args!("{device_id:#06x}"),
+        adapter = %name,
+        rdna2_rt_safe,
+        "host adapter: GPU family detected"
+    );
+}
 
 /// How far the card's budget must move between two looks to be said at once.
 const BUDGET_STEP: u64 = 256 << 20;
@@ -163,6 +371,50 @@ impl Host {
             .is_some_and(|desc| desc.VendorId == AMD)
     }
 
+    /// The classified hardware architecture family of the host adapter.
+    pub(crate) fn gpu_family(&self) -> GpuFamily {
+        *DETECTED_GPU_FAMILY.get_or_init(|| {
+            self.adapter_desc1().map_or(GpuFamily::Other, |desc| {
+                classify_gpu_family(
+                    desc.VendorId,
+                    desc.DeviceId,
+                    &description_text(&desc.Description),
+                )
+            })
+        })
+    }
+
+    /// Whether the host adapter is specifically an AMD RDNA 2 GPU (`RX 6000` / `W6000` / RDNA 2 APU).
+    #[allow(dead_code)]
+    pub(crate) fn is_amd_rdna2(&self) -> bool {
+        self.gpu_family() == GpuFamily::AmdRdna2
+    }
+
+    /// Whether AMD RDNA 2 DXR 1.1 RT build errata protections are active.
+    ///
+    /// Strictly `true` by default on [`GpuFamily::AmdRdna2`] and `false` on NVIDIA, Intel,
+    /// AMD RDNA 3, and AMD RDNA 4 (overridable via `PEGASUS_RDNA2_RT_SAFE=0|1`).
+    #[inline]
+    pub(crate) fn rdna2_rt_safe_enabled() -> bool {
+        if let Some(&active) = RDNA2_RT_SAFE_ACTIVE.get() {
+            return active;
+        }
+        if let Some(host) = crate::host::host_if_made() {
+            let family = host.gpu_family();
+            return *RDNA2_RT_SAFE_ACTIVE.get_or_init(|| {
+                resolve_rdna2_rt_safe(
+                    pegasus_core::env::var_os("PEGASUS_RDNA2_RT_SAFE").as_deref(),
+                    family,
+                )
+            });
+        }
+        // Pure unit tests without a live D3D12 host: evaluate dynamically without latching.
+        resolve_rdna2_rt_safe(
+            pegasus_core::env::var_os("PEGASUS_RDNA2_RT_SAFE").as_deref(),
+            GpuFamily::Other,
+        )
+    }
+
     /// Whether the host adapter is NVIDIA's.
     pub(crate) fn is_nvidia(&self) -> bool {
         self.adapter_desc1()
@@ -202,7 +454,151 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_moved, description_text, nvidia_version};
+    use std::ffi::OsStr;
+
+    use super::{
+        AMD, GpuFamily, INTEL, NVIDIA, budget_moved, classify_gpu_family, description_text,
+        nvidia_version, resolve_rdna2_rt_safe,
+    };
+
+    #[test]
+    fn gpu_family_classifies_exact_rdna2_pci_ids_and_excludes_rdna3_rdna4_nvidia_intel() {
+        // Exact RDNA 2 discrete & APU PCI DeviceIds -> AmdRdna2 + rdna2_rt_safe == true.
+        let rdna2_cases = [
+            (0x73DF, "AMD Radeon RX 6700 XT"),
+            (0x73BF, "AMD Radeon RX 6800 XT"),
+            (0x73BF, "AMD Radeon RX 6900 XT"),
+            (0x73AF, "AMD Radeon RX 6900 XT LC"),
+            (0x73FF, "AMD Radeon RX 6600"),
+            (0x743F, "AMD Radeon RX 6500 XT"),
+            (0x163F, "AMD Custom GPU 0405 (Steam Deck)"),
+            (0x1435, "AMD Van Gogh"),
+            (0x164D, "AMD Radeon 680M (Rembrandt)"),
+            (0x1681, "AMD Radeon 660M (Rembrandt)"),
+            (0x1506, "AMD Radeon 610M (Mendocino)"),
+            (0x164E, "AMD Radeon Graphics (Raphael)"),
+        ];
+        for (device_id, desc) in rdna2_cases {
+            let family = classify_gpu_family(AMD, device_id, desc);
+            assert_eq!(
+                family,
+                GpuFamily::AmdRdna2,
+                "expected AmdRdna2 for {device_id:#x} ({desc})"
+            );
+            assert!(
+                resolve_rdna2_rt_safe(None, family),
+                "expected rdna2_rt_safe default true for {desc}"
+            );
+        }
+
+        // AMD RDNA 3 -> strictly excluded (rdna2_rt_safe == false!).
+        let rx7900xt = classify_gpu_family(AMD, 0x744C, "AMD Radeon RX 7900 XT");
+        assert_eq!(rx7900xt, GpuFamily::AmdRdna3);
+        assert!(!resolve_rdna2_rt_safe(None, rx7900xt));
+        assert_eq!(
+            classify_gpu_family(AMD, 0x747E, "AMD Radeon RX 7800 XT"),
+            GpuFamily::AmdRdna3
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, 0x7480, "AMD Radeon RX 7600"),
+            GpuFamily::AmdRdna3
+        );
+
+        // AMD RDNA 4 -> strictly excluded (rdna2_rt_safe == false!).
+        let rx9070xt = classify_gpu_family(AMD, 0x7550, "AMD Radeon RX 9070 XT");
+        assert_eq!(rx9070xt, GpuFamily::AmdRdna4);
+        assert!(!resolve_rdna2_rt_safe(None, rx9070xt));
+        assert_eq!(
+            classify_gpu_family(AMD, 0x7590, "AMD Radeon RX 9060 XT"),
+            GpuFamily::AmdRdna4
+        );
+
+        // NVIDIA RTX 5090 -> Nvidia + rdna2_rt_safe == false!
+        let rtx5090 = classify_gpu_family(NVIDIA, 0x2B85, "NVIDIA GeForce RTX 5090");
+        assert_eq!(rtx5090, GpuFamily::Nvidia);
+        assert!(!resolve_rdna2_rt_safe(None, rtx5090));
+
+        // Intel Arc B580 -> Intel + rdna2_rt_safe == false!
+        let arc_b580 = classify_gpu_family(INTEL, 0xE20B, "Intel(R) Arc(TM) B580 Graphics");
+        assert_eq!(arc_b580, GpuFamily::Intel);
+        assert!(!resolve_rdna2_rt_safe(None, arc_b580));
+
+        // PCI table wins over description strings even if an OEM string mentions 6xxx.
+        assert_eq!(
+            classify_gpu_family(AMD, 0x744C, "Spoofed RX 6900 XT"),
+            GpuFamily::AmdRdna3
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, 0x7550, "Spoofed RX 6800 XT"),
+            GpuFamily::AmdRdna4
+        );
+    }
+
+    #[test]
+    fn amd_description_fallback_matches_only_unknown_device_ids_and_never_7xxx_or_9xxx() {
+        let unknown_dev = 0x9999;
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon RX 6900 XT"),
+            GpuFamily::AmdRdna2
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon PRO W6800"),
+            GpuFamily::AmdRdna2
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon 680M Graphics"),
+            GpuFamily::AmdRdna2
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon 660M"),
+            GpuFamily::AmdRdna2
+        );
+        // Never match 7xxx / 9xxx / RDNA 3 APUs / RDNA 1 as RDNA 2.
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon RX 7900 XTX"),
+            GpuFamily::AmdRdna3
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon RX 9070 XT"),
+            GpuFamily::AmdRdna4
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon 780M Graphics"),
+            GpuFamily::AmdRdna3
+        );
+        assert_eq!(
+            classify_gpu_family(AMD, unknown_dev, "AMD Radeon RX 5700 XT"),
+            GpuFamily::AmdOther
+        );
+    }
+
+    #[test]
+    fn rdna2_rt_safe_env_override_respects_explicit_zero_and_one() {
+        // Explicit 0 disables even on RDNA 2.
+        assert!(!resolve_rdna2_rt_safe(
+            Some(OsStr::new("0")),
+            GpuFamily::AmdRdna2
+        ));
+        assert!(!resolve_rdna2_rt_safe(
+            Some(OsStr::new("off")),
+            GpuFamily::AmdRdna2
+        ));
+        // Explicit 1 enables even on non-RDNA 2 (for offline/QA verification).
+        assert!(resolve_rdna2_rt_safe(
+            Some(OsStr::new("1")),
+            GpuFamily::Nvidia
+        ));
+        assert!(resolve_rdna2_rt_safe(
+            Some(OsStr::new("true")),
+            GpuFamily::AmdRdna3
+        ));
+        // Unset or unknown falls back strictly to `family == AmdRdna2`.
+        assert!(resolve_rdna2_rt_safe(None, GpuFamily::AmdRdna2));
+        assert!(!resolve_rdna2_rt_safe(None, GpuFamily::AmdRdna3));
+        assert!(!resolve_rdna2_rt_safe(None, GpuFamily::AmdRdna4));
+        assert!(!resolve_rdna2_rt_safe(None, GpuFamily::Nvidia));
+        assert!(!resolve_rdna2_rt_safe(None, GpuFamily::Intel));
+    }
 
     #[test]
     fn driver_version_is_the_last_five_digits() {

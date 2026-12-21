@@ -16,7 +16,7 @@ SamplerState linear_clamp : register(s0);
 cbuffer CompositeParams : register(b0) {
     float exposure_gain;   // linear EV gain (1.0 = neutral; always 1.0 for UI planes)
     float ui_paper_white;  // nits for SDR white inside PQ (80..400)
-    uint  mode_bits;       // MODE_* | FLAG_PREMULTIPLIED
+    uint  mode_bits;       // MODE_* | FLAG_PREMULTIPLIED | FLAG_SRC_LINEAR
     float sdr_white_ratio; // display peak / paper white, for MODE_PQ_TO_SDR
 };
 
@@ -26,6 +26,7 @@ cbuffer CompositeParams : register(b0) {
 #define MODE_PQ_TO_SDR 3u
 #define MODE_MASK 15u
 #define FLAG_PREMULTIPLIED 16u
+#define FLAG_SRC_LINEAR 32u
 
 static const float PQ_M1 = 0.1593017578125;
 static const float PQ_M2 = 78.84375;
@@ -112,6 +113,7 @@ float4 ps_composite(FullscreenVert v) : SV_Target {
     float4 rgba = src_plane.Sample(linear_clamp, v.uv);
     uint mode = mode_bits & MODE_MASK;
     bool premultiplied = (mode_bits & FLAG_PREMULTIPLIED) != 0u;
+    bool src_linear = (mode_bits & FLAG_SRC_LINEAR) != 0u;
     // Convert straight (un-premultiplied) color, then premultiply again, so translucent
     // HUD glyph edges keep coverage after the transfer change and additive glow
     // (rgb > 0, a == 0) survives without clipping or vanishing.
@@ -120,7 +122,8 @@ float4 ps_composite(FullscreenVert v) : SV_Target {
     float3 straight = coverage > 1e-5 ? rgba.rgb / coverage : float3(0.0, 0.0, 0.0);
 
     if (mode == MODE_SDR_TO_PQ) {
-        float3 lin2020 = mul(REC709_TO_BT2020, srgb_to_linear(straight) * exposure_gain);
+        float3 lin709 = src_linear ? straight : srgb_to_linear(straight);
+        float3 lin2020 = mul(REC709_TO_BT2020, lin709 * exposure_gain);
         float3 pq = encode_pq_nits(max(lin2020, 0.0) * ui_paper_white);
         return float4(pq * coverage, rgba.a);
     }
@@ -128,6 +131,12 @@ float4 ps_composite(FullscreenVert v) : SV_Target {
         float3 rel2020 = decode_pq_nits(straight) * (exposure_gain / max(ui_paper_white, 1.0));
         float3 lin709 = mul(BT2020_TO_REC709, rel2020);
         float3 sdr = linear_to_srgb(tonemap_rgb(lin709, sdr_white_ratio));
+        return float4(sdr * coverage, rgba.a);
+    }
+    if (mode == MODE_SDR_PASS && src_linear) {
+        // Concrete *_SRGB SRVs are linearized by hardware sampling; re-encode to sRGB
+        // before writing into the UNORM swap-chain back buffer.
+        float3 sdr = linear_to_srgb(straight * exposure_gain);
         return float4(sdr * coverage, rgba.a);
     }
     if (exposure_gain != 1.0) {

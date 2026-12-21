@@ -24,6 +24,8 @@ const COMPOSITE_HLSL: &str = include_str!("planes_composite.hlsl");
 
 /// `mode_bits` flag: the plane is premultiplied and blended over the world plane.
 const FLAG_PREMULTIPLIED: u32 = 16;
+/// `mode_bits` flag: the SRV format is concrete `*_SRGB`, so hardware sampling returns linear RGB.
+const FLAG_SRC_LINEAR: u32 = 32;
 
 /// How a presented plane's pixels are encoded, from its `PresentX` color space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,82 @@ impl PlaneSpace {
     }
 }
 
+/// Logical back-to-front ordering of `PresentX` planes after normalizing Xbox Series X|S
+/// hardware overlay ordering:
+/// - SDR (`hardware-overlays.md`): plane 0 = scene/world (bottom), plane 1 = UI/HUD (top).
+/// - HDR (`hardware-overlays.md`; verified in retail `game_scarlett_master.exe` at `+0x2484864`):
+///   plane 0 = UI/HUD (top), plane 1 = HDR scene/world (bottom).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrderedPlanes<T> {
+    /// Bottom/background scene plane (`None` for UI-only frames where the scene plane is empty).
+    pub(crate) world: Option<(T, u32)>,
+    /// Top/foreground overlay planes (UI/HUD) composited in order over `world`.
+    pub(crate) overlays: Vec<(T, u32)>,
+    /// `true` when Xbox HDR plane-order reversal was detected and normalized back-to-front.
+    pub(crate) hdr_swapped: bool,
+}
+
+#[inline]
+fn is_hdr_color_space(raw: u32) -> bool {
+    PlaneSpace::from_dxgi(raw) == PlaneSpace::Pq
+        || raw == dxgi::DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709.0 as u32
+}
+
+/// Determines whether a two-plane `PresentX` submission uses Xbox Series X|S HDR ordering
+/// (`plane[0] = UI`, `plane[1] = HDR scene`) and must be unswapped into `[world, ui]`.
+pub(crate) fn hdr_planes_swapped<T>(
+    plane0: (Option<T>, u32),
+    plane1: (Option<T>, u32),
+    title_hdr_enabled: bool,
+) -> bool {
+    let p0_hdr = plane0.0.is_some() && is_hdr_color_space(plane0.1);
+    let p1_hdr = plane1.0.is_some() && is_hdr_color_space(plane1.1);
+    if p1_hdr && !p0_hdr {
+        return true;
+    }
+    if p0_hdr && !p1_hdr {
+        return false;
+    }
+    title_hdr_enabled
+}
+
+/// Normalizes raw `PresentX` `(resource, color_space)` entries into logical back-to-front order.
+pub(crate) fn classify_planes<T: Copy>(
+    raw: &[(Option<T>, u32)],
+    title_hdr_enabled: bool,
+) -> OrderedPlanes<T> {
+    match raw {
+        [] => OrderedPlanes {
+            world: None,
+            overlays: Vec::new(),
+            hdr_swapped: false,
+        },
+        [(res, cs)] => OrderedPlanes {
+            world: res.map(|r| (r, *cs)),
+            overlays: Vec::new(),
+            hdr_swapped: false,
+        },
+        [p0, p1, rest @ ..] => {
+            let hdr_swapped = hdr_planes_swapped(*p0, *p1, title_hdr_enabled);
+            let (world_raw, first_overlay_raw) = if hdr_swapped { (*p1, *p0) } else { (*p0, *p1) };
+            let mut overlays = Vec::with_capacity(1 + rest.len());
+            if let (Some(res), cs) = first_overlay_raw {
+                overlays.push((res, cs));
+            }
+            for &(res, cs) in rest {
+                if let Some(res) = res {
+                    overlays.push((res, cs));
+                }
+            }
+            OrderedPlanes {
+                world: world_raw.0.map(|r| (r, world_raw.1)),
+                overlays,
+                hdr_swapped,
+            }
+        }
+    }
+}
+
 /// What the compositor's pixel shader does to one plane (`planes_composite.hlsl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompositeMode {
@@ -91,15 +169,25 @@ pub(crate) const fn composite_mode(
     }
 }
 
-const fn mode_bits(mode: CompositeMode, overlay: bool) -> u32 {
+const fn is_srgb_format(fmt: dxgi::DXGI_FORMAT) -> bool {
+    matches!(
+        fmt,
+        dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | dxgi::DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+    )
+}
+
+const fn mode_bits(mode: CompositeMode, overlay: bool, src_linear: bool) -> u32 {
     let flag = if overlay { FLAG_PREMULTIPLIED } else { 0 };
-    (mode as u32) | flag
+    let linear = if src_linear { FLAG_SRC_LINEAR } else { 0 };
+    (mode as u32) | flag | linear
 }
 
 const SPACE_UNDECLARED: u32 = u32::MAX;
-/// The world plane's (`PresentX` plane 0) declared color space, raw.
+/// The logical world plane's declared color space, raw (normalized from `PresentX`).
 static WORLD_SPACE: AtomicU32 = AtomicU32::new(SPACE_UNDECLARED);
-/// The UI plane's (`PresentX` plane 1) declared color space, raw.
+/// The logical UI plane's declared color space, raw (normalized from `PresentX`).
 static UI_SPACE: AtomicU32 = AtomicU32::new(SPACE_UNDECLARED);
 
 /// Records the color spaces the title declared for its world and UI planes this present.
@@ -510,21 +598,143 @@ pub(crate) fn record_plane_composite(
 }
 
 /// Resolves a D3D12-valid SRV format for `plane`: `CreateShaderResourceView` only permits
-/// format reinterpretation on `*_TYPELESS` resources (D3D12 `#314 INVALIDFORMAT`). Concrete
-/// textures (such as `R8G8B8A8_UNORM_SRGB` or `B8G8R8A8_UNORM_SRGB`) must use their own
-/// concrete format so the SRV never degenerates into a null black descriptor.
+/// format reinterpretation within the same family on `*_TYPELESS` resources (D3D12 `#314
+/// INVALIDFORMAT`). Concrete textures (such as `R8G8B8A8_UNORM_SRGB` or `B8G8R8A8_UNORM_SRGB`)
+/// must use their own concrete format so the SRV never degenerates into a null black descriptor.
 fn resolve_plane_srv_format(
     resource_fmt: dxgi::DXGI_FORMAT,
     requested_srv_fmt: dxgi::DXGI_FORMAT,
 ) -> dxgi::DXGI_FORMAT {
     match resource_fmt {
-        dxgi::DXGI_FORMAT_UNKNOWN
-        | dxgi::DXGI_FORMAT_R16G16B16A16_TYPELESS
-        | dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS
-        | dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS
-        | dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS
-        | dxgi::DXGI_FORMAT_B8G8R8X8_TYPELESS => requested_srv_fmt,
+        dxgi::DXGI_FORMAT_UNKNOWN => requested_srv_fmt,
+        dxgi::DXGI_FORMAT_R16G16B16A16_TYPELESS => match requested_srv_fmt {
+            dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT
+            | dxgi::DXGI_FORMAT_R16G16B16A16_UNORM
+            | dxgi::DXGI_FORMAT_R16G16B16A16_SNORM => requested_srv_fmt,
+            _ => dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
+        dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS => match requested_srv_fmt {
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM => requested_srv_fmt,
+            _ => dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+        },
+        dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS => match requested_srv_fmt {
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM
+            | dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | dxgi::DXGI_FORMAT_R8G8B8A8_SNORM => requested_srv_fmt,
+            _ => dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+        },
+        dxgi::DXGI_FORMAT_B8G8R8A8_TYPELESS => match requested_srv_fmt {
+            dxgi::DXGI_FORMAT_B8G8R8A8_UNORM | dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                requested_srv_fmt
+            }
+            _ => dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+        },
+        dxgi::DXGI_FORMAT_B8G8R8X8_TYPELESS => match requested_srv_fmt {
+            dxgi::DXGI_FORMAT_B8G8R8X8_UNORM | dxgi::DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => {
+                requested_srv_fmt
+            }
+            _ => dxgi::DXGI_FORMAT_B8G8R8X8_UNORM,
+        },
         concrete => concrete,
+    }
+}
+
+impl Compositor {
+    #[allow(clippy::too_many_arguments)]
+    fn record_pass(
+        &self,
+        device: &d3d12::ID3D12Device,
+        cmd_list: &d3d12::ID3D12GraphicsCommandList,
+        rtv_handle: d3d12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        dims: [u32; 2],
+        target_fmt: dxgi::DXGI_FORMAT,
+        plane: &d3d12::ID3D12Resource,
+        plane_srv_fmt: dxgi::DXGI_FORMAT,
+        blend_alpha: bool,
+        clear_back: bool,
+        letterbox_vp: Option<d3d12::D3D12_VIEWPORT>,
+        hdr_on: bool,
+        gain: f32,
+        paper_white: f32,
+        peak_nits: f32,
+        space: PlaneSpace,
+    ) -> bool {
+        let Some(pso) = self.pso_for(device, target_fmt, blend_alpha) else {
+            return false;
+        };
+
+        // SAFETY: `plane` is a live D3D12 resource for the duration of the command recording.
+        let res_fmt = unsafe { plane.GetDesc().Format };
+        let valid_srv_fmt = resolve_plane_srv_format(res_fmt, plane_srv_fmt);
+        let src_linear = is_srgb_format(valid_srv_fmt);
+
+        let slot = self.ring_idx.fetch_add(1, Ordering::Relaxed) % SRV_RING_SLOTS;
+        let srv_desc = d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: valid_srv_fmt,
+            ViewDimension: d3d12::D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: d3d12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: d3d12::D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let cpu_srv = d3d12::D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu_base + (slot * self.srv_stride) as usize,
+        };
+        let gpu_srv = d3d12::D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.gpu_base + u64::from(slot * self.srv_stride),
+        };
+
+        let mode = composite_mode(hdr_on, blend_alpha, space);
+        let white_ratio = peak_nits / paper_white.max(1.0);
+        let root_consts = [
+            gain.to_bits(),
+            paper_white.to_bits(),
+            mode_bits(mode, blend_alpha, src_linear),
+            white_ratio.to_bits(),
+        ];
+        let viewport = letterbox_vp.unwrap_or(d3d12::D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: dims[0] as f32,
+            Height: dims[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        });
+        let scissor = RECT {
+            left: 0,
+            top: 0,
+            right: dims[0] as i32,
+            bottom: dims[1] as i32,
+        };
+
+        // SAFETY: open command list, live back-buffer RTV and plane SRV, live compositor heap/PSO.
+        unsafe {
+            device.CreateShaderResourceView(plane, Some(&srv_desc), cpu_srv);
+            crate::shows::wrote(cpu_srv, Some(plane), "pegasus plane composite SRV");
+            cmd_list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+            cmd_list.SetGraphicsRootSignature(&self.root_sig);
+            cmd_list.SetPipelineState(&pso);
+            cmd_list.SetGraphicsRootDescriptorTable(0, gpu_srv);
+            cmd_list.SetGraphicsRoot32BitConstants(
+                1,
+                root_consts.len() as u32,
+                root_consts.as_ptr().cast(),
+                0,
+            );
+            if clear_back {
+                cmd_list.ClearRenderTargetView(rtv_handle, &[0.0, 0.0, 0.0, 1.0], None);
+            }
+            cmd_list.OMSetRenderTargets(1, Some(&rtv_handle), false, None);
+            cmd_list.RSSetViewports(&[viewport]);
+            cmd_list.RSSetScissorRects(&[scissor]);
+            cmd_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            cmd_list.DrawInstanced(3, 1, 0, 0);
+        }
+        true
     }
 }
 
@@ -542,38 +752,40 @@ pub(crate) fn record_with_viewport(
     blend_alpha: bool,
     letterbox_vp: Option<d3d12::D3D12_VIEWPORT>,
 ) -> bool {
+    let clear_back = !blend_alpha && letterbox_vp.is_some();
+    record_with_viewport_ex(
+        host,
+        cmd_list,
+        back,
+        dims,
+        target_fmt,
+        plane,
+        plane_srv_fmt,
+        blend_alpha,
+        letterbox_vp,
+        clear_back,
+    )
+}
+
+/// Composites `plane` onto `back`, optionally clearing `back` to opaque black before drawing
+/// (required for letterbox/pillarbox viewports and UI-only frames without a world plane).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_with_viewport_ex(
+    host: &crate::host::Host,
+    cmd_list: &d3d12::ID3D12GraphicsCommandList,
+    back: &d3d12::ID3D12Resource,
+    dims: [u32; 2],
+    target_fmt: dxgi::DXGI_FORMAT,
+    plane: &d3d12::ID3D12Resource,
+    plane_srv_fmt: dxgi::DXGI_FORMAT,
+    blend_alpha: bool,
+    letterbox_vp: Option<d3d12::D3D12_VIEWPORT>,
+    clear_back: bool,
+) -> bool {
     let Some(comp) = acquire_compositor(&host.device) else {
         return false;
     };
-    let Some(pso) = comp.pso_for(&host.device, target_fmt, blend_alpha) else {
-        return false;
-    };
-
-    // SAFETY: `plane` is a live D3D12 resource for the duration of the command recording.
-    let res_fmt = unsafe { plane.GetDesc().Format };
-    let valid_srv_fmt = resolve_plane_srv_format(res_fmt, plane_srv_fmt);
-
-    let slot = comp.ring_idx.fetch_add(1, Ordering::Relaxed) % SRV_RING_SLOTS;
-    let srv_desc = d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: valid_srv_fmt,
-        ViewDimension: d3d12::D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: d3d12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: d3d12::D3D12_TEX2D_SRV {
-                MostDetailedMip: 0,
-                MipLevels: 1,
-                ..Default::default()
-            },
-        },
-    };
-    let cpu_srv = d3d12::D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: comp.cpu_base + (slot * comp.srv_stride) as usize,
-    };
-    let gpu_srv = d3d12::D3D12_GPU_DESCRIPTOR_HANDLE {
-        ptr: comp.gpu_base + u64::from(slot * comp.srv_stride),
-    };
     let rtv_handle = host.rtv(0, Some(back), None);
-
     let hdr_on = crate::hdr::hdr_active();
     let gain = if blend_alpha {
         1.0f32
@@ -581,68 +793,38 @@ pub(crate) fn record_with_viewport(
         exposure_ev().exp2()
     };
     let paper_white = crate::hdr::paper_white();
+    let peak_nits = crate::hdr::peak_nits();
     let space = if blend_alpha {
         ui_space()
     } else {
         world_space()
     };
-    let mode = composite_mode(hdr_on, blend_alpha, space);
-    let white_ratio = crate::hdr::peak_nits() / paper_white.max(1.0);
-    let root_consts = [
-        gain.to_bits(),
-        paper_white.to_bits(),
-        mode_bits(mode, blend_alpha),
-        white_ratio.to_bits(),
-    ];
-    let viewport = letterbox_vp.unwrap_or(d3d12::D3D12_VIEWPORT {
-        TopLeftX: 0.0,
-        TopLeftY: 0.0,
-        Width: dims[0] as f32,
-        Height: dims[1] as f32,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    });
-    let scissor = RECT {
-        left: 0,
-        top: 0,
-        right: dims[0] as i32,
-        bottom: dims[1] as i32,
-    };
-
-    // SAFETY: open command list, live back-buffer RTV and plane SRV, static compositor heap/PSO.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(plane, Some(&srv_desc), cpu_srv);
-        crate::shows::wrote(cpu_srv, Some(plane), "pegasus plane composite SRV");
-        cmd_list.SetDescriptorHeaps(&[Some(comp.srv_heap.clone())]);
-        cmd_list.SetGraphicsRootSignature(&comp.root_sig);
-        cmd_list.SetPipelineState(&pso);
-        cmd_list.SetGraphicsRootDescriptorTable(0, gpu_srv);
-        cmd_list.SetGraphicsRoot32BitConstants(
-            1,
-            root_consts.len() as u32,
-            root_consts.as_ptr().cast(),
-            0,
-        );
-        let clear_bars = !blend_alpha && letterbox_vp.is_some();
-        if clear_bars {
-            cmd_list.ClearRenderTargetView(rtv_handle, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        cmd_list.OMSetRenderTargets(1, Some(&rtv_handle), false, None);
-        cmd_list.RSSetViewports(&[viewport]);
-        cmd_list.RSSetScissorRects(&[scissor]);
-        cmd_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-        cmd_list.DrawInstanced(3, 1, 0, 0);
-    }
-    true
+    comp.record_pass(
+        &host.device,
+        cmd_list,
+        rtv_handle,
+        dims,
+        target_fmt,
+        plane,
+        plane_srv_fmt,
+        blend_alpha,
+        clear_back,
+        letterbox_vp,
+        hdr_on,
+        gain,
+        paper_white,
+        peak_nits,
+        space,
+    )
 }
 
 // Unit coverage for two-plane color spaces, viewport aspect fitting, and HLSL constants.
 #[cfg(test)]
 mod plane_compositor_tests {
     use super::{
-        COMPOSITE_HLSL, CompositeMode, FLAG_PREMULTIPLIED, PlaneSpace, SPACE_UNDECLARED,
-        aspect_viewport_for, composite_mode, mode_bits, space_of, world_is_pq_for,
+        COMPOSITE_HLSL, CompositeMode, Compositor, FLAG_PREMULTIPLIED, FLAG_SRC_LINEAR, PlaneSpace,
+        SPACE_UNDECLARED, aspect_viewport_for, composite_mode, is_srgb_format, mode_bits, space_of,
+        world_is_pq_for,
     };
     use windows::core::s;
 
@@ -732,8 +914,13 @@ mod plane_compositor_tests {
         // HDR10 rejected by the chain: the PQ world plane is tone-mapped to SDR.
         assert_eq!(composite_mode(false, false, Pq), PqToSdr);
         assert_eq!(composite_mode(false, true, Pq), PqToSdr);
-        assert_eq!(mode_bits(SdrToPq, true), 2 | FLAG_PREMULTIPLIED);
-        assert_eq!(mode_bits(PqPass, false), 1);
+        assert_eq!(mode_bits(SdrToPq, true, false), 2 | FLAG_PREMULTIPLIED);
+        assert_eq!(
+            mode_bits(SdrToPq, true, true),
+            2 | FLAG_PREMULTIPLIED | FLAG_SRC_LINEAR
+        );
+        assert_eq!(mode_bits(SdrPass, false, true), FLAG_SRC_LINEAR);
+        assert_eq!(mode_bits(PqPass, false, false), 1);
         assert!(!world_is_pq_for(false, Unknown));
         assert!(!world_is_pq_for(false, Sdr));
         assert!(world_is_pq_for(false, Pq));
@@ -751,6 +938,7 @@ mod plane_compositor_tests {
             ("MODE_SDR_TO_PQ", CompositeMode::SdrToPq as u32),
             ("MODE_PQ_TO_SDR", CompositeMode::PqToSdr as u32),
             ("FLAG_PREMULTIPLIED", FLAG_PREMULTIPLIED),
+            ("FLAG_SRC_LINEAR", FLAG_SRC_LINEAR),
         ] {
             assert!(
                 COMPOSITE_HLSL.contains(&format!("#define {name} {value}u")),
@@ -855,5 +1043,680 @@ mod plane_compositor_tests {
             ),
             dxgi::DXGI_FORMAT_R10G10B10A2_UNORM
         );
+        // Cross-family requested formats on typeless textures fall back to the texture's own family.
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            resolve_plane_srv_format(
+                dxgi::DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert!(is_srgb_format(dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert!(is_srgb_format(dxgi::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
+        assert!(!is_srgb_format(dxgi::DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_srgb_format(dxgi::DXGI_FORMAT_R10G10B10A2_UNORM));
+    }
+
+    fn run_warp_ui_compositing_suite(enable_debug_layer: bool) {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12 as d3d12;
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+
+        // Only enable the process-global D3D12 debug layer in isolated `--ignored` runs so
+        // shared-process `Host` devices created by earlier unit tests are never removed.
+        let (device, info_queue) = unsafe {
+            if enable_debug_layer {
+                let mut dbg: Option<d3d12::ID3D12Debug> = None;
+                if d3d12::D3D12GetDebugInterface(&mut dbg).is_ok()
+                    && let Some(dbg) = dbg
+                {
+                    dbg.EnableDebugLayer();
+                }
+            }
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP adapter");
+            let mut dev: Option<d3d12::ID3D12Device> = None;
+            d3d12::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev)
+                .expect("WARP D3D12 device");
+            let dev = dev.expect("WARP device");
+            let iq = dev.cast::<d3d12::ID3D12InfoQueue>().ok();
+            (dev, iq)
+        };
+        let comp = Compositor::create(&device).expect("Compositor::create on WARP");
+
+        let queue: d3d12::ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&d3d12::D3D12_COMMAND_QUEUE_DESC {
+                    Type: d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct queue")
+        };
+        let alloc: d3d12::ID3D12CommandAllocator = unsafe {
+            device
+                .CreateCommandAllocator(d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("allocator")
+        };
+        let list: d3d12::ID3D12GraphicsCommandList = unsafe {
+            device
+                .CreateCommandList(0, d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("cmd list")
+        };
+        unsafe { list.Close().expect("close") };
+        let fence: d3d12::ID3D12Fence = unsafe {
+            device
+                .CreateFence(0, d3d12::D3D12_FENCE_FLAG_NONE)
+                .expect("fence")
+        };
+        let mut fence_val = 0u64;
+
+        let rtv_heap: d3d12::ID3D12DescriptorHeap = unsafe {
+            device
+                .CreateDescriptorHeap(&d3d12::D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: d3d12::D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("rtv heap")
+        };
+        let rtv_handle = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+
+        let default_heap = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let upload_heap = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let readback_heap = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+
+        let make_tex = |w: u32,
+                        h: u32,
+                        fmt: dxgi::DXGI_FORMAT,
+                        flags: d3d12::D3D12_RESOURCE_FLAGS,
+                        state: d3d12::D3D12_RESOURCE_STATES|
+         -> d3d12::ID3D12Resource {
+            let desc = d3d12::D3D12_RESOURCE_DESC {
+                Dimension: d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut res: Option<d3d12::ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &default_heap,
+                        d3d12::D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .expect("CreateCommittedResource tex");
+            }
+            res.unwrap()
+        };
+
+        let make_buf = |bytes: u64,
+                        heap: &d3d12::D3D12_HEAP_PROPERTIES,
+                        state: d3d12::D3D12_RESOURCE_STATES|
+         -> d3d12::ID3D12Resource {
+            let desc = d3d12::D3D12_RESOURCE_DESC {
+                Dimension: d3d12::D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: dxgi::DXGI_FORMAT_UNKNOWN,
+                SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: d3d12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut res: Option<d3d12::ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        heap,
+                        d3d12::D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .expect("CreateCommittedResource buf");
+            }
+            res.unwrap()
+        };
+
+        let make_uploaded_plane = |w: u32,
+                                   h: u32,
+                                   fmt: dxgi::DXGI_FORMAT,
+                                   fill: &dyn Fn(u32, u32) -> [u8; 4]|
+         -> (d3d12::ID3D12Resource, d3d12::ID3D12Resource) {
+            let tex = make_tex(
+                w,
+                h,
+                fmt,
+                d3d12::D3D12_RESOURCE_FLAG_NONE,
+                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let pitch = (w * 4).next_multiple_of(256);
+            let total = u64::from(pitch) * u64::from(h);
+            let up = make_buf(
+                total,
+                &upload_heap,
+                d3d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut ptr)).expect("map upload");
+                let dst = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), total as usize);
+                for y in 0..h {
+                    let row = &mut dst[(y * pitch) as usize..(y * pitch + w * 4) as usize];
+                    for x in 0..w {
+                        let px = fill(x, y);
+                        let off = (x * 4) as usize;
+                        row[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+                up.Unmap(0, None);
+            }
+            (tex, up)
+        };
+
+        let copy_upload = |cmd: &d3d12::ID3D12GraphicsCommandList,
+                           tex: &d3d12::ID3D12Resource,
+                           up: &d3d12::ID3D12Resource,
+                           w: u32,
+                           h: u32,
+                           fmt: dxgi::DXGI_FORMAT| {
+            let pitch = (w * 4).next_multiple_of(256);
+            let src = d3d12::D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(up) },
+                Type: d3d12::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: fmt,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            let dst = d3d12::D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(tex) },
+                Type: d3d12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            unsafe {
+                cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                cmd.ResourceBarrier(&[crate::host::transition(
+                    tex,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+        };
+
+        let sample_pixel = |cmd: &d3d12::ID3D12GraphicsCommandList,
+                            back: &d3d12::ID3D12Resource,
+                            fmt: dxgi::DXGI_FORMAT,
+                            x: u32,
+                            y: u32|
+         -> d3d12::ID3D12Resource {
+            let rb = make_buf(256, &readback_heap, d3d12::D3D12_RESOURCE_STATE_COPY_DEST);
+            let src = d3d12::D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(back) },
+                Type: d3d12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            let dst = d3d12::D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&rb) },
+                Type: d3d12::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: fmt,
+                            Width: 1,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let box1 = d3d12::D3D12_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + 1,
+                bottom: y + 1,
+                back: 1,
+            };
+            unsafe { cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&box1)) };
+            rb
+        };
+
+        let read_u32_px = |rb: &d3d12::ID3D12Resource| -> [u8; 4] {
+            let mut out = [0u8; 4];
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).expect("map rb");
+                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), 4);
+                rb.Unmap(0, None);
+            }
+            out
+        };
+
+        let unpack_r10g10b10a2 = |bytes: [u8; 4]| -> [u32; 4] {
+            let w = u32::from_le_bytes(bytes);
+            [w & 0x3ff, (w >> 10) & 0x3ff, (w >> 20) & 0x3ff, w >> 30]
+        };
+
+        let pack_r10g10b10a2 = |r: u32, g: u32, b: u32, a: u32| -> [u8; 4] {
+            ((r & 0x3ff) | ((g & 0x3ff) << 10) | ((b & 0x3ff) << 20) | ((a & 0x3) << 30))
+                .to_le_bytes()
+        };
+
+        let mut submit_and_wait = || unsafe {
+            list.Close().expect("close cmd list");
+            let lists = [Some(list.cast::<d3d12::ID3D12CommandList>().unwrap())];
+            queue.ExecuteCommandLists(&lists);
+            fence_val += 1;
+            queue.Signal(&fence, fence_val).expect("signal");
+            while fence.GetCompletedValue() < fence_val {
+                std::thread::yield_now();
+            }
+            alloc.Reset().expect("reset alloc");
+        };
+
+        let assert_no_d3d12_errors = |label: &str| {
+            let Some(iq) = &info_queue else { return };
+            unsafe {
+                let count = iq.GetNumStoredMessages();
+                let mut errors = Vec::new();
+                for i in 0..count {
+                    let mut len = 0usize;
+                    if iq.GetMessage(i, None, &mut len).is_ok() && len > 0 {
+                        let mut buf = vec![0u8; len];
+                        let ptr = buf.as_mut_ptr().cast::<d3d12::D3D12_MESSAGE>();
+                        if iq.GetMessage(i, Some(ptr), &mut len).is_ok() {
+                            let msg = &*ptr;
+                            if msg.Severity == d3d12::D3D12_MESSAGE_SEVERITY_CORRUPTION
+                                || msg.Severity == d3d12::D3D12_MESSAGE_SEVERITY_ERROR
+                            {
+                                let text = std::ffi::CStr::from_ptr(msg.pDescription.cast())
+                                    .to_string_lossy()
+                                    .into_owned();
+                                errors.push(format!("#{}: {text}", msg.ID.0));
+                            }
+                        }
+                    }
+                }
+                iq.ClearStoredMessages();
+                assert!(
+                    errors.is_empty(),
+                    "D3D12 debug errors in {label}: {errors:?}"
+                );
+            }
+        };
+
+        // Build full-resolution 3840x2160 UI plane (transparent background, opaque gold menu box
+        // in the center quarter) and 2560x1440 world planes (SDR dark-blue pause scrim and HDR10 PQ).
+        let ui_fill = |x: u32, y: u32| -> [u8; 4] {
+            if (960..2880).contains(&x) && (540..1620).contains(&y) {
+                [240, 200, 80, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        };
+        let (ui_sdr_tex, ui_sdr_up) =
+            make_uploaded_plane(3840, 2160, dxgi::DXGI_FORMAT_R8G8B8A8_UNORM, &ui_fill);
+        let (ui_srgb_tex, ui_srgb_up) =
+            make_uploaded_plane(3840, 2160, dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &ui_fill);
+        let (world_sdr_tex, world_sdr_up) =
+            make_uploaded_plane(2560, 1440, dxgi::DXGI_FORMAT_R8G8B8A8_UNORM, &|_, _| {
+                [20, 40, 90, 255]
+            });
+        // Dark-blue pause scrim in PQ (around R=120, G=180, B=340 in 10-bit PQ, alpha=1.0).
+        let pq_world_px = pack_r10g10b10a2(120, 180, 340, 3);
+        let (world_pq_tex, world_pq_up) =
+            make_uploaded_plane(2560, 1440, dxgi::DXGI_FORMAT_R10G10B10A2_UNORM, &|_, _| {
+                pq_world_px
+            });
+
+        unsafe { list.Reset(&alloc, None).expect("reset upload") };
+        copy_upload(
+            &list,
+            &ui_sdr_tex,
+            &ui_sdr_up,
+            3840,
+            2160,
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        copy_upload(
+            &list,
+            &ui_srgb_tex,
+            &ui_srgb_up,
+            3840,
+            2160,
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        );
+        copy_upload(
+            &list,
+            &world_sdr_tex,
+            &world_sdr_up,
+            2560,
+            1440,
+            dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        copy_upload(
+            &list,
+            &world_pq_tex,
+            &world_pq_up,
+            2560,
+            1440,
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+        );
+        submit_and_wait();
+        assert_no_d3d12_errors("plane uploads");
+
+        // --- Case 1: UI-only frames (world = None, ui = 3840x2160 -> 2560x1440 SDR & HDR10) ---
+        for (label, target_fmt, hdr_on, ui_tex, ui_fmt) in [
+            (
+                "ui-only SDR UNORM 3840x2160->2560x1440",
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                false,
+                &ui_sdr_tex,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+            (
+                "ui-only SDR SRGB 3840x2160->2560x1440",
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                false,
+                &ui_srgb_tex,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+            (
+                "ui-only HDR10 UNORM 3840x2160->2560x1440",
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                true,
+                &ui_sdr_tex,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+            (
+                "ui-only HDR10 SRGB 3840x2160->2560x1440",
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                true,
+                &ui_srgb_tex,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ),
+        ] {
+            let back = make_tex(
+                2560,
+                1440,
+                target_fmt,
+                d3d12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            unsafe {
+                device.CreateRenderTargetView(&back, None, rtv_handle);
+                list.Reset(&alloc, None).expect("reset ui-only");
+                // Pre-fill back buffer with magenta to verify clear_back wipes stale swapchain pixels.
+                list.ClearRenderTargetView(rtv_handle, &[0.8, 0.0, 0.8, 1.0], None);
+            }
+            assert!(
+                comp.record_pass(
+                    &device,
+                    &list,
+                    rtv_handle,
+                    [2560, 1440],
+                    target_fmt,
+                    ui_tex,
+                    ui_fmt,
+                    true,
+                    true,
+                    None,
+                    hdr_on,
+                    1.0,
+                    200.0,
+                    1000.0,
+                    PlaneSpace::Sdr,
+                ),
+                "{label}"
+            );
+            unsafe {
+                list.ResourceBarrier(&[crate::host::transition(
+                    &back,
+                    d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            let rb_corner = sample_pixel(&list, &back, target_fmt, 16, 16);
+            let rb_center = sample_pixel(&list, &back, target_fmt, 1280, 720);
+            submit_and_wait();
+            assert_no_d3d12_errors(label);
+
+            let corner = read_u32_px(&rb_corner);
+            let center = read_u32_px(&rb_center);
+            if hdr_on {
+                let c0 = unpack_r10g10b10a2(corner);
+                let cc = unpack_r10g10b10a2(center);
+                assert_eq!(
+                    [c0[0], c0[1], c0[2]],
+                    [0, 0, 0],
+                    "{label}: transparent corner must clear to black, got {c0:?}"
+                );
+                assert!(
+                    cc[0] > 400 && cc[1] > 350 && cc[2] > 150,
+                    "{label}: UI menu center must be brightly visible in PQ, got {cc:?}"
+                );
+            } else {
+                assert_eq!(
+                    [corner[0], corner[1], corner[2]],
+                    [0, 0, 0],
+                    "{label}: transparent corner must clear to black, got {corner:?}"
+                );
+                // Both UNORM and concrete _SRGB must land close to [240, 200, 80] (no gamma crush!).
+                assert!(
+                    (i32::from(center[0]) - 240).abs() <= 4
+                        && (i32::from(center[1]) - 200).abs() <= 4
+                        && (i32::from(center[2]) - 80).abs() <= 4,
+                    "{label}: UI menu center must preserve sRGB color [240, 200, 80], got {center:?}"
+                );
+            }
+        }
+
+        // --- Case 2: World (2560x1440) + UI (3840x2160) -> 2560x1440 AND 3840x2160 (SDR & HDR10) ---
+        // Also verifies Xbox HDR swapped PresentX order (`plane[0]=UI, plane[1]=PQ world`) unswaps
+        // cleanly so the UI menu is composited OVER the dark world pause scrim instead of hidden.
+        let hdr_raw = [
+            (Some(0x2000usize), 0u32),  // plane[0] = SDR UI
+            (Some(0x1000usize), 12u32), // plane[1] = PQ world
+        ];
+        let hdr_ordered = super::classify_planes(&hdr_raw, true);
+        assert!(hdr_ordered.hdr_swapped);
+        assert_eq!(hdr_ordered.world, Some((0x1000usize, 12u32)));
+        assert_eq!(hdr_ordered.overlays, vec![(0x2000usize, 0u32)]);
+
+        for (label, out_dims, target_fmt, hdr_on, world_tex, world_fmt, world_space, ui_tex) in [
+            (
+                "world+ui SDR 2560x1440+3840x2160->2560x1440",
+                [2560u32, 1440u32],
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                false,
+                &world_sdr_tex,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                PlaneSpace::Sdr,
+                &ui_sdr_tex,
+            ),
+            (
+                "world+ui SDR 2560x1440+3840x2160->3840x2160",
+                [3840u32, 2160u32],
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                false,
+                &world_sdr_tex,
+                dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                PlaneSpace::Sdr,
+                &ui_srgb_tex,
+            ),
+            (
+                "world+ui HDR10 2560x1440+3840x2160->2560x1440",
+                [2560u32, 1440u32],
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                true,
+                &world_pq_tex,
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                PlaneSpace::Pq,
+                &ui_sdr_tex,
+            ),
+            (
+                "world+ui HDR10 concrete _SRGB UI 2560x1440+3840x2160->3840x2160",
+                [3840u32, 2160u32],
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                true,
+                &world_pq_tex,
+                dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+                PlaneSpace::Pq,
+                &ui_srgb_tex,
+            ),
+        ] {
+            let back = make_tex(
+                out_dims[0],
+                out_dims[1],
+                target_fmt,
+                d3d12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            unsafe {
+                device.CreateRenderTargetView(&back, None, rtv_handle);
+                list.Reset(&alloc, None).expect("reset world+ui");
+            }
+            assert!(
+                comp.record_pass(
+                    &device,
+                    &list,
+                    rtv_handle,
+                    out_dims,
+                    target_fmt,
+                    world_tex,
+                    world_fmt,
+                    false,
+                    false,
+                    None,
+                    hdr_on,
+                    1.0,
+                    200.0,
+                    1000.0,
+                    world_space,
+                ),
+                "{label} world pass"
+            );
+            assert!(
+                comp.record_pass(
+                    &device,
+                    &list,
+                    rtv_handle,
+                    out_dims,
+                    target_fmt,
+                    ui_tex,
+                    dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+                    true,
+                    false,
+                    None,
+                    hdr_on,
+                    1.0,
+                    200.0,
+                    1000.0,
+                    PlaneSpace::Sdr,
+                ),
+                "{label} ui pass"
+            );
+            unsafe {
+                list.ResourceBarrier(&[crate::host::transition(
+                    &back,
+                    d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            let rb_world = sample_pixel(&list, &back, target_fmt, 16, 16);
+            let rb_ui = sample_pixel(&list, &back, target_fmt, out_dims[0] / 2, out_dims[1] / 2);
+            submit_and_wait();
+            assert_no_d3d12_errors(label);
+
+            let wp = read_u32_px(&rb_world);
+            let up = read_u32_px(&rb_ui);
+            if hdr_on {
+                let w10 = unpack_r10g10b10a2(wp);
+                let u10 = unpack_r10g10b10a2(up);
+                assert!(
+                    (w10[0] as i32 - 120).abs() <= 4
+                        && (w10[1] as i32 - 180).abs() <= 4
+                        && (w10[2] as i32 - 340).abs() <= 4,
+                    "{label}: world scrim pixel should remain PQ [120, 180, 340], got {w10:?}"
+                );
+                assert!(
+                    u10[0] > 400 && u10[1] > 350 && u10[2] < u10[0],
+                    "{label}: UI menu pixel must sit visibly ON TOP of PQ world, got {u10:?}"
+                );
+            } else {
+                assert_eq!(
+                    [wp[0], wp[1], wp[2]],
+                    [20, 40, 90],
+                    "{label}: world pixel mismatch: {wp:?}"
+                );
+                assert!(
+                    (i32::from(up[0]) - 240).abs() <= 4
+                        && (i32::from(up[1]) - 200).abs() <= 4
+                        && (i32::from(up[2]) - 80).abs() <= 4,
+                    "{label}: UI pixel must sit visibly ON TOP of SDR world, got {up:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn warp_ui_only_and_world_plus_ui_compositing_sdr_and_hdr10() {
+        run_warp_ui_compositing_suite(false);
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 WARP device with debug layer, run alone with --ignored"]
+    fn warp_ui_only_and_world_plus_ui_compositing_d3d12_debug() {
+        run_warp_ui_compositing_suite(true);
     }
 } // mod plane_compositor_tests

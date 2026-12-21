@@ -958,8 +958,22 @@ unsafe impl Sync for AsyncRtEngine {}
 
 static ENGINE: OnceLock<Option<AsyncRtEngine>> = OnceLock::new();
 
+/// Whether hardware async-compute RT offload (`ASYNC_RT` queue) is permitted for this GPU.
+///
+/// Disabled strictly when AMD RDNA 2 RT errata protection is active (`Host::rdna2_rt_safe_enabled`),
+/// keeping RT builds inline on `MAIN` with strict per-wave barriers while leaving NVIDIA, Intel,
+/// RDNA 3, and RDNA 4 at full async overlap speed.
+#[inline]
+pub(crate) const fn allow_async_rt_offload(opt_async_rt: bool, rdna2_rt_safe: bool) -> bool {
+    opt_async_rt && !rdna2_rt_safe
+}
+
 fn engine() -> Option<&'static AsyncRtEngine> {
-    if !crate::perf_flags::opt_async_rt() && !pegasus_framegraph::auto_async_enabled() {
+    let async_rt_on = allow_async_rt_offload(
+        crate::perf_flags::opt_async_rt(),
+        crate::host::Host::rdna2_rt_safe_enabled(),
+    );
+    if !async_rt_on && !pegasus_framegraph::auto_async_enabled() {
         return None;
     }
     ENGINE
@@ -1016,11 +1030,14 @@ pub(crate) fn has_tracked_reads() -> bool {
         .is_some_and(|eng| eng.has_tracked_reads.load(Ordering::Acquire))
 }
 
-/// Initializes (when `PEGASUS_OPT_ASYNC_RT` is enabled, default ON) and reports whether hardware
-/// async RT offload is available for `rt/build.rs`.
+/// Initializes (when `PEGASUS_OPT_ASYNC_RT` is enabled and AMD RDNA 2 RT safe mode is off)
+/// and reports whether hardware async RT offload is available for `rt/build.rs`.
 #[inline]
 pub(crate) fn available() -> bool {
-    crate::perf_flags::opt_async_rt() && engine().is_some()
+    allow_async_rt_offload(
+        crate::perf_flags::opt_async_rt(),
+        crate::host::Host::rdna2_rt_safe_enabled(),
+    ) && engine().is_some()
 }
 
 /// Initializes (if `PEGASUS_FG_AUTO_ASYNC=1`) and reports whether Phase 3B auto-async
@@ -2119,5 +2136,13 @@ mod tests {
         assert!(!rt.matches_pure_scratch_span((0x7000_0000, 0x9000_2000)));
         rt.clear();
         assert!(!rt.matches_pure_scratch_span((0x7000_0000, 0x7004_0000)));
+    }
+
+    #[test]
+    fn allow_async_rt_offload_disables_strictly_under_rdna2_rt_safe() {
+        assert!(allow_async_rt_offload(true, false));
+        assert!(!allow_async_rt_offload(true, true));
+        assert!(!allow_async_rt_offload(false, false));
+        assert!(!allow_async_rt_offload(false, true));
     }
 }

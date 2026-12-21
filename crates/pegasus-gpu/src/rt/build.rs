@@ -1488,16 +1488,31 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
             if want_async {
                 crate::pegasus_async::note_inline_fallback();
             }
+            let rdna2_safe = crate::host::Host::rdna2_rt_safe_enabled();
             hl.mark_reads_rt();
             let l4 = hl.d3d_list_v7();
             hl.barrier_recorded();
             hl.mark_non_pure_barrier();
+            if rdna2_safe {
+                // RDNA 2 errata: drain all pending title copy/UAV writes before RT structure copy.
+                let full = if hl.is_compute_type() {
+                    crate::barriers::FULL.for_compute()
+                } else {
+                    crate::barriers::FULL
+                };
+                crate::barriers::record_all_raw(l4, &[full], &[], &[]);
+            }
             // SAFETY: an open title_list; structures and pool live while the title_list holds them.
             unsafe {
                 l4.ResourceBarrier(&pre_barriers);
                 l4.CopyRaytracingAccelerationStructure(dest_gpu, from_address, how);
             }
             if let Some((from_slice, to_slice)) = copies_positions {
+                if rdna2_safe {
+                    // RDNA 2 errata: strictly order AS copy before position copy compute dispatch.
+                    // SAFETY: an open title_list.
+                    unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+                }
                 copy_positions_on(&setup.copies, l4, from_slice, to_slice);
                 hl.hold(Box::new([Arc::clone(from_slice), Arc::clone(to_slice)]));
                 // The copy pass replaced the list's compute bindings.
@@ -2300,7 +2315,13 @@ fn record_batch(
     if want_async {
         crate::list::split_before_async_rt(list as crate::object::This);
     }
+    let rdna2_safe = crate::host::Host::rdna2_rt_safe_enabled();
     let recorded = crate::list::with_recording(list as crate::object::This, |hl, state| {
+        if rdna2_safe {
+            // RDNA 2 errata: materialize any captured stream and flush pending title barriers
+            // BEFORE any RT host prep shadow refreshes run.
+            let _ = hl.d3d_list_v7();
+        }
         for (copy, at, len) in &refreshes {
             copy.refresh(hl, *at, *len, Ask::sized(Asker::RtRange, *len));
         }
@@ -2378,7 +2399,8 @@ fn record_batch(
             copy.refresh(hl, *at, *len, Ask::sized(Asker::RtRange, *len));
         }
         let list_v7 = hl.d3d_list_v7();
-        let fold_instance_wait = crate::perf_flags::opt_rt_barriers()
+        let fold_instance_wait = !rdna2_safe
+            && crate::perf_flags::opt_rt_barriers()
             && can_fold_instance_wait(&tasks, &scratch_refreshes);
         let (ran_pass, ran_omm_heaps, _) = record_jobs_on(
             setup,
@@ -2427,6 +2449,7 @@ fn decode_inputs(
     setup: &Setup,
     cmd: &ID3D12GraphicsCommandList,
     tasks: &mut Vec<Job>,
+    rdna2_safe: bool,
 ) -> Result<Option<ID3D12Resource>, ()> {
     let vertex_bytes = |v: u32| (u64::from(v) * 12).next_multiple_of(256);
     let total: u64 = tasks
@@ -2473,8 +2496,10 @@ fn decode_inputs(
             cmd.Dispatch(groups, 1, 1);
         }
     };
+    let mut ran_packed = false;
     if tasks.iter().any(|task| !task.packed_streams.is_empty()) {
         setup.decode.bind_on(cmd);
+        ran_packed = true;
     }
     for task in tasks.iter_mut() {
         for p in &task.packed_streams {
@@ -2494,6 +2519,11 @@ fn decode_inputs(
         }
     }
     if tasks.iter().any(|task| !task.quantised_streams.is_empty()) {
+        if rdna2_safe && ran_packed {
+            // RDNA 2 errata: separate packed-index and quantised-position compute writes to `out`.
+            // SAFETY: `cmd` is open and `out` is in `UNORDERED_ACCESS`.
+            unsafe { cmd.ResourceBarrier(&[uav_barrier_for(&out)]) };
+        }
         setup.positions.bind_on(cmd);
     }
     for task in tasks.iter_mut() {
@@ -2794,16 +2824,90 @@ type PlannedBuild = (
     Option<u32>,
 );
 
-/// Drains up to 16 ready static rehydrated BLASes whose postbuild `COMPACTED_SIZE` qword has
+/// Whether an intervening UAV barrier must be emitted before build `build_index` inside one
+/// `BuildRaytracingAccelerationStructure` wave. Strictly scoped to AMD RDNA 2 (`<= 4` concurrent
+/// RT builds per barrier) so NVIDIA, Intel, RDNA 3, and RDNA 4 emit zero mid-wave drains.
+#[inline]
+pub(super) const fn needs_mid_wave_rt_barrier(build_index: usize, rdna2_rt_safe: bool) -> bool {
+    rdna2_rt_safe
+        && build_index > 0
+        && build_index.is_multiple_of(super::superbatch::RDNA2_MAX_CONCURRENT_RT_BUILDS)
+}
+
+/// Maximum deferred BLAS compactions drained in one call (`4` under RDNA 2 safe mode, `16` otherwise).
+#[inline]
+pub(super) const fn deferred_compaction_batch_limit(rdna2_rt_safe: bool) -> usize {
+    if rdna2_rt_safe {
+        super::superbatch::RDNA2_MAX_CONCURRENT_RT_BUILDS
+    } else {
+        16
+    }
+}
+
+/// Pure staging plan for `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PostBuildStagingPlan {
+    pub(super) active_bytes: u64,
+    pub(super) needs_uav_staging: bool,
+    pub(super) zero_init_prefix_bytes: u64,
+}
+
+/// Computes whether a post-build compacted-size wave requires a zero-initialized `DEFAULT` UAV
+/// staging buffer (strictly on AMD RDNA 2) vs direct `shared_scratch` L0 output (all other GPUs).
+#[inline]
+pub(super) const fn plan_post_build_staging(
+    qwords: u64,
+    rdna2_rt_safe: bool,
+) -> PostBuildStagingPlan {
+    let active_bytes = qwords.saturating_mul(8);
+    let needs_uav_staging = rdna2_rt_safe && qwords > 0;
+    PostBuildStagingPlan {
+        active_bytes,
+        needs_uav_staging,
+        zero_init_prefix_bytes: if needs_uav_staging { active_bytes } else { 0 },
+    }
+}
+
+/// Post-build compacted-size buffer bundle for one RT build wave.
+///
+/// - Non-RDNA 2 (`uav_staging: None`): writes directly to `readback` (`shared_scratch` L0).
+/// - AMD RDNA 2 (`uav_staging: Some(uav)`): writes strictly into a GPU-zeroed `D3D12_HEAP_TYPE_DEFAULT`
+///   UAV buffer first, then drains `UAV -> COPY_SOURCE` and copies `[0 .. active_bytes)` into `readback`.
+struct PostBuildBuffer {
+    readback: Arc<SizeBuffer>,
+    uav_staging: Option<ID3D12Resource>,
+    active_bytes: u64,
+    zero_init_prefix_bytes: u64,
+}
+
+impl PostBuildBuffer {
+    #[inline]
+    fn build_dest_base(&self) -> u64 {
+        let target = self.uav_staging.as_ref().unwrap_or(&self.readback.resource);
+        // SAFETY: live D3D12 buffer held by `self` and kept on `hl`.
+        unsafe { target.GetGPUVirtualAddress() }
+    }
+
+    #[inline]
+    fn gpu_copy_source(&self) -> &ID3D12Resource {
+        self.uav_staging.as_ref().unwrap_or(&self.readback.resource)
+    }
+}
+
+/// Drains ready static rehydrated BLASes whose postbuild `COMPACTED_SIZE` qword has
 /// landed on the CPU, compacts each into a smaller GDDR7 `SlabLease` (`>= 15%` savings), swaps
 /// its `RECORDS` entry, and emits one UAV barrier so subsequent TLAS builds in the same list see
 /// the compacted structures cleanly.
-fn drain_deferred_compactions(hl: &HostList, l4: &ID3D12GraphicsCommandList4) -> bool {
-    const COMPACT_BATCH: usize = 16;
+fn drain_deferred_compactions(
+    hl: &HostList,
+    l4: &ID3D12GraphicsCommandList4,
+    rdna2_safe: bool,
+) -> bool {
+    let compact_batch = deferred_compaction_batch_limit(rdna2_safe);
     if !crate::perf_flags::opt_rt_blas_vault() || super::vault::active_caps().0 == 0 {
         return false;
     }
-    let candidates = super::vault::pop_compact_batch(COMPACT_BATCH);
+    let candidates = super::vault::pop_compact_batch(compact_batch);
     if candidates.is_empty() {
         return false;
     }
@@ -2919,7 +3023,21 @@ fn record_jobs_on(
     absorbed_barriers: u32,
 ) -> (bool, bool, u32) {
     let _zone = pegasus_tracy::zone!("ray tracing: record host builds");
-    let mut ran_pass = drain_deferred_compactions(hl, l4);
+    let rdna2_safe = crate::host::Host::rdna2_rt_safe_enabled();
+    if rdna2_safe && async_zones.is_none() {
+        // RDNA 2 errata: flush any deferred title barriers and globally drain prior copy/UAV
+        // writes on this list before RT host prep (`drain_deferred_compactions`, `decode_inputs`,
+        // `write_instances`, and post-build UAV zero-init).
+        let full = if hl.is_compute_type() {
+            crate::barriers::FULL.for_compute()
+        } else {
+            crate::barriers::FULL
+        };
+        crate::barriers::record_all_raw(hl.d3d_list_v7(), &[full], &[], &[]);
+        hl.barrier_recorded();
+        hl.mark_non_pure_barrier();
+    }
+    let mut ran_pass = drain_deferred_compactions(hl, l4, rdna2_safe);
     let mut ran_omm_heaps = false;
     place_transforms(hl, &mut tasks);
     if tasks.is_empty() {
@@ -2957,7 +3075,7 @@ fn record_jobs_on(
         // SAFETY: an open command list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    let decoded_buf = match decode_inputs(setup, cmd, &mut tasks) {
+    let decoded_buf = match decode_inputs(setup, cmd, &mut tasks, rdna2_safe) {
         Ok(Some(decoded)) => {
             ran_pass = true;
             Some(decoded)
@@ -3047,10 +3165,10 @@ fn record_jobs_on(
         }
     }
 
-    let barriers_merged = crate::perf_flags::opt_rt_barriers();
+    let barriers_merged = !rdna2_safe && crate::perf_flags::opt_rt_barriers();
     let mut waits = InstanceWaits {
         merged: barriers_merged,
-        fold: fold_instance_wait,
+        fold: !rdna2_safe && fold_instance_wait,
         written: Vec::new(),
     };
     let (tables, instances_buffer) = write_instances(setup, hl, cmd, &mut tasks, &mut waits);
@@ -3119,7 +3237,7 @@ fn record_jobs_on(
     let post = if qwords == 0 {
         None
     } else {
-        post_build(u64::from(qwords))
+        post_build(u64::from(qwords), rdna2_safe)
     };
     let mut qwords_given = 0u32;
 
@@ -3398,7 +3516,7 @@ fn record_jobs_on(
                 .filter(|_| wants_size(task, Some(records)) && qwords_given < qwords)
                 .map(|sizes_buffer| {
                     qwords_given += 1;
-                    (Arc::clone(sizes_buffer), qwords_given - 1)
+                    (Arc::clone(&sizes_buffer.readback), qwords_given - 1)
                 });
             let qword = size_slot.as_ref().map(|s| s.1);
             if task.top {
@@ -3613,7 +3731,32 @@ fn record_jobs_on(
     // is the private descriptor buffer, still transitioned UAV -> SRV here.
     // Counts and position arrays are not DXR inputs and remain covered by the
     // unconditional post-build global barrier. All other paths wait here.
-    let mut before = Vec::with_capacity(to_read.len() + 2);
+    if let Some(sizes) = &post
+        && let Some(uav) = &sizes.uav_staging
+    {
+        // RDNA 2 errata: zero-initialize the active prefix `[0 .. active_bytes)` of the
+        // `DEFAULT` UAV staging buffer from the CPU-zeroed L0 `readback` buffer before
+        // `BuildRaytracingAccelerationStructure` writes `POSTBUILD_INFO_COMPACTED_SIZE`.
+        hl.keep(uav);
+        hl.keep(&sizes.readback.resource);
+        // SAFETY: `readback.resource` starts in `COMMON` (CPU-zeroed) and `uav` starts in
+        // `COPY_DEST`; both are kept alive on `hl`.
+        unsafe {
+            l4.ResourceBarrier(&[transition(
+                &sizes.readback.resource,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            cmd.CopyBufferRegion(
+                uav,
+                0,
+                &sizes.readback.resource,
+                0,
+                sizes.zero_init_prefix_bytes,
+            );
+        }
+    }
+    let mut before = Vec::with_capacity(to_read.len() + 3);
     if waits.needs_build_wait() {
         before.push(uav_barrier());
     }
@@ -3625,14 +3768,27 @@ fn record_jobs_on(
         )
     }));
     if let Some(sizes) = &post {
-        before.push(transition(
-            &sizes.resource,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        ));
+        if let Some(uav) = &sizes.uav_staging {
+            before.push(transition(
+                uav,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+            before.push(transition(
+                &sizes.readback.resource,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ));
+        } else {
+            before.push(transition(
+                &sizes.readback.resource,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
     }
     // SAFETY: an open list; those buffers are in unordered access and the post-build
-    // buffer is new (common).
+    // buffer(s) are in the exact pre-build source states established above.
     unsafe { l4.ResourceBarrier(before.as_slice()) };
     if async_zones.is_none() {
         hl.mark_non_pure_barrier();
@@ -3648,6 +3804,13 @@ fn record_jobs_on(
             &copies_to_write,
         );
         ran_pass = true;
+        if rdna2_safe {
+            // RDNA 2 errata: strictly order triangle-position copy compute dispatches before
+            // `BuildRaytracingAccelerationStructure` so vertex reads and position-pool UAV writes
+            // never overlap hardware RT builds.
+            // SAFETY: an open command list.
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        }
     }
     match async_zones {
         Some(zones) => crate::cardzones::own_on(cmd, zones, "layer: ray-tracing structure builds"),
@@ -3656,7 +3819,7 @@ fn record_jobs_on(
     // With merged barriers the post-build buffer moves to copy source right after the builds
     // only when some answer is copied on the card.
     let copied_on_card = barriers_merged
-        && post.is_some()
+        && post.as_ref().is_some_and(|p| p.uav_staging.is_none())
         && planned.iter().any(|(_, index, qword)| {
             qword.is_some()
                 && tasks[*index].size_asks.iter().any(|&dest| {
@@ -3667,10 +3830,15 @@ fn record_jobs_on(
     // SAFETY: an open list; structures, scratch and inputs live while the list holds them and
     // the geometry descriptions live through the calls.
     unsafe {
-        let post_base = post
-            .as_ref()
-            .map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((build, _, qword), scratch) in planned.iter_mut().zip(&scratch_of) {
+        let post_base = post.as_ref().map_or(0, PostBuildBuffer::build_dest_base);
+        for (build_idx, ((build, _, qword), scratch)) in
+            planned.iter_mut().zip(&scratch_of).enumerate()
+        {
+            if needs_mid_wave_rt_barrier(build_idx, rdna2_safe) {
+                // RDNA 2 errata: never execute > 4 RT builds concurrently without an intervening
+                // UAV barrier flush.
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
             build.ScratchAccelerationStructureData = match *scratch {
                 Ok(title_at) => title_at,
                 Err(offset) => own_base + offset,
@@ -3694,16 +3862,38 @@ fn record_jobs_on(
         // Global UAV barrier orders all built AS destinations, scratch buffers (title transient
         // scratch, OMM scratch ring, and own/async scratch), positions pool, and post-build info
         // writes before any subsequent build, trace, or transient-buffer reuse.
-        match (&post, copied_on_card) {
-            (Some(p), true) => l4.ResourceBarrier(&[
+        if let Some(p) = &post
+            && let Some(uav) = &p.uav_staging
+        {
+            // RDNA 2 staged post-build path: drain UAV writes -> COPY_SOURCE, copy active
+            // compacted-size prefix into CPU-readable `readback`, and return `readback` to COMMON
+            // while keeping `uav` in COPY_SOURCE for any GPU shadow answers below.
+            l4.ResourceBarrier(&[
                 uav_barrier(),
                 transition(
-                    &p.resource,
+                    uav,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 ),
-            ]),
-            _ => l4.ResourceBarrier(&[uav_barrier()]),
+            ]);
+            cmd.CopyBufferRegion(&p.readback.resource, 0, uav, 0, p.active_bytes);
+            l4.ResourceBarrier(&[transition(
+                &p.readback.resource,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        } else {
+            match (&post, copied_on_card) {
+                (Some(p), true) => l4.ResourceBarrier(&[
+                    uav_barrier(),
+                    transition(
+                        &p.readback.resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                ]),
+                _ => l4.ResourceBarrier(&[uav_barrier()]),
+            }
         }
     }
     for (name, buffer, address, (mapping, keep)) in &tops {
@@ -3763,11 +3953,17 @@ fn remember_build(task: &mut Job, rehydrate: bool, updating: bool) {
     super::hits::bottom_built(task.target_name, how, geometries);
 }
 
-/// A post-build buffer of `qwords` zeroed qwords; `None` (counted) when none can be made, and
-/// then the call's structures have no compacted size.
-fn post_build(qwords: u64) -> Option<Arc<SizeBuffer>> {
-    let shared_buffer =
-        crate::host::host()?.shared_scratch(crate::hostmem::HostPool::RayTracing, qwords * 8);
+/// A post-build buffer bundle of `qwords` zeroed qwords; `None` (counted) when none can be made,
+/// and then the call's structures have no compacted size.
+///
+/// Under `rdna2_safe`, allocates a dedicated `D3D12_HEAP_TYPE_DEFAULT` UAV staging buffer alongside
+/// the CPU-readable `shared_scratch` readback buffer so RDNA 2 never writes post-build info directly
+/// into L0/readback memory. On OOM for the staging buffer, returns `None` rather than falling back
+/// to direct L0 UAV writes.
+fn post_build(qwords: u64, rdna2_safe: bool) -> Option<PostBuildBuffer> {
+    let plan = plan_post_build_staging(qwords, rdna2_safe);
+    let shared_buffer = crate::host::host()?
+        .shared_scratch(crate::hostmem::HostPool::RayTracing, plan.active_bytes);
     let Some((resource, data)) = shared_buffer else {
         Counted::OutOfMemory.note();
         return None;
@@ -3775,8 +3971,24 @@ fn post_build(qwords: u64) -> Option<Arc<SizeBuffer>> {
     let label = || String::from("host ray tracing: compacted sizes of one call");
     crate::host::name(&resource, label);
     // SAFETY: the mapping covers the whole buffer.
-    unsafe { data.write_bytes(0, qwords as usize * 8) };
-    Some(Arc::new(SizeBuffer { resource, data }))
+    unsafe { data.write_bytes(0, plan.active_bytes as usize) };
+    let readback = Arc::new(SizeBuffer { resource, data });
+    let uav_staging = if plan.needs_uav_staging {
+        let uav = buffer(
+            plan.active_bytes,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            "host ray tracing: RDNA2 post-build UAV staging",
+        )?;
+        Some(uav)
+    } else {
+        None
+    };
+    Some(PostBuildBuffer {
+        readback,
+        uav_staging,
+        active_bytes: plan.active_bytes,
+        zero_init_prefix_bytes: plan.zero_init_prefix_bytes,
+    })
 }
 
 /// After the builds on `hl` (post-build sizes landed in `post`), answers each compacted-size
@@ -3789,18 +4001,19 @@ fn post_build(qwords: u64) -> Option<Arc<SizeBuffer>> {
 fn answer_size_asks(
     hl: &HostList,
     cmd: &ID3D12GraphicsCommandList,
-    post: Option<&Arc<SizeBuffer>>,
+    post: Option<&PostBuildBuffer>,
     tasks: &[Job],
     planned: &[PlannedBuild],
     barriers_merged: bool,
 ) {
+    let staged_uav = post.and_then(|sizes| sizes.uav_staging.as_ref());
     if let Some(sizes) = post {
-        if !barriers_merged {
+        if staged_uav.is_none() && !barriers_merged {
             // SAFETY: an open list; this list's builds filled the buffer.
             unsafe {
                 cmd.ResourceBarrier(&[
                     transition(
-                        &sizes.resource,
+                        &sizes.readback.resource,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     ),
@@ -3808,7 +4021,10 @@ fn answer_size_asks(
                 ]);
             }
         }
-        hl.keep(&sizes.resource);
+        hl.keep(&sizes.readback.resource);
+        if let Some(uav) = staged_uav {
+            hl.keep(uav);
+        }
     }
     let mut copied_dsts: Vec<ID3D12Resource> = Vec::new();
     let mut any_dst_alias = false;
@@ -3840,13 +4056,13 @@ fn answer_size_asks(
             // there when the list has run, and the slot remembers its answer for the title's own
             // copy of it into the readback buffer its CPU reads ([`size_copied`]).
             if crate::regions::owned(ask as usize, 8) {
-                let qword_cpu = post.data as usize + at as usize;
+                let qword_cpu = post.readback.data as usize + at as usize;
                 hl.defer_write(
                     dest as *mut u8,
                     crate::queue::Written::MappedQword(qword_cpu),
                     8,
                 );
-                answered(dest, post, qword_cpu);
+                answered(dest, &post.readback, qword_cpu);
                 continue;
             }
             let readable = crate::shadow::find(dest, 8)
@@ -3859,7 +4075,15 @@ fn answer_size_asks(
             copy.gpu_writes(hl, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is kept
             // by its refresh).
-            unsafe { cmd.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, at, 8) };
+            unsafe {
+                cmd.CopyBufferRegion(
+                    &copy.buffer,
+                    copy.offset(dest),
+                    post.gpu_copy_source(),
+                    at,
+                    8,
+                )
+            };
             any_dst_alias |= copy.may_alias();
             let raw = copy.buffer.as_raw();
             if copied_dsts.iter().all(|b| b.as_raw() != raw) {
@@ -3868,7 +4092,29 @@ fn answer_size_asks(
             Counted::SizeGiven.note();
         }
     }
-    if !barriers_merged {
+    if let Some(uav) = staged_uav {
+        // Order any GPU shadow copy destinations via Enhanced barriers (never mixing Enhanced
+        // barriers onto legacy-tracked `uav`), then return `uav` cleanly to `COMMON`.
+        if !copied_dsts.is_empty() {
+            if any_dst_alias {
+                crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
+            } else {
+                let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
+                crate::barriers::copy_buffers_after(hl, &dst_refs, &[]);
+            }
+        }
+        // SAFETY: an open list; `uav` is in `COPY_SOURCE` and kept alive on `hl`.
+        unsafe {
+            cmd.ResourceBarrier(&[
+                uav_barrier(),
+                transition(
+                    uav,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+            ]);
+        }
+    } else if !barriers_merged {
         // SAFETY: an open list.
         unsafe { cmd.ResourceBarrier(&[uav_barrier()]) };
     } else if !copied_dsts.is_empty() {
@@ -3876,7 +4122,8 @@ fn answer_size_asks(
             crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
         } else {
             let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
-            let src_refs: Vec<&ID3D12Resource> = post.iter().map(|p| &p.resource).collect();
+            let src_refs: Vec<&ID3D12Resource> =
+                post.iter().map(|p| &p.readback.resource).collect();
             crate::barriers::copy_buffers_after(hl, &dst_refs, &src_refs);
         }
     }
@@ -4255,6 +4502,51 @@ mod cursor_tests {
             assert_eq!(walk(&listed, &mut position, job), by_search);
         }
         assert_eq!(position, listed.len());
+    }
+
+    #[test]
+    fn rdna2_rt_safe_chunks_mid_wave_barriers_every_four_builds_and_caps_compactions() {
+        // On RDNA 2 safe mode: mid-wave UAV barriers fire strictly at indices 4, 8, 12, ...
+        let rdna2_barriers: Vec<usize> = (0..16)
+            .filter(|&i| super::needs_mid_wave_rt_barrier(i, true))
+            .collect();
+        assert_eq!(rdna2_barriers, vec![4, 8, 12]);
+        assert_eq!(super::deferred_compaction_batch_limit(true), 4);
+
+        // On non-RDNA 2 GPUs (NVIDIA, Intel, RDNA 3, RDNA 4): zero mid-wave drains & 16-wide drain.
+        assert!(
+            (0..64).all(|i| !super::needs_mid_wave_rt_barrier(i, false)),
+            "non-RDNA 2 GPUs must never emit mid-wave RT build barriers"
+        );
+        assert_eq!(super::deferred_compaction_batch_limit(false), 16);
+    }
+
+    #[test]
+    fn post_build_staging_plan_stages_zeroed_uav_prefix_strictly_on_rdna2() {
+        assert_eq!(
+            super::plan_post_build_staging(4, true),
+            super::PostBuildStagingPlan {
+                active_bytes: 32,
+                needs_uav_staging: true,
+                zero_init_prefix_bytes: 32,
+            }
+        );
+        assert_eq!(
+            super::plan_post_build_staging(0, true),
+            super::PostBuildStagingPlan {
+                active_bytes: 0,
+                needs_uav_staging: false,
+                zero_init_prefix_bytes: 0,
+            }
+        );
+        assert_eq!(
+            super::plan_post_build_staging(16, false),
+            super::PostBuildStagingPlan {
+                active_bytes: 128,
+                needs_uav_staging: false,
+                zero_init_prefix_bytes: 0,
+            }
+        );
     }
 
     /// Compares the position with a search per job; run with `--ignored --nocapture` in release.

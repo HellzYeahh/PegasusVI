@@ -214,6 +214,23 @@ fn picture_planes<T>(
     (size, laid)
 }
 
+/// Chooses the host swap-chain buffer format for a present.
+/// When a world plane is present its swap-compatible format drives the chain. On UI-only
+/// frames (`world_fmt == None`), keep `R10G10B10A2_UNORM` while title HDR mode is enabled
+/// so HDR10 displays never mode-bounce to SDR during startup, menus, or loading screens.
+fn select_present_format(
+    world_fmt: Option<DXGI_FORMAT>,
+    first_overlay_fmt: Option<DXGI_FORMAT>,
+    title_hdr_enabled: bool,
+) -> Option<DXGI_FORMAT> {
+    match (world_fmt, first_overlay_fmt) {
+        (Some(wf), _) => Some(wf),
+        (None, Some(_)) if title_hdr_enabled => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+        (None, Some(of)) => Some(of),
+        (None, None) => None,
+    }
+}
+
 /// For presents sent ahead: how many of the lists' last submissions are still in the air
 /// (after `finished`), and the first list free to use again, if any.
 fn ahead_free(last_sent: impl Iterator<Item = u64>, finished: u64) -> (u64, Option<usize>) {
@@ -357,15 +374,16 @@ impl Host {
             std::thread::yield_now();
         }
     }
-    /// Shows `shown`, a title texture's host copy, as frame `frame` (saved if captures are on),
-    /// with the planes `over` laid over it in their order (`crate::planes`). The window's picture
-    /// takes the size of the largest. The title has handed them all to the display, which on the
-    /// host is the common layout (`crate::barriers`): the copy and the draws read them there,
-    /// bracketed like the layer's own at a submission when they are elsewhere. `None` when
-    /// nothing was shown; otherwise, in diagnostics builds, whether the frame was black.
+    /// Shows `shown` (the world plane, or `None` on UI-only frames such as startup/menus),
+    /// as frame `frame` (saved if captures are on), with the planes `over` laid over it in
+    /// their order (`crate::planes`). The window's picture takes the size of the largest.
+    /// The title has handed them all to the display, which on the host is the common layout
+    /// (`crate::barriers`): the copy and the draws read them there, bracketed like the layer's
+    /// own at a submission when they are elsewhere. `None` when nothing was shown; otherwise,
+    /// in diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &HostTexture,
+        shown: Option<&HostTexture>,
         over: &[std::sync::Arc<HostTexture>],
         frame: u64,
     ) -> Option<bool> {
@@ -379,44 +397,55 @@ impl Host {
 
     fn present_once(
         &self,
-        shown: &HostTexture,
+        shown: Option<&HostTexture>,
         over: &[std::sync::Arc<HostTexture>],
         frame: u64,
         retry: &mut bool,
     ) -> Option<bool> {
         let _zone = pegasus_tracy::zone!("present: the copy and Present");
-        let source = &shown.texture;
-        // SAFETY: the texture is alive.
-        let source_desc = unsafe { source.GetDesc() };
-        let Some(format) = swap_format(source_desc.Format) else {
-            tracing::warn!(
-                format = source_desc.Format.0,
-                "present: no swap chain shows a picture in this format"
-            );
-            return None;
-        };
-        let first_size = (source_desc.Width as u32, source_desc.Height);
         static SAID_PLANES: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         let log_sizes = !over.is_empty() && !SAID_PLANES.load(Ordering::Relaxed);
         let mut laid_sizes = Vec::new();
-        let planes = presentable_planes(over).inspect(|&(_, size)| {
-            if log_sizes {
-                laid_sizes.push(size);
+        let presentable_over: Vec<_> = presentable_planes(over)
+            .inspect(|&(_, size)| {
+                if log_sizes {
+                    laid_sizes.push(size);
+                }
+            })
+            .collect();
+
+        let active_world = shown.and_then(|world| {
+            // SAFETY: the texture is alive.
+            let desc = unsafe { world.texture.GetDesc() };
+            match swap_format(desc.Format) {
+                Some(fmt) => Some((world, (desc.Width as u32, desc.Height), fmt)),
+                None => {
+                    tracing::warn!(
+                        format = desc.Format.0,
+                        "present: no swap chain shows a world picture in this format"
+                    );
+                    None
+                }
             }
         });
-        let ((width, height), laid) = picture_planes(first_size, planes);
-        // The first plane is copied when it has the picture's size and no exposure adjustment
-        // or aspect correction applies; otherwise `planes` draws it.
-        let viewport = crate::planes::aspect_viewport([width, height]);
-        let copied_whole = first_size == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::world_copy_ok()
-            && viewport.is_none();
+
+        let first_overlay_fmt = presentable_over.first().map(|&((_, fmt), _)| fmt);
+        let format = select_present_format(
+            active_world.map(|(_, _, fmt)| fmt),
+            first_overlay_fmt,
+            crate::hdr::title_hdr_enabled(),
+        )?;
+        let first_size = match active_world {
+            Some((_, size, _)) => size,
+            None => presentable_over.first()?.1,
+        };
+        let ((width, height), laid) = picture_planes(first_size, presentable_over.into_iter());
         if !laid_sizes.is_empty() && !SAID_PLANES.swap(true, Ordering::Relaxed) {
             let picture_size_now = (width, height);
             tracing::debug!(
                 first = ?first_size,
+                has_world = active_world.is_some(),
                 over = ?laid_sizes,
                 picture = ?picture_size_now,
                 frame,
@@ -502,6 +531,15 @@ impl Host {
                 return None;
             }
         }
+        // Compute copy eligibility AFTER swap-chain creation/resize so `world_copy_ok()` observes
+        // the live `hdr::hdr_active()` state on frame 1 and format transitions.
+        let viewport = crate::planes::aspect_viewport([width, height]);
+        let copied_whole = active_world.is_some_and(|(_, world_size, _)| {
+            world_size == (width, height)
+                && !crate::planes::exposure_active()
+                && crate::planes::world_copy_ok()
+                && viewport.is_none()
+        });
 
         // Frame generation shows the frame itself, after the frames it generates ahead of it,
         // unless the frame is read back right away.
@@ -518,7 +556,11 @@ impl Host {
         let max_in_flight = max_frames_in_flight();
         let native_render_fence = self.signalled[crate::queues::MAIN].load(Ordering::Acquire);
         let send_ahead = !read_now && sending_ahead();
-        if presenter.xess.is_none() && dlssfg::extra_frames() > 0 && send_ahead {
+        if active_world.is_some()
+            && presenter.xess.is_none()
+            && dlssfg::extra_frames() > 0
+            && send_ahead
+        {
             // Pace native frame arrival into FG against the previous native frame's GPU completion
             // so CPU bursts never flush/drop generated frames or skew FG's interval smoothing.
             // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
@@ -530,42 +572,47 @@ impl Host {
                 self.wait_for_main_fence(wait_fence, presenter.present_fence_event);
             }
         }
-        // Always consume the one-plane HUD-less snapshot once per Present so stale copies never
-        // leak across frames; both DLSSNR and DLSS-G/FSR-FG share this frame's snapshot cleanly.
-        let hudless_tex = crate::hudless::presented(&shown.texture);
-        let nr_world = crate::dlssnr::evaluate_world(
-            self,
-            shown,
-            &laid,
-            hudless_tex.as_ref(),
-            nr_guides.as_ref(),
-            first_size,
-            format,
-            frame,
-        );
-        let generated = crate::dlssfg::present(
-            self,
-            &presenter.swap_chain,
-            shown,
-            &laid,
-            [first_size.0, first_size.1],
-            [width, height],
-            format,
-            read_now,
-            plan.target,
-            nr_world.as_ref().map(|nr| &nr.world_tex),
-            hudless_tex,
-        );
-        if generated {
-            presenter.present_fences.clear();
-            // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
-            let completed = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
-            presenter
-                .fg_render_fences
-                .record_submitted(native_render_fence, completed);
-            presenter.meter.frame(presenter.window);
-            return Some(false);
-        }
+        let nr_world = if let Some((world, world_size, _)) = active_world {
+            // Always consume the one-plane HUD-less snapshot once per Present so stale copies never
+            // leak across frames; both DLSSNR and DLSS-G/FSR-FG share this frame's snapshot cleanly.
+            let hudless_tex = crate::hudless::presented(&world.texture);
+            let nr_world = crate::dlssnr::evaluate_world(
+                self,
+                world,
+                &laid,
+                hudless_tex.as_ref(),
+                nr_guides.as_ref(),
+                world_size,
+                format,
+                frame,
+            );
+            let generated = crate::dlssfg::present(
+                self,
+                &presenter.swap_chain,
+                world,
+                &laid,
+                [world_size.0, world_size.1],
+                [width, height],
+                format,
+                read_now,
+                plan.target,
+                nr_world.as_ref().map(|nr| &nr.world_tex),
+                hudless_tex,
+            );
+            if generated {
+                presenter.present_fences.clear();
+                // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
+                let completed = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
+                presenter
+                    .fg_render_fences
+                    .record_submitted(native_render_fence, completed);
+                presenter.meter.frame(presenter.window);
+                return Some(false);
+            }
+            nr_world
+        } else {
+            None
+        };
         if nr_guides.is_some() {
             crate::dlssfg::discard_ready_inputs();
         }
@@ -655,19 +702,28 @@ impl Host {
             } else {
                 cardzones::layer(list, false, "layer: the present's copy");
             }
-            let world_source: &ID3D12Resource =
-                nr_world.as_ref().map_or(source, |nr| &nr.world_tex);
+            let world_source: Option<&ID3D12Resource> = active_world
+                .map(|(world, _, _)| nr_world.as_ref().map_or(&world.texture, |nr| &nr.world_tex));
             let first_access = if copied_whole {
                 crate::barriers::ACCESS_COPY_SOURCE
             } else {
                 crate::barriers::ACCESS_SHADER_RESOURCE
             };
-            let (mut into_reads, mut out_of_reads) = if nr_world.is_none() {
-                crate::barriers::bracket(shown, first_access)
-            } else {
-                (Vec::new(), Vec::new())
+            let (mut into_reads, mut out_of_reads) = match active_world {
+                Some((world, _, _)) if nr_world.is_none() => {
+                    crate::barriers::bracket(world, first_access)
+                }
+                _ => (Vec::new(), Vec::new()),
             };
             for &(texture, ..) in &laid {
+                let same_as_world_srv = active_world.is_some_and(|(world, _, _)| {
+                    nr_world.is_none()
+                        && std::ptr::eq(world, texture)
+                        && first_access == crate::barriers::ACCESS_SHADER_RESOURCE
+                });
+                if same_as_world_srv {
+                    continue;
+                }
                 let (into, out_of) =
                     crate::barriers::bracket(texture, crate::barriers::ACCESS_SHADER_RESOURCE);
                 into_reads.extend(into);
@@ -677,31 +733,31 @@ impl Host {
                 crate::barriers::record_textures_v7(copy.d3d_list_v7(), &into_reads);
             }
 
-            // The picture: the first plane, then the others over it. When planes are drawn, a
-            // saved frame is read from the picture.
+            // The picture: the world plane (if present), then the UI/overlay planes over it.
+            // When planes are drawn, a saved frame is read from the composed back buffer.
             let planes_drawn = !copied_whole || !laid.is_empty();
             let mut back_state = D3D12_RESOURCE_STATE_PRESENT;
             let move_back = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 let from = std::mem::replace(state, next);
                 list.ResourceBarrier(&[transition(&back_buffer, from, next)]);
             };
-            if copied_whole {
+            if copied_whole && let Some(world_src) = world_source {
                 move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_DEST);
                 mark("layer: present CopyResource");
-                list.CopyResource(&back_buffer, world_source);
+                list.CopyResource(&back_buffer, world_src);
             }
             if planes_drawn {
                 mark("layer: present planes");
                 move_back(&mut back_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let target_size = [width, height];
-                if !copied_whole {
+                if !copied_whole && let Some(world_src) = world_source {
                     let drew_world = crate::planes::record_with_viewport(
                         self,
                         list,
                         &back_buffer,
                         target_size,
                         format,
-                        world_source,
+                        world_src,
                         format,
                         false,
                         viewport,
@@ -721,7 +777,7 @@ impl Host {
                         }
                         move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_DEST);
                         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(world_source),
+                            pResource: std::mem::transmute_copy(world_src),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                                 SubresourceIndex: 0,
@@ -748,8 +804,9 @@ impl Host {
                         }
                     }
                 }
+                let mut need_clear_back = world_source.is_none();
                 for &(texture, read_as) in &laid {
-                    crate::planes::record_with_viewport(
+                    let drew_overlay = crate::planes::record_with_viewport_ex(
                         self,
                         list,
                         &back_buffer,
@@ -759,7 +816,26 @@ impl Host {
                         read_as,
                         true,
                         viewport,
+                        need_clear_back,
                     );
+                    need_clear_back = false;
+                    if !drew_overlay {
+                        static WARNED_OVERLAY_DROP: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED_OVERLAY_DROP.swap(true, Ordering::Relaxed) {
+                            let ov_desc = texture.texture.GetDesc();
+                            tracing::error!(
+                                overlay_w = ov_desc.Width,
+                                overlay_h = ov_desc.Height,
+                                overlay_fmt = ov_desc.Format.0,
+                                read_as = read_as.0,
+                                width,
+                                height,
+                                target_fmt = format.0,
+                                "present: plane compositor failed for UI/overlay plane (said once)"
+                            );
+                        }
+                    }
                 }
             }
             crate::overlay::note_output_size(width, height);
@@ -780,30 +856,31 @@ impl Host {
             if let Some(micros) = micros_since(panel_started) {
                 times.panel = micros;
             }
-            let read_backbuffer = planes_drawn || panel.is_some();
+            let read_backbuffer = planes_drawn || panel.is_some() || world_source.is_none();
             let saved_copy = saved_now
-                .then(|| match read_backbuffer {
-                    true => {
+                .then(|| match (read_backbuffer, world_source) {
+                    (true, _) | (false, None) => {
                         mark("layer: present capture back buffer");
                         move_back(&mut back_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back_buffer)
                     }
-                    false => {
+                    (false, Some(world_src)) => {
                         mark("layer: present capture source");
-                        crate::capture::read_back(&self.device, list, world_source)
+                        crate::capture::read_back(&self.device, list, world_src)
                     }
                 })
                 .flatten();
             #[cfg(feature = "diagnostics")]
             mark("layer: present diagnostic probes");
             #[cfg(feature = "diagnostics")]
-            let probe = match ahead_index {
-                Some(_) => None,
-                None => crate::capture::probe(&self.device, list, world_source),
+            let probe = match (ahead_index, world_source) {
+                (None, Some(world_src)) => crate::capture::probe(&self.device, list, world_src),
+                _ => None,
             };
             // Diagnostics: the pass recorder's flash detector reads rows of the frame.
             #[cfg(feature = "diagnostics")]
-            let flash_rows = crate::passrec::rows(list, world_source, frame);
+            let flash_rows =
+                world_source.is_some_and(|world_src| crate::passrec::rows(list, world_src, frame));
             if diag_now && !out_of_reads.is_empty() {
                 mark("layer: present restore sources");
             }
@@ -830,9 +907,9 @@ impl Host {
             let submit_started = timed(hitch_lines || track_breakdown);
             let (sent_as, present_fence) = match ahead_index {
                 Some(index) => {
-                    let read_textures = nr_world
-                        .is_none()
-                        .then_some(std::ptr::from_ref(shown) as usize)
+                    let read_textures = active_world
+                        .filter(|_| nr_world.is_none())
+                        .map(|(world, _, _)| std::ptr::from_ref(world) as usize)
                         .into_iter()
                         .chain(
                             laid.iter()
@@ -920,7 +997,10 @@ impl Host {
                             || crate::overlay::mod_overlay_rect().is_some())
                     {
                         Some(xess::Bypass::Menu)
-                    } else if first_size != (width, height) || viewport.is_some() {
+                    } else if active_world.is_none()
+                        || first_size != (width, height)
+                        || viewport.is_some()
+                    {
                         Some(xess::Bypass::Geometry)
                     } else {
                         None
@@ -1135,7 +1215,10 @@ impl Host {
         presenter.format = format;
         // SAFETY: `presenter.window` is a live HWND verified by `drop_swap_chain_of_dead_window`.
         let oversized_now = unsafe { larger_than_monitor(presenter.window, width, height) };
-        OVERSIZED_SWAPCHAIN.store(oversized_now, Ordering::Relaxed);
+        let was_oversized = OVERSIZED_SWAPCHAIN.swap(oversized_now, Ordering::Relaxed);
+        if oversized_now && !was_oversized {
+            dispatch_startup_display_mode(presenter.window);
+        }
         PRESENT_SIZE[0].store(width, Ordering::Relaxed);
         PRESENT_SIZE[1].store(height, Ordering::Relaxed);
         crate::hdr::apply_swap_chain(&presenter.swap_chain, format);
@@ -1562,5 +1645,27 @@ mod presenting_unit_tests {
         assert_eq!(parse_max_frames_in_flight(Some("2")), 2);
         assert_eq!(parse_max_frames_in_flight(Some("3")), 3);
         assert_eq!(parse_max_frames_in_flight(Some("99")), 3);
+    }
+
+    #[test]
+    fn select_present_format_keeps_world_format_and_preserves_hdr10_on_ui_only_frames() {
+        let rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let rgb10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+        // World present: always honors world format (SDR or HDR10).
+        assert_eq!(
+            select_present_format(Some(rgba8), Some(rgba8), false),
+            Some(rgba8)
+        );
+        assert_eq!(
+            select_present_format(Some(rgb10), Some(rgba8), true),
+            Some(rgb10)
+        );
+        assert_eq!(select_present_format(Some(rgb10), None, true), Some(rgb10));
+        // UI-only frames (world absent): SDR uses UI format; HDR keeps 10-bit to prevent flicker.
+        assert_eq!(select_present_format(None, Some(rgba8), false), Some(rgba8));
+        assert_eq!(select_present_format(None, Some(rgba8), true), Some(rgb10));
+        // No presentable planes at all.
+        assert_eq!(select_present_format(None, None, false), None);
+        assert_eq!(select_present_format(None, None, true), None);
     }
 }

@@ -40,6 +40,28 @@ use std::sync::Arc;
 pub(super) const MAX_PENDING_BLASES: usize = 512;
 /// Maximum top-level TLAS jobs accumulated in a single super-batch before flushing.
 pub(super) const MAX_PENDING_TLASES: usize = 128;
+/// Maximum concurrent RT builds permitted without an intervening UAV barrier on AMD RDNA 2
+/// (`GpuFamily::AmdRdna2`) to prevent DXR 1.1 command-processor hangs (`0x887A0006`).
+pub(crate) const RDNA2_MAX_CONCURRENT_RT_BUILDS: usize = 4;
+
+/// Effective per-super-batch task ceiling (`4` on RDNA 2 safe mode; full `512`/`128` everywhere else).
+#[inline]
+pub(super) const fn effective_max_pending_tasks(is_top: bool, rdna2_rt_safe: bool) -> usize {
+    if rdna2_rt_safe {
+        RDNA2_MAX_CONCURRENT_RT_BUILDS
+    } else if is_top {
+        MAX_PENDING_TLASES
+    } else {
+        MAX_PENDING_BLASES
+    }
+}
+
+/// Whether title scratch UAV barriers may be absorbed into a pending/async RT batch.
+/// Disabled strictly under AMD RDNA 2 RT safe mode so title barriers always flush in order.
+#[inline]
+pub(super) const fn allow_scratch_barrier_absorption(rdna2_rt_safe: bool) -> bool {
+    !rdna2_rt_safe
+}
 /// Hard ceiling on combined `own_scratch` bytes for one super-batch when no `ScratchRing` cap is present.
 pub(super) const FALLBACK_MAX_BATCH_SCRATCH_BYTES: u64 = 16 << 20;
 /// Absolute safety cap on combined `own_scratch` bytes for one super-batch (`64 MiB`).
@@ -404,6 +426,7 @@ impl PendingBlasBatch {
     }
 
     /// True if adding a batch with these counts/bytes would exceed any safe single-batch ceiling.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn would_exceed_cap(
         &self,
         add_tasks: usize,
@@ -412,14 +435,32 @@ impl PendingBlasBatch {
         add_transforms: usize,
         max_scratch_bytes: u64,
     ) -> bool {
+        self.would_exceed_cap_for(
+            add_tasks,
+            add_scratch,
+            add_decode,
+            add_transforms,
+            max_scratch_bytes,
+            false,
+        )
+    }
+
+    /// True if adding a batch with these counts/bytes would exceed any safe single-batch ceiling
+    /// under `rdna2_rt_safe` (capping concurrent RT builds at `<= 4` on RDNA 2 while preserving
+    /// full `512`/`128` fusion on all other GPUs).
+    pub(super) fn would_exceed_cap_for(
+        &self,
+        add_tasks: usize,
+        add_scratch: u64,
+        add_decode: u64,
+        add_transforms: usize,
+        max_scratch_bytes: u64,
+        rdna2_rt_safe: bool,
+    ) -> bool {
         if self.tasks.is_empty() {
             return false;
         }
-        let max_tasks = if self.is_top {
-            MAX_PENDING_TLASES
-        } else {
-            MAX_PENDING_BLASES
-        };
+        let max_tasks = effective_max_pending_tasks(self.is_top, rdna2_rt_safe);
         let scratch_cap = max_scratch_bytes.min(HARD_MAX_BATCH_SCRATCH_BYTES);
         self.tasks.len().saturating_add(add_tasks) > max_tasks
             || self.estimated_own_scratch.saturating_add(add_scratch) > scratch_cap
@@ -770,11 +811,8 @@ fn try_queue_homogeneous_call(
         transforms = transforms.saturating_add(task.transform_count());
     }
 
-    let max_tasks = if is_top {
-        MAX_PENDING_TLASES
-    } else {
-        MAX_PENDING_BLASES
-    };
+    let rdna2_rt_safe = crate::host::Host::rdna2_rt_safe_enabled();
+    let max_tasks = effective_max_pending_tasks(is_top, rdna2_rt_safe);
     let scratch_cap = max_scratch_bytes.min(HARD_MAX_BATCH_SCRATCH_BYTES);
     let oversized_alone = tasks.len() > max_tasks
         || scratch_est > scratch_cap
@@ -797,12 +835,13 @@ fn try_queue_homogeneous_call(
                 })
             } else if seen_incoming.iter().any(|d| existing.targets.contains(d)) {
                 Some(SuperBatchFlushReason::DuplicateTarget)
-            } else if existing.would_exceed_cap(
+            } else if existing.would_exceed_cap_for(
                 tasks.len(),
                 scratch_est,
                 decode_est,
                 transforms,
                 max_scratch_bytes,
+                rdna2_rt_safe,
             ) {
                 Some(SuperBatchFlushReason::CapacityCap)
             } else {
@@ -847,7 +886,11 @@ pub(crate) fn try_absorb_scratch_barrier_groups(
     count: u32,
     groups_ptr: *const u8,
 ) -> bool {
-    if count == 0 || count > MOST_BARRIER_GROUPS || groups_ptr.is_null() {
+    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+        || count == 0
+        || count > MOST_BARRIER_GROUPS
+        || groups_ptr.is_null()
+    {
         return false;
     }
     // SAFETY: caller (`list::copies::barrier_groups`) passes `count` valid `D3D12_BARRIER_GROUP`s.
@@ -981,7 +1024,11 @@ pub(crate) fn try_absorb_scratch_barrier_legacy(
     count: u32,
     barriers_ptr: *const u8,
 ) -> bool {
-    if count == 0 || count > MOST_BARRIER_ENTRIES || barriers_ptr.is_null() {
+    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+        || count == 0
+        || count > MOST_BARRIER_ENTRIES
+        || barriers_ptr.is_null()
+    {
         return false;
     }
     // SAFETY: caller (`list::copies::barrier`) passes `count` valid `D3D12_RESOURCE_BARRIER`s.
@@ -1141,7 +1188,8 @@ pub(crate) fn try_absorb_async_rt_scratch_barrier_groups(
     count: u32,
     groups_ptr: *const u8,
 ) -> bool {
-    if count == 0
+    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+        || count == 0
         || count > MOST_BARRIER_GROUPS
         || groups_ptr.is_null()
         || !hl.async_rt.has_recording()
@@ -1201,7 +1249,8 @@ pub(crate) fn try_absorb_async_rt_scratch_barrier_legacy(
     count: u32,
     barriers_ptr: *const u8,
 ) -> bool {
-    if count == 0
+    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+        || count == 0
         || count > MOST_BARRIER_ENTRIES
         || barriers_ptr.is_null()
         || !hl.async_rt.has_recording()
@@ -1656,5 +1705,38 @@ mod tests {
             16 * MIB
         );
         assert_eq!(batch_scratch_cap_for_vram(8 * GIB, false, 8 * MIB), 8 * MIB);
+    }
+
+    #[test]
+    fn rdna2_rt_safe_caps_superbatch_at_four_and_disables_barrier_absorption_with_zero_non_rdna2_impact()
+     {
+        assert_eq!(effective_max_pending_tasks(false, true), 4);
+        assert_eq!(effective_max_pending_tasks(true, true), 4);
+        assert_eq!(
+            effective_max_pending_tasks(false, false),
+            MAX_PENDING_BLASES
+        );
+        assert_eq!(effective_max_pending_tasks(true, false), MAX_PENDING_TLASES);
+        assert!(!allow_scratch_barrier_absorption(true));
+        assert!(allow_scratch_barrier_absorption(false));
+
+        let mut blas_batch = PendingBlasBatch::new(false);
+        for i in 0..3u64 {
+            blas_batch.push_call(
+                vec![blas_job(0x1000 + i * 0x100, 0x50000, 0x1000, 0x1000)],
+                Vec::new(),
+                Vec::new(),
+                vec![(0x50000, 0x51000)],
+                vec![(0x50000, 0x51000)],
+                0x1000,
+                0,
+                0,
+            );
+        }
+        // 3 + 1 == 4 fits RDNA 2 cap; 3 + 2 == 5 exceeds RDNA 2 cap and triggers flush.
+        assert!(!blas_batch.would_exceed_cap_for(1, 0x1000, 0, 0, 16 << 20, true));
+        assert!(blas_batch.would_exceed_cap_for(2, 0x2000, 0, 0, 16 << 20, true));
+        // On non-RDNA 2 GPUs, 3 + 300 == 303 still fuses without capping at 4.
+        assert!(!blas_batch.would_exceed_cap_for(300, 0x1000, 0, 0, 16 << 20, false));
     }
 }

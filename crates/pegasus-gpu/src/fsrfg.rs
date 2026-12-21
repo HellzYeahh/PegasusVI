@@ -219,6 +219,17 @@ pub(crate) struct FsrFgFrame<'a> {
 }
 pub(crate) use FsrFgFrame as Frame;
 
+/// Clamps non-finite or non-positive frame delta times so FidelityFX Frame Generation
+/// never receives `0.0`, negative, or `NaN` `frameTimeDelta` on native/first-frame transitions.
+#[inline]
+fn sanitize_delta_ms(frame_ms: f32) -> f32 {
+    if frame_ms.is_finite() && frame_ms > 0.0 {
+        frame_ms.clamp(0.1, 1000.0)
+    } else {
+        16.666_666
+    }
+}
+
 impl FsrFgContext {
     /// Creates an AMD FidelityFX frame-generation context for the given display & render bounds.
     pub(crate) fn make(
@@ -254,7 +265,25 @@ impl FsrFgContext {
         })
         .map_err(|fault| format!("ffxCreateContext(FG) SEH fault: {fault}"))?;
         if rc != ffx::OK || raw_ctx.is_null() {
-            return Err(format!("ffxCreateContext(FG) failed with code {rc}"));
+            // Older FidelityFX 3.1.x runtimes (common on RDNA 2 installs) can reject the 4.0.2
+            // `CREATE_FRAMEGENERATION_VERSION` header; retry linked directly to the DX12 backend.
+            create_desc.header.next = &mut backend.header;
+            raw_ctx = std::ptr::null_mut();
+            let retry = ffx::call_guarded("ffxCreateContext(FG fallback)", || {
+                // SAFETY: `create_desc` and `backend` remain pinned on this stack frame.
+                unsafe { (table.create)(&mut raw_ctx, &mut create_desc.header, std::ptr::null()) }
+            })
+            .map_err(|fault| format!("ffxCreateContext(FG fallback) SEH fault: {fault}"))?;
+            if retry == ffx::OK && !raw_ctx.is_null() {
+                tracing::info!(
+                    first_rc = rc,
+                    "pegasus fsrfg: FidelityFX FG context succeeded without 4.0.2 version tag"
+                );
+            } else {
+                return Err(format!(
+                    "ffxCreateContext(FG) failed with code {rc} (fallback {retry})"
+                ));
+            }
         }
         let provider = ffx::provider(&mut raw_ctx).unwrap_or_else(|| String::from("?"));
         let mut usage = FgGpuMemory::default();
@@ -324,7 +353,7 @@ impl FsrFgContext {
             render_dims: params.render,
             jitter_px: params.jitter,
             mv_scale: params.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s }),
-            delta_ms: params.frame_ms,
+            delta_ms: sanitize_delta_ms(params.frame_ms),
             reset: params.reset,
             clip_near: params.planes[0],
             clip_far: params.planes[1],
@@ -437,5 +466,16 @@ mod tests {
             ) & FLAG_HDR_COLOR,
             0
         );
+    }
+
+    #[test]
+    fn sanitize_delta_ms_clamps_invalid_and_extreme_values() {
+        assert!((sanitize_delta_ms(16.666) - 16.666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(0.0) - 16.666_666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(-5.0) - 16.666_666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(f32::NAN) - 16.666_666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(f32::INFINITY) - 16.666_666).abs() < 1e-4);
+        assert_eq!(sanitize_delta_ms(0.01), 0.1);
+        assert_eq!(sanitize_delta_ms(5000.0), 1000.0);
     }
 }
